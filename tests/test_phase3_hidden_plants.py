@@ -2,6 +2,8 @@
 gets through on the code of that review."""
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 
 import core.header_snapshot as header_snapshot
@@ -25,14 +27,17 @@ from tests.test_phase3_recheck_plants import BUILD, _mock
 from tests.test_phase3_review_plants import MSVC, _msvc, real
 
 pytestmark = pytest.mark.plant
+MSVC7 = MSVC.with_name("7.0")  # the first that has `__pragma`
+_msvc7 = partial(_msvc, msvc=MSVC7)
 
 
 @pytest.fixture(scope="module", params=[
     "mock", pytest.param("msvc", marks=needs(MSVC / "cl.exe")),
+    pytest.param("msvc7", marks=needs(MSVC7 / "cl.exe")),
 ])  # fmt: skip
 def project(request):
     with short_temp_dir(f"hidden plants {request.param}") as folder:
-        yield HiddenProject(folder, {"mock": _mock, "msvc": _msvc}[request.param])
+        yield HiddenProject(folder, {"mock": _mock, "msvc": _msvc, "msvc7": _msvc7}[request.param])
 
 
 @pytest.mark.parametrize("fault", FAULTS)

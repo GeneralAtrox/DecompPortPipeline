@@ -33,6 +33,9 @@ _LITERAL = r"(\"[^\"\n]+\"|<[^>\n]+>)"
 _NAMED = re.compile(rf"{_BLANK}*{_LITERAL}")
 _BLANKS = "".join(map(chr, range(0x21)))
 _LONE_RETURN = re.compile(rb"\r(?!\n)")
+# Under a double-byte code page, of the host or of `#pragma setlocale`, a high byte takes the `\`
+# behind it: it joins no lines and escapes no quote. A macro can write the pragma, so no name shows it.
+_TAKEN = re.compile(rb"[\x81-\xfe](?:\\|\?\?/)[ \t]*(?:\r?\n|\")")
 # MSVC expands macros in a `#pragma`, so only one that begins with a known word is what it seems, and
 # no macro may have the name of such a word. `setlocale` is not one: under a Japanese locale 0x83 0x5C
 # is a single character, so MSVC does not join lines where these readings do.
@@ -128,6 +131,8 @@ def risky_readings(data: bytes) -> tuple[Reading, ...]:
         return (Reading("there is a zero byte in it", None),)
     if _LONE_RETURN.search(data):
         return (Reading("there is a carriage return without a line feed in it", None),)
+    if _TAKEN.search(data):
+        return (Reading("a `\\` in it may be half of a double-byte character", None),)
     found: dict[Reading, None] = {}
     for text in _joined_readings(_decoded(data)):
         if not _is_harmless(text):

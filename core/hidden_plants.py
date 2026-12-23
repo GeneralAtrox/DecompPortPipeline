@@ -11,6 +11,8 @@ from core.layout_plants import PCH, MakeCompiler
 from core.recheck_plants import RecheckProject
 from core.short_root import DEFAULT_SHORT_ROOT
 
+# A `#pragma setlocale` that no reading sees: the macro puts `__pragma` together.
+_PASTED = '#define C(a,b) a##b\nC(__prag,ma)(setlocale(".932"))\n'
 _LOUD = "virtual void {0}(char how); virtual void {0}(float how); virtual void {0}(int how);"
 _TONE = "class {0}\n{{\npublic:\n\tvirtual void {1}(float how);\n\tint Pitch;\n}};\n"
 
@@ -102,6 +104,10 @@ _SOURCES = {
     # so the comment ends at its line and the `#include` is live.
     "a locale that keeps a comment from going on": (
         '#pragma setlocale("japanese")\n// \x83\\\n#include "{0}"'
+    ),
+    "a pasted locale that keeps a comment from going on": _PASTED + '// \x83\\\n#include "{0}"',
+    "a pasted locale that ends a string": (
+        _PASTED + 'static char* dp_text = "\x83\\" "/*";\n#include "{0}"\n// */'
     ),
 }
 Hidden = Callable[[HiddenProject], bool]

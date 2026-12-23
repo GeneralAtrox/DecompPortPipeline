@@ -75,10 +75,10 @@ def test_onboard_and_prepare_with_a_compiler_that_is_there(work):
     assert summary["wave_id"] == content["wave_id"] and summary["functions"] >= len(NAMES)
 
 
-def _msvc(folder: Path, build: str, roots: tuple[Path, ...], pch: str) -> HeaderCompiler:
+def _msvc(folder: Path, build: str, roots: tuple[Path, ...], pch: str, msvc=MSVC) -> HeaderCompiler:
     includes = [flag for root in roots for flag in ("/I", str(root))]
     use = (f"/FI{pch}", f"/Yu{pch}", rf"/Fp{folder}\none.pch", "/c", "{src}", "/Fo{obj}")
-    tools = Toolchain(tuple(MSVC / name for name in ("cl.exe", "c1xx.dll", "c2.dll")))
+    tools = Toolchain(tuple(msvc / name for name in ("cl.exe", "c1xx.dll", "c2.dll")))
     return HeaderCompiler(build, tools, ("/nologo", *includes, *use))
 
 
