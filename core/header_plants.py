@@ -30,6 +30,9 @@ from core.layout_plants import FAULTS as LAYOUT_FAULTS
 from core.layout_plants import LayoutProject
 from core.lean_proof import prove_lean
 from core.lean_select import select_lean_context
+from core.recheck_plants import CONTROLS as RECHECK_CONTROLS
+from core.recheck_plants import FAULTS as RECHECK_FAULTS
+from core.recheck_plants import RecheckProject
 from core.schema import ChangeEvidence, HeaderChangeRequest
 from core.stamp import short_temp_dir
 from formats import load_object
@@ -245,6 +248,10 @@ def run_header_plants(folder: Path | None = None) -> PlantReport:
     layout = LayoutProject(folder / "layout", _mock)
     faults |= {name: check(layout) for name, check in LAYOUT_FAULTS.items()}
     controls |= {name: check(layout) for name, check in LAYOUT_CONTROLS.items()}
+    (folder / "recheck").mkdir()
+    recheck = RecheckProject(folder / "recheck", _mock)
+    faults |= {name: check(recheck) for name, check in RECHECK_FAULTS.items()}
+    controls |= {name: check(recheck) for name, check in RECHECK_CONTROLS.items()}
     return judge_plants(faults, controls)
 
 

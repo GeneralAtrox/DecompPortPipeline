@@ -26,7 +26,8 @@ from core.cleanroom import assert_clean_room_input, assert_clean_room_path
 from core.codec import load_json_file
 from core.filelock import FileLock, retry_permission_error, write_json
 from core.header_compile import HeaderCompiler, Job, redirect
-from core.header_escape import EscapeError, refuse_outside_flags, refuse_outside_includes
+from core.c_phases import Reading, risky_readings
+from core.header_escape import EscapeError, Reach
 from core.header_sources import frozen_files
 from core.snapshot_model import (
     PLAIN_NAME,
@@ -40,7 +41,8 @@ from core.stamp import hash_file, short_temp_dir, tree_digest, tree_files
 from matching.multi_ver import BuildOutcome, CompileError, CompileJob, run_compiler, verify_builds
 
 MANIFEST = "snapshot.json"
-_WORKERS = 8  # for files and compilers that only have to be waited for
+_WORKERS = 16  # for files and compilers that only have to be waited for
+_read_before: dict[str, tuple[Reading, ...]] = {}  # by a file's hash: waves share most headers
 _WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
 
 
@@ -86,8 +88,9 @@ def create_snapshot(
             raise SnapshotError(f"wave {wave_id} exists already; a snapshot never changes")
         discard_snapshot(folder)  # what a crashed run may have left
         try:
-            kept, hashes = _copy_headers(folder, roots, changed or {}, origins or {}, system_roots)
-            snapshot = _fill(folder, wave_id, kept, hashes, pch_sources)
+            kept, hashes, risky = _copy_headers(folder, roots, changed or {}, origins or {}, system_roots)
+            loose = _refuse_escapes(folder, kept, risky, pch_sources)
+            snapshot = _fill(folder, wave_id, kept, hashes, pch_sources, loose)
             write_json(folder / MANIFEST, snapshot.to_json())
             os.chmod(folder / MANIFEST, 0o444)
         except EscapeError as error:
@@ -102,8 +105,9 @@ def create_snapshot(
 def _copy_headers(
     folder: Path, roots: Sequence[Path], changed: Mapping[Path, str], origins: Mapping[Path, str],
     system_roots: Collection[Path],
-) -> tuple[list[HeaderRoot], dict[str, str]]:  # fmt: skip
-    """The folders as the snapshot has them, and the hash of every file by its name in it."""
+) -> tuple[list[HeaderRoot], dict[str, str], dict[str, tuple[Reading, ...]]]:  # fmt: skip
+    """The folders as the snapshot has them, and by its name in it the hash of every file, and what
+    a file reads that may be elsewhere."""
     kept: list[HeaderRoot] = []
     copies: dict[Path, Path] = {}
     for root in roots:
@@ -117,23 +121,42 @@ def _copy_headers(
 
     top = folder / "headers"
 
-    def keep(path: Path) -> tuple[str, str]:
+    def keep(path: Path) -> tuple[str, str, tuple[Reading, ...]]:
         copy, data = copies[path], path.read_bytes()
         if path in changed:
             data = changed[path].encode("utf-8")
-        name = copy.relative_to(top).as_posix()
-        refuse_outside_includes(data, name, [copy.parent, *(top / r.name for r in kept)], folder)
         copy.write_bytes(data)
         os.chmod(copy, 0o444)
-        return name, hashlib.sha256(data).hexdigest()
+        sha = hashlib.sha256(data).hexdigest()
+        if sha not in _read_before:
+            _read_before[sha] = risky_readings(data)
+        return copy.relative_to(top).as_posix(), sha, _read_before[sha]
 
     with ThreadPoolExecutor(_WORKERS) as pool:
-        return kept, dict(pool.map(keep, copies))
+        rows = list(pool.map(keep, copies))
+    return kept, {name: sha for name, sha, _ in rows}, {name: found for name, _, found in rows if found}
+
+
+def _refuse_escapes(
+    folder: Path, kept: Sequence[HeaderRoot], risky: Mapping[str, tuple[Reading, ...]],
+    pch_sources: Sequence[PchSource],
+) -> tuple[str, ...]:  # fmt: skip
+    """No header may lead out of the snapshot. Returns those that would if a file appeared."""
+    copies = {Path(r.origin): folder / "headers" / r.name for r in kept}
+    reaches = [Reach.of(redirect(s.compiler, copies), folder, [*copies.values()]) for s in pch_sources]
+    reaches = reaches or [Reach(folder, tuple(copies.values()))]
+    loose = {
+        name
+        for reach in reaches
+        for name, readings in risky.items()
+        if reach.refuse_header(readings, name, folder / "headers" / name)
+    }
+    return tuple(sorted(loose))
 
 
 def _fill(
     folder: Path, wave_id: str, kept: Sequence[HeaderRoot], hashes: Mapping[str, str],
-    pch_sources: Sequence[PchSource],
+    pch_sources: Sequence[PchSource], loose: tuple[str, ...],
 ) -> Snapshot:  # fmt: skip
     places = {Path(r.origin): folder / "headers" / r.name for r in kept}
     with ThreadPoolExecutor(_WORKERS) as pool:
@@ -141,7 +164,7 @@ def _fill(
     created = datetime.now(timezone.utc).isoformat(timespec="seconds")
     draft = Snapshot(
         "header-snapshot/1", wave_id, "", tuple(kept), len(hashes), tree_digest(hashes),
-        entries, created,
+        entries, created, loose,
     )  # fmt: skip
     return replace(draft, content_id=draft.computed_id())
 
@@ -164,8 +187,8 @@ def _freeze_pch(folder: Path, source: PchSource, places: Mapping[Path, Path]) ->
         files = [keep(path) for path in (source.prebuilt, *source.companions)]
     else:
         builder = redirect(compiler.pch_builder(), places)
-        refuse_outside_flags(builder.flags, builder.env.items(), builder.working_dir, folder)
         with short_temp_dir(f"pch {folder} {compiler.build_id} {source.profile}") as temp:
+            Reach.of(builder, folder, [*places.values()], temp).refuse_flags()
             builder.run(f'#include "{compiler.pch_header}"\n', temp)
             made = sorted(p for p in temp.iterdir() if p.suffix.lower() in (".pch", ".pdb"))
             made.sort(key=lambda path: path.suffix.lower() != ".pch")
@@ -295,6 +318,10 @@ def assert_intact(folder: Path, when: str) -> None:
         raise SnapshotError(f"{folder.name} is damaged {when}: {'; '.join(problems[:4])}")
 
 
+def _reach(folder: Path, snapshot: Snapshot, job: Job) -> Reach:
+    return Reach.of(job, folder, [folder / "headers" / root.name for root in snapshot.header_roots])
+
+
 def frozen(folder: Path, snapshot: Snapshot, job: Job) -> Job:
     """The job with the snapshot's PCH and headers in the place of the project's."""
     if any(flag.startswith(("/Yc", "/YX")) for flag in job.flags):
@@ -306,7 +333,11 @@ def frozen(folder: Path, snapshot: Snapshot, job: Job) -> Job:
     others = [path for path in job.support_files if path.name.lower() not in companions]
     job = replace(job, flags=flags, support_files=(*others, *companions.values()))
     try:
-        refuse_outside_flags(job.flags, job.env.items(), job.working_dir, folder)
+        reach = _reach(folder, snapshot, job)
+        reach.refuse_flags()
+        for name in snapshot.loose_headers:
+            copy = folder / "headers" / name
+            reach.refuse_header(risky_readings(copy.read_bytes()), name, copy)
     except EscapeError as error:
         raise SnapshotError(f"{job.build_id}: {error}") from error
     if isinstance(job, CompileJob):
@@ -327,8 +358,8 @@ def compile_against_snapshot(
     snapshot = load_snapshot(folder)
     ready = [frozen(folder, snapshot, job) for job in jobs]
     try:
-        copies = [folder / "headers" / root.name for root in snapshot.header_roots]
-        refuse_outside_includes(source, "the source", copies, folder)
+        for job in ready:
+            _reach(folder, snapshot, job).refuse_source(source)
     except EscapeError as error:
         raise SnapshotError(str(error)) from error
     started = time.perf_counter()

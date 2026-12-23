@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Collection, Iterable
+from functools import lru_cache
 from pathlib import Path
 
 from core.header_index import HeaderTree
@@ -17,14 +18,20 @@ _PLACE = re.compile(r"(?:.*[\\/])?([\w.-]+)\(\d+\) ?: ")
 _ERROR = re.compile(r"^.*\berror C\d+.*$", re.MULTILINE)
 
 
+@lru_cache(maxsize=65536)  # the trees of all builds share most classes
+def _words(text: str) -> frozenset[str]:
+    return frozenset(_WORD.findall(text))
+
+
 def find_dependents(tree: HeaderTree, names: Iterable[str]) -> list[Decl]:
     """Every class that derives from one of these or holds one by value, over any number of steps.
-    One that only might, such as a template's argument, counts too."""
+    One that only might, such as a template's argument, counts too. Those that no file of a compile
+    can name beside each other are left out: see `header_overriders`."""
     users: dict[str, list[Decl]] = defaultdict(list)
     for decl in {id(d): d for found in tree.types.values() for d in found}.values():
         if decl.kind != "enum" and decl.names and tree.find_type(decl.names[0]) is decl:
             text = f"{decl.bases} {decl.inner}" if decl.kind == "type" else decl.source
-            for word in set(_WORD.findall(text)):
+            for word in _words(text):
                 users[word].append(decl)
     pending, known, found = list(names), set(names), []
     while pending:

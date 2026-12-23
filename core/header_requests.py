@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
@@ -16,9 +17,10 @@ from typing import Any, Literal
 from core.codec import Record, SchemaError, require
 from core.filelock import FileLock, atomic_update_json, read_json
 from core.header_canary import Canary, Refused
-from core.header_edit import ChangeRefused
+from core.header_declaration import ChangeRefused
 from core.header_snapshot import (
     PchSource,
+    SnapshotCheck,
     SnapshotError,
     discard_snapshot,
     next_wave_id,
@@ -130,28 +132,40 @@ def apply_batch_canary(
     snapshot is made only if all of them pass. Otherwise those that fail on their own are rejected,
     and the others stay queued. `limit_s` is for all of it together."""
     workspace, folder = Path(workspace), Path(snapshot_dir).absolute()
-    with FileLock(queue_path(workspace).with_suffix(".canary.lock")):
+    lock = FileLock(queue_path(workspace).with_suffix(".canary.lock"))
+    with lock, ThreadPoolExecutor(1) as side:
         started = time.perf_counter()
         if requests is None:
             requests = [item.request for item in list_requests(workspace, "queued")]
         if not requests or not pch_sources:
             raise ValueError("no header request to try" if pch_sources else "no build to try on")
-        if check := verify_snapshot_intact(folder).problems:
-            raise SnapshotError(f"{folder.name}: {'; '.join(check)}")
-        canary = Canary(workspace, folder, pch_sources, started + limit_s - _reserve(limit_s))
-        wave_id = next_wave_id(canary.snapshot.wave_id)
-        ids = tuple(request.request_id for request in requests)
+        # The compilers need not wait for this check. Without its result nothing is decided.
+        before = side.submit(verify_snapshot_intact, folder)
         made: list[Path] = []
-        reason = _refusal(lambda: made.append(canary.attempt(requests, wave_id)))
-        applied, rejected = ids, {}
-        if reason is not None:
-            applied, rejected = (), _offenders(canary, requests, reason, f"{wave_id}-trial")
-        if check := verify_snapshot_intact(folder).problems:
-            raise SnapshotError(f"{folder.name} changed during the canary: {'; '.join(check)}")
+        try:
+            canary = Canary(workspace, folder, pch_sources, started + limit_s - _reserve(limit_s))
+            wave_id = next_wave_id(canary.snapshot.wave_id)
+            applied, rejected = tuple(request.request_id for request in requests), {}
+            reason = _refusal(lambda: made.append(canary.attempt(requests, wave_id)))
+            if reason is not None:
+                applied, rejected = (), _offenders(canary, requests, reason, f"{wave_id}-trial")
+        except Exception:
+            _refuse_damaged(folder, before.result(), made)  # this tells more
+            raise
+        _refuse_damaged(folder, before.result(), made)
+        _refuse_damaged(folder, verify_snapshot_intact(folder), made)
         seconds = time.perf_counter() - started
         result = BatchResult(made[0] if made else None, applied, rejected, canary.checks, seconds)
         _record(workspace, result)
     return result
+
+
+def _refuse_damaged(folder: Path, check: SnapshotCheck, made: Sequence[Path]) -> None:
+    """What was made from a damaged snapshot goes with it."""
+    if not check:
+        for path in made:
+            discard_snapshot(path)
+        raise SnapshotError(f"{folder.name} is damaged: {'; '.join(check.problems)}")
 
 
 def _reserve(limit_s: float) -> float:

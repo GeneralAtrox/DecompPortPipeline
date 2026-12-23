@@ -1,7 +1,7 @@
 """Prove that the classes in a lean header are laid out as in the full headers.
 
 First the compiler writes the size and alignment of every class, and the offset and size of every
-field, into a table, with the full headers or their PCH in front. The object is only read, never
+field, and the value of every enumerator, into a table, with the full headers or their PCH in front. The object is only read, never
 run. Then those numbers become assertions that are compiled against the lean header alone.
 
 What an expression can't ask about, such as private members, bit fields and the order of overloaded
@@ -75,7 +75,7 @@ class LayoutProof:
 class Questions:
     """What to ask the compiler about some classes."""
 
-    expressions: tuple[str, ...]  # sizes, alignments and offsets
+    expressions: tuple[str, ...]  # sizes, alignments, offsets and the values of enumerators
     functions: tuple[tuple[str, str], ...] = ()  # virtual ones whose name alone tells them apart
     bases: tuple[str, ...] = ()  # classes whose number of slots a derived class shows
     helpers: str = ""  # the classes that show the alignment of others
@@ -113,7 +113,13 @@ def _alignment(kept: KeptClass) -> tuple[str, str]:
     return text, f"struct {helper} : public {kept.name} {{ char tail; }};\n"
 
 
-def questions_about(classes: Iterable[KeptClass], tree: HeaderTree) -> Questions:
+def enumerator_expression(name: str) -> str:
+    return f"(unsigned int)({name})"
+
+
+def questions_about(
+    classes: Iterable[KeptClass], tree: HeaderTree, enumerators: Iterable[str] = ()
+) -> Questions:
     expressions, functions, bases, helpers, described, tables = [], [], [], "", [], []
     for kept in classes:
         alignment, helper = _alignment(kept)
@@ -130,6 +136,7 @@ def questions_about(classes: Iterable[KeptClass], tree: HeaderTree) -> Questions
             is_plain = member.access == "public" and re.fullmatch(r"\w+", member.name)
             if member.is_virtual and is_plain and names.count(member.name) == 1:
                 functions.append((kept.name, member.name))
+    expressions += map(enumerator_expression, enumerators)
     return Questions(
         tuple(expressions), tuple(functions), tuple(bases), helpers, tuple(described), tuple(tables)
     )  # fmt: skip
@@ -223,11 +230,13 @@ def assertion_lines(values: Mapping[str, int], is_modern: bool = False) -> list[
     ]
 
 
-def include_lines(context: LeanContext, sources: HeaderSources) -> str:
+def include_lines(context: LeanContext, sources: HeaderSources, with_enums: bool = False) -> str:
     """The `#include` lines of the unit's source file first, because some headers need others
     before them, and then the files of all classes."""
     lines = [f"#include {name}" for name in context.includes]
     files = [*context.files, *(Path(kept.decl.file) for kept in context.classes if kept.decl.file)]
+    if with_enums:
+        files += context.enum_files
     lines += [f'#include "{sources.relative(path)}"' for path in dict.fromkeys(files)]
     return "\n".join(lines) + "\n"
 
@@ -238,12 +247,12 @@ def prove_lean(
     """`master` compiles against the full headers, and without its PCH against the lean one.
     `text` replaces the lean header's own text."""
     started = time.perf_counter()
-    asked = questions_about(context.classes, tree)
+    asked = questions_about(context.classes, tree, context.enumerators)
     proof = LayoutProof(master.build_id, len(asked.expressions), len(asked.slot_names), ())
     if not asked.expressions:
         return replace(proof, error=f"{context.unit} has no class whose layout can be asked for")
     try:
-        truth = measure(master, include_lines(context, tree.sources), asked)
+        truth = measure(master, include_lines(context, tree.sources, with_enums=True), asked)
         wrong = check_lean(context.text if text is None else text, truth, master, asked)
         hidden = tuple(
             f"{kept.name}::{name}"

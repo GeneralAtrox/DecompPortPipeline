@@ -27,7 +27,7 @@ class Fact:
     about it: MSVC 6 notes for all of them what is true for the first. An `entry` is what one place
     of the virtual table refers to, which leaves no doubt."""
 
-    kind: Literal["size", "table", "base", "field", "slot", "override", "overload", "entry"]
+    kind: Literal["size", "table", "base", "field", "slot", "override", "overload", "entry", "enum"]
     at: int
     text: str = ""
     bit: int = 0
@@ -93,7 +93,9 @@ class TypeFacts:
     def with_function(self, name: str, old: Fact, new: str) -> TypeFacts:
         """Another function in every place of a table that referred to `old`, an `entry`."""
         owner = self.roots.get(name, name)
-        fresh = replace(old, text=f"?{new}@{_ANY}")
+        # The class in the name stays the same: a derived one would override the function.
+        scope = old.text.partition("@")[2].partition("@@")[0]
+        fresh = replace(old, text=f"?{new}@{scope}@@{_ANY}")
         classes = {
             other: {
                 key: replace(fact, text=fresh.text) if _is_entry(fact, old.text) else fact

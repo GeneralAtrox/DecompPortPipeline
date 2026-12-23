@@ -104,6 +104,8 @@ class _Reader:
                     "base", value, access, 0, held
                 )
                 inner += parts
+            elif what == "type" and self._is_enum(type_index):
+                facts[_free(f"enum {name}", facts)] = Fact("enum", 0, self._values(type_index))
             elif what == "type":
                 inner += [i for i in self._whole(type_index) if self._is_defined(i)]
             elif what == "overload" and name != label.rpartition("::")[2] and table:
@@ -114,6 +116,15 @@ class _Reader:
             elif what == "method" and not name.startswith("__"):
                 self._add_method(name, type_index, value, attributes, facts)
         return inner
+
+    def _is_enum(self, index: int) -> bool:
+        record = self.table.aggregate(index)
+        return bool(record) and record[0] == "enum"
+
+    def _values(self, index: int) -> str:
+        """The enumerators of an enum with their values."""
+        rows = self._walk(self.table.resolve(index))
+        return ", ".join(f"{row[1]} = {row[3]}" for row in rows if row[0] == "enumerator")
 
     def _definition(self, index: int, label: str) -> tuple[int, int]:
         record = self.table.aggregate(index)

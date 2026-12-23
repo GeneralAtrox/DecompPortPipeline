@@ -45,6 +45,8 @@ class LeanContext:
     includes: tuple[str, ...] = ()  # what the unit's source file includes, as written there
     omitted: tuple[str, ...] = ()  # targets and mentioned classes that did not fit
     unresolved: tuple[str, ...] = ()  # no definition found; the text may not compile
+    enumerators: tuple[str, ...] = ()  # those in the text that anyone may use
+    enum_files: tuple[Path, ...] = field(default=(), repr=False)  # the headers that define them
     guessed: tuple[str, ...] = ()  # taken for a class because only pointers to it are used
     budget: int = MAX_LEAN_BYTES
 
@@ -255,16 +257,20 @@ def _finish(
     if omitted:
         title.append(f"Left out for size: {_shorten(omitted)}.")
     targets = tuple(decl.name for decl in plan.classes[: len(unit.targets)] if decl in unit.targets)
+    text = emitter.render("\n// ".join(title))
+    outer = emitter.enumerators()
     return LeanContext(
         unit.name,
         targets,
-        emitter.render("\n// ".join(title)),
+        text,
         tree.sources.size,
         tuple(emitter.kept),
         unit.files,
         unit.includes,
         tuple(omitted),
         tuple(sorted(emitter.unresolved)),
+        tuple(dict.fromkeys([*(name for name, _ in outer), *emitter.inner_enumerators])),
+        tuple(dict.fromkeys(Path(decl.file) for _, decl in outer if decl.file)),
         tuple(sorted(emitter.guessed)),
         budget,
     )

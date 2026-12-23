@@ -36,6 +36,7 @@ class Emitter(Names):
     detail: Mapping[str, int] = field(default_factory=dict)
     used: Collection[str] = ()
     kept: list[KeptClass] = field(default_factory=list)
+    inner_enumerators: list[str] = field(default_factory=list)  # of enums that anyone may use
     _slot_runs: int = 0
     _overridden: dict[int, set[str]] = field(default_factory=dict)  # names a base has to show
     # Virtual functions that are named, by class, and whether they are pure.
@@ -123,6 +124,8 @@ class Emitter(Names):
         if decl.kind == "enum":
             for word in constant_words(f"[{decl.inner}]") - set(enum_names(decl)):
                 self._constant(word, scope)
+            if is_open and outer and member.access == "public":
+                self.inner_enumerators += [f"{outer}::{name}" for name in enum_names(decl)]
             return f"{member.text} {{ {squeeze(decl.inner).rstrip(', ')} }} {decl.tail}".rstrip() + ";"
         for base in base_names(decl.bases):
             self.refer(type_refs(base), scope)

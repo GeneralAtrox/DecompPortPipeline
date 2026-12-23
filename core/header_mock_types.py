@@ -110,7 +110,7 @@ class TypeWriter:
         if name in self.written:
             return
         self.written.add(name)
-        laid, decl = self.layouts[name], self.tree.find_type(name)
+        laid, decl = self.layouts[name], self.tree.find_type(name.rpartition("::")[2])
         rows = b""
         for base, offset in laid.bases:
             self.define(base)
@@ -121,12 +121,25 @@ class TypeWriter:
                 kind = self.add(0x1205, struct.pack("<IBB", kind, one.width, one.bit))
             head = struct.pack("<HHIH", 0x1405, _ACCESS[one.access], kind, one.offset)
             rows += _padded(head + _name(one.name))
+        for member in self.tree.members(decl):
+            if member.decl and member.decl.kind == "enum":
+                kind = self._enum(f"{name}::{member.decl.name}", member.decl)
+                rows += _padded(struct.pack("<HHI", 0x1408, 0, kind) + _name(member.decl.name))
         rows += self._methods(decl)
         members = self.add(0x1203, rows)
         slots = len(virtual_table(self.tree, decl))
         shape = self.add(0x000A, struct.pack("<H", slots) + bytes(slots // 2 + 1)) if slots else 0
         body = struct.pack("<HHIIIH", len(laid.fields), 0, members, 0, shape, laid.size)
         self.add(0x1005, body + _name(name))
+
+    def _enum(self, name: str, decl: Decl) -> int:
+        values = self.tree.enum_values(decl)
+        rows = b"".join(
+            _padded(struct.pack("<HHHi", 0x0403, 3, 0x8003, value or 0) + _name(one))
+            for one, value in values.items()
+        )
+        listed = self.add(0x1203, rows)
+        return self.add(0x1007, struct.pack("<HHII", len(values), 0, 0x74, listed) + _name(name))
 
     def _methods(self, decl: Decl) -> bytes:
         table = [slot.signature for slot in virtual_table(self.tree, decl)]

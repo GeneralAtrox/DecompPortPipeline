@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Callable, Iterator
 
 from core.header_parse import (
@@ -176,30 +176,29 @@ def members(body: str, key: str, macro_of: MacroOf) -> Iterator[Member]:
             start = at = closing_brace(body, stop.start()) + 1
 
 
-def _member(code: str, access: str) -> Iterator[Member]:
+@lru_cache(maxsize=65536)  # the trees of all builds share most classes
+def _member(code: str, access: str) -> tuple[Member, ...]:
     text = squeeze(code)
     text = re.sub(r"\b(?:inline|__inline|__forceinline)\s+", "", text)
     if not text:
-        return
+        return ()
     first = text.split(" ", 1)[0]
     if first in ("friend", "using", "template") or first.startswith(("static_assert", "typedef<")):
-        yield Member("other", text, (), access)
-    elif first == "typedef":
-        yield Member("typedef", text, tuple(declarator_names(text[8:])), access)
-    elif re.fullmatch(r"(?:class|struct|union|enum) \w+", text):
-        yield Member("forward", text, (text.split()[1],), access)
-    elif _is_method(text):
+        return (Member("other", text, (), access),)
+    if first == "typedef":
+        return (Member("typedef", text, tuple(declarator_names(text[8:])), access),)
+    if re.fullmatch(r"(?:class|struct|union|enum) \w+", text):
+        return (Member("forward", text, (text.split()[1],), access),)
+    if _is_method(text):
         opening = _parameters_at(text)
         text = _without_initializers(text, _closing(text, opening) + 1)
         name = re.search(r"(~\s*\w+|operator\b.*|\w+)\s*$", text[:opening])
         words = text[:opening].split()
-        yield Member(
-            "method", text, (squeeze(name[1]).replace("~ ", "~"),) if name else ("",), access,
-            is_virtual="virtual" in words, is_static="static" in words,
-        )  # fmt: skip
-    else:
-        is_static = bool(re.match(r"(?:const )?static\b", text))
-        yield Member("field", text, tuple(_field_names(text)), access, is_static=is_static)
+        names = (squeeze(name[1]).replace("~ ", "~"),) if name else ("",)
+        is_virtual, is_static = "virtual" in words, "static" in words
+        return (Member("method", text, names, access, None, is_virtual, is_static),)
+    is_static = bool(re.match(r"(?:const )?static\b", text))
+    return (Member("field", text, tuple(_field_names(text)), access, is_static=is_static),)
 
 
 def _is_method(text: str) -> bool:

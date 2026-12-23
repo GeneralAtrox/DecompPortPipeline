@@ -23,9 +23,10 @@ _INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*([<\"])([^>\"]+)[>\"].*$", re
 _ASKED = re.compile(
     r"sizeof\((\w[\w:]*)\)|offsetof\((\w[\w:]*), (\w+)\)|sizeof\(\(\((\w[\w:]*)\*\)0\)->(\w+)\)"
 )
+_ENUMERATOR = re.compile(r"\(unsigned int\)\((\w[\w:]*)\)")
 _BITS = re.compile(r"(.*?)\b(\w+)?\s*(?<!:):(?!:)\s*(\d+)")
 _COPIED = re.compile(r"struct (dp_table_\d+) :")
-_SHOWN = re.compile(r"struct dp_type_\d+ \{ (\w+)\* it; \};")
+_SHOWN = re.compile(r"struct dp_type_\d+ \{ (\w[\w:]*)\* it; \};")
 _ASSERT = re.compile(r"(?:typedef char \w+\[\(|static_assert\()(.+?\)) == (\d+)[),]")
 _SLOT = re.compile(r"void (dp_slot_of_\d+)\(\) \{ dp_sink\(0, &(\w[\w:]*)::(\w+)\); \}")
 _SIZES = {"char": 1, "bool": 1, "short": 2, "wchar_t": 2, "int": 4, "long": 4, "float": 4, "enum": 4}
@@ -105,6 +106,8 @@ class _Model:
         return cls(HeaderTree(HeaderSources(()).with_changes({Path("tu.h"): text})))
 
     def answer(self, asked: str) -> int:
+        if named := _ENUMERATOR.fullmatch(asked.strip()):
+            return self._enumerator(named[1]) & 0xFFFFFFFF
         whole, _, less = asked.partition(" - ")
         if less:
             return self.answer(whole) - self.answer(less)
@@ -117,6 +120,16 @@ class _Model:
             raise CompileError(f"error C2039: '{name}' : is not a member of '{owner}'")
         return found[0] if match[2] else found[1]
 
+    def _enumerator(self, name: str) -> int:
+        owner, _, last = name.rpartition("::")
+        decl = self.tree.find_type(owner.rpartition("::")[2]) if owner else None
+        inner = [m.decl for m in self.tree.members(decl) if m.decl] if decl else []
+        values = [self.tree.enum_values(one).get(last) for one in inner if one.kind == "enum"]
+        value = next((v for v in values if v is not None), self.tree.value(last))
+        if value is None:
+            raise CompileError(f"error C2065: '{name}' : undeclared identifier")
+        return value
+
     def _find_field(self, owner: str, name: str) -> tuple[int, int] | None:
         laid = self.layout(owner)
         for one in laid.fields:
@@ -128,7 +141,7 @@ class _Model:
         return None
 
     def _class(self, name: str) -> Decl:
-        decl = self.tree.find_type(name)
+        decl = self.tree.find_type(name.rpartition("::")[2])
         if decl is None or decl.kind != "type":
             raise CompileError(f"error C2027: use of undefined type '{name}'")
         return decl

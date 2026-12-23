@@ -6,6 +6,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from core.header_declaration import ChangeRefused, declaration_text, refuse_unless_inert
 from core.header_index import HeaderTree
 from core.header_members import Member, members
 from core.header_parse import Decl, closing_brace
@@ -18,10 +19,6 @@ _PLACEHOLDER = re.compile(
     r"(?:field|pad|unk)_0x[0-9a-fA-F]+|_pad[0-9]+|reserved_[0-9]+|field_[0-9]+"
 )
 _LABELS = re.compile(r"(?:\s*(?:public|protected|private)\s*:(?!:))*\s*")
-
-
-class ChangeRefused(ValueError):
-    """A request does not fit the headers."""
 
 
 @dataclass(frozen=True)
@@ -70,9 +67,7 @@ def edit_header(request: HeaderChangeRequest, tree: HeaderTree, layout: Layout) 
     decl = tree.find_type(name)
     if decl is None or decl.kind != "type":
         raise ChangeRefused(f"no class {name} in the headers")
-    text = request.proposed_c_decl.strip().rstrip(";").strip()
-    if not text or "#" in text or text.count("{") != text.count("}"):
-        raise ChangeRefused(f"{request.proposed_c_decl!r} is not a declaration")
+    text = declaration_text(request.proposed_c_decl)
     how = {
         "add_struct_field": _add_field,
         "fix_vtable_slot": _fix_slot,
@@ -183,6 +178,7 @@ def _add_declarations(
     request: HeaderChangeRequest, tree: HeaderTree, decl: Decl, text: str, layout: Layout
 ) -> Edit:
     """Declarations before the class, for compilers whose code depends on how many there are."""
+    refuse_unless_inert(text, tree, decl)
     raw = tree.sources.texts[Path(decl.file)]
     start = decl.start + len(decl.text[decl.start :]) - len(decl.text[decl.start :].lstrip())
     return Edit(Path(decl.file), f"{raw[:start]}{text};\n{raw[start:]}")

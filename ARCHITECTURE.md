@@ -70,7 +70,8 @@ D:\DecompilePipeline\
 │   ├── header_compile.py         # A build's compiler with, without and for its .pch
 │   ├── header_snapshot.py        # Wave-immutable header tree & precompiled .pch snapshot builder
 │   ├── snapshot_model.py         # The manifest of a snapshot
-│   ├── header_escape.py          # Refuses include folders and `#include`s that lead out of a snapshot
+│   ├── header_escape.py          # Refuses include folders, mapped paths and `#include`s that lead out of a snapshot
+│   ├── c_phases.py               # What a header may ask a compiler to read: trigraphs, joined lines, comments, macros
 │   ├── lean_select.py            # Per-unit transitive struct/enum/decl slicer (<= 20 KB output)
 │   ├── lean_names.py             # Forward declarations, typedefs, constants & enums of a lean header
 │   ├── lean_emit.py              # Classes of a lean header, from vtable slots only to every member
@@ -81,12 +82,15 @@ D:\DecompilePipeline\
 │   ├── virtual_tables.py         # The exact order of a class's virtual functions, from the tables it compiles to
 │   ├── type_facts.py             # Where two compiles differ about the same classes, and what neither could show
 │   ├── header_edit.py            # One HeaderChangeRequest as a text edit, and the layout it may change
+│   ├── header_declaration.py     # Which declarations a `decl_count_window` may add
 │   ├── header_dependents.py      # Classes whose layout hangs on a changed one
+│   ├── header_overriders.py      # Classes that may override a changed slot where no compile shows it
 │   ├── header_canary.py          # Tries requests on a copy, with every build's compiler and all dependents
 │   ├── header_requests.py        # Out-of-band HeaderChangeRequest queue + <= 15s canary batch applier
 │   ├── header_mock.py            # Stand-in compiler that lays out simple classes, for the plants
 │   ├── header_mock_types.py      # Type records and virtual tables of the stand-in compiler
 │   ├── header_plants.py          # Faults that the snapshot, the proof & the canary must reject
+│   ├── recheck_plants.py         # Hidden includes, hidden overriders, declarations & enumerators to reject
 │   ├── layout_plants.py          # Layout faults for the stand-in and for a real compiler
 │   ├── sandbox.py                # Read-only SHA-256-guarded worker sandbox (TAMPER detection, output caps)
 │   ├── broker.py                 # One door to Zword, warm Ghidra slots and the RAM brake
@@ -171,6 +175,7 @@ D:\DecompilePipeline\
     ├── test_header_snapshot.py
     ├── test_broker_and_starter.py
     ├── test_prepare_cli.py
+    ├── test_phase3_recheck_plants.py
     ├── test_phase3_review_plants.py
     ├── test_doctor_permuter.py
     └── test_dual_proving_ground.py
@@ -267,9 +272,9 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 ### Stage 3: TU Layout & Wave-Frozen Lean Header Snapshot (`dp.py onboard --until headers`)
 - Solves TU boundaries, COMDAT sharing (`mark-shared-comdats`), `.rdata$r` ranges, `.bss` `COMMON` reference ordering, and `padding.txt` alignment tables.
 - Builds immutable wave `.pch` snapshots per `(build_id, compiler_profile)` in `state/snapshots/<wave_id>/`.
-- Generates per-unit projected lean headers (`lean_select.py`) verified by `lean_proof.py` (size, every field with its type, offset and access, bit fields, and the exact order of virtual functions, against the full header tree). What cannot be shown counts as a failure.
+- Generates per-unit projected lean headers (`lean_select.py`) verified by `lean_proof.py` (size, every field with its type, offset and access, bit fields, enumerator values, and the exact order of virtual functions, against the full header tree). What cannot be shown counts as a failure.
 - The command freezes the next `wave-NNN` only when the headers, flags, compilers or stage 1 inputs change, and writes `.work/onboard/headers.json`. A build whose compiler cannot run on this machine gets no PCH and is listed under `skipped`.
-- Every folder that `base_cflags` includes is frozen with `header_roots`, the compiler's own too, and is part of the wave's key. Frozen compiles read only the copies; a header that leads out of them is refused.
+- Every folder that `base_cflags` includes is frozen with `header_roots`, the compiler's own too, and is part of the wave's key. Frozen compiles read only the copies; a header or source that leads out of them is refused, however the `#include` is spelled. So are an `#include` of a macro, `#import`, `#pragma include_alias` and a `CL6_MAP` that shows an outside path.
 - `compile_against_snapshot` hashes the whole snapshot before and after the compile and raises `SnapshotError` on any difference, so that a swapped `.pch` never gives a verdict.
 
 ### Stage 4: Twin Clustering, Starter Synthesis & Unit Dossiers (`dp.py prepare`)
@@ -293,7 +298,7 @@ For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-o
 
 ### Stage 7: Wave Commit Gate & Out-of-Band Header Refresh
 - Every `N` matched units (default `25–50`), `modes/mode_a_linked.py` runs the full project splitter + linker (`dtk` + `lld-link` / `mwldeppc`) across all target versions, verifying exact `build.sha1` hashes, `0` broken item matches, `0` placeholder names, `minmax-scan`, and `clang-format`.
-- Queued `HeaderChangeRequest` items are batch-reviewed, tested on every build with all classes that depend on the changed ones (`<= 15 s` for the whole batch), and committed into a fresh wave `.pch` snapshot.
+- Queued `HeaderChangeRequest` items are batch-reviewed, tested on every build with all classes that depend on the changed ones (`<= 15 s` for the whole batch), and committed into a fresh wave `.pch` snapshot. A slot change is refused while a nested, template or twice-defined class that may override it can't be shown; a `decl_count_window` may add only forward declarations and plain `extern`s.
 
 ---
 

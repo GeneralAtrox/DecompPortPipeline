@@ -7,7 +7,7 @@ write the table. The names in it tell the class, the access and the parameters o
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 
 from core.header_index import HeaderTree
@@ -20,15 +20,19 @@ _WORD = 4
 _PROBE = "dp_table_"
 
 
-def has_overloads(tree: HeaderTree, decl: Decl) -> bool:
+def has_overloads(tree: HeaderTree, decl: Decl, new: Collection[str] = ()) -> bool:
     """Whether virtual functions of the class share their name with others. The type records don't
-    tell those apart."""
+    tell those apart. Those with a name in `new` count too: a change of a base may make them
+    virtual."""
     if decl.template or not tree.has_virtuals(decl):
         return False
     methods = [m for m in tree.members(decl) if m.kind == "method" and m.name != decl.name]
     names = [method.name for method in methods]
     inherited = {name for base in tree.bases(decl) for name in tree.virtual_names(base)}
-    return any(names.count(m.name) > 1 and (m.is_virtual or m.name in inherited) for m in methods)
+    return any(
+        names.count(m.name) > 1 and (m.is_virtual or m.name in inherited or m.name in new)
+        for m in methods
+    )
 
 
 def table_probes(names: Sequence[str]) -> str:

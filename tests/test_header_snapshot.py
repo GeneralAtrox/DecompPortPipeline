@@ -16,7 +16,6 @@ from core.header_plants import request, run_header_plants
 from core.header_requests import CANARY_LIMIT_S, apply_batch_canary, enqueue_request, list_requests
 from core.header_snapshot import (
     compile_against_snapshot,
-    create_snapshot,
     discard_snapshot,
     load_snapshot,
     verify_snapshot_intact,
@@ -27,7 +26,7 @@ from core.lean_select import MAX_LEAN_BYTES, select_lean_context
 from core.schema import ChangeEvidence, HeaderChangeRequest
 from core.stamp import hash_file, short_temp_dir
 from matching.bench_5ver import BW1, BW1_BUILDS, SOURCE
-from matching.bench_headers import BW1_HEADER_ROOTS, bw1_frozen_job, bw1_pch_source
+from matching.bench_headers import BW1_HEADER_ROOTS, bw1_frozen_job, bw1_pch_source, bw1_snapshot
 from symbols.cross_game_plants import run_plants as run_cross_game_plants
 from symbols.graph import is_placeholder
 from symbols.library_probes import SshRemoteProbe
@@ -127,7 +126,7 @@ def test_the_queue_keeps_each_request_once(work):
 def wave():
     with short_temp_dir("bw1 headers") as workspace:
         sources = [bw1_pch_source(build) for build in BW1_BUILDS]
-        yield workspace, create_snapshot(workspace, "wave-001", BW1_HEADER_ROOTS, sources), sources
+        yield workspace, bw1_snapshot(workspace, "wave-001", sources), sources
 
 
 def _state(paths):

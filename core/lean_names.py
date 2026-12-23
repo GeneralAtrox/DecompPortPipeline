@@ -206,6 +206,18 @@ class Names:
         bases = self.tree.bases(decl)
         return len(bases) > 1 or any(map(self._has_two_bases, bases))
 
+    def enumerators(self) -> list[tuple[str, Decl]]:
+        """The enumerators that the text gives, as code outside of any scope names them."""
+        found = []
+        for part in self._order:
+            if isinstance(part, Decl):
+                names = enum_names(part)
+                if not self._is_complete(part):
+                    names = [name for name in names if name in self._enums[id(part)]]
+                scope = f"{part.namespace}::" if part.namespace else ""
+                found += [(scope + name, part) for name in names]
+        return found
+
     # --- the text -----------------------------------------------------------------------------
 
     def render(self, title: str) -> str:

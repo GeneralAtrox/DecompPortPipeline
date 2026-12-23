@@ -5,6 +5,7 @@ one, every class that derives from it, and every class that holds one of those.
 """
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Iterable, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
@@ -14,8 +15,10 @@ from threading import Lock
 
 from core.header_compile import ONE_READER, HeaderCompiler
 from core.header_dependents import blamed_headers, find_dependents, missing_headers
-from core.header_edit import ChangeRefused, edit_header
+from core.header_declaration import ChangeRefused, declaration_text, refuse_unless_inert
+from core.header_edit import Edit, edit_header
 from core.header_index import HeaderTree
+from core.header_overriders import unproven_overriders
 from core.header_snapshot import (
     PchSource,
     create_snapshot,
@@ -53,6 +56,7 @@ class _Scope:
     homes: Mapping[str, Path]  # the headers of those that depend on them
     lines: str = ""  # includes those headers
     unread: frozenset[str] = frozenset()  # dependents whose headers this build can't compile
+    bodies: frozenset[tuple[str, int]] = frozenset()  # file and start of the body of each
 
     def without(self, headers: Set[Path]) -> _Scope:
         gone = {name for name, home in self.homes.items() if home in headers}
@@ -85,7 +89,7 @@ class Canary:
         self.one_at_a_time = Lock()
         # What `_learn` found out, and about which classes.
         self.names: list[str] = []
-        self.slotted: set[str] = set()
+        self.slotted: set[tuple[str, str]] = set()  # classes with new functions, and their words
         self.scopes: dict[str, _Scope] = {}
         self.layouts: dict[str, Layout] = {}
         # What was learned about headers that don't compile on their own: those that have to be
@@ -105,9 +109,10 @@ class Canary:
 
     def attempt(self, requests: Sequence[HeaderChangeRequest], wave_id: str) -> Path:
         """The new snapshot, or `Refused`. Each build is checked by its own compiler."""
-        trees, texts, layouts = self.check_alone(requests)
+        trees, texts, layouts = self._change(requests)
         names, scopes = self.names, self.scopes
-        with ThreadPoolExecutor(len(self.compilers)) as pool:
+        with ThreadPoolExecutor(len(self.compilers) + 1) as pool:
+            self._refuse_lean(trees, layouts)
             folder = self._create(wave_id, texts)
             try:
                 snapshot = load_snapshot(folder)
@@ -128,27 +133,35 @@ class Canary:
                 raise
         return folder
 
-    def check_alone(
+    def check_alone(self, requests: Sequence[HeaderChangeRequest]) -> None:
+        """Compile the changed classes on their own, without a PCH and without the classes that
+        depend on them: a quick way to `Refused`."""
+        trees, _, layouts = self._change(requests)
+        self._refuse_lean(trees, layouts)
+
+    def _refuse_lean(self, trees: Mapping[str, HeaderTree], layouts: Mapping[str, Layout]) -> None:
+        with ThreadPoolExecutor(len(self.compilers)) as pool:
+            self._refuse_any(pool.map(lambda b: self._check_lean(trees[b], layouts[b], b), trees))
+
+    def _change(
         self, requests: Sequence[HeaderChangeRequest]
     ) -> tuple[dict[str, HeaderTree], dict[Path, str], dict[str, Layout]]:
-        """Compile the changed classes on their own, without a PCH and without the classes that
-        depend on them: a quick way to `Refused`. Returns the changed headers, and the layouts
-        that have to come out."""
+        """Every build's changed headers, and the layouts that have to come out."""
         self._learn(requests)
         layouts = dict(self.layouts)
         trees, texts = self._edit(requests, layouts)
-        extra = [r.proposed_c_decl for r in requests if r.kind == "decl_count_window"]
-        with ThreadPoolExecutor(len(self.compilers)) as pool:
-            self._refuse_any(
-                pool.map(lambda b: self._check_lean(trees[b], layouts[b], extra, b), trees)
-            )
         return trees, texts, layouts
 
     def _learn(self, requests: Sequence[HeaderChangeRequest]) -> None:
         """Ask the compilers about the classes as they are. What they said for a whole batch does
         for each of its requests."""
         names = list(dict.fromkeys(request.target_type for request in requests))
-        slotted = {r.target_type for r in requests if r.kind == "fix_vtable_slot"}
+        slotted = {
+            (request.target_type, word)
+            for request in requests
+            if request.kind == "fix_vtable_slot"
+            for word in re.findall(r"\w+", request.proposed_c_decl)
+        }
         if self.layouts and set(names) <= set(self.names) and slotted <= self.slotted:
             return
         # One build goes ahead. While its compiler runs, the trees of the others are made, and
@@ -188,21 +201,23 @@ class Canary:
             self.trees[build] = tree
         return self.trees[build]
 
-    def _scope(self, build: str, names: Sequence[str], slotted: Set[str]) -> _Scope:
+    def _scope(self, build: str, names: Sequence[str], slotted: Set[tuple[str, str]]) -> _Scope:
         with self.one_at_a_time:  # it is all Python; more at once would only slow the first down
             return self._find_scope(self._tree(build), names, slotted)
 
-    def _find_scope(self, tree: HeaderTree, names: Sequence[str], slotted: Set[str]) -> _Scope:
+    def _find_scope(self, tree: HeaderTree, names: Sequence[str], slotted: Set[tuple[str, str]]) -> _Scope:
         context, asked = _project(tree, names)
         others = find_dependents(tree, names)
         described = dict.fromkeys([*asked.described, *(decl.qualified for decl in others)])
-        tables = [*asked.tables, *(d.qualified for d in others if has_overloads(tree, d))]
-        for name in slotted:
+        said = {word for _, word in slotted}
+        tables = [*asked.tables, *(d.qualified for d in others if has_overloads(tree, d, said))]
+        for name in {name for name, _ in slotted}:
             decl = tree.find_type(name)
             if decl is not None and tree.has_virtuals(decl):
                 tables.append(decl.qualified)
         asked = replace(asked, described=tuple(described), tables=tuple(dict.fromkeys(tables)))
-        return _Scope(asked, {decl.qualified: Path(decl.file) for decl in others})
+        homes = {decl.qualified: Path(decl.file) for decl in others}
+        return _Scope(asked, homes, bodies=frozenset((d.file, d.body[0]) for d in others))
 
     def _truth(self, names: Sequence[str], whole: _Scope, build: str) -> tuple[_Scope, Layout]:
         """What the snapshot's own PCH and headers say about the classes."""
@@ -253,18 +268,29 @@ class Canary:
             edit = edit_header(request, trees[home], layouts[home])
             texts[edit.path] = edit.text
             for build, layout in layouts.items():
+                self._refuse_unproven(request, edit, build)
                 is_same = layout.types.of(request.target_type) == seen
                 trees[build] = trees[build].with_changes({edit.path: edit.text})
                 layouts[build] = (edit if is_same else edit.on_other_layout()).after(layout)
         return trees, texts
 
-    def _check_lean(
-        self, tree: HeaderTree, layout: Layout, extra: Sequence[str], build: str
-    ) -> tuple[str, ...]:
+    def _refuse_unproven(self, request: HeaderChangeRequest, edit: Edit, build: str) -> None:
+        """What the compilers of this build are not asked about, but the change may reach."""
+        tree, target = self.trees[build], request.target_type
+        if edit.function:
+            names = {edit.function, edit.removed.partition("(")[0]}
+            if found := unproven_overriders(tree, target, names, self.scopes[build].bodies):
+                raise ChangeRefused(
+                    f"{build}: nothing shows the virtual tables of {', '.join(found[:4])}, which "
+                    f"may derive from {target} and mention {' or '.join(sorted(names))}"
+                )
+        elif request.kind == "decl_count_window" and (decl := tree.find_type(target)):
+            refuse_unless_inert(declaration_text(request.proposed_c_decl), tree, decl)
+
+    def _check_lean(self, tree: HeaderTree, layout: Layout, build: str) -> tuple[str, ...]:
         context, asked = _project(tree, self.names)
-        text = context.text + "".join(f"{decl.strip().rstrip(';')};\n" for decl in extra)
         known, asked = replace(layout, types=TypeFacts()), replace(asked, **_NOTHING)
-        return check_lean(text, known, self.in_time(self.compilers[build]), asked)
+        return check_lean(context.text, known, self.in_time(self.compilers[build]), asked)
 
     def _check_all(
         self, tree: HeaderTree, layout: Layout, names: Sequence[str], scope: _Scope,

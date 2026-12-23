@@ -53,6 +53,7 @@ class Snapshot(Record):
     header_tree_sha256: str
     pch: tuple[FrozenPch, ...]
     created_utc: str
+    loose_headers: tuple[str, ...] = ()  # they include what is not there, and may not appear
 
     def __post_init__(self) -> None:
         require(bool(PLAIN_NAME.fullmatch(self.wave_id)), f"wave_id {self.wave_id!r} is no plain name")
