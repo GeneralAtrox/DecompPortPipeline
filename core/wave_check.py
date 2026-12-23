@@ -27,6 +27,7 @@ from core.schema import SliceRecord
 from core.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
+from core.unit_lines import aligned
 from core.worker_expansion import expansion_refusal, left_out_before
 from core.worker_policy import STRICT, SourcePolicy, policy_refusal
 from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_object
@@ -49,6 +50,7 @@ CHECK_SPEC = "check_spec.json"
 _DETAIL_BYTES = 5600  # of all builds together, so that a worker's 6,000 characters hold it
 _LEAST_BYTES = 1000  # for one build, however many differ
 _LINE = 300
+_BASELINES = 8  # objects of one unit from before, each with other line numbers
 _LINKED = re.compile(r"(?<=0x)[0-9a-f]{5,}|(?<=_)[0-9a-f]{8,16}(?![0-9a-z])", re.IGNORECASE)
 _MEMORY = re.compile(r"(?<=\[0x)[0-9a-f]{5,}|(?<=call 0x)[0-9a-f]+", re.IGNORECASE)
 
@@ -93,7 +95,7 @@ class Build:
     policy: SourcePolicy = STRICT
     headers: tuple[Path, ...] = ()  # hashed files and folders that it may read
     baseline: bytes | None = None
-    _before: list[ObjectUnit] = field(default_factory=list, init=False, repr=False, compare=False)
+    _before: dict[bytes, ObjectUnit] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @property
     def symbol(self) -> str:
@@ -107,15 +109,21 @@ class Build:
         job = dataclasses.replace(self.job, header_stamp=stamp, sole_function=is_alone)
         return job.key(source)
 
-    def unit_before(self, folder: Path) -> ObjectUnit | None:
-        """The object of the baseline, if there is one. The first call compiles it in `folder`."""
-        if self.baseline is not None and not self._before:
+    def unit_before(self, source: bytes, folder: Path) -> ObjectUnit | None:
+        """The object of the baseline, if there is one, with the line numbers of `source`. The first
+        call for such numbers compiles it in `folder`."""
+        if self.baseline is None:
+            return None
+        text = aligned(self.baseline, source)
+        if (unit := self._before.get(text)) is None:
             try:
-                path = run_compiler(self.job, self.baseline, folder)
+                path = run_compiler(self.job, text, folder)
             except CompileError as error:
                 raise type(error)(f"the unit as it was before: {error}") from error
-            self._before.append(load_object(path, self.job.build_id))
-        return self._before[0] if self._before else None
+            if len(self._before) >= _BASELINES:
+                self._before.clear()
+            unit = self._before[text] = load_object(path, self.job.build_id)
+        return unit
 
     def goal(self) -> MatchGoal:
         return MatchGoal(self.program.target(), self.symbol, va=self.va, size=self.size)
@@ -204,12 +212,14 @@ def _one(
     try:
         key = build.key(source)
         with short_temp_dir(f"wave {key}", temp_root) as folder:
-            before = build.unit_before(folder)
+            before = build.unit_before(source, folder)
             unit = load_object(run_compiler(build.job, source, folder), build.job.build_id)
             report = verify_object_against_target(
                 build.program.target(), unit, build.symbol, va=build.va, size=build.size
             )
-            left_out = before and left_out_before(build.job, build.baseline, folder, build.headers)
+            left_out = before and left_out_before(
+                build.job, build.baseline, source, folder, build.headers
+            )
             if extra := extra_definition(unit, build.symbol, before, left_out):
                 raise CompileError(f"the source also defines {extra}")
             if report.verified:

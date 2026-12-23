@@ -19,6 +19,7 @@ from core.inline_plants import (
 )
 from core.lock_plants import CONTROLS as LOCK_CONTROLS
 from core.lock_plants import FAULTS as LOCK_FAULTS
+from core.lock_plants import LOCAL_CONTROLS, LOCAL_FAULTS
 from core.orch_types import FunctionTask
 from core.worker_policy import STRICT, SourcePolicy
 from matching import rewrites_data, rewrites_flow
@@ -104,6 +105,9 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
         for told in ("", ", from the texts"):
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_FAULTS} <= faults.keys()
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_CONTROLS} <= controls.keys()
+        for whats, checks in ((LOCAL_FAULTS, faults), (LOCAL_CONTROLS, controls)):
+            told = {f"{compiler}: a unit with {what}, where local ones are allowed" for what in whats}
+            assert told <= checks.keys()
 
 
 # --- whole units ------------------------------------------------------------------------------
@@ -206,6 +210,27 @@ def test_real_units_whose_function_is_the_first_to_use_a_static(work):
             found = compiler.refusals(unit, symbol, whole.replace(old, new), before)
             assert found.keys() == set(WINDOWS_BUILDS), (what, found)
             assert all(new.decode() in why for why in found.values()), (what, found)
+            packed = whole.replace(b"static ", b"#include <pshpack1.h>\nstatic ", 1)
+            found = compiler.refusals(unit, symbol, packed, before)
+            assert found.keys() == set(WINDOWS_BUILDS), (what, found)
+            assert all("changes more" in why and "#include <" in why for why in found.values()), (what, found)
+
+
+# `static_assert` stands behind these, and gives a type the number of its line.
+def test_real_functions_before_a_static_assert(work):
+    unit = "Black/GSLobbybox.cpp"
+    if not (BW1_ROOT / "src" / unit).is_file():
+        pytest.skip(f"{BW1_ROOT} is not on this machine")
+    known = retail_builds(BW1_ROOT, retail_binaries(BW1_ROOT))[PRIMARY].symbols
+    whole = (BW1_ROOT / "src" / unit).read_bytes()
+    text = whole.decode("utf-8", "surrogateescape")
+    with UnitCompiler(BW1_ROOT, freeze_headers(work, BW1_ROOT, "tu-lines")) as compiler:
+        for name in ("PlayerUTM", "ControlCallback", "CancelButtonClick"):
+            symbol, = (one for one in known if one.startswith(f"?{name}@GSLobbyBox@@"))
+            before = stubbed(text, symbol).encode("utf-8", "surrogateescape")
+            assert before.count(b"\n") < whole.count(b"\n") and b"static_assert" in before, name
+            assert compiler.refusals(unit, symbol, whole, before) == {}, name
+            assert compiler.refusals(unit, symbol, before, whole) == {}, name  # and a shorter one
 
 
 def test_the_policy_for_helpers_has_its_own_stamp():

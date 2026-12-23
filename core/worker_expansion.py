@@ -20,6 +20,7 @@ from core.header_escape import include_folders, shown_folders
 from core.header_opened import marked_path, preprocessed
 from core.object_audit import extra_definition
 from core.source_definitions import own_definition
+from core.unit_lines import aligned
 from core.unit_lock import Parts, changed_unit, was_left_out
 from core.windows_names import names_stream, usual_path
 from core.worker_policy import STRICT, SourcePolicy, expanded_refusal
@@ -126,13 +127,14 @@ _BASELINES = 32
 _baselines: dict[tuple[str, tuple[Path, ...]], Parts] = {}  # what each became, only in memory
 
 
-def _expanded(job, source: bytes, folder: Path, places: _Places) -> Parts:
-    """The source as its compiler expands it. `CompileError` if that can't be told."""
+def _expanded(job, source: bytes, folder: Path, places: _Places, plain: bytes = b"") -> Parts:
+    """The source as its compiler expands it. `CompileError` if that can't be told. `plain` is the
+    source without the `#line` of `aligned`, for which CodeWarrior would list it as a header."""
     name = Path(job.toolchain.command[-1]).name.lower()
     is_mwcc = name == "mwcceppc.exe"
     written, error = preprocessed(job, source, folder, _OPTIONS[name])
     if is_mwcc and not error:
-        listed, error = preprocessed(job, source, folder, "-M")
+        listed, error = preprocessed(job, plain or source, folder, "-M")
         _check_reads(listed, places)
     found = _parts_of_mwcc(written, job.source_name) if is_mwcc else _parts_of_cl(written, places)
     shown = str(folder).encode()  # in what `__FILE__` becomes, and another one for every compile
@@ -149,11 +151,13 @@ def _with_any_folder(text: bytes, spelled: Sequence[bytes]) -> bytes:
     return text
 
 
-def _baseline(job, source: bytes, folder: Path, places: _Places) -> Parts:
-    """The same for what a unit was before. Every try at its functions asks for that again."""
-    key = job.key(source), tuple(sorted(places.roots))
+def _baseline(job, before: bytes, source: bytes, folder: Path, places: _Places) -> Parts:
+    """The same for what a unit was before, with the line numbers that it has in `source`. Every try
+    at its functions asks for that again."""
+    text = aligned(before, source)
+    key = job.key(text), tuple(sorted(places.roots))
     if (parts := _baselines.get(key)) is None:
-        parts = _expanded(job, source, folder, places)
+        parts = _expanded(job, text, folder, places, before)
         while len(_baselines) >= _BASELINES:
             _baselines.pop(next(iter(_baselines), None), None)
         _baselines[key] = parts
@@ -161,13 +165,14 @@ def _baseline(job, source: bytes, folder: Path, places: _Places) -> Parts:
 
 
 def left_out_before(
-    job, baseline_source: bytes, folder: Path, headers: Sequence[Path] = ()
+    job, baseline_source: bytes, source: bytes, folder: Path, headers: Sequence[Path] = ()
 ) -> Callable[[SymbolDef], bool]:
-    """What `was_left_out` tells of a unit. Its compiler is only asked once that matters."""
+    """What `was_left_out` tells of a unit. Its compiler is only asked once that matters. Whether
+    the source has a new overload of such a `static` is told by `expansion_refusal`."""
 
     def before() -> Parts:
         try:
-            return _baseline(job, baseline_source, folder, _Places(job, folder, headers))
+            return _baseline(job, baseline_source, source, folder, _Places(job, folder, headers))
         except UnsealedRead as failure:
             raise CompileError(str(failure)) from failure
 
@@ -184,8 +189,9 @@ def expansion_refusal(
     hashed beside those that the flags name. With its object `unit`, the source may define nothing
     in it but `symbol`.
 
-    `baseline_source` is a whole unit from before `symbol` was filled in, and `baseline_unit` its
-    object. Only what differs from them is judged, and all else that they declare has to stay."""
+    `baseline_source` is a whole unit from before `symbol` was filled in, and `baseline_unit` the
+    object of that, compiled as `aligned` with the source. Only what differs from them is judged,
+    and all else that they declare has to stay."""
     name = Path(job.toolchain.command[-1]).name.lower()
     if name not in _OPTIONS:
         return f"{name} cannot show what the macros become"
@@ -195,7 +201,7 @@ def expansion_refusal(
     before: Parts | None = None
     try:
         if baseline_source is not None:  # first, as it is written where the source then stands
-            before = _baseline(job, baseline_source, folder, places)
+            before = _baseline(job, baseline_source, source, folder, places)
         parts = _expanded(job, source, folder, places)
     except CompilerUnavailable:
         raise  # that says nothing of the source
@@ -213,7 +219,7 @@ def expansion_refusal(
         return f"its macros become {why}"
     if unit is None:
         return None
-    left_out = None if before is None else was_left_out(lambda: before)
+    left_out = None if before is None else was_left_out(lambda: before, parts, symbol)
     extra = baseline_unit and extra_definition(unit, symbol, baseline_unit, left_out)
     extra = extra or own_definition(
         unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline,

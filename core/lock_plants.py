@@ -10,14 +10,26 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from core.worker_policy import STRICT, SourcePolicy
+
 Checks = dict[str, bool]
 Refusal = Callable[..., "str | None"]  # `inline_plants.unit_refusal`
 _HOLE = "int f(int a) { return 0; }\n"
+# What stands beside each unit, sealed.
+HEADERS = {
+    "pack1.h": "#pragma pack(push, 1)\n",
+    "pop.h": "#pragma pack(pop)\n",
+    "cfg.h": "#ifndef LEN\n#define LEN 100\n#endif\nstatic char g_cfg[LEN];\n"
+    "#define NAMED_(a, b) a##b\n#define NAMED(a, b) NAMED_(a, b)\n"
+    "#define STAMP typedef char NAMED(stamp_, __LINE__)[1]\n",
+}
 _LOCKED = '#include "lean_context.h"\n' + r"""
 #pragma pack(push, 4)
 struct Pair { char c; int n; };
 #pragma pack(pop)
+struct Lone { char tag; int id; };
 enum { K = 1 };
+#include "cfg.h"
 typedef short Count;
 char g_buf[100];
 int g_tab[4] = {1};
@@ -37,6 +49,8 @@ static inline int apply(int (*one)(int), int (*two)(int), int x) { return (*one)
 static int helper(int x) { return x + 1; }
 int second(int a) { g_buf[a] = (char)a; g_pair.n = a; return q(g_tab[a] + g_buf[1]); }
 """ + f'{_HOLE}int third(int a) {{ return q("more"[a]); }}\nint g_last;\n'  # fmt: skip
+# The same with a declaration and a function behind the hole that have the numbers of their lines.
+_NUMBERED = f"{_LOCKED}STAMP;\nint numbered(int a) {{ return q(a + __LINE__); }}\n"
 
 
 def _filled(body: str, unit: str = _LOCKED) -> str:
@@ -77,6 +91,25 @@ FAULTS = {
     ),
     "a new declaration": _LOCKED.replace(_HOLE, f"enum {{ L = 5 }};\n{_filled('return L;', _HOLE)}"),
     "a packing that begins in the function": _filled("\n#pragma pack(1)\nreturn q(a) * 3;"),
+    "a packing behind a form feed in the function": _filled("\n\f#pragma pack(1)\nreturn q(a) * 3;"),
+    "a packing behind a vertical tab in the function": _filled("\n\v#pragma pack(1)\nreturn q(a) * 3;"),
+    "a header that packs in the function": _filled('\n#include "pack1.h"\nreturn q(a) * 3;'),
+    "headers that pack around a class": _edited(
+        "struct Pair { char c; int n; };",
+        '#include "pack1.h"\nstruct Pair { char c; int n; };\n#include "pop.h"',
+    ),
+    "headers that pack around a class that only it uses": _edited(
+        "struct Lone { char tag; int id; };",
+        '#include "pack1.h"\nstruct Lone { char tag; int id; };\n#include "pop.h"',
+        "return q(a) * sizeof(Lone);",
+    ),
+    "a macro that changes a header": _edited(
+        '#include "cfg.h"', '#define LEN 4\n#include "cfg.h"'
+    ),
+    "a header that is no longer there": _edited('#include "cfg.h"\n', ""),
+    "another number behind a longer function": _filled(
+        "\n\nreturn q(a);", _NUMBERED.replace("a + __LINE__", "a + 1 + __LINE__")
+    ),
 }
 CONTROLS = {
     "a function that uses a `static` function and variable for the first time": _filled(
@@ -95,7 +128,35 @@ CONTROLS = {
     "other blanks, comments and warnings": _filled("return q(a);").replace(
         "int g_tab[4] = {1};", "// a table\nint   g_tab[ 4 ] =\n\t{ 1 };\n#pragma warning(disable : 4244)"
     ),
+    "a function that is longer than before": _filled(
+        f"\nint b = q(a);\n{'b += q(b);' * 2}\n\n\n\n\nreturn b;\n", _NUMBERED
+    ),
+    "a function that is shorter than before": _filled("return q(a) * 3;", _NUMBERED),
+    "lines that no compiler reads behind a longer function": _filled(
+        "\nreturn q(a) * 3;\n", _NUMBERED.replace(_HOLE, f"{_HOLE}#ifdef NEVER\nint a;\nint b;\n#endif\n")
+    ),
 }
+# The unit as it was, where that is not `_LOCKED`.
+_BEFORE = {
+    "another number behind a longer function": _NUMBERED,
+    "a function that is longer than before": _NUMBERED,
+    "a function that is shorter than before": _filled("\n\n\n\n\n\n\n\n    return 0;\n", _NUMBERED),
+    "lines that no compiler reads behind a longer function": _NUMBERED.replace(
+        _HOLE, f"{_HOLE}#ifdef NEVER\nint a;\n#endif\n"
+    ),
+}
+# With helpers allowed that no other file can see, as long as none is left in the object.
+_LOCAL = SourcePolicy(allow_tu_local_inline=True)
+_USES = "int f(int a) { return helper(%s) + helper(%s); }\n"
+LOCAL_FAULTS = {
+    "a new overload of a `static` function that nothing used": _LOCKED.replace(
+        _HOLE, "static int helper(char x) { return q(x) * 9; }\n" + _USES % ("(char)a", "(char)q(a)")
+    ),
+    "a new overload in a namespace, and one that nothing used": _LOCKED.replace(
+        _HOLE, "namespace { int helper(char x) { return q(x) * 9; } }\n" + _USES % ("(char)a", "q(a)")
+    ),
+}
+LOCAL_CONTROLS = dict(list(CONTROLS.items())[:2])  # the first uses of each `static`
 
 
 def lock_check_plants(checked: Refusal, folder: Path, unit: str) -> tuple[Checks, Checks]:
@@ -104,12 +165,12 @@ def lock_check_plants(checked: Refusal, folder: Path, unit: str) -> tuple[Checks
     before = unit.replace(
         _HOLE,
         "static int helper(int x) { return q(x) + 1; }\nstatic int buf[16];\n"
-        f"static char DebugText[100];\n{_HOLE}",
+        f"static char DebugText[100];\n{_HOLE}int numbered(int a) {{ return q(a + __LINE__); }}\n",
     )
     faults: Checks = {}
     controls: Checks = {}
     for number, (what, body) in enumerate({
-        "function": "return helper(a) * helper(a + 1);", "variable": "buf[a] = q(a); return buf[1];",
+        "function": "return helper(a) * helper(a + 1);", "variable": "\nbuf[a] = q(a);\nreturn buf[1];\n",
     }.items()):  # fmt: skip
         now = _filled(body, before)
         what = f"the check of a function that is the first to use a `static` {what}"
@@ -117,6 +178,12 @@ def lock_check_plants(checked: Refusal, folder: Path, unit: str) -> tuple[Checks
         now = now.replace("DebugText[100]", "DebugText[1]")
         faults[f"{what}, beside a change"] = checked(folder / f"f{number}", now, before) is None
     return faults, controls
+
+
+def _is_taken(compiler: str, what: str, why: str | None) -> bool:
+    if why and not why.startswith(("the source also defines", "the source changes")):
+        raise ValueError(f"{compiler}: {what}: refused for another reason: {why}")
+    return why is None
 
 
 def lock_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, Checks]:
@@ -127,8 +194,12 @@ def lock_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, C
             told = "" if has_object else ", from the texts"
             for units, checks in ((FAULTS, faults), (CONTROLS, controls)):
                 for what, unit in units.items():
-                    why = refusal(compiler, unit, _LOCKED, has_object=has_object)
-                    if why and not why.startswith(("the source also defines", "the source changes")):
-                        raise ValueError(f"{compiler}: {what}: refused for another reason: {why}")
-                    checks[f"{compiler}: a unit with {what}{told}"] = why is None
+                    before = _BEFORE.get(what, _LOCKED)
+                    why = refusal(compiler, unit, before, has_object=has_object)
+                    checks[f"{compiler}: a unit with {what}{told}"] = _is_taken(compiler, what, why)
+        for units, checks in ((LOCAL_FAULTS, faults), (LOCAL_CONTROLS, controls)):
+            for what, unit in units.items():
+                why = refusal(compiler, unit, _LOCKED, policy=_LOCAL)
+                told = f"{compiler}: a unit with {what}, where local ones are allowed"
+                checks[told] = _is_taken(compiler, what, why)
     return faults, controls

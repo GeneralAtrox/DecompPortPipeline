@@ -13,10 +13,11 @@ from pathlib import Path
 from typing import NamedTuple
 
 from core.escape_plants import _codewarriors
-from core.lock_plants import lock_check_plants, lock_plants
+from core.lock_plants import HEADERS, lock_check_plants, lock_plants
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText
 from core.stamp import short_temp_dir
+from core.unit_lines import aligned
 from core.wave_check import CHECK_SPEC, check_builds, read_spec, spec_text
 from core.wave_fixture import run_wave, small_spec, writes
 from core.worker_expansion import expansion_refusal
@@ -250,20 +251,21 @@ UNIT_CONTROLS = {
 
 
 def unit_refusal(
-    compiler: str, unit: str, before: str = _UNIT, *, has_object: bool = True
-) -> str | None:
+    compiler: str, unit: str, before: str = _UNIT, *, has_object: bool = True,
+    policy: SourcePolicy = STRICT,
+) -> str | None:  # fmt: skip
     """Why a compiler's whole unit is refused, that was `before` until its function `f(int)` was
     filled in. Without `has_object` only the texts are compared."""
     backend = _backends()[compiler]
-    sealed = (SealedText.of("lean_context.h", _KNOWN),)
+    sealed = tuple(SealedText.of(*one) for one in {"lean_context.h": _KNOWN, **HEADERS}.items())
     names = {MSVC: "?f@@YAHH@Z", GC: "f__Fi"}
-    with short_temp_dir(f"unit {compiler} {has_object} {unit} {before}") as folder:
-        target = backend.compile_one(before.replace(_INCLUDE, _KNOWN)).slice_symbol(names[compiler])
+    with short_temp_dir(f"unit {compiler} {has_object} {policy} {unit} {before}") as folder:
+        target = backend.compile_one(_KNOWN + _HOLE).slice_symbol(names[compiler])
         job = CompileJob(backend.toolchain, backend.flags, "no headers", target, sealed_files=sealed)
-        old = load_object(run_compiler(job, before.encode(), folder), "plant")
+        old = load_object(run_compiler(job, aligned(before.encode(), unit.encode()), folder), "plant")
         new = load_object(run_compiler(job, unit.encode(), folder), "plant")
         return expansion_refusal(
-            job, unit.encode(), folder, unit=new, symbol=names[compiler],
+            job, unit.encode(), folder, policy, unit=new, symbol=names[compiler],
             baseline_source=before.encode(), baseline_unit=old if has_object else None,
         )  # fmt: skip
 

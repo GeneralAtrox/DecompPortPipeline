@@ -18,6 +18,7 @@ from core.header_compile import HeaderCompiler
 from core.header_snapshot import PchSource, frozen, load_snapshot
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
+from core.unit_lines import aligned
 from core.worker_expansion import expansion_refusal
 from formats import FormatError, ObjectUnit, load_binary, load_object
 from matching.bench_headers import bw1_frozen_job, bw1_snapshot
@@ -167,7 +168,7 @@ class UnitCompiler:
         the function `symbol`. Empty if nothing else does."""
         if source == before:  # nobody wrote anything
             return {}
-        new, old = (self.compile(unit, text).builds for text in (source, before))
+        new, old = (self.compile(unit, text).builds for text in (source, aligned(before, source)))
 
         def refusal(build: str) -> str | None:
             made, was = new[build], old[build]

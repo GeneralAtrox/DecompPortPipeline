@@ -14,11 +14,12 @@ from dataclasses import dataclass
 from itertools import chain
 from typing import NamedTuple
 
+from core.c_phases import _BLANK
 from core.symbol_scopes import Path, operator_name
 
 OWN, HEADER = "\x01", "\x02"  # stand before the text of the source and before that of a header
 _MARKS = re.compile(f"[{OWN}{HEADER}]")
-_DIRECTIVE = re.compile(r"^[ \t]*(?:#|%:)[^\n]*", re.MULTILINE)
+_DIRECTIVE = re.compile(rf"^{_BLANK}*(?:#|%:)[^\n]*", re.MULTILINE)
 _BRACKET = re.compile(r"[;{}()\[\]]")
 # `X<::N::V>` has no digraph in it, whatever C++98 says: no compiler takes it for `X[:N::V>`.
 _DIGRAPH = re.compile(r"<%|%>|<:(?!:(?![:>]))|:>")
