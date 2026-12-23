@@ -8,10 +8,11 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Collection, Mapping, Sequence
+from typing import Collection, Iterator, Mapping, Sequence
 
 from arch import get_adapter
 from core.broker import BrokerAnalysis
+from core.header_parse import closing_brace, squeeze, without_comments
 from matching.cxx_source import FunctionSource, SourceError
 from matching.starter import StarterResult, name_places, pretty_name, synthesize_starter
 
@@ -35,7 +36,10 @@ _TITLES = {
 _NOTE_ROOM = 48
 MAX_IDIOM_BYTES = 1200  # of the section on style, whatever room is left
 MAX_STYLE_BYTES = 500
+SHARED_STYLE_BYTES = 360  # of the style card where there are neighbours or hints beside it
 MAX_NEIGHBOR_BYTES = 450
+HINT_ROOM = 270  # that neighbours leave to the inline functions and macros
+MAX_HINT_BYTES = 150
 MAX_NEIGHBORS = 2
 MAX_NEIGHBORS_READ = 24
 MAX_ACCESSORS = 6
@@ -62,6 +66,7 @@ class DossierInput:
     notes: Sequence[str] = ()  # what the starter rests on
     style: Sequence[str] = ()  # how the project writes; empty for what the compiler and types say
     neighbors: Sequence[str] = ()  # matched functions near this one, see `golden_neighbors`
+    hints: Sequence[str] = ()  # inline functions and macros of the headers, the likeliest first
 
 
 @dataclass(frozen=True)
@@ -153,16 +158,76 @@ def style_card(compiler: str, types: Sequence[str]) -> list[str]:
     return lines
 
 
-_INLINE = re.compile(r"\s*((?!#)[^{};]*\w\s*\([^{};]*\)[^{};]*?)\s*\{[^{}]*\}\s*$")
+_STOP = re.compile(r"""[;{}]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
+_DIRECTIVE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.MULTILINE)
+_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+\([^)\n]*\))((?:\\\n|[^\n])*)", re.MULTILINE)
+_LABEL = re.compile(r"^(?:\s*(?:public|protected|private)\s*:(?!:))+")
+_SCOPE = re.compile(r"\b(?:class|struct|union|namespace)\b\s*(?:[A-Z][A-Z0-9_]+\s+(?=\w))?(\w*)[^()=]*$")
+_CALLED = re.compile(r"(?:(\w+)\s*::\s*)?(operator\s*(?:\(\s*\)|[^\s(]+(?:\s*\*)?)|~\s*\w+|\w+)\s*(?=\()")
+_SPECIFIERS = re.compile(r"\b(?:inline|virtual|__inline|__forceinline)\s+")
+_INITIALIZERS = re.compile(r"(\)\s*(?:const\s*)?):(?!:).*", re.DOTALL)
+
+
+@dataclass(frozen=True)
+class InlineFunction:
+    """A function that has its body in a header. `signature` names its class."""
+
+    scope: str
+    signature: str
+    body: str
+
+
+def inline_functions(code: str) -> Iterator[InlineFunction]:
+    """Every function with a body in declarations without comments, over however many lines."""
+    code = _DIRECTIVE.sub(lambda found: " " * len(found[0]), code)
+    start = at = 0
+    around: list[str] = []
+    while stop := _STOP.search(code, at):
+        at = stop.end()
+        if stop[0][0] in "\"'":
+            continue
+        head = _LABEL.sub("", code[start : stop.start()])
+        if stop[0] == "{" and (scope := _SCOPE.search(head) or re.search(r'extern\s*"C"\s*()$', head)):
+            around.append(scope[1])
+        elif stop[0] == "{":
+            close = closing_brace(code, stop.start())
+            at, name = close + 1, _CALLED.search(head)
+            if close == len(code):  # the text was cut
+                return
+            if not name or "=" in head[: name.start()] or re.search(r"\benum\b", head):
+                continue  # the values of an enum or a variable, which end with a `;`
+            scope = name[1] or next(filter(None, reversed(around)), "")
+            head = _INITIALIZERS.sub(r"\1", head)
+            if scope and not name[1]:
+                head = f"{head[: name.start(2)]}{scope}::{head[name.start(2) :]}"
+            yield InlineFunction(scope, _SPECIFIERS.sub("", squeeze(head)), squeeze(code[stop.end() : close]))
+        elif stop[0] == "}":
+            around = around[:-1]
+        start = at
+
+
+def inline_hint(one: InlineFunction) -> str:
+    """The signature and how the body begins, on one line."""
+    lead = _clip(one.signature, 100)
+    return f"{lead} {{ {_clip(one.body, MAX_HINT_BYTES - len(lead.encode()) - 5)} }}" if one.body else f"{lead} {{}}"
+
+
+def macro_hint(call: str, body: str) -> str:
+    """`call` is the macro with its parameters."""
+    return _clip(f"#define {call} {squeeze(body)}", MAX_HINT_BYTES)
 
 
 def accessors(types: Sequence[str]) -> list[str]:
-    """The signatures of the inline functions with a one-line body, which a caller should use."""
-    found = (_INLINE.match(line) for line in types)
-    return list(dict.fromkeys(match[1] for match in found if match))[:MAX_ACCESSORS]
+    """The inline functions and the macros with parameters that the lines on types hold."""
+    text = without_comments("\n".join(types))
+    found = [inline_hint(one) for one in inline_functions(text)]
+    found += [macro_hint(*macro) for macro in _MACRO.findall(text)]
+    return list(dict.fromkeys(found))[:MAX_ACCESSORS]
 
 
-def golden_neighbors(source: str, target: str, matched: Collection[str]) -> tuple[str, ...]:
+def golden_neighbors(
+    source: str, target: str, matched: Collection[str], limit: int = MAX_NEIGHBOR_BYTES
+) -> tuple[str, ...]:
     """Up to two short functions of a source file as examples for `target`. Only functions that
     are `matched` are taken; those of the same class first, then the longest that are not cut."""
     scope, found = target.rpartition("::")[0], []
@@ -173,25 +238,34 @@ def golden_neighbors(source: str, target: str, matched: Collection[str]) -> tupl
         except (SourceError, StopIteration):
             continue
         code = function.span(function.first, function.end_at)
-        if len(code.encode("utf-8")) <= MAX_NEIGHBOR_BYTES:
+        if len(code.encode("utf-8")) <= limit:
             found.append((name.rpartition("::")[0] != scope, -len(code), code))
     return tuple(code for *_, code in sorted(found)[:MAX_NEIGHBORS])
 
 
 def _idiom_lines(data: DossierInput) -> list[str]:
-    """The style card, then whole neighbours and accessors as far as there is room."""
-    lines, room = [], MAX_STYLE_BYTES
+    """The style card, then whole neighbours, inline functions and macros as far as there is room.
+    Neighbours leave some of it to the others."""
+    hints = [[line] for line in dict.fromkeys([*data.hints, *accessors(data.types)])]
+    neighbors = [["", *text.splitlines()] for text in data.neighbors[:MAX_NEIGHBORS]]
+    lines, room = [], SHARED_STYLE_BYTES if hints or neighbors else MAX_STYLE_BYTES
     for text in data.style or style_card(data.compiler, data.types):
         line = f"// {text}"
         room -= len(line.encode("utf-8")) + 1
         if room >= 0:
             lines.append(line)
     room = MAX_IDIOM_BYTES - _size(lines)
-    neighbors = [["", *text.splitlines()] for text in data.neighbors[:MAX_NEIGHBORS]]
-    for block in [*neighbors, *([f"{text};  // inline"] for text in accessors(data.types))]:
-        if _size(block) <= room:
+    title = ["", "// Inline in the headers:"]
+    kept = min(HINT_ROOM, sum(map(_size, hints[:MAX_ACCESSORS])) + _size(title)) if hints else 0
+    for block in neighbors:
+        if _size(block) <= room - kept:
             lines += block
             room -= _size(block)
+    for block in hints:
+        if _size([*title, *block]) <= room:
+            lines += [*title, *block]
+            room -= _size([*title, *block])
+            title = []
     return lines
 
 

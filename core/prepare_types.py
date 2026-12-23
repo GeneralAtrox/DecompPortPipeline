@@ -1,24 +1,137 @@
-"""The types of `dp.py prepare`: which headers to read, frozen ones first, and the lean header of a
-function's class as lines for its dossier."""
+"""What `dp.py prepare` takes from the headers: which ones to read, frozen ones first, the lean header
+of a function's class, and the inline functions and macros that its source may have used."""
 from __future__ import annotations
 
+import hashlib
 import re
+from bisect import bisect_right
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
-from typing import Sequence
 
+from arch.base import InsnView
 from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError, require
 from core.header_index import HeaderTree
+from core.header_members import KEYWORDS, type_refs
+from core.header_parse import Decl, Macro, declarator_names
 from core.header_snapshot import load_snapshot, snapshot_root, verify_snapshot_intact
 from core.header_sources import HeaderSources
+from core.idiom_index import Features
 from core.lean_select import UnitNotFound, project_classes
 from core.onboard import Workspace
 from core.onboard_headers import current_wave, header_roots
 from core.prepare_inputs import scope_of
+from matching.dossier import InlineFunction, inline_functions, inline_hint, macro_hint
+from matching.starter import codewarrior_parameters, pretty_name
 
 MAX_TYPE_LINES = 60
+MAX_HINTS = 10
+MAX_NAMES_BYTES = 200  # of one line that only names inline functions
+MAX_NAMED_TYPES = 2
+_HUB_FILES, _HUBS = 20, 3  # a type that so many headers name is used everywhere
 _ASIDE = ("//", "#i")  # comments and includes say nothing about the class
 _WAVE_ID = re.compile(r"[A-Za-z0-9][\w.-]*")
+_WORD = re.compile(r"[A-Za-z_]\w*")
+_MSVC_TYPE = re.compile(r"(?:[UVT]|W4)([A-Za-z_]\w*)@")
+_X86_PLACE = re.compile(r"\[(?!esp|ebp|rsp|rbp)[a-z]\w+(?: \+ [a-z]\w+(?:\*\d)?)?(?: \+ (0x[0-9a-f]+|\d+))?\]")
+_RISC_PLACE = re.compile(r"(?<![\w-])(0x[0-9a-f]+|\d+)\((?!r1\)|r2\)|r13\)|\$sp|\$gp)")
+# `float X, Y; /* 0x4 */`, or `/* 0x04 */ f32 X, Y;` as other projects have it
+_FIELD_AFTER = re.compile(r"([^;{}/\n]+);[ \t]*(?:/\*|//)[ \t]*0x([0-9a-fA-F]+)")
+_FIELD_BEFORE = re.compile(r"/\*[ \t]*(?:0x)?([0-9a-fA-F]+)[ \t]*\*/[ \t]*([^;{}/\n]+);")
+_USED = re.compile(r"([A-Za-z_]\w*)(?:\s*\[\s*(0x[0-9a-fA-F]+|\d+)\s*\])?")
+_COMPARISON = re.compile(r"(?<![<>=!-])(?:[<>]=?|[=!]=)(?![<>=])")
+_ALLOCATION = frozenset({"new", "delete", "new[]", "delete[]"})  # every program calls them everywhere
+
+
+@dataclass(frozen=True)
+class Evidence:
+    """What a function's name and code say of its source. `words` are the functions that it calls and
+    those that an instruction such as `fsin` stands for, `offsets` the places it reads and writes."""
+
+    features: Features = Features()
+    offsets: frozenset[int] = frozenset()
+    words: frozenset[str] = frozenset()
+    comparisons: int = 0
+
+
+def types_in(symbol: str) -> list[str]:
+    """The class of a function, and the types that its mangled name has as parameters."""
+    if symbol.startswith("?"):
+        found = _MSVC_TYPE.findall(symbol.partition("@@")[2][1:])
+    else:
+        found = _WORD.findall(" ".join(codewarrior_parameters(symbol) or ()))
+    own = scope_of(symbol).rpartition("::")[2]
+    return [name for name in dict.fromkeys([own, *found]) if name and name not in KEYWORDS]
+
+
+def evidence_of(symbol: str, callees: Sequence[str], rows: Sequence[InsnView], va: int = 0) -> Evidence:
+    """`callees` are symbols, `rows` the function's instructions, the first of which is at `va`."""
+    called = [pretty_name(name) for name in dict.fromkeys(callees)]
+    types = dict.fromkeys(name for one in (symbol, *callees) for name in types_in(one))
+    offsets, tags = set(), set()
+    for row in rows:
+        name, places = row.mnemonic, row.op_str
+        for found in (*_X86_PLACE.finditer(places), *_RISC_PLACE.finditer(places)):
+            offsets.add(int(found[1] or "0", 0))
+        jump = re.search(r"(0x[0-9a-f]+)$", places) if name[0] in "jb" and name not in ("bl", "bt") else None
+        if jump and va <= int(jump[1], 16) <= va + row.offset:
+            tags.add("loop")
+        if name == "bctr" or name == "jmp" and "*4" in places:
+            tags.add("switch")
+        if name == "bctrl" or name == "call" and _X86_PLACE.search(places):
+            tags.add("virtual-call")
+        if name.startswith(("f", "lfs", "lfd", "stfs", "stfd")):
+            tags.add("float")
+        if name.startswith("rep"):
+            tags.add("block-copy")
+    words = {name.rpartition("::")[2] for name in called}
+    words |= {row.mnemonic[1:] for row in rows if row.mnemonic in ("fsin", "fcos", "fsqrt", "fabs")}
+    return Evidence(
+        Features(tuple(types), tuple(n for n in called if n not in _ALLOCATION), tuple(sorted(tags))),
+        frozenset(offsets), frozenset(words),
+        sum(row.mnemonic.startswith(("cmp", "fcom", "fucom", "fcmp", "comis", "ucomis")) for row in rows),
+    )  # fmt: skip
+
+
+@dataclass(frozen=True)
+class _Class:
+    """`fields` have the name of each field and its offset, `held` the type by the first offset."""
+
+    decl: Decl
+    fields: dict[str, int]
+    held: tuple[tuple[int, str], ...]
+    inlines: tuple[InlineFunction, ...]
+
+    def nearness(self, body: str, seen: Evidence, shift: int = 0) -> float:
+        """How much of what the text does stands in the code: it calls the same, and touches the same
+        places, of an object that is `shift` bytes into the one that the code has."""
+        places = {self.fields[name] + 4 * int(index or "0", 0)
+                  for name, index in _USED.findall(body) if name in self.fields}  # fmt: skip
+        hits = sum(place + shift in seen.offsets for place in places)
+        return 2 * len(seen.words & set(_WORD.findall(body))) + hits * hits / max(len(places), 1)
+
+
+def _calls_of(kind: str, inlines: Sequence[InlineFunction]) -> list[str]:
+    """How the inline functions of a type are called, without its constructors and operators."""
+    calls = []
+    for one in inlines:
+        head, _, rest = one.signature.partition("(")
+        name = head.rpartition("::")[2]
+        if name.isidentifier() and name != kind:
+            calls.append(f"{name}({', '.join(declarator_names(rest.rpartition(')')[0]))})")
+    return calls
+
+
+def _names_line(kind: str, calls: Sequence[str]) -> str:
+    line = start = f"// also in {kind}: "
+    for call in dict.fromkeys(calls):
+        if len(line) + len(call) + 2 > MAX_NAMES_BYTES:
+            break
+        line += f"{call}, "
+    return line.rstrip(", ") if line != start else ""
 
 
 class Types:
@@ -27,6 +140,18 @@ class Types:
     def __init__(self, roots: Sequence[Path], defines: dict[str, str]) -> None:
         self._tree = HeaderTree(HeaderSources(roots), defines) if roots else None
         self._known: dict[str, tuple[str, ...]] = {}
+        self._classes: dict[int, _Class] = {}
+        self._inlines: dict[str, list[InlineFunction]] = {}
+
+    @cached_property
+    def header_id(self) -> str:
+        """Stands for the text of all headers, wherever they lie; empty without any."""
+        if self._tree is None:
+            return ""
+        sources, digest = self._tree.sources, hashlib.sha256()
+        for name, text in sorted((sources.relative(path), text) for path, text in sources.texts.items()):
+            digest.update(f"{name}\0{hashlib.sha256(text.encode('utf-8')).hexdigest()}\n".encode())
+        return digest.hexdigest()
 
     def of(self, name: str) -> tuple[str, ...]:
         scope = scope_of(name)
@@ -42,6 +167,121 @@ class Types:
                 lines = [*lines[:MAX_TYPE_LINES], f"… {len(lines) - MAX_TYPE_LINES} more lines"]
             self._known[scope] = tuple(lines)
         return self._known[scope]
+
+    # --- inline functions and macros ----------------------------------------------------------
+
+    def hints(self, seen: Evidence) -> tuple[str, ...]:
+        """The inline functions of the types that a function works with, and the macros, the ones that
+        its code speaks for first. The best macro stands second, and then the names of what else each
+        type has: often nothing in the code tells which of them it was."""
+        if self._tree is None:
+            return ()
+        inlines, macros, names, classes = [], [], [], list(self._classes_of(seen))
+        own = self._with_bases(next(iter(seen.features.types), ""))
+        for rank, (shift, one) in enumerate(classes):
+            near = [(-one.nearness(inline.body, seen, shift), rank, inline) for inline in one.inlines]
+            near = sorted((n for n in near if not self._is_called(n[2], seen)), key=lambda n: n[0])
+            inlines += [(value, rank, inline_hint(inline)) for value, rank, inline in near]
+            if near and one.decl not in own:  # those are in the lean header
+                calls = _calls_of(one.decl.name, [inline for *_, inline in near])
+                names.append((near[0][0], rank, _names_line(one.decl.name, calls)))
+        for macro, file in self._macros:
+            if value := self._macro_value(macro, file, seen, classes):
+                call = f"{macro.name}({', '.join(macro.params)})"
+                macros.append((-value, call, macro_hint(call, macro.body)))
+        best = [text for *_, text in sorted(inlines, key=lambda one: one[:2])]
+        shown = [text for *_, text in sorted(macros)]
+        named = [text for *_, text in sorted(names)][:MAX_NAMED_TYPES]
+        named.insert(1, _names_line("macros", [call for _, call, _ in sorted(macros)[1:]]))
+        found = [*best[:1], *shown[:1], *named, *best[1:4], *shown[1:3], *best[4:]]
+        return tuple(dict.fromkeys(filter(None, found)))[:MAX_HINTS]
+
+    @staticmethod
+    def _is_called(inline: InlineFunction, seen: Evidence) -> bool:
+        """The compiler did not inline it here, so the starter has it already."""
+        name = inline.signature.partition("(")[0].split()[-1].lstrip("*&")
+        return name in seen.features.callees
+
+    def _classes_of(self, seen: Evidence) -> Iterator[tuple[int, _Class]]:
+        """The function's class with its bases, the types of the fields it touches, each with its
+        place in the object, and the other types that its name and its callees' names have."""
+        own, *others = seen.features.types or ("",)
+        done: set[int] = set()
+        found = [(0, decl) for decl in self._with_bases(own)]
+        fields = sorted({place for _, decl in found for place in self._class(decl).held})
+        starts = [offset for offset, _ in fields]
+        for offset in sorted(seen.offsets) if fields else ():
+            place, kind = fields[max(bisect_right(starts, offset) - 1, 0)]
+            found += [(place, decl) for decl in self._with_bases(kind)]
+        found += [(0, decl) for name in others for decl in self._with_bases(name)]
+        found += [(0, decl) for decl in self._hubs if "float" in seen.features.tags]
+        for shift, decl in found:
+            if id(decl) not in done:
+                done.add(id(decl))
+                yield shift, self._class(decl)
+
+    @cached_property
+    def _hubs(self) -> list[Decl]:
+        """The types made of floats, such as vectors, that the headers name the most. A function may
+        hold one that nothing in its name or its calls tells of."""
+        files = Counter(word for words in self._tree.sources.words.values() for word in words)
+        found = []
+        for name in sorted(self._tree.types, key=lambda name: (-files[name], name)):
+            if files[name] < _HUB_FILES or len(found) == _HUBS:
+                break
+            decl = self._tree.find_type(name)
+            if decl.kind == "type" and re.match(r"[\s{]*(?:(?:union|struct)[\s{]*)*float\b", decl.inner):
+                found += [decl] if self._class(decl).inlines else []
+        return found
+
+    def _with_bases(self, name: str) -> list[Decl]:
+        decl = self._tree.find_type(name) if name else None
+        decl = decl and self._tree.class_behind(decl)
+        if decl is None or decl.kind != "type":
+            return []
+        found = [decl]
+        for one in found:
+            found += [base for base in self._tree.bases(one) if base.kind == "type" and base not in found]
+        return found
+
+    def _class(self, decl: Decl) -> _Class:
+        if id(decl) not in self._classes:
+            raw = self._tree.sources.texts[Path(decl.file)][slice(*decl.body)]
+            lines = [(text, int(at, 16)) for text, at in _FIELD_AFTER.findall(raw)]
+            lines = lines or [(text, int(at, 16)) for at, text in _FIELD_BEFORE.findall(raw)]
+            fields, held = {}, []
+            for text, offset in lines:
+                if "(" not in text and (refs := type_refs(text.strip())):
+                    held += [(offset, refs[0].name)] if refs[0].is_whole else []
+                for index, name in enumerate(declarator_names(text)):  # several are numbers, of 4 bytes
+                    fields.setdefault(name, offset + 4 * index)
+            inlines = tuple(one for one in self._inlines_in(decl.file) if one.scope == decl.name)
+            self._classes[id(decl)] = _Class(decl, fields, tuple(held), inlines)
+        return self._classes[id(decl)]
+
+    def _inlines_in(self, file: str) -> list[InlineFunction]:
+        if file not in self._inlines:
+            self._inlines[file] = list(inline_functions(self._tree.files[Path(file)].code))
+        return self._inlines[file]
+
+    @cached_property
+    def _macros(self) -> list[tuple[Macro, str]]:
+        """The macros with parameters, each once."""
+        found = {name: places[0] for name, places in self._tree.macros.items() if name[0] != "_"}
+        return [(macro, str(path)) for path, macro in found.values() if macro.params and macro.body]
+
+    @staticmethod
+    def _macro_value(macro: Macro, file: str, seen: Evidence, classes: list[tuple[int, _Class]]) -> float:
+        """0 for a macro that nothing in the code speaks for. One that only compares its parameters,
+        such as `CLAMP`, is likely where the code compares as often."""
+        words = set(_WORD.findall(macro.body))
+        if words <= {*macro.params, *KEYWORDS}:
+            asked = len(_COMPARISON.findall(macro.body))
+            return 1 + asked / 4 if 0 < asked <= seen.comparisons else 0
+        value = 3.0 * any(set(name.split("::")) <= words for name in seen.features.callees)
+        value += 3.0 * bool(words & _ALLOCATION & seen.words)
+        near = [one.nearness(macro.body, seen, shift) for shift, one in classes if one.decl.file == file]
+        return value + max(near, default=0)
 
 
 def type_roots(

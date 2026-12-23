@@ -22,6 +22,7 @@ from core.codec import require
 from core.config import load_config
 from core.filelock import FileLock, atomic_write_bytes, lock_path_for, write_json
 from core.header_compile import flag_defines
+from core.idiom_index import IdiomIndex
 from core.onboard import Workspace, ingest, open_workspace
 from core.prepare_inputs import (
     Function,
@@ -30,7 +31,7 @@ from core.prepare_inputs import (
     load_programs,
     scope_of,
 )
-from core.prepare_neighbors import Neighbors
+from core.prepare_neighbors import Neighbors, evidence, open_index
 from core.prepare_types import Types, type_roots
 from core.ram_brake import RamBrakeTimeoutError
 from core.stamp import slug
@@ -189,6 +190,12 @@ def _packet(
     return dossier.markdown, starter.source_code, analysis.notes
 
 
+def _rewrites(index: IdiomIndex | None, compiler: str, tags: tuple[str, ...]) -> list[str]:
+    """A rewrite that closed a function with such code, for whoever has a near miss."""
+    found = next(index.recipes(compiler, tags), None) if index else None
+    return [f"// {found.diff_shape}: `{found.before}` matched as `{found.after}`"] if found else []
+
+
 def _prewarm(broker: AnalysisBroker, work: list, warnings: list[str]) -> None:
     """Start Ghidra for the programs with the most functions, one for each slot."""
     counts: dict[Path, int] = {}
@@ -233,7 +240,12 @@ def prepare(
     primary_build = next(b for b in workspace.project.builds if b.id == primary)
     types = Types(roots, flag_defines(primary_build.base_cflags))
     reference = Reference.of(programs)
-    neighbors = Neighbors(workspace.root, {name: pair[1].unit for name, pair in placed.items()})
+    index = open_index(
+        workspace, types.header_id, frozen_wave, placed, programs,
+        lambda function: _verdict(ingested, function), folder,
+    )  # fmt: skip
+    units = {name: pair[1].unit for name, pair in placed.items()}
+    neighbors = Neighbors(workspace.root, units, index)
     jobs = []
     for program, function in work:
         compiler, mode_cap = _verdict(ingested, function)
@@ -242,15 +254,16 @@ def prepare(
             for p in programs
             if p.binary.build.role == "target" and function.name in p.functions
         }
-        found = by_name.get(function.name)
+        found, seen = by_name.get(function.name), evidence(program, function)
         facts = {
             "twin_class": found.klass if found else "unclustered",
             "compiler": compiler,
             "mode_cap": mode_cap,
             "source_file": function.source_file,
             "callers": [pretty_name(n) for n in program.callers.get(function.va, ())],
-            "neighbors": neighbors.of(function.name),
+            "neighbors": neighbors.of(function.name, seen.features),
             "types": types.of(function.name),  # read here: the tree is not for several threads
+            "hints": (*types.hints(seen), *_rewrites(index, compiler, seen.features.tags)),
         }
         jobs.append((program, function, facts, vas))
 
@@ -270,7 +283,7 @@ def prepare(
         if broker is not None:
             broker.close()
 
-    index = {
+    written = {
         "schema": INDEX_SCHEMA,
         "project": workspace.project.name,
         "ingest_key": ingested["key"],
@@ -279,7 +292,7 @@ def prepare(
         "functions": rows,
     }
     with FileLock(lock_path_for(folder / "prepare")):
-        write_json(folder / "index.json", index)
+        write_json(folder / "index.json", written)
     return {
         "output": str(folder),
         "wave_id": frozen_wave,
