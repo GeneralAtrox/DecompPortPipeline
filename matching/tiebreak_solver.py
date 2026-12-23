@@ -15,19 +15,19 @@ which ones they are, add those instead.
 """
 from __future__ import annotations
 
+import hashlib
 import itertools
 import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from core.schema import ChangeEvidence, HeaderChangeRequest
+from core.schema import PAD_NAME, ChangeEvidence, HeaderChangeRequest
 from matching.cxx_source import SourceError
 from matching.multi_ver import CompileError
 from matching.symbol_names import find_function
 from matching.variant_compile import Backend, MatchGoal, judge_alone
 
 CYCLE = 64
-PAD_NAME = "_dp_tiebreak_pad_"
 _PROBES_PER_RUN = 32
 
 
@@ -118,10 +118,14 @@ def _ranges(numbers: Collection[int]) -> str:
 
 
 def _request(site: PaddingSite, padding: int, lines: Sequence[str]) -> HeaderChangeRequest:
+    """What tells the user how many declarations are missing, with dummies in their place."""
+    content = f"{site.function} {site.target_type} {site.evidence} {lines}"
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
     return HeaderChangeRequest(
-        request_id=f"hcr_window_{re.sub(r'[^A-Za-z0-9]+', '_', site.unit)}_{padding}",
+        request_id=f"hcr_window_{re.sub(r'[^A-Za-z0-9]+', '_', site.unit)}_{padding}_{digest}",
         unit=site.unit, function=site.function, kind="decl_count_window",
         target_type=site.target_type, proposed_c_decl=" ".join(lines), evidence=site.evidence,
+        synthetic_pad=True,
     )  # fmt: skip
 
 

@@ -39,6 +39,14 @@ def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentP
     parser.add_argument("--project", help="the workspace's project.json")
     parser.add_argument("--unit", help="only the functions of this unit or file")
     parser.add_argument("--wave", help="compile against this frozen wave of headers")
+    parser.add_argument(
+        "--allow-asm", action="append", default=[], metavar="FUNCTION",
+        help="this function's source may have inline assembler; may be repeated",
+    )  # fmt: skip
+    parser.add_argument(
+        "--allow-tuning-pragmas", action="store_true",
+        help="sources may have CodeWarrior's pragmas such as peephole and scheduling",
+    )  # fmt: skip
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     return parser
@@ -65,8 +73,9 @@ def run_wave(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         if args.plant:
             _require_msvc()
-            return _show_plants("wave", [*_sandbox_plants(), *_matching_plants()], args.json)
-        return _wave(args.project, args.unit, args.wave, args.json)
+            rows = [*_sandbox_plants(), *_wave_plants(), *_matching_plants()]
+            return _show_plants("wave", rows, args.json)
+        return _wave(args)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"wave: {error}", file=sys.stderr)
         return _BAD_INPUT
@@ -89,13 +98,25 @@ def _row(group: str, planted: int, survived: list, controls: int, refused: list)
     }  # fmt: skip
 
 
+def _rows(found: dict) -> list[dict]:
+    return [
+        _row(name, one.planted, one.survived, one.controls, one.refused_controls)
+        for name, one in found.items()
+    ]
+
+
 def _matching_plants() -> list[dict]:
     from matching.phase4_plants import run_phase4_matching_plants
 
-    return [
-        _row(name, one.planted, one.survived, one.controls, one.refused_controls)
-        for name, one in run_phase4_matching_plants().items()
-    ]
+    return _rows(run_phase4_matching_plants())
+
+
+def _wave_plants() -> list[dict]:
+    from core.ledger_plants import run_wave_plants
+    from core.stamp import short_temp_dir
+
+    with short_temp_dir("wave plants") as folder:
+        return _rows(run_wave_plants(folder))
 
 
 def _sandbox_plants() -> list[dict]:
@@ -165,14 +186,17 @@ def _bench(batches: list[int], variants: int, as_json: bool) -> int:
                 f"verdict for {row['parity']} of {row['variants']}, {row['matches']} match"
             )
         word = {True: "PASS", False: "FAIL", None: "NO VERDICT: the host is too busy"}[passed]
-        print(f"permute --bench {word} (>= {MIN_SPEEDUP:g}x and full parity; CPU {load:.0f}%)")
+        print(
+            f"permute --bench {word} (>= {MIN_SPEEDUP:g}x and full parity; median of 3 rounds; "
+            f"CPU {load:.0f}%)"
+        )
     return _NO_VERDICT if passed is None else 0 if passed else 1
 
 
 def _fixtures(as_json: bool) -> int:
-    from matching.doctor_fixtures import NEAR_MISSES, close, close_window, table
+    from matching.doctor_fixtures import NEAR_MISSES, close, close_by_proposals, table
 
-    window, _ = close_window()
+    window, _ = close_by_proposals()
     results = [*map(close, NEAR_MISSES), window]
     wrong = [
         one.name
@@ -195,30 +219,36 @@ def _fixtures(as_json: bool) -> int:
 # --- a wave -----------------------------------------------------------------------------------
 
 
-def _wave(project: str, unit: str | None, wave_id: str | None, as_json: bool) -> int:
+def _wave(args: argparse.Namespace) -> int:
     from core.config import load_config
     from core.orch import Orchestrator
     from core.orch_types import OrchSettings
     from core.wave_project import load_wave, wave_hooks
 
     config = load_config(REPO / "config.json")
-    root, specs, warnings = load_wave(project, unit, wave_id)
+    root, specs, warnings = load_wave(
+        args.project, args.unit, args.wave, allow_asm=args.allow_asm,
+        allow_tuning=args.allow_tuning_pragmas,
+    )  # fmt: skip
     hooks = wave_hooks(specs, temp_root=config.short_tmp_root)
     orchestrator = Orchestrator(hooks, root, OrchSettings.from_config(config))
     report = orchestrator.run_wave([spec.task for spec in specs.values()])
     entries = {name: report.entries[name].to_json() for name in report.order if name in report.entries}
     matched = sum(e.outcome.startswith("MATCHED") for e in report.entries.values())
     tampered = any(e.outcome == "TAMPER" for e in report.entries.values())
-    if as_json:
+    if args.json:
         print(json.dumps({
             "functions": entries, "order": report.order, "stopped": report.stopped,
+            "reused": report.reused,
             "matched": matched, "warnings": warnings,
         }, indent=2))  # fmt: skip
     else:
         for name, entry in report.entries.items():
+            missing = f"  {entry.padding_count} declarations missing" if entry.padding_count else ""
+            again = "  from an earlier wave" if name in report.reused else ""
             print(
                 f"{entry.outcome:14} {entry.match_ratio:7.2%} {entry.output_tokens:6} tokens  "
-                f"{name}{f'  ({entry.reason})' if entry.reason else ''}"
+                f"{name}{again}{missing}{f'  ({entry.reason})' if entry.reason else ''}"
             )
         for warning in warnings:
             print(f"warning: {warning}")

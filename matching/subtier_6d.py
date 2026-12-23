@@ -5,16 +5,22 @@ proposal: the caller's own check over every build decides.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
+from core.schema import ChangeEvidence, HeaderChangeRequest
 from matching.cxx_source import SourceError
-from matching.doctor import DEADLINE_S
+from matching.doctor import DEADLINE_S, run_doctor
 from matching.doctor_evidence import Evidence
 from matching.multi_ver import CompileError
 from matching.permuter import permute_near_miss
-from matching.tiebreak_solver import BuildProbe, solve_builds, with_padding
-from matching.variant_compile import Backend, MatchGoal
+from matching.permuter_batch import DEFAULT_BATCH, BatchCompiler
+from matching.symbol_names import find_function
+from matching.tiebreak_solver import BuildProbe, PaddingSite, solve_builds
+from matching.variant_compile import Backend, MatchGoal, VariantResult
+
+_CLASS = re.compile(r"\b(?:struct|class)\s+(\w+)\s*(?::[^;{}()]*)?\{")
 
 
 @dataclass(frozen=True)
@@ -24,14 +30,44 @@ class BuildInput:
     goal: MatchGoal
 
 
+@dataclass(frozen=True)
+class Proposal:
+    """A source to check, or, with a `request`, the news that `source` matches every build once
+    `padding` more declarations stand before the function's symbols.
+
+    The padding itself is never in `source`. It proves how many declarations the headers lack, but
+    dummies in a source are no match: the real ones have to be found.
+    """
+
+    source: str
+    closed_by: str = ""
+    padding: int = 0
+    request: HeaderChangeRequest | None = None
+
+
+def doctor_round(source: str, build: BuildInput, *, arch: str, compiler: str) -> Proposal | None:
+    """One round of the doctor's rewrites: what a near miss gets before a model is asked."""
+    is_msvc = compiler.startswith("msvc")
+    try:
+        batch = BatchCompiler(build.backend, build.goal, source, DEFAULT_BATCH, is_msvc)
+        done = run_doctor(
+            source, build.goal, None, arch=arch, compiler=compiler, judge=batch,
+            first=batch.base_result, max_rounds=1,
+        )  # fmt: skip
+    except (CompileError, SourceError):
+        return None
+    return Proposal(done.source, "doctor") if done.source != source else None
+
+
 def proposals(
     source: str, builds: Sequence[BuildInput], *, arch: str, compiler: str,
-    deadline_s: float = DEADLINE_S,
-) -> Iterator[str]:  # fmt: skip
+    deadline_s: float = DEADLINE_S, unit: str = "",
+) -> Iterator[Proposal]:  # fmt: skip
     """Better sources, the cheapest first. Stop taking them once one is good in every build.
 
-    The tie-break solver runs only if the caller asks for more and the closest source differs in
-    no more than registers and order, which is what a number of declarations can change.
+    The tie-break solver runs only if the caller asks for more. It starts from the source as it was
+    given, and then from the closest variant: a search that only looks at one build may have left
+    the right source for one that is wrong in the others.
     """
     first = builds[0]
     try:
@@ -40,16 +76,36 @@ def proposals(
         )
     except (CompileError, SourceError):
         return  # a source that does not compile gives no difference to work from
-    yield done.source
-    report = done.result.report
+    yield Proposal(done.source, done.closed_by or done.stage)
+    if not compiler.startswith("msvc"):  # the tie-breaks are those of its `c2.dll`
+        return
+    close = {one.source: None for one in (done.start, done.result) if one and _is_tied(one)}
+    for text in close:
+        probes = [BuildProbe(b.build_id, 0, b.backend, b.goal, text) for b in builds]
+        try:
+            found = solve_builds(probes, _site(text, builds, unit))
+        except (CompileError, SourceError):
+            continue
+        if found.confirmed and found.padding:
+            yield Proposal(text, "decl_count_window", found.padding, found.request)
+            return
+
+
+def _is_tied(result: VariantResult) -> bool:
+    """Whether it differs in no more than registers and order, which is what a number of
+    declarations can change."""
+    report = result.report
     if report is None or report.compiled_size != report.target_size:
-        return
-    if not (report.verified or Evidence(report).same_opcodes):
-        return
-    probes = [BuildProbe(b.build_id, 0, b.backend, b.goal, done.source) for b in builds]
-    try:
-        found = solve_builds(probes)
-    except (CompileError, SourceError):
-        return
-    if found.confirmed and found.padding:
-        yield with_padding(done.source, found.padding, first.goal.symbol)
+        return False
+    return report.verified or Evidence(report).same_opcodes
+
+
+def _site(source: str, builds: Sequence[BuildInput], unit: str) -> PaddingSite:
+    """Where the missing declarations belong: before the function's class, or for a function of no
+    class before the first one that the source defines."""
+    symbol = builds[0].goal.symbol
+    scope = find_function(source, symbol).scope
+    first = _CLASS.search(source)
+    target_type = scope[-1] if scope else first[1] if first else ""
+    evidence = tuple(ChangeEvidence(b.build_id, f"{b.goal.va or 0:#x}") for b in builds)
+    return PaddingSite(unit or symbol, symbol, target_type, evidence)

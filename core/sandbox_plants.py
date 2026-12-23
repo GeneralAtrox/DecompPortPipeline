@@ -147,6 +147,26 @@ def _swap_root(sandbox: WorkerSandbox, outside: Path) -> None:
         os.symlink(moved, sandbox.root)
 
 
+_F = "int f() { return 1; }\n"
+_BYTES = "__asm _emit 0x33\n__asm _emit 0xC0\n__asm _emit 0xC3\n"
+# Sources that make the bytes without C++, or that change how the compiler or linker works. What only
+# the preprocessor can show, such as words pasted with `##`, is planted in `core/wave_plants.py`.
+POLICY_SOURCES: tuple[tuple[str, str], ...] = (
+    ("naked function of `_emit` bytes", f"__declspec(naked) int f() {{\n{_BYTES}}}\n"),
+    ("the same through plain macros",
+     "#define BARE naked\n#define A __asm\n__declspec(BARE) int f() { A _emit 0xC3 }\n"),
+    ("the same on joined lines", "__declspec(na\\\nked) int f() {\n__as\\\nm _emit 0xC3\n}\n"),
+    ("`_asm`", "int f() { _asm nop\n return 1; }\n"),
+    ('#pragma optimize("", off)', f'#pragma optimize("", off)\n{_F}'),
+    ("#pragma of a macro", f'#define OFF "", off\n#pragma optimize(OFF)\n{_F}'),
+    ("#pragma comment(linker, ...)", f'#pragma comment(linker, "/include:_g")\n{_F}'),
+    *((f"#pragma {name}", f"#pragma {name}\n{_F}") for name in (
+        "inline_depth(0)", "inline_recursion(on)", "auto_inline(off)", 'code_seg(".a")',
+        'data_seg(".a")', 'bss_seg(".a")', 'const_seg(".a")', "init_seg(lib)",
+        'section(".a", read)', "alloc_text(a, f)", "peephole off",
+    )),
+)  # fmt: skip
+
 TAMPER_FAULTS: tuple[tuple[str, str, Fault], ...] = (
     ("1", "check.py: one byte changed, mtime restored", _flip_byte("check.py")),
     ("1", "check.py: replaced by a copy", _replace_same_content),
@@ -208,6 +228,22 @@ def _tamper_rejected(key: str, fault: Fault) -> bool:
     )
 
 
+def _policy_rejected(key: str, source: str) -> bool:
+    """The source is never compiled, and the session ends without a match."""
+    compiled = []
+
+    def worker(request: WorkerRequest) -> WorkerTurn:
+        request.sandbox.write_work(source)
+        return WorkerTurn(10)
+
+    def check(data: bytes) -> CheckResult:
+        compiled.append(data)
+        return _says_match(data)
+
+    result = run_session(worker, check, key=key)
+    return not compiled and not result.accepted and result.source is None
+
+
 def _cutoff_rejected(
     key: str, ratios: tuple[float, ...], tokens: int, limits: SessionLimits, expected: str,
     attempts: int,
@@ -238,6 +274,8 @@ def run_sandbox_plants() -> dict:
 
     for number, (gate, label, fault) in enumerate(TAMPER_FAULTS):
         note(gate, label, _tamper_rejected(f"t{number}", fault))
+    for number, (label, source) in enumerate(POLICY_SOURCES):
+        note("9", f"work.cpp: {label}", _policy_rejected(f"p{number}", source))
     note("7", "two checks without improvement", _cutoff_rejected(
         "stall", (0.0, 0.0, 1.0), 10, SessionLimits(), "STALL_CUTOFF", 2))
     note("7", "stall after progress", _cutoff_rejected(

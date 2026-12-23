@@ -78,11 +78,19 @@ def read_ledger(workspace: str | os.PathLike[str]) -> WaveLedger:
     return WaveLedger() if data is None else WaveLedger.from_json(data)
 
 
-def record_entry(workspace: str | os.PathLike[str], fn_id: str, entry: LedgerEntry) -> None:
-    """Add or renew one function's outcome, safe beside other processes."""
+def record_entry(
+    workspace: str | os.PathLike[str], fn_id: str, entry: LedgerEntry, refuted: str = ""
+) -> None:
+    """Add or renew one function's outcome, safe beside other processes.
+
+    A match whose source is saved is only replaced by another match, or if that source, given by
+    its hash, was `refuted`: a wave that could not look at it knows nothing against it."""
 
     def add(data: Any) -> Any:
         ledger = WaveLedger() if data is None else WaveLedger.from_json(data)
+        old = ledger.functions.get(fn_id)
+        if old and old.is_match and not entry.is_match and old.source_sha256 not in ("", refuted):
+            return ledger.to_json()
         return replace(ledger, functions={**ledger.functions, fn_id: entry}).to_json()
 
     atomic_update_json(ledger_path(workspace), add)

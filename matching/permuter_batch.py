@@ -10,6 +10,10 @@ Three things keep a batch honest:
 - A variant that matches is compiled again, alone and under its real name. Only that verdict counts.
 - A variant that differs in no more than MSVC's order of symbols could match alone though it does
   not in a batch: `is_soft` says so, and `recheck` compiles those as files of their own.
+
+There is never more than one compiler at work: the backend sees to that. While it compiles one
+batch, though, the batch before it is read and compared and the one after it is parsed, so that
+neither side waits for the other.
 """
 from __future__ import annotations
 
@@ -17,6 +21,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from arch import ArchError
@@ -128,6 +133,16 @@ def symbol_of(unit: ObjectUnit, name: str) -> str:
     return found.pop()
 
 
+@dataclass
+class _Wave:
+    """One batch on its way: the variants that can share a unit, and that unit being compiled."""
+
+    sources: Sequence[str]
+    placed: dict[int, TypedFunction] = field(default_factory=dict)
+    combined: CombinedUnit | None = None
+    compiled: Future[ObjectUnit] | None = None
+
+
 def is_soft(result: VariantResult) -> bool:
     """Whether only the order of symbols may keep a variant of a batch from matching."""
     report = result.report
@@ -160,6 +175,7 @@ class BatchCompiler:
         unit = self.backend.compile_one(self.base)
         self.base_result = VariantResult(self.base, "single", self.goal.verify(unit))
         self._base_slice = unit.slice_symbol(self.goal.symbol)
+        self._base_key = unit.code_key(self.goal.symbol)
         try:
             self._fn = find_function(self.base, self.function or self.goal.symbol)
             self.function = "::".join((*self._fn.scope, self._fn.name))
@@ -171,10 +187,18 @@ class BatchCompiler:
         """Results in the order of `sources`; with `stop_at_match` perhaps not of all of them."""
         found: list[VariantResult] = []
         self._first_only, self._has_match = stop_at_match, False
-        for start in range(0, len(sources), self.batch_size):
-            found += self._wave(sources[start : start + self.batch_size])
-            if stop_at_match and any(result.verified for result in found):
-                break
+        size = self.batch_size
+        batches = [sources[start : start + size] for start in range(0, len(sources), size)]
+        with ThreadPoolExecutor(2) as pool:
+            following = self._start(pool, batches[0]) if batches else None
+            for index in range(len(batches)):
+                wave = following
+                # Parsed while `wave` is compiled, and compiled while `wave` is compared.
+                if index + 1 < len(batches):
+                    following = self._start(pool, batches[index + 1])
+                found += self._finish(pool, wave)
+                if stop_at_match and any(result.verified for result in found):
+                    break
         return found
 
     def recheck(self, results: Sequence[VariantResult], limit: int = 64) -> list[VariantResult]:
@@ -186,30 +210,46 @@ class BatchCompiler:
             found += self._isolated(soft[start : start + MAX_BATCH])
         return found
 
-    def _wave(self, sources: Sequence[str]) -> list[VariantResult]:
+    def _start(self, pool: ThreadPoolExecutor, sources: Sequence[str]) -> _Wave:
+        """Parse a batch and have its unit compiled."""
+        wave = _Wave(sources)
+        if self.isolated_because is None:
+            for index, source in enumerate(sources):
+                if fn := self._same_surroundings(source):
+                    wave.placed[index] = fn
+            self._submit(pool, wave)
+        return wave
+
+    def _submit(self, pool: ThreadPoolExecutor, wave: _Wave) -> None:
+        wave.combined = wave.compiled = None
+        if not wave.placed:
+            return
+        copies = [(f"_dp_v{index:03}", fn) for index, fn in wave.placed.items()]
+        copies = [("_dp_b000", self._fn), *copies, ("_dp_b001", self._fn)]
+        try:
+            wave.combined = combine(self._fn, copies, self.is_msvc)
+        except NotBatchable:
+            return
+        wave.compiled = pool.submit(self.backend.compile_one, wave.combined.text)
+
+    def _finish(self, pool: ThreadPoolExecutor, wave: _Wave) -> list[VariantResult]:
+        sources, placed = wave.sources, wave.placed
         if self.isolated_because is not None:
             return self._isolated(sources)
-        placed: dict[int, TypedFunction] = {}
-        for index, source in enumerate(sources):
-            if fn := self._same_surroundings(source):
-                placed[index] = fn
         found: dict[int, VariantResult] = {}
         for _ in range(2):  # once more without the variants that do not compile
-            if not placed:
+            if wave.compiled is None:
                 break
-            copies = [(f"_dp_v{index:03}", fn) for index, fn in placed.items()]
-            copies = [("_dp_b000", self._fn), *copies, ("_dp_b001", self._fn)]
             try:
-                combined = combine(self._fn, copies, self.is_msvc)
-                unit = self.backend.compile_one(combined.text)
-            except NotBatchable:
-                break
+                unit = wave.compiled.result()
             except CompileError as error:
-                bad = self._broken(combined, error, placed)
+                bad = self._broken(wave.combined, error, placed)
                 if not bad:
                     break
                 found |= {i: VariantResult(sources[i], "combined", error=str(error)) for i in bad}
-                placed = {i: fn for i, fn in placed.items() if i not in bad}
+                for index in bad:
+                    del placed[index]
+                self._submit(pool, wave)
                 continue
             if not all(self._is_faithful(unit, name) for name in ("_dp_b000", "_dp_b001")):
                 self.isolated_because = "the function compiles otherwise beside copies of itself"
@@ -245,7 +285,10 @@ class BatchCompiler:
 
     def _is_faithful(self, unit: ObjectUnit, name: str) -> bool:
         try:
-            copy = unit.slice_symbol(symbol_of(unit, name))
+            symbol = symbol_of(unit, name)
+            if self._base_key is not None and unit.code_key(symbol) == self._base_key:
+                return True
+            copy = unit.slice_symbol(symbol)
             is_same = nameless(copy) == nameless(self._base_slice)
             return is_same or verify_slice(self._base_slice, copy).verified
         except (FormatError, ArchError):

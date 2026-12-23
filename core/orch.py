@@ -1,17 +1,21 @@
 """Run one wave: functions leaf first by Louvain community, the next one prefetched, admissions
-held back by the RAM brake, and every outcome written to the workspace's ledger."""
+held back by the RAM brake, and every outcome written to the workspace's ledger. What an earlier
+wave matched is taken over, not matched again."""
 from __future__ import annotations
 
 import os
 import time
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 from core.louvain import bottom_up_order
 from core.orch_loop import Match, match_function
-from core.orch_support import Prefetcher, RateLimitError, record_entry
-from core.orch_types import FunctionTask, Hooks, LedgerEntry, OrchSettings, WaveReport
+from core.orch_matched import MatchedSources, keys_of, try_again
+from core.orch_support import Prefetcher, RateLimitError, read_ledger, record_entry
+from core.orch_types import Candidate, FunctionTask, Hooks, LedgerEntry, OrchSettings, WaveReport
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
+from core.sealed_text import TamperError
 from core.verdict_memo import VerdictMemo
 
 
@@ -36,14 +40,17 @@ class Orchestrator:
         self.hooks, self.workspace = hooks, Path(workspace)
         self.settings = settings or OrchSettings()
         self.memo = memo or VerdictMemo(self.workspace / "state" / "verdicts")
+        self.sources = MatchedSources(self.workspace, self.settings.matched_dir)
         self.ram_brake = ram_brake or RamBrake(self.settings.ram_brake_pct)
         self._sleep = sleep
+        self._start: Candidate | None = None  # the current function's refuted match
 
     def run_wave(self, tasks: Sequence[FunctionTask]) -> WaveReport:
         """One function's error is its own outcome. A host that stays short of RAM or a service
         that keeps refusing ends the wave, and leaves the rest without an outcome."""
         ordered = order_tasks(tasks)
         entries: dict[str, LedgerEntry] = {}
+        reused: list[str] = []
         stopped = None
         with Prefetcher(self.hooks.prepare) as prefetch:
             for index, task in enumerate(ordered):
@@ -55,22 +62,54 @@ class Orchestrator:
                 packet = prefetch.claim(task)
                 if index + 1 < len(ordered) and self.ram_brake.is_clear():
                     prefetch.start(ordered[index + 1])
+                refuted: list[str] = []  # the hash of an earlier match that is none any more
                 try:
+                    if entry := self._reused(task, refuted):
+                        entries[task.fn_id] = replace(entry, attempts=0, output_tokens=0)
+                        reused.append(task.fn_id)
+                        record_entry(self.workspace, task.fn_id, entry)
+                        continue
                     entry = self._run(task, packet)
                 except RateLimitError:
                     stopped = "rate_limit"
                     break
+                except TamperError as error:
+                    entry = LedgerEntry("TAMPER", reason=str(error))
                 except Exception as error:  # a failing tool costs this function, not the wave
                     entry = LedgerEntry("UNMATCHED", reason=f"{type(error).__name__}: {error}")
                 entries[task.fn_id] = entry
-                record_entry(self.workspace, task.fn_id, entry)
-        return WaveReport(tuple(task.fn_id for task in ordered), entries, stopped)
+                record_entry(self.workspace, task.fn_id, entry, "".join(refuted))
+        order = tuple(task.fn_id for task in ordered)
+        return WaveReport(order, entries, stopped, tuple(reused))
+
+    def _reused(self, task: FunctionTask, refuted: list[str]) -> LedgerEntry | None:
+        """The entry of an earlier wave if its source still matches in every build."""
+        self._start = None
+        entry = read_ledger(self.workspace).functions.get(task.fn_id)
+        if entry is None or not entry.is_match or task.missing_builds:
+            return None
+        source = self.sources.load(entry)
+        if source is None:
+            refuted.append(entry.source_sha256)
+            return None
+        again = try_again(task, entry, source, self.hooks, self.memo)
+        if again.refuted:
+            refuted.append(entry.source_sha256)
+        self._start = again.start
+        return again.entry
 
     def _run(self, task: FunctionTask, packet: Callable) -> LedgerEntry:
         match: Match = match_function(
-            task, packet(), self.hooks, self.settings, workspace=self.workspace, sleep=self._sleep
-        )
-        if match.check is not None:  # only a match is remembered
-            for key, result in match.check.memo_entries:
-                self.memo.record(key, result)
-        return match.entry
+            task, packet(), self.hooks, self.settings, workspace=self.workspace,
+            sleep=self._sleep, start=self._start,
+        )  # fmt: skip
+        if match.check is None:
+            return match.entry
+        # Only a match is remembered, and its source before anything that speaks of it.
+        path, digest = self.sources.save(task.fn_id, match.source)
+        for key, result in match.check.memo_entries:
+            self.memo.record(key, result)
+        return replace(
+            match.entry, matched_source_path=path, source_sha256=digest,
+            verdict_keys=keys_of(match.check),
+        )  # fmt: skip

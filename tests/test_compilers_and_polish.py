@@ -16,7 +16,7 @@ from core.cleanroom import CleanRoomViolation
 from formats import load_binary, load_object
 from matching.bench_5ver import judge
 from matching.fast_verify import LinkedTarget, verify_object_against_target, verify_slice
-from matching.multi_ver import twin_digest
+from matching.identical_twins import twin_digest
 from tests.binary_fixtures import (
     COFF_COMDAT,
     COFF_DATA,

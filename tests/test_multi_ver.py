@@ -15,11 +15,11 @@ from core.filelock import LockTimeout
 from core.verdict_memo import VerdictMemo
 from matching import bench_5ver
 from matching.bench_5ver import BW1, BW1_BUILDS, bw1_job
+from matching.identical_twins import cluster_twins
 from matching.multi_ver import (
     CompileError,
     CompileJob,
     Toolchain,
-    cluster_twins,
     compiler_environment,
     run_compiler,
     verify_builds,

@@ -9,7 +9,9 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
+from threading import Lock
 from typing import Literal, Protocol
 
 from core.c_phases import plain_text, risky_readings
@@ -20,11 +22,12 @@ from core.cleanroom import (
     refuse_forbidden_names,
 )
 from core.schema import SliceRecord
+from core.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import hash_file, short_temp_dir
 from formats import BinaryImage, FormatError, ObjectUnit, load_object
 from matching.cxx_source import SourceError
-from matching.fast_verify import VerifyReport, verify_object_against_target
+from matching.fast_verify import TargetSides, VerifyReport, verify_object_against_target
 from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileError, Toolchain, run_compiler
 
@@ -32,7 +35,7 @@ _INCLUDE = re.compile(r"^\s*(?:#|%:)\s*(?:include\w*|import)\s*[\"<]([^\">\n]+)"
 # Pragmas of CodeWarrior and of the batches, which `c_phases` does not know. None names a file.
 _CODE_PRAGMA = re.compile(
     r"#\s*pragma\s+(?:peephole|schedule(?:d|ing)?|fp_contract|optimi[sz]ation_level|push|pop|"
-    r"opt_\w+|global_optimizer|pool_data|dont_inline|inline_\w+|auto_inline|use_lmw_stmw)\b"
+    r"opt_\w+|global_optimizer|unused|pool_data|dont_inline|inline_\w+|auto_inline|use_lmw_stmw)\b"
 )
 _LINKS = re.compile(r"[-/](?:link|Fe|LD|dll)", re.IGNORECASE)
 
@@ -72,19 +75,28 @@ class MatchGoal:
     symbol: str
     va: int | None = None
     size: int | None = None
-    _known: dict[SliceRecord, VerifyReport] = field(
+    _known: dict[tuple | SliceRecord, VerifyReport] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _sides: TargetSides = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    @cached_property
+    def _wanted(self) -> BinaryImage | LinkedTarget | SliceRecord:
+        """The target, already cut out where that does not depend on the candidate."""
+        if isinstance(self.target, ObjectUnit):
+            return self.target.slice_symbol(self.symbol)
+        return self.target
 
     def verify(self, unit: ObjectUnit, compiled_symbol: str | None = None) -> VerifyReport:
         """Compare a compiled function with the target. Many variants compile to the same code, and
-        a slice holds all that a comparison looks at, so the same slice is compared only once."""
+        the key holds all that a comparison looks at, so the same code is compared only once."""
         name = compiled_symbol or self.symbol
-        key = nameless(unit.slice_symbol(name))
+        key = unit.code_key(name) or nameless(unit.slice_symbol(name))
         if key not in self._known:
             self._known[key] = verify_object_against_target(
-                self.target, unit, name, target_symbol=self.symbol, va=self.va, size=self.size
-            )
+                self._wanted, unit, name, target_symbol=self.symbol, va=self.va, size=self.size,
+                sides=self._sides,
+            )  # fmt: skip
         return self._known[key]
 
 
@@ -109,7 +121,8 @@ class VariantResult:
 
 
 class Backend(Protocol):
-    """Something that compiles. `invocations` counts the compiler runs so far."""
+    """Something that compiles. `invocations` counts the compiler runs so far. Two threads may use
+    it, but it never runs more than one compiler at a time."""
 
     invocations: int
 
@@ -131,6 +144,8 @@ class CompilerBackend:
     timeout_s: float = 30.0
     temp_root: str | Path = DEFAULT_SHORT_ROOT
     invocations: int = 0
+    sealed_files: tuple[SealedText, ...] = ()
+    _turn: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if not {"/c", "-c"} & set(self.flags) or "{src}" not in self.flags:
@@ -150,14 +165,16 @@ class CompilerBackend:
 
     def _key(self, sources: Sequence[str]) -> str:
         support = [hash_file(path) for path in self.support_files]
+        support += [text.sha256 for text in self.sealed_files]
         return "\0".join([self.toolchain.stamp, *self.flags, *support, *sources])
 
     def compile_one(self, source: str) -> ObjectUnit:
         """One compiler run for one source, as the project itself would do it."""
         check_source(source)
-        self.invocations += 1
         with short_temp_dir(self._key([source]), self.temp_root) as folder:
-            path = run_compiler(self, source.encode("utf-8", "surrogateescape"), folder)
+            with self._turn:
+                self.invocations += 1
+                path = run_compiler(self, source.encode("utf-8", "surrogateescape"), folder)
             return load_object(path, "variant")
 
     def compile_each(self, sources: Sequence[str]) -> list[ObjectUnit | CompileError]:
@@ -177,14 +194,15 @@ class CompilerBackend:
             else:
                 flags.append("{tmp}" if flag == "{obj}" else flag.replace("{obj}", "{tmp}\\"))
         many = _Many(self, tuple(flags))
-        self.invocations += 1
         with short_temp_dir(self._key(sources), self.temp_root) as folder:
             texts = [source.encode("utf-8", "surrogateescape") for source in sources]
             for name, text in zip(names[1:], texts[1:]):
                 (folder / name).write_bytes(text)
             failure = CompileError("the compiler wrote no object for it")
             try:
-                run_compiler(many, texts[0], folder)
+                with self._turn:
+                    self.invocations += 1
+                    run_compiler(many, texts[0], folder)
             except CompileError as error:
                 failure = error
             return [self._object_of(folder, name, failure) for name in names]
@@ -206,7 +224,10 @@ class _Many:
 
     def __init__(self, backend: CompilerBackend, flags: tuple[str, ...]) -> None:
         self.flags = flags
-        for name in ("toolchain", "source_name", "env", "working_dir", "support_files", "timeout_s"):
+        for name in (
+            "toolchain", "source_name", "env", "working_dir", "support_files", "sealed_files",
+            "timeout_s",
+        ):  # fmt: skip
             setattr(self, name, getattr(backend, name))
 
 
@@ -219,11 +240,13 @@ class FunctionBackend:
 
     compile_fn: CompileFn
     invocations: int = 0
+    _turn: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def compile_one(self, source: str) -> ObjectUnit:
         check_source(source)
-        self.invocations += 1
-        return self.compile_fn(source)
+        with self._turn:
+            self.invocations += 1
+            return self.compile_fn(source)
 
     def compile_each(self, sources: Sequence[str]) -> list[ObjectUnit | CompileError]:
         found: list[ObjectUnit | CompileError] = []

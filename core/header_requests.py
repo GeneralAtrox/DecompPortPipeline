@@ -27,7 +27,7 @@ from core.header_snapshot import (
     verify_snapshot_intact,
 )
 from core.lean_select import UnitNotFound
-from core.schema import HeaderChangeRequest
+from core.schema import PAD_NAME, HeaderChangeRequest
 from matching.multi_ver import CompileError
 
 QUEUE = "header_requests.json"
@@ -126,17 +126,27 @@ def _record(workspace: str | os.PathLike[str], result: BatchResult) -> None:
 def apply_batch_canary(
     workspace: str | os.PathLike[str], snapshot_dir: str | os.PathLike[str],
     pch_sources: Sequence[PchSource], requests: Sequence[HeaderChangeRequest] | None = None, *,
-    limit_s: float = CANARY_LIMIT_S,
+    limit_s: float = CANARY_LIMIT_S, allow_synthetic: bool = False,
 ) -> BatchResult:  # fmt: skip
     """Try all queued requests, or the given ones, on the builds of `pch_sources`. The next wave's
     snapshot is made only if all of them pass. Otherwise those that fail on their own are rejected,
-    and the others stay queued. `limit_s` is for all of it together."""
+    and the others stay queued. `limit_s` is for all of it together.
+
+    Dummy padding never goes into a header: such a request stays queued for the user, who has to
+    find the declarations that it counts. `allow_synthetic` is for trials that are thrown away."""
     workspace, folder = Path(workspace), Path(snapshot_dir).absolute()
     lock = FileLock(queue_path(workspace).with_suffix(".canary.lock"))
     with lock, ThreadPoolExecutor(1) as side:
         started = time.perf_counter()
         if requests is None:
-            requests = [item.request for item in list_requests(workspace, "queued")]
+            waiting = [item.request for item in list_requests(workspace, "queued")]
+            requests = [one for one in waiting if allow_synthetic or not one.synthetic_pad]
+        if not allow_synthetic and (pads := [one for one in requests if one.synthetic_pad]):
+            count = pads[0].proposed_c_decl.count(PAD_NAME)
+            raise ValueError(
+                f"{pads[0].request_id} is dummy padding: find the {count} declarations that are "
+                f"missing before {pads[0].target_type or pads[0].function}, and ask for those"
+            )
         if not requests or not pch_sources:
             raise ValueError("no header request to try" if pch_sources else "no build to try on")
         # The compilers need not wait for this check. Without its result nothing is decided.

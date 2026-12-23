@@ -209,6 +209,24 @@ class ObjectUnit:
                 return self._slice(symbol, section, symbol.size + symbol.dropped_padding)
         return record
 
+    def code_key(self, name: str) -> tuple | None:
+        """All that the slice of a function is made of except its name, found without decoding.
+
+        None unless the function fills a COMDAT section: any other slice also depends on what
+        stands around it, which only decoding shows.
+        """
+        symbol = self.symbol(name)
+        section = self._section_by_index.get(symbol.section_index)
+        if section is None or not (section.is_comdat and section.executable) or section.bss:
+            return None
+        if symbol.offset or symbol.size != section.size:
+            return None
+        frame = (section.index, 0, section.size, "")
+        recorded = self.relocs_by_section.get(section.index, ())
+        sites = tuple(self._resolve(reloc, _Walk(*frame), 0) for reloc in recorded)
+        code, padding = section.read(0, section.size), symbol.alignment_nops
+        return self.arch, self.format_name, section.name, section.va, code, padding, sites
+
     def _slice(self, symbol: SymbolDef, section: SectionView, size: int) -> SliceRecord:
         start, end = symbol.offset, symbol.offset + size
         code = section.read(start, size)

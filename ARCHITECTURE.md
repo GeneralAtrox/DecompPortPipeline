@@ -96,6 +96,16 @@ D:\DecompilePipeline\
 │   ├── hidden_plants.py          # Includes and overriders hidden by blanks, zero bytes, pragmas & macros to reject
 │   ├── layout_plants.py          # Layout faults for the stand-in and for a real compiler
 │   ├── sandbox.py                # Read-only SHA-256-guarded worker sandbox (TAMPER detection, output caps)
+│   ├── sandbox_guard.py          # The seal's manifest, path checks and what `work.cpp` may ask for
+│   ├── sealed_text.py            # A file whose bytes and SHA-256 stay in the host, checked at every compile
+│   ├── worker_policy.py          # What a source may hold: no assembler, no pragma that makes or moves code
+│   ├── worker_expansion.py       # The same after the compiler's own preprocessor has run (`/E`)
+│   ├── object_audit.py           # Refuses an object that defines more than its one function
+│   ├── wave_project.py           # The functions of a wave and the orchestrator's hooks for them
+│   ├── wave_check.py             # What a source scores in every build; also behind the worker's `check.py`
+│   ├── wave_fixture.py           # A small linked game and a wave over it, for the plants
+│   ├── wave_plants.py            # Hostile sources, broken seals and invented definitions to reject
+│   ├── ledger_plants.py          # Lost or unproven matches, compiler gaps, dummy padding & wasted turns to reject
 │   ├── broker.py                 # One door to Zword, warm Ghidra slots and the RAM brake
 │   ├── broker_zword.py           # Zword 0.2.3 as a static parser: content-addressed store, bounded calls
 │   ├── broker_ghidra.py          # Bounded pool of warm headless Ghidra slots that cannot leak or deadlock
@@ -107,6 +117,8 @@ D:\DecompilePipeline\
 │   ├── prepare_inputs.py         # Each build's named functions, cut out of its program
 │   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
+│   ├── orch_loop.py              # The subtiers of one function: 6A, 6B, 6C, 6D
+│   ├── orch_matched.py           # Matched sources on disk, and which of them still hold
 │   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
 │
 ├── formats/
@@ -153,6 +165,8 @@ D:\DecompilePipeline\
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
 │   ├── bench_5ver.py             # Real 5-build compile + verify timing (`dp.py verify --bench-5ver`)
 │   ├── multi_ver.py              # Parallel multi-build compile_many runner & twin auto-porter
+│   ├── identical_twins.py        # Builds whose functions are the same bytes and relocations
+│   ├── subtier_6d.py             # Sources that 6D offers, or the number of declarations that are missing
 │   ├── twin_cluster.py           # Identical / compiler-variant / patch-delta twin classes
 │   ├── broker_plants.py          # Faults that the broker, dossier and RAM brake must refuse
 │   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
@@ -248,9 +262,16 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
   "target_type": "WorshipSite",
   "byte_offset": "0x114",
   "proposed_c_decl": "uint32_t field_0x114_worship_flags;",
+  "synthetic_pad": false,
   "evidence": [{"build_id": "BW1W120", "va": "0x0077A140", "insn": "mov eax, [esi+114h]"}, {"build_id": "BW1M119", "va": "0x10248810", "mac_sym": "WorshipSite::GetWorshipFlags(void)"}]
 }
 ```
+
+`synthetic_pad` is `true` for a `decl_count_window` that the tie-break solver made: its declarations are dummies (`_dp_tiebreak_pad_*`) that only show how many real ones are missing. Mode A never writes them into a header: the queue skips them, and applying one is refused with that number.
+
+### 4.4 `LedgerEntry` (`state/wave_ledger.json`)
+- `{outcome, match_ratio, closed_builds, attempts, output_tokens, reason, closed_by, matched_source_path, source_sha256, verdict_keys: {build_id: key}, padding_count}`
+- The source of every match is kept in `.work/wave/matched/<safe_id>.cpp`. The next wave takes it without a compile or a token if its SHA-256 is the ledger's and the memo holds a PASS for every target build. If only the keys changed, it is compiled once more before anything else is tried. A match is taken from the ledger only when its own source fails.
 
 ---
 
@@ -292,12 +313,18 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 ### Stage 5 & 6: `< 50 ms` Fast Verifier & 4-Subtier Matching Loop (`dp.py wave`)
 For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-only wave `.pch`):
 1. **Subtier 6A (`0` tokens, `< 1.5 s`):** Compile starter C/C++ (or sibling twin port) across all active versions in parallel via `multi_ver.py` + `fast_verify.py`. If 100%, auto-close all twin versions. If `>= 92%` byte similarity with matching CFG, jump straight to **Subtier 6D**.
-2. **Subtier 6B (`0` tokens, `1–5 s`):** Deterministic compiler pre-probes (inline-budget/pragma sweep, calling-convention flip `__stdcall` ↔ member `__thiscall`, float-contract flag check).
-3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 90%` near-miss plateau, **2 consecutive attempts without score improvement**, or a `HeaderChangeRequest`.
+2. **Subtier 6B (`0` tokens, `1–5 s`):** Deterministic compiler pre-probes (inline-budget/pragma sweep, calling-convention flip `__stdcall` ↔ member `__thiscall`, float-contract flag check). If 6A was `>= 75%`, one round of the Doctor comes before any model tokens are spent.
+3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 90%` near-miss plateau, **2 consecutive attempts that gain less than 1 point**, 5 attempts, 12,000 output tokens, or a `HeaderChangeRequest`.
 4. **Subtier 6D (`0` tokens, `5–45 s`):**
    - `matching/doctor.py` classifies the exact instruction/register/frame diff (`bool-result`, `exit-order`, `store-run`, `ftol`, `hoisted-load`, `reg-swap`, `const-fold`, `setcc`, `r_self_this`, `r_store_via_ref`, `minmax`, PPC `cror`/`fmadds`/`lwzu`/const-slab) and applies targeted AST rewrites first.
    - `matching/permuter.py` runs `compile_many` (`8–16` variants per single compiler startup) guided by the Doctor's top candidates.
-   - `matching/tiebreak_solver.py` solves multi-version compiler tie-breaks mathematically (e.g., intersecting valid `mod 64` symbol-numbering windows across all 5 `bw1-decomp` versions or cumulative-IL brace padding before x87 inlined calls).
+   - `matching/tiebreak_solver.py` solves multi-version compiler tie-breaks mathematically (e.g., intersecting valid `mod 64` symbol-numbering windows across all 5 `bw1-decomp` versions or cumulative-IL brace padding before x87 inlined calls). If only dummy declarations close the function, it is no match: the outcome is `HEADER_REQUEST` with the number that is missing.
+
+Rules for a match, in every subtier:
+- The source keeps to `core/worker_policy.py` as written and as preprocessed. `--allow-asm <function>` and `--allow-tuning-pragmas` loosen this, and such a PASS has a key of its own.
+- `lean_context.h` is written from the host's sealed bytes for each compile and checked after it; a difference is `TAMPER`. A worker is never told a path of the host's `.work`.
+- The object defines the function and nothing else that others can see (`core/object_audit.py`).
+- Every target build was compiled. If one has no compiler here, the outcome is `MODE_B_CAPPED`.
 
 ### Stage 7: Wave Commit Gate & Out-of-Band Header Refresh
 - Every `N` matched units (default `25–50`), `modes/mode_a_linked.py` runs the full project splitter + linker (`dtk` + `lld-link` / `mwldeppc`) across all target versions, verifying exact `build.sha1` hashes, `0` broken item matches, `0` placeholder names, `minmax-scan`, and `clang-format`.

@@ -223,6 +223,7 @@ def store_via_ref(fn: TypedFunction) -> Iterator[Edits]:
                 text = fn.span(*value)
                 uses = [at for at in fn.uses(name) if at >= stmt.hi]
                 yield [fn.edit(stmt.lo, stmt.hi, ""), *(fn.edit(at, at + 1, text) for at in uses)]
+    declared = {name for stmt in fn.statements() for name, *_ in fn.declared(stmt)}
     for block in fn.blocks():
         for stmt in block.kids:
             parts = assignment(fn, stmt)
@@ -235,7 +236,8 @@ def store_via_ref(fn: TypedFunction) -> Iterator[Edits]:
             yield around(fn, stmt, start, [fn.edit(*parts[0], name)])
             pointer = f"{kind}* {name} = &{place};"
             yield around(fn, stmt, pointer, [fn.edit(*parts[0], f"*{name}")])
-            yield [fn.before(fn.body.kids[0].lo, start + " "), fn.edit(*parts[0], name)]
+            if not any(fn.word(at) in declared for at in range(*parts[0])):
+                yield [fn.before(fn.body.kids[0].lo, start + " "), fn.edit(*parts[0], name)]
             if (parts[0][1] - 2 > parts[0][0]) and fn.word(parts[0][1] - 2) in (".", "->"):
                 whole = parts[0][0], parts[0][1] - 2
                 owner = fn.type_of(*whole)

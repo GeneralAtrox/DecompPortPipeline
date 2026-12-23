@@ -14,7 +14,14 @@ from core.orch_support import PREFETCH_THREAD, RateLimitError, read_ledger, with
 from core.orch_types import Candidate, FunctionTask, Hooks, OrchSettings, Prepared
 from core.ram_brake import RamBrake
 from core.sandbox import CheckResult, SandboxSession, SessionLimits, WorkerSandbox, WorkerTurn
-from core.sandbox_plants import SEALED, STARTER, TAMPER_FAULTS, run_sandbox_plants, run_session
+from core.sandbox_plants import (
+    POLICY_SOURCES,
+    SEALED,
+    STARTER,
+    TAMPER_FAULTS,
+    run_sandbox_plants,
+    run_session,
+)
 from core.schema import ChangeEvidence, FastVerifyResult, HeaderChangeRequest
 from core.stamp import short_temp_path
 from core.verdict_memo import VerdictMemo
@@ -52,7 +59,7 @@ def writing(tokens: int = 10, **turn):
 def test_no_planted_fault_survives_the_sandbox():
     result = run_sandbox_plants()
     assert result["passed"], (result["survived"], result["correct_answers_refused"])
-    assert result["planted"] == result["rejected"] == len(TAMPER_FAULTS) + 3
+    assert result["planted"] == result["rejected"] == len(TAMPER_FAULTS) + len(POLICY_SOURCES) + 3
     keys = [f"t{n}" for n in range(len(TAMPER_FAULTS))] + ["stall", "stall2", "cap", "clean"]
     left = [k for k in keys if short_temp_path(f"sandbox:plant:{os.getpid()}:{k}").exists()]
     assert not left
@@ -68,7 +75,7 @@ def test_sandbox_is_sealed_isolated_and_removed():
         assert sandbox.read_text(root / "work.cpp") == STARTER
         for good in (
             '#include "lean_context.h"\n#pragma pack(push, 4)\nint f();\n',
-            "#pragma fp_contract off\n#include <string.h>\nint f();\n",
+            "#pragma warning(disable : 4786)\n#include <string.h>\nint f();\n",
         ):
             sandbox.write_work(good)
             assert sandbox.read_submission().decode() == good
@@ -349,7 +356,9 @@ def test_settings_come_from_the_config():
     from dp import REPO
 
     settings = OrchSettings.from_config(load_config(REPO / "config.json"))
-    assert (settings.limits.max_stalls, settings.limits.output_token_cap) == (2, 40000)
+    limits = settings.limits
+    assert (limits.max_stalls, limits.output_token_cap, limits.max_attempts) == (2, 12000, 5)
+    assert limits.min_ratio_delta == 0.01 and limits == SessionLimits()
     assert settings.ram_brake_pct == 85 and settings.fast_track_ratio == 0.92
 
 

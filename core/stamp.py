@@ -32,6 +32,12 @@ def _digest(label: str, parts: Iterable[bytes]) -> str:
     return digest.hexdigest()
 
 
+def slug(text: str) -> str:
+    """A file name that is safe on any system and differs for different texts."""
+    plain = re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_")[:40] or "x"
+    return f"{plain}-{hashlib.sha1(text.encode('utf-8', 'surrogateescape')).hexdigest()[:8]}"
+
+
 def hash_file(path: str | os.PathLike[str]) -> str:
     """SHA-256 of the file's bytes."""
     with open(path, "rb") as handle:

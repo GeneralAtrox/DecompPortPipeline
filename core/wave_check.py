@@ -6,9 +6,9 @@ the orchestrator records them.
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
-import os
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -18,12 +18,16 @@ from pathlib import Path
 from arch import ArchError
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
 from core.header_snapshot import assert_intact
+from core.object_audit import extra_definition
 from core.onboard import DREAMCAST_BASE
 from core.sandbox import CheckResult
 from core.sandbox_guard import source_escape
 from core.schema import SliceRecord
+from core.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
+from core.worker_expansion import expansion_refusal
+from core.worker_policy import STRICT, SourcePolicy, policy_refusal
 from formats import BinaryImage, FormatError, load_binary, load_object
 from matching.doctor_evidence import Evidence
 from matching.fast_verify import VerifyReport, verify_object_against_target
@@ -33,6 +37,7 @@ from matching.subtier_6d import BuildInput
 from matching.variant_compile import CompilerBackend, MatchGoal, check_source
 from symbols.function_starts import flat_image
 
+CHECK_SPEC = "check_spec.json"
 _DETAIL_LINES = 40
 
 
@@ -64,16 +69,24 @@ class Build:
     """One build's compile of one function, and where that function is in its program.
 
     `job.target` is the function as cut from the program; it is what the verdict key is made of.
+    `policy` is what the source may hold.
     """
 
     job: CompileJob
     program: Program
     va: int
     size: int
+    policy: SourcePolicy = STRICT
 
     @property
     def symbol(self) -> str:
         return self.job.target.symbol_id
+
+    def key(self, source: bytes) -> str:
+        """The verdict's key: that of the job, and what the policy lets through."""
+        stamp = f"{self.job.header_stamp}{self.policy.stamp}"
+        job = dataclasses.replace(self.job, header_stamp=stamp, sole_function=True)
+        return job.key(source)
 
     def goal(self) -> MatchGoal:
         return MatchGoal(self.program.target(), self.symbol, va=self.va, size=self.size)
@@ -83,7 +96,7 @@ class Build:
         job = self.job
         backend = CompilerBackend(
             job.toolchain, job.flags, job.source_name, job.env, job.working_dir,
-            job.support_files, job.timeout_s, temp_root,
+            job.support_files, job.timeout_s, temp_root, sealed_files=job.sealed_files,
         )  # fmt: skip
         return BuildInput(job.build_id, backend, self.goal())
 
@@ -99,6 +112,8 @@ class Build:
             "working_dir": str(job.working_dir) if job.working_dir else None,
             "support_files": [str(path) for path in job.support_files],
             "timeout_s": job.timeout_s,
+            "sealed_files": {text.name: text.sha256 for text in job.sealed_files},
+            "policy": self.policy.to_json(),
             "program": str(self.program.path),
             "format": self.program.format,
             "key": self.program.key,
@@ -107,7 +122,9 @@ class Build:
         }
 
     @classmethod
-    def from_json(cls, data: dict, symbols: dict[str, tuple[int, ...]]) -> Build:
+    def from_json(cls, data: dict, symbols: dict[str, tuple[int, ...]], folder: Path) -> Build:
+        """The sealed files are those beside the spec in `folder`."""
+        sealed = data["sealed_files"].items()
         job = CompileJob(
             Toolchain(tuple(map(Path, data["binaries"]))),
             tuple(data["flags"]),
@@ -118,40 +135,51 @@ class Build:
             Path(data["working_dir"]) if data["working_dir"] else None,
             tuple(map(Path, data["support_files"])),
             data["timeout_s"],
+            tuple(SealedText(name, (folder / name).read_bytes(), sha) for name, sha in sealed),
         )
+        policy = SourcePolicy.from_json(data["policy"])
         program = Program(Path(data["program"]), data["format"], symbols, data["key"])
-        return cls(job, program, data["va"], data["size"])
+        return cls(job, program, data["va"], data["size"], policy)
 
 
-def write_spec(path: Path, builds: Sequence[Build], snapshot: Path | None = None) -> None:
-    """What `check.py` needs to run the same check."""
+def spec_text(builds: Sequence[Build], snapshot: Path | None = None) -> str:
+    """What `check.py` needs to run the same check: a sealed file of the sandbox, beside it."""
     spec = {
         "builds": [build.to_json() for build in builds],
         "symbols": [build.program.symbols for build in builds],
         "snapshot": str(snapshot) if snapshot else None,
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(spec), encoding="utf-8")
+    return json.dumps(spec)
 
 
-def read_spec(path: str | os.PathLike[str]) -> tuple[list[Build], Path | None]:
-    spec = json.loads(Path(path).read_text(encoding="utf-8"))
+def read_spec(folder: Path) -> tuple[list[Build], Path | None]:
+    spec = json.loads((folder / CHECK_SPEC).read_text(encoding="utf-8"))
     builds = [
-        Build.from_json(data, {name: tuple(vas) for name, vas in symbols.items()})
+        Build.from_json(data, {name: tuple(vas) for name, vas in symbols.items()}, folder)
         for data, symbols in zip(spec["builds"], spec["symbols"])
     ]
     return builds, Path(spec["snapshot"]) if spec["snapshot"] else None
 
 
 def _one(build: Build, source: bytes, temp_root: str) -> tuple[str, VerifyReport | None, str]:
-    """(verdict key, comparison, why there is none)."""
+    """(verdict key, comparison, why there is none). An exact match also needs an object with
+    nothing invented in it, and macros that hide nothing."""
     try:
-        key = build.job.key(source)
+        key = build.key(source)
         with short_temp_dir(f"wave {key}", temp_root) as folder:
             unit = load_object(run_compiler(build.job, source, folder), build.job.build_id)
-        report = verify_object_against_target(
-            build.program.target(), unit, build.symbol, va=build.va, size=build.size
-        )
+            report = verify_object_against_target(
+                build.program.target(), unit, build.symbol, va=build.va, size=build.size
+            )
+            if extra := extra_definition(unit, build.symbol):
+                raise CompileError(f"the source also defines {extra}")
+            if report.verified:
+                if hidden := expansion_refusal(build.job, source, folder, build.policy):
+                    raise CompileError(f"not accepted: {hidden}")
+                for text in build.job.sealed_files:
+                    text.verify(folder)
+    except TamperError:
+        raise
     except (CompileError, FormatError, ArchError, OSError) as error:
         return "", None, str(error)
     return key, report, ""
@@ -171,6 +199,9 @@ def check_builds(
         raise ValueError("no build of this function has a compiler on this machine")
     if (reason := source_escape(source)) is not None:
         raise CompileError(f"not compiled: {reason}")
+    for policy in {build.policy for build in builds}:
+        if (reason := policy_refusal(source, policy)) is not None:
+            raise CompileError(f"not compiled: {reason}")
     try:
         check_source(source.decode("utf-8", "surrogateescape"))
     except CleanRoomViolation as error:
@@ -209,10 +240,12 @@ def names_digest(symbols: dict[str, tuple[int, ...]]) -> str:
     return hashlib.sha256(json.dumps(sorted(symbols.items())).encode()).hexdigest()
 
 
-def run_check_script(spec_path: str, script_path: str) -> int:
-    """`python -B check.py`, in a sandbox: checks `work.cpp` beside it. 0 for a match."""
-    builds, snapshot = read_spec(spec_path)
-    source = (Path(script_path).resolve().parent / "work.cpp").read_bytes()
+def run_check_script(script_path: str) -> int:
+    """`python -B check.py`, in a sandbox: checks `work.cpp` with what is sealed beside it, and
+    knows no folder of the host's to write to. 0 for a match."""
+    folder = Path(script_path).resolve().parent
+    source = (folder / "work.cpp").read_bytes()
+    builds, snapshot = read_spec(folder)
     try:
         result = check_builds(builds, source, snapshot=snapshot)
     except CompileError as error:

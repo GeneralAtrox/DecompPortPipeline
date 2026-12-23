@@ -10,11 +10,12 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from core.cleanroom import MARKER, CleanRoomViolation
+from core.codec import SchemaError
 from core.header_compile import HeaderCompiler
 from core.header_declaration import ChangeRefused, declaration_text, refuse_unless_inert
 from core.header_index import HeaderTree
 from core.header_mock import mock_compiler
-from core.header_requests import apply_batch_canary
+from core.header_requests import apply_batch_canary, enqueue_request
 from core.header_sources import HeaderSources
 from core.layout_plants import LayoutProject
 from core.schema import ChangeEvidence, HeaderChangeRequest
@@ -193,8 +194,29 @@ def _request_plants(folder: Path) -> tuple[Checks, Checks]:
     )
 
     def is_minted(request: HeaderChangeRequest) -> bool:
-        result = apply_batch_canary(project.folder, project.freeze(), [project.source], [request])
+        result = apply_batch_canary(
+            project.folder, project.freeze(), [project.source], [request], allow_synthetic=True
+        )
         return result.passed
+
+    def is_taken(queued: bool) -> bool:
+        """Whether the batch of a wave would write the solver's dummies into a header."""
+        given = None if queued else [asked]
+        if queued:
+            enqueue_request(project.folder, asked)
+        try:
+            return apply_batch_canary(
+                project.folder, project.freeze(), [project.source], given
+            ).passed
+        except ValueError:
+            return False
+
+    def is_unmarked() -> bool:
+        try:
+            replace(asked, synthetic_pad=False)
+        except SchemaError:
+            return False
+        return True
 
     faults = {
         f"padding that is {name}": is_minted(
@@ -206,8 +228,11 @@ def _request_plants(folder: Path) -> tuple[Checks, Checks]:
     faults["padding under a name that the headers use"] = _is_inert(
         " ".join(padding_declarations(3)), taken
     )
+    faults["dummy padding in a header of Mode A"] = is_taken(queued=False)
+    faults["dummy padding from the queue"] = is_taken(queued=True)
+    faults["dummy padding that does not say so"] = is_unmarked()
     controls = {
-        "the solver's own request, by the whole canary": is_minted(asked),
+        "the solver's own request, in a trial": is_minted(asked),
         "padding that knows the names of the headers": _is_inert(
             " ".join(padding_declarations(3, taken)), taken
         ),

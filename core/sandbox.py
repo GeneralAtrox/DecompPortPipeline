@@ -29,6 +29,7 @@ from core.sandbox_guard import (
     source_doubt,
     source_escape,
 )
+from core.worker_policy import STRICT, SourcePolicy
 from matching.multi_ver import CompileError
 
 SUBTIER_6D = "subtier_6d"
@@ -84,11 +85,11 @@ class WorkerSandbox:
 
     def __init__(
         self, sealed: Mapping[str, str | bytes], starter: str | bytes, *, key: str,
-        root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT,
+        root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT, policy: SourcePolicy = STRICT,
     ) -> None:  # fmt: skip
         self._sealed = {name: _bytes(data) for name, data in sealed.items()}
         self.starter = _bytes(starter)
-        self._key, self._temp_root = key, root
+        self._key, self._temp_root, self._policy = key, root, policy
         self._manifest: SealManifest | None = None
         self.tamper_reason: str | None = None
 
@@ -156,7 +157,8 @@ class WorkerSandbox:
             raise self._latch(error)
 
     def read_submission(self) -> bytes:
-        """The bytes of `work.cpp` that may be compiled: the seal holds and they read no file.
+        """The bytes of `work.cpp` that may be compiled: the seal holds, they read no file and
+        keep to the policy.
         SourceRefused means that they must not be compiled."""
         self.verify_integrity()
         with open(self.root / WORK_FILE, "rb") as handle:
@@ -165,7 +167,7 @@ class WorkerSandbox:
             raise self._latch(TamperError(f"{WORK_FILE} is over {MAX_WORK_BYTES} bytes"))
         if (reason := source_escape(source)) is not None:
             raise self._latch(TamperError(f"{WORK_FILE}: {reason}"))
-        if (reason := source_doubt(source)) is not None:
+        if (reason := source_doubt(source, self._policy)) is not None:
             raise SourceRefused(f"{WORK_FILE} was not compiled, {reason}")
         return source
 
@@ -194,17 +196,23 @@ class WorkerTurn:
 
 @dataclass(frozen=True)
 class SessionLimits:
+    """A turn is a stall unless it raises the ratio by `min_ratio_delta` over what it was when the
+    stalls were last counted from zero, so that tiny gains do not buy turn after turn."""
+
     max_stalls: int = 2
-    output_token_cap: int = 40000
+    output_token_cap: int = 12000
     plateau_threshold: float = 0.90
     handoff_on_plateau: bool = True
-    max_attempts: int = 16  # a bound even for a worker that reports no tokens
+    max_attempts: int = 5  # a bound even for a worker that reports no tokens
+    min_ratio_delta: float = 0.01
 
     def __post_init__(self) -> None:
         if min(self.max_stalls, self.output_token_cap, self.max_attempts) < 1:
             raise ValueError("session limits must be at least 1")
         if not 0.0 < self.plateau_threshold <= 1.0:
             raise ValueError("plateau_threshold must be within 0..1")
+        if not 0.0 <= self.min_ratio_delta < 1.0:
+            raise ValueError("min_ratio_delta must be within 0..1")
 
 
 @dataclass(frozen=True)
@@ -284,8 +292,11 @@ class SandboxSession:
             raise TypeError("header_request is not a HeaderChangeRequest")
         return turn
 
+    def _is_progress(self, gain: float) -> bool:
+        return gain > self.limits.min_ratio_delta - 1e-9
+
     def _turns(self) -> SessionResult:
-        stalls, detail, seen = 0, "", {}
+        stalls, detail, seen, mark = 0, "", {}, self.best
         if self.baseline is not None:
             seen[hashlib.sha256(self.sandbox.starter).digest()] = self.baseline
         while self.attempts < self.limits.max_attempts:
@@ -305,8 +316,10 @@ class SandboxSession:
             self.sandbox.verify_integrity()  # again, before anything is accepted
             self.history.append(check.match_ratio)
             if check.match_ratio > self.best:
-                self.best, self.best_source, stalls = check.match_ratio, source, 0
+                self.best, self.best_source = check.match_ratio, source
                 self.best_check = check
+            if check.match_ratio > mark and self._is_progress(check.match_ratio - mark):
+                stalls, mark = 0, check.match_ratio
             else:
                 stalls += 1
             if check.verified:

@@ -20,6 +20,9 @@ from matching.permuter_batch import (
 from matching.permuter_steerer import Steerer
 from matching.variant_compile import Backend, MatchGoal, VariantResult, judge_alone
 
+# Given together, so that one batch is compiled while another is compared.
+BATCHES_AT_ONCE = 4
+
 
 @dataclass(frozen=True)
 class PermuteOutcome:
@@ -33,6 +36,7 @@ class PermuteOutcome:
     seconds: float
     isolated_because: str | None = None
     llm_tokens: int = 0
+    start: VariantResult | None = None  # of the source as it was given
 
 
 def permute_near_miss(
@@ -50,7 +54,7 @@ def permute_near_miss(
         return PermuteOutcome(
             result.verified, result.source, result, shape, stage if result.verified else "none",
             len(tried), backend.invocations - before, time.perf_counter() - started,
-            batch.isolated_because,
+            batch.isolated_because, start=batch.base_result,
         )  # fmt: skip
 
     def is_over() -> bool:
@@ -74,9 +78,12 @@ def permute_near_miss(
         streams = [steerer.candidates(one.source, one.report) for one in front]
         turns = (text for texts in itertools.zip_longest(*streams) for text in texts if text)
         fresh = (text for text in turns if text not in judged)
-        while not is_over() and (wave := list(itertools.islice(fresh, batch_size))):
+        while not is_over():
+            room = min(BATCHES_AT_ONCE * batch_size, max_variants - len(tried))
+            if not (wave := list(itertools.islice(fresh, room))):
+                break
             judged.update(wave)
-            results = batch.judge(wave)
+            results = batch.judge(wave, stop_at_match=True)
             level += results
             tried += results
             if winner := next((one for one in results if one.verified), None):
@@ -97,8 +104,10 @@ def permute_near_miss(
 
 @dataclass(frozen=True)
 class SpeedReport:
-    """`speedup` counts everything that a batch adds: the copies beside the variants, the first
-    compile of the unchanged source, and the confirmation of matches."""
+    """`speedup` counts everything that a batch adds: the copies beside the variants, second runs
+    without the variants that do not compile, and the confirmation of every match. The first
+    compile of the unchanged source is on both sides, since a search needs it either way. One batch
+    is compared while the next is compiled, as in a search; one compiler runs at a time."""
 
     variants: int
     batch_size: int
@@ -115,14 +124,29 @@ class SpeedReport:
 
 def measure_speedup(
     sources: Sequence[str], goal: MatchGoal, backend: Backend, *, base: str,
-    batch_size: int = DEFAULT_BATCH,
+    batch_size: int = DEFAULT_BATCH, rounds: int = 3,
 ) -> SpeedReport:  # fmt: skip
+    """The round with the median speedup. The verdicts must agree in every round: a variant that
+    differs in any of them counts as differing."""
+    found = [_one_round(sources, goal, backend, base, batch_size) for _ in range(rounds)]
+    middle = sorted(found, key=lambda one: one.speedup)[len(found) // 2]
+    differ = tuple(dict.fromkeys(source for one in found for source in one.disagreements))
+    return replace(middle, parity=len(sources) - len(differ), disagreements=differ)
+
+
+def _one_round(
+    sources: Sequence[str], goal: MatchGoal, backend: Backend, base: str, batch_size: int
+) -> SpeedReport:
     """Judge the same variants alone and in batches. The two take turns every few batches, so that
-    whatever else slows the machine down slows both."""
-    alone, batched, alone_s, chunk = [], [], 0.0, 4 * batch_size
+    whatever else slows the machine down slows both. Neither knows a verdict from before."""
+    goal = replace(goal)
+    alone, batched, chunk = [], [], BATCHES_AT_ONCE * batch_size
+    judge_alone(backend, replace(goal), base)  # what only the first compile pays is on neither side
     started = time.perf_counter()
+    judge_alone(backend, goal, base)
+    between = time.perf_counter()
     batch = BatchCompiler(backend, replace(goal), base, batch_size)
-    batch_s = time.perf_counter() - started
+    alone_s, batch_s = between - started, time.perf_counter() - between
     for start in range(0, len(sources), chunk):
         part = sources[start : start + chunk]
         started = time.perf_counter()

@@ -4,9 +4,7 @@ Verdicts are content-addressed: jobs with the same key share one compile, and a 
 """
 from __future__ import annotations
 
-import base64
 import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -16,25 +14,20 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cache, cached_property
 from pathlib import Path
-from typing import Callable, Iterable, Literal, Mapping, Sequence
+from typing import Callable, Literal, Mapping, Sequence
 
 import capstone
 
-from arch import ArchError, get_adapter
+from arch import ArchError
 from core.cleanroom import assert_clean_room_path
-from core.schema import RelocSite, SliceRecord
+from core.object_audit import extra_definition
+from core.schema import SliceRecord
+from core.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import compiler_identity_stamp, hash_file, short_temp_dir, verdict_key
 from core.verdict_memo import VerdictMemo
 from formats import FormatError, load_object
 from matching.fast_verify import VerifyReport, verify_slice
-from matching.linked_target import SMALL_DATA_KIND
-from matching.reloc_compare import (
-    is_compiler_made,
-    is_real_name,
-    is_writable_literal,
-    normal_kind,
-)
 
 REPO = Path(__file__).resolve().parent.parent
 COMPILERS = frozenset({"cl.exe", "icl.exe", "mwcceppc.exe"})
@@ -45,6 +38,11 @@ _COMPILER_VARIABLES = frozenset(
     {"CL", "_CL_", "INCLUDE", "EXTERNAL_INCLUDE", "LIBPATH", "MWCINCLUDES", "CL6_MAP"}
 )
 _OUTPUT_TAIL = 2000
+# The files of `core` that decide what counts as a match.
+_JUDGES = (
+    "schema", "c_phases", "object_audit", "sealed_text", "wave_check", "worker_expansion",
+    "worker_policy",
+)  # fmt: skip
 
 
 class CompileError(RuntimeError):
@@ -100,6 +98,7 @@ class CompileJob:
     In `flags`, `{src}`, `{obj}` and `{tmp}` stand for the source, the object and the temp folder.
     Every output has to go to `{tmp}`. `header_stamp` covers the PCH and all headers the compiler
     reads. `support_files` are copied into the temp folder first, such as the PDB beside a PCH.
+    `sealed_files` are written there from the host's memory, and must be the same afterwards.
     """
 
     toolchain: Toolchain
@@ -111,6 +110,8 @@ class CompileJob:
     working_dir: Path | None = None
     support_files: tuple[Path, ...] = ()
     timeout_s: float = 60.0
+    sealed_files: tuple[SealedText, ...] = ()
+    sole_function: bool = False  # the object may define nothing else: see `object_audit`
 
     @property
     def build_id(self) -> str:
@@ -120,6 +121,8 @@ class CompileJob:
         """`verdict_key`, with everything else that can change the object put among the flags."""
         settings = [f"env {name}={value}" for name, value in sorted(self.env.items())]
         settings += [f"copy {path.name} {hash_file(path)}" for path in self.support_files]
+        settings += [f"copy {text.name} {text.sha256}" for text in self.sealed_files]
+        settings += ["one function"] if self.sole_function else []
         roots = [self.working_dir] if self.working_dir else []
         return verdict_key(
             compiler_stamp=self.toolchain.stamp,
@@ -136,7 +139,7 @@ class CompileJob:
 def verifier_stamp() -> str:
     """Content of the code that decides a verdict, so that changing it retires older ones."""
     digest = hashlib.sha256(f"capstone {capstone.__version__}".encode())
-    files = [REPO / "core" / "schema.py"]
+    files = [REPO / "core" / f"{name}.py" for name in _JUDGES]
     for name in ("arch", "formats", "matching"):
         files += (REPO / name).glob("*.py")
     for path in sorted(files):
@@ -159,6 +162,9 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     source_path.write_bytes(source)
     for path in job.support_files:
         shutil.copyfile(path, folder / path.name)
+    sealed = getattr(job, "sealed_files", ())  # the compilers of headers have none
+    for text in sealed:
+        text.write(folder)
     places = {"{src}": source_path, "{obj}": object_path, "{tmp}": folder}
     command = job.toolchain.command
     for flag in job.flags:
@@ -183,6 +189,10 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
             raise CompileError(f"no result after {job.timeout_s:g} s") from None
         except OSError as error:
             raise CompileError(f"cannot start {command[0]}: {error}") from error
+    for text in sealed:
+        text.verify(folder)
+    if sealed and source_path.read_bytes() != source:
+        raise TamperError(f"{job.source_name} was changed while it was compiled")
     if result.returncode or not object_path.is_file():
         text = log.read_bytes().decode("utf-8", "replace").strip()
         raise CompileError(f"exit code {result.returncode}: {text[-_OUTPUT_TAIL:]}", text)
@@ -274,6 +284,8 @@ def _verify_one(
             compile_cpu_s = time.thread_time() - before_cpu
             unit = load_object(path, job.build_id)
         report = verify_slice(job.target, unit.slice_symbol(job.target.symbol_id))
+        if job.sole_function and (extra := extra_definition(unit, job.target.symbol_id)):
+            raise CompileError(f"the source also defines {extra}")
     # OSError includes a lock that someone else holds for too long.
     except (CompileError, FormatError, ArchError, OSError) as error:
         return BuildOutcome(job.build_id, "error", False, key, error=str(error))
@@ -294,69 +306,3 @@ def _verify_one(
         overhead_ms=(time.perf_counter() - started - compile_s) * 1000,
         overhead_cpu_ms=(time.thread_time() - started_cpu - compile_cpu_s) * 1000,
     )
-
-
-# --- twins ------------------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class TwinCluster:
-    """Builds in which one function has the same code and refers to the same things (Class I)."""
-
-    symbol_id: str
-    digest: str
-    members: tuple[SliceRecord, ...]
-
-    @property
-    def build_ids(self) -> tuple[str, ...]:
-        return tuple(member.build_id for member in self.members)
-
-
-def cluster_twins(slices_by_build: Mapping[str, Iterable[SliceRecord]]) -> list[TwinCluster]:
-    """Group each function's slices by identical content, largest cluster first.
-
-    A function with one cluster is the same in every build that has it, so one source matches them
-    all. Functions belong together by `symbol_id`: small ones such as `return 0` are too alike to
-    be paired by content.
-    """
-    groups: dict[tuple[str, str], list[SliceRecord]] = defaultdict(list)
-    for build_id, records in slices_by_build.items():
-        seen = set()
-        for record in records:
-            if record.build_id != build_id:
-                raise ValueError(f"{record.symbol_id} is from {record.build_id}, not {build_id}")
-            if record.symbol_id in seen:
-                raise ValueError(f"{build_id} has two slices of {record.symbol_id}")
-            seen.add(record.symbol_id)
-            groups[record.symbol_id, twin_digest(record)].append(record)
-    clusters = [TwinCluster(*key, tuple(members)) for key, members in groups.items()]
-    return sorted(clusters, key=lambda c: (c.symbol_id, -len(c.members), c.build_ids))
-
-
-def twin_digest(record: SliceRecord) -> str:
-    """Equal for two builds only if it is proven that the function is the same in both."""
-    adapter = get_adapter(record.arch)
-    numbers: dict[str, int] = {}  # compiler-made names, numbered by first use
-
-    def facts(site: RelocSite) -> list:
-        start = adapter.reloc_field(site.kind, site.offset)[0]
-        found = [start, normal_kind(site.kind), site.addend]
-        if site.target_kind == "self":
-            return [*found, "self"]
-        content, name = site.target_const_bytes_b64, site.target_name
-        nested = [facts(inner) for inner in site.target_relocs]
-        if is_real_name(name) and site.target_kind not in ("outside", "address"):
-            return [*found, "name", name, content, nested]
-        literal = site.target_kind != "data" or is_writable_literal(name)
-        if content and is_compiler_made(name) and literal:
-            return [*found, "content", numbers.setdefault(name, len(numbers)), content, nested]
-        # An address says nothing about another build, so this one stays on its own.
-        return [*found, "only in", record.build_id, name, content, nested]
-
-    code = record.raw_bytes
-    registers = [
-        code[(site.offset & ~3) + 1] & 31 for site in record.relocs if site.kind == SMALL_DATA_KIND
-    ]
-    masked = base64.b64encode(adapter.mask_relocs(code, record.relocs)).decode("ascii")
-    parts = [record.arch, masked, registers, [facts(site) for site in record.relocs]]
-    return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()

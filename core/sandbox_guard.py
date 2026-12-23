@@ -16,27 +16,18 @@ from pathlib import Path
 
 from core.c_phases import Reading, plain_text, risky_readings
 from core.cleanroom import assert_clean_room_path
+from core.sealed_text import TamperError
+from core.worker_policy import STRICT, TUNING_PRAGMAS, SourcePolicy, policy_refusal
 
 WORK_FILE = "work.cpp"
 CORE_SEALED = ("check.py", "lean_context.h", "dossier.md")
 MAX_WORK_BYTES = 1024 * 1024
 _FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
-# Pragmas that only tune code generation, beyond those that `c_phases` knows to be harmless.
-_TUNING = frozenset(
-    "fp_contract peephole scheduling optimization_level opt_propagation opt_dead_assignments "
-    "opt_strength_reduction opt_common_subs opt_loop_invariants opt_lifetimes dont_inline inline "
-    "always_inline inline_bottom_up global_optimizer optimize_for_size use_lmw_stmw "
-    "fp_contract_off float_control fenv_access".split()
-)
 _TUNING_PRAGMA = re.compile(r"\s*(?:#|%:)\s*pragma\s+(\w+)")
-_TUNING_DEFINE = re.compile(rf"(?:#|%:)\s*define\s+(?:{'|'.join(sorted(_TUNING))})\b")
+_TUNING_DEFINE = re.compile(rf"(?:#|%:)\s*define\s+(?:{'|'.join(sorted(TUNING_PRAGMAS))})\b")
 _ASSEMBLER_READS = re.compile(rb"\.(?:incbin|include)\b")
 _READING = re.compile(r"(?:#|%:)(?:include|import|using|embed)")
 _HIDING = re.compile(r"\b(?:include_alias|setlocale)\b")
-
-
-class TamperError(PermissionError):
-    """The sandbox was changed, or something outside it was asked for."""
 
 
 @dataclass(frozen=True)
@@ -188,7 +179,7 @@ def resolve_inside(
 
 def _is_tuning_pragma(reading: Reading) -> bool:
     match = _TUNING_PRAGMA.match(reading.directive)
-    return reading.name is None and bool(match) and match[1] in _TUNING
+    return reading.name is None and bool(match) and match[1] in TUNING_PRAGMAS
 
 
 def _asks_for_a_file(reading: Reading) -> bool:
@@ -209,12 +200,13 @@ def source_escape(data: bytes) -> str | None:
     return None
 
 
-def source_doubt(data: bytes) -> str | None:
-    """Why it can't be shown that compiling `data` reads nothing else, or None. Such a source is
-    not compiled, but the worker did not ask for anything: an unknown pragma is not tampering."""
+def source_doubt(data: bytes, policy: SourcePolicy = STRICT) -> str | None:
+    """Why it can't be shown that compiling `data` reads nothing else, or why a match of it would
+    not count; or None. Such a source is not compiled, but the worker did not ask for a file: an
+    unknown pragma and inline assembler are not tampering."""
     if _TUNING_DEFINE.search(plain_text(data.decode("latin-1"))):
         return "it defines the name of a pragma"
     for reading in risky_readings(data):
         if not _is_tuning_pragma(reading):
             return f"not known to be harmless: {reading.directive[:120]}"
-    return None
+    return policy_refusal(data, policy)

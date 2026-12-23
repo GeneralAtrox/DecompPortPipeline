@@ -9,9 +9,11 @@ import base64
 import dataclasses
 import time
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from arch import ArchAdapter, get_adapter
+from arch.base import FrameInfo, PcRelField
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
@@ -45,11 +47,23 @@ class _Side:
                 masked[(site.offset & ~3) + 1] &= ~31 & 0xFF
         self.masked = bytes(masked)
 
+    @cached_property
+    def fields(self) -> list[PcRelField]:
+        va, linked = self.record.va, self.record.linked
+        return self.adapter.pcrel_fields(self.code, va, self.relocs, linked=linked)
+
+    @cached_property
+    def listing(self) -> Listing:
+        return Listing(self.record, self.adapter, self.code, self.masked, self.fields)
+
+    @cached_property
+    def frame(self) -> FrameInfo:
+        return self.adapter.analyze_frame(self.code, self.relocs)
+
     def references_without_reloc(self) -> list[tuple[int, int]]:
         """(offset, distance from the start) of branches that leave the function unrecorded."""
         va, size = self.record.va, len(self.code)
-        fields = self.adapter.pcrel_fields(self.code, va, self.relocs, linked=self.record.linked)
-        leaving = [field for field in fields if not va <= field.target < va + size]
+        leaving = [field for field in self.fields if not va <= field.target < va + size]
         if not leaving:
             return []
         covered = covered_bytes(self.adapter, self.relocs)
@@ -69,6 +83,9 @@ def _register_problem(
     if actual == wanted or actual == 0 and wanted in SMALL_DATA_REGISTERS:
         return None
     return f"small-data base register is r{actual}, target has r{wanted}"
+
+
+TargetSides = dict[SliceRecord, _Side]  # targets that were taken apart before
 
 
 @dataclass
@@ -146,18 +163,24 @@ def _without_alignment(record: SliceRecord) -> SliceRecord:
 
 
 def verify_slice(
-    target: SliceRecord, compiled: SliceRecord, *, arch_adapter: ArchAdapter | None = None
-) -> VerifyReport:
+    target: SliceRecord, compiled: SliceRecord, *, arch_adapter: ArchAdapter | None = None,
+    sides: TargetSides | None = None,
+) -> VerifyReport:  # fmt: skip
     """Compare two function slices. `verified` means every byte and every reference is the same.
 
     MSVC 6 fills each COMDAT up with `nop`s, and a target split from a linked file may lack them.
     So they are left out where the sizes differ; anything else at the end, `int3` too, is compared.
+    Give the same `sides` with every candidate for a target, so that it is decoded only once.
     """
     started = time.perf_counter()
     if target.size != compiled.size:
         target, compiled = _without_alignment(target), _without_alignment(compiled)
     same_arch = target.arch == compiled.arch
-    ours = _Side(target, arch_adapter or get_adapter(target.arch))
+    ours = sides.get(target) if sides is not None else None
+    if ours is None:
+        ours = _Side(target, arch_adapter or get_adapter(target.arch))
+        if sides is not None:
+            sides[target] = ours
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
     theirs = _Side(compiled, adapter)
     same_bytes = same_arch and ours.masked == theirs.masked
@@ -185,14 +208,11 @@ def _explain(
     ours: _Side, theirs: _Side, found: _Findings, same_arch: bool, same_bytes: bool
 ) -> dict[str, Any]:
     """The fields of the report that describe a mismatch."""
-    listings = [
-        Listing(side.record, side.adapter, side.code, side.masked) for side in (ours, theirs)
-    ]
-    alignment = align(*listings, same_arch, same_bytes)
+    alignment = align(ours.listing, theirs.listing, same_arch, same_bytes)
     if alignment.moved is not None:
         found = _compare_references(ours, theirs, alignment.moved)
     alignment.mark(found.target_offsets, found.compiled_offsets)
-    frames = [side.adapter.analyze_frame(side.code, side.relocs) for side in (ours, theirs)]
+    frames = ours.frame, theirs.frame
     frame_delta = frames[1].stack_size - frames[0].stack_size
     saved = _saved_register_diff(frames[0].saved_regs, frames[1].saved_regs)
     shapes = {
@@ -217,13 +237,14 @@ def _explain(
 
 
 def verify_object_against_target(
-    target: ObjectUnit | BinaryImage | LinkedTarget,
+    target: ObjectUnit | BinaryImage | LinkedTarget | SliceRecord,
     compiled: ObjectUnit,
     symbol: str,
     *,
     target_symbol: str | None = None,
     va: int | None = None,
     size: int | None = None,
+    sides: TargetSides | None = None,
 ) -> VerifyReport:
     """Slice `symbol` from both files and compare. The time includes the slicing.
 
@@ -232,11 +253,13 @@ def verify_object_against_target(
     """
     started = time.perf_counter()
     ours = compiled.slice_symbol(symbol)
-    if isinstance(target, ObjectUnit):
+    if isinstance(target, SliceRecord):
+        wanted = target
+    elif isinstance(target, ObjectUnit):
         wanted = target.slice_symbol(target_symbol or symbol)
     else:
         linked = LinkedTarget(target) if isinstance(target, BinaryImage) else target
         named = dataclasses.replace(ours, symbol_id=target_symbol or symbol)
         wanted = linked.slice_for(named, va=va, size=size)
-    report = verify_slice(wanted, ours)
+    report = verify_slice(wanted, ours, sides=sides)
     return dataclasses.replace(report, elapsed_ms=(time.perf_counter() - started) * 1000)

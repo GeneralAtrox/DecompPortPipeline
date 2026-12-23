@@ -6,6 +6,7 @@ import json
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -52,12 +53,13 @@ def spec(folder: Path) -> FunctionSpec:
     job = CompileJob(msvc().toolchain, MSVC_FLAGS, "no headers", target)
     return FunctionSpec(
         FunctionTask(name), (Build(job, program, VA, size),), CASE.near, "# f\n", "// no types\n",
-        "x86_32", "msvc6.5_sp5", folder / "host",
+        "x86_32", "msvc6.5_sp5",
     )  # fmt: skip
 
 
 def wave(folder: Path, function: FunctionSpec, worker) -> tuple:
-    hooks = wave_hooks({function.task.fn_id: function}, worker=worker)
+    # Without the doctor's own round, which closes this near miss before a worker is asked.
+    hooks = replace(wave_hooks({function.task.fn_id: function}, worker=worker), doctor=None)
     memo = VerdictMemo(folder / "state" / "verdicts")
     orchestrator = Orchestrator(
         hooks, folder, OrchSettings(), memo=memo, ram_brake=RamBrake(sampler=lambda: 10.0)

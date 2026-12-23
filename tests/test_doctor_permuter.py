@@ -46,7 +46,7 @@ def test_no_planted_fault_survives():
 
 # Batches of 16 meet the gate's 6x. Batches of 8 can gain 8x at most, less the runs that confirm
 # matches and the time for ten functions instead of one: 5x to 7x where this was measured.
-@pytest.mark.parametrize("batch_size, bar", [(8, 4), (16, 6)])
+@pytest.mark.parametrize("batch_size, bar", [(8, 6), (16, 6)])
 def test_batches_are_faster_and_say_the_same(batch_size, bar):
     speed = measure("small", batch_size)
     assert speed.parity == speed.variants == 160 and speed.matches

@@ -95,6 +95,24 @@ def plain_text(text: str) -> str:
     return without_comments(joined_text(text))
 
 
+def code_readings(data: bytes) -> set[str]:
+    """Every reading of a text without its comments, and with every literal empty."""
+
+    def blank(match: re.Match[str]) -> str:
+        return " " if match[0].startswith(("//", "/*")) else '""'
+
+    texts = _joined_readings(_decoded(data))
+    return {lexer.sub(blank, text) for text in texts for lexer in _LEXERS}
+
+
+def pragma_words(code: str) -> Iterator[str]:
+    """The first word of every pragma; empty where the text does not say it."""
+    for match in _PRAGMA.finditer(code):
+        yield match[1]
+    for match in _PRAGMA_OPERATOR.finditer(code):
+        yield match[1] or ""
+
+
 def _decoded(data: bytes) -> str:
     return data.removeprefix(codecs.BOM_UTF8).decode("latin-1")
 

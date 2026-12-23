@@ -31,6 +31,8 @@ Mode = Literal["mode_a", "mode_b", "mode_c"]
 
 _IDENTIFIER = re.compile(r"[a-z0-9_]+")
 _SHA1 = re.compile(r"[0-9a-f]{40}")
+# Dummy declarations of the tie-break solver begin with it.
+PAD_NAME = "_dp_tiebreak_pad_"
 _HEX = re.compile(r"0x[0-9A-Fa-f]+")
 _FILE_NAME = re.compile(r"[^\\/:]*[^\\/:. ]")  # no folder, drive or stream; not `.` or `..`
 
@@ -264,9 +266,14 @@ class HeaderChangeRequest(Record):
     proposed_c_decl: str
     evidence: tuple[ChangeEvidence, ...]
     byte_offset: str | None = None
+    # Dummy declarations that show how many are missing. They are for a person to replace by the
+    # real ones, and never for a header.
+    synthetic_pad: bool = False
 
     def __post_init__(self) -> None:
         require(bool(self.evidence), "a header change needs evidence")
+        is_padding = PAD_NAME in self.proposed_c_decl
+        require(self.synthetic_pad or not is_padding, "dummy padding must say synthetic_pad")
         if self.byte_offset is None:
             require(self.kind == "decl_count_window", f"{self.kind} needs a byte_offset")
         else:

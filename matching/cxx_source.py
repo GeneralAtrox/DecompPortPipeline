@@ -122,7 +122,8 @@ class SourceText:
     def with_edits(self, edits: Iterable[Edit]) -> str | None:
         """The text with all edits made, or None if they overlap or touch a preprocessor line."""
         text, last = self.text, len(self.text) + 1
-        for start, end, new in sorted(edits, key=lambda e: (e[0], e[1]), reverse=True):
+        # From the end backwards, so that of two insertions at one place the first stands first.
+        for start, end, new in reversed(sorted(edits, key=lambda e: (e[0], e[1]))):
             crosses = any(start < d.end and d.start < end for d in self.directives)
             if end > last or crosses:
                 return None

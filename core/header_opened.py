@@ -19,7 +19,7 @@ from matching.multi_ver import CompileError, compiler_environment
 
 _OPENED = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"', re.MULTILINE)
 _SAID = re.compile(rb'#[ \t]*line[ \t]+\d+[ \t]+"([^"\r\n]*)"')
-_COMPILES = re.compile(r"[-/](?:c|Fo.*)", re.DOTALL)
+_COMPILES = re.compile(r"[-/](?:c|o|Fo.*)", re.DOTALL)
 _LOCALE = re.compile(rb"(?:__pragma\s*\(|#[ \t]*pragma\b)\s*setlocale\b")
 
 
@@ -40,19 +40,20 @@ def refuse_opened(job, source: bytes, folder: Path, copies: Sequence[Path]) -> s
     key = f"opened {folder} {job.build_id} {job.source_name} {source!r}"
     with short_temp_dir(key) as temp:
         names, error = _opened(job, source, temp)
-        said = {text for name in _SAID.findall(source) for text in (_path(name), _decoded(name))}
+        said = {text for name in _SAID.findall(source) for text in (marked_path(name), _decoded(name))}
         Reach.of(job, folder, copies, temp).refuse_opened(names, said)
         if not error and str(temp / job.source_name).lower() not in map(str.lower, names):
             raise EscapeError(f"the compiler of {job.build_id} does not tell what it reads")
     return error
 
 
-def _opened(job, source: bytes, temp: Path) -> tuple[list[str], str]:
+def preprocessed(job, source: bytes, temp: Path, option: str = "/E") -> tuple[bytes, str]:
+    """What the job's compiler makes of the source before it compiles, and what stopped it."""
     places = {"{src}": temp / job.source_name, "{obj}": temp / "work.obj", "{tmp}": temp}
     places["{src}"].write_bytes(source)
-    command = [*job.toolchain.command, "/E"]
-    for flag in job.flags:
-        if not _COMPILES.fullmatch(flag):
+    command = [*job.toolchain.command, option]
+    for flag, before in zip(job.flags, ("", *job.flags)):
+        if not _COMPILES.fullmatch(flag) and before != "-o":
             for mark, path in places.items():
                 flag = flag.replace(mark, str(path))
             command.append(flag)
@@ -69,17 +70,22 @@ def _opened(job, source: bytes, temp: Path) -> tuple[list[str], str]:
             raise CompileError(f"no list of opened files after {job.timeout_s:g} s") from None
         except OSError as error:
             raise CompileError(f"cannot start {command[0]}: {error}") from error
-    written = text.read_bytes()
+    told = log.read_bytes().decode("utf-8", "replace").strip()
+    error = f"exit code {result.returncode}: {told[-500:]}" if result.returncode else ""
+    return text.read_bytes(), error
+
+
+def _opened(job, source: bytes, temp: Path) -> tuple[list[str], str]:
+    written, error = preprocessed(job, source, temp)
     if _LOCALE.search(written):
         raise EscapeError(f"{job.build_id} is given another locale, which can hide an include")
-    names = list(map(_path, dict.fromkeys(_OPENED.findall(written))))
-    told = log.read_bytes().decode("utf-8", "replace").strip()
-    return names, f"exit code {result.returncode}: {told[-500:]}" if result.returncode else ""
+    return list(map(marked_path, dict.fromkeys(_OPENED.findall(written)))), error
 
 
 def _decoded(name: bytes) -> str:
     return name.decode("mbcs" if os.name == "nt" else "utf-8", "replace")
 
 
-def _path(name: bytes) -> str:
+def marked_path(name: bytes) -> str:
+    """The path in a mark of the preprocessor, which doubles each `\\`."""
     return re.sub(r"\\(.)", r"\1", _decoded(name))

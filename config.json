@@ -5,7 +5,9 @@
   "worker_model": "claude-sonnet-5-6",
   "planner_model": "claude-opus-5-6",
   "max_stalled_attempts": 2,
-  "output_token_cap": 40000,
+  "output_token_cap": 12000,
+  "max_attempts": 5,
+  "min_ratio_delta": 0.01,
   "default_mode": "mode_a",
   "max_file_lines": 400
 }

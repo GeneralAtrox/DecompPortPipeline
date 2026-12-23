@@ -6,9 +6,7 @@ last run wrote, and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Program
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -34,6 +32,7 @@ from core.prepare_inputs import (
 )
 from core.prepare_types import Types, type_roots
 from core.ram_brake import RamBrakeTimeoutError
+from core.stamp import slug
 from formats.base import FormatError
 from matching.dossier import prepare_function
 from matching.starter import pretty_name
@@ -137,12 +136,6 @@ class Reference:
 
 
 # --- packets -----------------------------------------------------------------------------------
-
-
-def slug(text: str) -> str:
-    """A folder name that is safe on any system and differs for different texts."""
-    plain = re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_")[:40] or "x"
-    return f"{plain}-{hashlib.sha1(text.encode('utf-8', 'surrogateescape')).hexdigest()[:8]}"
 
 
 def _analyse(

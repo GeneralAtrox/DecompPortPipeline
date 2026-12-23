@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.schema import ChangeEvidence
+from core.sealed_text import SealedText
 from formats import ObjectUnit
 from matching.bench_5ver import BW1
 from matching.multi_ver import Toolchain
@@ -24,6 +25,7 @@ from matching.permuter import SpeedReport, measure_speedup, permute_near_miss
 from matching.permuter_batch import symbol_of
 from matching.permuter_steerer import Steerer
 from matching.ppc_standin import standin_compile
+from matching.subtier_6d import BuildInput, Proposal, proposals
 from matching.tiebreak_solver import (
     BuildProbe,
     PaddingSite,
@@ -32,7 +34,13 @@ from matching.tiebreak_solver import (
     solve_decl_window,
     with_padding,
 )
-from matching.variant_compile import Backend, CompilerBackend, FunctionBackend, MatchGoal
+from matching.variant_compile import (
+    Backend,
+    CompilerBackend,
+    FunctionBackend,
+    MatchGoal,
+    judge_alone,
+)
 
 MSVC_FLAGS = (
     "/nologo", "/W0", "/O2", "/Og", "/Ob1", "/G6", "/Gy", "/MT", "/GR", "/c", "{src}", "/Fo{obj}",
@@ -262,6 +270,37 @@ def close_window() -> tuple[FixtureResult, WindowSolution]:
     return result, found
 
 
+# The same builds as a wave has them: one source for all, and each build's own header.
+_SHARED_SOURCE = '#include "own.h"\n' + _WINDOW_SOURCE
+
+
+def window_input(build: str, version: str, own: int) -> BuildInput:
+    header = SealedText.of("own.h", "".join(f"struct Own{number};\n" for number in range(own)))
+    backend = CompilerBackend(msvc(version).toolchain, MSVC_FLAGS, sealed_files=(header,))
+    target = backend.compile_one(with_padding(_SHARED_SOURCE, _LOST, window_site().function, "Item"))
+    return BuildInput(build, backend, MatchGoal(target, window_site().function))
+
+
+def close_by_proposals() -> tuple[FixtureResult, Proposal | None]:
+    """Subtier 6D itself on the five builds: it must find how many declarations are missing. That
+    number is what closes the fixture; the padded source is compiled here only to prove it."""
+    builds = [window_input(build, *how) for build, how in WINDOW_BUILDS.items()]
+    starts = [judge_alone(b.backend, b.goal, _SHARED_SOURCE) for b in builds]
+    started = time.perf_counter()
+    offered = proposals(_SHARED_SOURCE, builds, arch=X86[0], compiler=X86[1], unit="Item.cpp")
+    found = next((one for one in offered if one.request is not None), None)
+    seconds, closed = time.perf_counter() - started, False
+    if found:
+        padded = with_padding(found.source, found.padding, builds[0].goal.symbol)
+        closed = all(judge_alone(b.backend, b.goal, padded).verified for b in builds)
+    result = FixtureResult(
+        "decl-window, 5 builds", "MSVC 6.4 and 6.5 cl.exe", all(one.verified for one in starts),
+        min(one.ratio for one in starts), closed, found.closed_by if found else None,
+        f"6D: {found.padding if found else 0} missing", 64 * len(builds), seconds,
+    )  # fmt: skip
+    return result, found
+
+
 def solve_window_offline(first: int = 13, width: int = 8) -> WindowSolution:
     """The solution for the builds above if `width` residues from `first` on match in each."""
     offsets = {build: own for build, (_, own) in WINDOW_BUILDS.items()}
@@ -315,9 +354,9 @@ def table(results: Sequence[FixtureResult]) -> str:
 
 
 def main() -> None:
-    window, found = close_window()
+    window, found = close_by_proposals()
     print(table([*map(close, NEAR_MISSES), window]))
-    print(f"window: {found.window}, request: {found.request and found.request.request_id}")
+    print(f"request: {found and found.request.request_id}")
 
 
 if __name__ == "__main__":

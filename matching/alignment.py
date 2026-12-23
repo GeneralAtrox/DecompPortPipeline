@@ -4,9 +4,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import cached_property
-from typing import Iterator
+from typing import Iterator, Sequence
 
 from arch import ArchAdapter, InsnView
+from arch.base import PcRelField
 from core.schema import SliceRecord
 from formats.base import covered_bytes
 from matching.reloc_compare import label
@@ -20,8 +21,9 @@ class Listing:
     """The instructions of one function, with a key each that is equal for equal instructions."""
 
     def __init__(
-        self, record: SliceRecord, adapter: ArchAdapter, code: bytes, masked: bytes
-    ) -> None:
+        self, record: SliceRecord, adapter: ArchAdapter, code: bytes, masked: bytes,
+        fields: Sequence[PcRelField],
+    ) -> None:  # fmt: skip
         self.record, self.adapter, self._code = record, adapter, code
         self.insns: list[InsnView] = adapter.disasm(code)
         decoded = sum(insn.size for insn in self.insns)
@@ -31,7 +33,6 @@ class Listing:
         # whenever an instruction between branch and target does. `align` compares the targets.
         blank, self.branch_targets = bytearray(masked), {}
         relocated = covered_bytes(adapter, record.relocs)
-        fields = adapter.pcrel_fields(code, record.va, record.relocs, linked=record.linked)
         for found in fields:
             target = found.target - record.va
             if 0 <= target < record.size and relocated.isdisjoint(found.byte_range):

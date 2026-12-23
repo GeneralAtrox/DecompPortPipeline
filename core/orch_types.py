@@ -12,6 +12,8 @@ from typing import Literal
 from core.codec import Record
 from core.config import PipelineConfig
 from core.sandbox import CheckResult, SessionLimits, WorkerRequest, WorkerTurn
+from core.schema import HeaderChangeRequest
+from core.worker_policy import STRICT, SourcePolicy
 
 LEDGER_SCHEMA = "wave-ledger/1"
 Outcome = Literal[
@@ -23,13 +25,22 @@ Outcome = Literal[
 @dataclass(frozen=True)
 class FunctionTask:
     """`twin_builds` are proven Class I: identical to a build that `check` compiles. A `mode_cap`
-    of `mode_b` marks a compiler gap, on which no model tokens are spent."""
+    of `mode_b` marks a compiler gap, on which no model tokens are spent.
+
+    `missing_builds` are target builds that need a compile of their own, and whose compiler is not
+    on this machine. Nothing can be said of those, so the function can't end as a match."""
 
     fn_id: str
     callees: tuple[str, ...] = ()
     twin_builds: tuple[str, ...] = ()
     mode_cap: str | None = None
     unit: str = ""
+    missing_builds: tuple[str, ...] = ()
+    policy: SourcePolicy = STRICT  # what its source may hold
+
+    @property
+    def is_capped(self) -> bool:
+        return self.mode_cap == "mode_b" or bool(self.missing_builds)
 
 
 @dataclass(frozen=True)
@@ -55,10 +66,14 @@ class Prepared:
 
 @dataclass(frozen=True)
 class Candidate:
-    """A source that a host tool made, with what the verifier said of it."""
+    """A source that a host tool made, with what the verifier said of it. If all that it lacks are
+    `padding` declarations before a symbol, `request` asks for them; the source has none itself."""
 
     source: bytes
     check: CheckResult
+    closed_by: str = ""
+    padding: int = 0
+    request: HeaderChangeRequest | None = None
 
 
 @dataclass(frozen=True)
@@ -70,32 +85,53 @@ class Hooks:
     worker: Callable[[FunctionTask, WorkerRequest], WorkerTurn] | None = None  # 6C
     # 6D: doctor, permuter and tie-break solver
     subtier_6d: Callable[[FunctionTask, bytes, CheckResult], Candidate | None] | None = None
+    # one round of the doctor for a near miss, before a worker is paid for it
+    doctor: Callable[[FunctionTask, bytes, CheckResult], Candidate | None] | None = None
+    # each build's key in the verdict memo for a source, found without compiling it
+    verdict_keys: Callable[[FunctionTask, bytes], Mapping[str, str]] | None = None
 
 
 @dataclass(frozen=True)
 class OrchSettings:
     limits: SessionLimits = field(default_factory=SessionLimits)
     fast_track_ratio: float = 0.92
+    doctor_ratio: float = 0.75
     ram_brake_pct: int = 85
     rate_limit_retries: int = 5
     backoff_base_s: float = 1.0
     backoff_cap_s: float = 60.0
     temp_root: str | None = None
+    matched_dir: str | None = None  # `.work/wave/matched` of the workspace if None
 
     @classmethod
     def from_config(cls, config: PipelineConfig) -> OrchSettings:
-        limits = SessionLimits(config.max_stalled_attempts, config.output_token_cap)
+        limits = SessionLimits(
+            config.max_stalled_attempts, config.output_token_cap,
+            max_attempts=config.max_attempts, min_ratio_delta=config.min_ratio_delta,
+        )  # fmt: skip
         return cls(limits, ram_brake_pct=config.ram_brake_pct, temp_root=config.short_tmp_root)
 
 
 @dataclass(frozen=True)
 class LedgerEntry(Record):
+    """A match names its source, that file's hash, what closed it, and each build's verdict key.
+    `padding_count` is how many declarations are missing where a request asks for them."""
+
     outcome: Outcome
     match_ratio: float = 0.0
     closed_builds: tuple[str, ...] = ()
     attempts: int = 0  # worker turns
     output_tokens: int = 0
     reason: str = ""
+    closed_by: str = ""
+    matched_source_path: str = ""  # from the workspace, or a full path outside it
+    source_sha256: str = ""
+    verdict_keys: dict[str, str] = field(default_factory=dict)
+    padding_count: int = 0
+
+    @property
+    def is_match(self) -> bool:
+        return self.outcome.startswith("MATCHED")
 
 
 @dataclass(frozen=True)
@@ -106,8 +142,10 @@ class WaveLedger(Record):
 
 @dataclass(frozen=True)
 class WaveReport:
-    """`stopped` says why functions were left out, which then have no entry."""
+    """`stopped` says why functions were left out, which then have no entry. The entries of those
+    `reused` from an earlier wave show what this wave spent on them, which is nothing."""
 
     order: tuple[str, ...]
     entries: Mapping[str, LedgerEntry]
     stopped: Literal["ram_brake", "rate_limit"] | None = None
+    reused: tuple[str, ...] = ()
