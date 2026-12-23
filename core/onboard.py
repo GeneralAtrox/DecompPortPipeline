@@ -290,13 +290,13 @@ def _gaps(binaries: list[dict]) -> list[dict[str, str]]:
         ]
         verdicts += [(f"declared {unit}", value) for unit, value in binary["declared"].items()]
         for unit, verdict in verdicts:
-            if verdict["mode_cap"]:
+            if cap := verdict.get("mode_cap"):  # `to_json` leaves out what is None
                 found.append({
                     "binary": binary["key"],
                     "unit": unit,
                     "compiler_id": verdict["compiler_id"],
-                    "mode_cap": verdict["mode_cap"],
-                    "compiler_gap_reason": verdict["compiler_gap_reason"],
+                    "mode_cap": cap,
+                    "compiler_gap_reason": verdict.get("compiler_gap_reason"),
                 })
     return found
 
@@ -340,7 +340,7 @@ def ingest(workspace: Workspace) -> tuple[dict[str, Any], bool]:
 def _print_ingest(content: dict, reused: bool) -> None:
     for binary in content["binaries"]:
         found = binary["fingerprint"]
-        cap = f", capped at {found['mode_cap']}" if found["mode_cap"] else ""
+        cap = f", capped at {found['mode_cap']}" if found.get("mode_cap") else ""
         print(
             f"{binary['key']}: {binary['format']} {binary['arch']}, {found['compiler_id']} "
             f"({found['confidence']:.2f}){cap}, {len(binary['units'])} units"

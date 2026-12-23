@@ -108,7 +108,7 @@ def test_the_proof_with_static_assert(work):
     assert prove_lean(context, tree, master).passed
     shifted = context.text.replace("char A", "double A")
     assert shifted != context.text
-    assert prove_lean(context, tree, master, shifted).mismatches == ("sizeof(P) is not 8",)
+    assert "sizeof(P) is not 8" in prove_lean(context, tree, master, shifted).mismatches
 
 
 def test_the_queue_keeps_each_request_once(work):

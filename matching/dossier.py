@@ -5,6 +5,7 @@ part, unused room goes to the more useful sections first, and a cut is always sa
 """
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Mapping, Sequence
@@ -28,6 +29,8 @@ _TITLES = {
     "context": ("## Context", ""),
 }
 _NOTE_ROOM = 48
+# A number on its own: `0x24(r1)` and `-0x10` are distances from a register.
+_ADDRESS = re.compile(r"(?<![\w.+-])0x[0-9a-f]+(?![\w(])", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -71,10 +74,9 @@ def annotate_disassembly(
     for insn in rows[:max_lines]:
         line = f"{va + insn.offset:08X}  "
         line += f"{insn.mnemonic} {insn.op_str}".rstrip()
-        for word in insn.op_str.replace("[", " ").replace("]", " ").replace(",", " ").split():
-            if word.startswith("0x") and names and (name := names.get(int(word, 16))):
-                line += f"  ; {name}"
-                break
+        found = (names.get(int(word, 16)) for word in _ADDRESS.findall(insn.op_str)) if names else ()
+        if name := next(filter(None, found), None):
+            line += f"  ; {name}"
         lines.append(line)
     if len(rows) > max_lines:
         lines.append(f"… {len(rows) - max_lines} more instructions")

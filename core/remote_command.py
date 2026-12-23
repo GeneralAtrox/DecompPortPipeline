@@ -11,7 +11,7 @@ from core.codec import require
 
 DEFAULT_PYTHON = "py -3.12"
 _VERSION = r"(?: -3(?:\.\d{1,2})?(?:-(?:32|64))?)?"
-_FOLDER = r"(?!\.+[\\/])[A-Za-z0-9_.()-]+[\\/]"  # no blanks: a shell would cut the path there
+_FOLDER = r"(?!\.+[\\/])[A-Za-z0-9_.-]+[\\/]"  # nothing that a shell reads, blanks and `(` too
 _PYTHON = re.compile(
     rf"(?:(?:py|python|python3)(?:\.exe)?|[A-Za-z]:[\\/](?:{_FOLDER})*python\.exe){_VERSION}",
     re.IGNORECASE | re.ASCII,

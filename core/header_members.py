@@ -224,7 +224,12 @@ def _without_initializers(text: str, after: int) -> str:
 
 
 def _field_names(text: str) -> list[str]:
+    """The names that a declaration of fields gives; an unnamed bit field gives none."""
     parts = split_commas(text)
+    if bits := re.match(r"([\w\s]|::)+(?=:(?!:))", parts[0]):
+        words = [word for word in bits[0].split() if word not in ("const", "volatile", "mutable")]
+        if len(words) == 1 or words[-1] in KEYWORDS:
+            parts = parts[1:]
     return [name for part in parts for name in declarator_names(part)[:1]]
 
 

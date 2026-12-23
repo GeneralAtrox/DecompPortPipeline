@@ -14,7 +14,7 @@ import stat
 import warnings
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Iterable, Iterator, Sequence
+from typing import Iterable, Iterator, Mapping, Sequence
 
 from core.filelock import PERMISSION_RETRY_S, FileLock, retry_permission_error
 from core.schema import SliceRecord
@@ -42,7 +42,7 @@ def _raise(error: OSError) -> None:
     raise error
 
 
-def _tree_files(root: Path) -> Iterator[Path]:
+def tree_files(root: Path) -> Iterator[Path]:
     """Every file under `root`. Anything that cannot be read or followed raises, never skips."""
     for folder, dirs, names in os.walk(root, onerror=_raise, followlinks=False):
         for path in (Path(folder, name) for name in dirs):
@@ -63,10 +63,16 @@ def hash_tree(root: str | os.PathLike[str]) -> str:
     root = Path(root)
     if not root.is_dir():
         raise NotADirectoryError(f"cannot stamp a tree that is not a directory: {root}")
-    files = {path.relative_to(root).as_posix(): path for path in _tree_files(root)}
+    return tree_digest(
+        {path.relative_to(root).as_posix(): hash_file(path) for path in tree_files(root)}
+    )
+
+
+def tree_digest(files: Mapping[str, str]) -> str:
+    """What `hash_tree` says of a folder with these files, given by their name and hash."""
     parts: list[bytes] = []
     for name in sorted(files):
-        parts += (name.encode("utf-8"), hash_file(files[name]).encode("ascii"))
+        parts += (name.encode("utf-8"), files[name].encode("ascii"))
     return _digest("tree/1", parts)
 
 

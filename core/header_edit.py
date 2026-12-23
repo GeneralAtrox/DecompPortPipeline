@@ -3,16 +3,20 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.header_index import HeaderTree
 from core.header_members import Member, members
-from core.header_parse import Decl, closing_brace, squeeze
-from core.lean_proof import Layout
+from core.header_parse import Decl, closing_brace
+from core.lean_proof import Layout, field_expressions
 from core.schema import HeaderChangeRequest
+from core.type_facts import PURE, Fact
 
-_PLACEHOLDER = re.compile(r"_*(?:field|unk|unknown|pad|padding|gap|dummy)_?\w*", re.IGNORECASE)
+# Names that say no more than where a field is; `FieldOfView` is a real one.
+_PLACEHOLDER = re.compile(
+    r"(?:field|pad|unk)_0x[0-9a-fA-F]+|_pad[0-9]+|reserved_[0-9]+|field_[0-9]+"
+)
 _LABELS = re.compile(r"(?:\s*(?:public|protected|private)\s*:(?!:))*\s*")
 
 
@@ -22,21 +26,42 @@ class ChangeRefused(ValueError):
 
 @dataclass(frozen=True)
 class Edit:
-    """One header with its new text, and which sizes, offsets and slots that adds or removes."""
+    """One header with its new text, and what has to come out of that."""
 
     path: Path
     text: str
-    added: Layout = Layout({})
-    removed: str = ""
+    target: str = ""  # the changed class
+    removed: str = ""  # the field, or the function as the type records name it
+    fields: Mapping[str, int | None] = field(default_factory=dict)  # new ones, with their offset
+    function: str = ""  # the name of a new virtual one
+    entry: Fact | None = None  # the place in the virtual table that it takes
 
-    def after(self, before: Layout, is_same: bool) -> Layout:
-        """The layout that has to come out. On a build whose class looks different to begin with
-        (`is_same` is False) nothing is said about the new member, only about all others."""
-        values = {name: n for name, n in before.values.items() if name != self.removed}
-        slots = {name: n for name, n in before.slots.items() if name != self.removed}
-        if is_same:
-            values, slots = {**values, **self.added.values}, {**slots, **self.added.slots}
-        return Layout(values, slots)
+    def after(self, before: Layout) -> Layout:
+        """The layout that has to come out: nothing but the asked-for change, in no class. On a
+        build whose class looks different to begin with, the place of the new member is open."""
+        if self.function:
+            return self._after_function(before)
+        if not self.fields:
+            return before
+        gone = field_expressions(self.target, self.removed)
+        values = {name: n for name, n in before.values.items() if name not in gone}
+        types = before.types.with_fields(self.target, self.removed, self.fields)
+        return replace(before, values=values, types=types)
+
+    def _after_function(self, before: Layout) -> Layout:
+        old = f"{self.target}::{self.removed.partition('(')[0]}"
+        slots = {name: n for name, n in before.slots.items() if name != old}
+        if self.entry.text != PURE:
+            types = before.types.with_function(self.target, self.entry, self.function)
+        else:
+            types = before.types.with_pure_function(
+                self.target, self.entry.at, self.removed, self.function
+            )
+        return replace(before, slots=slots, types=types)
+
+    def on_other_layout(self) -> Edit:
+        """The same edit for a build whose class is not that of the evidence."""
+        return replace(self, fields=dict.fromkeys(self.fields))
 
 
 def edit_header(request: HeaderChangeRequest, tree: HeaderTree, layout: Layout) -> Edit:
@@ -69,25 +94,25 @@ def _add_field(
     if not new or any(m.kind != "field" or m.is_static for m in new):
         raise ChangeRefused(f"{request.proposed_c_decl!r} declares no field")
     names = [name for member in new for name in member.names]
-    prefix = f"offsetof({decl.name}, "
-    offsets = {k[len(prefix) : -1]: v for k, v in layout.values.items() if k.startswith(prefix)}
+    offsets = layout.types.fields(decl.qualified)  # private ones and bit fields too
     if known := [name for name in names if name in offsets and offsets[name] != wanted]:
         raise ChangeRefused(f"{decl.name} has a field {known[0]} already")
     removed = ""
     there = [name for name, offset in offsets.items() if offset == wanted]
     later = sorted((offset, name) for name, offset in offsets.items() if offset > wanted)
     if there:
-        if not _PLACEHOLDER.fullmatch(there[0]):
-            raise ChangeRefused(f"{decl.name}::{there[0]} is at {wanted:#x} already")
+        if named := [name for name in there if not _PLACEHOLDER.fullmatch(name)]:
+            raise ChangeRefused(f"{decl.name}::{named[0]} is at {wanted:#x} already")
         start, end = _field_span(decl, there[0])
-        removed = f"{prefix}{there[0]})"
+        removed = there[0]
     elif later:
         start = end = _field_span(decl, later[0][1])[0]
     else:
         start = end = _end_of_fields(tree, decl)
-    added = Layout({f"{prefix}{names[0]})": wanted})
+    fields = {name: None for name in names} | {names[0]: wanted}
     filler = "" if there else "\n\t"
-    return _edited(tree, decl, (start, end), f"{text};{filler}", added, removed)
+    path, new_text = _edited(tree, decl, (start, end), f"{text};{filler}")
+    return Edit(path, new_text, decl.qualified, removed, fields)
 
 
 def _field_span(decl: Decl, name: str) -> tuple[int, int]:
@@ -102,7 +127,8 @@ def _field_span(decl: Decl, name: str) -> tuple[int, int]:
 
 
 def _end_of_fields(tree: HeaderTree, decl: Decl) -> int:
-    fields = [m.names[-1] for m in tree.members(decl) if m.kind == "field" and not m.is_static]
+    members_ = (m for m in tree.members(decl) if m.kind == "field" and not m.is_static)
+    fields = [member.names[-1] for member in members_ if member.names]
     return _field_span(decl, fields[-1])[1] if fields else len(decl.inner)
 
 
@@ -117,18 +143,29 @@ def _fix_slot(
     new = list(members(f"{text};", "struct", tree.find_macro))
     if len(new) != 1 or new[0].kind != "method" or not new[0].is_virtual or "{" in text:
         raise ChangeRefused(f"{request.proposed_c_decl!r} declares no single virtual function")
-    end = layout.slots.get(f"{decl.name}::<end>")
-    own = [member for group in tree.virtuals(decl).groups.values() for member in group]
+    name = new[0].name
+    facts = layout.types.of(decl.qualified)
+    end, entry = layout.slots.get(f"{decl.qualified}::<end>"), facts.get(f"vtable[{offset // 4}]")
+    # The compiler fills the slots of overloaded functions from the last one to the first.
+    own = [member for group in tree.virtuals(decl).groups.values() for member in reversed(group)]
     slot = offset // 4 - ((end or 0) - len(own))
-    if end is None or offset % 4 or not 0 <= slot < len(own):
+    if end is None or entry is None or offset % 4 or not 0 <= slot < len(own):
         raise ChangeRefused(f"{decl.name} adds no virtual function at {offset:#x}")
     old = own[slot]
+    if entry.text == PURE:
+        removed = next((k for k, f in facts.items() if f.kind == "slot" and f.at == offset), "")
+        is_overload = any(m.name == name for m in tree.members(decl) if m is not old)
+        if is_overload or removed.partition("(")[0] != old.name:
+            raise ChangeRefused(f"overloads of pure functions of {decl.name} can't be told apart")
+    else:
+        removed = old.name
+        if not (re.fullmatch(r"\w+", name) and entry.text.startswith(f"?{old.name}@")):
+            raise ChangeRefused(f"{decl.name} has {entry.text} at {offset:#x}, not {old.name}")
     start, stop = _method_span(tree, decl, old)
     body = decl.inner[start:stop].find("{")
     kept = f" {_raw(tree, decl)[start + body : stop]}" if body >= 0 else ";"
-    is_overload = any(m.name == new[0].name for m in tree.members(decl) if m is not old)
-    added = Layout({}, {} if is_overload else {f"{decl.name}::{new[0].name}": offset // 4})
-    return _edited(tree, decl, (start, stop), text + kept, added, f"{decl.name}::{old.name}")
+    path, new_text = _edited(tree, decl, (start, stop), text + kept)
+    return Edit(path, new_text, decl.qualified, removed, function=name, entry=entry)
 
 
 def _method_span(tree: HeaderTree, decl: Decl, member: Member) -> tuple[int, int]:
@@ -175,34 +212,8 @@ def _raw(tree: HeaderTree, decl: Decl) -> str:
 
 
 def _edited(
-    tree: HeaderTree, decl: Decl, span: tuple[int, int], new: str, added: Layout, removed: str
-) -> Edit:
+    tree: HeaderTree, decl: Decl, span: tuple[int, int], new: str
+) -> tuple[Path, str]:
     raw = tree.sources.texts[Path(decl.file)]
     start, end = (decl.body[0] + at for at in span)
-    return Edit(Path(decl.file), raw[:start] + new + raw[end:], added, removed)
-
-
-def broken_overrides(before: HeaderTree, after: HeaderTree, name: str) -> list[str]:
-    """Classes derived from `name` that have another number of virtual functions afterwards,
-    because one of theirs overrides nothing any more or overrides something new."""
-    found = []
-    for derived in sorted(_derived_from(before, name)):
-        old, new = before.find_type(derived), after.find_type(derived)
-        if old and new and before.virtuals(old).count != after.virtuals(new).count:
-            found.append(derived)
-    return found
-
-
-def _derived_from(tree: HeaderTree, name: str) -> set[str]:
-    children: Mapping[str, set[str]] = {}
-    for decls in tree.types.values():
-        for decl in decls:
-            for base in re.findall(r"\w+", squeeze(decl.bases)) if decl.kind == "type" else ():
-                children.setdefault(base, set()).add(decl.name)
-    found, pending = set(), [name]
-    while pending:
-        for child in children.get(pending.pop(), ()):
-            if child not in found:
-                found.add(child)
-                pending.append(child)
-    return found
+    return Path(decl.file), raw[:start] + new + raw[end:]

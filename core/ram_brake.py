@@ -1,7 +1,8 @@
 """Admission control for heavy analysis work: the host RAM brake and slot accounting.
 
-The brake is asked before a slot is taken, never while one is held, so a waiting caller cannot
-block the workers whose exit would free memory.
+The brake is waited for before a slot is taken, never while one is held, so a waiting caller cannot
+block the workers whose exit would free memory. With a slot in hand, a caller only looks once more
+whether the RAM is still clear, and gives the slot back if not.
 """
 from __future__ import annotations
 
@@ -54,6 +55,10 @@ class RamBrake:
         waiting caller runs it, whichever pool the caller belongs to."""
         with self._lock:
             self._reliefs.append(relief)
+
+    def is_clear(self) -> bool:
+        """Whether RAM is below the limit now, without waiting."""
+        return self._sampler() < self.threshold_pct
 
     def admit(self, timeout_s: float | None = None) -> float:
         """Return the seconds waited once RAM is below the limit, else RamBrakeTimeoutError."""

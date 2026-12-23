@@ -48,7 +48,12 @@ _OUTPUT_TAIL = 2000
 
 
 class CompileError(RuntimeError):
-    """The compiler failed, ran too long or wrote no object."""
+    """The compiler failed, ran too long or wrote no object. The message has only the end of what
+    it said, `output` all of it."""
+
+    def __init__(self, message: str, output: str = "") -> None:
+        super().__init__(message)
+        self.output = output
 
 
 # --- compiling --------------------------------------------------------------------------------
@@ -180,7 +185,7 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
             raise CompileError(f"cannot start {command[0]}: {error}") from error
     if result.returncode or not object_path.is_file():
         text = log.read_bytes().decode("utf-8", "replace").strip()
-        raise CompileError(f"exit code {result.returncode}: {text[-_OUTPUT_TAIL:]}")
+        raise CompileError(f"exit code {result.returncode}: {text[-_OUTPUT_TAIL:]}", text)
     return object_path
 
 

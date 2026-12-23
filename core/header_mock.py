@@ -2,7 +2,8 @@
 
 The checks of headers, snapshots and requests can so be tried where no compiler is. It takes the
 flags of MSVC, writes and reads a PCH (the text of the headers), and writes a COFF object with the
-constant table and the pointers to virtual functions that `lean_proof` asks for.
+constant table, the pointers to virtual functions, the virtual tables and the type records that
+`lean_proof` asks for.
 """
 from __future__ import annotations
 
@@ -13,12 +14,18 @@ from pathlib import Path
 
 from core.header_compile import HeaderCompiler
 from core.header_index import HeaderTree
+from core.header_mock_types import Laid, Placed, TypeWriter, virtual_table
 from core.header_parse import Decl, evaluate, split_commas
 from core.header_sources import HeaderSources, read_text
 from matching.multi_ver import CompileError, Toolchain
 
 _INCLUDE = re.compile(r"^[ \t]*#[ \t]*include[ \t]*([<\"])([^>\"]+)[>\"].*$", re.MULTILINE)
-_ASKED = re.compile(r"sizeof\((\w[\w:]*)\)|offsetof\((\w[\w:]*), (\w+)\)")
+_ASKED = re.compile(
+    r"sizeof\((\w[\w:]*)\)|offsetof\((\w[\w:]*), (\w+)\)|sizeof\(\(\((\w[\w:]*)\*\)0\)->(\w+)\)"
+)
+_BITS = re.compile(r"(.*?)\b(\w+)?\s*(?<!:):(?!:)\s*(\d+)")
+_COPIED = re.compile(r"struct (dp_table_\d+) :")
+_SHOWN = re.compile(r"struct dp_type_\d+ \{ (\w+)\* it; \};")
 _ASSERT = re.compile(r"(?:typedef char \w+\[\(|static_assert\()(.+?\)) == (\d+)[),]")
 _SLOT = re.compile(r"void (dp_slot_of_\d+)\(\) \{ dp_sink\(0, &(\w[\w:]*)::(\w+)\); \}")
 _SIZES = {"char": 1, "bool": 1, "short": 2, "wchar_t": 2, "int": 4, "long": 4, "float": 4, "enum": 4}
@@ -64,8 +71,9 @@ def run_mock(job, source: bytes, folder: Path) -> Path:
     rows = re.search(r"_dp_layout\[\] = \{(.*?)\n\}", text, re.DOTALL)
     table = [model.answer(row) for row in split_commas(rows[1])] if rows else []
     slots = {name: (owner, model.slot(owner, f)) for name, owner, f in _SLOT.findall(text)}
+    has_types = any(flag.startswith("/Z7") for flag in flags)
     path = folder / "work.obj"
-    path.write_bytes(_object(table, slots))
+    path.write_bytes(_object(table, slots, model.tables(text), model.types(text) if has_types else b""))
     return path
 
 
@@ -87,23 +95,37 @@ def _with_includes(text: str, places: list[Path], seen: set[str]) -> str:
 
 @dataclass
 class _Model:
-    """Sizes and offsets as MSVC lays classes out: no bit fields, no virtual bases."""
+    """Sizes and offsets as MSVC lays classes out: no virtual bases, no classes in classes."""
 
     tree: HeaderTree
-    known: dict[str, tuple[int, int, dict[str, int]]] = field(default_factory=dict)
+    known: dict[str, Laid] = field(default_factory=dict)
 
     @classmethod
     def of(cls, text: str) -> _Model:
         return cls(HeaderTree(HeaderSources(()).with_changes({Path("tu.h"): text})))
 
     def answer(self, asked: str) -> int:
+        whole, _, less = asked.partition(" - ")
+        if less:
+            return self.answer(whole) - self.answer(less)
         match = _ASKED.fullmatch(asked.strip())
-        size, _, offsets = self.layout(match[1] or match[2])
         if match[1]:
-            return size
-        if match[3] not in offsets:
-            raise CompileError(f"error C2039: '{match[3]}' : is not a member of '{match[2]}'")
-        return offsets[match[3]]
+            return self.layout(match[1]).size
+        owner, name = match[2] or match[4], match[3] or match[5]
+        found = self._find_field(owner, name)
+        if found is None:
+            raise CompileError(f"error C2039: '{name}' : is not a member of '{owner}'")
+        return found[0] if match[2] else found[1]
+
+    def _find_field(self, owner: str, name: str) -> tuple[int, int] | None:
+        laid = self.layout(owner)
+        for one in laid.fields:
+            if one.name == name:
+                return one.offset, one.size
+        for base, start in laid.bases:
+            if found := self._find_field(base, name):
+                return start + found[0], found[1]
+        return None
 
     def _class(self, name: str) -> Decl:
         decl = self.tree.find_type(name)
@@ -111,33 +133,49 @@ class _Model:
             raise CompileError(f"error C2027: use of undefined type '{name}'")
         return decl
 
-    def layout(self, name: str) -> tuple[int, int, dict[str, int]]:
-        """Size, alignment and offsets."""
+    def layout(self, name: str) -> Laid:
         if name not in self.known:
-            decl = self._class(name)
-            pack, bases = decl.pack or 8, self.tree.bases(decl)
-            size, align, offsets = 0, 1, {}
-            if self.tree.has_virtuals(decl) and not any(map(self.tree.has_virtuals, bases)):
-                size = align = _POINTER
-
-            def place(room: int, wants: int) -> int:
-                nonlocal size, align
-                wants = min(wants, pack)
-                start = -(-size // wants) * wants
-                size, align = start + room, max(align, wants)
-                return start
-
-            for base in bases:
-                inner = self.layout(base.name)
-                start = place(inner[0], inner[1])
-                offsets |= {field: start + offset for field, offset in inner[2].items()}
-            for member in self.tree.members(decl):
-                if member.is_layout:
-                    for one in split_commas(member.text):
-                        offsets[member.names[0]] = place(*self._room(one))
-            size = -(-max(size, 1) // align) * align
-            self.known[name] = size, align, offsets
+            self.known[name] = self._lay_out(self._class(name))
         return self.known[name]
+
+    def _lay_out(self, decl: Decl) -> Laid:
+        pack, bases = decl.pack or 8, self.tree.bases(decl)
+        size, align, fields, places = 0, 1, [], []
+        unit, used = 0, 0  # of the bit fields that share their bytes
+        if self.tree.has_virtuals(decl) and not any(map(self.tree.has_virtuals, bases)):
+            size = align = _POINTER
+
+        def place(room: int, wants: int) -> int:
+            nonlocal size, align
+            wants = min(wants, pack)
+            start = -(-size // wants) * wants
+            size, align = start + room, max(align, wants)
+            return start
+
+        for base in bases:
+            inner = self.layout(base.name)
+            places.append((base.name, place(inner.size, inner.align)))
+        for member in self.tree.members(decl):
+            if not member.is_layout:
+                continue
+            if bits := _BITS.fullmatch(member.text):
+                room, wants = self._room(bits[1])
+                width = int(bits[3])
+                if room != unit or used + width > 8 * room:
+                    place(room, wants)
+                    unit, used = room, 0
+                if bits[2]:
+                    one = Placed(bits[2], member.access, size - unit, unit, bits[1], used, width)
+                    fields.append(one)
+                used += width
+                continue
+            unit = used = 0
+            for one in split_commas(member.text):
+                room, wants = self._room(one)
+                text = re.sub(rf"\b{member.name}\b", "", one)
+                fields.append(Placed(member.name, member.access, place(room, wants), room, text))
+        size = -(-max(size, 1) // align) * align
+        return Laid(size, align, tuple(fields), tuple(places))
 
     def _room(self, text: str) -> tuple[int, int]:
         count = 1
@@ -154,23 +192,30 @@ class _Model:
         elif decl is not None and decl.kind == "enum":
             size = align = _SIZES["enum"]
         else:
-            size, align, _ = self.layout(kind)
+            size, align = self.layout(kind).size, self.layout(kind).align
         return size * count, align
 
     def slot(self, owner: str, name: str) -> int:
         """Of a virtual function in the table, or -1 for another function."""
-        decl = self._class(owner)
-        bases = self.tree.bases(decl)
-        first = self._slots(bases[0]) if bases else 0
-        for group, found in self.tree.virtuals(decl).groups.items():
-            if group == name:
-                return first
-            first += len(found)
-        return self.slot(bases[0].name, name) if bases else -1
+        table = virtual_table(self.tree, self._class(owner))
+        return next((n for n, slot in enumerate(table) if slot.signature[0] == name), -1)
 
-    def _slots(self, decl: Decl) -> int:
-        bases = self.tree.bases(decl)
-        return (self._slots(bases[0]) if bases else 0) + self.tree.virtuals(decl).count
+    def tables(self, text: str) -> dict[str, list[str]]:
+        """What each place of the tables refers to that the source makes the compiler write."""
+        return {
+            name: [slot.target for slot in virtual_table(self.tree, self._class(name))]
+            for name in _COPIED.findall(text)
+        }
+
+    def types(self, text: str) -> bytes:
+        asked = [name for name in _SHOWN.findall(text) if self.layout(name)]
+        for index, _ in enumerate(asked):
+            self.layout(f"dp_type_{index}")
+        writer = TypeWriter(self.tree, self.known)
+        for index, name in enumerate(asked):
+            writer.define(name)
+            writer.define(f"dp_type_{index}")
+        return writer.section()
 
 
 # --- the object -------------------------------------------------------------------------------
@@ -185,30 +230,46 @@ def _thunk(owner: str, slot: int) -> str:
     return f"??_9{owner}@@$B{digits}@AE"
 
 
-def _object(table: list[int], slots: dict[str, tuple[str, int]]) -> bytes:
-    """A COFF object with the table in `.rdata` and four bytes of code for each function."""
-    data = struct.pack(f"<{len(table)}I", *table) or bytes(4)
-    code = bytes(4 * max(len(slots), 1))
+def _object(
+    table: list[int], slots: dict[str, tuple[str, int]], tables: dict[str, list[str]], types: bytes
+) -> bytes:
+    """A COFF object: the table in `.rdata`, four bytes of code for each function, a section for
+    each virtual table, and the type records."""
+    sections = [
+        (b".rdata", 0x40300040, struct.pack(f"<{len(table)}I", *table) or bytes(4), []),
+        (b".text", 0x60300020, bytes(4 * max(len(slots), 1)), []),
+    ]
     symbols = [("__dp_layout", 0, 1, 0, 2)]
-    relocs = b""
+
+    def refer(relocs: list[bytes], at: int, name: str) -> None:
+        relocs.append(struct.pack("<IIH", at, len(symbols), 6))
+        symbols.append((name, 0, 0, 0x20, 2))
+
     for index, (name, (owner, slot)) in enumerate(slots.items()):
         symbols.append((f"_{name}", 4 * index, 2, 0x20, 2))
         if slot >= 0:
-            relocs += struct.pack("<IIH", 4 * index, len(symbols), 6)
-            symbols.append((_thunk(owner, slot), 0, 0, 0x20, 2))
-    data_at = 20 + 2 * 40
-    code_at = data_at + len(data)
-    relocs_at = code_at + len(code)
-    count = len(relocs) // 10
-    head = struct.pack("<HHIIIHH", 0x14C, 2, 0, relocs_at + len(relocs), len(symbols), 0, 0)
-    row = "<8sIIIIIIHHI"
-    head += struct.pack(row, b".rdata", 0, 0, len(data), data_at, 0, 0, 0, 0, 0x40300040)
-    head += struct.pack(
-        row, b".text", 0, 0, len(code), code_at, relocs_at, 0, count, 0, 0x60300020
-    )  # fmt: skip
-    strings, rows = b"", b""
+            refer(sections[1][3], 4 * index, _thunk(owner, slot))
+    for name, targets in tables.items():
+        relocs: list[bytes] = []
+        sections.append((b".rdata", 0x40300040, bytes(4 * len(targets)) or bytes(4), relocs))
+        symbols.append((f"??_7{name}@@6B@", 0, len(sections), 0, 2))
+        for index, target in enumerate(targets):
+            refer(relocs, 4 * index, target)
+    if types:
+        sections.append((b".debug$T", 0x42100040, types, []))
+    rows, body = b"", b""
+    at = 20 + 40 * len(sections)
+    for name, flags, data, relocs in sections:
+        start = at + len(body)
+        body += data + b"".join(relocs)
+        rows += struct.pack(
+            "<8sIIIIIIHHI", name, 0, 0, len(data), start, start + len(data) if relocs else 0, 0,
+            len(relocs), 0, flags,
+        )  # fmt: skip
+    head = struct.pack("<HHIIIHH", 0x14C, len(sections), 0, at + len(body), len(symbols), 0, 0)
+    strings, listed = b"", b""
     for name, value, section, kind, storage in symbols:
-        rows += struct.pack("<II", 0, 4 + len(strings))
-        rows += struct.pack("<IhHBB", value, section, kind, storage, 0)
+        listed += struct.pack("<II", 0, 4 + len(strings))
+        listed += struct.pack("<IhHBB", value, section, kind, storage, 0)
         strings += name.encode("ascii") + b"\0"
-    return head + data + code + relocs + rows + struct.pack("<I", 4 + len(strings)) + strings
+    return head + rows + body + listed + struct.pack("<I", 4 + len(strings)) + strings

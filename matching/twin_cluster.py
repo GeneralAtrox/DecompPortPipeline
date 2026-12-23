@@ -45,25 +45,31 @@ class TwinCluster(Record):
     compilers: dict[str, str] = field(default_factory=dict)
 
 
-def _identity(site: RelocSite, seen: dict[str, int]) -> tuple:
-    """What a relocation refers to, told the same way whichever build it comes from."""
+Names = Mapping[int, str]  # what a build has at an address
+
+
+def _identity(site: RelocSite, seen: dict[str, int], names: Names) -> tuple:
+    """What a relocation refers to, told the same way whichever build it comes from. A linked
+    program gives only the target's address; `names` says what is there."""
     if site.target_kind == "self":
         return ("self",)
-    name = site.target_name
+    name, kind = site.target_name, site.target_kind
+    if kind == "address" and (known := names.get(int(name, 16))):
+        name, kind = known, "named"
     if found := _SOURCE_PATH.match(name):  # `__FILE__`: the checkout folder differs, not the file
         return ("file", found[1].casefold())
-    if not (site.target_kind in _PLACE_KINDS or _PLACE_NAME.match(name)):
+    if not (kind in _PLACE_KINDS or _PLACE_NAME.match(name)):
         # A name is the identity, whether this build's split object defines it or imports it.
         return ("name", name)
     if site.target_const_bytes_b64 is not None:
-        nested = _relocation_shape(site.target_relocs)
+        nested = _relocation_shape(site.target_relocs, names)
         return ("bytes", site.target_const_bytes_b64, nested)
     return ("place", seen.setdefault(name, len(seen)))
 
 
-def _relocation_shape(relocs: Iterable[RelocSite]) -> tuple:
+def _relocation_shape(relocs: Iterable[RelocSite], names: Names) -> tuple:
     seen: dict[str, int] = {}
-    return tuple((s.offset, s.kind, s.addend, _identity(s, seen)) for s in relocs)
+    return tuple((s.offset, s.kind, s.addend, _identity(s, seen, names)) for s in relocs)
 
 
 def _same_relocations(one: tuple, other: tuple) -> bool:
@@ -92,7 +98,7 @@ class _Shape:
         return same and _same_relocations(self.relocations, other.relocations)
 
 
-def _shape(record: SliceRecord) -> _Shape:
+def _shape(record: SliceRecord, names: Names) -> _Shape:
     adapter = get_adapter(record.arch)
     masked = adapter.mask_relocs(record.raw_bytes, record.relocs)
     masked = masked[: record.size - record.alignment_nops]
@@ -107,7 +113,7 @@ def _shape(record: SliceRecord) -> _Shape:
                 if not _STACK.search(part):
                     constants |= {n for n in _NUMBER.findall(part) if n not in ("0", "1")}
         lines.append(f"{insn.mnemonic} {_REGISTER.sub('r', operands)}".strip())
-    shape = _relocation_shape(record.relocs)
+    shape = _relocation_shape(record.relocs, names)
     targets = [target for *_, target in shape]
     references = frozenset(t for t in targets if t[0] in ("name", "bytes", "file"))
     return _Shape(
@@ -150,11 +156,13 @@ def cluster_twins(
     records: Iterable[SliceRecord],
     *,
     compilers: Mapping[str, str] | None = None,
+    names: Mapping[str, Names] | None = None,
     similarity_floor: float = SIMILARITY_FLOOR,
 ) -> list[TwinCluster]:
     """One cluster for each symbol present in two or more builds, in symbol order.
 
     `compilers` maps a build to its compiler, and wins over a record's own fingerprint.
+    `names` gives each linked build's names by address, so that calls of two functions differ.
     """
     by_symbol: dict[str, dict[str, SliceRecord]] = {}
     for record in records:
@@ -174,7 +182,7 @@ def cluster_twins(
         }
         versions: list[tuple[_Shape, list[str]]] = []
         for build in sorted(builds):
-            shape = _shape(builds[build])
+            shape = _shape(builds[build], (names or {}).get(build, {}))
             for seen, group in versions:
                 if seen.identical_to(shape):
                     group.append(build)

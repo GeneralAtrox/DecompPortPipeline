@@ -1,9 +1,11 @@
 """Prove that the classes in a lean header are laid out as in the full headers.
 
-First the compiler writes the size of every class and the offset of every field into a table, with
-the full headers or their PCH in front. The object is only read, never run. Then those numbers
-become assertions that are compiled against the lean header alone. Virtual tables are compared by
-the slots that both compiles give to the same functions.
+First the compiler writes the size and alignment of every class, and the offset and size of every
+field, into a table, with the full headers or their PCH in front. The object is only read, never
+run. Then those numbers become assertions that are compiled against the lean header alone.
+
+What an expression can't ask about, such as private members, bit fields and the order of overloaded
+functions, comes from the type records that both compiles write into their objects.
 """
 from __future__ import annotations
 
@@ -14,11 +16,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
-from core.header_compile import HeaderCompiler, error_lines
+from core.header_compile import ONE_READER, HeaderCompiler, error_lines
 from core.header_index import HeaderTree
 from core.header_sources import HeaderSources
 from core.lean_select import LEAN_NAME, LeanContext
 from core.lean_text import KeptClass
+from core.type_facts import TypeFacts
+from core.type_records import read_facts, record_source
+from core.virtual_tables import has_overloads, table_probes, with_tables
 from formats.object_unit import ObjectUnit
 from matching.multi_ver import CompileError
 
@@ -29,10 +34,16 @@ _THUNK = re.compile(r"\?\?_9.*\$B(\d|[A-P]+@)A[A-Z]$")
 
 @dataclass(frozen=True)
 class Layout:
-    """Sizes and offsets by the C expression that gives them, and virtual slots by function."""
+    """Sizes and offsets by the C expression that gives them, virtual slots by function, and what
+    the type records say about every member."""
 
     values: Mapping[str, int]
     slots: Mapping[str, int] = field(default_factory=dict)
+    types: TypeFacts = TypeFacts()
+
+    @property
+    def count(self) -> int:
+        return len(self.values) + len(self.slots) + self.types.count
 
     def differences(self, other: Layout) -> tuple[str, ...]:
         """What has another value in `other`, or none."""
@@ -41,7 +52,7 @@ class Layout:
             for name, value in mine.items():
                 if theirs.get(name) != value:
                     found.append(f"{name} is {theirs.get(name)}, expected {value}")
-        return tuple(found)
+        return (*found, *self.types.differences(other.types))
 
 
 @dataclass(frozen=True)
@@ -49,24 +60,27 @@ class LayoutProof:
     build_id: str
     assertions: int
     slots: int
-    unproven: tuple[str, ...]  # members that `offsetof` can't be asked about
+    unproven: tuple[str, ...]  # members that neither an expression nor a type record tells of
     mismatches: tuple[str, ...] = ()
     error: str | None = None
     seconds: float = 0.0
 
     @property
     def passed(self) -> bool:
-        return bool(self.assertions) and not self.mismatches and self.error is None
+        is_whole = bool(self.assertions) and not self.unproven
+        return is_whole and not self.mismatches and self.error is None
 
 
 @dataclass(frozen=True)
 class Questions:
     """What to ask the compiler about some classes."""
 
-    expressions: tuple[str, ...]  # sizes and offsets
+    expressions: tuple[str, ...]  # sizes, alignments and offsets
     functions: tuple[tuple[str, str], ...] = ()  # virtual ones whose name alone tells them apart
     bases: tuple[str, ...] = ()  # classes whose number of slots a derived class shows
-    aligned: tuple[str, ...] = ()  # classes whose alignment is asked for too
+    helpers: str = ""  # the classes that show the alignment of others
+    described: tuple[str, ...] = ()  # classes whose type records are read
+    tables: tuple[str, ...] = ()  # those whose virtual tables are read too
 
     @property
     def slot_names(self) -> list[str]:
@@ -74,33 +88,51 @@ class Questions:
         return named + [f"{base}::{_END}" for base in self.bases]
 
     @property
-    def numbers(self) -> list[str]:
-        return [*self.expressions, *(alignment_of(index) for index in range(len(self.aligned)))]
+    def probes(self) -> str:
+        return record_source(self.described) + table_probes(self.tables)
 
-    @property
-    def helpers(self) -> str:
-        """The classes that show the alignment of others."""
-        rows = (f"struct dp_align_{i} {{ char first; {n} it; }};" for i, n in enumerate(self.aligned))
-        return "".join(f"{row}\n" for row in rows)
+    def read_facts(self, unit: ObjectUnit) -> TypeFacts:
+        """What the object of a source with `probes` says."""
+        if not self.described:
+            return TypeFacts()
+        return with_tables(read_facts(unit, self.described), unit, self.tables)
 
 
-def alignment_of(index: int) -> str:
-    return f"offsetof(dp_align_{index}, it)"
+def field_expressions(owner: str, name: str) -> tuple[str, str]:
+    """The place and the size of a field that anyone may use."""
+    return f"offsetof({owner}, {name})", f"sizeof((({owner}*)0)->{name})"
+
+
+def _alignment(kept: KeptClass) -> tuple[str, str]:
+    """An expression that gives the class's alignment, and the class that it needs. A derived class
+    shows it even where there can be no object of the class itself."""
+    helper = "dp_align_" + re.sub(r"\W+", "_", kept.name)
+    if kept.decl.key == "union":
+        return f"offsetof({helper}, it)", f"struct {helper} {{ char first; {kept.name} it; }};\n"
+    text = f"sizeof({helper}) - sizeof({kept.name})"
+    return text, f"struct {helper} : public {kept.name} {{ char tail; }};\n"
 
 
 def questions_about(classes: Iterable[KeptClass], tree: HeaderTree) -> Questions:
-    expressions, functions, bases = [], [], []
+    expressions, functions, bases, helpers, described, tables = [], [], [], "", [], []
     for kept in classes:
-        expressions.append(f"sizeof({kept.name})")
-        expressions += [f"offsetof({kept.name}, {name})" for name in kept.fields]
+        alignment, helper = _alignment(kept)
+        helpers += helper
+        described.append(kept.name)
+        expressions += [f"sizeof({kept.name})", alignment]
+        expressions += [text for name in kept.fields for text in field_expressions(kept.name, name)]
         if tree.has_virtuals(kept.decl):
             bases.append(kept.name)
+        if has_overloads(tree, kept.decl):
+            tables.append(kept.name)
         names = [m.name for m in tree.members(kept.decl) if m.kind == "method"]
         for member in kept.functions:
             is_plain = member.access == "public" and re.fullmatch(r"\w+", member.name)
             if member.is_virtual and is_plain and names.count(member.name) == 1:
                 functions.append((kept.name, member.name))
-    return Questions(tuple(expressions), tuple(functions), tuple(bases))
+    return Questions(
+        tuple(expressions), tuple(functions), tuple(bases), helpers, tuple(described), tuple(tables)
+    )  # fmt: skip
 
 
 # --- what the compiler makes of the headers ---------------------------------------------------
@@ -159,16 +191,23 @@ def _number(text: str) -> int:
 
 
 def measure(
-    compiler: HeaderCompiler, prologue: str, asked: Questions,
-    files: Mapping[str, str] | None = None,
-) -> Layout:  # fmt: skip
+    compiler: HeaderCompiler, prologue: str, asked: Questions
+) -> Layout:
     """The layout behind `prologue`, which holds the `#include` lines."""
-    source = prologue + asked.helpers + table_source(asked.numbers) + slot_source(asked)
-    unit = compiler.compile(source, files)
+    source = prologue + asked.helpers + table_source(asked.expressions) + slot_source(asked)
+    unit = compiler.compile(source)
     slots = read_slots(unit, asked.slot_names)
     if missing := [name for name in asked.slot_names if name not in slots]:
         raise CompileError(f"the object shows no slot for {', '.join(missing[:5])}")
-    return Layout(read_table(unit, asked.numbers), slots)
+    return Layout(read_table(unit, asked.expressions), slots, describe(compiler, prologue, asked))
+
+
+def describe(compiler: HeaderCompiler, prologue: str, asked: Questions) -> TypeFacts:
+    if not asked.described:
+        return TypeFacts()
+    unit = compiler.with_type_records().compile(prologue + asked.probes)
+    with ONE_READER:
+        return asked.read_facts(unit)
 
 
 # --- the proof --------------------------------------------------------------------------------
@@ -200,14 +239,19 @@ def prove_lean(
     `text` replaces the lean header's own text."""
     started = time.perf_counter()
     asked = questions_about(context.classes, tree)
-    hidden = tuple(f"{kept.name}::{name}" for kept in context.classes for name in kept.unproven)
-    proof = LayoutProof(master.build_id, len(asked.expressions), len(asked.slot_names), hidden)
+    proof = LayoutProof(master.build_id, len(asked.expressions), len(asked.slot_names), ())
     if not asked.expressions:
         return replace(proof, error=f"{context.unit} has no class whose layout can be asked for")
     try:
         truth = measure(master, include_lines(context, tree.sources), asked)
         wrong = check_lean(context.text if text is None else text, truth, master, asked)
-        proof = replace(proof, mismatches=wrong)
+        hidden = tuple(
+            f"{kept.name}::{name}"
+            for kept in context.classes
+            for name in kept.unproven
+            if name not in truth.types.of(kept.name)
+        )
+        proof = replace(proof, mismatches=wrong, unproven=hidden)
     except CompileError as error:
         proof = replace(proof, error=str(error))
     return replace(proof, seconds=time.perf_counter() - started)
@@ -216,13 +260,14 @@ def prove_lean(
 def check_lean(
     text: str, truth: Layout, compiler: HeaderCompiler, asked: Questions
 ) -> tuple[str, ...]:
-    """Compile the known layout as assertions against the lean header, then compare the slots.
-    Returns what differs."""
+    """Compile the known layout as assertions against the lean header, then compare the slots and
+    the type records. Returns what differs."""
     head = f'#include "{LEAN_NAME}"\n#include <stddef.h>\n{asked.helpers}'
     lines = assertion_lines(truth.values, compiler.has_static_assert)
-    source = head + "\n".join(lines) + "\n" + slot_source(asked)
+    source = head + "\n".join(lines) + "\n" + slot_source(asked) + asked.probes
     try:
-        unit = compiler.without_pch().compile(source, {LEAN_NAME: text})
+        ready = compiler.without_pch().with_type_records()
+        unit = ready.compile(source, {LEAN_NAME: text})
     except CompileError as error:
         first, names = head.count("\n") + 1, list(truth.values)
         lines_told = sorted(error_lines(error))
@@ -230,4 +275,5 @@ def check_lean(
         if not wrong:
             raise
         return tuple(f"{name} is not {truth.values[name]}" for name in wrong)
-    return Layout({}, truth.slots).differences(Layout({}, read_slots(unit, asked.slot_names)))
+    slots = Layout({}, truth.slots).differences(Layout({}, read_slots(unit, asked.slot_names)))
+    return (*slots, *truth.types.lean_differences(asked.read_facts(unit), asked.described))

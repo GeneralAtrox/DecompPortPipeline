@@ -1,13 +1,16 @@
 """Stage 3 of onboarding (`dp.py onboard --until headers`): freeze the project's headers, and a
 PCH for each build that has one, as a wave that never changes.
 
-A wave is kept for as long as what it was made from stays the same. A change makes the next one.
+Every folder that a build's flags include is frozen with them, the compiler's own too, so nothing
+that a compile reads can change under a wave. A wave is kept for as long as what it was made from
+stays the same. A change makes the next one.
 A build whose compiler cannot run here gets no PCH, and `headers.json` says why.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -19,6 +22,7 @@ from core.cleanroom import assert_clean_room_input, assert_clean_room_path
 from core.codec import require
 from core.filelock import FileLock, read_json
 from core.header_compile import HeaderCompiler
+from core.header_escape import change_folders, include_folders
 from core.header_snapshot import (
     PchSource,
     create_snapshot,
@@ -27,7 +31,7 @@ from core.header_snapshot import (
     snapshot_root,
     verify_snapshot_intact,
 )
-from core.header_sources import header_files
+from core.header_sources import frozen_files
 from core.onboard import Workspace, write_outputs
 from core.schema import BuildSpec
 from core.stamp import hash_file
@@ -37,7 +41,7 @@ HEADERS_SCHEMA = "onboard-headers/1"
 FIRST_WAVE = "wave-001"
 PCH_TIMEOUT_S = 180.0
 _WAVE = re.compile(r"wave-\d+")
-_INCLUDE_FLAG = re.compile(r"([/-]I)(.*)", re.DOTALL)
+_SYSTEM_HEADERS = ("stdio.h", "stddef.h", "windows.h", "cstdio")  # where one of these lies
 
 
 def header_roots(workspace: Workspace) -> list[Path]:
@@ -54,32 +58,56 @@ def header_roots(workspace: Workspace) -> list[Path]:
     for text in dict.fromkeys(named):
         root = assert_clean_room_input(workspace.root, text)
         require(root.is_dir(), f"header_roots: no folder {text}")
-        require(
-            not workspace.root.is_relative_to(root),
-            f"header_roots: {text!r} holds the whole workspace; name the folder of the headers",
-        )
+        _refuse_whole_workspace(workspace, root, f"header_roots: {text!r}")
         found.append(root)
-    return [r for r in found if not any(r != other and r.is_relative_to(other) for other in found)]
+    return _outermost(found)
+
+
+def _refuse_whole_workspace(workspace: Workspace, root: Path, what: str) -> None:
+    require(
+        not workspace.root.is_relative_to(root),
+        f"{what} holds the whole workspace; name the folder of the headers",
+    )
+
+
+def _outermost(folders: list[Path]) -> list[Path]:
+    return [f for f in folders if not any(f != other and f.is_relative_to(other) for other in folders)]
+
+
+def included_roots(workspace: Workspace, roots: list[Path]) -> list[Path]:
+    """The project's own folders of headers, and all others that the flags of a build with a PCH
+    name and that exist."""
+    found = list(roots)
+    for build in workspace.project.builds:
+        for text in include_folders(build.base_cflags) if build.pch else ():
+            if not (workspace.root / text).is_dir():
+                continue
+            root = assert_clean_room_input(workspace.root, os.fspath(workspace.root / text))
+            _refuse_whole_workspace(workspace, root, f"base_cflags of {build.id}: {text!r}")
+            if root not in found:
+                found.append(root)
+    return _outermost(found)
+
+
+def _is_system(root: Path, roots: list[Path]) -> bool:
+    """Whether a folder belongs to a compiler or an SDK. Its types are none of the project's."""
+    return root not in roots and any((root / name).is_file() for name in _SYSTEM_HEADERS)
 
 
 def compile_flags(workspace: Workspace, build: BuildSpec, roots: list[Path]) -> tuple[str, ...]:
     """The build's flags as a compile that reads its PCH, with every include folder absolute, so
-    that a snapshot can redirect the ones that it holds."""
-    flags, folder_next = [], False
-    for flag in build.base_cflags:
-        joined = _INCLUDE_FLAG.fullmatch(flag)
-        if folder_next:
-            flags.append(str(assert_clean_room_path(workspace.root / flag)))
-        elif joined and joined[2]:
-            flags += [joined[1], str(assert_clean_room_path(workspace.root / joined[2]))]
-        else:
-            flags.append(flag)
-        folder_next = bool(joined) and not joined[2]
+    that a snapshot can redirect it. A folder that is not there is left out."""
+
+    def full(text: str) -> str | None:
+        path = assert_clean_room_path(workspace.root / text)
+        return str(path) if path.is_dir() else None
+
+    flags = list(change_folders(build.base_cflags, full))
     header = assert_clean_room_path(workspace.root / build.pch.header)
     for folder in dict.fromkeys((header.parent, *roots)):
         if str(folder) not in flags:
             flags += ["/I", str(folder)]
-    home = workspace.root / ".work" / "pch" / build.id
+    home = workspace.root / ".work" / "pch" / build.id  # nothing is written there
     wanted = {"/FI": header.name, "/Yu": header.name, "/Fp": str(home / build.pch.pch_name)}
     for option, value in wanted.items():
         if not any(flag.startswith(option) for flag in flags):
@@ -127,7 +155,7 @@ def _key(workspace: Workspace, roots: list[Path], sources, skipped, ingest_key: 
         "headers": [
             [path.relative_to(root).as_posix(), hash_file(path), index]
             for index, root in enumerate(roots)
-            for path in header_files(root)
+            for path in frozen_files(root)
         ],
         "pch": [
             [
@@ -173,14 +201,18 @@ def freeze_headers(
     require(bool(roots), "the project names no header_roots and no pch header: nothing to freeze")
     registry = registry or load_registry(workspace.root)
     sources, skipped = pch_sources(workspace, roots, registry, runner)
+    every = included_roots(workspace, roots)
+    system = [root for root in every if _is_system(root, roots)]
     assert_clean_room_path(workspace.output)
     with FileLock(snapshot_root(workspace.root) / "headers.lock"):
-        key = _key(workspace, roots, sources, skipped, ingest_key)
+        key = _key(workspace, every, sources, skipped, ingest_key)
         folder, known = current_wave(workspace)
         if folder and known.get("key") == key:
             return known, True
         wave_id = _next_wave(workspace)
-        folder = create_snapshot(workspace.root, wave_id, roots, [s for _, s in sources])
+        folder = create_snapshot(
+            workspace.root, wave_id, every, [s for _, s in sources], system_roots=system
+        )
         snapshot = load_snapshot(folder)
         content = {
             "schema": HEADERS_SCHEMA,
@@ -189,6 +221,7 @@ def freeze_headers(
             "project": workspace.project.name,
             "wave_id": wave_id,
             "header_roots": [_shown(workspace, root) for root in roots],
+            "include_roots": [_shown(workspace, root) for root in every if root not in roots],
             "header_count": snapshot.header_count,
             "header_tree_sha256": snapshot.header_tree_sha256,
             "pch": [

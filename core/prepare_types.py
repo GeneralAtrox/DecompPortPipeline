@@ -21,7 +21,6 @@ _ASIDE = ("//", "#i")  # comments and includes say nothing about the class
 _WAVE_ID = re.compile(r"[A-Za-z0-9][\w.-]*")
 
 
-
 class Types:
     """The lean header of a function's class, as lines for its dossier."""
 
@@ -66,4 +65,4 @@ def type_roots(
                 warnings.append(f"no types: {error}")
                 return [], None
     snapshot = load_snapshot(folder)
-    return [folder / "headers" / root.name for root in snapshot.header_roots], snapshot.wave_id
+    return snapshot.project_folders(folder), snapshot.wave_id

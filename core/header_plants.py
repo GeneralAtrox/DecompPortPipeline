@@ -10,6 +10,7 @@ from pathlib import Path
 from core.cleanroom import MARKER, CleanRoomViolation
 from core.codec import load_json_file
 from core.filelock import write_json
+from core.header_compile import HeaderCompiler
 from core.header_index import HeaderTree
 from core.header_mock import mock_compiler, run_mock
 from core.header_requests import apply_batch_canary
@@ -24,6 +25,9 @@ from core.header_snapshot import (
     verify_snapshot_intact,
 )
 from core.header_sources import HeaderSources
+from core.layout_plants import CONTROLS as LAYOUT_CONTROLS
+from core.layout_plants import FAULTS as LAYOUT_FAULTS
+from core.layout_plants import LayoutProject
 from core.lean_proof import prove_lean
 from core.lean_select import select_lean_context
 from core.schema import ChangeEvidence, HeaderChangeRequest
@@ -237,4 +241,14 @@ def run_header_plants(folder: Path | None = None) -> PlantReport:
         "the true lean header": p.is_proven(),
         "headers of an ordinary project": p.can_freeze(p.headers),
     }
+    (folder / "layout").mkdir()
+    layout = LayoutProject(folder / "layout", _mock)
+    faults |= {name: check(layout) for name, check in LAYOUT_FAULTS.items()}
+    controls |= {name: check(layout) for name, check in LAYOUT_CONTROLS.items()}
     return judge_plants(faults, controls)
+
+
+def _mock(folder: Path, build: str, roots: tuple[Path, ...], pch: str) -> HeaderCompiler:
+    compiler = mock_compiler(folder, build, roots[0], pch)
+    others = (flag for root in roots[1:] for flag in ("/I", str(root)))
+    return replace(compiler, flags=(*others, *compiler.flags))

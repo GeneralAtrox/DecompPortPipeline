@@ -33,6 +33,7 @@ from core.lean_system import PLAIN
 _COMPILER_MACROS = {"_WIN32": "1", "_M_IX86": "600", "_MSC_VER": "1200", "__cplusplus": "1"}
 _DERIVED = ("_members", "_values", "_aliases", "_virtuals", "_signatures", "_inner", "_reads")
 MEMBER_ARGUMENT = re.compile(r"[<,]\s*&\s*(\w+)\s*::\s*(\w+)\s*(?=[,>])")  # `List<T, &T::Next>`
+_DEFINED = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)", re.MULTILINE)
 _NAME = re.compile(r"(?<![\w:])[A-Za-z_]\w*(?!\s*::)")
 
 
@@ -81,6 +82,21 @@ class HeaderTree:
             setattr(other, name, {})
         other._parse(changed)
         return other
+
+    def with_defines(self, defines: Mapping[str, str]) -> HeaderTree:
+        """The tree of another build. Only the files are read again that a macro can change."""
+        other = copy.copy(self)
+        given = {**_COMPILER_MACROS, **defines}
+        other._defines = {name: Macro(name, None, str(value)) for name, value in given.items()}
+        both = {*self._defines, *other._defines}
+        pending = {name for name in both if self._defines.get(name) != other._defines.get(name)}
+        words = self.sources.words
+        changed: set[Path] = set()
+        while pending:
+            more = {path for path in words if path not in changed and words[path] & pending}
+            changed |= more
+            pending = {name for path in more for name in _DEFINED.findall(self.sources.texts[path])}
+        return other.with_changes({path: self.sources.texts[path] for path in changed})
 
     def _parse(self, texts: Mapping[Path, str]) -> None:
         asked: dict[Path, set[str]] = defaultdict(set)
@@ -170,6 +186,10 @@ class HeaderTree:
                     pending += [(found, False) for found in reversed(self._included(path))]
             self._reads[first] = order
         return self._reads[first]
+
+    def reached_from(self, path: Path) -> set[Path]:
+        """The file and all that it includes."""
+        return {path, *self._read_order((path,))}
 
     def _included(self, path: Path) -> list[Path]:
         names = (text.strip("<>\"' ") for text in self.files[path].includes)
@@ -276,6 +296,9 @@ class HeaderTree:
 
     def has_virtuals(self, decl: Decl) -> bool:
         return bool(self._virtual_signatures(decl))
+
+    def virtual_names(self, decl: Decl) -> set[str]:
+        return {name for name, _ in self._virtual_signatures(decl)}
 
     def pure_virtuals(self, decl: Decl) -> frozenset[tuple[str, str]]:
         """Functions that a class still has to define before there can be an object of it."""

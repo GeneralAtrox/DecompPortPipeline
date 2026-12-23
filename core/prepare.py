@@ -82,7 +82,7 @@ def _verdict(ingested: dict[str, Any], function: Function) -> tuple[str, str | N
     found = binary["units"].get(function.unit) or binary["fingerprint"]
     declared = binary["declared"].get(function.unit) or binary["declared"].get("*") or {}
     compiler = declared.get("compiler_id") or found["compiler_id"]
-    return compiler, declared.get("mode_cap") or found["mode_cap"]
+    return compiler, declared.get("mode_cap") or found.get("mode_cap")
 
 
 def cluster(programs: Sequence[Program], ingested: dict[str, Any]) -> list[TwinCluster]:
@@ -91,14 +91,18 @@ def cluster(programs: Sequence[Program], ingested: dict[str, Any]) -> list[TwinC
     for program in targets:
         for name, function in program.functions.items():
             records.setdefault((name, program.binary.build.id), function.record)
-    compilers = {}
+    compilers, names = {}, {}
     for program in targets:
         build = program.binary.build
         binary = next(b for b in ingested["binaries"] if b["key"] == program.binary.key)
         compilers.setdefault(
             build.id, build.default_compiler or binary["fingerprint"]["compiler_id"]
         )
-    return cluster_twins(records.values(), compilers=compilers)
+        # Several programs of a build can use one address for different things.
+        known = names.setdefault(build.id, {})
+        for va, name in program.names.items():
+            known[va] = name if known.get(va, name) == name else ""
+    return cluster_twins(records.values(), compilers=compilers, names=names)
 
 
 # --- the reference build ------------------------------------------------------------------------

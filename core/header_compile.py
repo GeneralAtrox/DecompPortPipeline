@@ -5,6 +5,7 @@ import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from threading import Lock
 from typing import TypeVar
 
 from core.cleanroom import assert_clean_room_path
@@ -15,7 +16,10 @@ from matching.multi_ver import CompileError, CompileJob, Toolchain, run_compiler
 
 Job = TypeVar("Job", "HeaderCompiler", CompileJob)
 PROBE_NAME = "probe.cpp"
+# Reading objects is all Python: several threads at it only get in each other's way.
+ONE_READER = Lock()
 _PCH_FLAGS = ("/FI", "/Yu", "/Yc", "/Fp", "/YX")
+_DEBUG_FLAG = re.compile(r"[/-](?:Z[7iId]|Fd.*)", re.DOTALL)
 _ERROR_LINE = re.compile(r"^(?:.*[\\/])?([\w.]+)\((\d+)\)\s*:\s*(?:fatal )?error\b(.*)$", re.MULTILINE)
 
 
@@ -65,6 +69,12 @@ class HeaderCompiler:
         flags = tuple(flag for flag in self.flags if not flag.startswith(_PCH_FLAGS))
         return replace(self, flags=flags, support_files=())
 
+    def with_type_records(self) -> HeaderCompiler:
+        """A compile that reads the headers' text, and describes the types in its object."""
+        flags = [f for f in self.flags if not f.startswith(("/Yu", "/Yc", "/Fp", "/YX"))]
+        flags = ["/Z7", *(flag for flag in flags if not _DEBUG_FLAG.fullmatch(flag))]
+        return replace(self, flags=tuple(flags), support_files=())
+
     def with_pch(self, pch: Path, companions: Sequence[Path] = ()) -> HeaderCompiler:
         """The same with another file for `/Fp`."""
         flags = tuple(f"/Fp{pch}" if flag.startswith("/Fp") else flag for flag in self.flags)
@@ -95,7 +105,9 @@ class HeaderCompiler:
         with short_temp_dir(f"headers {self.build_id} {source} {sorted(files.items())}") as folder:
             for name, text in files.items():
                 (folder / name).write_bytes(text.encode("utf-8"))
-            return load_object(self.run(source, folder), self.build_id)
+            path = self.run(source, folder)
+            with ONE_READER:
+                return load_object(path, self.build_id)
 
 
 def redirect(job: Job, places: Mapping[Path, Path]) -> Job:
