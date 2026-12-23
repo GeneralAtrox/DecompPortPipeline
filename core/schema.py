@@ -150,6 +150,8 @@ class RelocSite(Record):
     `weak_default` is what the linker takes for an undefined weak external that nothing defines.
     `has_vector_twin` marks a scalar deleting destructor whose own file, or linked image, holds a
     separate vector deleting destructor of the same class.
+    `is_local` marks a constant whose named symbol belongs to its own file, such as a C++ `const` at
+    namespace scope: every file that reads it has a copy, at an address of its own.
     """
 
     offset: int
@@ -161,6 +163,7 @@ class RelocSite(Record):
     target_relocs: tuple[RelocSite, ...] = ()
     weak_default: str | None = None
     has_vector_twin: bool = False
+    is_local: bool = False
 
     def __post_init__(self) -> None:
         require(self.offset >= 0, "relocation offset is negative")

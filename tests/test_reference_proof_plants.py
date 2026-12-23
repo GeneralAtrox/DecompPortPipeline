@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import struct
+from pathlib import Path
 
 import pytest
 
-from formats import load_binary
+from formats import load_binary, load_object
 from matching.fast_verify import LinkedTarget, verify_object_against_target, verify_slice
 from matching.plants import x86_sample
+from projects.dtk_files import symbol_vas_of
 from tests.binary_fixtures import (
     COFF_DATA,
     COFF_RDATA,
@@ -27,6 +29,14 @@ from tests.test_formats_and_arch import HA, LO, load, ppc_unit, words
 ONE = struct.pack("<f", 1.0)
 DIR32, REL32 = 6, 20
 TEXT_VA, RDATA_VA, DATA_VA = 0x401000, 0x402000, 0x403000
+
+METRES = "_MetresPerMapCell"  # a header's `const float`, of which every file has its own copy
+BW1 = Path(r"D:\bw1-decomp")
+BW1_FILES = [
+    BW1 / "build/BW1W120/obj/Black/AnimalReaction.o",
+    BW1 / "config/BW1W120/symbols.txt",
+    BW1 / "build/BW1W120/runblack-preprocessed.exe",  # only read
+]
 
 plant = pytest.mark.plant
 
@@ -166,6 +176,86 @@ def test_plant_equal_constants_are_paired_one_to_one(work, names, addresses):
     assert verify_reader(work, good, RDATA_VA, RDATA_VA + 4).verified
     report = verify_reader(work, reader_unit(names, constants), *addresses)
     assert rejected(report, "elsewhere")
+
+
+# --- a constant of which every file has its own copy ------------------------------------------
+
+
+def static_reader(*names: str, flags=COFF_RDATA) -> bytes:
+    return reader_unit(list(names), dict.fromkeys(names, ONE), flags=flags, local=True)
+
+
+@pytest.mark.parametrize(
+    "known",
+    [RDATA_VA + 16, [RDATA_VA + 16, RDATA_VA + 20], [RDATA_VA, RDATA_VA + 4]],
+    ids=["one other file's", "two other files'", "listed"],
+)
+def test_static_const_is_proven_by_its_content(work, known):
+    symbols = {METRES: known}
+    assert verify_reader(work, static_reader(METRES), RDATA_VA + 4, symbols=symbols).verified
+
+
+@plant
+@pytest.mark.parametrize("known", [RDATA_VA + 8, [RDATA_VA, RDATA_VA + 8]], ids=["one", "many"])
+def test_plant_static_const_at_a_listed_address_with_other_bytes(work, known):
+    report = verify_reader(work, static_reader(METRES), RDATA_VA + 8, symbols={METRES: known})
+    assert rejected(report, "constant differs")
+
+
+@plant
+@pytest.mark.parametrize("known", [RDATA_VA, [RDATA_VA, RDATA_VA + 4]], ids=["one", "many"])
+def test_plant_static_const_against_wrong_named_rdata_symbol(work, known):
+    for others in ({}, {"_kWrong": RDATA_VA + 16}):
+        symbols = {METRES: known, **others}
+        report = verify_reader(work, static_reader("_kWrong"), RDATA_VA, symbols=symbols)
+        assert rejected(report, "wrong symbol")
+
+
+@plant
+@pytest.mark.parametrize("known", [[RDATA_VA, RDATA_VA + 4], [RDATA_VA, DATA_VA]])
+def test_plant_static_const_against_writable_data_with_multi_va_table(work, known):
+    report = verify_reader(work, static_reader(METRES), DATA_VA, symbols={METRES: known})
+    assert rejected(report, "target is in writable data")
+
+
+@plant
+@pytest.mark.parametrize("known", [[RDATA_VA, RDATA_VA + 4], RDATA_VA, RDATA_VA + 16])
+def test_plant_multi_va_static_const_cannot_bind_two_addresses_in_one_fn(work, known):
+    compiled, symbols = static_reader(METRES, METRES), {METRES: known}
+    assert verify_reader(work, compiled, RDATA_VA, RDATA_VA, symbols=symbols).verified
+    report = verify_reader(work, compiled, RDATA_VA, RDATA_VA + 4, symbols=symbols)
+    assert rejected(report, "elsewhere")
+
+
+@plant
+def test_plant_static_variable_is_one_of_its_listed_addresses(work):
+    """Content proves nothing about a variable, so its name and a listed address have to."""
+    compiled = static_reader("_count", "_count", flags=COFF_DATA)
+    symbols = {"_count": [DATA_VA, DATA_VA + 4]}
+    assert verify_reader(work, compiled, DATA_VA + 4, DATA_VA + 4, symbols=symbols).verified
+    report = verify_reader(work, compiled, DATA_VA, DATA_VA + 4, symbols=symbols)
+    assert rejected(report, "elsewhere")
+    unlisted = {"_count": [DATA_VA, DATA_VA + 16]}
+    report = verify_reader(work, compiled, DATA_VA + 4, DATA_VA + 4, symbols=unlisted)
+    assert rejected(report, "unproven")
+
+
+@plant
+def test_plant_extern_const_at_an_address_that_is_not_listed(work):
+    compiled = reader_unit([METRES], {METRES: ONE})
+    symbols = {METRES: [RDATA_VA, RDATA_VA + 16]}
+    assert rejected(verify_reader(work, compiled, RDATA_VA + 4, symbols=symbols), "unproven")
+
+
+@pytest.mark.skipif(not all(map(Path.is_file, BW1_FILES)), reason="BW1W120 is not here")
+def test_static_const_of_a_real_unit():
+    name = "?GetFleeingPositionFromMovingObject@Animal@@UAEXPAUMapCoords@@PAVGameThingWithPos@@M@Z"
+    unit, symbols = load_object(BW1_FILES[0]), symbol_vas_of(BW1_FILES[1])
+    assert len(symbols[METRES]) > 1
+    target = LinkedTarget(load_binary(BW1_FILES[2]), symbols)
+    size = unit.slice_symbol(name).size
+    report = verify_object_against_target(target, unit, name, size=size)
+    assert report.verified, report.reloc_mismatches
 
 
 # --- deleting destructors ---------------------------------------------------------------------

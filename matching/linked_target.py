@@ -221,18 +221,20 @@ class LinkedTarget:
         base = address - site.addend & (1 << (64 if "_64" in self.image.arch else 32)) - 1
         section = self._section(base, len(site.target_const_bytes or b""))
         storage = self._storage(site, base, section, register)
-        name = self._name(base, site.target_name)
+        # Each file has its own copy of a `static` constant, and symbols.txt may not list them all.
+        has_copies = site.is_local and storage == "const"
+        name = self._name(base, site.target_name, by_content=has_copies)
         plain = RelocSite(
             site.offset,
             site.kind,
             storage,
             name,
             site.addend,
-            has_vector_twin=self._has_vector_twin(name),
+            has_vector_twin=self._has_vector_twin(without_local_index(name)),
         )
         if section is None or section.bss or not site.target_const_bytes:
             return plain
-        if self._is_elsewhere(site.target_name, base):
+        if not has_copies and self._is_elsewhere(site.target_name, base):
             return plain  # equal content there proves nothing
         content = section.read(base - section.va, len(site.target_const_bytes))
         try:
@@ -283,11 +285,20 @@ class LinkedTarget:
         twin = VECTOR_DELETE + name.removeprefix(SCALAR_DELETE)
         return name.startswith(SCALAR_DELETE) and twin in self._vas_of
 
-    def _name(self, address: int, wanted: str) -> str:
-        """The name to show for an address: the compiled one where that is known to be right."""
-        if self._vas_of.get(wanted) == {address}:
-            return wanted
+    def _name(self, address: int, wanted: str, *, by_content: bool = False) -> str:
+        """The name to show for an address: the compiled one where that is known to be right.
+
+        A name with several addresses does not say which one is meant. Where the content has to be
+        the proof, the address is shown. Functions and variables have no content to compare: their
+        name gets the address as its index, so that it stands for one of them within a function.
+        """
         plain = address_site(0, "", address).target_name
+        name = without_local_index(wanted)
+        known = self._vas_of.get(name, ())
+        if address in known:
+            if len(known) == 1:
+                return name
+            return plain if by_content else f"{name}#{address}"
         return plain if stated_address(wanted) is not None else self._name_at.get(address, plain)
 
 

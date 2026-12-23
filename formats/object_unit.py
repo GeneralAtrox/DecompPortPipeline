@@ -323,11 +323,12 @@ class ObjectUnit:
         if section.executable and not _is_anonymous(symbol):
             return RelocSite(offset, kind, "function", name, addend)
         target_kind = "code" if section.executable else "const" if section.readonly else "data"
-        is_local = symbol is None or symbol.storage_class != "external"
+        is_static = symbol is not None and symbol.storage_class != "external"
+        is_local = symbol is None or is_static
         if not is_local and (depth or not section.readonly):
             return RelocSite(offset, kind, target_kind, name, addend)
         if (section.index, low) in walk.seen or depth >= _MAX_DEPTH:
-            return RelocSite(offset, kind, "unexpanded", name, addend)
+            return RelocSite(offset, kind, "unexpanded", name, addend, is_local=is_static)
         walk.seen.add((section.index, low))
         nested = tuple(
             self._resolve(dataclasses.replace(inner, offset=inner.offset - low), walk, depth + 1)
@@ -337,7 +338,9 @@ class ObjectUnit:
         if nested and has_adapter(self.arch):
             content = get_adapter(self.arch).mask_relocs(content, nested)
         encoded = base64.b64encode(content).decode("ascii")
-        return RelocSite(offset, kind, target_kind, name, addend, encoded, nested)
+        return RelocSite(
+            offset, kind, target_kind, name, addend, encoded, nested, is_local=is_static
+        )
 
     def _covering(self, index: int, address: int) -> SymbolDef | None:
         symbols = self._layout.get(index, [])

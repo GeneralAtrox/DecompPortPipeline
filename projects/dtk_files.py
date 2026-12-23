@@ -88,6 +88,15 @@ def symbols_of(path: Path) -> dict[str, Symbol]:
     return found
 
 
+def symbol_vas_of(path: Path) -> dict[str, set[int]]:
+    """All addresses of each name in a symbols.txt. A constant that a header puts into many files is
+    there once for each of them."""
+    found: dict[str, set[int]] = {}
+    for match in _SYMBOL.finditer(read_input(path)):
+        found.setdefault(match["name"], set()).add(int(match["va"], 16))
+    return found
+
+
 def hashed_objects(path: Path) -> list[tuple[str, str]]:
     """(path, SHA-1) of the binaries in a config.yml, as it spells them."""
     text = read_input(path)
