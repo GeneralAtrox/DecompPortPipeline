@@ -56,15 +56,15 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
 
 ---
 
-## 2. External Reference Corpus (`C:\Projects\Phangrade\External` — 69 directories)
+## 2. External Reference Corpus (`C:\Projects\Phangrade\External` — 71 directories)
 
 - **GameCube / Wii (PPC):** `ac-decomp`, `melee`, `pikmin`, `pikmin2`, `tp`, `oot-gc`, `forecast`, `dolsdk2004`, `pso-decomp` *(WIP)*
 - **N64 (MIPS):** `oot`, `mm`, `conker-decomp`, `libreultra`
-- **NES / SNES / GB / GBA / NDS / 3DS / Switch:**
-  - `zelda1-disassembly` (NES 6502 ASM), `stuntracefx` (SNES 65816 + Super FX), `pokered` (GB SM83 ASM), `tmc` (GBA ARM7TDMI)
+- **NES / SNES / GB / GBA / NDS / 3DS / Switch / PC Engine:**
+  - `zelda1-disassembly` (NES 6502 ASM), `stuntracefx` (SNES 65816 + Super FX), `rondoofblood` (PC Engine / TurboGrafx-16 CD HuC6280, bit-exact), `pokered` (GB SM83 ASM), `tmc` (GBA ARM7TDMI)
   - `kh-recoded-decomp` (NDS ARM9/ARM7, EU 100%), `albw-decomp-ai` (3DS ARMv6K, 73.2% per-function — note caveats)
   - `ssbu-decomp` (Switch AArch64, ~25.3%), `botw` (Switch AArch64, ~20.8%)
-- **PlayStation (PS1 / PS2 / PSP):** `lain` (PS1), `psx-bios-decomp` (25 PS1 BIOS images), `sly1-decomp` (PS2), `sotn-decomp` (PS1/Saturn/PSP WIP), `LBP-PSP-Decomp` (PSP, 20.1%), `psp-decomp-tools`
+- **PlayStation (PS1 / PS2 / PSP):** `lain` (PS1), `psx-bios-decomp` (25 PS1 BIOS images), `sly1-decomp` (PS2), `sotn-decomp` (PS1/Saturn/PSP WIP), `ridgeracerpsp` (PSP Allegrex SCE GCC 3.3.3, **100% M1 byte-exact & 100% M2 symbolic** + `docs/HANDBOOK.md`), `LBP-PSP-Decomp` (PSP, 20.1%), `psp-decomp-tools`
 - **Sega (Genesis / Saturn / Dreamcast / Arcade):** `toejam-earl-decomp` (Genesis 68k+Z80), `atolm` (Saturn SH-2), `sonic-adventure`, `sonic-adventure-2`, `jet-set-radio` (DC SH-4), `cvs2-naomi-dc` (NAOMI/DC SH-4), `sfIII-cps3-decomp` (CPS3 SH-2)
 - **Xbox / Embedded:** `Jet2Decomp` (Original Xbox XBE, 100%), `pw` (H8/300H Pokéwalker firmware)
 - **Windows / DOS / Linux / Mac / Mobile / WASM:**
