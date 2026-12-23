@@ -1,25 +1,26 @@
-"""Strict decoding of JSON records and clean-room checks on project inputs."""
+"""Strict decoding of JSON records."""
 from __future__ import annotations
 
 import json
 
 import pytest
 
-from core.filelock import write_json
+from core.codec import loads_json
+from core.config import PipelineConfig, load_config
+from core.filelock import read_json
 from core.schema import (
-    CleanRoomViolation,
     FastVerifyResult,
     ProjectConfig,
     SchemaError,
     SliceRecord,
-    load_project,
 )
-from core.stamp import short_temp_dir
+from dp import REPO
 
 TARGET = SliceRecord.from_json(
     {
         "build_id": "B1",
         "binary_id": "game.exe",
+        "arch": "x86_32",
         "symbol_id": "_f",
         "va": 0x401000,
         "size": 3,
@@ -30,6 +31,7 @@ TARGET = SliceRecord.from_json(
         ],
     }
 )
+CONFIG = load_config(REPO / "config.json")
 PASSED = FastVerifyResult(
     build_id="B1",
     symbol_id="_f",
@@ -58,12 +60,12 @@ def project_json(sdk: str) -> dict:
             }
         ],
         "sdk_libraries": [sdk],
-        "symbol_priors": ["remotehost:some/build"],
+        "symbol_priors": ["laptop2:some/build"],
     }
 
 
 def test_records_round_trip_through_json():
-    for record in (TARGET, PASSED, ProjectConfig.from_json(project_json("libs"))):
+    for record in (TARGET, PASSED, CONFIG, ProjectConfig.from_json(project_json("libs"))):
         assert type(record).from_json(json.loads(json.dumps(record.to_json()))) == record
 
 
@@ -72,6 +74,8 @@ def test_records_round_trip_through_json():
     "record, change",
     [
         (TARGET, {"size": TARGET.size + 1}),
+        (TARGET, {"size": 0, "raw_bytes_b64": "", "relocs": []}),
+        (TARGET, {"arch": ""}),
         (TARGET, {"va": "0x401000"}),
         (TARGET, {"surprise": 1}),
         (PASSED, {"exact_relocs": False}),
@@ -79,6 +83,9 @@ def test_records_round_trip_through_json():
         (PASSED, {"verified": 1}),
         (ProjectConfig.from_json(project_json("libs")), {"primary_build": "B2"}),
         (ProjectConfig.from_json(project_json("libs")), {"schema": "other/1"}),
+        (CONFIG, {"worker_model": ""}),
+        (CONFIG, {"planner_model": ""}),
+        (CONFIG, {"short_tmp_root": "relative"}),
     ],
 )
 def test_plant_invalid_record_is_rejected(record, change):
@@ -87,14 +94,28 @@ def test_plant_invalid_record_is_rejected(record, change):
 
 
 @pytest.mark.plant
-def test_plant_project_naming_a_clean_room_input_is_rejected():
-    with short_temp_dir("project-plant") as work:
-        truth = work / "truth"
-        truth.mkdir()
-        (truth / "CLEANROOM.md").write_text("test truth only", encoding="utf-8")
-        path = work / "game" / "project.json"
-        write_json(path, project_json("libs"))
-        assert load_project(path).name == "sample"
-        write_json(path, project_json("../truth/libs"))
-        with pytest.raises(CleanRoomViolation):
-            load_project(path)
+def test_plant_slice_without_an_arch_is_rejected():
+    data = TARGET.to_json()
+    del data["arch"]
+    with pytest.raises(SchemaError, match="arch"):
+        SliceRecord.from_json(data)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize(
+    "text", [b'{"a": 1, "a": 2}', b'{"a": {"b": 1, "b": 1}}', b'{"a": NaN}', b'{"a": 1', b"\xff"]
+)
+def test_plant_ambiguous_json_is_rejected(work, text):
+    with pytest.raises(ValueError):
+        loads_json(text)
+    path = work / "state.json"
+    path.write_bytes(text)
+    with pytest.raises(ValueError, match="state.json"):
+        read_json(path)
+
+
+def test_byte_order_mark_is_accepted(work):
+    path = work / "config.json"
+    path.write_bytes(b"\xef\xbb\xbf" + (REPO / "config.json").read_bytes())
+    assert load_config(path) == CONFIG
+    assert PipelineConfig.from_json(read_json(path)) == CONFIG

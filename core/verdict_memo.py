@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from core.filelock import atomic_update_json, read_json
+from core.filelock import FileLock, lock_path_for, read_json, write_json
 from core.schema import FastVerifyResult
 
 PASS = "PASS"
@@ -26,9 +26,21 @@ class VerdictMemo:
             raise ValueError(f"not a verdict key: {key!r}")
         return self.directory / f"{key[:2]}.json"
 
+    @staticmethod
+    def _read(path: Path) -> dict[str, Any] | None:
+        """The shard's entries, or None when the file does not hold a JSON object.
+
+        A damaged shard costs its cached verdicts and nothing else; the next write replaces it.
+        """
+        try:
+            shard = read_json(path, {})
+        except (ValueError, RecursionError):
+            return None
+        return shard if isinstance(shard, dict) else None
+
     def lookup(self, key: str) -> dict[str, Any] | None:
         """The stored PASS entry for `key`, or None when it must be verified."""
-        entry = read_json(self._shard(key), {}).get(key)
+        entry = (self._read(self._shard(key)) or {}).get(key)
         if isinstance(entry, dict) and entry.get("verdict") == PASS:
             return entry
         return None
@@ -37,23 +49,20 @@ class VerdictMemo:
         """Store a verified result. Returns True when `key` is now a cached PASS.
 
         A FAIL is not stored. If the same key had a PASS, the two verdicts contradict each other,
-        so the PASS is dropped and the next run verifies again.
+        so the PASS is dropped and the next run verifies again. The old state is read under the
+        lock, so a FAIL also drops a PASS that another process was storing at the same time.
         """
-        known = self.lookup(key) is not None
-        if known == result.verified:
-            return known
-        if result.verified:
-            entry = {
-                "verdict": PASS,
-                "build_id": result.build_id,
-                "symbol_id": result.symbol_id,
-                "size": result.target_size,
-            }
-            atomic_update_json(self._shard(key), lambda shard: {**shard, key: entry}, default={})
-            return True
-        atomic_update_json(
-            self._shard(key),
-            lambda shard: {k: v for k, v in shard.items() if k != key},
-            default={},
-        )
-        return False
+        path = self._shard(key)
+        with FileLock(lock_path_for(path)):
+            stored = self._read(path)
+            shard = {k: v for k, v in (stored or {}).items() if k != key}
+            if result.verified:
+                shard[key] = {
+                    "verdict": PASS,
+                    "build_id": result.build_id,
+                    "symbol_id": result.symbol_id,
+                    "size": result.target_size,
+                }
+            if shard != stored:
+                write_json(path, shard)
+        return result.verified

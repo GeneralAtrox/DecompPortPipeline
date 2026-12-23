@@ -54,7 +54,11 @@ D:\DecompilePipeline\
 ├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve
 │
 ├── core/
+│   ├── codec.py                  # Strict JSON decoding (duplicate/unknown keys, BOM, exact types) into typed records
+│   ├── cleanroom.py              # Clean-room guard: markers, repository names, folder contents, paths in compiler flags
 │   ├── schema.py                 # Typed dataclasses & JSON validators for all workspace/state schemas
+│   ├── config.py                 # Typed config.json settings (models, limits, short temp root)
+│   ├── short_root.py             # Short compiler temp root rule (<= 32 chars, no AppData, no drive root)
 │   ├── stamp.py                  # Scoped content hashes (compiler, SDK, PCH, Zword, Ghidra identity)
 │   ├── filelock.py               # Cross-process msvcrt/fcntl atomic RMW locks + 5s Windows Errno-13 backoff
 │   ├── verdict_memo.py           # Content-addressed PASS memoization & compact ledger writer
@@ -169,7 +173,7 @@ Every target game lives in an external `<workspace>/` folder with `LOCATIONS.md`
 ```
 
 ### 4.2 `SliceRecord` & `FastVerifyResult`
-- `SliceRecord`: `{build_id, binary_id, symbol_id, va, size, section, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64}], frame_bytes, saved_regs, compiler_fingerprint}`
+- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64}], frame_bytes, saved_regs, compiler_fingerprint}`
 - `FastVerifyResult`: `{build_id, symbol_id, exact_bytes: bool, exact_relocs: bool, verified: bool, match_ratio: float, compiled_size: int, target_size: int, frame_delta: int, saved_reg_diff: [str], reloc_mismatches: [str], diff_shapes: [str], elapsed_ms: float}`
 
 ### 4.3 `HeaderChangeRequest`

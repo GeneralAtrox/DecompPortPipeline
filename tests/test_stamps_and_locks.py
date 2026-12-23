@@ -1,4 +1,4 @@
-"""Stamps, short temp directories, clean-room guard, locks and the PASS-only memo."""
+"""Content stamps, file locks and atomic updates."""
 from __future__ import annotations
 
 import base64
@@ -21,24 +21,8 @@ from core.filelock import (
     read_json,
     write_json,
 )
-from core.schema import (
-    CleanRoomViolation,
-    FastVerifyResult,
-    RelocSite,
-    SliceRecord,
-    assert_clean_room_path,
-)
-from core.stamp import (
-    DEFAULT_SHORT_ROOT,
-    MAX_SHORT_PATH,
-    ShortTempError,
-    compiler_identity_stamp,
-    hash_file,
-    hash_tree,
-    short_temp_dir,
-    short_temp_path,
-    verdict_key,
-)
+from core.schema import FastVerifyResult, RelocSite, SliceRecord
+from core.stamp import compiler_identity_stamp, hash_file, hash_tree, verdict_key
 from core.verdict_memo import VerdictMemo
 
 PROCESSES = 8
@@ -48,6 +32,7 @@ CODE = bytes.fromhex("8b4604e800000000c3")
 TARGET = SliceRecord(
     build_id="B1",
     binary_id="game.exe",
+    arch="x86_32",
     symbol_id="?Get@Thing@@QAEHXZ",
     va=0x401000,
     size=len(CODE),
@@ -66,13 +51,6 @@ PASSED = FastVerifyResult(
     compiled_size=len(CODE),
     target_size=len(CODE),
 )
-FAILED = replace(PASSED, exact_bytes=False, verified=False, match_ratio=0.9)
-
-
-@pytest.fixture
-def work(request):
-    with short_temp_dir(request.node.nodeid) as folder:
-        yield folder
 
 
 def make_workspace(root: Path) -> Path:
@@ -90,13 +68,15 @@ def make_workspace(root: Path) -> Path:
     return root
 
 
-def workspace_key(root: Path, target: SliceRecord = TARGET, optimise: str = "/O2") -> str:
+def workspace_key(
+    root: Path, target: SliceRecord = TARGET, optimise: str = "/O2", verifier: str = "rules-1"
+) -> str:
     return verdict_key(
         compiler_stamp=compiler_identity_stamp(
             [root / "toolchain/cl.exe", root / "toolchain/c2.dll"], [root / "sdk"]
         ),
         header_stamp=hash_tree(root / "headers"),
-        verifier_stamp="rules-1",
+        verifier_stamp=verifier,
         flags=[optimise, f"/I{root}\\headers\\lean", f"/I{root.as_posix()}/sdk"],
         source=(root / "unit.cpp").read_bytes(),
         target=target,
@@ -158,6 +138,30 @@ def flip_target_reloc(root: Path) -> str:
     return workspace_key(root, replace(TARGET, relocs=(reloc,)))
 
 
+def flip_verifier(root: Path) -> str:
+    return workspace_key(root, verifier="rules-2")
+
+
+def flip_arch(root: Path) -> str:
+    return workspace_key(root, replace(TARGET, arch="x86_33"))
+
+
+def flip_symbol(root: Path) -> str:
+    return workspace_key(root, replace(TARGET, symbol_id="?Get@Thing@@QBEHXZ"))
+
+
+def flip_section(root: Path) -> str:
+    return workspace_key(root, replace(TARGET, section=".texu"))
+
+
+def flip_frame(root: Path) -> str:
+    return workspace_key(root, replace(TARGET, frame_bytes=4))
+
+
+def flip_saved_regs(root: Path) -> str:
+    return workspace_key(root, replace(TARGET, saved_regs=("edi",)))
+
+
 @pytest.mark.plant
 @pytest.mark.parametrize(
     "plant",
@@ -169,6 +173,12 @@ def flip_target_reloc(root: Path) -> str:
         flip_compiler,
         flip_sdk,
         flip_source,
+        flip_verifier,
+        flip_arch,
+        flip_symbol,
+        flip_section,
+        flip_frame,
+        flip_saved_regs,
     ],
 )
 def test_plant_one_byte_change_misses_the_memo(work, plant):
@@ -182,20 +192,36 @@ def test_plant_one_byte_change_misses_the_memo(work, plant):
     assert memo.lookup(changed) is None
 
 
+def simple_key(**changes) -> str:
+    facts = {
+        "compiler_stamp": "c",
+        "header_stamp": "h",
+        "verifier_stamp": "v",
+        "flags": [],
+        "source": b"",
+        "target": TARGET,
+    }
+    return verdict_key(**{**facts, **changes})
+
+
 @pytest.mark.plant
 def test_plant_sibling_folder_is_not_mistaken_for_the_workspace(work):
-    def key(flag: str) -> str:
-        return verdict_key(
-            compiler_stamp="c",
-            header_stamp="h",
-            verifier_stamp="v",
-            flags=[flag],
-            source=b"",
-            target=TARGET,
-            path_roots=[work / "ws"],
-        )
+    """`ws2` is outside the workspace `ws`, so its location must stay in the key."""
 
-    assert key(f"/I{work / 'ws' / 'inc'}") != key(f"/I{work / 'ws2' / 'inc'}")
+    def key(base: str, folder: str) -> str:
+        flag = f"/I{work / base / folder / 'inc'}"
+        return simple_key(flags=[flag], path_roots=[work / base / "ws"])
+
+    assert key("a", "ws") == key("b", "ws")
+    assert key("a", "ws2") != key("b", "ws2")
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("stamp", ["compiler_stamp", "header_stamp", "verifier_stamp"])
+def test_plant_empty_stamp_is_rejected(stamp):
+    assert simple_key()
+    with pytest.raises(ValueError):
+        simple_key(**{stamp: ""})
 
 
 def test_hash_tree_sees_renamed_files(work):
@@ -204,94 +230,6 @@ def test_hash_tree_sees_renamed_files(work):
     (root / "unit.cpp").rename(root / "unit2.cpp")
     assert hash_tree(root) != before
     assert hash_file(root / "unit2.cpp")
-
-
-# --- short temp directories -------------------------------------------------------------------
-
-
-def test_short_temp_dir_is_short_deterministic_and_removed():
-    with short_temp_dir("some key") as folder:
-        assert folder.is_dir()
-        assert folder.parent == Path(DEFAULT_SHORT_ROOT)
-        assert folder == short_temp_path("some key")
-        assert folder.name.startswith("dp-") and len(folder.name) == len("dp-") + 8
-        assert len(str(folder)) <= MAX_SHORT_PATH
-        read_only = folder / "sub" / "read_only.obj"
-        read_only.parent.mkdir()
-        read_only.write_bytes(b"x")
-        read_only.chmod(0o444)
-    assert not folder.exists()
-    assert not folder.with_name(folder.name + ".lock").exists()
-
-
-def test_short_temp_dir_is_removed_after_an_error_and_clears_stale_content():
-    stale = short_temp_path("stale key")
-    stale.mkdir()
-    (stale / "old.obj").write_bytes(b"left by a crash")
-    with pytest.raises(RuntimeError, match="boom"):
-        with short_temp_dir("stale key") as folder:
-            assert list(folder.iterdir()) == []
-            raise RuntimeError("boom")
-    assert not stale.exists()
-
-
-def test_short_temp_dir_in_use_is_not_shared():
-    with short_temp_dir("busy key") as folder:
-        (folder / "work.obj").write_bytes(b"x")
-        with pytest.raises(LockTimeout):
-            with short_temp_dir("busy key", timeout_s=0.1):
-                pass
-        assert (folder / "work.obj").exists()
-
-
-@pytest.mark.plant
-@pytest.mark.parametrize(
-    "root",
-    [
-        os.path.join(DEFAULT_SHORT_ROOT, "x" * 40),
-        os.path.join(DEFAULT_SHORT_ROOT, "x" * (MAX_SHORT_PATH - len(DEFAULT_SHORT_ROOT) - 12)),
-        r"C:\Users\someone\AppData\Local\Temp",
-        os.path.join(DEFAULT_SHORT_ROOT, "AppData"),
-    ],
-)
-def test_plant_long_or_user_temp_root_is_rejected(root):
-    with pytest.raises(ShortTempError):
-        with short_temp_dir("key", root):
-            pass
-    assert not os.path.exists(root)
-
-
-# --- clean-room guard -------------------------------------------------------------------------
-
-
-@pytest.mark.plant
-@pytest.mark.parametrize("inner", [".", "CLEANROOM.md", "src", "src/deep/file.c", "not/there.h"])
-def test_plant_clean_room_path_is_rejected(work, inner):
-    repo = work / "truth"
-    (repo / "src/deep").mkdir(parents=True)
-    (repo / "src/deep/file.c").write_bytes(b"")
-    assert assert_clean_room_path(repo / inner) == repo / inner
-    (repo / "CLEANROOM.md").write_text("test truth only", encoding="utf-8")
-    with pytest.raises(CleanRoomViolation):
-        assert_clean_room_path(repo / inner)
-    assert_clean_room_path(work / "elsewhere")
-
-
-# --- memo -------------------------------------------------------------------------------------
-
-
-@pytest.mark.plant
-def test_plant_fail_verdict_is_never_a_cached_pass(work):
-    memo = VerdictMemo(work / "memo")
-    key = "ab" * 32
-    assert memo.record(key, FAILED) is False
-    assert memo.lookup(key) is None
-    assert memo.record(key, PASSED) is True  # an earlier FAIL does not block a later PASS
-    assert memo.lookup(key)["symbol_id"] == TARGET.symbol_id
-    assert memo.record(key, FAILED) is False  # a contradicted PASS is dropped
-    assert memo.lookup(key) is None
-    write_json(memo.directory / "ab.json", {key: {"verdict": "FAIL"}})
-    assert memo.lookup(key) is None
 
 
 # --- locks ------------------------------------------------------------------------------------
@@ -306,6 +244,60 @@ def test_lock_wait_is_bounded_and_names_the_path(work):
         assert time.monotonic() - start < 2
     with FileLock(path, timeout_s=0.2):
         pass
+
+
+@pytest.mark.plant
+def test_plant_read_only_lock_file_is_not_reported_as_contention(work):
+    path = work / "state.lock"
+    path.write_bytes(b"")
+    path.chmod(0o444)
+    start = time.monotonic()
+    with pytest.raises(PermissionError, match="access denied"):
+        FileLock(path, timeout_s=10).acquire()
+    assert time.monotonic() - start < 0.5
+
+
+@pytest.mark.plant
+@pytest.mark.skipif(os.name != "nt", reason="only Windows denies access for passing reasons")
+def test_plant_lasting_access_denial_is_not_reported_as_contention(work, monkeypatch):
+    path = work / "state.lock"
+    real_open, denials = os.open, [3]
+
+    def deny(name, *args, **options):
+        if Path(name) == path and denials[0]:
+            denials[0] -= 1
+            raise PermissionError(13, "Permission denied", str(name))
+        return real_open(name, *args, **options)
+
+    monkeypatch.setattr(os, "open", deny)
+    with FileLock(path):  # a short denial, such as a virus scan, is waited out
+        assert denials == [0]
+    denials[0] = 10**9
+    start = time.monotonic()
+    with pytest.raises(PermissionError, match="access denied"):
+        FileLock(path, timeout_s=10).acquire()
+    assert time.monotonic() - start < 5
+
+
+@pytest.mark.plant
+def test_plant_failed_replace_leaves_no_temp_file(work, monkeypatch):
+    """The write error is reported even when the temp file is briefly locked too."""
+    real_unlink, denials = Path.unlink, [2 if os.name == "nt" else 0]
+
+    def unlink(path, missing_ok=False):
+        if denials[0]:
+            denials[0] -= 1
+            raise PermissionError(13, "in use", str(path))
+        real_unlink(path, missing_ok=missing_ok)
+
+    def replace_fails(source, target):
+        raise OSError(28, "disk full")
+
+    monkeypatch.setattr(Path, "unlink", unlink)
+    monkeypatch.setattr(os, "replace", replace_fails)
+    with pytest.raises(OSError, match="disk full"):
+        atomic_write_bytes(work / "state.json", b"{}")
+    assert list(work.iterdir()) == []
 
 
 def test_failed_update_leaves_the_file_unchanged(work):

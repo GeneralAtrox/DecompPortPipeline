@@ -9,8 +9,8 @@ import sys
 from pathlib import Path
 from typing import Callable, Iterator
 
-from core.schema import load_config
-from core.stamp import DEFAULT_SHORT_ROOT, short_temp_dir
+from core.config import load_config
+from core.stamp import short_temp_dir
 
 REPO = Path(__file__).resolve().parent
 MIN_PYTHON = (3, 12)
@@ -80,8 +80,7 @@ def _check_config() -> tuple[bool, str]:
 
 
 def _check_short_temp() -> tuple[bool, str]:
-    configured = load_config(REPO / "config.json").short_tmp_root
-    root = configured if os.name == "nt" else DEFAULT_SHORT_ROOT
+    root = load_config(REPO / "config.json").short_tmp_root
     with short_temp_dir(f"doctor-{os.getpid()}", root) as folder:
         probe = folder / "probe"
         probe.write_bytes(b"ok")

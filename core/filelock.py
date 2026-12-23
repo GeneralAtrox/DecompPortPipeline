@@ -12,10 +12,13 @@ import errno
 import json
 import os
 import random
+import stat
 import time
 import uuid
 from pathlib import Path
 from typing import Any, Callable, TypeVar
+
+from core.codec import loads_json
 
 if os.name == "nt":
     import msvcrt
@@ -26,6 +29,7 @@ T = TypeVar("T")
 
 DEFAULT_LOCK_TIMEOUT_S = 30.0
 PERMISSION_RETRY_S = 5.0
+ACCESS_DENIED_GRACE_S = 1.0
 _BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
 
 
@@ -85,20 +89,37 @@ class FileLock:
             raise RuntimeError(f"lock already held by this object: {self.path}")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + self.timeout_s
+        denied_since = None
         for delay in _backoff_delays():
-            if self._try_acquire():
-                return
+            try:
+                if self._try_acquire():
+                    return
+                denied_since = None
+            except PermissionError as error:
+                now = time.monotonic()
+                denied_since = denied_since or now
+                grace = min(ACCESS_DENIED_GRACE_S, self.timeout_s)
+                if self._denial_is_permanent() or now - denied_since >= grace:
+                    raise PermissionError(
+                        errno.EACCES, "access denied to lock file (not contention)", str(self.path)
+                    ) from error
             if time.monotonic() >= deadline:
                 raise LockTimeout(f"could not lock {self.path} within {self.timeout_s:g} s")
             time.sleep(delay)
 
-    def _try_acquire(self) -> bool:
+    def _denial_is_permanent(self) -> bool:
+        """False when Windows may only be finishing a delete or a virus scan of the lock file."""
+        if os.name != "nt" or os.path.isdir(self.path):
+            return True
         try:
-            fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
-        except PermissionError:
-            if os.name == "nt" and not self.path.is_dir():
-                return False  # being deleted by a holder with remove_on_release
-            raise
+            attributes = os.stat(self.path).st_file_attributes
+        except OSError:
+            return False
+        return bool(attributes & stat.FILE_ATTRIBUTE_READONLY)
+
+    def _try_acquire(self) -> bool:
+        """False when someone else holds the lock; PermissionError when it cannot be opened."""
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
             _lock_fd(fd)
             if self._is_current_file(fd):
@@ -155,12 +176,17 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    replaced = False
     try:
         temp.write_bytes(data)
         retry_permission_error(lambda: os.replace(temp, path))
-    except BaseException:
-        temp.unlink(missing_ok=True)
-        raise
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                retry_permission_error(lambda: temp.unlink(missing_ok=True))
+            except OSError:
+                pass  # the write error matters more than a stray temp file
 
 
 def read_json(path: str | os.PathLike[str], default: Any = None) -> Any:
@@ -171,7 +197,7 @@ def read_json(path: str | os.PathLike[str], default: Any = None) -> Any:
     except FileNotFoundError:
         return default
     try:
-        return json.loads(data)
+        return loads_json(data)
     except ValueError as error:
         raise ValueError(f"{path} is not valid JSON: {error}") from error
 

@@ -11,19 +11,16 @@ import os
 import re
 import shutil
 import stat
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
-from core.filelock import FileLock, retry_permission_error
+from core.filelock import PERMISSION_RETRY_S, FileLock, retry_permission_error
 from core.schema import SliceRecord
+from core.short_root import DEFAULT_SHORT_ROOT, check_short_root
 
-DEFAULT_SHORT_ROOT = r"C:\tmp" if os.name == "nt" else "/tmp"
-MAX_SHORT_PATH = 32
-
-
-class ShortTempError(ValueError):
-    """The requested temp root would give compilers a path that is too long."""
+CLEANUP_RETRY_S = 2.0
 
 
 def _digest(label: str, parts: Iterable[bytes]) -> str:
@@ -41,14 +38,32 @@ def hash_file(path: str | os.PathLike[str]) -> str:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def _raise(error: OSError) -> None:
+    raise error
+
+
+def _tree_files(root: Path) -> Iterator[Path]:
+    """Every file under `root`. Anything that cannot be read or followed raises, never skips."""
+    for folder, dirs, names in os.walk(root, onerror=_raise, followlinks=False):
+        for path in (Path(folder, name) for name in dirs):
+            if os.path.islink(path):
+                raise ValueError(f"cannot stamp {root}: {path} is a symbolic link to a folder")
+            if os.path.isjunction(path):  # os.walk enters junctions, so only a loop is a problem
+                above = [parent for parent in path.parents if parent.is_relative_to(root)]
+                if any(os.path.samefile(path, parent) for parent in above):
+                    raise ValueError(f"cannot stamp {root}: {path} links to a folder above it")
+        for path in (Path(folder, name) for name in names):
+            if not stat.S_ISREG(os.stat(path).st_mode):
+                raise ValueError(f"cannot stamp {root}: {path} is not a regular file")
+            yield path
+
+
 def hash_tree(root: str | os.PathLike[str]) -> str:
     """Hash every file under `root` by its relative path and content."""
     root = Path(root)
     if not root.is_dir():
         raise NotADirectoryError(f"cannot stamp a tree that is not a directory: {root}")
-    files = {
-        path.relative_to(root).as_posix(): path for path in root.rglob("*") if path.is_file()
-    }
+    files = {path.relative_to(root).as_posix(): path for path in _tree_files(root)}
     parts: list[bytes] = []
     for name in sorted(files):
         parts += (name.encode("utf-8"), hash_file(files[name]).encode("ascii"))
@@ -100,7 +115,11 @@ def verdict_key(
     The target's build, binary and address are left out: byte-identical twins share a verdict.
     Its symbol stays in because it selects which compiled function is compared.
     """
+    stamps = (compiler_stamp, header_stamp, verifier_stamp)
+    if not all(stamps):
+        raise ValueError("verdict_key needs a compiler, a header and a verifier stamp")
     target_facts = {
+        "arch": target.arch,
         "symbol_id": target.symbol_id,
         "section": target.section,
         "relocs": [reloc.to_json() for reloc in target.relocs],
@@ -108,11 +127,9 @@ def verdict_key(
         "saved_regs": target.saved_regs,
     }
     return _digest(
-        "verdict/1",
+        "verdict/2",
         [
-            compiler_stamp.encode("utf-8"),
-            header_stamp.encode("utf-8"),
-            verifier_stamp.encode("utf-8"),
+            *(stamp.encode("utf-8") for stamp in stamps),
             json.dumps([_strip_roots(flag, path_roots) for flag in flags]).encode("utf-8"),
             source,
             target.raw_bytes,
@@ -122,17 +139,9 @@ def verdict_key(
 
 
 def short_temp_path(key: str, root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT) -> Path:
-    """The `dp-<8hex>` path for `key`, or ShortTempError if it is unsuitable for compilers.
-
-    Path length feeds into MSVC 6 RTTI COMDAT ordering, so user temp folders are refused.
-    """
-    base = Path(os.path.abspath(root))
-    path = base / f"dp-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}"
-    if "appdata" in (part.lower() for part in base.parts):
-        raise ShortTempError(f"{base} is a user temp folder; use a short root such as C:\\tmp")
-    if len(str(path)) > MAX_SHORT_PATH:
-        raise ShortTempError(f"{path} is {len(str(path))} chars; the limit is {MAX_SHORT_PATH}")
-    return path
+    """The `dp-<8hex>` path for `key`, or ShortTempError if `root` is unsuitable for compilers."""
+    name = f"dp-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}"
+    return check_short_root(root) / name
 
 
 @contextmanager
@@ -143,6 +152,9 @@ def short_temp_dir(
 
     The same key always gives the same path. A lock beside it makes a second user of that key
     wait, and lets a directory left by a crashed run be cleared safely.
+
+    A folder that cannot be deleted afterwards (`mspdbsrv` keeps PDBs open) does not fail the run
+    or hide its error; the next user of the key clears it.
     """
     path = short_temp_path(key, root)
     with FileLock(path.with_name(path.name + ".lock"), timeout_s, remove_on_release=True):
@@ -150,11 +162,24 @@ def short_temp_dir(
         path.mkdir()
         try:
             yield path
-        finally:
-            _remove_tree(path)
+        except BaseException as error:
+            if left := _try_remove_tree(path):
+                error.add_note(left)
+            raise
+        if left := _try_remove_tree(path):
+            warnings.warn(left, RuntimeWarning, stacklevel=3)
 
 
-def _remove_tree(path: Path) -> None:
+def _try_remove_tree(path: Path) -> str | None:
+    """Delete `path`; returns a message instead of raising when it cannot be deleted."""
+    try:
+        _remove_tree(path, CLEANUP_RETRY_S)
+    except OSError as error:
+        return f"temp folder {path} was left behind: {error}"
+    return None
+
+
+def _remove_tree(path: Path, max_wait_s: float = PERMISSION_RETRY_S) -> None:
     def clear_read_only(function, failed_path, error):
         if not isinstance(error, PermissionError):
             raise error
@@ -162,4 +187,4 @@ def _remove_tree(path: Path) -> None:
         function(failed_path)
 
     if path.exists():
-        retry_permission_error(lambda: shutil.rmtree(path, onexc=clear_read_only))
+        retry_permission_error(lambda: shutil.rmtree(path, onexc=clear_read_only), max_wait_s)
