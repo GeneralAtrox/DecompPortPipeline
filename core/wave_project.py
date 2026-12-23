@@ -30,13 +30,16 @@ from core.prepare import INDEX_SCHEMA, OUTPUT, _verdict
 from core.prepare_inputs import current_symbols, load_programs
 from core.prepare_types import Types, live_header_id, type_roots
 from core.sandbox import CheckResult
+from core.schema import SliceRecord
 from core.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.wave_check import CHECK_SPEC, Build, Program, check_builds, names_digest, spec_text
 from core.wave_headers import Hashed, WaveHeaders, assert_unchanged
 from core.worker_policy import SourcePolicy
+from matching.dossier import annotate_disassembly
 from matching.multi_ver import CompileError, CompileJob, Toolchain
 from matching.subtier_6d import doctor_round, proposals
+from projects.worker_adapter import TARGET_LISTING
 
 REPO = Path(__file__).resolve().parents[1]
 _CHECK_SCRIPT = """\
@@ -64,6 +67,22 @@ class FunctionSpec:
     compiler: str
     snapshot: Path | None = None
     header_roots: Hashed = ()  # what is read live, and the hash that is in the verdict's key
+    # The function that the dossier shows, and the names of its program; else the first build's.
+    shown: tuple[SliceRecord, Mapping[int, str]] | None = None
+
+    def listing(self) -> str:
+        """Every instruction of the function, in the lines of the dossier's disassembly."""
+        if self.shown:
+            record, names = self.shown
+        elif self.builds:
+            first = self.builds[0]
+            record = first.job.target
+            names = {va: name for name, vas in first.program.symbols.items() for va in vas}
+        else:
+            return ""
+        code = record.raw_bytes
+        lines = annotate_disassembly(record.arch, code, record.va, names, max_lines=len(code))
+        return "".join(f"{line}\n" for line in lines)
 
     def sealed_builds(self) -> tuple[Build, ...]:
         """The builds as they are compiled: under the function's policy, and with the
@@ -92,6 +111,8 @@ def wave_hooks(
     def prepare(task: FunctionTask) -> Prepared:
         spec = specs[task.fn_id]
         support = {CHECK_SPEC: spec_text(sealed[task.fn_id], spec.snapshot)}
+        if listing := spec.listing():
+            support[TARGET_LISTING] = listing
         script = _CHECK_SCRIPT.format(repo=str(REPO))
         return Prepared(spec.starter, spec.dossier, spec.lean_context, script, support)
 
@@ -233,12 +254,14 @@ def load_wave(
         name = row["name"]
         builds, seen, caps, callees, compilers, missing = [], set(), set(), set(), [], []
         hashed: dict[Path, str] = {}
+        shown = None
         for program in targets:
             build = program.binary.build
             function = program.functions.get(name)
             if function is None or build.id in seen:
                 continue
             seen.add(build.id)
+            shown = shown or (function.record, program.names)  # the primary build comes first
             compiler, mode_cap = _verdict(ingested, function)
             caps.add(mode_cap)
             callees |= {
@@ -276,7 +299,7 @@ def load_wave(
             (prepared / row["starter"]).read_text(encoding="utf-8"),
             (prepared / row["dossier"]).read_text(encoding="utf-8"),
             "".join(f"{line}\n" for line in types.of(name)) or "// no types are known\n",
-            arch, compiler, snapshot, tuple(hashed.items()),
+            arch, compiler, snapshot, tuple(hashed.items()), shown,
         )  # fmt: skip
     if frozen_wave and not wave_id:
         warnings.append(f"types from {frozen_wave}; give --wave to compile against it")

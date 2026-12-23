@@ -1,20 +1,26 @@
 """Local models as Subtier 6C's worker, against a planted server on a free port of 127.0.0.1."""
 from __future__ import annotations
 
+import base64
 import json
 import socket
 from types import SimpleNamespace
 
 import pytest
 
+from core import wave_project
 from core.orch import Orchestrator
 from core.orch_types import Candidate, FunctionTask, Hooks, Prepared
-from core.sandbox import CheckResult
+from core.sandbox import CheckResult, SandboxSession, WorkerSandbox
+from core.schema import SliceRecord
 from core.worker_local import PRESETS, EndpointRefused, LocalModelConfig, LocalServerError
 from core.worker_local import _require_loopback, extract_source, list_local_models
+from core.worker_local import MAX_FEEDBACK, MAX_LISTING, listing_window
 from core.worker_local import make_local_worker, probe_local_server, strip_thinking
 from core.worker_local_plants import CONTROLS, FAULTS, GOOD, STARTER, Answer, HostCheck
 from core.worker_local_plants import fenced, mock_server, run_local_session, run_local_worker_plants, says
+from matching.dossier import DossierInput, build_dossier
+from projects.worker_adapter import tool_prompt
 
 
 @pytest.mark.plant
@@ -95,6 +101,56 @@ def test_request_is_bounded_by_the_cap_and_carries_the_rules():
     for word in ("ONLY", "inline helper", "__asm", "#pragma optimize", "(char*)this", "param_1", "quirk"):
         assert word in rules
     assert second["messages"][0]["content"] == rules
+
+
+LISTING = [f"{0x401000 + 3 * i:08X}  mov eax, dword ptr [ecx + {i:#x}]" for i in range(600)]
+
+
+def ask_twice(detail, sealed):
+    """The second prompt of a session whose check answers with `detail`."""
+    files = {"dossier.md": "# f\n", "check.py": "", "lean_context.h": ""} | sealed
+    check = lambda source: CheckResult(0.5, detail=detail)  # noqa: E731
+    with mock_server(says(fenced("int f() { return 1; }\n"))) as mock:
+        worker = make_local_worker(mock.config())
+        with WorkerSandbox(files, STARTER, key="listing") as sandbox:
+            SandboxSession(sandbox, lambda request: worker(FunctionTask("f"), request), check).run()
+        return mock.prompt(1)
+
+
+def test_retry_shows_the_omitted_lines_around_the_mismatch():
+    dossier = build_dossier(DossierInput(
+        "f", {"B1": 0x401000}, disassembly=LISTING, starter="x = f(x);\n" * 900,
+    )).markdown  # fmt: skip
+    row, hidden = "!  3f0 mov eax, dword ptr [ecx + 0x150] | 3ee mov eax, 1  opcode", LISTING[0x150]
+    assert hidden not in dossier and "omitted; full listing in target.asm]" in dossier
+    detail = "B1: 50.00% match\n" + "x" * 100 + "\n" + "filler line\n" * 800 + row
+    sealed = {"dossier.md": dossier, "target.asm": "\n".join(LISTING)}
+    prompt = ask_twice(detail, sealed)
+    said = prompt.partition("The checker on this work.cpp:\n")[2].partition("\n\ntarget.asm")[0]
+    assert 5000 < len(said) <= MAX_FEEDBACK and said.startswith("B1: 50.00%") and row in said
+    shown = prompt.partition("target.asm around what differs:\n```asm\n")[2].partition("\n```")[0]
+    assert hidden in shown and 0 < len(shown.encode()) <= MAX_LISTING
+    assert LISTING[0x150 - 10] in shown and LISTING[0x150 - 11] not in shown
+    assert "around what differs" not in ask_twice(detail, {"dossier.md": dossier})
+    assert "around what differs" not in ask_twice(detail, {"target.asm": "\n".join(LISTING)})
+
+
+def test_listing_window_keeps_to_its_room():
+    far = "!   30 nop  | 30 int3  opcode\n... [9 rows in hunk +0x180 .. +0x1b0]\n0x0600: wrong symbol"
+    shown = listing_window("\n".join(LISTING), far)
+    assert len(shown.encode()) <= MAX_LISTING and "\n...\n" in shown
+    assert all(LISTING[at // 3] in shown for at in (0x30, 0x180, 0x1B0, 0x600))
+    assert listing_window("\n".join(LISTING), "error C2065") == ""
+
+
+def test_wave_seals_the_whole_listing():
+    code = base64.b64encode(b"\x8b\x41\x24" * 700 + b"\xc3").decode()
+    record = SliceRecord("B1", "g", "x86_32", "f", 0x401000, 2101, ".text", code, linked=True)
+    spec = wave_project.FunctionSpec(FunctionTask("f"), (), STARTER, "# f\n", "", "", "", shown=(record, {}))
+    sealed = wave_project.wave_hooks({"f": spec}).prepare(FunctionTask("f")).sealed_files()
+    lines = sealed["target.asm"].splitlines()
+    assert len(lines) == 701 and lines[-1] == "00401834  ret" and "check_spec.json" in sealed
+    assert 'read_text("target.asm")' in tool_prompt(sealed) and "target.asm" not in tool_prompt(())
 
 
 def test_max_turns_stops_asking_and_hands_off():

@@ -36,7 +36,7 @@ needs_corpus = pytest.mark.skipif(
 @pytest.mark.plant
 def test_broker_plants_all_rejected():
     result = run_broker_plants()
-    assert result["planted"] >= 14
+    assert result["planted"] >= 21
     assert result["survived"] == 0, result["gates"]
 
 

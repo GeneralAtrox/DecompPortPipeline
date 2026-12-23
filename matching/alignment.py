@@ -1,6 +1,8 @@
 """Line up the instructions of two functions that do not match, and show where they differ."""
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import cached_property
@@ -13,7 +15,9 @@ from formats.base import covered_bytes
 from matching.reloc_compare import label
 
 CONTEXT_LINES = 2
-MAX_LINES = 80
+MAX_LINES = 120  # shared by the hunks
+MIN_HUNK_LINES = 6
+MAX_HINTS = 3
 _COLUMN = 44
 
 
@@ -177,29 +181,151 @@ def _same_branch(
     return True
 
 
-def diff_lines(alignment: Alignment) -> tuple[str, ...]:
-    """Differing rows with a little context: target on the left, compiled on the right."""
-    rows = alignment.rows
-    near = {
-        index
-        for at, row in enumerate(rows)
-        if row.shape
-        for index in range(at - CONTEXT_LINES, at + CONTEXT_LINES + 1)
-    }
-    lines, skipped = [], False
-    for index, row in enumerate(rows):
-        if index not in near:
-            skipped = True
+def _hunks(rows: Sequence[Row]) -> list[range]:
+    """Runs of rows that differ, each with a little context around it."""
+    hunks: list[range] = []
+    for at, row in enumerate(rows):
+        if not row.shape:
             continue
-        if len(lines) >= MAX_LINES:
-            left = sum(bool(later.shape) for later in rows[index:])
-            lines.append(f"... {left} more differing rows")
-            break
-        if skipped and lines:
-            lines.append("...")
-        skipped = False
-        left = alignment.target.text(row.target)
-        right = alignment.compiled.text(row.compiled)
+        start, stop = max(at - CONTEXT_LINES, 0), min(at + CONTEXT_LINES + 1, len(rows))
+        if hunks and start <= hunks[-1].stop:
+            hunks[-1] = range(hunks[-1].start, stop)
+        else:
+            hunks.append(range(start, stop))
+    return hunks
+
+
+def diff_lines(alignment: Alignment, notes: Sequence[str] = ()) -> tuple[str, ...]:
+    """Every run of differing rows with a little context: target on the left, compiled on the right.
+    All runs get the same number of lines, so a long one loses its middle and hides no later one.
+    The `notes` and what the x87 code hints at come last."""
+    rows, hunks, lines = alignment.rows, _hunks(alignment.rows), []
+    most = max(MIN_HUNK_LINES, MAX_LINES // max(len(hunks), 1))
+
+    def offset(index: int) -> int:
+        row = rows[index]
+        if row.target is not None:
+            return alignment.target.insns[row.target].offset
+        return alignment.compiled.insns[row.compiled].offset
+
+    def show(index: int) -> str:
+        row = rows[index]
+        left, right = alignment.target.text(row.target), alignment.compiled.text(row.compiled)
         mark = "!" if row.shape else " "
-        lines.append(f"{mark} {left:<{_COLUMN}} | {right}  {row.shape}".rstrip())
-    return tuple(lines)
+        return f"{mark} {left:<{_COLUMN}} | {right}  {row.shape}".rstrip()
+
+    for hunk in hunks:
+        if lines:
+            lines.append("...")
+        if len(hunk) > most:  # what differs counts for more than the context
+            differing = [index for index in hunk if rows[index].shape]
+            hunk = range(differing[0], differing[-1] + 1)
+        if len(hunk) <= most:
+            lines += map(show, hunk)
+            continue
+        back = (most - 1) // 2
+        head, middle, tail = hunk[: most - 1 - back], hunk[most - 1 - back : -back], hunk[-back:]
+        lines += map(show, head)
+        lines.append(
+            f"... [{len(middle)} rows in hunk +{offset(middle[0]):#x} .. +{offset(middle[-1]):#x}]"
+        )
+        lines += map(show, tail)
+    return (*lines, *notes, *_x87_hints(alignment, hunks))
+
+
+_ADDS, _SUBTRACTS = frozenset({"fadd", "faddp"}), frozenset({"fsub", "fsubp", "fsubr", "fsubrp"})
+_SUMS = _ADDS | {"fmul", "fmulp"}
+
+
+def _x87_hints(alignment: Alignment, hunks: Sequence[range]) -> list[str]:
+    """What the differing x87 code says of the source, at most a few lines."""
+    if not alignment.same_arch or not alignment.target.record.arch.startswith("x86"):
+        return []
+    found: dict[str, None] = {}
+    for hunk in hunks:
+        rows = [alignment.rows[index] for index in hunk]
+        changed = [row for row in rows if row.shape]
+        ours = [alignment.target.insns[r.target] for r in changed if r.target is not None]
+        theirs = [alignment.compiled.insns[r.compiled] for r in changed if r.compiled is not None]
+        names, others = {insn.mnemonic for insn in ours}, {insn.mnemonic for insn in theirs}
+        if "fchs" in names - others and names & _ADDS and others & _SUBTRACTS:
+            found["hint: target negates and adds (fchs + faddp: a + (-b)) where compiled "
+                  "subtracts (fsub: a - b)"] = None  # fmt: skip
+        is_double = any(i.mnemonic[0] == "f" and "qword ptr" in i.op_str for i in ours)
+        is_single = any(i.mnemonic == "fadd" and "dword ptr" in i.op_str for i in theirs)
+        if is_single and (is_double or {"fxch", "faddp"} <= names):
+            found["hint: x87 precision/stack order differs (fxch/faddp vs fadd); check (double) "
+                  "cast promotion or float literal suffix"] = None  # fmt: skip
+        ours = [alignment.target.insns[r.target] for r in rows if r.target is not None]
+        theirs = [alignment.compiled.insns[r.compiled] for r in rows if r.compiled is not None]
+        order, other = _call_and_sum_order(ours), _call_and_sum_order(theirs)
+        if order != other and Counter(order) == Counter(other):
+            found["hint: call cleanup vs x87 op order differs; check explicit parentheses around "
+                  "call operands: (fn(...))"] = None  # fmt: skip
+    return list(found)[:MAX_HINTS]
+
+
+def _call_and_sum_order(insns: Sequence[InsnView]) -> list[str]:
+    """In which order arguments are pushed or taken off the stack, and x87 values summed."""
+    order = []
+    for insn in insns:
+        if insn.mnemonic in _SUMS:
+            order.append("sum")
+        elif insn.mnemonic == "push":
+            order.append("push")
+        elif insn.mnemonic == "add" and insn.op_str.startswith("esp,"):
+            order.append("cleanup")
+    return order
+
+
+# --- a listing in less room -------------------------------------------------------------------
+
+
+def size_of(lines: Sequence[str]) -> int:
+    return sum(len(line.encode("utf-8", "replace")) + 1 for line in lines)
+
+
+def head_and_tail(
+    lines: Sequence[str], room: int, note: Callable[[Sequence[str]], str], note_room: int
+) -> list[str]:
+    """The lines if they fit in `room` bytes. Otherwise the first ones in 70% of it and the last
+    ones in the rest, with a `note` of at most `note_room` bytes on those between."""
+    if size_of(lines) <= room:
+        return list(lines)
+    left = max(room - note_room, 0)
+    front, head, tail = left * 7 // 10, 0, len(lines)
+    while head < tail and (cost := size_of(lines[head : head + 1])) <= front:
+        front, left, head = front - cost, left - cost, head + 1
+    while tail > head and (cost := size_of(lines[tail - 1 : tail])) <= left:
+        left, tail = left - cost, tail - 1
+    return [*lines[:head], note(lines[head:tail]), *lines[tail:]]
+
+
+_LEAST_HUNK = 240  # bytes; with less for each, the hunks would be nothing but notes
+
+
+def fit_hunks(lines: Sequence[str], room: int) -> list[str]:
+    """What `diff_lines` gave in `room` bytes: every hunk gets a fair part, and hints stay."""
+    if size_of(lines) <= room:
+        return list(lines)
+    rows = [line for line in lines if line.startswith(("!", " ", "..."))]
+    rest = [line for line in lines if not line.startswith(("!", " ", "..."))]
+    hunks: list[list[str]] = [[]]
+    for line in rows:
+        if line == "...":
+            hunks.append([])
+        else:
+            hunks[-1].append(line)
+    room = max(room - size_of(rest) - 4 * (len(hunks) - 1), 0)
+
+    def note(cut: Sequence[str]) -> str:
+        return f"... [{len(cut)} lines left out]"
+
+    if room < _LEAST_HUNK * len(hunks) and size_of(rows) > room:
+        return [*head_and_tail(rows, room, note, 32), *rest]
+    fitted = dict.fromkeys(range(len(hunks)), [])
+    for done, index in enumerate(sorted(fitted, key=lambda index: size_of(hunks[index]))):
+        fitted[index] = head_and_tail(hunks[index], room // (len(hunks) - done), note, 32)
+        room -= size_of(fitted[index])
+    found = [line for hunk in fitted.values() for line in ("...", *hunk)]
+    return [*found[1:], *rest]

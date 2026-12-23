@@ -7,7 +7,7 @@ verdict as before: what `check` answers in here is only advice.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from core.orch_types import FunctionTask
@@ -16,7 +16,9 @@ from core.schema import HeaderChangeRequest
 from matching.multi_ver import CompileError
 
 MAX_CHECKS = 6  # compiles that one turn may ask for
-_DETAIL = 2000
+_DETAIL = 6000  # characters of what a check said
+_CUT = "\n... [the middle is left out]\n"
+TARGET_LISTING = "target.asm"  # the whole disassembly, where the dossier may show a part
 
 TOOL_SPECS: dict[str, str] = {
     "read_text": "read_text(rel_path): one file of the sandbox, by its name in it",
@@ -24,6 +26,31 @@ TOOL_SPECS: dict[str, str] = {
     "check": "check(): compile work.cpp in every build and compare it",
     "request_header_change": "request_header_change(change): ask for a change of a shared header",
 }
+
+
+def tool_prompt(sealed_files: Collection[str]) -> str:
+    """What a runner tells a model that calls the tools itself."""
+    lines = ["Tools:", *(f"- {text}" for text in TOOL_SPECS.values())]
+    if TARGET_LISTING in sealed_files:
+        lines.append(
+            f'read_text("{TARGET_LISTING}") gives the whole disassembly of the target. '
+            "Read it where dossier.md says that lines are omitted."
+        )
+    return "\n".join(lines)
+
+
+def clip_detail(text: str, limit: int = _DETAIL) -> str:
+    """The start and the end of what a check said, in whole lines where they are not too long."""
+    if len(text) <= limit:
+        return text
+    room = limit - len(_CUT)
+    front = room * 7 // 10
+    head, tail = text[:front], text[len(text) - (room - front) :]
+    if (end := head.rfind("\n")) > front - 400:
+        head = head[:end]
+    if 0 <= (start := tail.find("\n")) < 400:
+        tail = tail[start + 1 :]
+    return f"{head}{_CUT}{tail}"
 
 
 class ToolRefused(RuntimeError):
@@ -44,6 +71,11 @@ class TurnContext:
     max_output_tokens: int
     best_ratio: float
     last_detail: str = ""
+    sealed_files: tuple[str, ...] = ()
+
+    @property
+    def tool_prompt(self) -> str:
+        return tool_prompt(self.sealed_files)
 
 
 @dataclass(frozen=True)
@@ -92,6 +124,8 @@ class _Turn:
 
     def read_text(self, rel_path: str) -> str:
         self._require_open()
+        if rel_path == TARGET_LISTING and rel_path not in self._sandbox.manifest.sealed:
+            raise ToolRefused(f"there is no {TARGET_LISTING} for this function")  # no tampering
         return self._sandbox.read_text(rel_path)
 
     def write_work(self, source: str) -> None:
@@ -108,9 +142,9 @@ class _Turn:
         try:
             source = self._sandbox.read_submission()
         except CompileError as error:  # refused by the policy
-            return CheckView(0.0, False, str(error)[:_DETAIL])
+            return CheckView(0.0, False, clip_detail(str(error)))
         result = run_check(self._check, source)
-        return CheckView(result.match_ratio, result.verified, result.detail[:_DETAIL])
+        return CheckView(result.match_ratio, result.verified, clip_detail(result.detail))
 
     def request_header_change(self, change: Mapping[str, object] | HeaderChangeRequest) -> str:
         self._require_open()
@@ -146,7 +180,8 @@ class SandboxedWorker:
         check = (lambda source: verify(task, source)) if verify else None
         turn = _Turn(request.sandbox, check)
         context = TurnContext(
-            task.fn_id, request.attempt, allowed, request.best_ratio, request.last_detail
+            task.fn_id, request.attempt, allowed, request.best_ratio, request.last_detail,
+            tuple(request.sandbox.manifest.sealed),
         )  # fmt: skip
         try:
             tokens = self._runner(WorkerTools(turn), context)

@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import json
+import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from core.stamp import short_temp_dir
 from core.worker_expansion import expansion_refusal
 from core.worker_policy import STRICT, SourcePolicy, policy_refusal
 from formats import BinaryImage, FormatError, load_binary, load_object
+from matching.alignment import fit_hunks, head_and_tail
 from matching.doctor_evidence import Evidence
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.linked_target import LinkedTarget
@@ -44,7 +46,11 @@ from matching.variant_compile import CompilerBackend, MatchGoal, check_source
 from symbols.function_starts import flat_image
 
 CHECK_SPEC = "check_spec.json"
-_DETAIL_LINES = 40
+_DETAIL_BYTES = 5600  # of all builds together, so that a worker's 6,000 characters hold it
+_LEAST_BYTES = 1000  # for one build, however many differ
+_LINE = 300
+_LINKED = re.compile(r"(?<=0x)[0-9a-f]{5,}|(?<=_)[0-9a-f]{8,16}(?![0-9a-z])", re.IGNORECASE)
+_MEMORY = re.compile(r"(?<=\[0x)[0-9a-f]{5,}|(?<=call 0x)[0-9a-f]+", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -199,6 +205,60 @@ def _one(
     return key, report, "", False
 
 
+def _messages(report: VerifyReport) -> list[str]:
+    """What is wrong with references, without those that were read at places that moved."""
+    limit = report.shifted_at
+    return [
+        text for text in report.reloc_mismatches
+        if limit is None or not text.startswith("0x") or int(text.partition(":")[0], 16) < limit
+    ]  # fmt: skip
+
+
+def _signature(report: VerifyReport) -> tuple[str, ...]:
+    """The differences without the addresses that each build has of its own. A number is one of them
+    where the line gives the name of what it leads to, reads memory there or calls it."""
+
+    def plain(side: str) -> str:
+        code, mark, name = side.partition("<")
+        short = _MEMORY.sub("?", code)
+        if mark and short == code:
+            short = _LINKED.sub("?", code)
+        return f"{short}{mark}{_LINKED.sub('?', name)}".strip()
+
+    messages = [_LINKED.sub("?", text) for text in _messages(report)]
+    return (*messages, "", *(" | ".join(map(plain, s.split(" | "))) for s in report.diff_lines))
+
+
+def describe(found: Sequence[tuple[str, VerifyReport | None, str]]) -> str:
+    """What a worker is told of (build, comparison, error): each different answer once, with every
+    build that gave it, and with the same room for each."""
+    groups: dict[object, list[tuple[str, VerifyReport | None, str]]] = {}
+    for row in found:
+        _, report, error = row
+        if report is None or not report.verified:
+            groups.setdefault(error if report is None else _signature(report), []).append(row)
+    room = max(_DETAIL_BYTES // max(len(groups), 1), _LEAST_BYTES)
+    lines = []
+    for (name, report, error), *others in groups.values():
+        same = "error" if report is None else "diff"
+        if others:
+            name += f" (same {same} in {', '.join(other for other, *_ in others)})"
+        if report is None:
+            lines.append(f"{name}: {error}")
+            continue
+        lines.append(f"{name}: {report.match_ratio:.2%} match")
+        messages, listing = (
+            [text if len(text) <= _LINE else f"{text[:_LINE]}…" for text in part]
+            for part in (_messages(report), report.diff_lines)
+        )
+        messages = head_and_tail(
+            messages, room // 3, lambda cut: f"... [{len(cut)} more references differ]", 48
+        )
+        left = room - sum(len(text.encode("utf-8", "replace")) + 1 for text in messages)
+        lines += [*messages, *fit_hunks(listing, left)]
+    return "\n".join(lines)
+
+
 def check_builds(
     builds: Sequence[Build],
     source: bytes,
@@ -228,13 +288,9 @@ def check_builds(
         assert_intact(snapshot, "after the compile")
     reports = [report for _, report, _, _ in found]
     verified = all(report is not None and report.verified for report in reports)
-    detail = []
-    for build, (_, report, error, _) in zip(builds, found):
-        if report is None:
-            detail.append(f"{build.job.build_id}: {error}")
-        elif not report.verified:
-            detail.append(f"{build.job.build_id}: {report.match_ratio:.2%} match")
-            detail += [*report.reloc_mismatches, *report.diff_lines][:_DETAIL_LINES]
+    detail = describe([
+        (build.job.build_id, report, error) for build, (_, report, error, _) in zip(builds, found)
+    ])  # fmt: skip
     return CheckResult(
         min(1.0 if r and r.verified else r.match_ratio if r else 0.0 for r in reports),
         verified,
@@ -245,7 +301,7 @@ def check_builds(
         ),  # fmt: skip
         tuple(build.job.build_id for build in builds),
         tuple((key, report) for key, report, _, _ in found) if verified else (),
-        "\n".join(detail),
+        detail,
         # One build that was compiled and differs is an answer, whatever became of the others.
         not verified and all(is_transient or r and r.verified for _, r, _, is_transient in found),
     )

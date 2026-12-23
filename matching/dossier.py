@@ -1,19 +1,32 @@
 """The packet a worker reads about one function, never over 12 KB of UTF-8.
 
 The metadata header is always whole. The other sections share what is left: each has a reserved
-part, unused room goes to the more useful sections first, and a cut is always said.
+part, unused room goes to the disassembly first and then to the other sections by their use, and a
+cut is always said.
 """
 from __future__ import annotations
 
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Collection, Iterator, Mapping, Sequence
+from typing import Mapping, Sequence
 
 from arch import get_adapter
 from core.broker import BrokerAnalysis
-from core.header_parse import closing_brace, squeeze, without_comments
-from matching.cxx_source import FunctionSource, SourceError
+from matching.alignment import head_and_tail, size_of as _size
+from matching.dossier_inlines import (
+    MAX_ACCESSORS,
+    MAX_HINT_BYTES as MAX_HINT_BYTES,
+    MAX_NEIGHBOR_BYTES as MAX_NEIGHBOR_BYTES,
+    MAX_NEIGHBORS,
+    InlineFunction as InlineFunction,
+    accessors,
+    clip as _clip,
+    golden_neighbors as golden_neighbors,
+    inline_functions as inline_functions,
+    inline_hint as inline_hint,
+    macro_hint as macro_hint,
+)
 from matching.starter import StarterResult, name_places, pretty_name, synthesize_starter
 
 MAX_DOSSIER_BYTES = 12 * 1024
@@ -23,7 +36,7 @@ MAX_NAME_BYTES = 400
 MAX_BUILDS = 16
 # section -> reserved share of the room after the header; listed by claim on unused room
 _SHARES = {
-    "starter": 0.36, "reference": 0.18, "context": 0.13, "disassembly": 0.22, "idioms": 0.11,
+    "disassembly": 0.34, "starter": 0.30, "idioms": 0.11, "reference": 0.13, "context": 0.12,
 }  # fmt: skip
 _ORDER = ("idioms", "disassembly", "starter", "reference", "context")
 _TITLES = {
@@ -34,15 +47,15 @@ _TITLES = {
     "context": ("## Context", ""),
 }
 _NOTE_ROOM = 48
+_WINDOW_NOTE_ROOM = 104
+MAX_LISTED = 600  # instructions, about 2,000 bytes of x86
+MAX_NOISY_REFERENCE = 600  # bytes of a reference whose decompiler gave up on much of it
+NOISY_SHARE = 0.3
 MAX_IDIOM_BYTES = 1200  # of the section on style, whatever room is left
 MAX_STYLE_BYTES = 500
 SHARED_STYLE_BYTES = 360  # of the style card where there are neighbours or hints beside it
-MAX_NEIGHBOR_BYTES = 450
 HINT_ROOM = 270  # that neighbours leave to the inline functions and macros
-MAX_HINT_BYTES = 150
-MAX_NEIGHBORS = 2
-MAX_NEIGHBORS_READ = 24
-MAX_ACCESSORS = 6
+_UNMODELLED = re.compile(r"(\d+) unmodelled|unmodelled|__opaque\(")
 # A number on its own: `0x24(r1)` and `-0x10` are distances from a register.
 _ADDRESS = re.compile(r"(?<![\w.+-])0x[0-9a-f]+(?![\w(])", re.IGNORECASE)
 
@@ -82,7 +95,7 @@ def annotate_disassembly(
     code: bytes,
     va: int,
     names: Mapping[int, str] | None = None,
-    max_lines: int = 160,
+    max_lines: int = MAX_LISTED,
 ) -> list[str]:
     """One line per instruction, with the name of any address that has one."""
     lines = []
@@ -99,17 +112,6 @@ def annotate_disassembly(
     if len(rows) > max_lines:
         lines.append(f"… {len(rows) - max_lines} more instructions")
     return lines
-
-
-def _clip(text: str, limit: int) -> str:
-    data = text.encode("utf-8", "replace")
-    if len(data) <= limit:
-        return data.decode("utf-8")
-    return data[: limit - 3].decode("utf-8", "ignore") + "…"
-
-
-def _size(lines: Sequence[str]) -> int:
-    return sum(len(line.encode("utf-8")) + 1 for line in lines)
 
 
 def _header(data: DossierInput) -> str:
@@ -158,91 +160,6 @@ def style_card(compiler: str, types: Sequence[str]) -> list[str]:
     return lines
 
 
-_STOP = re.compile(r"""[;{}]|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'""")
-_DIRECTIVE = re.compile(r"^[ \t]*#(?:\\\n|[^\n])*", re.MULTILINE)
-_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+\([^)\n]*\))((?:\\\n|[^\n])*)", re.MULTILINE)
-_LABEL = re.compile(r"^(?:\s*(?:public|protected|private)\s*:(?!:))+")
-_SCOPE = re.compile(r"\b(?:class|struct|union|namespace)\b\s*(?:[A-Z][A-Z0-9_]+\s+(?=\w))?(\w*)[^()=]*$")
-_CALLED = re.compile(r"(?:(\w+)\s*::\s*)?(operator\s*(?:\(\s*\)|[^\s(]+(?:\s*\*)?)|~\s*\w+|\w+)\s*(?=\()")
-_SPECIFIERS = re.compile(r"\b(?:inline|virtual|__inline|__forceinline)\s+")
-_INITIALIZERS = re.compile(r"(\)\s*(?:const\s*)?):(?!:).*", re.DOTALL)
-
-
-@dataclass(frozen=True)
-class InlineFunction:
-    """A function that has its body in a header. `signature` names its class."""
-
-    scope: str
-    signature: str
-    body: str
-
-
-def inline_functions(code: str) -> Iterator[InlineFunction]:
-    """Every function with a body in declarations without comments, over however many lines."""
-    code = _DIRECTIVE.sub(lambda found: " " * len(found[0]), code)
-    start = at = 0
-    around: list[str] = []
-    while stop := _STOP.search(code, at):
-        at = stop.end()
-        if stop[0][0] in "\"'":
-            continue
-        head = _LABEL.sub("", code[start : stop.start()])
-        if stop[0] == "{" and (scope := _SCOPE.search(head) or re.search(r'extern\s*"C"\s*()$', head)):
-            around.append(scope[1])
-        elif stop[0] == "{":
-            close = closing_brace(code, stop.start())
-            at, name = close + 1, _CALLED.search(head)
-            if close == len(code):  # the text was cut
-                return
-            if not name or "=" in head[: name.start()] or re.search(r"\benum\b", head):
-                continue  # the values of an enum or a variable, which end with a `;`
-            scope = name[1] or next(filter(None, reversed(around)), "")
-            head = _INITIALIZERS.sub(r"\1", head)
-            if scope and not name[1]:
-                head = f"{head[: name.start(2)]}{scope}::{head[name.start(2) :]}"
-            yield InlineFunction(scope, _SPECIFIERS.sub("", squeeze(head)), squeeze(code[stop.end() : close]))
-        elif stop[0] == "}":
-            around = around[:-1]
-        start = at
-
-
-def inline_hint(one: InlineFunction) -> str:
-    """The signature and how the body begins, on one line."""
-    lead = _clip(one.signature, 100)
-    return f"{lead} {{ {_clip(one.body, MAX_HINT_BYTES - len(lead.encode()) - 5)} }}" if one.body else f"{lead} {{}}"
-
-
-def macro_hint(call: str, body: str) -> str:
-    """`call` is the macro with its parameters."""
-    return _clip(f"#define {call} {squeeze(body)}", MAX_HINT_BYTES)
-
-
-def accessors(types: Sequence[str]) -> list[str]:
-    """The inline functions and the macros with parameters that the lines on types hold."""
-    text = without_comments("\n".join(types))
-    found = [inline_hint(one) for one in inline_functions(text)]
-    found += [macro_hint(*macro) for macro in _MACRO.findall(text)]
-    return list(dict.fromkeys(found))[:MAX_ACCESSORS]
-
-
-def golden_neighbors(
-    source: str, target: str, matched: Collection[str], limit: int = MAX_NEIGHBOR_BYTES
-) -> tuple[str, ...]:
-    """Up to two short functions of a source file as examples for `target`. Only functions that
-    are `matched` are taken; those of the same class first, then the longest that are not cut."""
-    scope, found = target.rpartition("::")[0], []
-    names = sorted(set(matched) - {target}, key=lambda name: (name.rpartition("::")[0] != scope, name))
-    for name in names[:MAX_NEIGHBORS_READ]:
-        try:
-            function = FunctionSource(source, name)
-        except (SourceError, StopIteration):
-            continue
-        code = function.span(function.first, function.end_at)
-        if len(code.encode("utf-8")) <= limit:
-            found.append((name.rpartition("::")[0] != scope, -len(code), code))
-    return tuple(code for *_, code in sorted(found)[:MAX_NEIGHBORS])
-
-
 def _idiom_lines(data: DossierInput) -> list[str]:
     """The style card, then whole neighbours, inline functions and macros as far as there is room.
     Neighbours leave some of it to the others."""
@@ -282,6 +199,33 @@ def _fit(lines: list[str], room: int) -> tuple[list[str], bool]:
     return [*kept, f"… [{len(lines) - len(kept)} lines truncated]"], True
 
 
+def _is_noisy(reference: Sequence[str]) -> bool:
+    """Whether over 30% of the pseudocode is instructions that the decompiler has no model of. One
+    line may stand for many that were left out."""
+    unmodelled = total = 0
+    for line in filter(str.strip, reference):
+        found = _UNMODELLED.search(line)
+        count = int(found[1] or 1) if found else 0
+        unmodelled += count
+        total += max(count, 1)
+    return unmodelled > NOISY_SHARE * total
+
+
+def _window(lines: list[str], room: int) -> tuple[list[str], bool]:
+    """The start and the end of a listing that is over `room` bytes: no epilogue is ever hidden."""
+
+    def place(line: str) -> int | None:
+        found = re.match(r"\s*([0-9A-Fa-f]{8,16})\s", line)
+        return int(found[1], 16) if found else None
+
+    def note(cut: Sequence[str]) -> str:
+        first, start, end = (place(line) for line in (lines[0], cut[0], cut[-1]))
+        span = "" if None in (first, start, end) else f"(+{start - first:#x} .. +{end - first:#x}) "
+        return f"… [{len(cut)} middle lines {span}omitted; full listing in target.asm]"
+
+    return head_and_tail(lines, room, note, _WINDOW_NOTE_ROOM), _size(lines) > room
+
+
 def build_dossier(data: DossierInput, limit: int = MAX_DOSSIER_BYTES) -> DossierPacket:
     start = time.perf_counter()
     if not MIN_DOSSIER_BYTES <= limit <= MAX_DOSSIER_BYTES:
@@ -306,6 +250,8 @@ def build_dossier(data: DossierInput, limit: int = MAX_DOSSIER_BYTES) -> Dossier
     room = limit - len(header.encode()) - sum(len(frame.encode()) for frame in frames.values())
     room = max(room, 0)
     sizes = {key: _size(bodies[key]) for key in present}
+    if "reference" in sizes and _is_noisy(bodies["reference"]):
+        sizes["reference"] = min(sizes["reference"], MAX_NOISY_REFERENCE)
     given = {key: min(sizes[key], int(room * _SHARES[key])) for key in present}
     spare = room - sum(given.values())
     for key in _SHARES:
@@ -315,7 +261,8 @@ def build_dossier(data: DossierInput, limit: int = MAX_DOSSIER_BYTES) -> Dossier
             spare -= extra
     parts = [header]
     for key in present:
-        lines, was_cut = _fit(bodies[key], given[key])
+        fit = _window if key == "disassembly" else _fit
+        lines, was_cut = fit(bodies[key], given[key])
         if was_cut:
             cut.add(key)
         title, language = _TITLES[key]
@@ -362,7 +309,10 @@ def prepare_function(
     such as twin_class, compiler, mode_cap, callers, vtable_slot, asserts and types."""
     va = analysis.va
     reference_symbols = reference_symbols or {}
-    disassembly = annotate_disassembly(arch, code, va, symbols)
+    disassembly = annotate_disassembly(arch, code, va, symbols, max_lines=len(code))
+    listed = disassembly[:MAX_LISTED]
+    if more := len(disassembly) - len(listed):
+        listed.append(f"… {more} more instructions")
     strings = analysis.zword.strings if analysis.zword else ()
     starter = synthesize_starter(
         symbol_name,
@@ -371,7 +321,7 @@ def prepare_function(
         zword_code=analysis.zword.pseudocode if analysis.zword else None,
         reference_code=analysis.reference.pseudocode if analysis.reference else None,
         reference_name=ref_name,
-        disassembly=disassembly,
+        disassembly=listed,
         symbols=symbols,
         reference_symbols=reference_symbols,
         strings=strings,

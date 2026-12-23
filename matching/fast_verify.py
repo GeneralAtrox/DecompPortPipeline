@@ -8,6 +8,8 @@ from __future__ import annotations
 import base64
 import dataclasses
 import time
+from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
@@ -17,7 +19,7 @@ from arch.base import FrameInfo, PcRelField
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
-from matching.alignment import Listing, align, diff_lines
+from matching.alignment import Alignment, Listing, align, diff_lines
 from matching.linked_target import (
     SMALL_DATA_KIND,
     SMALL_DATA_REGISTERS,
@@ -26,12 +28,21 @@ from matching.linked_target import (
 )
 from matching.reloc_compare import RelocComparer
 
+UNRESOLVED = "unresolved"  # `LinkedTarget`'s name for a field that gives no address
+MAX_NOTES = 8
+
 
 @dataclass(frozen=True)
 class VerifyReport(FastVerifyResult):
-    """A FastVerifyResult with a side-by-side listing of what differs; empty when verified."""
+    """A FastVerifyResult with a side-by-side listing of what differs; empty when verified.
+
+    `shifted_at` is where the code of a linked target stops lying where the compiled code has it.
+    The target's references were read at the compiled places, so `reloc_mismatches` say nothing from
+    there on. The listing does: it reads them where the instructions really are.
+    """
 
     diff_lines: tuple[str, ...] = ()
+    shifted_at: int | None = None
 
 
 class _Side:
@@ -41,11 +52,22 @@ class _Side:
         self.record, self.adapter = record, adapter
         self.relocs = record.relocs
         self.code = record.raw_bytes
-        masked = bytearray(adapter.mask_relocs(self.code, record.relocs))
-        for site in record.relocs:
+        self.masked = self._without_fields(self.code)
+
+    def _without_fields(self, code: bytes) -> bytes:
+        masked = bytearray(self.adapter.mask_relocs(code, self.relocs))
+        for site in self.relocs:
             if site.kind == SMALL_DATA_KIND:  # rA is the linker's too; _register_problem checks it
                 masked[(site.offset & ~3) + 1] &= ~31 & 0xFF
-        self.masked = bytes(masked)
+        return bytes(masked)
+
+    @cached_property
+    def kept_bits(self) -> bytes:
+        """Ones for each bit that no relocation writes."""
+        return self._without_fields(b"\xff" * len(self.code))
+
+    def field_start(self, site: RelocSite) -> int:
+        return self.adapter.reloc_field(site.kind, site.offset)[0]
 
     @cached_property
     def fields(self) -> list[PcRelField]:
@@ -85,6 +107,8 @@ def _register_problem(
     return f"small-data base register is r{actual}, target has r{wanted}"
 
 
+# The target with its references read at the relocations of the given record.
+Probe = Callable[[SliceRecord], SliceRecord]
 TargetSides = dict[SliceRecord, _Side]  # targets that were taken apart before
 
 
@@ -164,13 +188,14 @@ def _without_alignment(record: SliceRecord) -> SliceRecord:
 
 def verify_slice(
     target: SliceRecord, compiled: SliceRecord, *, arch_adapter: ArchAdapter | None = None,
-    sides: TargetSides | None = None,
+    sides: TargetSides | None = None, probe: Probe | None = None,
 ) -> VerifyReport:  # fmt: skip
     """Compare two function slices. `verified` means every byte and every reference is the same.
 
     MSVC 6 fills each COMDAT up with `nop`s, and a target split from a linked file may lack them.
     So they are left out where the sizes differ; anything else at the end, `int3` too, is compared.
     Give the same `sides` with every candidate for a target, so that it is decoded only once.
+    `probe` names what moved code of a linked target refers to. It is for the listing alone.
     """
     started = time.perf_counter()
     if target.size != compiled.size:
@@ -190,7 +215,7 @@ def verify_slice(
     verified = exact_bytes and exact_relocs
     details: dict[str, Any] = {"match_ratio": 1.0}
     if not verified:
-        details = _explain(ours, theirs, found, same_arch, same_bytes)
+        details = _explain(ours, theirs, found, same_arch, same_bytes, probe)
     return VerifyReport(
         build_id=target.build_id,
         symbol_id=target.symbol_id,
@@ -204,9 +229,100 @@ def verify_slice(
     )
 
 
+def _bare_listing(target: _Side, compiled: _Side) -> Listing:
+    """A linked target as it is, with none of the references that were read at compiled places.
+
+    An instruction that the compiled code has with a relocation, wherever that is, gets the same
+    key: its field is left out here too. The final code alone does not say which fields those are.
+    """
+    patterns: dict[int, set[tuple[int, int]]] = defaultdict(set)
+    whole = set()
+    for insn in compiled.listing.insns:
+        part = slice(insn.offset, insn.offset + insn.size)
+        kept = compiled.kept_bits[part]
+        if kept == b"\xff" * insn.size:
+            whole.add(insn.raw_bytes)
+        else:
+            pair = int.from_bytes(kept), int.from_bytes(compiled.masked[part])
+            patterns[insn.size].add(pair)
+    bare = _Side(dataclasses.replace(target.record, relocs=()), target.adapter)
+    inner = {
+        field.offset for field in bare.fields if 0 < field.target - bare.record.va < bare.record.size
+    }
+    masked, relocated = bytearray(bare.code), set()
+    for insn in target.listing.insns:
+        part = range(insn.offset, insn.offset + insn.size)
+        if insn.raw_bytes in whole or not inner.isdisjoint(part):
+            continue
+        value = int.from_bytes(insn.raw_bytes)
+        for kept, wanted in patterns[insn.size]:
+            if value & kept == wanted:
+                masked[part.start : part.stop] = wanted.to_bytes(insn.size)
+                relocated.update(part)
+                break
+    fields = [field for field in bare.fields if field.offset not in relocated]
+    return Listing(bare.record, bare.adapter, bare.code, bytes(masked), fields)
+
+
+def _shifted_view(
+    target: _Side, compiled: _Side, probe: Probe | None
+) -> tuple[Alignment, list[str], int] | None:
+    """How a linked target lines up when its references are read where its own instructions are:
+    the alignment, the references that differ in moved code, and where the first code moved. None
+    if none did, since the target was then read at the right places to begin with."""
+    alignment = align(_bare_listing(target, compiled), compiled.listing, True, False)
+    distance: dict[int, int] = {}  # compiled offset -> how much further on it is in the target
+    shifted_at = None
+    for row in alignment.rows:
+        one = None if row.target is None else alignment.target.insns[row.target]
+        other = None if row.compiled is None else alignment.compiled.insns[row.compiled]
+        if one and other and one.size == other.size:
+            if one.offset != other.offset and shifted_at is None:
+                shifted_at = min(one.offset, other.offset)
+            if one.mnemonic == other.mnemonic:
+                places = range(other.offset, other.offset + other.size)
+                distance |= dict.fromkeys(places, one.offset - other.offset)
+        elif shifted_at is None:
+            shifted_at = (one or other).offset
+    if shifted_at is None:
+        return None
+    counterparts, originals = {}, {}
+    for site in compiled.relocs:
+        step = distance.get(start := compiled.field_start(site))
+        if step is not None and (probe or not step):
+            counterparts[start + step] = dataclasses.replace(site, offset=site.offset + step)
+            originals[start + step] = site
+    read = target.record
+    if probe:
+        read = probe(dataclasses.replace(read, relocs=tuple(counterparts.values())))
+    sites = [
+        site for site in read.relocs
+        if target.field_start(site) in counterparts and site.target_name != UNRESOLVED
+    ]  # fmt: skip
+    alignment.target.record = dataclasses.replace(target.record, relocs=tuple(sites))
+    notes, differing = [], set()
+    comparer = RelocComparer(target.adapter, compiled.adapter)
+    paired = [counterparts[place] for place in sorted(map(target.field_start, sites))]
+    problems = [
+        (one or other, reason) for one, other, reason in comparer.compare(sites, paired)
+    ]
+    for site in sites:
+        original = originals[target.field_start(site)]
+        if site.kind == original.kind == SMALL_DATA_KIND:
+            if reason := _register_problem(target, compiled, site, original):
+                problems.append((site, reason))
+    for site, reason in problems:
+        differing.add(site.offset)
+        if site.offset >= shifted_at:
+            notes.append(f"{site.offset:#06x}: {reason}")
+    alignment.mark(differing, set())
+    return alignment, notes[:MAX_NOTES], shifted_at
+
+
 def _explain(
-    ours: _Side, theirs: _Side, found: _Findings, same_arch: bool, same_bytes: bool
-) -> dict[str, Any]:
+    ours: _Side, theirs: _Side, found: _Findings, same_arch: bool, same_bytes: bool,
+    probe: Probe | None,
+) -> dict[str, Any]:  # fmt: skip
     """The fields of the report that describe a mismatch."""
     alignment = align(ours.listing, theirs.listing, same_arch, same_bytes)
     if alignment.moved is not None:
@@ -226,13 +342,19 @@ def _explain(
     if not same_arch:
         note = f"compiled for {theirs.record.arch}, target is {ours.record.arch}"
         messages = [note, *messages]
+    # The verdict's fields stay as they are; only what is shown is read again.
+    shown, notes, shifted_at = alignment, [], None
+    if ours.record.linked and same_arch and not same_bytes:
+        if view := _shifted_view(ours, theirs, probe):
+            shown, notes, shifted_at = view
     return {
         "match_ratio": alignment.ratio,
         "frame_delta": frame_delta,
         "saved_reg_diff": saved,
         "reloc_mismatches": tuple(messages),
         "diff_shapes": (*(name for name, seen in shapes.items() if seen), *alignment.shapes),
-        "diff_lines": diff_lines(alignment),
+        "diff_lines": diff_lines(shown, notes),
+        "shifted_at": shifted_at,
     }
 
 
@@ -252,6 +374,7 @@ def verify_object_against_target(
     of one image.
     """
     started = time.perf_counter()
+    probe = None
     ours = compiled.slice_symbol(symbol)
     if isinstance(target, SliceRecord):
         wanted = target
@@ -261,5 +384,9 @@ def verify_object_against_target(
         linked = LinkedTarget(target) if isinstance(target, BinaryImage) else target
         named = dataclasses.replace(ours, symbol_id=target_symbol or symbol)
         wanted = linked.slice_for(named, va=va, size=size)
-    report = verify_slice(wanted, ours, sides=sides)
+
+        def probe(record: SliceRecord) -> SliceRecord:
+            return linked.slice_for(record, va=va, size=size)
+
+    report = verify_slice(wanted, ours, sides=sides, probe=probe)
     return dataclasses.replace(report, elapsed_ms=(time.perf_counter() - started) * 1000)

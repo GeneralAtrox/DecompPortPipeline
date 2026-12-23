@@ -14,8 +14,11 @@ import pytest
 import dp
 from arch import get_adapter
 from core.schema import SliceRecord
+from core.wave_check import describe
 from formats import FormatError, load_binary, load_object
 from matching import plants
+from matching.alignment import MAX_LINES
+from matching.broker_plants import shifted_pair
 from matching.fast_verify import LinkedTarget, verify_object_against_target, verify_slice
 from matching.plants import ppc_sample, x86_sample
 from tests.binary_fixtures import dol_file
@@ -220,6 +223,51 @@ def test_moved_code_is_aligned():
     marked = [line for line in report.diff_lines if line.startswith("!")]
     assert len(marked) == 1 and "push ebx" in marked[0] and marked[0].endswith("insert")
     assert type(report).from_json(json.loads(json.dumps(report.to_json()))) == report
+
+
+def x86(code: str) -> SliceRecord:
+    encoded = base64.b64encode(data := bytes.fromhex(code)).decode()
+    return SliceRecord("B1", "f", "x86_32", "_f", 0, len(data), ".text", encoded)
+
+
+@pytest.mark.plant
+def test_plant_shifted_linked_code_shows_only_what_differs():
+    linked, compiled = shifted_pair(wrong_callee=True)
+    probe = lambda record: linked.slice_for(record, size=600)  # noqa: E731
+    report = verify_slice(probe(compiled), compiled, probe=probe)
+    marked = [line.split()[1] for line in report.diff_lines if line.startswith("!")]
+    assert marked == ["40", "120", "220"] and report.shifted_at == 0x40
+    assert report.diff_lines[-1] == "0x0121: wrong symbol: refers to _callee2, target has _callee6"
+
+
+@pytest.mark.plant
+def test_plant_long_hunk_hides_no_later_one():
+    same, tail = "8b4124" * 20, "894124"
+    report = verify_slice(x86("40" * 400 + same + tail + "c3"), x86("41" * 400 + same + "894128c3"))
+    text, told = "\n".join(report.diff_lines), describe([("B1", report, "")])
+    assert "+ 0x28], eax  operand" in text and "+ 0x28], eax  operand" in told
+    assert "rows in hunk +" in text and len(report.diff_lines) <= MAX_LINES and len(told) < 6000
+
+
+@pytest.mark.parametrize(("target", "compiled", "hint"), [
+    ("d9e0 dec1 c3", "dee9 c3", "target negates and adds"),
+    ("d9c9 dec1 c3", "d8442404 c3", "x87 precision/stack order differs"),
+    ("83c404 dec1 c3", "dec1 83c404 c3", "call cleanup vs x87 op order differs"),
+    ("dec1 c3", "dec9 c3", ""),
+])  # fmt: skip
+def test_x87_hints(target, compiled, hint):
+    hints = [line for line in verify_slice(x86(target), x86(compiled)).diff_lines if "hint:" in line]
+    assert len(hints) == bool(hint) and all(hint in line for line in hints)
+
+
+def test_builds_with_the_same_difference_are_told_once():
+    one, two, other = (
+        verify_slice(x86(f"a1{at}9c00 {rest} c3"), x86(f"a1{at}9c00 894128 c3"))
+        for at, rest in (("408a", "894124"), ("508b", "894124"), ("408a", "894120"))
+    )
+    told = describe([("B1", one, ""), ("B2", two, ""), ("B3", other, ""), ("B4", None, "C2065")])
+    heads = [line for line in told.splitlines() if line.startswith("B")]
+    assert [head.split(":")[0] for head in heads] == ["B1 (same diff in B2)", "B3", "B4"]
 
 
 def test_other_architecture_is_rejected_cleanly():
