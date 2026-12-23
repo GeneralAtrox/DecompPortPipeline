@@ -143,14 +143,13 @@ def ftol(fn: TypedFunction) -> Iterator[Edits]:
     yield from sink_locals(fn)
 
 
-def hoisted_load(fn: TypedFunction) -> Iterator[Edits]:
-    """A member read once and kept in a local, from the start or from its first use; and the
-    reverse, a local replaced by reading the member each time."""
+def _chains(fn: TypedFunction) -> dict[str, list[Range]]:
+    """Where the function names each member or global: every prefix of `p->n->a` that is itself a
+    value, by its text."""
     chains: dict[str, list[Range]] = {}
     for _, node in fn.all_nodes():
         if node.kind != "chain":
             continue
-        # Each prefix of `p->n->a` that is itself a value.
         for hi in range(node.lo + 1, node.hi + 1):
             if hi < node.hi and fn.word(hi) not in (".", "->", "["):
                 continue
@@ -160,6 +159,13 @@ def hoisted_load(fn: TypedFunction) -> Iterator[Edits]:
             if (is_member or fn.word(node.lo) in fn.globals) and fn.word(hi) != "(":
                 if (node.lo, hi) not in (places := chains.setdefault(fn.span(node.lo, hi), [])):
                     places.append((node.lo, hi))
+    return chains
+
+
+def hoisted_load(fn: TypedFunction) -> Iterator[Edits]:
+    """A member read once and kept in a local, from the start or from its first use; and the
+    reverse, a local replaced by reading the member each time."""
+    chains = _chains(fn)
     declared = {name for stmt in fn.statements() for name, *_ in fn.declared(stmt)}
     for text, places in sorted(chains.items(), key=lambda item: -len(item[1])):
         kind = fn.type_of(*places[0])
@@ -214,9 +220,91 @@ def self_this(fn: TypedFunction) -> Iterator[Edits]:
             yield [fn.before(stmt.lo, f"{owner}* {name} = this; "), *late]
 
 
+def _places(fn: TypedFunction) -> dict[str, tuple[str, list[Range]]]:
+    """The type and the uses of each member, element, `*p` or `(*p)->a` that is named twice."""
+    found = {text: (fn.type_of(*uses[0]), uses) for text, uses in _chains(fn).items()}
+    for at in range(fn.body_at, fn.end_at - 1):  # `*p`, but no product and no declaration
+        before, kind = fn.toks[at - 1], fn.type_of(at + 1, at + 2) if fn.word(at) == "*" else None
+        is_value = before.kind in ("name", "number") and before.text != "return"
+        is_whole = fn.word(at + 2) not in (".", "->", "[", "(", "++", "--")
+        if kind and kind.endswith("*") and is_whole and not is_value and before.text not in ")]*":
+            found.setdefault(fn.span(at, at + 2), (kind[:-1], []))[1].append((at, at + 2))
+            if before.text == "(" and fn.word(at + 2) == ")" and fn.word(at + 3) in (".", "->"):
+                owner = kind[:-1].removesuffix("*" if fn.word(at + 3) == "->" else "&")
+                member = fn.classes.get(owner, {}).get(fn.word(at + 4), "()")
+                if member != "()":
+                    place = at - 1, at + 5
+                    found.setdefault(fn.span(*place), (member, []))[1].append(place)
+    return {
+        text: (kind, sorted(uses)) for text, (kind, uses) in found.items()
+        if kind and "[]" not in kind and len(uses) > 1
+    }  # fmt: skip
+
+
+def _is_moved(fn: TypedFunction, place: Range, lo: int, hi: int) -> bool:
+    """Whether a name by which the place is found gets another value, or is declared, between two
+    tokens: a reference would stay at the old place."""
+    if place[1] - place[0] == 1:  # the name is the place itself
+        return False
+    names = {
+        fn.word(at) for at in range(*place)
+        if fn.toks[at].kind == "name" and fn.word(at - 1) not in (".", "->")
+    }  # fmt: skip
+    return any(name in names for s in fn.statements() if lo <= s.lo < hi
+               for name, *_ in fn.declared(s)) or any(
+        fn.word(at) in names and fn.word(at - 1) not in (".", "->", "::") and (
+            fn.word(at + 1) in ASSIGNMENTS and fn.word(at - 1) != "*"  # not `*p = 1`
+            or fn.word(at + 1) in ("++", "--")
+            or fn.word(at - 1) in ("++", "--") and fn.word(at + 1) not in (".", "->", "[")
+        )
+        for at in range(lo, hi)
+    )  # fmt: skip
+
+
+def ref_hoist(fn: TypedFunction) -> Iterator[Edits]:
+    """`{ T& ref = place; ... }` around the statements that name a place more than once: the address
+    is computed first, as for the parameter of a function that was put in, without inventing one.
+    One place at a time, from its first use to its last or to the end of the block, then all."""
+    places = _places(fn)
+    for block in fn.blocks():
+        whole: list[tuple[str, str, list[Range]]] = []
+        for text, (kind, uses) in places.items():
+            uses = [use for use in uses if block.lo < use[0] < block.hi]
+            touched = [s for s in block.kids if any(s.lo <= use[0] < s.hi for use in uses)]
+            if len(uses) < 2:
+                continue
+            first, last = touched[0], touched[-1]
+            if _is_moved(fn, uses[0], first.lo, last.hi):
+                continue
+            whole.append((text, kind, uses))
+            name = fn.fresh("ref")
+            start = f"{kind}& {name} = {text}; "
+            changed = [fn.edit(*use, name) for use in uses]
+            if not any(s.kind == "decl" for s in block.kids if first.lo <= s.lo <= last.lo):
+                end = fn.toks[last.hi - 1].end
+                yield [fn.before(first.lo, "{ " + start), *changed, (end, end, " }")]
+            yield [fn.before(first.lo, start), *changed]
+        # Only the longest of `p->n` and `p->n->a`, whose uses lie in each other.
+        whole = [
+            one for one in whole
+            if not any(a[0] <= one[2][0][0] and one[2][0][1] <= a[1]
+                       for other in whole if other is not one for a in other[2])
+        ]  # fmt: skip
+        if len(whole) > 1:
+            whole.sort(key=lambda one: one[2][0])
+            first = next(s for s in block.kids if s.lo <= whole[0][2][0][0] < s.hi)
+            names = [fn.fresh(f"ref_{index}_") for index in range(len(whole))]
+            for order in (whole, whole[::-1]):
+                given = dict(zip((one[0] for one in whole), names))
+                start = " ".join(f"{kind}& {given[text]} = {text};" for text, kind, _ in order)
+                changed = [fn.edit(*use, given[text]) for text, _, uses in whole for use in uses]
+                yield [fn.before(first.lo, start + " "), *changed]
+
+
 def store_via_ref(fn: TypedFunction) -> Iterator[Edits]:
     """`T& ref = place; ref = value;` for a store, and the reverse. The reference can also last to
-    the end of the block, or stand for the whole object that is stored to."""
+    the end of the block, or stand for the whole object that is stored to, or for a place that is
+    named more than once."""
     for stmt in fn.statements():
         for name, kind, value in fn.declared(stmt):
             if kind.endswith("&"):
@@ -253,3 +341,4 @@ def store_via_ref(fn: TypedFunction) -> Iterator[Edits]:
                         fn.before(stmt.lo, f"{owner}& {name} = {text}; "),
                         *(fn.edit(*p, name) for p in same),
                     ]
+    yield from ref_hoist(fn)

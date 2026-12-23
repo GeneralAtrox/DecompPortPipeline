@@ -49,6 +49,21 @@ def _exit_order(seen: Evidence, fn: TypedFunction) -> Finding:
     return (0.45, "a branch differs") if seen.has("b[a-z]*[+-]?") else None
 
 
+def _store_via_ref(seen: Evidence, fn: TypedFunction) -> Finding:
+    if next(data.store_via_ref(fn), None) is None:
+        return None
+    ours, theirs = (sum(seen.count(what)[side] for what in ("is_load", "is_store")) for side in (0, 1))
+    if ours != theirs or seen.has("addi|add"):
+        return 0.6, "the address of a place is computed first in one of them"
+    return (0.42, "a store or the loads around it differ") if ours else None
+
+
+def _minmax(seen: Evidence, fn: TypedFunction) -> Finding:
+    if next(flow.minmax(fn), None) is None or not seen.has(r"b[a-z]*[+-]?|f?cmp\w*|f?mr|lf[sd]"):
+        return None
+    return 0.9, "a minimum, a maximum or both are chosen the other way"
+
+
 PPC_RULES = (
     Rule("ppc_cror", _cror, ppc.cror),
     Rule("ppc_fmadds", _fmadds, ppc.fmadds),
@@ -56,4 +71,6 @@ PPC_RULES = (
     Rule("ppc_const_slab", _const_slab, ppc.const_slab),
     Rule("reg-swap", _reg_swap, data.reg_swap),
     Rule("exit-order", _exit_order, flow.exit_order),
+    Rule("r_store_via_ref", _store_via_ref, data.store_via_ref),
+    Rule("minmax", _minmax, flow.minmax),
 )

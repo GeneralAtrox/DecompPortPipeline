@@ -130,6 +130,8 @@ def expansion_refusal(
         return "the preprocessor does not show the source"
     if why := expanded_refusal(own, policy):
         return f"its macros become {why}"
-    if unit is not None and (extra := own_definition(unit, symbol, parts)):
+    if unit is not None and (extra := own_definition(
+        unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline
+    )):  # fmt: skip
         return f"the source also defines {extra}"
     return None

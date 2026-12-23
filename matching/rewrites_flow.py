@@ -1,5 +1,5 @@
-"""Rewrites of what a function decides: truth values, branches, the order of exits, minimum and
-maximum. Each rule yields lists of edits, the likeliest first, and never a guess about a type."""
+"""Rewrites of what a function decides: truth values, branches, the order of exits, minimum,
+maximum and both at once. Each rule yields lists of edits, the likeliest first, and never a guess about a type."""
 from __future__ import annotations
 
 from typing import Iterator
@@ -246,6 +246,7 @@ def _choices(a: str, b: str, is_min: bool) -> list[tuple[str, str, str]]:
 
 def minmax(fn: TypedFunction) -> Iterator[Edits]:
     """All spellings of a minimum or maximum; MSVC 6 compiles most of them differently."""
+    yield from clamp(fn)  # first: a clamp has a minimum in it, which alone does not cure it
     for stmt, node in fn.all_nodes():
         if node.kind != "ternary" or not (test := top(fn, node.parts[0])) or test.kind != "binary":
             continue
@@ -283,3 +284,107 @@ def minmax(fn: TypedFunction) -> Iterator[Edits]:
             is_min = _chosen(fn.word(test.op), a, b, one, two)
             for cond, yes, no in _choices(a, b, is_min) if is_min is not None else ():
                 yield [fn.edit(stmt.lo, end, f"return {cond} ? {yes} : {no};")]
+
+
+# --- a value kept between two bounds ----------------------------------------------------------
+
+Tree = str | tuple[str, str, str, "Tree", "Tree"]  # a value, or (operator, left, right, yes, no)
+
+
+def _set(fn: TypedFunction, stmt: Stmt) -> tuple[str, Range] | None:
+    """(place, value) of a statement that does nothing but `place = value;`."""
+    if stmt.kind == "block" and len(stmt.kids) == 1:
+        stmt = stmt.kids[0]
+    at = stmt.lo
+    while stmt.kind == "expr" and at < stmt.hi - 1:
+        if fn.word(at) == "=":
+            return fn.span(stmt.lo, at), (at + 1, stmt.hi - 1)
+        at = fn.step(at)
+    return None
+
+
+def _tested(fn: TypedFunction, cond: Range, yes: Tree | None, no: Tree | None) -> Tree | None:
+    test = top(fn, cond)
+    if not test or test.kind != "binary" or yes is None or no is None:
+        return None
+    return fn.word(test.op), *(fn.span(*part) for part in test.parts), yes, no
+
+
+def _value_tree(fn: TypedFunction, part: Range) -> Tree | None:
+    node = top(fn, part)
+    if not node or node.kind != "ternary":
+        return fn.span(*part)
+    return _tested(fn, node.parts[0], *(_value_tree(fn, arm) for arm in node.parts[1:]))
+
+
+def _branch_tree(fn: TypedFunction, stmt: Stmt, place: str) -> Tree | None:
+    """What a chain of `if` leaves in `place`."""
+    if stmt.kind == "block" and len(stmt.kids) == 1:
+        return _branch_tree(fn, stmt.kids[0], place)
+    if stmt.kind == "if":
+        arms = [_branch_tree(fn, kid, place) for kid in stmt.kids]
+        return _tested(fn, stmt.cond, *arms, *[place] * (2 - len(arms)))
+    done = _set(fn, stmt)
+    return _value_tree(fn, done[1]) if done and done[0] == place else None
+
+
+def _bounds(tree: Tree | None) -> tuple[str, str, str] | None:
+    """(value, lower bound, upper bound) if that is what the tree makes, however it is written."""
+    if tree is None or isinstance(tree, str) or tree[0] not in ("<", ">", "<=", ">="):
+        return None
+    op, left, right, yes, no = tree
+    if isinstance(yes, str) == isinstance(no, str):
+        return None
+    bound, inner = (yes, no) if isinstance(yes, str) else (no, yes)
+    if bound not in (left, right) or not all(isinstance(part, str) for part in inner):
+        return None
+    value = left if bound == right else right
+    # The outer test alone picks the lesser or the greater of the two, the inner one the other.
+    is_min = _chosen(op, left, right, *((bound, value) if bound is yes else (value, bound)))
+    is_inner_min = _chosen(*inner)
+    other = inner[2] if inner[1] == value else inner[1]
+    if is_min is None or is_inner_min is not (not is_min) or value not in inner[1:3]:
+        return None
+    return (value, other, bound) if is_min else (value, bound, other)
+
+
+def _clamps(value: str, low: str, high: str) -> list[tuple[str, str, str, str, str]]:
+    """(condition, value, condition, value, value otherwise): each order of the tests and arms."""
+    found = []
+    for equal in ("", "="):
+        under, over = f"{value} <{equal} {low}", f"{value} >{equal} {high}"
+        found += [(under, low, over, high, value), (over, high, under, low, value)]
+    return found
+
+
+def _nested(value: str, low: str, high: str) -> list[str]:
+    """The clamp as one expression, the usual `v > lo ? (v < hi ? v : hi) : lo` first."""
+    found = []
+    for equal in ("", "="):
+        above, below = f"{value} >{equal} {low}", f"{value} <{equal} {high}"
+        found.append(f"{above} ? ({below} ? {value} : {high}) : {low}")
+        found.append(f"{below} ? ({above} ? {value} : {low}) : {high}")
+    for one, first, two, second, last in _clamps(value, low, high):
+        found.append(f"{one} ? {first} : ({two} ? {second} : {last})")
+    return found
+
+
+def clamp(fn: TypedFunction) -> Iterator[Edits]:
+    """`v = v > lo ? (v < hi ? v : hi) : lo;`, whose three arms meet in one x87 register, and the
+    `if (v < lo) v = lo; else if (v > hi) v = hi;` that stores each. Also of a returned value."""
+    inner = {kid.lo for stmt in fn.statements() if stmt.kind == "if" for kid in stmt.kids}
+    for stmt in fn.statements():
+        place, tree = "", None
+        if stmt.kind == "return" and stmt.hi - stmt.lo > 2:
+            tree = _value_tree(fn, (stmt.lo + 1, stmt.hi - 1))
+        elif stmt.kind == "expr" or stmt.kind == "if" and stmt.lo not in inner:
+            place = next((done[0] for one in stmt.walk() if (done := _set(fn, one))), "")
+            tree = _branch_tree(fn, stmt, place)
+        if not (bounds := _bounds(tree)):
+            continue
+        start = f"{place} =" if place else "return"
+        texts = [f"{start} {text};" for text in _nested(*bounds)]
+        for one, first, two, second, last in _clamps(*bounds):
+            rest = f" else {start} {last};" if place != last else ""
+            texts.append(f"if ({one}) {start} {first}; else if ({two}) {start} {second};{rest}")
+        yield from ([fn.edit(stmt.lo, stmt.hi, f"{{ {text} }}")] for text in texts)

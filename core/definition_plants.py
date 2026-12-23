@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from core.escape_plants import _codewarriors
+from core.inline_plants import inline_plants
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText
 from core.source_definitions import own_definition
@@ -275,4 +276,5 @@ def form_plants(folder: Path) -> tuple[Checks, Checks]:
     faults["a function that no text defines"] = _is_unread_accepted()
     faults["an assignment from a number that no text defines"] = _is_unread_assignment_accepted()
     controls.update(_made_assignments())
-    return faults, controls
+    more_faults, more_controls = inline_plants(folder / "inline")
+    return faults | more_faults, controls | more_controls

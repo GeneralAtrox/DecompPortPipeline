@@ -45,10 +45,13 @@ _SIMPLE_MACRO = re.compile(r"\s*\w+(?:\s+\(?-?\d\w*\)?)?\s*")
 
 @dataclass(frozen=True)
 class SourcePolicy(Record):
-    """What was explicitly allowed for one function, because its original is known to have had it."""
+    """What was explicitly allowed for one function, because its original is known to have had it.
+    `allow_tu_local_inline` lets the source define helpers that no other file can see, as long as
+    the compiler puts them into the function and none is left in the object."""
 
     allow_asm: bool = False
     allow_tuning: bool = False
+    allow_tu_local_inline: bool = False
 
     @property
     def stamp(self) -> str:
