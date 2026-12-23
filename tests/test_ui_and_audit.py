@@ -13,7 +13,8 @@ from pathlib import Path
 import pytest
 
 from core import audit, serve
-from core.audit_plants import CAPPED, FAULTS, FIRST, GAP, SECOND, small_workspace
+from core.audit_fixture import CAPPED, FIRST, GAP, SECOND, small_workspace
+from core.audit_plants import FAULTS
 from core.cleanroom import MARKER, CleanRoomViolation
 from core.codec import SchemaError
 from core.filelock import write_json

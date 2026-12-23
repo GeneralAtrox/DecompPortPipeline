@@ -12,6 +12,7 @@ import pytest
 from core.cleanroom import FORBIDDEN_REPOS, MARKER, CleanRoomViolation, assert_clean_room_path
 from core.stamp import short_temp_dir
 from matching.multi_ver import run_compiler
+from projects.bw1_adapter import LHDLL, LHVERSION
 from projects.bw1_holdout import run_ground_a
 from projects.bw1_layout import BW1_ROOT, WINDOWS_BUILDS
 from projects.debug_pair import align_pair, build_pair, draft_starters, facts_of, right_pairs
@@ -20,6 +21,7 @@ from projects.holdout import AGNOSTIC, is_proof, name_uses, scan_pipeline
 from projects.mwcc import TYPES_HEADER, workspace_compiler
 from projects.skies_behaviour import CASES, behaviour
 from projects.skies_holdout import SDK_ROOT, SKIES_ROOT, Ground, align_dreamcast, run_ground_b
+from symbols.graph import is_placeholder
 
 REPO = Path(__file__).resolve().parents[1]
 EXTERNAL = Path("C:/Projects/Phangrade/External")
@@ -89,8 +91,26 @@ def test_ground_a_wave(ground_a):
     assert not {f.fn_id for f in capped} & set(ground_a.facts["asked_of_the_worker"])
     hidden = [f for f in ground_a.functions if f.stratum == "hidden"]
     assert {f.outcome for f in hidden} == {"MATCHED_6C"}
-    held = ground_a.facts["held_back_for_names"]
-    assert ground_a.facts["mode_a"] == len(ground_a.matched) - len(held)
+
+
+def test_ground_a_goes_through_the_real_judges(ground_a):
+    """Mode A is what stood a real link of all five builds, Mode B what its judge accepted."""
+    facts = ground_a.facts
+    assert facts["relinked"] is True and facts["relink_sha1"] == "25/25"
+    assert facts["relink_checks"] and all(facts["relink_checks"].values()), facts["relink_checks"]
+    assert facts["relink_checks"]["a mutated object is refused"] is True
+    held, refused = facts["held_back_placeholders"], facts["mode_a_refused"]
+    assert facts["mode_a_linked"] is True and facts["mode_a"] >= 20 and facts["mode_a_units"] >= 10
+    assert facts["mode_a"] + len(held) + len(refused) == len(ground_a.matched)
+    assert not held.keys() & refused.keys() and all(held.values()) and all(refused.values())
+    # LHDLL has other bytes and LHVersion other references: neither is exact as a whole unit.
+    judged = facts["mode_b_judged"]
+    assert set(judged) == {LHDLL, LHVERSION} and facts["mode_b"] == 0
+    assert judged[LHDLL]["blocker"] == "compiler_gap: msvc6.0_rtm_sp3"
+    assert judged[LHVERSION]["blocker"].startswith("link_order: ")
+    for unit in judged.values():
+        assert not unit["accepted"]
+        assert all(": other " in reason for reason in unit["first_reasons"]), "refused for another reason"
 
 
 # --- Ground B: GameCube, the real mwcceppc -----------------------------------------------------
@@ -106,14 +126,26 @@ def test_ground_b_wave(ground_b):
     _within_limits(ground_b)
     facts = ground_b.facts
     assert facts["sha1"] == {"decomp/disc/main.dol": True} and facts["broken_control_refused"] is True
-    assert facts["mode_a"] >= 25 and facts["mode_b"] >= 10
-    assert facts["mode_a"] + facts["mode_b"] == len(ground_b.matched)
     kinds = {"R_PPC_REL24", "R_PPC_EMB_SDA21", "R_PPC_ADDR16_HA", "R_PPC_ADDR16_LO"}
     assert kinds <= set(facts["relocations"])
     hidden = [f for f in ground_b.functions if f.stratum == "sdk/hidden"]
     assert any(f.outcome == "MATCHED_6C" for f in hidden)
     # Whatever did not match says why, and none of it was given out as a match.
     assert all(f.reason and f.match_ratio < 1.0 for f in ground_b.functions if not f.is_match)
+
+
+def test_ground_b_goes_through_the_real_judges(ground_b):
+    """Only units that are exact as a whole can be linked into the DOL. The rest is object-exact,
+    and with no compiler gap or link order to name it is no Mode B either."""
+    facts = ground_b.facts
+    assert facts["relinked"] is True and facts["mutated_object_refused"] is True, facts["relink_detail"]
+    assert facts["mode_a_linked"] is True
+    assert {"memchr", "strlen", "__OSInitSystemCall"} <= set(facts["mode_a_functions"])
+    only, held = facts["object_exact_only"], facts["held_back_placeholders"]
+    assert facts["mode_a"] + len(only) + len(held) == len(ground_b.matched)
+    assert not {name for name in held if not is_placeholder(name) and not held[name]}
+    assert facts["mode_b"] == 0 and facts["mode_b_refused"]
+    assert all("no blocker_provenance" in why for why in facts["mode_b_refused"].values())
 
 
 def test_ground_b_objdiff_agrees_with_the_verdict(work):

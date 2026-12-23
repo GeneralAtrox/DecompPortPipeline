@@ -8,6 +8,7 @@ drawn by the hash of their names, before anything is compiled. No model is calle
 from __future__ import annotations
 
 import csv
+import dataclasses
 import hashlib
 import re
 import time
@@ -16,13 +17,16 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from compilers.registry import is_available
 from core.orch import Orchestrator
 from core.orch_types import FunctionTask, Hooks, Prepared
 from core.sandbox import CheckResult
+from core.stamp import short_temp_dir
 from formats import FormatError, load_binary
 from matching.dossier import DossierInput, annotate_disassembly, build_dossier, golden_neighbors
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.linked_target import LinkedTarget
+from modes.mode_b_object import judge_mode_b
 from projects.base import AdapterError, ProvenFunction, ProvingWaveResult
 from projects.dtk_layout import best_names, functions_of
 from projects.dtk_tools import dol_sections
@@ -36,6 +40,8 @@ from projects.mwcc import (
     sdk_compiler,
     workspace_compiler,
 )
+from projects.skies_relink import DolLink, split_name
+from projects.wave_judge import Claim
 from projects.worker_adapter import SandboxedWorker, ScriptedRunner
 from symbols.cross_build import align_builds
 from symbols.function_facts import function_bounds, gather
@@ -165,6 +171,7 @@ class GroundB:
     verify_ms: dict[str, tuple[float, ...]] = field(default_factory=dict)
     relocations: Counter = field(default_factory=Counter)  # kinds in the functions that matched
     details: dict[str, str] = field(default_factory=dict)
+    reports: dict[str, VerifyReport] = field(default_factory=dict)  # of the last match
 
     def source_of(self, name: str) -> str:
         return self.ground.text_of(self.drawn[name].source)
@@ -209,6 +216,7 @@ class GroundB:
         if not report.verified:
             return CheckResult(min(report.match_ratio, 0.9999), detail=detail)
         build = self.ground.version.build_id
+        self.reports[one.symbol] = dataclasses.replace(report, build_id=build)
         return CheckResult(1.0, True, True, (build,), ((self._key(one, source), report),))
 
     def _key(self, one: Drawn, source: bytes) -> str:
@@ -219,9 +227,48 @@ class GroundB:
         digest.update(self.ground.target.image.read_va(one.va, one.size))
         return digest.hexdigest()
 
-    def is_mode_a(self, name: str) -> bool:
-        """Its bytes match, and so do its names: neither it nor anything in it is made up."""
-        return not is_placeholder(name) and not placeholder_names(self.source_of(name), name)
+    def made_up(self, name: str) -> list[str]:
+        """The names in it that nobody gave, its own too. With any of them it is no Mode A."""
+        found = placeholder_names(self.source_of(name), name)
+        return sorted({*found, name}) if is_placeholder(name) else found
+
+
+def judge_ground_b(wave: GroundB, matched: list[str], workspace: Path) -> dict[str, object]:
+    """Every match goes to Mode A's judge but those with made-up names. What it refuses goes to
+    Mode B's, with whatever blocker is known. Nothing is counted that neither accepted."""
+    held = {name: words for name in matched if (words := wave.made_up(name))}
+    claims = [
+        Claim(name, one.source, {wave.ground.version.build_id: wave.reports[name]})
+        for name in matched if name not in held and (one := wave.drawn[name])
+    ]  # fmt: skip
+    texts = {wave.drawn[name].source: wave.source_of(name) for name in matched}
+    made = {source: wave.compiler.compile(source, wave.ground.texts[source]) for source in texts}
+    with short_temp_dir(f"dp-ground-b:{workspace}") as folder:
+        link = DolLink(wave.ground, folder, {source: one.unit for source, one in made.items()})
+        link.prepare({source: one.data for source, one in made.items()})
+        found = link.judge(claims, texts)
+        mutant, whole = link.refuses_a_mutant(), link.link_problem(list(link.objects))
+    refused = [claim for claim in claims if claim.symbol in found.refused]
+    verdicts = {
+        # Their sources are of another release. That is no gap of a compiler and no order of a link.
+        source: judge_mode_b(source, (), {link.build: frozenset(
+            claim.symbol for claim in refused if claim.path == source
+        )}, None, is_available)
+        for source in dict.fromkeys(claim.path for claim in refused)
+    }  # fmt: skip
+    return {
+        "mode_a": len(found.accepted),
+        "mode_a_functions": [claim.symbol for claim in found.accepted],
+        "mode_a_linked": bool(found.rounds and found.rounds[-1].accepted and found.rounds[-1].linked),
+        "object_exact_only": dict(found.refused),
+        "held_back_placeholders": held,
+        "mode_b": sum(verdict.accepted for verdict in verdicts.values()),
+        "mode_b_refused": {source: verdict.reasons[0] for source, verdict in verdicts.items()},
+        "relinked": whole is None,
+        "relink_detail": whole or f"the original DOL, with {len(link.objects)} units of the wave in it",
+        "relink_units": sorted(map(split_name, link.objects)),
+        "mutated_object_refused": mutant.passed,
+    }
 
 
 def _compilers(ground: Ground, drawn: list[Drawn], types: Path) -> SourceCompiler:
@@ -271,15 +318,13 @@ def run_ground_b(workspace: Path, skies: Path = SKIES_ROOT, sdk: Path = SDK_ROOT
         for name, one in wave.drawn.items()
     )  # fmt: skip
     matched = [function.fn_id for function in functions if function.is_match]
-    mode_a = [name for name in matched if wave.is_mode_a(name)]
     kinds = dict(sorted(wave.relocations.items()))
     return ProvingWaveResult("ground-b", functions, wall, 0, {
         "units": len({one.source for one in drawn}),
         "compiles": wave.compiler.compiles,
         "asked_of_the_worker": sorted({turn.fn_id for turn in script.asked}),
         "by_stratum": {s: f"{sum(f.is_match for f in functions if f.stratum == s)}/{n}" for s, n in STRATA.items()},
-        "mode_a": len(mode_a),
-        "mode_b": len(matched) - len(mode_a),
+        **judge_ground_b(wave, matched, workspace),
         "relocations": kinds,
         "broken_control_refused": broken_control(wave),
         "sha1": ground.adapter.check_sha1(skies),

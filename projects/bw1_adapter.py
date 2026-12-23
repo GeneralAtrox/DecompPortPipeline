@@ -23,6 +23,7 @@ from projects.base import (
     StyleCard,
     workspace_path,
 )
+from projects.bw1_comments import COMMENTS
 from projects.bw1_gates import Relink, expected_hashes, game_binaries, link_gate, wave_hooks
 from projects.bw1_layout import (
     MAC_BUILDS,
@@ -33,6 +34,7 @@ from projects.bw1_layout import (
     source_trees,
     split_units,
 )
+from projects.bw1_relink import relink_checkout
 from projects.dtk_files import configured_units
 from projects.waves import WaveClaim, open_wave
 from symbols.rtc_rtti_asserts import source_references
@@ -57,14 +59,7 @@ _STYLE = StyleCard((
     "No `extern`: include the header that declares it.",
     "No // comments but the header's address comments. No casts of `this`, no invented files.",
 ))  # fmt: skip
-# The comments that the project keeps: its version guards, what its tools read, and the headings of
-# its generated headers.
-_LINT = LintPolicy(strict_no_quirk_comments=True, comments=(
-    r"//\s*(?:BW1[WM]\d{3}|VERSION_\w+|Inliner IL size:)(?!\w).*",
-    r"//\s*(?:Forward Declares|Constructors?|Destructors?|Static (?:methods|data|members)"
-    r"|Override methods|(?:Non-)?[Vv]irtual methods|Methods|Members)\s*",
-    r"/\*\s*(?:For\b|BW1_DECOMP_\w+).*\*/",
-))  # fmt: skip
+_LINT = LintPolicy(strict_no_quirk_comments=True, comments=COMMENTS)
 _RTTI_NAME = re.compile(rb"\.\?A[VU](\w+)@@\x00")
 _HEADER_FOLDER = "src/Black"
 
@@ -166,9 +161,11 @@ class Bw1Adapter:
         return open_wave(root, claim, WINDOWS_BUILDS, _LINT, wave_hooks)
 
     def run_link_gate(
-        self, workspace: Folder, *, changed: Sequence[str] = (), relink: Relink | None = None,
-        tools: bool = True,
+        self, workspace: Folder, *, changed: Sequence[str] = (),
+        relink: Relink | None = relink_checkout, tools: bool = True,
     ) -> LinkGateResult:  # fmt: skip
+        """Links all five builds again in a temp folder. With `relink=None` it only hashes what
+        stands in `build/`, and says so."""
         return link_gate(workspace_path(workspace), changed, relink, tools)
 
     def check_sha1(self, workspace: Folder) -> dict[str, bool]:

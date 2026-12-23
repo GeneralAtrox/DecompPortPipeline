@@ -47,6 +47,54 @@ BAD_SOURCES = {
     "backward goto": _PLAIN.format("again:\n    k--;\n    if (k > 3) goto again;\n    return k;"),
     "disassembler label": _PLAIN.format("if (k) goto LAB_00401020;\n    k = 2;\nLAB_00401020:\n    return k;"),
 }  # fmt: skip
+
+
+def _at(place: str) -> str:
+    return _MEMBER.format(f"return *(int*)({place});")
+
+
+# Ways to write a number for a place in `this` that a rule for `(char*)this + 0x114` misses.
+BAD_SOURCES |= {
+    "reinterpret_cast of this": _at("reinterpret_cast<char*>(this) + 0x114"),
+    "static_cast of this": _at("static_cast<char*>(static_cast<void*>(this)) + 0x114"),
+    "const_cast of this": _at("const_cast<char*>(reinterpret_cast<const char*>(this)) + 0x114"),
+    "index on a reinterpret_cast": _MEMBER.format("return reinterpret_cast<int*>(this)[69];"),
+    "offset of an enum": "enum { kOff = 0x114 };\n" + _at("(char*)this + kOff"),
+    "offset of a constant": "static const int at = 0x114;\n" + _at("(char*)this + at"),
+    "offset of a macro": "#define PLACE 0x114\n" + _at("PLACE + (char*)this"),
+    "offset of a constant from elsewhere": _at("(char*)this + kNameOffset"),
+    "offset of a variable that never varies": _MEMBER.format("int at = 0x114;\n    return *(int*)((char*)this + at);"),
+    "offset of a multiple": _at("(char*)this + sizeof(int)*69"),
+    "typedef of char": "typedef char Raw;\n" + _at("(Raw*)this + 0x114"),
+    "typedef of a pointer": "typedef unsigned char *Bytes;\n" + _at("(Bytes)this + 0x114"),
+    "type that nobody knows": _at("(Raw*)this + 0x114"),
+    "void* that is this": _MEMBER.format("void* p = this;\n    return *(int*)(((char*)p) + 0x114);"),
+    "index on a void* that is this": _MEMBER.format("void* p = this;\n    return ((int*)p)[69];"),
+    "void* assigned later": _MEMBER.format(
+        "void* p;\n    void* q;\n    q = this;\n    p = q;\n    return ((int*)p)[69];"
+    ),
+    "struct with room before its member": "struct Pad { char pad[0x114]; int x; };\n"
+    + _MEMBER.format("return ((Pad*)this)->x;"),
+    "such a struct by its typedef": "typedef struct { u8 pad[0x114]; int x; } Pad;\n"
+    + _MEMBER.format("Pad* p = reinterpret_cast<Pad*>(this);\n    return p->x;"),
+    "macro that takes this": "#define OFF(o, n) (*(int*)((char*)(o) + (n)))\n"
+    + _MEMBER.format("return OFF(this, 0x114);"),
+    "macro in a macro": "#define RAW(o) ((char*)(o))\n#define OFF(o, n) (*(int*)(RAW(o) + n))\n"
+    + _MEMBER.format("return OFF(this, 0x114);"),
+    "macro that is this": "#define SELF this\n" + _at("(char*)SELF + 0x114"),
+    "prose behind a number": _PLAIN.format("return k; /* 0x1 dummy variable for the registers */"),
+    "hexadecimal prose": _PLAIN.format("return k; /* 0x1 dead cafe */"),
+}
+_PRAGMAS = "#pragma once\n#pragma pack(push, 4)\nstruct A { int a; };\n#pragma pack(pop)\n"
+BAD_HEADERS = {
+    "optimize off": '#pragma optimize("", off)\n',
+    "word to the linker": '#pragma comment(linker, "/ORDER:@x")\n',
+    "naked function": "__declspec(naked) int Get(int k);\n",
+    "selectany": "__declspec(selectany) int g_count = 5;\n",
+    "allocate": '__declspec(allocate(".mine")) int g_count;\n',
+    "pragma in an operator": '__pragma(optimize("", off))\n',
+    "tuning that nobody allowed": "#pragma dont_inline on\n",
+}
 GOOD_SOURCES = {
     "isolated v1 and v2": _PLAIN.format("int v1 = k;\n    int v2 = v1 * k;\n    return v2;"),
     "empty fn_ stub": "void fn_00401000()\n{\n}\n",
@@ -54,6 +102,16 @@ GOOD_SOURCES = {
         "if (k < 0) goto failed;\n    Use(k);\n    return 1;\nfailed:\n    return 0;"
     ),
     "offset by sizeof": "int Get(char* p)\n{\n    return *(int*)(p + sizeof(Header));\n}\n",
+    "real member through this": _MEMBER.format("return this->m_count + k;"),
+    "this as another real type": _MEMBER.format("return static_cast<Living*>(this)->GetAge() + 1;"),
+    "bytes of this in a loop": _MEMBER.format(
+        "char* at = (char*)this;\n    for (int i = 0; i < k; i++) {\n        Use(at[i]);\n    }\n    return 0;"
+    ),
+    "what lies behind this": _MEMBER.format("return *(int*)((char*)this + sizeof(Abode));"),
+    "this through a macro": "#define CHECK(o) ((o) != 0)\n" + _MEMBER.format("return CHECK(this) + 4;"),
+    "struct with a name in it": "struct Named { char name[0x20]; int x; };\n"
+    + _MEMBER.format("Named n;\n    return n.x;"),
+    "addresses alone in a comment": _PLAIN.format("return k; /* 0x00401234 */") + "/* 0x14 */\n",
     "offset by a variable": "int Get(void* p, int at)\n{\n    return *(int*)((char*)p + at);\n}\n",
 }
 _RDTSC = _PLAIN.format("__asm rdtsc")
@@ -82,10 +140,35 @@ def run_lint_plants(authentic: Sequence[tuple[Path, LintPolicy]] = ()) -> PlantR
     changed = old + "int Next(int k)\n{\n    return k + 1;\n}\n"
     more = old.replace("item->field_0x24", "item->field_0x24 + item->field_0x24")
 
-    def grown(now: str) -> bool:
+    def grown(now: str, old: str = old) -> bool:
         return lint_change({_UNIT: now}, manifest, before={_UNIT: old})[_UNIT].passed
 
+    def header(now: str, old: str = "", policy: LintPolicy = STRICT) -> bool:
+        path = "src/Black/Thing.h"
+        return lint_change({path: now}, UnitManifest(frozenset({"black/thing.h"})), policy, {path: old})[path].passed
+
+    def placeholder(name: str) -> str:
+        return f"int Get(int k)\n{{\n    return k + {name};\n}}\n"
+
+    hidden = {"src/Black/Pad.h": "struct Pad { char pad[0x114]; int x; };\ntypedef char Raw;\n"}
+    both = UnitManifest(frozenset({"black/thing.cpp", "black/pad.h"}))
+    beside = {_UNIT: _MEMBER.format("return ((Pad*)this)->x;")} | hidden
+
     faults = {name: lint_source(bad, policy=STRICT).passed for name, bad in BAD_SOURCES.items()}
+    faults |= {f"header with {name}": header(_PRAGMAS + bad) for name, bad in BAD_HEADERS.items()}
+    faults |= {
+        f"one more {name}": grown(
+            placeholder(name) + placeholder(name).replace("Get", "Next").replace("+", "*"), placeholder(name)
+        )
+        for name in ("param_1", "DAT_00401000", "sub_401000", "item->field_0x24")
+    }
+    faults |= {
+        "the same line with a placeholder twice": grown(placeholder("param_1") * 2, placeholder("param_1")),
+        "one more pragma in a header": header(
+            BAD_HEADERS["optimize off"] + BAD_HEADERS["word to the linker"], BAD_HEADERS["optimize off"]
+        ),
+        "struct with room in a header of the change": lint_change(beside, both)[_UNIT].passed,
+    }
     guard = "#endif // GAME2 and later\n"
     faults |= {
         "guard comment that no project asked for": lint_source(text + guard, policy=STRICT).passed,
@@ -106,6 +189,17 @@ def run_lint_plants(authentic: Sequence[tuple[Path, LintPolicy]] = ()) -> PlantR
         "guard comment of the project": lint_source(text + guard, policy=GUARDED).passed,
         "file of the splits": allowed(_UNIT, manifest),
         "unknown field from before the wave": grown(changed),
+        "header with its usual pragmas": header(_PRAGMAS + '#pragma comment(lib, "dsound.lib")\n'),
+        "header with pragmas that were allowed": header(
+            "#pragma push\n#pragma dont_inline on\nint Get(int k);\n#pragma pop\n",
+            policy=replace(STRICT, allow_tuning=True),
+        ),
+        "header that had its pragma before": header(
+            BAD_HEADERS["optimize off"] + "int Get(int k);\n", BAD_HEADERS["optimize off"]
+        ),
+        "placeholder from before the wave": grown(
+            placeholder("param_1") + text.replace("Get", "Next"), placeholder("param_1")
+        ),
         "file that __FILE__ names": allowed("src/Black/New.cpp", seen),
         "asm that the target has": lint_source(
             _RDTSC, policy=LintPolicy(allow_asm_opcodes=frozenset({"rdtsc"}))
@@ -129,17 +223,28 @@ _UNTIDY = _TIDY_HEAD + """bool32_t T::f(int k)
     return 0;
 }
 """
+# The compiler puts F into G, where the two ways to write it do not come out alike.
+_INLINED = """inline int F(int a)
+{
+    return (unsigned char)a & 0xFF;
+}
+int (*g_f)(int) = F;
+int G(int a)
+{
+    return %s;
+}
+"""
 _NEEDS_CAST = _TIDY_HEAD + "bool32_t T::f(int k)\n{\n    return h((unsigned char)k) + a;\n}\n"
 
 
 def run_cleanup_plants() -> PlantReport:
     """With two real compilers. A rewrite is accepted where the result has it."""
 
-    def jobs(sources: dict[str, str]) -> list[CompileJob]:
+    def jobs(sources: dict[str, str], name: str = "f") -> list[CompileJob]:
         found = []
         for version, source in sources.items():
             unit = msvc(version).compile_one(source)
-            target = replace(unit.slice_symbol(symbol_of(unit, "f")), build_id=version)
+            target = replace(unit.slice_symbol(symbol_of(unit, name)), build_id=version)
             found.append(CompileJob(msvc(version).toolchain, MSVC_FLAGS, "no headers", target))
         return found
 
@@ -149,12 +254,27 @@ def run_cleanup_plants() -> PlantReport:
     kept = clean_up(_NEEDS_CAST, "T::f", needed)
     other = _UNTIDY.replace("> k", ">= k")
     one_build = clean_up(_UNTIDY, "T::f", builds_verifier(jobs({"6.4": _UNTIDY, "6.5": other})))
+
+    def inlined(caller: str) -> tuple[bool, bool]:
+        """Whether F is cleaned with this caller, and whether a verifier that was told the source as
+        it was accepts the clean one."""
+        source = _INLINED % caller
+        clean = source.replace("(unsigned char)a", "a")
+        both = jobs({"6.4": source, "6.5": source}, "F")
+        done = clean_up(source, "F", builds_verifier(both))
+        return done.source == clean, builds_verifier(both, before=source)(clean)
+
+    changed, unchanged = inlined("F(a) == 3"), inlined("F(a)")
     faults = {
+        "an inline function whose caller changes": changed[0],
+        "the same, with the source as it was": changed[1],
         "a cast that the code needs is dropped": "(unsigned char)k" not in kept.source,
         "a source that matches one of two builds": one_build.was_match or bool(one_build.kept),
         "a match that is lost": not same(tidy.source),
     }
     controls = {
+        "an inline function whose caller stays": unchanged[0],
+        "the same, with the source as it was": unchanged[1],
         "self = this": "self" in tidy.kept and "self" not in tidy.source,
         "0 and 1 of a bool32_t": "return true;" in tidy.source and "return false;" in tidy.source,
         "min": "minmax" in tidy.kept,

@@ -3,19 +3,20 @@ that CodeWarrior makes of a candidate are both worked out by `modes.ppc_model`. 
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import struct
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 
-from core.schema import SliceRecord
+from core.schema import RelocSite, SliceRecord
 from formats import FormatError, ObjectUnit
 from formats.base import BinaryImage
+from modes.jump_tables import ppc_jumps
 from modes.mode_c_blocks import Step, blocks_of
+from modes.mode_c_memory import Moment, Stack, seen_by_callees
 from modes.mode_c_mutants import Mutant, c_mutants
-from modes.mode_c_oracle import CandidateError, Fill
+from modes.mode_c_oracle import CandidateError, Fill, OracleError
 from modes.mode_c_vectors import Call, Parameter, Trace, Vector, junk, make_vectors
 from modes.ppc_model import HELPER, MASK, Fault, Processor, Text
 
@@ -23,7 +24,6 @@ ARCH = "ppc_32_be"
 _STACK, _FRAME = 0x7F000000, 0x4000  # where the caller's frame starts, and how deep a stack may go
 _BUFFERS, _GAP = 0x71000000, 0x1000
 _POOL = 0x72000000  # constants of the candidate's own object
-_ON_STACK = 0x7EFFFFFF  # stands for any address in the frame, which two functions lay out apart
 _KEPT = (1, 2, *range(13, 32))
 _BRANCH = "R_PPC_REL24"
 
@@ -62,6 +62,7 @@ class _Memory:
         self.stack = bytearray(junk(_FRAME) if fill == "junk" else _FRAME) + bytearray(8)
         self.image, self.pool = image, pool
         self.writes: dict[tuple[str, int], int] = {}
+        self.locals: dict[int, int] = {}  # what lies on the stack by address, saved registers aside
 
     def _home(self, place: int, size: int) -> tuple[str, bytearray, int] | None:
         homes = [*self.buffers, ("", _STACK - _FRAME, self.stack)]
@@ -86,21 +87,60 @@ class _Memory:
             data[at] = self.writes.get(("ram", place + at), data[at])
         return int.from_bytes(data, "big")
 
-    def write(self, place: int, size: int, value: int) -> None:
+    def moment(self, arguments: Sequence[int]) -> Moment:
+        stack = Stack(_STACK - _FRAME, _STACK, dict(self.locals), 4, "big")
+        return Moment(tuple(arguments), dict(self.writes), stack)
+
+    def write(self, place: int, size: int, value: int, is_saved: bool = False) -> None:
         if place % size:
             raise Fault(f"a write of {size} bytes at the odd address {place:#x}")
         raw = value.to_bytes(size, "big")
         if home := self._home(place, size):
             name, data, at = home
             data[at : at + size] = raw
-            if name:
-                self.writes |= {(name, at + index): byte for index, byte in enumerate(raw)}
+            for index, byte in enumerate(raw):
+                if name:
+                    self.writes[name, at + index] = byte
+                elif is_saved:
+                    self.locals.pop(place + index, None)
+                else:
+                    self.locals[place + index] = byte
             return
         try:
             self.image.read_va(place, size)
         except FormatError:
             raise Fault(f"a write at {place:#x}, where nothing is") from None
         self.writes |= {("ram", place + index): byte for index, byte in enumerate(raw)}
+
+
+class _Pool:
+    """The constants of a candidate's own object, jump tables among them, at the addresses that they
+    get. The candidate itself lies at `va`."""
+
+    def __init__(self, va: int, names: Mapping[str, int]) -> None:
+        self.va, self.names = va, names
+        self.data = bytearray()
+        self.places: dict[tuple, int] = {}
+
+    def place(self, reloc: RelocSite) -> int:
+        """The address that a reference leads to."""
+        if reloc.target_kind == "self":
+            return self.va + reloc.addend
+        data = reloc.target_const_bytes
+        if data is None:
+            if reloc.target_name not in self.names:
+                raise CandidateError(f"the original's program has no {reloc.target_name}")
+            return self.names[reloc.target_name] + reloc.addend
+        key = data, reloc.target_relocs  # the fields of a jump table are 0 in its bytes
+        if key not in self.places:
+            start = len(self.data)
+            self.places[key] = _POOL + start
+            self.data += data.ljust((len(data) + 7) & ~7, b"\0")
+            for inner in reloc.target_relocs:
+                if inner.kind != "R_PPC_ADDR32":
+                    raise CandidateError(f"a reference of the kind {inner.kind} among constants")
+                struct.pack_into(">I", self.data, start + inner.offset, self.place(inner) & MASK)
+        return self.places[key] + reloc.addend
 
 
 @dataclass
@@ -138,7 +178,16 @@ class PpcOracleBackend:
             target = place + ((word & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
             if word >> 26 == 18 and not one.va <= target < text.end and target in at:
                 calls[place] = at[target]
-        return Text(one.va, words, calls)
+        jumps = ppc_jumps(one.va, words, self._constant, one.registers)
+        if unknown := [place for place, targets in jumps.items() if targets is None]:
+            raise OracleError(f"nobody knows where the original's jump at {unknown[0]:#x} leads")
+        return Text(one.va, words, calls, {}, jumps)
+
+    def _constant(self, place: int, size: int) -> bytes | None:
+        try:
+            return self.original.image.read_va(place, size)
+        except FormatError:
+            return None
 
     @cached_property
     def _blocks(self) -> dict[int, int]:
@@ -168,31 +217,19 @@ class PpcOracleBackend:
                 record = self.compile(source).slice_symbol(self.symbol)
             except FormatError as error:
                 raise CandidateError(str(error)) from error
-            relocs = tuple((r.offset, r.kind, r.target_name, r.addend, r.target_const_bytes_b64)
-                           for r in record.relocs)  # fmt: skip
-            self._made[key] = *self._linked(record), (record.raw_bytes, relocs)
+            self._made[key] = *self._linked(record), (record.raw_bytes, record.relocs)
         return self._made[key]
 
     def _linked(self, record: SliceRecord) -> tuple[Text, bytes]:
         """The candidate's code with the addresses that the original's program has."""
         va, words = self.original.va, list(_words(record.raw_bytes))
-        calls, places, pool, pooled = {}, {}, bytearray(), {}
+        calls, places, pool = {}, {}, _Pool(va, self.original.names)
         for reloc in record.relocs:
             index = reloc.offset // 4
             if reloc.kind == _BRANCH:
                 calls[va + 4 * index] = reloc.target_name
                 continue
-            if reloc.target_const_bytes_b64:
-                data = base64.b64decode(reloc.target_const_bytes_b64)
-                if data not in pooled:
-                    pooled[data] = _POOL + len(pool)
-                    pool += data.ljust((len(data) + 7) & ~7, b"\0")
-                target = pooled[data]
-            elif reloc.target_name in self.original.names:
-                target = self.original.names[reloc.target_name]
-            else:
-                raise CandidateError(f"the original's program has no {reloc.target_name}")
-            target += reloc.addend
+            target = pool.place(reloc)
             if reloc.kind == "R_PPC_EMB_SDA21":
                 places[va + 4 * index] = target & MASK
                 continue
@@ -201,7 +238,7 @@ class PpcOracleBackend:
             if reloc.kind not in halves:
                 raise CandidateError(f"a reference of the kind {reloc.kind}")
             words[index] = words[index] & 0xFFFF0000 | halves[reloc.kind] & 0xFFFF
-        return Text(va, tuple(words), calls, places), bytes(pool)
+        return Text(va, tuple(words), calls, places), bytes(pool.data)
 
     def _run(
         self, text: Text, pool: bytes, vector: Vector, fill: Fill, blocks: Mapping[int, int]
@@ -211,8 +248,7 @@ class PpcOracleBackend:
         def call(name: str, registers: list[int]) -> int:
             if name not in self.callees:
                 raise Fault(f"a call of {name}, which was not described")
-            taken = registers[: self.callees[name]]
-            made.append(Call(name, tuple(map(_without_frame, taken))))
+            made.append((name, memory.moment(registers[: self.callees[name]])))
             return results[name]
 
         noise = _words(junk(4 * 66)) if fill == "junk" else (0,) * 66
@@ -228,8 +264,6 @@ class PpcOracleBackend:
             fault = str(error)
         hit = frozenset(blocks[at] for at in cpu.visited if at in blocks)
         value = cpu.r[3] & ((1 << self.returns) - 1) if self.returns else None
-        return Trace(value, memory.writes, tuple(made), (), hit, fault)
-
-
-def _without_frame(value: int) -> int:
-    return _ON_STACK if _STACK - _FRAME <= value < _STACK + 8 else value
+        seen = seen_by_callees([moment for _, moment in made])
+        calls = tuple(Call(name, *what) for (name, _), what in zip(made, seen))
+        return Trace(value, memory.writes, calls, (), hit, fault)

@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from core.audit_plants import FIRST, SECOND, add_match, small_workspace
+from core.audit_fixture import FIRST, SECOND, add_match, small_workspace
 from core.prepare_neighbors import Neighbors
 from core.workspace_facts import read_facts
 from modes.mode_b_object import BlockerProvenance, ModeBVerdict

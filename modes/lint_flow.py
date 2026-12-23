@@ -5,6 +5,7 @@ import re
 from typing import Iterator, Mapping
 
 from modes.lint_code import RAW, is_integer, is_raw, known_type
+from modes.lint_facts import Facts, constant_terms, expanded, fixed_locals, with_plain_casts
 from modes.lint_text import Finding, Function, Word, closing, line_of
 
 _NAME = re.compile(r"[A-Za-z_]\w*")
@@ -15,15 +16,36 @@ _GOOD_LABEL = re.compile(
     re.IGNORECASE,
 )
 MAX_LABELS = 2
+_ENDS = frozenset((")", "]", ",", ";", "", "=", "?", ":", "==", "!=", "<", ">", "&&", "||", "}"))
+_STARTS = frozenset(("(", "[", ",", ";", "{", "}", "=", "?", ":", "return", "&&", "||"))
+_STEP = 16  # what a loop over an object's bytes may add at a time
 
 
 class _Casts:
     """Every cast to a byte, a number or a pointer to one, and what is added to it."""
 
-    def __init__(self, view: str, function: Function, members: Mapping[str, str]) -> None:
-        self.view, self.function, self.members = view, function, members
-        self.words = function.words
+    def __init__(self, view: str, function: Function, members: Mapping[str, str], facts: Facts) -> None:
+        self.view, self.function, self.members, self.facts = view, function, members, facts
         self.aliases: set[str] = set()
+        self.constants = facts.constants | fixed_locals(function.body, facts)
+        self.words = with_plain_casts(function.words)
+        self.words = expanded(self.words, facts, self._selves())
+        self.selves = self._selves()
+
+    def _selves(self) -> frozenset[str]:
+        """The variables that are `this`, whatever their type."""
+        found: set[str] = set()
+        while True:
+            before = len(found)
+            for at, word in enumerate(self.words):
+                is_start = word.text == "=" or word.text == "(" and self.word(at - 2) == "*"
+                if is_start and _NAME.fullmatch(self.word(at - 1)):
+                    chain, end = self._operand(at + 1)
+                    is_self = len(chain) == 1 and (chain[0] == "this" or chain[0] in found)
+                    if is_self and self.word(end) in (";", ",", ")"):
+                        found.add(self.word(at - 1))
+            if len(found) == before:
+                return frozenset(found)
 
     def word(self, at: int) -> str:
         return self.words[at].text if 0 <= at < len(self.words) else ""
@@ -37,7 +59,7 @@ class _Casts:
         names = [text for text in inside if text not in ("*", "&", "::", "const", "volatile")]
         if not names or not all(map(_NAME.fullmatch, names)) or "this" in names:
             return None
-        stars = inside.count("*")
+        names, stars = self.facts.plain(names, inside.count("*"))
         follows = self.word(end + 1)
         if not stars and not all(name in RAW for name in names) or not re.match(r"[\w(&*]", follows):
             return None
@@ -48,6 +70,8 @@ class _Casts:
         around it are passed over; an expression gives no names."""
         if cast := self._cast(at):
             return self._operand(cast[0])
+        if (self.word(at), self.word(at + 1)) == ("&", "*"):
+            return self._operand(at + 2)
         if self.word(at) == "(":
             end = closing(self.words, at)
             chain, inner = self._operand(at + 1)
@@ -64,29 +88,38 @@ class _Casts:
                 at += 2
         return chain, at
 
-    def _terms(self, at: int) -> tuple[bool, bool]:
-        """Whether the sum from `at` on has a term of numbers alone, and one with a name."""
-        numbers = names = False
-        term: list[str] = []
+    def _sum(self, at: int) -> list[list[str]]:
+        """The terms of the sum from `at` on."""
+        found: list[list[str]] = [[]]
         while True:
             text = self.word(at)
-            if text in ("+", "-", ")", "]", ",", ";", "", "=", "?", ":", "==", "!=", "<", ">", "&&", "||", "}"):
-                if term:
-                    is_number = any(map(_NUMBER.fullmatch, term)) and not any(map(_NAME.fullmatch, term))
-                    numbers, names = numbers or is_number, names or not is_number
-                if text not in ("+", "-"):
-                    return numbers, names
-                term, at = [], at + 1
+            if text in _ENDS:
+                return [term for term in found if term]
+            if text in ("+", "-"):
+                found.append([])
+                at += 1
             elif text == "(":
                 end = closing(self.words, at)
-                term += [word.text for word in self.words[at : end + 1]]
+                found[-1] += [word.text for word in self.words[at : end + 1]]
                 at = end + 1
             else:
-                term.append(text)
+                found[-1].append(text)
                 at += 1
 
-    def _offset(self, start: int, end: int) -> str | None:
-        """What is added to, or indexes, the value from `start` to `end`: "number", "mixed", None."""
+    def _terms(self, at: int) -> tuple[bool, bool]:
+        """Whether the sum from `at` on has a term of numbers alone, and one with a name."""
+        numbers = [
+            any(map(_NUMBER.fullmatch, term)) and not any(map(_NAME.fullmatch, term)) for term in self._sum(at)
+        ]
+        return any(numbers), not all(numbers)
+
+    def _fixed(self, terms: list[list[str]]) -> list[str]:
+        declared = {*self.function.values, *self.function.pointers} - self.constants
+        return constant_terms(terms, self.constants, declared)
+
+    def _around(self, start: int, end: int) -> tuple[int, int, bool, bool]:
+        """The value from `start` to `end` with its parentheses: (start, end, whether it has any,
+        whether it is read through)."""
         is_read = self.word(start - 1) == "*" and not re.match(r"[\w)\]]", self.word(start - 2))
         is_wrapped = False
         while self.word(end) == ")" and self.word(start - 1) == "(" and not is_read:
@@ -94,6 +127,24 @@ class _Casts:
             if _NAME.fullmatch(self.word(start - 1)) and self.word(start - 1) != "return":
                 break
             is_read = self.word(start - 1) == "*" and not re.match(r"[\w)\]]", self.word(start - 2))
+        return start, end, is_wrapped, is_read
+
+    def _fixed_offset(self, start: int, end: int) -> list[str]:
+        """The constants that are added to, or index, the value from `start` to `end`."""
+        start, end, is_wrapped, is_read = self._around(start, end)
+        after, found = self.word(end), []
+        if after == "[" and is_wrapped or after in ("+", "-") and not is_read:
+            found = self._fixed(self._sum(end + 1))
+        if self.word(start - 1) == "+" and not is_read:
+            at = start - 2
+            while at >= 0 and self.word(at) not in _STARTS:
+                at -= 1
+            found += self._fixed([[word.text for word in self.words[at + 1 : start - 1]]])
+        return found
+
+    def _offset(self, start: int, end: int) -> str | None:
+        """What is added to, or indexes, the value from `start` to `end`: "number", "mixed", None."""
+        start, end, is_wrapped, is_read = self._around(start, end)
         after = self.word(end)
         if after == "[" and is_wrapped or after in ("+", "-") and not is_read:
             numbers, names = self._terms(end + 1)
@@ -105,19 +156,59 @@ class _Casts:
 
     def findings(self) -> Iterator[Finding]:
         for at in range(len(self.words)):
-            if (cast := self._cast(at)) and all(name in RAW for name in cast[1]):
-                yield from self._judge(at, *cast)
+            if cast := self._cast(at):
+                if all(name in RAW for name in cast[1]):
+                    yield from self._judge(at, *cast)
+                else:
+                    yield from self._other_type(at, *cast)
+            yield from self._overlay(at)
         for at, word in enumerate(self.words):
             is_alias = word.text in self.aliases and self.word(at - 1) not in (".", "->")
             if is_alias and self.word(at + 1) in ("+", "-", "[", "+=", "-="):
                 if self._terms(at + 2) == (True, False):  # `dst += 1` may be a loop that copies
-                    severity = "review" if self.word(at + 1).endswith("=") else "ban"
+                    is_step = self.word(at + 1).endswith("=") and not self._is_far(word.text, at + 2)
+                    severity = "review" if is_step else "ban"
                     text = f"{word.text} is an object as bytes, with a number added"
                     yield self._finding(word, text, severity)
+                elif word.text in self.selves and (fixed := self._fixed(self._sum(at + 2))):
+                    yield self._finding(word, f"{word.text} is `this` as bytes, and {fixed[0]} is added")
             if word.text == "this" and self.word(at + 1) == "-":
                 chain, _ = self._operand(at + 2)
                 if len(chain) > 1 and chain[-1] == "(":
                     yield self._finding(word, "this - a call")
+
+    def _is_far(self, name: str, at: int) -> bool:
+        """Whether the number at `at` takes a pointer to `this` further than a loop's step."""
+        text = self.word(at).rstrip("uUlL")
+        return name in self.selves and (not re.fullmatch(r"0[xX][0-9a-fA-F]+|\d+", text) or _value(text) > _STEP)
+
+    def _is_self(self, chain: list[str]) -> bool:
+        return len(chain) == 1 and (chain[0] == "this" or chain[0] in self.selves)
+
+    def _other_type(self, at: int, inner: int, names: list[str], stars: int) -> Iterator[Finding]:
+        """`(T*)this + 69`. One `T` further may be what lies behind the object."""
+        chain, end = self._operand(inner)
+        if stars and self._is_self(chain):
+            fixed = [text for text in self._fixed_offset(at, end) if text not in ("0", "1")]
+            if fixed:
+                text = f"{chain[0]} is cast to {' '.join(names)} and {fixed[0]} added: name the member"
+                yield self._finding(self.words[at], text)
+
+    def _overlay(self, at: int) -> Iterator[Finding]:
+        """A cast of `this` to a struct of this very change that is mostly room."""
+        if self.word(at) != "(":
+            return
+        end = closing(self.words, at)
+        inside = [word.text for word in self.words[at + 1 : end]]
+        names = [text for text in inside if _NAME.fullmatch(text) and text not in ("const", "volatile", "struct")]
+        names, stars = self.facts.plain(names, inside.count("*"))
+        if len(names) != 1 or names[0] not in self.facts.overlays or not (stars or "&" in inside):
+            return
+        inner = end + 1
+        while self.word(inner) == "*" or (self.word(inner), self.word(inner + 1)) == ("(", "*"):
+            inner += 1 if self.word(inner) == "*" else 2
+        if self._is_self(self._operand(inner)[0]):
+            yield self._finding(self.words[at], f"{names[0]} lays an array of bytes over `this`: name the member")
 
     def _judge(self, at: int, inner: int, _: list[str], stars: int) -> Iterator[Finding]:
         chain, end = self._operand(inner)
@@ -125,13 +216,16 @@ class _Casts:
             yield from self._address_in_a_number(at, inner, stars)
             return
         kind = known_type(self.function, chain, self.members) if chain[-1] not in ("[", "(") else None
-        is_object = kind is not None and kind[1] == 1 and not is_raw(kind[0])
+        is_self = self._is_self(chain)
+        is_object = is_self or kind is not None and kind[1] == 1 and not is_raw(kind[0])
         shown = "->".join(name for name in chain if name not in ("[", "("))
         if is_object and stars and self.word(at - 1) == "=" and self.word(end) in (";", ","):
             self.aliases.add(self.word(at - 2))
         added = self._offset(at, end)
         if added == "number" and is_object:
             yield self._finding(self.words[at], f"{shown} is cast and a number added: name the member")
+        elif is_self and (fixed := self._fixed_offset(at, end)):
+            yield self._finding(self.words[at], f"{shown} is cast and {fixed[0]} added: name the member")
         elif added and stars and (kind is None or is_object):
             text = f"{shown} is cast and a number added; its type is not known here"
             yield self._finding(self.words[at], text, "review")
@@ -152,8 +246,14 @@ class _Casts:
         return Finding("offset-cast", line_of(self.view, word.start), text, severity)
 
 
-def casts(view: str, function: Function, members: Mapping[str, str]) -> Iterator[Finding]:
-    return _Casts(view, function, members).findings()
+def _value(text: str) -> int:
+    return int(text, 16 if text[:2] in ("0x", "0X") else 10)
+
+
+def casts(
+    view: str, function: Function, members: Mapping[str, str], facts: Facts = Facts()
+) -> Iterator[Finding]:
+    return _Casts(view, function, members, facts).findings()
 
 
 def jumps(view: str, function: Function) -> Iterator[Finding]:

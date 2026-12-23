@@ -12,10 +12,11 @@ from pathlib import Path
 
 import pytest
 
+from modes.mode_a_lint import lint_source
 from modes.mode_a_linked import judge_mode_a
 from projects.base import ADAPTERS, MODE_B, AdapterError, LinkGateResult, ProjectAdapter, get_adapter
 from projects.bw1_adapter import LHDLL, LHVERSION
-from projects.bw1_gates import run_tool
+from projects.bw1_gates import Relinked, run_tool
 from projects.bw1_layout import BW1_ROOT, WINDOWS_BUILDS
 from projects.dtk_tools import DTK, ninja_relink, toolchain
 from projects.skies_holdout import SDK_ROOT, SKIES_ROOT
@@ -58,11 +59,68 @@ def test_bw1_adapter():
     units = {unit.name: unit for unit in adapter.list_units(BW1_ROOT)}
     assert len(units) > 700 and all(units[name].mode_cap == MODE_B for name in caps)
     assert {unit.source for unit in units.values()} <= adapter.authorized_files(BW1_ROOT)
-    gate = adapter.run_link_gate(BW1_ROOT)
-    assert not gate.relinked and gate.failed == ()
-    assert {name.split("/")[1] for name in gate.sha1} >= set(WINDOWS_BUILDS)
+    standing = adapter.run_link_gate(BW1_ROOT, relink=None)
+    assert not standing.relinked and standing.failed == (), "it only hashes what stands"
     with pytest.raises(ValueError, match="would write"):
         run_tool(BW1_ROOT, "review-lint.py", ["--fix"])
+
+
+def test_bw1_gate_links_all_five_builds():
+    needs(BW1_ROOT)
+    before = git(BW1_ROOT, "--no-optional-locks", "status", "--porcelain")
+    gate = get_adapter("bw1_adapter").run_link_gate(BW1_ROOT)
+    assert gate.passed and gate.relinked and gate.failed == (), gate.detail
+    assert len(gate.sha1) == 25 and all(gate.sha1.values())
+    assert {name.split("/")[1] for name in gate.sha1} == set(WINDOWS_BUILDS)
+    assert {check.name: check.passed for check in gate.checks}["a mutated object is refused"] is True
+    assert git(BW1_ROOT, "--no-optional-locks", "status", "--porcelain") == before
+
+
+@pytest.mark.plant
+def test_plant_bw1_gate_refuses_a_link_that_failed():
+    needs(BW1_ROOT)
+
+    def broken(_: Path) -> Relinked:
+        raise AdapterError("lld-link gave code 1")
+
+    def other(_: Path) -> Relinked:
+        return Relinked({"build/BW1W100/runblack.exe": False}, (), "")
+
+    adapter = get_adapter("bw1_adapter")
+    failed = adapter.run_link_gate(BW1_ROOT, relink=broken)
+    assert not failed.passed and not failed.relinked and "lld-link gave code 1" in failed.detail
+    assert not adapter.run_link_gate(BW1_ROOT, relink=other).passed
+
+
+def comment_bans(text: str) -> list[str]:
+    policy = get_adapter("bw1_adapter").lint_policy()
+    return [one.text for one in lint_source(text, "src/Black/Any.cpp", policy).bans if one.rule == "comment"]
+
+
+@pytest.mark.parametrize("comment", [
+    "// BW1W120", "// BW1W120: 0x00401234", "// BW1M119: 0x1005a2f0", "/* For 0x00401234 */",
+])  # fmt: skip
+def test_bw1_annotations_pass(comment):
+    assert comment_bans(f"{comment}\nint f() {{ return 1; }}\n") == []
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("comment", [
+    "// BW1W120 dummy var forces ebx", "/* For matching the codegen quirk */",
+    "// BW1W120: 0x00401234 forces the register", "/* For 0x00401234, keeps ebx alive */",
+])  # fmt: skip
+def test_plant_quirk_behind_an_annotation(comment):
+    assert comment_bans(f"int f() {{\n    {comment}\n    return 1;\n}}\n"), comment
+
+
+@pytest.mark.parametrize("path", [
+    "src/Black/InterfaceImmersion.cpp", "src/Lionhead/LH3DLib/development/LH3DAnimation.cpp",
+])  # fmt: skip
+def test_authentic_bw1_files_have_no_bans(path):
+    needs(BW1_ROOT / path)
+    text = (BW1_ROOT / path).read_text(encoding="utf-8", errors="replace")
+    report = lint_source(text, path, get_adapter("bw1_adapter").lint_policy())
+    assert report.bans == (), [(one.line, one.rule, one.text) for one in report.bans[:5]]
 
 
 def test_dtk_adapter_on_a_workspace_and_on_an_sdk():

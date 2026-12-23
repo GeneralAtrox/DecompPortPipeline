@@ -5,7 +5,8 @@ Everything is only read. A workspace may be at any stage, so a file that is not 
 
 The proof mode of a function is worked out as a wave does it: from the project's default, and from
 the compiler gaps that `ingest.json` has for the function's unit in each target program. A unit that
-Mode B was proven for has its blocker in `state/mode_b.json`.
+Mode B was proven for has its blocker in `state/mode_b.json`; that counts for the functions that it
+lists, and only if the record itself is sound.
 """
 from __future__ import annotations
 
@@ -13,7 +14,7 @@ import os
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, get_args
 
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
@@ -80,6 +81,17 @@ class WorkspaceFacts:
         return self.project.name if self.project else self.root.name
 
     @cached_property
+    def build_names(self) -> frozenset[str]:
+        """What a verdict may call a build of the project. If it has several programs, a wave
+        names the one that holds the function, as `onboard` does."""
+        found = set()
+        for build in self.project.builds if self.project else ():
+            found.add(build.id)
+            if len(build.binaries) > 1:
+                found |= {f"{build.id}/{spec.name}" for spec in build.binaries}
+        return frozenset(found)
+
+    @cached_property
     def targets(self) -> list[dict]:
         """The target programs of `ingest.json`."""
         found = rows(self.documents.get("ingest"), "binaries")
@@ -124,6 +136,38 @@ class WorkspaceFacts:
         folder = self._packet_folders.get(slug(function), "")
         return self._units_by_folder.get(folder, "")
 
+    def record_problems(self, unit: str, record: ModeBRecord) -> list[str]:
+        """Why a record of `state/mode_b.json` proves nothing; empty for a sound one."""
+        found = [record.problem] if record.problem else []
+        if not _is_same_unit(unit, record.provenance.unit):
+            found.append(f"its blocker is that of {record.provenance.unit!r}")
+        if unknown := sorted(record.functions.keys() - self.build_names):
+            found.append(f"the project has no build {', '.join(unknown)}")
+        listed = {name for names in record.functions.values() for name in names}
+        if not listed or not all(map(str.strip, listed)):
+            found.append("it names no function that was exact")
+        for name in sorted(listed):
+            if (home := self.unit_of(name)) and not _is_same_unit(unit, home):
+                found.append(f"{name} is of {home}")
+            elif not record.provenance.covers(name):
+                found.append(f"its blocker does not cover {name}")
+        return found
+
+    def _proven_record(self, function: str, unit: str) -> ModeBRecord | None:
+        """The sound record that lists the function. One of its unit alone says nothing of it."""
+        record = record_of(unit, self.mode_b)
+        if record is None or not any(function in names for names in record.functions.values()):
+            return None
+        home = next(name for name, one in self.mode_b.items() if one is record)
+        return None if self.record_problems(home, record) else record
+
+    def is_proven_mode_b(self, function: str, entry: LedgerEntry) -> bool:
+        """Whether Mode B was accepted for this function in every build that the match closes."""
+        record = self._proven_record(function, self.unit_of(function))
+        return record is not None and bool(entry.closed_builds) and all(
+            function in record.functions.get(build, ()) for build in entry.closed_builds
+        )  # fmt: skip
+
     def placement(self, function: str, entry: LedgerEntry | None = None) -> Placement:
         unit = self.unit_of(function)
         holding = [b for b in self.targets if function in self.names.get(str(b.get("key")), ())]
@@ -137,12 +181,22 @@ class WorkspaceFacts:
         if entry is not None and entry.outcome == "MODE_B_CAPPED":
             caps.append("mode_b")
             blockers.append(entry.reason.strip())
-        if (record := record_of(unit, self.mode_b)) is not None:
+        if (record := self._proven_record(function, unit)) is not None:
             caps.append("mode_b")
             blockers.append(record.blocker)
         default = self.project.default_mode if self.project else MODES[0]
         mode = max([default, *caps], key=MODES.index)
         return Placement(mode, unit, tuple(dict.fromkeys(filter(None, blockers))))
+
+
+def _is_same_unit(one: str, other: str) -> bool:
+    """Whether two paths name one unit, either of which may be the shorter."""
+    left, right = (
+        PurePosixPath(unit.replace("\\", "/").casefold()).with_suffix("").parts if unit.strip("/\\. ") else ()
+        for unit in (one, other)
+    )
+    shorter = min(len(left), len(right))
+    return shorter > 0 and left[-shorter:] == right[-shorter:]
 
 
 def _verdicts(binary: dict, unit: str) -> Iterator[dict]:

@@ -10,6 +10,7 @@ import hashlib
 import re
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -18,17 +19,21 @@ from core.header_snapshot import assert_intact, discard_snapshot, frozen_state
 from core.orch import Orchestrator
 from core.orch_types import FunctionTask, Hooks, LedgerEntry, Prepared
 from core.sandbox import CheckResult
+from core.stamp import short_temp_dir
 from formats import FormatError, load_object
 from matching.dossier import DossierInput, annotate_disassembly, build_dossier, golden_neighbors
-from matching.fast_verify import verify_object_against_target
+from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.starter import pretty_name
 from projects.base import ProvenFunction, ProvingWaveResult
 from projects.bw1_adapter import LHDLL, LHVERSION, Bw1Adapter, retail_binaries
 from projects.bw1_compile import RetailBuild, UnitCompiler, freeze_headers, retail_builds
-from projects.bw1_gates import mac_references
+from projects.bw1_gates import Relinked, mac_references
+from projects.bw1_judges import ModeAWave, blockers, judge_blocked_unit, mode_b_facts
 from projects.bw1_layout import BW1_ROOT, PRIMARY, WINDOWS_BUILDS, is_plain_game_code
+from projects.bw1_relink import prepare_links, relink_with
 from projects.dtk_files import configured_units
 from projects.holdout import by_hash, definition, name_hash, placeholder_names, scripted_turns, stubbed, why
+from projects.wave_judge import Claim, WaveOutcome
 from projects.worker_adapter import SandboxedWorker, ScriptedRunner
 
 WAVE_ID = "ground-a"
@@ -151,6 +156,7 @@ class GroundA:
     verify_ms: dict[str, tuple[float, ...]] = field(default_factory=dict)
     details: dict[str, str] = field(default_factory=dict)  # what kept each from a match, last
     dossier_bytes: list[int] = field(default_factory=list)
+    reports: dict[str, dict[str, VerifyReport]] = field(default_factory=dict)  # of the last match
 
     def tasks(self) -> list[FunctionTask]:
         caps = self.adapter.preflight_mode_caps(self.root)
@@ -213,6 +219,7 @@ class GroundA:
         self.details[task.fn_id] = "; ".join(errors)
         if errors:
             return CheckResult(min(worst, 0.9999), detail="; ".join(errors))
+        self.reports[task.fn_id] = reports
         return CheckResult(1.0, True, True, tuple(reports), tuple(keys))
 
     def _key(self, build: str, one: Drawn, job, source: bytes) -> str:
@@ -251,11 +258,48 @@ def run_ground_a(workspace: Path, root: Path = BW1_ROOT) -> ProvingWaveResult:
         touched = [name for name in before.keys() | after.keys() if before.get(name) != after.get(name)]
     finally:
         discard_snapshot(snapshot)
-    return _result(ground, report.entries, wall, len(touched) + compiler.pch_writes, script)
+    judged = judge_ground_a(ground, report.entries, workspace)
+    return _result(ground, report.entries, wall, len(touched) + compiler.pch_writes, script, judged)
+
+
+@dataclass(frozen=True)
+class Judged:
+    """What the real judges said, after a real link of all builds."""
+
+    mode_a: WaveOutcome
+    held: Mapping[str, list[str]]  # function -> its made-up names
+    relinked: Relinked
+    mode_b: Mapping[str, Mapping[str, object]]
+    seconds: float
+
+
+def judge_ground_a(ground: GroundA, entries: Mapping[str, LedgerEntry], workspace: Path) -> Judged:
+    """Every match goes to Mode A's judge but those with made-up names, and each unit with a blocker
+    goes to Mode B's. Nothing is counted that they did not accept."""
+    started = time.perf_counter()
+    matched = [name for name in ground.drawn if entries[name].is_match]
+    held = {name: words for name in matched if (words := placeholder_names(ground.source_of(name), name))}
+    claims = [
+        Claim(name, f"src/{ground.drawn[name].unit}", ground.reports[name]) for name in matched if name not in held
+    ]  # fmt: skip
+    texts = {claim.path: ground.source_of(claim.symbol) for claim in claims}
+    caps = ground.adapter.preflight_mode_caps(ground.root)
+    compiled = lambda unit, build: ground.compiler.compile(unit, ground.sources[unit]).builds[build].data  # noqa: E731
+    with short_temp_dir(f"dp-ground-a:{workspace}") as folder, ThreadPoolExecutor(1) as pool:
+        blocked = pool.submit(lambda: {
+            unit: mode_b_facts(judge_blocked_unit(ground.root, unit, why))
+            for unit, why in blockers(ground.root, caps).items()
+        })  # fmt: skip
+        links = prepare_links(ground.root, folder, WINDOWS_BUILDS)
+        relinked = relink_with(links, folder)
+        wave = ModeAWave(ground.root, ground.adapter, links, ground.retail, folder / "w", compiled)
+        outcome = wave.judge(claims, texts)
+        return Judged(outcome, held, relinked, blocked.result(), time.perf_counter() - started)
 
 
 def _result(
-    ground: GroundA, entries: Mapping[str, LedgerEntry], wall: float, rebuilds: int, script: ScriptedRunner
+    ground: GroundA, entries: Mapping[str, LedgerEntry], wall: float, rebuilds: int,
+    script: ScriptedRunner, judged: Judged,
 ) -> ProvingWaveResult:  # fmt: skip
     functions = tuple(
         ProvenFunction(
@@ -265,16 +309,26 @@ def _result(
         )
         for name, one in ground.drawn.items()
     )  # fmt: skip
-    matched = [function.fn_id for function in functions if function.is_match]
-    unnamed = {name: words for name in matched if (words := placeholder_names(ground.source_of(name), name))}
+    last, sha1 = judged.mode_a.rounds[-1:], judged.relinked.sha1
     hashes, macs = ground.adapter.check_sha1(ground.root), mac_references(ground.root)
     return ProvingWaveResult("ground-a", functions, wall, rebuilds, {
         "builds": len(WINDOWS_BUILDS),
         "units": len({one.unit for one in ground.drawn.values()}),
         "compiles": ground.compiler.compiles,
         "asked_of_the_worker": sorted({turn.fn_id for turn in script.asked}),
-        "mode_a": len(matched) - len(unnamed),
-        "held_back_for_names": unnamed,
+        "mode_a": len(judged.mode_a.accepted),
+        "mode_a_units": len({claim.path for claim in judged.mode_a.accepted}),
+        "mode_a_linked": bool(last and last[0].accepted and last[0].linked),
+        "mode_a_hooks_skipped": list(last[0].skipped) if last else [],
+        "mode_a_refused": dict(judged.mode_a.refused),
+        "held_back_placeholders": dict(judged.held),
+        "mode_b": sum(bool(facts["accepted"]) for facts in judged.mode_b.values()),
+        "mode_b_judged": dict(judged.mode_b),
+        "relinked": True,
+        "relink_sha1": f"{sum(sha1.values())}/{len(sha1)}",
+        "relink_checks": {check.name: check.passed for check in judged.relinked.checks},
+        "relink_detail": judged.relinked.detail,
+        "judge_s": round(judged.seconds, 1),
         "dossier_bytes_max": max(ground.dossier_bytes, default=0),
         "sha1": f"{sum(hashes.values())}/{len(hashes)}",
         "mac_sha1": f"{sum(macs.values())}/{len(macs)}",

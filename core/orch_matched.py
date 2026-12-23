@@ -2,7 +2,7 @@
 
 A match is worth nothing without the text that made it, so the source is written before the verdict
 is remembered and before the ledger names it. The next wave starts from there. If the memo still has
-a PASS for that source in every build, nothing is compiled; if a header or a compiler changed, the
+a PASS of every build for that source, nothing is compiled; if a header or a compiler changed, the
 source is compiled again. Only a source that no longer matches, or is gone, loses its entry: a
 compiler that ran too long or could not start has not said anything against it.
 """
@@ -21,7 +21,7 @@ from core.orch_types import Candidate, FunctionTask, Hooks, LedgerEntry
 from core.sandbox import CheckResult, run_check
 from core.sealed_text import TamperError
 from core.stamp import slug
-from core.verdict_memo import VerdictMemo
+from core.verdict_memo import VerdictMemo, builds_of
 from matching.multi_ver import CompilerUnavailable
 
 
@@ -94,7 +94,8 @@ def _asked_again(
     task: FunctionTask, entry: LedgerEntry, source: bytes, hooks: Hooks, memo: VerdictMemo
 ) -> Reuse:
     keys: Mapping[str, str] = hooks.verdict_keys(task, source) if hooks.verdict_keys else {}
-    if keys and all(memo.lookup(key) for key in keys.values()):
+    # Another build's PASS under the same key is none of this one, and the audit would refuse it.
+    if keys and all(build in builds_of(memo.lookup(key)) for build, key in keys.items()):
         closed = tuple(sorted({*keys, *task.twin_builds}))
         return Reuse(replace(entry, closed_builds=closed, verdict_keys=dict(keys)))
     check = run_check(lambda data: hooks.check(task, data), source)

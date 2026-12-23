@@ -11,7 +11,7 @@ import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.header_compile import HeaderCompiler
@@ -70,12 +70,13 @@ def freeze_headers(workspace: Path, root: Path, wave_id: str) -> Path:
 
 @dataclass(frozen=True)
 class CompiledUnit:
-    """`unit` is None if it did not compile, for the reason in `error`."""
+    """`unit` is None if it did not compile, for the reason in `error`. `data` is the object file."""
 
     unit: ObjectUnit | None
     job: CompileJob
     error: str = ""
     compile_ms: float = 0.0
+    data: bytes = field(default=b"", repr=False)
 
 
 @dataclass(frozen=True)
@@ -131,7 +132,7 @@ class UnitCompiler:
             try:
                 path = run_compiler(job, source, folder)
                 spent = (time.perf_counter() - started) * 1000
-                return CompiledUnit(load_object(path, build), job, "", spent)
+                return CompiledUnit(load_object(path, build), job, "", spent, path.read_bytes())
             except (CompileError, FormatError) as error:
                 return CompiledUnit(None, job, str(error), (time.perf_counter() - started) * 1000)
 

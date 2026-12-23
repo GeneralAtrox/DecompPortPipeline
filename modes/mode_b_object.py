@@ -9,18 +9,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from itertools import filterfalse
 from typing import Callable, Literal, Mapping, Sequence
 
 from compilers.catalogue import CATALOGUE
 from core.codec import Record
 from core.schema import SliceRecord
 from matching.fast_verify import VerifyReport, verify_slice
+from modes.mode_b_evidence import has_proof, is_junk, names_an_order
 
-_EMPTY_WORDS = re.compile(
-    r"\W*(?:unknown|todo|tbd|n/?a|none|hard|too hard|does(?: no|n')t match|not matching|later|\?+)\W*",
-    re.IGNORECASE,
-)
-MIN_EVIDENCE = 12
 _UNIT = re.compile(r"[\w.+-]+(?:[/\\][\w.+ -]+)*")
 
 
@@ -28,12 +25,17 @@ _UNIT = re.compile(r"[\w.+-]+(?:[/\\][\w.+ -]+)*")
 class BlockerProvenance(Record):
     """Why `unit` cannot be linked. For a `compiler_gap`, `reason` is the id of the compiler that
     built the original, such as `msvc6.0_rtm_sp3`. For a `link_order` it says which order the
-    original has. `evidence` is what shows it: a fingerprint, a map's lines, a linker's message."""
+    original has. `evidence` is what shows it: a fingerprint, a map's lines, a linker's message.
+    `functions` are those that it holds for; none means the whole unit."""
 
     kind: Literal["compiler_gap", "link_order"]
     unit: str
     reason: str
     evidence: tuple[str, ...]
+    functions: tuple[str, ...] = ()
+
+    def covers(self, function: str) -> bool:
+        return not self.functions or function in self.functions
 
 
 @dataclass(frozen=True)
@@ -60,15 +62,24 @@ def provenance_problem(
         return "no blocker_provenance: say what keeps the unit from being linked"
     if not _UNIT.fullmatch(found.unit) or _stem(found.unit) != _stem(unit):
         return f"the blocker_provenance is that of {found.unit!r}, not of {unit!r}"
-    if not found.reason.strip() or _EMPTY_WORDS.fullmatch(found.reason):
+    if is_junk(found.reason):
         return f"the reason {found.reason!r} says nothing"
-    if sum(len(text.strip()) for text in found.evidence) < MIN_EVIDENCE:
-        return "there is no evidence for the reason"
+    if not all(name.strip() for name in found.functions):
+        return "the blocker_provenance names a function without a name"
+    if junk := next(filter(is_junk, found.evidence), None):
+        return f"the evidence {junk[:60]!r} says nothing"
     if found.kind == "compiler_gap":
         if found.reason not in CATALOGUE:
             return f"{found.reason!r} is no compiler of the catalogue"
         if is_available(found.reason):
             return f"{found.reason} is on this machine: compile with it, and link (Mode A)"
+    elif found.kind == "link_order":
+        if not names_an_order(found.reason):
+            return f"the reason {found.reason!r} names no order or place that the linker gives"
+    else:
+        return f"{found.kind!r} is no kind of blocker"
+    if not has_proof(found.kind, found.evidence):
+        return "there is no evidence for the reason: no fingerprint, address, map line or message"
     return None
 
 
@@ -101,6 +112,9 @@ def judge_mode_b(
         if not (report.verified and report.exact_bytes and report.exact_relocs):
             what = "bytes" if not report.exact_bytes else "references"
             reasons.append(f"{place[1]} of {place[0]}: other {what} ({report.match_ratio:.1%})")
+    if provenance is not None:
+        listed = {name for names in expected.values() for name in names}
+        reasons += [f"the blocker is not that of {name}" for name in sorted(filterfalse(provenance.covers, listed))]
     wanted = {(build, name) for build, names in expected.items() for name in names}
     if not wanted:
         reasons.append("no function to prove")

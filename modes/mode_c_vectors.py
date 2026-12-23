@@ -6,6 +6,8 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import Iterable, Literal, Mapping, Sequence
 
+from modes.mode_c_memory import LOCAL, Place
+
 SET_SIZE = 48
 DEV_SEED, HIDDEN_SEED = "mode_c:dev:1", "mode_c:hidden:1"
 JUNK_SEED = b"junk_ram:1"
@@ -46,8 +48,12 @@ class Vector:
 
 @dataclass(frozen=True)
 class Call:
+    """`memory` is what the callee finds: all that was written for others before the call, and the
+    locals that its arguments lead to. An argument that points at a local is that local's name."""
+
     target: str
-    arguments: tuple[int, ...]
+    arguments: tuple[int | str, ...]
+    memory: Mapping[Place, int | str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -71,8 +77,10 @@ def difference(wanted: Trace, seen: Trace) -> str | None:
     if wanted.returned != seen.returned:
         return f"returned {_shown(seen.returned)}, not {_shown(wanted.returned)}"
     for number, (ours, theirs) in enumerate(zip(wanted.calls, seen.calls)):
-        if ours != theirs:
+        if (ours.target, ours.arguments) != (theirs.target, theirs.arguments):
             return f"call {number} is {_call(theirs)}, not {_call(ours)}"
+        if text := _other_memory(ours.memory, theirs.memory):
+            return f"at call {number}, of {ours.target}, {text}"
     if len(wanted.calls) != len(seen.calls):
         return f"{len(seen.calls)} calls, not {len(wanted.calls)}"
     for place in sorted(wanted.writes.keys() | seen.writes.keys()):
@@ -84,12 +92,24 @@ def difference(wanted: Trace, seen: Trace) -> str | None:
     return None
 
 
-def _shown(value: int | None) -> str:
+def _other_memory(wanted: Mapping[Place, int | str], seen: Mapping[Place, int | str]) -> str | None:
+    """The first byte that a callee finds otherwise. What only the candidate wrote into a local is
+    passed over: the original leaves those bytes to chance, or they are another variable's."""
+    for place in sorted(wanted.keys() | seen.keys()):
+        ours, theirs = wanted.get(place), seen.get(place)
+        if ours != theirs and not (ours is None and place[0].startswith(LOCAL)):
+            return f"{place[0]}+{place[1]:#x} is {_shown(theirs)}, not {_shown(ours)}"
+    return None
+
+
+def _shown(value: int | str | None) -> str:
+    if isinstance(value, str):
+        return f"the address of {value}"
     return "nothing" if value is None else f"{value:#x}"
 
 
 def _call(call: Call) -> str:
-    return f"{call.target}({', '.join(map(hex, call.arguments))})"
+    return f"{call.target}({', '.join(a if isinstance(a, str) else hex(a) for a in call.arguments)})"
 
 
 def junk(size: int) -> bytes:

@@ -90,11 +90,11 @@ def identifiers(code: str) -> Iterator[Finding]:
         ("decompiler-name", _DECOMPILER), ("disassembler-name", _DISASSEMBLER),
         ("address-in-name", _ADDRESS), ("offset-in-name", _OFFSET), ("unknown-name", _UNKNOWN),
     )  # fmt: skip
-    seen = set()
+    seen = set()  # by place: a name may fit two rules, and each use of it is judged
     for rule, pattern in rules:
         for match in pattern.finditer(code):
-            if match[0] not in seen:
-                seen.add(match[0])
+            if match.span() not in seen:
+                seen.add(match.span())
                 is_real = pattern is _UNKNOWN and not _NUMBERED.fullmatch(match[0])
                 severity = "review" if is_real else "ban"
                 yield Finding(rule, line_of(code, match.start()), match[0], severity)

@@ -1,7 +1,7 @@
 """bw1-decomp's own checks: its hashes, its lint tools and the split coverage of its CI.
 
-The tools run as they are, but only in the ways that write nothing. A relink is not done here. The
-link gate says so, unless it is given something that does one.
+The tools run as they are, but only in the ways that write nothing. The relink is that of
+`bw1_relink`, which writes into a temp folder. Without one the link gate says that it only hashed.
 """
 from __future__ import annotations
 
@@ -13,15 +13,26 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
 from modes.mode_a_linked import LinterHook
-from projects.base import GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
+from projects.base import AdapterError, GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
 from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS, config_binaries
 
-type Relink = Callable[[Path], dict[str, bool]]
 
-_WRITING = frozenset({"--fix", "--apply", "--verify"})  # these change or compile the checkout
+@dataclass(frozen=True)
+class Relinked:
+    """What a link of all builds gave: {file of build.sha1: whether it is the original}."""
+
+    sha1: dict[str, bool]
+    checks: tuple[GateCheck, ...] = ()
+    detail: str = ""
+
+
+type Relink = Callable[[Path], Relinked]
+
+WRITING = frozenset({"--fix", "--apply", "--verify"})  # these change or compile the checkout
 _TOOL_FOLDERS = ("tools", ".work/tools")
 _TIMEOUT_S = 90.0
 _SHARED = "build/lib/"
@@ -32,7 +43,7 @@ _TAIL = 400
 def run_tool(root: Path, name: str, arguments: Sequence[str] = (), label: str = "") -> GateCheck:
     """One of the project's static tools. A tool that is not there gives no verdict."""
     label = label or name
-    if refused := _WRITING.intersection(arguments):
+    if refused := WRITING.intersection(arguments):
         raise ValueError(f"{name} {', '.join(sorted(refused))} would write into the checkout")
     script = next((p for f in _TOOL_FOLDERS if (p := root / f / name).is_file()), None)
     if script is None:
@@ -128,10 +139,17 @@ def shared_libraries(root: Path) -> dict[str, dict[str, bool]]:
 def link_gate(
     root: Path, changed: Sequence[str] = (), relink: Relink | None = None, tools: bool = True
 ) -> LinkGateResult:
-    """`relink` links all builds in a folder of its own and answers with its hashes' verdicts."""
+    """`relink` links all builds in a folder of its own. If it cannot, the gate does not pass."""
     checks = static_checks(root, changed) if tools else ()
     if relink is not None:
-        return LinkGateResult("bw1_adapter", relink(root), checks, True)
+        try:
+            made = relink(root)
+        except AdapterError as error:
+            return LinkGateResult("bw1_adapter", {}, checks, False, f"the relink failed: {error}")
+        originals = {name: same for name, same in game_binaries(root).items() if name.startswith("orig/")}
+        right = f"{sum(originals.values())}/{len(originals)}"
+        checks = (*checks, GateCheck("original programs", all(originals.values()), right), *made.checks)
+        return LinkGateResult("bw1_adapter", made.sha1, checks, True, made.detail)
     shared = {b: [n for n, same in libs.items() if not same] for b, libs in shared_libraries(root).items()}
     stale = [f"{build} {len(names)}" for build, names in shared.items() if names]
     detail = "hashes of the binaries that stand in build/; nothing was linked for this gate"

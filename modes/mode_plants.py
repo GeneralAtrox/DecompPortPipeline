@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
@@ -14,6 +15,7 @@ from modes.mode_a_lint import LintPolicy
 from modes.mode_b_object import BlockerProvenance, ObjectPair, judge_mode_b
 from modes.plants_mode_a import run_cleanup_plants, run_linked_plants, run_lint_plants
 from modes.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_plants
+from modes.plants_mode_c_code import run_ppc_code_plants, run_x64_code_plants
 from symbols.plant_report import PlantReport, judge_plants
 
 _CODE = bytes.fromhex("e80000000033c0c3")  # call Next; xor eax, eax; ret
@@ -56,6 +58,24 @@ def run_object_plants() -> PlantReport:
         "compiler that does not exist": accepted(replace(_GAP, reason="msvc6.0_special")),
         "compiler that this machine has": accepted(has_compiler=True),
         "provenance of another unit": accepted(_ORDER),
+        "provenance of another function": accepted(replace(_GAP, functions=(_NAMES[0],))),
+    }
+    ordered = partial(accepted, unit="Version.cpp")
+    junk = ("aaaaaaaaaaaaaaaa",)
+    excuse = "could not be bothered"
+    faults |= {
+        "excuse with a held key as proof": ordered(replace(_ORDER, reason=excuse, evidence=junk)),
+        "order proven by a held key": ordered(replace(_ORDER, evidence=junk)),
+        "order proven by prose": ordered(replace(_ORDER, evidence=("we tried it many times and it is different",))),
+        "order proven by the name of a file alone": ordered(replace(_ORDER, evidence=("see splits.txt for this",))),
+        "excuse beside real map lines": ordered(replace(_ORDER, reason=excuse)),
+        "map lines beside a held key": ordered(replace(_ORDER, evidence=(*_ORDER.evidence, *junk))),
+        "real compiler proven by a held key": accepted(replace(_GAP, evidence=junk)),
+        "real compiler proven by prose": accepted(replace(_GAP, evidence=("it must be this one, trust me",))),
+        "real compiler proven by an empty field": accepted(replace(_GAP, evidence=("rich_header=unknown",))),
+        "real compiler proven by one digit repeated": accepted(replace(_GAP, evidence=("at 0x11111111 it differs",))),
+    }
+    faults |= {
         "bytes that are not exact": accepted(compared=second(_slice(_NAMES[1], other_code))),
         "reference to another function": accepted(
             compared=second(_slice(_NAMES[1], target="?Wrong@@YAXXZ"))
@@ -66,6 +86,16 @@ def run_object_plants() -> PlantReport:
     controls = {
         "compiler that nobody has": accepted(),
         "order of the link": accepted(_ORDER, unit="src/Version.cpp"),
+        "compiler shown by its fields": accepted(
+            replace(_GAP, evidence=("rich_header=0x5d1f0c comp.id 0x000a1fe8", "section .text at 0x401000"))
+        ),
+        "order that has a name": ordered(
+            replace(_ORDER, reason="icf_merge", evidence=("splits.txt: Version.cpp .text start:0x00401230",))
+        ),
+        "message of the linker": ordered(
+            replace(_ORDER, reason="fixed_section_order", evidence=("LNK4078: multiple .rdata sections found",))
+        ),
+        "blocker of both functions": accepted(replace(_GAP, functions=_NAMES)),
     }
     return judge_plants(faults, controls)
 
@@ -89,17 +119,23 @@ def suites(authentic: Authentic = ()) -> tuple[dict[str, Callable[[], PlantRepor
         missing.append("Mode A clean-up, MSVC 6")
     if find_mwcc():
         found["Mode C on PowerPC"] = run_ppc_plants
+        found["Mode C on PowerPC, tables and calls"] = run_ppc_code_plants
     else:
-        missing.append("Mode C on PowerPC")
+        missing += ["Mode C on PowerPC", "Mode C on PowerPC, tables and calls"]
     if compiler := find_visual_cpp():
         found["Mode C on Zword"] = partial(run_zword_plants, compiler)
+        found["Mode C on Zword, tables and calls"] = partial(run_x64_code_plants, compiler)
     else:
-        missing.append("Mode C on Zword")
+        missing += ["Mode C on Zword", "Mode C on Zword, tables and calls"]
     return found, tuple(missing)
 
 
 def run_mode_plants(authentic: Authentic = ()) -> dict[str, PlantReport]:
-    return {name: run() for name, run in suites(authentic)[0].items()}
+    """Every suite, all at the same time: most of them wait for compilers and emulators."""
+    found = suites(authentic)[0]
+    with ThreadPoolExecutor(len(found)) as pool:
+        running = {name: pool.submit(run) for name, run in found.items()}
+        return {name: one.result() for name, one in running.items()}
 
 
 def run_mode_gates(authentic: Authentic = (), as_json: bool = False) -> int:

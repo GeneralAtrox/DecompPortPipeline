@@ -11,12 +11,13 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from core.cleanroom import assert_clean_room_path
 from core.schema import PAD_NAME
 from core.worker_policy import SourcePolicy, expanded_refusal
 from modes import lint_code
+from modes.lint_facts import facts_of
 from modes.lint_flow import casts, jumps
 from modes.lint_text import Finding, blanked, comments, functions, joined, line_of, views
 
@@ -24,8 +25,17 @@ SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", "
 HEADERS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
 EVIDENCE = frozenset({"__FILE__", "RTTI", "PEF"})
 # The comments that every project with `strict_no_quirk_comments` may keep: an empty one, a switch of
-# the formatter, and an address or offset. Why a line is written as it is belongs into the ledger.
-_COMMENT = re.compile(r"//\s*(?:clang-format (?:on|off)\b.*)?|/\*\s*0x[0-9a-fA-F]+.*\*/", re.DOTALL)
+# the formatter, and addresses or offsets with nothing beside them. Why a line is written as it is
+# belongs into the ledger.
+_COMMENT = re.compile(
+    r"//\s*(?:clang-format (?:on|off)\b.*)?|/\*\s*0x[0-9a-fA-F]+(?:\s*[-,:/]?\s*0x[0-9a-fA-F]+)*\s*\*/", re.DOTALL
+)
+# What a line needs before the policy for workers can object to it alone.
+_DIRECTED = re.compile(r"pragma|_Pragma|__?declspec|__?attribute", re.IGNORECASE)
+_LIBRARY = re.compile(r"^[ \t]*#[ \t]*pragma[ \t]+comment[ \t]*\([ \t]*(?:lib|user|compiler)\b[^\n]*", re.MULTILINE)
+_INSIDE = r"\s*\((?:[^()]|\([^()]*\))*?"
+_ANY_COPY = re.compile(rf"\b(?:__?declspec|__attribute(?:__)?){_INSIDE}\b_*selectany_*\b")
+_NAKED = re.compile(rf"\b(?:__?declspec|__attribute(?:__)?){_INSIDE}\b_*naked_*\b")
 _SPLIT_UNIT = re.compile(r"^([^\s:][^:\n]*\.(?:c|cc|cpp|cxx)):", re.MULTILINE)
 _CONFIGURED = re.compile(r"[\"']([\w./+ -]+\.(?:c|cc|cpp|cxx))[\"']")
 
@@ -106,19 +116,23 @@ def _plain(path: str) -> str:
     return text.removeprefix("src/")
 
 
-def lint_source(text: str, path: str = "work.cpp", policy: LintPolicy = LintPolicy()) -> LintReport:
-    """Judge one source or header by its text."""
-    is_header = PurePosixPath(path.replace("\\", "/")).suffix.lower() in HEADERS
+def _code(text: str) -> tuple[str, str]:
     whole = joined(text)
-    code = blanked(whole)
+    return whole, blanked(whole)
+
+
+def lint_source(
+    text: str, path: str = "work.cpp", policy: LintPolicy = LintPolicy(), beside: Iterable[str] = ()
+) -> LintReport:
+    """Judge one source or header by its text. `beside` are the other texts of the same change: a
+    header may hold the name that hides what a source does."""
+    is_header = PurePosixPath(path.replace("\\", "/")).suffix.lower() in HEADERS
+    whole, code = _code(text)
+    facts = facts_of((*(_code(other)[1] for other in beside), code))
     found = list(lint_code.anti_cheat(whole, code, policy.allow_asm_opcodes))
-    # Assembler was judged above, with what the target proves; the rest is as for every worker.
-    allowed = SourcePolicy(allow_asm=bool(policy.allow_asm_opcodes), allow_tuning=policy.allow_tuning)
-    if not is_header and (why := expanded_refusal(text.encode("utf-8", "replace"), allowed)):
-        if not (found and why.startswith("inline assembler")):  # that has been said
-            found.append(Finding("policy", _line_of_policy(code, why), why))
-    if PAD_NAME in code:
-        found.append(Finding("dummy-declaration", line_of(code, code.index(PAD_NAME)), PAD_NAME))
+    found += _policy_findings(whole, code, policy, is_header, bool(found))
+    for match in re.finditer(rf"\b{PAD_NAME}\w*", code):
+        found.append(Finding("dummy-declaration", line_of(code, match.start()), PAD_NAME))
     found += lint_code.identifiers(code)
     found += lint_code.macros(whole)
     for view in views(code):
@@ -126,12 +140,36 @@ def lint_source(text: str, path: str = "work.cpp", policy: LintPolicy = LintPoli
         found += lint_code.stubs(view, defined)
         for function in defined:
             found += lint_code.numbered_locals(view, function)
-            found += casts(view, function, policy.members)
+            found += casts(view, function, policy.members, facts)
             found += jumps(view, function)
     if policy.strict_no_quirk_comments:
         found += _comment_findings(whole, policy.comments)
     order = dict.fromkeys(sorted(found, key=lambda one: (one.line, one.rule, one.text)))
     return LintReport(tuple(order))
+
+
+def _policy_findings(
+    whole: str, code: str, policy: LintPolicy, is_header: bool, has_asm: bool
+) -> Iterator[Finding]:
+    """What no worker may write, in a header as in a source: a header is read by many. Each line is
+    judged alone too, so that one old pragma does not stand for a new one."""
+    # Assembler was judged before, with what the target proves; the rest is as for every worker.
+    allowed = SourcePolicy(allow_asm=bool(policy.allow_asm_opcodes), allow_tuning=policy.allow_tuning)
+    text = _LIBRARY.sub("", whole) if is_header else whole
+    said = set()
+    for number, line in enumerate(text.split("\n"), 1):
+        if _DIRECTED.search(line) and (why := expanded_refusal(line.encode("utf-8", "replace"), allowed)):
+            if not (has_asm and why.startswith("inline assembler")):
+                said.add(why)
+                yield Finding("policy", number, why)
+    if (why := expanded_refusal(text.encode("utf-8", "replace"), allowed)) and why not in said:
+        if not (has_asm and why.startswith("inline assembler")):  # that has been said
+            yield Finding("policy", _line_of_policy(code, why), why)
+    for match in _ANY_COPY.finditer(code):
+        yield Finding("policy", line_of(code, match.start()), "a definition that any other may replace: selectany")
+    if is_header and allowed.allow_asm:
+        for match in _NAKED.finditer(code):
+            yield Finding("policy", line_of(code, match.start()), "a naked function")
 
 
 def _line_of_policy(code: str, why: str) -> int:
@@ -151,12 +189,15 @@ def _comment_findings(text: str, own: Iterable[str]) -> list[Finding]:
     return found
 
 
-def _only_added(text: str, old: str, path: str, policy: LintPolicy) -> tuple[Finding, ...]:
-    """What stood on the very same line before the wave is a note; the rest is judged as it is."""
+def _only_added(
+    text: str, old: str, path: str, policy: LintPolicy, beside: Iterable[str]
+) -> tuple[Finding, ...]:
+    """What stood on the very same line before the wave is a note; the rest is judged as it is. A
+    line that now stands there twice was only there once."""
 
     def keyed(source: str) -> list[tuple[tuple[str, str, str], Finding]]:
         lines = source.split("\n")
-        found = lint_source(source, path, policy).findings
+        found = lint_source(source, path, policy, beside).findings
         return [((one.rule, one.text, " ".join(lines[one.line - 1].split())), one) for one in found]
 
     left = Counter(key for key, _ in keyed(old))
@@ -181,7 +222,8 @@ def lint_change(
     for path, text in files.items():
         assert_clean_room_path(Path(path))
         old = (before or {}).get(path, "")
-        found = _only_added(text, old, path, policy)
+        others = [other for name, other in files.items() if name != path]
+        found = _only_added(text, old, path, policy, others)
         if PurePosixPath(path.replace("\\", "/")).suffix.lower() not in SOURCES:
             found = (Finding("invented-file", 1, f"{path}: not a source or a header"),)
         elif why := manifest.refusal(path):

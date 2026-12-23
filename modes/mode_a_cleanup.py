@@ -1,5 +1,6 @@
 """Makes a matched function read better without asking a model: small rewrites of the text, each
-kept only where every build still has the same bytes and the same relocations.
+kept only where every build still has the same bytes and the same relocations, in every function of
+the object: a change to an inline function changes those that it goes into.
 
 A rewrite is tried because it is cleaner, and it stays because the compiler says that it changes
 nothing. A function that did not match to begin with is not touched.
@@ -8,12 +9,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
+from formats import FormatError, ObjectUnit, load_object
 from matching import rewrites_flow
 from matching.cxx_source import Edit, SourceError
 from matching.cxx_types import TypedFunction
-from matching.multi_ver import CompileJob, VerdictMemo, verify_builds
+from matching.fast_verify import verify_slice
+from matching.multi_ver import CompileJob, run_compiler, verify_builds
 from modes.mode_a_lint import LintPolicy, lint_source
 
 MAX_TRIALS = 64
@@ -35,14 +39,65 @@ class CleanupResult:
     was_match: bool
 
 
-def builds_verifier(jobs: Sequence[CompileJob], memo: VerdictMemo | None = None) -> Verifier:
-    """Compiles a source for every build. One build that differs, or does not compile, is a no."""
+def _functions(unit: ObjectUnit) -> list[str]:
+    """The names of all functions that the object defines, in their order."""
+    code = {section.index for section in unit.sections if section.executable}
+    found = [one for one in unit.symbols if one.is_function and one.section_index in code]
+    return [one.name for one in sorted(found, key=lambda one: (one.section_index, one.offset, one.name))]
+
+
+def other_function(before: ObjectUnit, after: ObjectUnit) -> str | None:
+    """The first function that the two objects do not have alike, byte for byte and reference for
+    reference, or None."""
+    wanted, seen = _functions(before), _functions(after)
+    if wanted != seen:
+        return next(iter(sorted(set(wanted) ^ set(seen))), "the order of the functions")
+    for name in wanted:
+        report = verify_slice(before.slice_symbol(name), after.slice_symbol(name))
+        if not (report.verified and report.exact_bytes and report.exact_relocs):
+            return name
+    return None
+
+
+def builds_verifier(jobs: Sequence[CompileJob], before: str | None = None) -> Verifier:
+    """Compiles a source for every build. One build that differs, or does not compile, is a no.
+
+    The function itself is held against each build's target, and every function of the object against
+    the object of `before`, the source as it was. Without it, that is the first source which matches:
+    `clean_up` starts with the one that it was given."""
     if not jobs:
         raise ValueError("no build to verify a clean-up with")
+    first: dict[str, ObjectUnit] = {}
+
+    def compiled(source: str) -> dict[str, ObjectUnit] | None:
+        """The object of each build, or None unless the function matches in all of them."""
+        data = source.encode("utf-8")
+        units: dict[str, ObjectUnit] = {}
+
+        def keep(job: CompileJob, text: bytes, folder: Path) -> Path:
+            path = run_compiler(job, text, folder)
+            units[job.key(text)] = load_object(path, job.build_id)
+            return path
+
+        # Without a memo: it remembers one function's verdict, and all of them are asked for.
+        outcomes = verify_builds(data, jobs, compiler=keep)
+        if len(outcomes) != len(jobs) or not all(one.verified for one in outcomes.values()):
+            return None
+        return {build: units[one.key] for build, one in outcomes.items()}
 
     def verify(source: str) -> bool:
-        outcomes = verify_builds(source.encode("utf-8"), jobs, memo=memo)
-        return len(outcomes) == len(jobs) and all(one.verified for one in outcomes.values())
+        if not first and before is not None:
+            first.update(compiled(before) or {})
+            if not first:
+                return False
+        if (units := compiled(source)) is None:
+            return False
+        if not first:
+            first.update(units)
+        try:
+            return all(other_function(first[build], unit) is None for build, unit in units.items())
+        except FormatError:
+            return False
 
     return verify
 

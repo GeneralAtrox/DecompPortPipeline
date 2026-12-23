@@ -7,7 +7,7 @@ never a pass. What nobody set, in a register or in memory, holds what `fill` say
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
 MASK = 0xFFFFFFFF
@@ -50,12 +50,15 @@ def _rotate_mask(value: int, shift: int, first: int, last: int) -> tuple[int, in
 @dataclass(frozen=True)
 class Text:
     """A function's code. `calls` names what the `bl` at an address goes to. `places` are the
-    addresses that a linker would put into the instruction there, as an offset from r2 or r13."""
+    addresses that a linker would put into the instruction there, as an offset from r2 or r13.
+    `jumps` are the targets of the jumps through a register, as the jump tables have them; None
+    where nobody looked, and then a run may jump to any place in the function."""
 
     va: int
     words: tuple[int, ...]
     calls: Mapping[int, str]
     places: Mapping[int, int] = field(default_factory=dict)
+    jumps: Mapping[int, tuple[int, ...]] | None = None
 
     @property
     def end(self) -> int:
@@ -65,6 +68,8 @@ class Text:
         """Where the instruction may jump to within the function, and whether the next can follow."""
         word = self.words[(at - self.va) // 4]
         opcode, always = word >> 26, word >> 21 & 0x14 == 0x14
+        if self.jumps and at in self.jumps:
+            return self.jumps[at], not always
         if word & 1 and opcode in (16, 18, 19):
             return (), True
         if opcode == 18:
@@ -74,16 +79,29 @@ class Text:
         return (), not (opcode == 19 and word >> 1 & 0x3FF in (16, 528) and always)
 
 
+class _Registers(list):
+    """The registers, and in `kept` which of the caller's own still hold what the caller had there."""
+
+    def __init__(self, values: Iterable[int]) -> None:
+        super().__init__(values)
+        self.kept = set(range(14, 32))
+
+    def __setitem__(self, number: int, value: int) -> None:
+        super().__setitem__(number, value)
+        self.kept.discard(number)
+
+
 class Processor:
-    """One run. `read` and `write` are the memory; `call` takes a name and the registers, and gives
-    the result of a function that is not here."""
+    """One run. `read` and `write` are the memory, and `write` is told whether a register of the
+    caller is saved there; `call` takes a name and the registers, and gives the result of a function
+    that is not here."""
 
     def __init__(
-        self, text: Text, read: Callable[[int, int], int], write: Callable[[int, int, int], None],
+        self, text: Text, read: Callable[[int, int], int], write: Callable[[int, int, int, bool], None],
         call: Callable[[str, list[int]], int], registers: Mapping[int, int], unset: Callable[[int], int],
     ) -> None:  # fmt: skip
         self.text, self.read, self.write, self.call, self.unset = text, read, write, call, unset
-        self.r = [registers.get(number, unset(number)) for number in range(32)]
+        self.r = _Registers(registers.get(number, unset(number)) for number in range(32))
         self.cr = [unset(32 + bit) & 1 for bit in range(32)]
         self.ca, self.so = unset(64) & 1, 0
         self.spr = {_LR: RETURN, _CTR: unset(65)}
@@ -169,7 +187,12 @@ class Processor:
             return at + 4
         if word & 1:
             raise Fault("a call through a register or on a condition")
-        return at + signed(word & 0xFFFC, 16) if opcode == 16 else self.spr[_LR if code == 16 else _CTR]
+        if opcode == 16:
+            return at + signed(word & 0xFFFC, 16)
+        to = self.spr[_LR if code == 16 else _CTR] & ~3
+        if to != RETURN and self.text.jumps is not None and to not in self.text.jumps.get(at, ()):
+            raise Fault(f"the jump at {at:#x} goes to {to:#x}, which no table lists")
+        return to
 
     def _call(self, at: int) -> int:
         name = self.text.calls.get(at)
@@ -204,7 +227,7 @@ class Processor:
     def _move(self, size: int, is_store: bool, number: int, place: int) -> None:
         place &= MASK
         if is_store:
-            self.write(place, size, self.r[number] & ((1 << 8 * size) - 1))
+            self.write(place, size, self.r[number] & ((1 << 8 * size) - 1), number in self.r.kept)
         else:
             value = self.read(place, abs(size))
             self.r[number] = signed(value, -8 * size) & MASK if size < 0 else value

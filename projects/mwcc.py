@@ -81,11 +81,12 @@ def headers_stamp(folders: Mapping[str, Path]) -> str:
 
 @dataclass(frozen=True)
 class Compiled:
-    """`unit` is None if it did not compile, for the reason in `error`."""
+    """`unit` is None if it did not compile, for the reason in `error`. `data` is the object file."""
 
     unit: ObjectUnit | None
     seconds: float
     error: str = ""
+    data: bytes = field(default=b"", repr=False)
 
 
 @dataclass
@@ -115,7 +116,8 @@ class SourceCompiler:
         started = time.perf_counter()
         with short_temp_dir(f"gc:{source}:{hashlib.sha256(text).hexdigest()}") as folder:
             try:
-                unit, error = load_object(run_compiler(self.compilers[source], text, folder)), ""
+                path = run_compiler(self.compilers[source], text, folder)
+                unit, error, data = load_object(path), "", path.read_bytes()
             except (CompileError, FormatError) as problem:
-                unit, error = None, str(problem)
-        return Compiled(unit, time.perf_counter() - started, error)
+                unit, error, data = None, str(problem), b""
+        return Compiled(unit, time.perf_counter() - started, error, data)

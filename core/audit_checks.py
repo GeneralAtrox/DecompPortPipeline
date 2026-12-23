@@ -23,7 +23,7 @@ from core.codec import SchemaError, load_json_file
 from core.header_snapshot import MANIFEST, snapshot_root
 from core.orch_types import LedgerEntry
 from core.schema import ProvenanceRecord
-from core.verdict_memo import PASS, VerdictMemo
+from core.verdict_memo import PASS, VerdictMemo, builds_of
 from core.workspace_facts import MODES, PROJECT_FILE, WorkspaceFacts, rows, table
 from symbols.graph import SymbolGraph, is_placeholder
 
@@ -89,7 +89,7 @@ def check_binaries(audit: Audit) -> None:
                 continue
             audit.checked["binaries"] += 1
             if spec.sha1 is None:
-                audit.warn("no-sha1", where, "the project gives no sha1 for it")
+                audit.error("no-sha1", where, "the project gives no sha1, so nothing says that it is the original")
             elif sha1.hexdigest() != spec.sha1:
                 audit.error("binary-sha1", where, f"is {sha1.hexdigest()}, not {spec.sha1}")
             known = ingested.get((build.id, spec.name))
@@ -139,6 +139,11 @@ def _check_verdicts(audit: Audit, name: str, entry: LedgerEntry, memo: VerdictMe
         audit.error("match-incomplete", name, "a match needs a ratio of 1 and a closed build")
     if not entry.verdict_keys:
         audit.error("verdict-missing", name, "the match names no verdict")
+    closed, proven = sorted(entry.closed_builds), sorted(entry.verdict_keys)
+    if closed != proven:  # a build that is named twice differs too
+        audit.error("verdict-builds", name, f"it closes {closed}, and has verdicts for {proven}")
+    if unknown := sorted({*closed, *proven} - audit.facts.build_names):
+        audit.error("verdict-builds", name, f"the project has no build {', '.join(unknown)}")
     for build, key in entry.verdict_keys.items():
         try:
             found = memo.lookup(key)
@@ -150,6 +155,9 @@ def _check_verdicts(audit: Audit, name: str, entry: LedgerEntry, memo: VerdictMe
             audit.error("verdict-missing", name, f"{build}: no PASS is remembered; run the wave again")
         elif found.get("symbol_id") != name:
             audit.error("verdict-missing", name, f"{build}: its PASS is of {found.get('symbol_id')}")
+        elif build not in (builds := builds_of(found)):
+            shown = ", ".join(sorted(builds)) or "no build"
+            audit.error("verdict-builds", name, f"{build}: its PASS is of {shown}")
 
 
 def check_memo(audit: Audit) -> None:
@@ -202,7 +210,8 @@ def placeholders_in(source: bytes) -> list[str]:
 
 
 def check_modes(audit: Audit) -> None:
-    """Count the ledger by mode. Mode A has no placeholder and Mode B says what blocks it."""
+    """Count the ledger by mode. Mode B says what blocks it, and only a blocker that is proven for
+    the very function may leave a made-up name in its source. That is still a finding."""
     audit.modes = {mode: {"functions": 0, "matched": 0} for mode in MODES}
     for name, entry in audit.facts.ledger.functions.items():
         placed = audit.facts.placement(name, entry)
@@ -212,14 +221,15 @@ def check_modes(audit: Audit) -> None:
             unit = f"unit {placed.unit}" if placed.unit else "its unit, which no packet shows"
             detail = f"neither the ledger nor ingest.json, for {unit}, says what blocks it"
             audit.error("mode-b-ungrounded", name, detail)
-        report = audit.error if placed.mode == "mode_a" else audit.warn
+        excused = not entry.is_match or audit.facts.is_proven_mode_b(name, entry)
+        report = audit.warn if placed.mode != "mode_a" and excused else audit.error
         if is_placeholder(name):
             report("placeholder", name, f"a {placed.mode} function has no real name")
         if found := placeholders_in(audit.sources.get(name, b"")):
             shown = ", ".join(found[:5]) + (", ..." if len(found) > 5 else "")
             report("placeholder", name, f"its {placed.mode} source has {shown}")
     for unit, record in audit.facts.mode_b.items():
-        if problem := record.problem:
+        for problem in audit.facts.record_problems(unit, record):
             audit.error("mode-b-ungrounded", f"unit {unit}", problem)
     for where, verdict in _capped(audit.facts):
         if not str(verdict.get("compiler_gap_reason") or "").strip():

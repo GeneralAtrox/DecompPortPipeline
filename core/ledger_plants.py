@@ -12,6 +12,7 @@ from core.header_requests import list_requests
 from core.live_header_plants import live_header_plants, retry_plants
 from core.sandbox import CheckResult, SessionLimits, WorkerTurn
 from core.sandbox_plants import run_session
+from core.verdict_memo import VerdictMemo, builds_of
 from core.wave_fixture import WaveResult, run_wave, small_spec, writes
 from core.wave_plants import NEAR, WANTED, object_plants, seal_plants, source_plants
 from matching.doctor_fixtures import NEAR_MISSES, window_probe
@@ -87,6 +88,32 @@ def ledger_plants(folder: Path) -> tuple[Checks, Checks]:
     return faults, controls
 
 
+def shared_plants(folder: Path) -> tuple[Checks, Checks]:
+    """V1 and V2 are the same program, so one key stands for the function in both."""
+    spec = small_spec(folder, WANTED, WANTED)
+    (first,) = spec.builds
+    job = dataclasses.replace(first.job, target=dataclasses.replace(first.job.target, build_id="V2"))
+    second = dataclasses.replace(first, job=job, program=dataclasses.replace(first.program, key="V2"))
+    both = dataclasses.replace(spec, builds=(first, second))
+
+    def known(result: WaveResult) -> frozenset[str]:
+        """The builds that the memo has for the ledger's keys."""
+        memo = VerdictMemo(folder / "state" / "verdicts")
+        found = [builds_of(memo.lookup(key)) for key in set(result.kept.verdict_keys.values())]
+        return frozenset().union(*found)
+
+    alone = run_wave(folder, spec)
+    then = run_wave(folder, both)
+    again = run_wave(folder, both)
+    faults = {"a build is closed by the PASS of another": known(then) != {"V1", "V2"}}
+    controls = {
+        "the first build matched": alone.entry.is_match and known(alone) >= {"V1"},
+        "both have one key": then.kept.verdict_keys.keys() == {"V1", "V2"} and then.passes == 1,
+        "nothing is compiled once both are known": again.entry.is_match and _is_free(again),
+    }
+    return faults, controls
+
+
 def gap_plants(folder: Path) -> tuple[Checks, Checks]:
     spec = small_spec(folder / "gap", WANTED, WANTED, missing_builds=("V2",))
     gap = run_wave(folder / "gap", spec, writes(WANTED))
@@ -159,7 +186,7 @@ def limit_plants(folder: Path) -> tuple[Checks, Checks]:
 
 GROUPS = {
     "source": source_plants, "seal": seal_plants, "object": object_plants,
-    "ledger": ledger_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
+    "ledger": ledger_plants, "shared": shared_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
     "includes": include_plants, "defined": definition_plants, "forms": form_plants,
     "headers": live_header_plants, "retry": retry_plants,
 }  # fmt: skip
