@@ -9,11 +9,14 @@ by somebody.
 Compilers don't agree on how to count lines that a `\\` joins. `/E` of MSVC 6 leaves out those of a
 statement, but not those of a `#define`, of a string or of a file with carriage returns, and `/c`
 counts them all. GC 1.2.5 leaves out those of a `//`. So where there are any, the preprocessor whose
-text is compared is asked: it puts a number for every `__LINE__`.
+text is compared is asked: it puts a number for every `__LINE__`. The source that it reads is a
+worker's, so an answer only counts behind a name that nobody could know, outside of every literal,
+and once.
 """
 from __future__ import annotations
 
 import re
+import secrets
 from collections.abc import Callable, Iterable, Iterator
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -22,6 +25,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from core.header_opened import PREPROCESS, preprocessed
+from matching.multi_ver import CompileError
 
 _SPLICE = rb"(?:\\|\?\?/)\r?\n"
 _LINE_COMMENT = rb"//(?:%b|[^\n])*" % _SPLICE
@@ -39,8 +43,8 @@ _IDLE = re.compile(b"|".join((_SPLICE, _LINE_COMMENT, _COMMENT, rb"[\0-\x20]+"))
 _JOINED = re.compile(_SPLICE)
 _KIND = re.compile(rb"(?:#|%:|\?\?=) ?(\w*)")
 _GROUPS = frozenset((b"if", b"ifdef", b"ifndef", b"elif", b"else", b"endif"))
-_PROBE = b" dp_line_%d_ __LINE__ "
-_ANSWER = re.compile(rb"\bdp_line_(\d+)_\s+(\d+)\b")
+_PROBE = b" dp_line_%b_%d_ __LINE__ "  # with a word that is another one each time
+_ANSWER = rb"%b|\bdp_line_%%b_(\d+)_\s+(\d+)\b" % _QUOTED  # a literal is none
 _KEPT = 64  # answers of compilers, only in memory
 Numbers = dict[int, int]  # of tokens, by their index
 
@@ -54,13 +58,14 @@ class _Text(NamedTuple):
     lines: tuple[int, ...]
     is_free: tuple[bool, ...]
     is_group: tuple[bool, ...]  # an `#if` or what belongs to one
+    branches: tuple[int, ...]  # of an `#if`, which are read or skipped as a whole; 0 is in none
     is_joined: bool  # outside of a `#define`
 
 
 @lru_cache(maxsize=32)
 def _read(text: bytes) -> _Text:
-    rows: list[tuple[bytes, int, int, bool, bool]] = []
-    at = depth = 0
+    rows: list[tuple[bytes, int, int, bool, bool, int]] = []
+    at = depth = nested = branch = 0
     line, starts_line, is_joined = 1, True, False
     while found := _TOKEN.match(text, at):
         place, whole, kind = at, found[0], found.lastgroup
@@ -68,12 +73,16 @@ def _read(text: bytes) -> _Text:
             whole = _DIRECTIVE.match(text, at)[0]
             key = _IDLE.sub(b" ", whole).strip()
             word = _KIND.match(key)[1]
-            rows.append((key, place, line, False, word in _GROUPS))
+            nested = max(0, nested + word.startswith(b"if") - (word == b"endif"))
+            branch += word in _GROUPS
+            rows.append((key, place, line, False, word in _GROUPS, branch if nested else 0))
             is_joined |= word != b"define" and bool(_JOINED.search(whole))
         elif kind in ("sharp", "word"):
             if whole in b"{}":  # what an `#if` leaves open ends here at the latest
                 depth = 0
-            rows.append((_JOINED.sub(b"", whole), place, line, not depth and whole != b"(", False))
+            is_free = not depth and whole != b"("
+            key = _JOINED.sub(b"", whole)
+            rows.append((key, place, line, is_free, False, branch if nested else 0))
             depth = max(0, depth + (whole == b"(") - (whole == b")"))
             starts_line = False
         if kind != "blank":
@@ -82,7 +91,7 @@ def _read(text: bytes) -> _Text:
             starts_line |= b"\n" in whole
         line += whole.count(b"\n")
         at = place + len(whole)
-    columns = map(tuple, zip(*rows)) if rows else ((),) * 5
+    columns = map(tuple, zip(*rows)) if rows else ((),) * 6
     return _Text(*columns, is_joined)
 
 
@@ -171,21 +180,37 @@ def _aligned(
 _asked: dict[tuple[str, tuple[int, ...]], Numbers] = {}
 
 
+def _answers(written: bytes, word: bytes, read: _Text, wanted: tuple[int, ...]) -> Numbers | None:
+    """The numbers in what the compiler wrote, or None if they can't be trusted: one that is there
+    twice or out of order, or is missing where no `#if` can have skipped it."""
+    written = written.replace(b"\r\r\n", b"\r\n")  # MSVC's behind a `\\` that it keeps
+    hits = [hit for hit in re.finditer(_ANSWER % word, written, re.DOTALL) if hit[1]]
+    numbers = {int(hit[1]): int(hit[2]) for hit in hits}
+    if [int(hit[1]) for hit in hits] != [at for at in wanted if at in numbers]:
+        return None
+    seen = {0, *(read.branches[at] for at in numbers)}
+    is_whole = seen.isdisjoint(read.branches[at] for at in wanted if at not in numbers)
+    return numbers if is_whole else None
+
+
 def _told(job, folder: Path, text: bytes, read: _Text, wanted: Iterable[int]) -> Numbers:
     """The numbers that the job's compiler gives the lines of some tokens. Those that it skips have
-    none, and none has one if it can't read the text, which the compile then says too."""
+    none. `CompileError` if it does not tell them, or something else may have."""
     wanted = tuple(wanted)
     key = job.key(text), wanted
     if (numbers := _asked.get(key)) is None:
+        word = secrets.token_hex(16).encode()
         kept, last = [], 0
         for at in wanted:
-            kept += [text[last : read.places[at]], _PROBE % at]
+            kept += [text[last : read.places[at]], _PROBE % (word, at)]
             last = read.places[at]
         for sealed in job.sealed_files:
             sealed.write(folder)
         option = PREPROCESS[Path(job.toolchain.command[-1]).name.lower()]
-        written, _ = preprocessed(job, b"".join(kept) + text[last:], folder, option)
-        numbers = {int(found[1]): int(found[2]) for found in _ANSWER.finditer(written)}
+        written, error = preprocessed(job, b"".join(kept) + text[last:], folder, option)
+        numbers = _answers(written, word, read, wanted)
+        if numbers is None:
+            raise CompileError(f"the numbers of its lines can't be told: {error or 'macros hide them'}")
         while len(_asked) >= _KEPT:
             _asked.pop(next(iter(_asked), None), None)
         _asked[key] = numbers

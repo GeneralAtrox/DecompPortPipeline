@@ -129,7 +129,8 @@ def _is_local(one: Definition, code: str) -> bool:
         scope is None or re.search(rf"\b(?:struct|class|union)\s+{scope}\b", code)
         for scope in scopes
     )
-    heads = re.findall(rf"[^;{{}}]*\b{re.escape(name or '')}\s*\([^;{{}}]*\{{", code)
+    spelled = re.sub(r"^operator(?=\W)", r"operator\\s*", re.escape(_shown((name,))))
+    heads = re.findall(rf"[^;{{}}]*\b{spelled}\s*\([^;{{}}]*\{{", code)
     return not is_in_class and bool(heads) and all(re.search(r"\bstatic\b", h) for h in heads)
 
 

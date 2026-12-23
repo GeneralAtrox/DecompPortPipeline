@@ -35,6 +35,10 @@ _PLACED = re.compile(
     r"\b_*(?:allocate|code_seg|section|alias|ifunc|constructor|destructor)_*\b"
 )
 _LINE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*(?:line\b|\d)", re.MULTILINE)
+# `unit_lines` asks the compiler for its numbers by `__LINE__`, which these take without a word.
+_PLACE_MACRO = re.compile(
+    rf"^{_BLANK}*{_SHARP}{_BLANK}*(?:define|undef)\b{_BLANK}*(__(?:LINE|FILE)__)\b", re.MULTILINE
+)
 _DIRECTIVE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*(include|define)\b([^\n]*)", re.MULTILINE)
 # What stands in the folder of a compile and is not sealed: the source itself, and what is written.
 _OF_THE_COMPILE = frozenset("work.cpp work.obj compiler.log opened.i opened.log".split())
@@ -100,6 +104,8 @@ def policy_refusal(data: bytes, policy: SourcePolicy = STRICT) -> str | None:
     for code in code_readings(data):
         if _LINE.search(code):
             return "a `#line`, which hides where text comes from"
+        if found := _PLACE_MACRO.search(code):
+            return f"another meaning of `{found[1]}`, which hides where text comes from"
         changed = None
         for directive in _DIRECTIVE.finditer(code):
             if directive[1] == "include" and changed:

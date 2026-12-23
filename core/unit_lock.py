@@ -19,7 +19,7 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from core.c_phases import _BLANK, _SHARP, code_readings, shifted
-from core.definition_scan import _DIRECTIVE, _functions, _read, _variables, HEADER, OWN
+from core.definition_scan import _DIRECTIVE, _functions, _is_body, _read, _variables, HEADER, OWN
 from core.definition_scan import definitions
 from core.source_definitions import has_name, is_same
 from core.symbol_scopes import Path, SymbolName, symbol_names
@@ -126,7 +126,7 @@ def _new_functions(
 ) -> Iterator[tuple[Body, int, int]]:
     """The functions that the text did not have before, but for the target."""
     for body, start, end in bodies(code):
-        is_function = "=" not in blanked(body.text.partition("{")[0])
+        is_function = _is_body(blanked(body.text.partition("{")[0]), 0)
         if is_function and body not in known and not _is_target(body, target):
             yield body, start, end
 
@@ -206,7 +206,7 @@ def _declared(parts: Parts, has_headers: bool) -> tuple[frozenset[Path], frozens
             tokens, _ = _read(head.rstrip(";"))
             if "typedef" in tokens or "extern" in tokens:
                 continue
-            is_function = bool(brace) and "=" not in tokens
+            is_function = bool(brace) and _is_body(head, 0)
             names = _functions(tokens) if is_function else _variables(tokens)
             (functions if is_function else variables).update((*scopes, *path) for path in names)
     return frozenset(functions), frozenset(variables)
