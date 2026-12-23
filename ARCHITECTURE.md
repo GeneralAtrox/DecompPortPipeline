@@ -1,0 +1,242 @@
+# ARCHITECTURE.md — DecompilePipeline System Specification
+
+> **Authoritative Architecture Contract for Implementation & Review**
+> Companion documents: [AGENTS.md](AGENTS.md) (Corpus, Clean-Room & Binary Safety Rules) and [PHASE_GATES.md](PHASE_GATES.md) (Phase 0–5 Reviewer Checkpoints & `--plant` Proof Requirements).
+
+---
+
+## 1. Mission & Performance Targets
+
+`DecompilePipeline` (`dp.py`) is a standalone, zero-game-data, universal decompilation system modeled on the operational discipline of `C:\Projects\Phangrade\Tools\PortPipeline` and the multi-version byte-matching mechanics of `GeneralAtrox/DecompPortPipeline` and `scarface_decomp/portal`.
+
+It must handle **any binary format, CPU architecture, and period compiler** while meeting the **`bw1-decomp` accuracy standard** at **near-static-recompilation velocity**:
+
+1. **Whole-Project Onboarding in `2–8 Minutes` (`0` LLM tokens):**
+   - Unpack multi-build/multi-patch executables, libraries, overlays, and alternate-platform builds.
+   - Fingerprint per-TU compilers & flags up front (catching missing-compiler blockers before spending tokens).
+   - Recover and unify function/type/global names across **5 deterministic symbol streams** (`PDB`/`pdb2`/`DWARF`/`STABS`/`MDEBUG`/`SYM`/`MAP`, `/RTC_framedesc` + RTTI + vtables + asserts, static SDK `.lib`/`.a` sweeps in `< 25 s`, cross-build/cross-OS alignment such as Win32 PE ↔ PowerPC Mac PEF or `-O0` debug builds, and `Laptop2`'s 242-build symbol library under blind-callee proof gates).
+   - Freeze wave-immutable `.pch` + projected `~10 KB` lean headers with `static_assert` layout proofs.
+2. **Per-Function Matching in `1–3 Minutes` (`< 50 ms` inner-loop slice verifier):**
+   - Eliminate `10–40 min` whole-binary `dtk` re-splits from the inner loop via direct in-memory object slicing + recursive relocation graph verification (`matching/fast_verify.py`).
+   - Eliminate `12–19 min/version` mid-wave PCH invalidations by routing struct/header discoveries into queued `HeaderChangeRequest` batch waves gated by a `~10 s` canary compile.
+   - Solve deterministic compiler quirks (`c2.dll` 64-declaration symbol-numbering tie-breaks, x87 cumulative-IL operand order, register swaps, store barriers, MWCC `cror`/`fmadds`/const-pool slabs) in **`5–45 s` for `0` LLM tokens** via **Diff Doctor + Batch `compile_many` AST Permuter + Tie-Break Solver**.
+3. **Graduated Completion Modes (`Mode A` / `Mode B` / `Mode C`):**
+   - **Mode A (Default — `bw1-decomp` bar):** 100% linked multi-version byte-match (`build.sha1` across all target patches/builds), 0 placeholders (`fn_`/`sub_`/`field_0x`/`param_N`), shared-COMDAT & `.bss` parity, clean lint.
+   - **Mode B (Object-Exact Holdout):** 100% per-function instruction bytes + verified symbolic relocation graph when a single TU is blocked strictly by whole-TU link order (`LHVersion` cl 7.0) or an unacquired minor compiler patch (`LHDLL` MSVC 6 RTM/SP3).
+   - **Mode C (Behavioral & Structural Oracle):** `PortPipeline` 96-vector (`48 dev + 48 hidden`) Zword/Ghidra p-code equivalence + `>= 90%` block coverage + seeded mutant-kill gate + junk-RAM check for `-O3 -flto` or lost-compiler targets.
+
+---
+
+## 2. Hard Invariants (Enforced by CI & Reviewer Gates)
+
+1. **Zero Game Data in `D:\DecompilePipeline`:** No game binaries, retail `.pdb`/`.map` dumps, or game-specific headers live in this repo. Each game is an external workspace directory containing `project.json` and `LOCATIONS.md`.
+2. **`<= 400` Lines Per Source File (`python dp.py sizes`):** Every `.py` file in `D:\DecompilePipeline` must be `<= 400` lines. Split responsibilities cleanly rather than growing monoliths.
+3. **Static-Only Binary Safety:** **Never execute** any target or reference `.exe`, `.dll`, `.xbe`, `.xex`, or `.elf` binary. Only vetted toolchain binaries configured in `config.local.json` (`cl.exe`, `mwcceppc.exe`, `lld-link.exe`, `dtk.exe`, `zword.exe`, `wibo`, `ghidra`) may be executed, always with `subprocess.run([...], shell=False)`.
+4. **Strict Clean-Room Isolation:** Repositories with `CLEANROOM.md` (`ac-decomp`, `melee`, `pikmin`, `pikmin2`, `pso-decomp`, `tp`) are **forbidden** as symbol, type, header, prompt, or starter inputs. If ever used for post-hoc accuracy scoring, the scorer runs offline outside `dp.py` and writes nothing back.
+5. **Short Deterministic Temp Roots (`C:\tmp\dp-<8hex>`):** Never use `tempfile.gettempdir()` (`C:\Users\...\AppData\Local\Temp\...`) for compiler runs. Embedded source/temp path lengths alter MSVC 6 RTTI (`??_R0`..`??_R4`) COMDAT ordering and COFF debug records.
+6. **Content-Addressed Stamps Only:** Cache keys (`core/stamp.py`, `core/verdict_memo.py`) hash **content** (compiler binary SHA-256, SDK header tree hash, frozen lean-PCH hash, exact flags, source bytes, target slice bytes + relocations) — never file mtimes or install directory paths. `FAIL` verdicts are never cached across tool/rule updates.
+7. **Planted-Fault Proof (`--plant`):** Every verifier, relocation comparator, SDK `.lib` matcher, cross-build aligner, and behavioral oracle must expose a `--plant` self-test mode that injects known wrong answers and proves `100%` rejection.
+
+---
+
+## 3. Repository & Module Layout (`<= 400` Lines Each)
+
+```text
+D:\DecompilePipeline\
+├── AGENTS.md                     # Reference data & clean-room rules
+├── ARCHITECTURE.md               # This specification
+├── PHASE_GATES.md                # Phase 0-5 implementation & review gates
+├── README.md                     # Operator quickstart
+├── requirements.txt              # Checked by tests/test_sizes_and_reqs.py
+├── config.json                   # Default model, token, attempt, worker & RAM-brake settings
+├── config.local.json             # Git-ignored local paths (zword, ghidra, llvm, compilers, short_tmp)
+├── machines.local.json           # Distributed hosts (local, Laptop2, MAGNUS)
+├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve
+│
+├── core/
+│   ├── schema.py                 # Typed dataclasses & JSON validators for all workspace/state schemas
+│   ├── stamp.py                  # Scoped content hashes (compiler, SDK, PCH, Zword, Ghidra identity)
+│   ├── filelock.py               # Cross-process msvcrt/fcntl atomic RMW locks + 5s Windows Errno-13 backoff
+│   ├── verdict_memo.py           # Content-addressed PASS memoization & compact ledger writer
+│   ├── header_snapshot.py        # Wave-immutable header tree & precompiled .pch snapshot builder
+│   ├── lean_select.py            # Per-unit transitive struct/enum/decl slicer (~8-15 KB output)
+│   ├── lean_proof.py             # Compile-time static_assert(sizeof/offsetof) equivalence generator
+│   ├── header_requests.py        # Out-of-band HeaderChangeRequest queue + 10s canary batch applier
+│   ├── sandbox.py                # Read-only SHA-256-guarded worker sandbox (TAMPER detection, output caps)
+│   ├── broker.py                 # Deadlock-free warm Ghidra JVM slot server + Zword 0.2.3 CLI/MCP pool
+│   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
+│
+├── formats/
+│   ├── base.py                   # BinaryImage, SectionSlice, RelocSite, ObjectUnit protocols
+│   ├── pe_coff.py                # PE32/PE32+, DLLs, COFF .obj/.lib, COMDATs, associative .rdata$r/.xdata
+│   ├── xbox_xbe_xex.py           # Original Xbox .xbe & Xbox 360 .xex / Xenon PE
+│   ├── elf.py                    # 32/64-bit LE/BE ELF, .o/.a, PS2 EE, PS3 PPU/SPU, PSP PRX, Linux, Android
+│   ├── nintendo.py               # GC/Wii .dol/.rel/.rso/.sel, Wii U .rpx, 3DS .axf/.cro, Switch .nro/.nso
+│   ├── apple.py                  # Classic PowerPC Mac PEF (loader/traceback symbols) & thin/fat Mach-O
+│   └── legacy.py                 # PS1 PsyQ .cpe/.exe, DOS MZ/LE/NE, Dreamcast/Saturn flat/ABS images
+│
+├── arch/
+│   ├── base.py                   # ArchAdapter protocol: disasm, mask_relocs, frame_info, normalize_insns
+│   ├── x86.py                    # x86-16/32/64, x87 FPU stack tracking, cdecl/stdcall/thiscall/fastcall
+│   ├── ppc.py                    # Gekko/Broadway, Xenon VMX128, Cell PPU, Mac PPC PEF (TOC/r2/r13 SDA)
+│   ├── mips.py                   # VR4300, R3000A, R5900 EE MMI/VU0, Allegrex (HI16/LO16/GP/delay slots)
+│   ├── arm.py                    # ARM7/9/v6K/v7 (ARM+Thumb interwork) & AArch64 (ADRP/ADD pairs)
+│   └── superh_m68k.py            # SH-2, SH-4 (mova/literal pools/FPSCR), 680x0, Cell SPU
+│
+├── compilers/
+│   ├── registry.py               # Toolchain resolver (native, wibo/wine, remote host, decomp.me fallback)
+│   ├── fingerprint.py            # Per-TU prologue/epilogue/stack-pop/CRT/codegen compiler classifier
+│   ├── msvc6.py                  # MSVC 4.2-6.5 + c2.dll IL/inliner/scheduler/64-decl tie-break probes
+│   ├── msvc_modern.py            # MSVC 7.0/7.1 -> VS2026, Xbox XDK, Xenon XDK, Intel C++ 5.0.1
+│   ├── mwcc.py                   # Metrowerks CodeWarrior (GC/Wii/NDS/PS2/Mac PEF) + pragma/pool probes
+│   ├── gnu_llvm.py               # PsyQ, IDO, EE-GCC, SNC, ARMCC/RVCT, GCC 2.95-15, Clang/Orbis/NX
+│   └── watcom_borland.py         # Watcom C/C++, Borland C++, Delphi
+│
+├── symbols/
+│   ├── graph.py                  # SymbolGraph: multi-build merging, confidence scoring, provenance, 0-placeholder check
+│   ├── debug_readers.py          # MSF7 PDB/XDB, MSVC6 pdb2 (NB10), DWARF 2-5, STABS, MDEBUG, PsyQ SYM, MAP
+│   ├── rtc_rtti_asserts.py       # MSVC _RTC_framedesc locals, MSVC/Itanium/MWCC RTTI & vtables, __FILE__ macros
+│   ├── sdk_matcher.py            # Relocation-masked static .lib/.a matcher (neighbor & range guards)
+│   ├── cross_build.py            # Same-game patch & cross-OS aligner (strings -> RTTI/vtables -> consts -> call graph)
+│   └── cross_game.py             # Laptop2 242-build library matcher (blind callee >=50 pairs, >=90%, MIN_OWN=50)
+│
+├── matching/
+│   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
+│   ├── multi_ver.py              # Parallel multi-build compile_many runner & twin auto-porter
+│   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
+│   ├── dossier.py                # Compact <12 KB unit/function packet builder for workers & reviewers
+│   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
+│   ├── permuter.py               # Batch compile_many AST permuter + r_self_this / r_store_via_ref steerer
+│   └── tiebreak_solver.py        # Multi-version constraint solver (MSVC6 64-decl window, COMDAT/.bss order)
+│
+├── modes/
+│   ├── mode_a_linked.py          # Amortized wave link gate (dtk/splat + linker + all-version build.sha1 + lint)
+│   ├── mode_b_object.py          # Object-level byte+relocation proof + explicit link-blocker provenance
+│   └── mode_c_oracle.py          # 96-vector behavioral judge (48 dev + 48 hidden) + block cov + mutation kills
+│
+├── projects/
+│   ├── bw1_adapter.py            # 5-version Win32 + 4-version Mac PEF adapter for openblack/bw1-decomp
+│   ├── generic_dtk.py            # decomp-toolkit + objdiff + ninja adapter (GameCube/Wii/Win32/Xbox)
+│   └── generic_splat.py          # splat + asm-differ adapter (N64/PS1/PS2/PSP/GBA/NDS)
+│
+└── tests/
+    ├── test_sizes_and_reqs.py
+    ├── test_fast_verify_plants.py
+    ├── test_symbol_gates_plants.py
+    ├── test_header_snapshot.py
+    ├── test_doctor_permuter.py
+    └── test_dual_proving_ground.py
+```
+
+---
+
+## 4. Core Workspace & State Schemas (`core/schema.py`)
+
+Every target game lives in an external `<workspace>/` folder with `LOCATIONS.md` and `project.json`:
+
+### 4.1 `project.json`
+```json
+{
+  "schema": "decompile-pipeline-project/1",
+  "name": "bw1-decomp",
+  "adapter": "bw1_adapter",
+  "default_mode": "mode_a",
+  "primary_build": "BW1W120",
+  "builds": [
+    {
+      "id": "BW1W120",
+      "role": "target",
+      "format": "pe_coff",
+      "arch": "x86_32",
+      "binaries": [{"name": "runblack.exe", "path": "orig/BW1W120/runblack.decrypted.exe", "sha1": "bccccbd3a08fe9a5d6cf59cd114e916401abfb51"}],
+      "default_compiler": "msvc6.5_sp5",
+      "unit_compiler_overrides": {"LH3DP3": "icc5.0.1", "LHLogR": "msvc7.0"},
+      "base_cflags": ["/nologo", "/W0", "/O2", "/Og", "/Ob1", "/MT", "/GR", "/G6", "/DNDEBUG=1", "/Zi"],
+      "pch": {"header": "src/core/BlackPCH.h", "pch_name": "BlackPCH.pch"}
+    },
+    {
+      "id": "BW1M119",
+      "role": "reference",
+      "format": "apple_pef",
+      "arch": "ppc_32_be",
+      "binaries": [{"name": "Black & White", "path": "orig/BW1M119/Black & White"}],
+      "symbols_hint": "config/BW1M119/symbols.txt"
+    }
+  ],
+  "sdk_libraries": ["orig/libs/msvc6.5", "orig/libs/amaths-2.0", "orig/directx7.0/lib"],
+  "symbol_priors": ["laptop2:lionhead/[MAC] Black & White [2001-12-22]", "laptop2:dark_engine/Thief 2 [v1.18] [2000-03-27]"]
+}
+```
+
+### 4.2 `SliceRecord` & `FastVerifyResult`
+- `SliceRecord`: `{build_id, binary_id, symbol_id, va, size, section, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64}], frame_bytes, saved_regs, compiler_fingerprint}`
+- `FastVerifyResult`: `{build_id, symbol_id, exact_bytes: bool, exact_relocs: bool, verified: bool, match_ratio: float, compiled_size: int, target_size: int, frame_delta: int, saved_reg_diff: [str], reloc_mismatches: [str], diff_shapes: [str], elapsed_ms: float}`
+
+### 4.3 `HeaderChangeRequest`
+```json
+{
+  "request_id": "hcr_0042",
+  "unit": "WorshipSite",
+  "function": "?SaveObject@WorshipSite@@UAEIAAULHOSFile@@PBULHPoint@@@Z",
+  "kind": "add_struct_field | fix_vtable_slot | decl_count_window",
+  "target_type": "WorshipSite",
+  "byte_offset": "0x114",
+  "proposed_c_decl": "uint32_t field_0x114_worship_flags;",
+  "evidence": [{"build_id": "BW1W120", "va": "0x0077A140", "insn": "mov eax, [esi+114h]"}, {"build_id": "BW1M119", "va": "0x10248810", "mac_sym": "WorshipSite::GetWorshipFlags(void)"}]
+}
+```
+
+---
+
+## 5. Stage-by-Stage Execution Contracts
+
+### Stage 1: Resumable Onboarding & Per-TU Compiler Fingerprinting (`dp.py onboard --until ingest`)
+- Writes `.work/onboard/ingest.json`.
+- Extracts all `target` and `reference` binaries in `project.json`.
+- Runs `compilers/fingerprint.py` across every discovered function/TU:
+  - Classifies exact compiler family + patch level (e.g., MSVC 6.0 RTM/SP3 variadic cdecl stack-pop merging vs SP4/SP5 `add esp, N`, MSVC 7.0 SEH cookies/prologues, ICC 5.0.1 scheduling idioms, MWCC 1.2.5 vs 2.4.7 epilogue helpers `_savegpr_*`/`__save_gpr`, PsyQ vs EE-GCC vs SNC).
+  - Any TU whose detected compiler binary is absent from `compilers/registry.py` is immediately tagged `mode_cap: "mode_b"` with `compiler_gap_reason`, preventing wasted Mode-A link attempts.
+
+### Stage 2: 5-Stream Symbol & Type Unification (`dp.py onboard --until symbols`)
+- Writes `.work/onboard/symbols.json` + `state/symbol_graph.sqlite` (or compact atomic JSONL) + `provenance.json`.
+- Executes in strict precedence:
+  1. **Exact Binary Debug Info** (`PDB`/`XDB`, `pdb2` NB10, `DWARF 2–5`, `STABS`, `MDEBUG`, `PsyQ SYM`, `PEF` traceback, `.map`/`.smap`/`.BINMAP`).
+  2. **Embedded Metadata** (`_RTC_framedesc` local variable tables, RTTI class hierarchies + vtables, `__FILE__`/assert macros).
+  3. **SDK & Middleware Static `.lib`/`.a` Sweeper** (`sdk_matcher.py`: masked code hash + >=16 unmasked non-padding bytes + unique symbol check + section range affinity + adjacent-object neighbor check).
+  4. **Same-Game Multi-Patch & Cross-Platform Aligner** (`cross_build.py`: anchors across patches `BW1W100..CI` and across OS/ISA builds `BW1W120 <-> BW1M119` or `SkiesOfArcadia DC <-> GC` via string xrefs, vtable slot index, float/magic constants, and call-graph isomorphism).
+  5. **Cross-Game `Laptop2` Symbol Library Transplant** (`cross_game.py`: gated strictly by `>= 50` blind callee pairs, `>= 90%` callee agreement, `>= 50%` margin over rotated control, `MIN_OWN = 50`, and ambiguity refusal).
+
+### Stage 3: TU Layout & Wave-Frozen Lean Header Snapshot (`dp.py onboard --until headers`)
+- Solves TU boundaries, COMDAT sharing (`mark-shared-comdats`), `.rdata$r` ranges, `.bss` `COMMON` reference ordering, and `padding.txt` alignment tables.
+- Builds immutable wave `.pch` snapshots per `(build_id, compiler_profile)` in `state/snapshots/<wave_id>/`.
+- Generates per-unit projected lean headers (`lean_select.py`) verified by `lean_proof.py` (`static_assert` size & field-offset parity against the full header tree).
+
+### Stage 4: Twin Clustering, Starter Synthesis & Unit Dossiers (`dp.py prepare`)
+- Clusters every function across `target` builds into equivalence classes:
+  - **Class I (Byte-Identical Twins):** identical masked bytes + isomorphic relocations across builds.
+  - **Class II (Compiler-Variant Twins):** identical source compiled under two known period compilers (e.g., `BW1W100` MSVC 6.4 vs `BW1W120` MSVC 6.5).
+  - **Class III (Patch Deltas):** real control-flow/constant diff requiring `#ifdef` version guards.
+- Synthesizes starter C/C++ by fusing **Zword `0.2.3`** (fast Rust pseudocode, demangling, class layout) + **warm served Ghidra slot** (`~1 s`) + **aligned reference build pseudocode** (`-O0` debug ELF or PowerPC Mac PEF).
+
+### Stage 5 & 6: `< 50 ms` Fast Verifier & 4-Subtier Matching Loop (`dp.py wave`)
+For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-only wave `.pch`):
+1. **Subtier 6A (`0` tokens, `< 1.5 s`):** Compile starter C/C++ (or sibling twin port) across all active versions in parallel via `multi_ver.py` + `fast_verify.py`. If 100%, auto-close all twin versions. If `>= 92%` byte similarity with matching CFG, jump straight to **Subtier 6D**.
+2. **Subtier 6B (`0` tokens, `1–5 s`):** Deterministic compiler pre-probes (inline-budget/pragma sweep, calling-convention flip `__stdcall` ↔ member `__thiscall`, float-contract flag check).
+3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 90%` near-miss plateau, **2 consecutive attempts without score improvement**, or a `HeaderChangeRequest`.
+4. **Subtier 6D (`0` tokens, `5–45 s`):**
+   - `matching/doctor.py` classifies the exact instruction/register/frame diff (`bool-result`, `exit-order`, `store-run`, `ftol`, `hoisted-load`, `reg-swap`, `const-fold`, `setcc`, `r_self_this`, `r_store_via_ref`, `minmax`, PPC `cror`/`fmadds`/`lwzu`/const-slab) and applies targeted AST rewrites first.
+   - `matching/permuter.py` runs `compile_many` (`8–16` variants per single compiler startup) guided by the Doctor's top candidates.
+   - `matching/tiebreak_solver.py` solves multi-version compiler tie-breaks mathematically (e.g., intersecting valid `mod 64` symbol-numbering windows across all 5 `bw1-decomp` versions or cumulative-IL brace padding before x87 inlined calls).
+
+### Stage 7: Wave Commit Gate & Out-of-Band Header Refresh
+- Every `N` matched units (default `25–50`), `modes/mode_a_linked.py` runs the full project splitter + linker (`dtk` + `lld-link` / `mwldeppc`) across all target versions, verifying exact `build.sha1` hashes, `0` broken item matches, `0` placeholder names, `minmax-scan`, and `clang-format`.
+- Queued `HeaderChangeRequest` items are batch-reviewed, tested against a `~10 s` canary object set, and committed into a fresh wave `.pch` snapshot.
+
+---
+
+## 6. Distributed Execution Across Local + `Laptop2` + `MAGNUS`
+
+`machines.local.json` allows `core/orch.py` and `compilers/registry.py` to dispatch stateless `compile_many` + `fast_verify` batches and consult remote read-only corpora without copying 150+ GiB across machines:
+- **Main Machine (`D:\DecompilePipeline`):** Orchestrator, Zword `0.2.3`, warm Ghidra slots, local `C:\Projects\Phangrade` SDKs/maps & `External\` 69-repo corpus.
+- **`Laptop2` (`a0971f9c-744c-43ef-8c87-1d131c4f18bd`):** Hosts `D:\bw1-decomp` (Proving Ground A) and the **242-build / 147-engine / 151.8 GiB** PDB & Symbol Library (`D:\Workspaces\samuel_DevTools\Dev-Tools\PDBs`).
+- **`MAGNUS` (`ac48de86-f5d1-4842-90e6-8a7e75ecc144`):** High-core parallel worker & ASan/oracle verification node.

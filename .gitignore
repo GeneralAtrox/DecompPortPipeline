@@ -1,0 +1,11 @@
+config.local.json
+machines.local.json
+.work/
+External/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.egg-info/
+build/
+dist/
