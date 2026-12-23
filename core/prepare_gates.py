@@ -1,0 +1,30 @@
+"""`dp.py prepare --plant`: every planted fault of Phase 3, in one table."""
+from __future__ import annotations
+
+from core.header_plants import run_header_plants
+from core.onboard_gates import print_gates
+from matching.broker_plants import run_broker_controls, run_broker_plants
+from symbols.plant_report import PlantReport
+
+
+def _broker_report() -> PlantReport:
+    result, controls = run_broker_plants(), run_broker_controls()
+    survived = tuple(
+        f"{gate['fault']}: {gate['planted'] - gate['rejected']} of {gate['planted']}"
+        for gate in result["gates"]
+        for _ in range(gate["planted"] - gate["rejected"])
+    )
+    refused = tuple(name for name, accepted in controls.items() if not accepted)
+    return PlantReport(result["planted"], survived, len(controls), refused)
+
+
+SUITES = {
+    "headers, lean proof, canary": run_header_plants,
+    "broker, dossier, RAM brake": _broker_report,
+}
+
+
+def run_gates(as_json: bool = False) -> int:
+    """0 if every fault was rejected and every sound control accepted, else 1."""
+    reports = {name: run() for name, run in SUITES.items()}
+    return print_gates(reports, "prepare --plant", as_json)

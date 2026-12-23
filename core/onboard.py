@@ -351,17 +351,23 @@ def _print_ingest(content: dict, reused: bool) -> None:
 
 def run_onboard(project: str, until: str, as_json: bool) -> int:
     """0 when the stage is done, 2 when the project or one of its files cannot be used."""
+    from core.header_snapshot import SnapshotError
+    from core.onboard_headers import freeze_headers, print_headers
     from core.onboard_symbols import unify
+    from matching.multi_ver import CompileError
 
+    headers = None
     try:
         workspace = open_workspace(project)
         content, reused = ingest(workspace)
-        symbols = unify(workspace, content["key"]) if until == "symbols" else None
-    except (OSError, ValueError, ArchError) as error:
+        symbols = unify(workspace, content["key"]) if until != "ingest" else None
+        if until == "headers":
+            headers, kept = freeze_headers(workspace, content["key"])
+    except (OSError, ValueError, ArchError, SnapshotError, CompileError) as error:
         print(f"onboard: {error}", file=sys.stderr)
         return 2
     if as_json:
-        print(json.dumps(symbols or content, indent=2))
+        print(json.dumps(headers or symbols or content, indent=2))
         return 0
     _print_ingest(content, reused)
     if symbols:
@@ -370,4 +376,6 @@ def run_onboard(project: str, until: str, as_json: bool) -> int:
         print(f"symbols.json written: {names} names; claims: {counts}")
         for warning in symbols["warnings"]:
             print(f"  warning: {warning}")
+    if headers:
+        print_headers(headers, kept)
     return 0

@@ -14,6 +14,7 @@ from symbols.sdk_signature import Library, add_units
 
 _BASE = 0x401000
 _CALL = b"\xe8\0\0\0\0"
+_JUMP = b"\xe9\0\0\0\0"
 
 
 def _body(seed: str, size: int, calls: int = 0) -> bytes:
@@ -24,6 +25,10 @@ def _body(seed: str, size: int, calls: int = 0) -> bytes:
     return code[: size - 1 - 5 * calls] + _CALL * calls + b"\xc3"
 
 
+def _first_call(code: bytes, calls: tuple[str, ...]) -> int:
+    return 0 if code == _JUMP else len(code) - 1 - 5 * len(calls)
+
+
 @dataclass
 class _Program:
     """A library and a program that holds some of it. The base is five long functions."""
@@ -32,6 +37,7 @@ class _Program:
     code: bytearray = field(default_factory=lambda: bytearray(b"\xcc" * 16))
     places: dict[str, int] = field(default_factory=dict)
     fixes: list[tuple[int, str]] = field(default_factory=list)
+    inline: set[str] = field(default_factory=set)  # the linker may keep another version of these
 
     def __post_init__(self) -> None:
         for index in range(5):
@@ -44,7 +50,7 @@ class _Program:
         """Put code in the program, its calls going to the named places."""
         self.code += b"\xcc" * (-len(self.code) % 16)
         va = _BASE + len(self.code)
-        first = len(code) - 1 - 5 * len(calls)
+        first = _first_call(code, calls)
         self.fixes += [(va + first + 5 * i, callee) for i, callee in enumerate(calls)]
         self.code += code
         if name:
@@ -61,16 +67,18 @@ class _Program:
             struct.pack_into("<i", self.code, at - _BASE + 1, distance)
         text = SectionView(1, ".text", _BASE, len(self.code), 0, bytes(self.code), True, True)
         image = BinaryImage("pe", "x86_32", "little", (text,))
-        units = [_unit(*function) for function in self.functions]
+        units = [_unit(*function, function[0] in self.inline) for function in self.functions]
         report = match_libraries(image, [add_units(Library("planted.lib"), units)])
         return {match.va: match.signature.name for match in report.matches}
 
 
-def _unit(name: str, code: bytes, calls: tuple[str, ...]) -> ObjectUnit:
-    text = SectionView(1, ".text", 0, len(code), 0, code, True, True)
+def _unit(name: str, code: bytes, calls: tuple[str, ...], inline: bool) -> ObjectUnit:
+    text = SectionView(
+        1, ".text", 0, len(code), 0, code, True, True, is_comdat=inline, is_replaceable=inline
+    )
     symbols = [SymbolDef(name, ".text", 1, 0, 0, len(code), "external", True)]
     symbols += [SymbolDef(callee, None, None, 0, 0, 0, "undefined") for callee in calls]
-    first = len(code) - 1 - 5 * len(calls)
+    first = _first_call(code, calls)
     relocs = tuple(
         RelocSite(first + 5 * i + 1, "IMAGE_REL_I386_REL32", "extern", callee)
         for i, callee in enumerate(calls)
@@ -135,6 +143,33 @@ def _lookalike(size: int, inner: int = 40) -> bool:
     return program.place(code, "_inner") in program.found()
 
 
+def _wrong_inline(*others: str, copies: int = 1) -> bool:
+    """Copies of library functions that call `others`, which are right, and an inline function in
+    whose place the program has code of its own."""
+    program = _Program(inline={"_inline"})
+    program.both("_ret", b"\xc3")
+    program.library("_inline", _body("inline", 40))
+    program.place(_body("not inline", 40), name="_inline")
+    calls = (*others, "_inline")
+    places = {
+        program.both(f"_copy{index}", _body(f"copy{index}", 120, len(calls)), *calls)
+        for index in range(copies)
+    }
+    return bool(places & set(program.found()))
+
+
+def _library_jump(right: bool) -> bool:
+    """`_outer` calls a library function that is only `jmp _real`."""
+    program, code = _Program(), _body("outer", 120, 1)
+    for name, body, calls in (
+        ("_real", _body("real", 40), ()), ("_jump", _JUMP, ("_real",)), ("_outer", code, ("_jump",))
+    ):  # fmt: skip
+        program.library(name, body, *calls)
+    program.place(_body("real" if right else "not real", 40), name="_real")
+    program.place(_JUMP, "_real", name="_jump")
+    return program.place(code, "_jump") in program.found()
+
+
 def _through_a_jump() -> bool:
     """An incremental linker lets calls go through a table of jumps."""
     program = _Program()
@@ -174,6 +209,9 @@ def run_plants() -> PlantReport:
         "a copy that calls a function that is not the library's": _lookalike(120),
         "a short copy that does so beside its library": _lookalike(24),
         "a copy whose callee is too short to match alone": _lookalike(120, inner=12),
+        "a wrong inline callee beside a right one that is only `ret`": _wrong_inline("_ret"),
+        "copies that share a wrong inline callee": _wrong_inline(copies=2),
+        "a callee that jumps to another function than the library's": _library_jump(right=False),
         "callers mean another address": _not_the_one_called(),
         "mostly filled in by the linker": _mostly_masked(),
     }
@@ -182,5 +220,7 @@ def run_plants() -> PlantReport:
         "a short function beside its library": _simple("_small", _body("small", 24)),
         "a call through a table of jumps": _through_a_jump(),
         "a twin that a matched function calls": _twins(called=True),
+        "a callee that jumps to the library's function": _library_jump(right=True),
+        "the program's own inline function beside a library callee": _wrong_inline("_base0"),
     }
     return judge_plants(faults, controls)

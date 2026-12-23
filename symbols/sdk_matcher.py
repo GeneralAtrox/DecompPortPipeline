@@ -10,7 +10,7 @@ from __future__ import annotations
 import bisect
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from typing import Iterable, Iterator, Sequence
+from typing import Iterator, Sequence
 
 from core.schema import ProvenanceRecord
 from formats.base import BinaryImage
@@ -133,12 +133,13 @@ def _candidates(
 def _supported(
     found: list[tuple[_Candidate, Callees]], refused: Counter[str]
 ) -> list[_Candidate]:
-    """Without the places that only call code which the libraries do not have, unless another
-    place means the same function by the same name."""
-    users = Counter(link for _, link in {(item.va, u) for item, its in found for u in its.unsure})
+    """Without the places that only call code which the libraries do not have, unless a place that
+    also calls the library's own code means the same function by the same name. Copies of library
+    functions in the program share such callees too, so their number says nothing."""
+    vouched = {link for _, its in found if its.proven for link in its.unsure}
     kept = []
     for item, its in found:
-        if its.proven or all(users[link] > 1 for link in its.unsure):
+        if its.proven or vouched.issuperset(its.unsure):
             kept.append(item)
         else:
             refused["a callee is not the library's"] += 1

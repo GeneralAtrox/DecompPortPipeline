@@ -8,19 +8,17 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import subprocess
 from pathlib import Path, PureWindowsPath
 from typing import Callable
 
 from core.cleanroom import assert_clean_room_path
-from core.codec import SchemaError, require
+from core.codec import SchemaError
+from core.remote_command import DEFAULT_PYTHON, check_python_command, check_ssh_alias
 from symbols.symbol_library import HostUnreachable, RemoteHostProbe
 
 MAX_FILE = 256 << 20  # bytes of one file that may cross the network
 _CONNECT_S, _ANSWER_S = 10, 300
-_ALIAS = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*")
-_PYTHON = re.compile(r"[A-Za-z0-9_./:\\][A-Za-z0-9_ ./:\\-]*")
 
 # `look` tells where a path leads and which folders on the way hold the marker. `read` sends one
 # line that describes the file and then its content.
@@ -62,11 +60,8 @@ Send = Callable[[str], bytes]  # runs a script on the machine and returns what i
 
 
 class SshRemoteProbe:
-    def __init__(self, alias: str, python: str = "py -3.12", send: Send | None = None) -> None:
-        # Neither may look like an option of ssh, or hold anything that a shell there acts on.
-        require(bool(_ALIAS.fullmatch(alias)), f"bad ssh host {alias!r}")
-        require(bool(_PYTHON.fullmatch(python)), f"bad python command {python!r}")
-        self._alias, self._python = alias, python
+    def __init__(self, alias: str, python: str = DEFAULT_PYTHON, send: Send | None = None) -> None:
+        self._alias, self._python = check_ssh_alias(alias), check_python_command(python)
         self._send = send or self._ssh
         self._real: dict[str, str] = {}
         self._marked: dict[str, bool] = {}

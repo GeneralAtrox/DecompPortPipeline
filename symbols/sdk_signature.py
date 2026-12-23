@@ -55,6 +55,8 @@ class Definition:
     content: tuple[int, int]  # the masked code, the mask
     is_static: bool = False
     is_replaceable: bool = False  # the program may have its own version, compiled otherwise
+    fixed: int = 0  # as in `Signature`; a `ret` alone has 1, which any program has everywhere
+    jump: RelocSite | None = None  # set if the function is one jump to another: to which one
 
     def matches(self, code: bytes) -> bool:
         value, mask = self.content
@@ -139,16 +141,17 @@ def _signature(
                                     site.target_name, site.addend))  # fmt: skip
     pattern = int.from_bytes(mask, "big")
     content = int.from_bytes(code, "big") & pattern, pattern
+    ignored = {at for run in _FILL.finditer(code) for at in range(*run.span())}
+    fixed = sum(mask[at] == 0xFF and at not in ignored for at in range(size))
+    jump = _lone_jump(unit.arch, code, relocs)
     for symbol in symbols:
         definition = Definition(
             library.name, unit.binary_id, size, content, symbol.storage_class == "static",
-            section.is_replaceable or symbol.is_weak,
+            section.is_replaceable or symbol.is_weak, fixed, jump,
         )  # fmt: skip
         library.defined.setdefault(symbol.name, []).append(definition)
     if reason := _too_plain(unit.arch, code):
         return reason
-    ignored = {at for run in _FILL.finditer(code) for at in range(*run.span())}
-    fixed = sum(mask[at] == 0xFF and at not in ignored for at in range(size))
     if fixed < MIN_FIXED_BYTES:
         return f"fewer than {MIN_FIXED_BYTES} fixed bytes"
     runs = [m.span() for m in re.finditer(rb"\xff+", bytes(mask))]
@@ -158,6 +161,17 @@ def _signature(
         tuple(relocs), fixed, (start, end - start), tuple(s.name for s in symbols[1:]),
         symbols[0].storage_class == "static", content,
     )  # fmt: skip
+
+
+def _lone_jump(arch: str, code: bytes, relocs: list[RelocSite]) -> RelocSite | None:
+    """The relocation of a function that is `jmp other` or `b other`, and perhaps padding."""
+    if len(relocs) != 1 or relocs[0].target_kind in ("absolute", "import"):
+        return None
+    if arch.startswith("x86"):
+        is_jump = code[:1] == b"\xe9" and relocs[0].offset == 1 and not code[5:].strip(b"\xcc\x90")
+    else:
+        is_jump = arch.startswith("ppc") and len(code) == 4 and code[0] >> 2 == 18 and not code[3] & 1
+    return relocs[0] if is_jump else None
 
 
 def _too_plain(arch: str, code: bytes) -> str | None:

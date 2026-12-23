@@ -1,0 +1,341 @@
+"""Freeze a project's headers and precompiled headers for one wave of work.
+
+A snapshot is a folder `<workspace>/state/snapshots/<wave_id>/`:
+
+- `headers/<root>/...`: a copy of every header
+- `pch/<build>/<profile>/`: the PCH and the files that belong to it, such as its PDB
+- `snapshot.json`: what all of that has to hash to; written last, so without it nothing counts
+
+All files are read-only and nobody writes to them again: a change of a header makes a new wave.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Literal
+
+from core.cleanroom import assert_clean_room_input, assert_clean_room_path
+from core.codec import Record, load_json_file, require
+from core.filelock import FileLock, retry_permission_error, write_json
+from core.header_compile import HeaderCompiler, Job, redirect
+from core.header_sources import header_files
+from core.stamp import hash_file, hash_tree, short_temp_dir
+from matching.multi_ver import BuildOutcome, CompileError, CompileJob, run_compiler, verify_builds
+
+MANIFEST = "snapshot.json"
+_NAME = re.compile(r"[A-Za-z0-9][\w.-]*")
+_WRITE_BITS = stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH
+
+
+class SnapshotError(RuntimeError):
+    """A snapshot is missing, damaged or can't be made."""
+
+
+@dataclass(frozen=True)
+class FrozenFile(Record):
+    path: str  # below the snapshot's folder
+    sha256: str
+    size: int
+
+
+@dataclass(frozen=True)
+class HeaderRoot(Record):
+    name: str  # of its folder below `headers`
+    origin: str  # where the headers were copied from
+
+
+@dataclass(frozen=True)
+class FrozenPch(Record):
+    build_id: str
+    compiler_profile: str
+    pch: FrozenFile
+    companions: tuple[FrozenFile, ...]
+    pch_header: str
+    cflags: tuple[str, ...]
+    compiler_stamp: str
+    origin: Literal["compiled", "prebuilt"]
+
+
+@dataclass(frozen=True)
+class Snapshot(Record):
+    schema: Literal["header-snapshot/1"]
+    wave_id: str
+    content_id: str  # hash of what follows, without the time
+    header_roots: tuple[HeaderRoot, ...]
+    header_count: int
+    header_tree_sha256: str
+    pch: tuple[FrozenPch, ...]
+    created_utc: str
+
+    def __post_init__(self) -> None:
+        require(bool(_NAME.fullmatch(self.wave_id)), f"wave_id {self.wave_id!r} is no plain name")
+        keys = [(entry.build_id, entry.compiler_profile) for entry in self.pch]
+        require(len(keys) == len(set(keys)), "two PCHs for one build and compiler profile")
+
+    def computed_id(self) -> str:
+        data = self.to_json()
+        for name in ("content_id", "wave_id", "created_utc"):
+            del data[name]
+        text = json.dumps(data, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def entry(self, build_id: str, compiler_stamp: str) -> FrozenPch:
+        for entry in self.pch:
+            if (entry.build_id, entry.compiler_stamp) == (build_id, compiler_stamp):
+                return entry
+        raise SnapshotError(f"wave {self.wave_id} has no PCH of {build_id} by this compiler")
+
+    def places(self, folder: Path) -> dict[Path, Path]:
+        """Where each folder of headers has its copy."""
+        return {Path(r.origin): folder / "headers" / r.name for r in self.header_roots}
+
+
+@dataclass(frozen=True)
+class PchSource:
+    """How one build gets its PCH: by compiling it, or from a file that was built before."""
+
+    compiler: HeaderCompiler  # with the flags of a normal compile, `/Yu` and `/Fp` among them
+    profile: str
+    prebuilt: Path | None = None
+    companions: tuple[Path, ...] = ()  # of a prebuilt one
+
+    def __post_init__(self) -> None:
+        if not (_NAME.fullmatch(self.profile) and _NAME.fullmatch(self.compiler.build_id)):
+            raise ValueError(f"no folder name: {self.compiler.build_id!r}, {self.profile!r}")
+
+
+# --- making one -------------------------------------------------------------------------------
+
+
+def snapshot_root(workspace: str | os.PathLike[str]) -> Path:
+    return Path(workspace) / "state" / "snapshots"
+
+
+def create_snapshot(
+    workspace: str | os.PathLike[str], wave_id: str, header_roots: Sequence[Path],
+    pch_sources: Sequence[PchSource], *, changed: Mapping[Path, str] | None = None,
+    origins: Mapping[Path, str] | None = None,
+) -> Path:  # fmt: skip
+    """`changed` gives single headers another text, by their path below `header_roots`. `origins`
+    names the project's own folders when `header_roots` are copies of them."""
+    if not _NAME.fullmatch(wave_id):
+        raise SnapshotError(f"wave_id {wave_id!r} is no plain name")
+    roots = [assert_clean_room_input(Path(root).parent, Path(root).name) for root in header_roots]
+    for source in pch_sources:
+        for path in (source.prebuilt, *source.companions):
+            if path is not None:
+                assert_clean_room_path(path)
+    folder = assert_clean_room_path(snapshot_root(workspace) / wave_id)
+    with FileLock(folder.with_name(f"{wave_id}.lock")):
+        if (folder / MANIFEST).exists():
+            raise SnapshotError(f"wave {wave_id} exists already; a snapshot never changes")
+        discard_snapshot(folder)  # what a crashed run may have left
+        try:
+            snapshot = _fill(folder, wave_id, roots, pch_sources, changed or {}, origins or {})
+            write_json(folder / MANIFEST, snapshot.to_json())
+            os.chmod(folder / MANIFEST, 0o444)
+        except BaseException:
+            discard_snapshot(folder)
+            raise
+    return folder
+
+
+def _fill(
+    folder: Path, wave_id: str, roots: Sequence[Path], pch_sources: Sequence[PchSource],
+    changed: Mapping[Path, str], origins: Mapping[Path, str],
+) -> Snapshot:  # fmt: skip
+    kept, count = [], 0
+    for root in roots:
+        name = root.name if root.name not in (r.name for r in kept) else f"{root.name}-{len(kept)}"
+        kept.append(HeaderRoot(name, origins.get(root, str(root))))
+        for path in header_files(root):
+            copy = folder / "headers" / name / path.relative_to(root)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            copy.write_bytes(changed[path].encode("utf-8") if path in changed else path.read_bytes())
+            os.chmod(copy, 0o444)
+            count += 1
+    if not count:
+        raise SnapshotError(f"no headers below {', '.join(map(str, roots))}")
+    tree = hash_tree(folder / "headers")
+    places = {Path(r.origin): folder / "headers" / r.name for r in kept}
+    entries = tuple(_freeze_pch(folder, source, places) for source in pch_sources)
+    created = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    draft = Snapshot(
+        "header-snapshot/1", wave_id, "", tuple(kept), count, tree, entries, created
+    )  # fmt: skip
+    return replace(draft, content_id=draft.computed_id())
+
+
+def _freeze_pch(folder: Path, source: PchSource, places: Mapping[Path, Path]) -> FrozenPch:
+    compiler = source.compiler
+    if not compiler.pch_header:
+        raise SnapshotError(f"the flags of {compiler.build_id} use no PCH (`/Yu`)")
+    home = folder / "pch" / compiler.build_id / source.profile
+    home.mkdir(parents=True)
+
+    def keep(path: Path) -> FrozenFile:
+        copy = home / path.name
+        shutil.copyfile(path, copy)
+        os.chmod(copy, 0o444)
+        name = copy.relative_to(folder).as_posix()
+        return FrozenFile(name, hash_file(copy), copy.stat().st_size)
+
+    if source.prebuilt is not None:
+        files = [keep(path) for path in (source.prebuilt, *source.companions)]
+    else:
+        builder = redirect(compiler.pch_builder(), places)
+        with short_temp_dir(f"pch {folder} {compiler.build_id} {source.profile}") as temp:
+            builder.run(f'#include "{compiler.pch_header}"\n', temp)
+            made = sorted(p for p in temp.iterdir() if p.suffix.lower() in (".pch", ".pdb"))
+            made.sort(key=lambda path: path.suffix.lower() != ".pch")
+            if not made or made[0].suffix.lower() != ".pch":
+                raise CompileError(f"the compiler of {compiler.build_id} wrote no PCH")
+            files = [keep(path) for path in made]
+    return FrozenPch(
+        compiler.build_id, source.profile, files[0], tuple(files[1:]), compiler.pch_header,
+        compiler.flags, compiler.toolchain.stamp,
+        "compiled" if source.prebuilt is None else "prebuilt",
+    )  # fmt: skip
+
+
+def discard_snapshot(folder: Path) -> None:
+    """Delete a snapshot, read-only files and all."""
+
+    def make_writable(function, path, error):
+        if not isinstance(error, PermissionError):
+            raise error
+        os.chmod(path, stat.S_IRWXU)
+        function(path)
+
+    if folder.exists():
+        retry_permission_error(lambda: shutil.rmtree(folder, onexc=make_writable))
+
+
+def next_wave_id(wave_id: str) -> str:
+    """`wave-009` becomes `wave-010`, and a name without a number gets one."""
+    match = re.fullmatch(r"(.*?)(\d+)", wave_id)
+    if not match:
+        return f"{wave_id}-2"
+    return f"{match[1]}{int(match[2]) + 1:0{len(match[2])}d}"
+
+
+# --- checking one -----------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SnapshotCheck:
+    """True when nothing is wrong."""
+
+    problems: tuple[str, ...]
+
+    def __bool__(self) -> bool:
+        return not self.problems
+
+
+def load_snapshot(folder: str | os.PathLike[str]) -> Snapshot:
+    path = Path(folder) / MANIFEST
+    if not path.is_file():
+        raise SnapshotError(f"no finished snapshot in {folder}")
+    return Snapshot.from_json(load_json_file(path))
+
+
+def verify_snapshot_intact(folder: str | os.PathLike[str]) -> SnapshotCheck:
+    """Compare every file with the manifest by its content; nothing may be added or missing."""
+    folder = Path(folder)
+    try:
+        snapshot = load_snapshot(folder)
+    except (SnapshotError, ValueError) as error:
+        return SnapshotCheck((str(error),))
+    problems = []
+    if snapshot.computed_id() != snapshot.content_id:
+        problems.append(f"{MANIFEST} was edited: its content id does not fit")
+    if folder.name != snapshot.wave_id:
+        problems.append(f"the folder {folder.name} holds wave {snapshot.wave_id}")
+    known = {MANIFEST}
+    for file in (file for entry in snapshot.pch for file in (entry.pch, *entry.companions)):
+        known.add(file.path)
+        path = folder / file.path
+        if not path.is_file():
+            problems.append(f"{file.path} is missing")
+        elif hash_file(path) != file.sha256:
+            problems.append(f"{file.path} was changed")
+    if not (folder / "headers").is_dir() or (
+        hash_tree(folder / "headers") != snapshot.header_tree_sha256
+    ):
+        problems.append("the headers were changed")
+    for path in (path for path in folder.rglob("*") if path.is_file()):
+        name = path.relative_to(folder).as_posix()
+        if name not in known and not name.startswith("headers/"):
+            problems.append(f"{name} does not belong here")
+        if path.stat().st_mode & _WRITE_BITS:
+            problems.append(f"{name} is writable")
+    return SnapshotCheck(tuple(problems))
+
+
+# --- compiling against one --------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class FrozenCompile:
+    outcomes: Mapping[str, BuildOutcome]
+    invalidated: tuple[str, ...]  # PCHs with other content or another time after the compile
+    seconds: float
+
+    @property
+    def pch_rebuilds(self) -> int:
+        return len(self.invalidated)
+
+    @property
+    def verified(self) -> bool:
+        return bool(self.outcomes) and all(o.verified for o in self.outcomes.values())
+
+
+def frozen_state(folder: Path) -> dict[str, tuple[str, int]]:
+    """Content and time of change of every PCH and its companions."""
+    return {
+        path.relative_to(folder).as_posix(): (hash_file(path), path.stat().st_mtime_ns)
+        for path in sorted((folder / "pch").rglob("*"))
+        if path.is_file()
+    }
+
+
+def frozen(folder: Path, snapshot: Snapshot, job: Job) -> Job:
+    """The job with the snapshot's PCH and headers in the place of the project's."""
+    if any(flag.startswith(("/Yc", "/YX")) for flag in job.flags):
+        raise SnapshotError(f"the flags of {job.build_id} would write a PCH")
+    entry = snapshot.entry(job.build_id, job.toolchain.stamp)
+    job = redirect(job, snapshot.places(folder))
+    flags = tuple(f"/Fp{folder / entry.pch.path}" if f.startswith("/Fp") else f for f in job.flags)
+    companions = {Path(file.path).name.lower(): folder / file.path for file in entry.companions}
+    others = [path for path in job.support_files if path.name.lower() not in companions]
+    job = replace(job, flags=flags, support_files=(*others, *companions.values()))
+    if isinstance(job, CompileJob):
+        job = replace(job, header_stamp=f"{snapshot.content_id} {entry.pch.sha256}")
+    return job
+
+
+def compile_against_snapshot(
+    folder: str | os.PathLike[str], source: bytes, jobs: Sequence[CompileJob], *,
+    workers: int = 8, compiler: Callable[..., Path] = run_compiler,
+) -> FrozenCompile:  # fmt: skip
+    """Compile and verify `source` for all builds at once. The project's own headers and PCHs are
+    not read, and the snapshot's must be the same afterwards."""
+    folder = Path(folder).absolute()
+    snapshot = load_snapshot(folder)
+    ready = [frozen(folder, snapshot, job) for job in jobs]
+    before = frozen_state(folder)
+    started = time.perf_counter()
+    outcomes = verify_builds(source, ready, workers=workers, compiler=compiler)
+    seconds = time.perf_counter() - started
+    after = frozen_state(folder)
+    changed = sorted(n for n in before.keys() | after.keys() if before.get(n) != after.get(n))
+    return FrozenCompile(outcomes, tuple(changed), seconds)

@@ -96,6 +96,7 @@ class ProjectConfig(Record):
     default_mode: Mode = "mode_a"
     sdk_libraries: tuple[str, ...] = ()
     symbol_priors: tuple[str, ...] = ()
+    header_roots: tuple[str, ...] = ()  # folders of the project's own headers, frozen each wave
 
     def __post_init__(self) -> None:
         require(self.schema == PROJECT_SCHEMA, f"schema must be {PROJECT_SCHEMA!r}")
@@ -110,7 +111,7 @@ class ProjectConfig(Record):
 
     def local_inputs(self) -> list[str]:
         """Every local file or folder the project names, including paths inside compiler flags."""
-        paths = list(self.sdk_libraries)
+        paths = [*self.sdk_libraries, *self.header_roots]
         paths += [prior for prior in self.symbol_priors if not is_remote(prior)]
         for build in self.builds:
             paths += [binary.path for binary in build.binaries]

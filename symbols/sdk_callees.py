@@ -4,6 +4,9 @@ A copy of a library function that calls something else is not that function, wha
 beside it. So where a relocation names a function that the libraries define, the code at the
 address that the program has there must be that function's code. Only an inline function may
 differ, because the linker keeps one version of those, and that can be the program's own.
+
+A function of a few bytes, such as a `ret`, is found everywhere, so finding it proves nothing. One
+that only jumps to another function is as good as that one is.
 """
 from __future__ import annotations
 
@@ -12,8 +15,9 @@ from typing import Iterable
 
 from core.schema import RelocSite
 from formats.base import BinaryImage
-from symbols.sdk_signature import Definition, Library, Signature
+from symbols.sdk_signature import MIN_FIXED_BYTES, Definition, Library, Signature
 
+_MAX_JUMPS = 4  # library functions that only jump to the next one
 _JUMP = b"\xe9"  # an incremental linker puts a table of these between the calls and the functions
 Links = tuple[tuple[str, int], ...]  # names, and the addresses the program has for them
 
@@ -40,7 +44,7 @@ def target_of(image: BinaryImage, va: int, site: RelocSite) -> int | None:
 class Callees:
     """The library functions that a place refers to, by what the program has at that address."""
 
-    proven: int  # how many have the library's code
+    proven: int  # how many have the library's code, and enough of it to be told from others
     unsure: Links  # others that the linker may have taken from the program's own files
     wrong: Links
 
@@ -65,20 +69,24 @@ class CalleeCheck:
                 continue
             key = address, name, signature.library, signature.unit
             if key not in self._known:
-                self._known[key] = self._judge(self._meant(name, signature), address)
+                self._known[key] = self._judge(name, signature, address)
             if self._known[key]:
                 found[self._known[key]].add((name, address))
         unsure, wrong = tuple(found["unsure"]), tuple(found["wrong"])
         return Callees(len(found["proven"]), unsure, wrong)
 
-    def _meant(self, name: str, user: Signature) -> list[Definition]:
+    def _meant(self, name: str, user: Signature | Definition) -> list[Definition]:
         """The definitions that a linker may choose: the one of the same object file if there is
         one, otherwise any that other files can see."""
         found = self._defined[name]
         own = [d for d in found if (d.library, d.unit) == (user.library, user.unit)]
         return own or [d for d in found if not d.is_static]
 
-    def _judge(self, definitions: list[Definition], address: int) -> str:
+    def _judge(
+        self, name: str, user: Signature | Definition, address: int, jumps: int = 0
+    ) -> str:
+        """`proven`, `unsure` or `wrong`; empty if what is there says nothing either way."""
+        definitions = self._meant(name, user) if name in self._defined else []
         if not definitions:
             return ""  # another file's static function: the name says nothing here
         places = [address]
@@ -86,9 +94,27 @@ class CalleeCheck:
         if self._image.arch.startswith("x86") and jump[:1] == _JUMP:
             distance = int.from_bytes(jump[1:], "little", signed=True)
             places.append(address + 5 + distance)
-        if any(d.matches(self._code(at, d.size)) for at in places for d in definitions):
-            return "proven"
+        verdicts = {
+            self._judge_target(d, at, jumps) if d.jump else self._weigh(d)
+            for at in places
+            for d in definitions
+            if d.matches(self._code(at, d.size))
+        }
+        for verdict in ("proven", ""):
+            if verdict in verdicts:
+                return verdict
         return "unsure" if jump and any(d.is_replaceable for d in definitions) else "wrong"
+
+    @staticmethod
+    def _weigh(found: Definition) -> str:
+        return "proven" if found.fixed >= MIN_FIXED_BYTES else ""
+
+    def _judge_target(self, thunk: Definition, at: int, jumps: int) -> str:
+        """The verdict on the function that the program's copy of `thunk` jumps to."""
+        target = target_of(self._image, at, thunk.jump)
+        if target is None or jumps >= _MAX_JUMPS:
+            return ""
+        return self._judge(thunk.jump.target_name, thunk, target, jumps + 1)
 
     def _code(self, address: int, size: int) -> bytes:
         for section in self._image.sections:

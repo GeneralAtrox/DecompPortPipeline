@@ -36,6 +36,11 @@ SUITES = {
 def run_gates(as_json: bool = False) -> int:
     """0 if every fault was rejected and every sound control accepted, else 1."""
     reports = {name: run() for name, run in SUITES.items()}
+    return print_gates(reports, "onboard --plant", as_json)
+
+
+def print_gates(reports: dict[str, PlantReport], command: str, as_json: bool = False) -> int:
+    """One row for each suite. 0 if every one passed, else 1."""
     passed = all(report.passed for report in reports.values())
     planted = sum(report.planted for report in reports.values())
     rejected = sum(report.rejected for report in reports.values())
@@ -69,7 +74,7 @@ def run_gates(as_json: bool = False) -> int:
         for control in report.refused_controls:
             print(f"REFUSED correct input: {name}: {control}")
     print(
-        f"onboard --plant {'ok' if passed else 'FAIL'}: {rejected} of {planted} faults rejected, "
+        f"{command} {'ok' if passed else 'FAIL'}: {rejected} of {planted} faults rejected, "
         f"{refused} of {controls} correct inputs refused"
     )
     return 0 if passed else 1

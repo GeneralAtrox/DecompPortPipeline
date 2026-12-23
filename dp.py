@@ -17,7 +17,6 @@ REPO = Path(__file__).resolve().parent
 MIN_PYTHON = (3, 12)
 SKIPPED_DIRS = {".git", ".venv", ".work", "External", "__pycache__"}
 STUBS = {
-    "prepare": "cluster twins and write starters and dossiers",
     "permute": "search source variants for a near miss",
     "wave": "run a matching wave",
     "audit": "audit a workspace's verdicts and provenance",
@@ -255,17 +254,36 @@ def run_onboard(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
         from core.onboard_gates import run_gates
 
         return run_gates(args.json)
-    if args.until == "headers":
-        print(
-            "dp.py onboard --until headers: not implemented yet; see PHASE_GATES.md - Phase 3",
-            file=sys.stderr,
-        )
-        return EXIT_NOT_IMPLEMENTED
     if not args.project:
         parser.error("give --project, or --plant")
     from core.onboard import run_onboard as onboard
 
     return onboard(args.project, args.until, args.json)
+
+
+def add_prepare_command(commands: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    parser = commands.add_parser("prepare", help="cluster twins and write starters and dossiers")
+    parser.add_argument("--project", help="the workspace's project.json")
+    parser.add_argument("--unit", help="only the functions of this unit or class")
+    parser.add_argument("--wave", help="take the types from this frozen wave")
+    parser.add_argument("--no-ghidra", action="store_true", help="draft with Zword alone")
+    parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    return parser
+
+
+def run_prepare(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    """Exit code 0 when the packets are written, 2 for unusable input, 4 on a host that stays
+    above the RAM brake."""
+    if args.plant:
+        from core.prepare_gates import run_gates
+
+        return run_gates(args.json)
+    if not args.project:
+        parser.error("give --project, or --plant")
+    from core.prepare import run_prepare as prepare
+
+    return prepare(args.project, args.unit, args.wave, args.json, ghidra=not args.no_ghidra)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -275,6 +293,7 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("doctor", help="check this machine can run the pipeline")
     verify = add_verify_command(commands)
     onboard = add_onboard_command(commands)
+    prepare = add_prepare_command(commands)
     for name, summary in STUBS.items():
         commands.add_parser(name, help=f"{summary} (not implemented yet)")
 
@@ -286,6 +305,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
     if args.command == "onboard":
         return run_onboard(args, onboard)
+    if args.command == "prepare":
+        return run_prepare(args, prepare)
     if args.command == "verify":
         if args.plant:
             return run_plants(args.json)

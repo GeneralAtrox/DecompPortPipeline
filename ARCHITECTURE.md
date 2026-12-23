@@ -62,12 +62,33 @@ D:\DecompilePipeline\
 │   ├── stamp.py                  # Scoped content hashes (compiler, SDK, PCH, Zword, Ghidra identity)
 │   ├── filelock.py               # Cross-process msvcrt/fcntl atomic RMW locks + 5s Windows Errno-13 backoff
 │   ├── verdict_memo.py           # Content-addressed PASS memoization & compact ledger writer
+│   ├── remote_command.py         # The only commands and ssh hosts that a settings file may name
+│   ├── header_sources.py         # Header files of a tree: finding, reading, clean-room guard
+│   ├── header_parse.py           # Headers to declarations: conditionals, macros, scopes, enum values
+│   ├── header_members.py         # The members of a class: fields, virtual functions, bases
+│   ├── header_index.py           # All declarations of a header tree by name; virtual functions with bases
+│   ├── header_compile.py         # A build's compiler with, without and for its .pch
 │   ├── header_snapshot.py        # Wave-immutable header tree & precompiled .pch snapshot builder
-│   ├── lean_select.py            # Per-unit transitive struct/enum/decl slicer (~8-15 KB output)
-│   ├── lean_proof.py             # Compile-time static_assert(sizeof/offsetof) equivalence generator
-│   ├── header_requests.py        # Out-of-band HeaderChangeRequest queue + 10s canary batch applier
+│   ├── lean_select.py            # Per-unit transitive struct/enum/decl slicer (<= 20 KB output)
+│   ├── lean_names.py             # Forward declarations, typedefs, constants & enums of a lean header
+│   ├── lean_emit.py              # Classes of a lean header, from vtable slots only to every member
+│   ├── lean_text.py              # Text of members and placeholder slots
+│   ├── lean_system.py            # System names that headers use, and the headers they come from
+│   ├── lean_proof.py             # sizeof/offsetof/vtable-slot parity (static_assert or MSVC 6 typedef)
+│   ├── header_edit.py            # One HeaderChangeRequest as a text edit, and the layout it may change
+│   ├── header_requests.py        # Out-of-band HeaderChangeRequest queue + <= 15s canary batch applier
+│   ├── header_mock.py            # Stand-in compiler that lays out simple classes, for the plants
+│   ├── header_plants.py          # Faults that the snapshot, the proof & the canary must reject
 │   ├── sandbox.py                # Read-only SHA-256-guarded worker sandbox (TAMPER detection, output caps)
-│   ├── broker.py                 # Deadlock-free warm Ghidra JVM slot server + Zword 0.2.3 CLI/MCP pool
+│   ├── broker.py                 # One door to Zword, warm Ghidra slots and the RAM brake
+│   ├── broker_zword.py           # Zword 0.2.3 as a static parser: content-addressed store, bounded calls
+│   ├── broker_ghidra.py          # Bounded pool of warm headless Ghidra slots that cannot leak or deadlock
+│   ├── ram_brake.py              # 85% host RAM admission brake and slot accounting
+│   ├── onboard_headers.py        # Stage 3: freeze header roots & PCHs into the next wave when they change
+│   ├── prepare.py                # Stage 4 (`dp.py prepare`): clusters, starters and dossiers of a project
+│   ├── prepare_inputs.py         # Each build's named functions, cut out of its program
+│   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
+│   ├── prepare_gates.py          # `dp.py prepare --plant`
 │   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
 │
 ├── formats/
@@ -114,6 +135,8 @@ D:\DecompilePipeline\
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
 │   ├── bench_5ver.py             # Real 5-build compile + verify timing (`dp.py verify --bench-5ver`)
 │   ├── multi_ver.py              # Parallel multi-build compile_many runner & twin auto-porter
+│   ├── twin_cluster.py           # Identical / compiler-variant / patch-delta twin classes
+│   ├── broker_plants.py          # Faults that the broker, dossier and RAM brake must refuse
 │   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
 │   ├── dossier.py                # Compact <12 KB unit/function packet builder for workers & reviewers
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
@@ -135,6 +158,8 @@ D:\DecompilePipeline\
     ├── test_fast_verify_plants.py
     ├── test_symbol_gates_plants.py
     ├── test_header_snapshot.py
+    ├── test_broker_and_starter.py
+    ├── test_prepare_cli.py
     ├── test_doctor_permuter.py
     └── test_dual_proving_ground.py
 ```
@@ -174,10 +199,13 @@ Every target game lives in an external `<workspace>/` folder with `LOCATIONS.md`
       "symbols_hint": "config/BW1M119/symbols.txt"
     }
   ],
+  "header_roots": ["src", "include"],
   "sdk_libraries": ["orig/libs/msvc6.5", "orig/libs/amaths-2.0", "orig/directx7.0/lib"],
   "symbol_priors": ["laptop2:lionhead/[MAC] Black & White [2001-12-22]", "laptop2:dark_engine/Thief 2 [v1.18] [2000-03-27]"]
 }
 ```
+
+`header_roots` are the folders of the project's own headers (not the compiler's). Without it the folders of the builds' `pch.header` are taken. A folder that holds the whole workspace is refused.
 
 Each entry of `symbol_priors` is one of these (a folder of a library must hold an `index.json`):
 - another workspace's `project.json`, or the folder that holds it;
@@ -228,6 +256,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 - Solves TU boundaries, COMDAT sharing (`mark-shared-comdats`), `.rdata$r` ranges, `.bss` `COMMON` reference ordering, and `padding.txt` alignment tables.
 - Builds immutable wave `.pch` snapshots per `(build_id, compiler_profile)` in `state/snapshots/<wave_id>/`.
 - Generates per-unit projected lean headers (`lean_select.py`) verified by `lean_proof.py` (`static_assert` size & field-offset parity against the full header tree).
+- The command freezes the next `wave-NNN` only when the headers, flags, compilers or stage 1 inputs change, and writes `.work/onboard/headers.json`. A build whose compiler cannot run on this machine gets no PCH and is listed under `skipped`.
 
 ### Stage 4: Twin Clustering, Starter Synthesis & Unit Dossiers (`dp.py prepare`)
 - Clusters every function across `target` builds into equivalence classes:
@@ -235,6 +264,8 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
   - **Class II (Compiler-Variant Twins):** identical source compiled under two known period compilers (e.g., `BW1W100` MSVC 6.4 vs `BW1W120` MSVC 6.5).
   - **Class III (Patch Deltas):** real control-flow/constant diff requiring `#ifdef` version guards.
 - Synthesizes starter C/C++ by fusing **Zword `0.2.3`** (fast Rust pseudocode, demangling, class layout) + **warm served Ghidra slot** (`~1 s`) + **aligned reference build pseudocode** (`-O0` debug ELF or PowerPC Mac PEF).
+
+**Command:** `dp.py prepare --project <project.json> [--unit <unit or class>] [--wave <wave_id>] [--no-ghidra]` writes `.work/prepare/clusters.json` (always of the whole project), `index.json` (the functions of the last run) and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Types come from the asked wave, else the wave of `headers.json`, else the live headers. Without Zword the drafts come from the disassembly. `dp.py prepare --plant` runs the Phase 3 planted faults.
 
 ### Stage 5 & 6: `< 50 ms` Fast Verifier & 4-Subtier Matching Loop (`dp.py wave`)
 For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-only wave `.pch`):
@@ -255,7 +286,7 @@ For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-o
 ## 6. Distributed Execution Across Local + `Laptop2` + `MAGNUS`
 
 `machines.local.json` allows `core/orch.py` and `compilers/registry.py` to dispatch stateless `compile_many` + `fast_verify` batches and consult remote read-only corpora without copying 150+ GiB across machines:
-- **Fields of a machine:** `host`, `machine_id`, `compilers` (id to path), `pdb_library_root` (the library's path on that machine), `pdb_library_mount` (the same folder as seen from here; without it `ssh` is used), `ssh` (alias, default the host's name) and `python` (default `py -3.12`). A `machines.local.json` beside `project.json` wins over the repository's.
+- **Fields of a machine:** `host`, `machine_id`, `compilers` (id to path), `pdb_library_root` (the library's path on that machine), `pdb_library_mount` (the same folder as seen from here; without it `ssh` is used), `ssh` (alias, default the host's name) and `python` (default `py -3.12`; only `py`, `python`, `python3` or the full path of a `python.exe`, with an optional version flag). A `machines.local.json` beside `project.json` says which machines the project uses and where their library is (`pdb_library_root`, `pdb_library_mount`); `ssh`, `python`, `compilers` and `machine_id` always come from the repository's own file.
 - **Main Machine (`D:\DecompilePipeline`):** Orchestrator, Zword `0.2.3`, warm Ghidra slots, local `C:\Projects\Phangrade` SDKs/maps & `External\` 69-repo corpus.
 - **`Laptop2` (`a0971f9c-744c-43ef-8c87-1d131c4f18bd`):** Hosts `D:\bw1-decomp` (Proving Ground A) and the **242-build / 147-engine / 151.8 GiB** PDB & Symbol Library (`D:\Workspaces\samuel_DevTools\Dev-Tools\PDBs`).
 - **`MAGNUS` (`ac48de86-f5d1-4842-90e6-8a7e75ecc144`):** High-core parallel worker & ASan/oracle verification node.

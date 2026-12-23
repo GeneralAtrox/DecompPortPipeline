@@ -214,7 +214,8 @@ def test_plant_a_binary_with_another_hash_is_refused(work):
     assert done.returncode == 2 and "sha1" in done.stderr
 
 
-def test_headers_stage_is_not_implemented(work):
-    for args in (("--until", "headers"), ("--project", str(work / "p.json"), "--until", "headers")):
-        done = run(*args)
-        assert done.returncode == 3 and "Phase 3" in done.stderr
+def test_headers_stage_needs_a_readable_project(work):
+    done = run("--until", "headers")
+    assert done.returncode == 2 and "--project" in done.stderr
+    done = run("--project", str(work / "p.json"), "--until", "headers")
+    assert done.returncode == 2 and "p.json" in done.stderr

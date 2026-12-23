@@ -22,17 +22,23 @@ _RANK = {stream: rank for rank, stream in enumerate(STREAMS)}
 
 # Names that tools make from an address, a stack slot or an offset. `fn_1_2A40` is one from a
 # relocatable module. The number must hold a digit or be long, so `data_face` stays a real name, or
-# be in capitals, as IDA writes `sub_ABCDEF`. `word_16` is no address, so data needs four digits.
+# be in capitals, as IDA writes `sub_ABCDEF`. Data also has real names with a number, such as
+# `D_1234`, `word_16` and `byte_2000`: there an address has six digits, or four with a letter in IDA.
 _ADDRESS = (
     r"(?:\d{1,3}_)?(?:0x)?"
     r"(?:(?=[0-9A-Fa-f]*\d|[0-9A-Fa-f]{8})[0-9A-Fa-f]{2,16}|[0-9A-F]{5,16})"
 )
-_LONG_ADDRESS = r"(?:0x)?(?=[0-9A-Fa-f]*\d|[0-9A-Fa-f]{8}|[0-9A-F]{5})[0-9A-Fa-f]{4,16}"
+_LONG_ADDRESS = (
+    r"(?:0x[0-9A-Fa-f]{2,16}"
+    r"|(?=[0-9A-Fa-f]*\d|[0-9A-Fa-f]{8}|[0-9A-F]{6})[0-9A-Fa-f]{6,16})"
+)
+_IDA_ADDRESS = rf"(?:{_LONG_ADDRESS}|(?=[0-9A-F]*[A-F])(?=[0-9A-F]*\d)[0-9A-F]{{4,5}}|[A-F]{{5}})"
 _PLACEHOLDER = re.compile(
     r"(?<![A-Za-z0-9_])_*(?:(?:thunk|j|nullsub)_+)*(?:"
     rf"(?:fn|sub|func|lbl|gap|data|off|flt|dbl|loc|unk|jpt|jumptable)_{_ADDRESS}"
-    rf"|(?:D|jtbl|byte|word|dword|qword|xmmword|stru|asc)_{_LONG_ADDRESS}"
-    rf"|(?:DAT|FUN|LAB|PTR|SUB|PTR_\w+|switchD)_{_ADDRESS}"
+    rf"|(?:D|jtbl)_{_LONG_ADDRESS}|(?:byte|word|dword|qword|xmmword|stru|asc)_{_IDA_ADDRESS}"
+    rf"|(?:DAT|FUN|LAB|PTR|SUB|UNK|PTR_\w+|switchD)_{_ADDRESS}"
+    r"|(?:nullsub|unknown_libname)_\d+|caseD_[0-9A-Fa-f]+"  # these are numbered
     r"|field_?0x[0-9A-Fa-f]+|field_[0-9A-Fa-f]*\d[0-9A-Fa-f]*|param_(?:\d+|N)"
     r"|(?:local|arg)_[0-9A-Fa-f]*\d[0-9A-Fa-f]*|\w+_vfunc\d+"
     r")(?![A-Za-z0-9])"

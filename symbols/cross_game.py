@@ -99,23 +99,42 @@ def match_code(target: ProgramFacts, donor: ProgramFacts) -> dict[int, int]:
     }
 
 
+@dataclass
+class _Calls:
+    """The calls that agree or differ, by the functions of the target that this speaks for or
+    against, and how many calls were compared."""
+
+    agree: Counter[int] = field(default_factory=Counter)
+    differ: Counter[int] = field(default_factory=Counter)
+    same: int = 0
+    compared: int = 0
+
+    @property
+    def rate(self) -> float:
+        return self.same / self.compared if self.compared else 0.0
+
+
 def _compare_calls(
     target: ProgramFacts, donor: ProgramFacts, pairs: Pairs, callers: Pairs
-) -> tuple[Counter[int], Counter[int]]:
-    """For each function, the calls to or from it that agree with `pairs`, and those that do not.
-    `callers` says whose calls are compared. A call counts if either side of it goes to a matched
-    function: if the other side then goes to one without a partner, that is a difference too. Each
-    caller and callee count once."""
-    agree, differ = Counter(), Counter()
-    matched = set(pairs.values())
+) -> _Calls:
+    """`callers` says whose calls are compared. A call counts if either side of it goes to a
+    matched function: if the other side then goes to one without a partner, that is a difference
+    too. A difference speaks against the caller, against the function that the target calls, and
+    against the one that it should call by what the donor does. Each caller and callee count once."""
+    calls = _Calls()
+    partner = {b: a for a, b in pairs.items()}
     for a, b in callers.items():
         ours, theirs = target.functions[a].calls, donor.functions[b].calls
         for x, y in dict.fromkeys(zip(ours, theirs)):
-            if (x, y) != (a, b) and (x in pairs or y in matched):
-                side = agree if pairs.get(x) == y else differ
-                side[a] += 1
-                side[x] += 1
-    return agree, differ
+            if (x, y) == (a, b) or not (x in pairs or y in partner):
+                continue
+            calls.compared += 1
+            if pairs.get(x) == y:
+                calls.same += 1
+                calls.agree.update((a, x))
+            else:
+                calls.differ.update({a, x, partner.get(y, x)})
+    return calls
 
 
 def _rotated(pairs: Pairs) -> dict[int, int]:
@@ -125,20 +144,14 @@ def _rotated(pairs: Pairs) -> dict[int, int]:
     return dict(zip(ours, theirs[shift:] + theirs[:shift]))
 
 
-def _rate(agree: Counter[int], differ: Counter[int]) -> float:
-    calls = agree.total() + differ.total()
-    return agree.total() / calls if calls else 0.0
-
-
 def judge_donor(
     target: ProgramFacts, donor: Donor, pairs: Pairs, library: frozenset[int]
 ) -> GateResult:
     """Hold the donor to every gate. `library` are functions of the target that came with its
     compiler or a kit; every game built with that compiler has them."""
-    agree, differ = _compare_calls(target, donor.program, pairs, pairs)
-    compared = (agree.total() + differ.total()) // 2  # each call was noted for both its ends
-    agreement = _rate(agree, differ)
-    control = _rate(*_compare_calls(target, donor.program, pairs, _rotated(pairs)))
+    calls = _compare_calls(target, donor.program, pairs, pairs)
+    compared, agreement = calls.compared, calls.rate
+    control = _compare_calls(target, donor.program, pairs, _rotated(pairs)).rate
     own = sum(a not in library and b not in donor.library for a, b in pairs.items())
     refusal = ""
     if target.arch != donor.program.arch:
@@ -182,7 +195,8 @@ def transplant(
         report.gates.append(gate)
         if gate.refusal:
             continue
-        agree, differ = _compare_calls(target, donor.program, pairs, pairs)
+        calls = _compare_calls(target, donor.program, pairs, pairs)
+        agree, differ = calls.agree, calls.differ
         for a, b in pairs.items():
             name = _single_name(donor, b)
             if differ[a]:

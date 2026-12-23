@@ -179,14 +179,7 @@ class _Unifier:
 
     def _gather(self, binary: Binary) -> ProgramFacts:
         image, registers = self.analysis(binary)
-        known = {s.va: s.size for s in image.symbols if s.is_function and s.section is not None}
-        known |= self.sizes.get(binary.key, {})
-        guessed = find_starts(image)
-        inside = _covered(known, guessed)
-        bounds = function_bounds(image, sorted(set(known) | guessed - inside))
-        sized = [
-            (va, _unpadded(image, va, min(size, known.get(va) or size))) for va, size in bounds
-        ]
+        sized = function_ranges(image, self.sizes.get(binary.key, {}))
         return gather(image, sized, registers=registers)
 
     def cross_build(self) -> None:
@@ -271,6 +264,17 @@ def _detail(details: dict[str, dict], va: int, symbol) -> None:
         entry = details.setdefault(address(va), {})
         for key, value in found.items():
             entry.setdefault(key, value)
+
+
+def function_ranges(image: BinaryImage, sizes: dict[int, int]) -> list[tuple[int, int]]:
+    """(address, size) of each function: those that the program's symbols or `sizes` from debug
+    information bound, and those that are only found by the look of the code."""
+    known = {s.va: s.size for s in image.symbols if s.is_function and s.section is not None}
+    known |= sizes
+    guessed = find_starts(image)
+    inside = _covered(known, guessed)
+    bounds = function_bounds(image, sorted(set(known) | guessed - inside))
+    return [(va, _unpadded(image, va, min(size, known.get(va) or size))) for va, size in bounds]
 
 
 def _unpadded(image: BinaryImage, va: int, size: int) -> int:

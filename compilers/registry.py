@@ -7,7 +7,8 @@ that needs it is capped at an object-level proof before any work is spent on it.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
+import warnings
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from typing import Literal, Mapping
 
@@ -20,6 +21,7 @@ from core.cleanroom import (
     refuse_forbidden_names,
 )
 from core.codec import Record, load_json_file, require
+from core.remote_command import DEFAULT_PYTHON, check_python_command, check_ssh_alias
 from matching.multi_ver import WRAPPERS, Toolchain
 
 REPO = Path(__file__).resolve().parent.parent
@@ -41,10 +43,12 @@ class RemoteMachine(Record):
     pdb_library_root: str | None = None
     pdb_library_mount: str | None = None
     ssh: str | None = None
-    python: str = "py -3.12"
+    python: str = DEFAULT_PYTHON
 
     def __post_init__(self) -> None:
         require(self.host in REMOTE_HOSTS, f"{self.host!r} is not one of {sorted(REMOTE_HOSTS)}")
+        check_python_command(self.python)
+        check_ssh_alias(self.host if self.ssh is None else self.ssh)
         for folder in self.compilers.values():
             refuse_forbidden_names(folder)
         if root := self.pdb_library_root:
@@ -161,13 +165,40 @@ def load_machines(
     workspace: str | os.PathLike[str] | None = None,
     file: str | os.PathLike[str] | None = None,
 ) -> tuple[RemoteMachine, ...]:
-    """The other machines, from `file`, the project's own `machines.local.json`, or this
-    repository's."""
+    """The other machines, from `file` or this repository's `machines.local.json`.
+
+    A project's own file says instead which of the machines it uses and where their symbol library
+    is. What is started there, and through which ssh host, stays this repository's to say: a
+    project's folder may come from anyone."""
+    trusted = _read_machines(Path(file) if file else REPO / MACHINES)
     own = Path(workspace) / MACHINES if workspace else None
-    path = Path(file) if file else own if own and own.is_file() else REPO / MACHINES
+    if file or own is None or not own.is_file():
+        return trusted
+    by_host = {machine.host: machine for machine in trusted}
+    return tuple(
+        _with_trusted_commands(machine, by_host.get(machine.host) or RemoteMachine(machine.host))
+        for machine in _read_machines(own)
+    )
+
+
+def _read_machines(path: Path) -> tuple[RemoteMachine, ...]:
     if not path.is_file():
         return ()
     return _MachineSettings.from_json(load_json_file(path), MACHINES).machines
+
+
+def _with_trusted_commands(machine: RemoteMachine, trusted: RemoteMachine) -> RemoteMachine:
+    kept = {name: getattr(trusted, name) for name in ("ssh", "python", "compilers", "machine_id")}
+    default = RemoteMachine(machine.host)
+    ignored = [
+        name
+        for name, value in kept.items()
+        if getattr(machine, name) not in (value, getattr(default, name))
+    ]
+    if ignored:
+        text = f"{machine.host}: a project's {MACHINES} cannot set {', '.join(ignored)}; ignored"
+        warnings.warn(text, RuntimeWarning, stacklevel=3)
+    return replace(machine, **kept)
 
 
 def load_registry(

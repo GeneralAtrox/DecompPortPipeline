@@ -74,6 +74,17 @@ def _wrong_second_callee(right: bool = False) -> tuple[ProgramFacts, Donor]:
     return build(_TARGET, seconds), _donor(build(_DONOR, seconds + (0 if right else extra)))
 
 
+def _names_the_uncalled() -> bool:
+    """The donor's function 20 calls 60. The target's calls a function of its own instead, so its
+    60, which looks the same, is not the one that is meant."""
+    target_calls, donor_calls = _chain(), _chain()
+    target_calls[20], donor_calls[20] = _COUNT, 60
+    target = _program(_TARGET, [*target_calls, None], [*range(_COUNT), 9000])
+    donor = _donor(_program(_DONOR, [*donor_calls, None], [*range(_COUNT), 9001]))
+    given = transplant(target, [donor]).transplants
+    return _TARGET + 0x100 * 60 in given or _TARGET + 0x100 * 100 not in given
+
+
 def _same_callee() -> tuple[ProgramFacts, Donor]:
     """Every function calls the first one, so all calls agree whichever functions are paired."""
     callees: list[int | None] = [None, *[0] * (_COUNT - 1)]
@@ -124,6 +135,7 @@ def run_plants() -> PlantReport:
         "61% agreement, the rest with functions that nothing matches": _accepts(
             *_wrong_second_callee()
         ),
+        "a function that the donor calls and the target does not": _names_the_uncalled(),
         "a control that agrees as often": _accepts(*_same_callee()),
         f"{MIN_OWN - 1} functions of its own": _accepts(target, good, library=frozenset(chosen)),
         "one code, two functions": _TARGET in ambiguous.transplants,
