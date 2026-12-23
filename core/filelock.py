@@ -30,6 +30,7 @@ T = TypeVar("T")
 DEFAULT_LOCK_TIMEOUT_S = 30.0
 PERMISSION_RETRY_S = 5.0
 ACCESS_DENIED_GRACE_S = 1.0
+MISSING_ATTEMPTS = 8  # about 50 ms before a file counts as missing
 _BUSY_ERRNOS = {errno.EACCES, errno.EAGAIN, errno.EDEADLK}
 
 
@@ -189,11 +190,25 @@ def atomic_write_bytes(path: str | os.PathLike[str], data: bytes) -> None:
                 pass  # the write error matters more than a stray temp file
 
 
+def _read_settled(path: Path) -> bytes:
+    """The content of a file that others may be replacing. Windows can say for a moment that such a
+    file is missing, so FileNotFoundError is only raised when it stays missing."""
+    for attempt, delay in enumerate(_backoff_delays(), 1):
+        try:
+            return retry_permission_error(path.read_bytes)
+        except FileNotFoundError:
+            if os.name != "nt" or attempt >= MISSING_ATTEMPTS or not path.parent.is_dir():
+                raise
+        time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def read_json(path: str | os.PathLike[str], default: Any = None) -> Any:
-    """Read JSON without taking the lock; `default` is returned when the file does not exist."""
+    """Read JSON without taking the lock; `default` is returned when the file does not exist. One
+    that exists and stays locked raises PermissionError."""
     path = Path(path)
     try:
-        data = retry_permission_error(path.read_bytes)
+        data = _read_settled(path)
     except FileNotFoundError:
         return default
     try:

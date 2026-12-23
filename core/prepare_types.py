@@ -134,6 +134,22 @@ def _names_line(kind: str, calls: Sequence[str]) -> str:
     return line.rstrip(", ") if line != start else ""
 
 
+def _header_id(sources: HeaderSources) -> str:
+    digest = hashlib.sha256()
+    for name, text in sorted((sources.relative(path), text) for path, text in sources.texts.items()):
+        digest.update(f"{name}\0{hashlib.sha256(text.encode('utf-8')).hexdigest()}\n".encode())
+    return digest.hexdigest()
+
+
+def live_header_id(workspace: Workspace) -> str:
+    """`Types.header_id` of the project's own headers as they are now, whatever wave is frozen."""
+    try:
+        roots = header_roots(workspace)
+    except SchemaError:  # `type_roots` warns of it
+        return ""
+    return _header_id(HeaderSources(roots)) if roots else ""
+
+
 class Types:
     """The lean header of a function's class, as lines for its dossier."""
 
@@ -146,12 +162,7 @@ class Types:
     @cached_property
     def header_id(self) -> str:
         """Stands for the text of all headers, wherever they lie; empty without any."""
-        if self._tree is None:
-            return ""
-        sources, digest = self._tree.sources, hashlib.sha256()
-        for name, text in sorted((sources.relative(path), text) for path, text in sources.texts.items()):
-            digest.update(f"{name}\0{hashlib.sha256(text.encode('utf-8')).hexdigest()}\n".encode())
-        return digest.hexdigest()
+        return _header_id(self._tree.sources) if self._tree else ""
 
     def of(self, name: str) -> tuple[str, ...]:
         scope = scope_of(name)

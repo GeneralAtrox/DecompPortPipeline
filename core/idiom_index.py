@@ -6,9 +6,10 @@ asked for: against the ledger, the verdict memo, the hash of the source and the 
 example is copied by whoever reads it, so one with even a note of the lint is left out.
 
 A verdict's key covers the headers, but the memo keeps the PASS of a key for good, so a PASS does not
-say that the headers are still those. The index therefore pins the keys it sees to the headers they
-were made with. Keys that turn up while the headers stay the same belong to those; of any others it
-is not known, and they count for nothing until the function is verified again.
+say that the headers are still those. The index therefore pins the keys it sees to the headers that
+the ledger names for them, which with `dp.py wave --wave` may be old ones. An entry from before the
+ledger did so counts for nothing until the function is verified again, unless only one wave of
+headers was ever frozen.
 """
 from __future__ import annotations
 
@@ -148,8 +149,7 @@ class LiveMatches:
         entry = self.ledger.get(name)
         _need(entry and entry.is_match, "it is no match")
         for flag in _ALLOWANCES:
-            allowed = getattr(entry, flag, False) or getattr(getattr(entry, "policy", None), flag, False)
-            _need(not allowed, f"it was matched with {flag}")
+            _need(not getattr(entry, flag, False), f"it was matched with {flag}")
         try:
             assert_clean_room_path(self.root / entry.matched_source_path)
         except CleanRoomViolation as error:
@@ -209,21 +209,23 @@ class IdiomIndex(LiveMatches):
         self, subject_of: Callable[[str], Subject | None], target_builds: int, *, is_first_wave: bool = False
     ) -> None:
         """Index the ledger's matches. `is_first_wave` says that no other headers were ever frozen,
-        so that even keys from before there was an index can only belong to these."""
+        so that even keys for which the ledger names no headers can only belong to these."""
 
         def renew(data: Any) -> Any:
             try:
                 old = IndexFile() if data is None else IndexFile.from_json(data)
             except ValueError:  # another version's
                 old = IndexFile()
-            is_same = old.header_wave_id == self.header_wave_id or not old.header_wave_id and is_first_wave
+            is_only = is_first_wave and old.header_wave_id in ("", self.header_wave_id)
             self.refused, pins, entries = {}, {}, {}
             for name, entry in sorted(self.ledger.items()):
                 if not entry.is_match:
                     continue
                 digest, pin = _keys_digest(entry), old.pins.get(name)
-                if pin is None or pin.keys_sha256 != digest:
-                    pin = Pin(digest, self.header_wave_id if is_same else "")
+                if entry.header_wave_id:
+                    pin = Pin(digest, entry.header_wave_id)
+                elif pin is None or pin.keys_sha256 != digest:
+                    pin = Pin(digest, self.header_wave_id if is_only else "")
                 pins[name] = pin
                 known = old.entries.get(name) if old.pins.get(name) == pin else None
                 try:

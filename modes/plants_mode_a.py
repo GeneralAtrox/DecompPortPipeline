@@ -85,6 +85,13 @@ BAD_SOURCES |= {
     "prose behind a number": _PLAIN.format("return k; /* 0x1 dummy variable for the registers */"),
     "hexadecimal prose": _PLAIN.format("return k; /* 0x1 dead cafe */"),
 }
+BAD_SOURCES |= {
+    f"method of a header's class: {head[:40]!r}": f"{head}\n{{\n    return 0;\n}}\n"
+    for head in (
+        "inline int Abode::Get(int k)", "__forceinline Abode::~Abode()", "inline bool Abode::operator()(int k) const",
+        "#define QUICK inline\nQUICK int Abode::Get()", "template <class T>\ninline T Row<T>::Get(T k)",
+    )
+}  # fmt: skip
 _PRAGMAS = "#pragma once\n#pragma pack(push, 4)\nstruct A { int a; };\n#pragma pack(pop)\n"
 BAD_HEADERS = {
     "optimize off": '#pragma optimize("", off)\n',
@@ -97,6 +104,8 @@ BAD_HEADERS = {
 }
 GOOD_SOURCES = {
     "isolated v1 and v2": _PLAIN.format("int v1 = k;\n    int v2 = v1 * k;\n    return v2;"),
+    "inline method of its own class": "struct Row : Base { int Get(); };\ninline int Row::Get()\n{\n    return 1;\n}\n",
+    "inline function with a scope in its type": "inline A::B Get(int k = A::Of(1))\n{\n    return k;\n}\n",
     "empty fn_ stub": "void fn_00401000()\n{\n}\n",
     "forward clean-up label": _PLAIN.format(
         "if (k < 0) goto failed;\n    Use(k);\n    return 1;\nfailed:\n    return 0;"
@@ -189,6 +198,7 @@ def run_lint_plants(authentic: Sequence[tuple[Path, LintPolicy]] = ()) -> PlantR
         "guard comment of the project": lint_source(text + guard, policy=GUARDED).passed,
         "file of the splits": allowed(_UNIT, manifest),
         "unknown field from before the wave": grown(changed),
+        "inline method in its header": header("inline int Abode::Get()\n{\n    return 1;\n}\n"),
         "header with its usual pragmas": header(_PRAGMAS + '#pragma comment(lib, "dsound.lib")\n'),
         "header with pragmas that were allowed": header(
             "#pragma push\n#pragma dont_inline on\nint Get(int k);\n#pragma pop\n",

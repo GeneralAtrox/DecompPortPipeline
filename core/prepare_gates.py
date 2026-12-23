@@ -1,7 +1,8 @@
-"""`dp.py prepare --plant`: every planted fault of Phase 3, in one table."""
+"""`dp.py prepare --plant`: every planted fault of Phase 3 and of the idiom index, in one table."""
 from __future__ import annotations
 
 from core.header_plants import run_header_plants
+from core.idiom_plants import run_idiom_plants
 from core.onboard_gates import print_gates
 from matching.broker_plants import run_broker_controls, run_broker_plants
 from symbols.plant_report import PlantReport
@@ -21,6 +22,7 @@ def _broker_report() -> PlantReport:
 SUITES = {
     "headers, lean proof, canary": run_header_plants,
     "broker, dossier, RAM brake": _broker_report,
+    "idiom index": run_idiom_plants,
 }
 
 

@@ -20,7 +20,7 @@ SOURCE = "void Villager::F8()\n{\n    Age = 77;\n}\n"
 @pytest.mark.plant
 def test_idiom_plants_all_rejected():
     report = run_idiom_plants()
-    assert report.planted >= 20 and report.controls >= 9
+    assert report.planted >= 26 and report.controls >= 10
     assert report.survived == () and report.refused_controls == ()
 
 
@@ -57,7 +57,8 @@ def test_prepare_shows_and_evicts_an_example_of_another_unit(work):
 
     done(run(*freeze))
     assert shown() == set()
-    Bench(home).match(NAMES[8], SOURCE)
+    headers = json.loads((home / INDEX_FILE).read_bytes())["header_wave_id"]
+    Bench(home, headers).match(NAMES[8], SOURCE)
     assert shown() == {NAMES[7], NAMES[9]}, "no compiler caps the unit at Mode B: shown to its own unit only"
     tools = home / WORKSPACE_COMPILERS / "MSVC" / "6.5"
     tools.mkdir(parents=True)

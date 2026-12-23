@@ -113,6 +113,7 @@ D:\DecompilePipeline\
 │   ├── escape_plants.py          # Sources that include themselves, and inline functions of their own, to reject
 │   ├── definition_plants.py      # Definitions in unusual forms to reject, and headers' functions of the same name to accept
 │   ├── live_header_plants.py     # Headers edited during or after a match, and compilers without an answer
+│   ├── inline_plants.py          # Helpers that the compiler inlines away, in the source's own text, to reject
 │   ├── ledger_plants.py          # Lost or unproven matches, compiler gaps, dummy padding & wasted turns to reject
 │   ├── broker.py                 # One door to Zword, warm Ghidra slots and the RAM brake
 │   ├── broker_zword.py           # Zword 0.2.3 as a static parser: content-addressed store, bounded calls
@@ -123,7 +124,9 @@ D:\DecompilePipeline\
 │   ├── onboard_headers.py        # Stage 3: freeze header roots & PCHs into the next wave when they change
 │   ├── prepare.py                # Stage 4 (`dp.py prepare`): clusters, starters and dossiers of a project
 │   ├── prepare_inputs.py         # Each build's named functions, cut out of its program
-│   ├── prepare_neighbors.py     # Matched functions of the same unit as examples for a dossier
+│   ├── prepare_neighbors.py      # Matched functions of the same unit, and one of another, as examples for a dossier
+│   ├── idiom_index.py            # `state/idiom_index.json`: matches of all units by types and callees, pinned to their headers
+│   ├── idiom_plants.py           # Stale, tampered, permissive and clean-room examples that no dossier may show
 │   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
@@ -268,6 +271,7 @@ D:\DecompilePipeline\
     ├── test_fast_verify_plants.py
     ├── test_formats_and_arch.py
     ├── test_header_snapshot.py
+    ├── test_idiom_index.py
     ├── test_modes_and_carbon_lint.py
     ├── test_multi_ver.py
     ├── test_phase2_review_plants.py
@@ -290,6 +294,7 @@ D:\DecompilePipeline\
     ├── test_symbol_priors_plants.py
     ├── test_tree_plants.py
     ├── test_ui_and_audit.py
+    ├── test_v11a_rank1.py
     ├── test_worker_adapter.py
     └── test_worker_local.py
 ```
@@ -366,7 +371,8 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 `synthetic_pad` is `true` for a `decl_count_window` that the tie-break solver made: its declarations are dummies (`_dp_tiebreak_pad_*`) that only show how many real ones are missing. Mode A never writes them into a header: the queue skips them, and applying one is refused with that number.
 
 ### 4.4 `LedgerEntry` (`state/wave_ledger.json`)
-- `{outcome, match_ratio, closed_builds, attempts, output_tokens, reason, closed_by, matched_source_path, source_sha256, verdict_keys: {build_id: key}, padding_count}`
+- `{outcome, match_ratio, closed_builds, attempts, output_tokens, reason, closed_by, matched_source_path, source_sha256, verdict_keys: {build_id: key}, padding_count, header_wave_id, allow_asm, allow_tuning, allow_tu_local_inline}`
+- `header_wave_id` is the content ID of the headers that a match was verified with (of the frozen copies with `--wave`, else of the live ones), and the `allow_*` are its source policy. A match that is taken over or compiled again gets those of the present wave. Older entries lack them and still load. `core/idiom_index.py` shows a match only under the headers that its entry names, and none that was allowed anything.
 - The source of every match is kept in `.work/wave/matched/<safe_id>.cpp`. The next wave takes it without a compile or a token if its SHA-256 is the ledger's and the memo holds a PASS for every target build. If only the keys changed, it is compiled once more before anything else is tried. A match is taken from the ledger only when its own source fails. If the host can't check it, this wave says `RETRY` and the entry stays.
 
 ---
@@ -404,7 +410,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
   - **Class III (Patch Deltas):** real control-flow/constant diff requiring `#ifdef` version guards.
 - Synthesizes starter C/C++ by fusing **Zword `0.2.3`** (fast Rust pseudocode, demangling, class layout) + **warm served Ghidra slot** (`~1 s`) + **aligned reference build pseudocode** (`-O0` debug ELF or PowerPC Mac PEF).
 
-**Command:** `dp.py prepare --project <project.json> [--unit <unit or class>] [--wave <wave_id>] [--no-ghidra]` writes `.work/prepare/clusters.json` (always of the whole project), `index.json` (the functions of the last run) and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Types come from the asked wave, else the wave of `headers.json`, else the live headers. Without Zword the drafts come from the disassembly. `dp.py prepare --plant` runs the Phase 3 planted faults.
+**Command:** `dp.py prepare --project <project.json> [--unit <unit or class>] [--wave <wave_id>] [--no-ghidra]` writes `.work/prepare/clusters.json` (always of the whole project), `index.json` (the functions of the last run) and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Types come from the asked wave, else the wave of `headers.json`, else the live headers. Without Zword the drafts come from the disassembly. `dp.py prepare --plant` runs the Phase 3 planted faults and those of the idiom index.
 
 ### Stage 5 & 6: `< 50 ms` Fast Verifier & 4-Subtier Matching Loop (`dp.py wave`)
 For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-only wave `.pch`):
@@ -417,7 +423,7 @@ For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-o
    - `matching/tiebreak_solver.py` solves multi-version compiler tie-breaks mathematically (e.g., intersecting valid `mod 64` symbol-numbering windows across all 5 `bw1-decomp` versions or cumulative-IL brace padding before x87 inlined calls). If only dummy declarations close the function, it is no match: the outcome is `HEADER_REQUEST` with the number that is missing.
 
 Rules for a match, in every subtier:
-- The source keeps to `core/worker_policy.py` as written and as preprocessed. `--allow-asm <function>` and `--allow-tuning-pragmas` loosen this, and such a PASS has a key of its own.
+- The source keeps to `core/worker_policy.py` as written and as preprocessed. `--allow-asm <function>`, `--allow-tuning-pragmas` and `--allow-tu-local-inline` (helpers of the source's own that leave nothing in the object) loosen this, and such a PASS has a key of its own.
 - A source may not include itself or another file of the compile's folder, under any name that Windows knows it by. After `/E` (or `-E` and `-M`) all text counts as the source's own unless it comes from a sealed or hashed header. A file that nobody hashed is refused.
 - Every folder and file that the flags include is frozen or hashed (`core/wave_headers.py`), in `header_roots` or not, with or without `--wave`. Relative ones get their full path first. The hashes are part of the verdict's key and are taken again before a match counts; a difference is `TAMPER`.
 - `lean_context.h` is written from the host's sealed bytes for each compile and checked after it; a difference is `TAMPER`. A worker is never told a path of the host's `.work`.
@@ -427,6 +433,7 @@ Rules for a match, in every subtier:
 
 ### Stage 7: Wave Commit Gate & Out-of-Band Header Refresh
 - Every `N` matched units (default `25–50`), `modes/mode_a_linked.py` runs the full project splitter + linker (`dtk` + `lld-link` / `mwldeppc`) across all target versions, verifying exact `build.sha1` hashes, `0` broken item matches, `0` placeholder names, `minmax-scan`, and `clang-format`.
+- The lint refuses an `inline` definition of `HeaderClass::Method` in a source file: it belongs into the header. What stood there before the wave, and methods of a class that the source defines itself, pass.
 - Queued `HeaderChangeRequest` items are batch-reviewed, tested on every build with all classes that depend on the changed ones (`<= 15 s` for the whole batch), and committed into a fresh wave `.pch` snapshot. A slot change is refused while a nested, template or twice-defined class that may override it can't be shown; a `decl_count_window` may add only forward declarations and plain `extern`s.
 
 ---

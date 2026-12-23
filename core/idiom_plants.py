@@ -11,10 +11,10 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from core.cleanroom import MARKER, CleanRoomViolation
-from core.filelock import atomic_write_bytes
+from core.filelock import atomic_write_bytes, read_json, write_json
 from core.idiom_index import Features, IdiomIndex, Subject
 from core.orch_matched import MatchedSources
-from core.orch_support import record_entry
+from core.orch_support import ledger_path, record_entry
 from core.orch_types import LedgerEntry
 from core.prepare_neighbors import Neighbors
 from core.prepare_types import Evidence, Types
@@ -75,7 +75,7 @@ class Bench:
             VerdictMemo(self.root / "state" / "verdicts").record(key, result)
         entry = LedgerEntry(
             "MATCHED_6C", 1.0, builds, closed_by="worker", matched_source_path=path,
-            source_sha256=digest, verdict_keys=keys,
+            source_sha256=digest, verdict_keys=keys, header_wave_id=self.wave,
         )  # fmt: skip
         self.entry = replace(entry, **facts)
         record_entry(self.root, name, self.entry, digest)
@@ -159,6 +159,16 @@ SPOILS: Mapping[str, Callable[[Bench], object]] = {
 }
 
 
+# What a wave writes into the ledger beside a match, whose source shows nothing of it.
+STAMPS = {
+    "1: matched with `--wave` and older headers": {"header_wave_id": "headers-0"},
+    "1: a new verdict that names no headers": {"header_wave_id": ""},
+    "4: the ledger says allow_asm": {"allow_asm": True},
+    "4: the ledger says allow_tuning": {"allow_tuning": True},
+    "4: the ledger says allow_tu_local_inline": {"allow_tu_local_inline": True},
+}
+
+
 def _with(line: str) -> str:
     return SOURCE.replace("{\n", f"{{\n    {line}\n", 1)
 
@@ -183,10 +193,23 @@ POOR_SOURCES = {
 def _old_verdicts(root: Path) -> bool:
     """Matched before there was an index, under headers that nobody noted."""
     bench = Bench(root)
-    bench.match()
+    bench.match(header_wave_id="")
     bench.wave = "headers-2"
     index = bench.open()
     return SHOWN in bench.dossier(index) or SHOWN in bench.dossier(bench.open())
+
+
+def _is_old_ledger_read(root: Path) -> bool:
+    """A ledger without the stamps, in a project whose headers were frozen only once."""
+    bench = Bench(root)
+    bench.match()
+    ledger = read_json(ledger_path(root))
+    for name in ("header_wave_id", "allow_asm", "allow_tuning", "allow_tu_local_inline"):
+        del ledger["functions"][MATCH][name]
+    write_json(ledger_path(root), ledger)
+    index = IdiomIndex(root, bench.wave)
+    index.refresh(bench.subject, bench.target_builds, is_first_wave=True)
+    return SHOWN in bench.dossier(index)
 
 
 def _in_clean_room(root: Path) -> bool:
@@ -211,6 +234,9 @@ def _faults(root: Path) -> dict[str, bool]:
     for name in ("1: a newer header wave superseded the verdict", "2: the source was changed after it was indexed"):
         found[f"{name}, same unit"] = _survives(next(folders), SPOILS[name], TWIN)
     found["1: verdicts of unknown headers"] = _old_verdicts(next(folders))
+    for name, facts in STAMPS.items():
+        folder = next(folders)
+        found[name] = _is_admitted(folder, Bench(folder), **facts)
     for name, (source, why) in POOR_SOURCES.items():
         found[name] = _is_missed(next(folders), source, why)
     folder = next(folders)
@@ -275,6 +301,7 @@ def _controls(root: Path) -> dict[str, bool]:
         "a match of another unit is an example": SHOWN in before,
         "beside one of the same unit": SHOWN in both and "IsShown = false;" in both,
         "verified again under newer headers": evicted and SHOWN in bench.dossier(bench.open()),
+        "a ledger from before the stamps": _is_old_ledger_read(root / "old"),
         "all builds of a project that has one": _is_admitted(root / "single", single, builds=("V1",)),
         "a rewrite of 6D, for its compiler and code": _recipe(root / "recipe"),
         "an inline function of several lines": "void LHMatrix::RotateY(float angle) {" in idioms,

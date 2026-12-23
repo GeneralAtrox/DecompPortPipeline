@@ -15,6 +15,7 @@ from core.sandbox_plants import run_session
 from core.verdict_memo import VerdictMemo, builds_of
 from core.wave_fixture import WaveResult, run_wave, small_spec, writes
 from core.wave_plants import NEAR, WANTED, object_plants, seal_plants, source_plants
+from core.worker_policy import SourcePolicy
 from matching.doctor_fixtures import NEAR_MISSES, window_probe
 from symbols.plant_report import PlantReport, judge_plants
 
@@ -85,6 +86,28 @@ def ledger_plants(folder: Path) -> tuple[Checks, Checks]:
     faults["a match that the headers have undone is kept"] = (
         other.entry.is_match or other.kept.is_match
     )
+    return faults, controls
+
+
+def stamp_plants(folder: Path) -> tuple[Checks, Checks]:
+    """What a match was verified under, as the index of examples asks for it."""
+    loose = SourcePolicy(allow_asm=True, allow_tuning=True, allow_tu_local_inline=True)
+    old = small_spec(folder, WANTED, WANTED, header_wave_id="old", policy=loose)
+    new = small_spec(folder, WANTED, NEAR, header_wave_id="new")
+
+    def says(result: WaveResult, headers: str, policy: SourcePolicy) -> bool:
+        found = {name: getattr(result.kept, name) for name in policy.to_json()}
+        return result.kept.is_match and result.kept.header_wave_id == headers and found == policy.to_json()
+
+    first, again, strict = run_wave(folder, old), run_wave(folder, old), run_wave(folder, new)
+    faults = {
+        "a match hides its headers or what it was allowed": not says(first, "old", loose),
+        "it does so once it is taken over": not says(again, "old", loose),
+    }
+    controls = {
+        "verified again, it has the new headers and no allowance": says(strict, "new", SourcePolicy()),
+        "which took a compile, for the policy is in the key": (again.checks, strict.checks) == (0, 1),
+    }
     return faults, controls
 
 
@@ -186,7 +209,7 @@ def limit_plants(folder: Path) -> tuple[Checks, Checks]:
 
 GROUPS = {
     "source": source_plants, "seal": seal_plants, "object": object_plants,
-    "ledger": ledger_plants, "shared": shared_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
+    "ledger": ledger_plants, "stamps": stamp_plants, "shared": shared_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
     "includes": include_plants, "defined": definition_plants, "forms": form_plants,
     "headers": live_header_plants, "retry": retry_plants,
 }  # fmt: skip

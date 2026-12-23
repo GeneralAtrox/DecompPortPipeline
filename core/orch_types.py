@@ -37,6 +37,7 @@ class FunctionTask:
     unit: str = ""
     missing_builds: tuple[str, ...] = ()
     policy: SourcePolicy = STRICT  # what its source may hold
+    header_wave_id: str = ""  # the content of the headers that it is compiled against
 
     @property
     def is_capped(self) -> bool:
@@ -116,7 +117,11 @@ class OrchSettings:
 class LedgerEntry(Record):
     """A match names its source, that file's hash, what closed it, and each build's verdict key.
     `padding_count` is how many declarations are missing where a request asks for them. `RETRY` is
-    only what a wave says of an earlier match that the host failed to check: it replaces nothing."""
+    only what a wave says of an earlier match that the host failed to check: it replaces nothing.
+
+    `header_wave_id` stands for the content of the headers that a match was verified with, as
+    `Types.header_id` does; it is empty in entries from before it was written down. The `allow_*`
+    are the function's `SourcePolicy`: what the source might have had, not what it has."""
 
     outcome: Outcome
     match_ratio: float = 0.0
@@ -129,6 +134,10 @@ class LedgerEntry(Record):
     source_sha256: str = ""
     verdict_keys: dict[str, str] = field(default_factory=dict)
     padding_count: int = 0
+    header_wave_id: str = ""
+    allow_asm: bool = False
+    allow_tuning: bool = False
+    allow_tu_local_inline: bool = False
 
     @property
     def is_match(self) -> bool:

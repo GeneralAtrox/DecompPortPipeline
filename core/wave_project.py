@@ -28,7 +28,7 @@ from core.onboard import ingest, open_workspace
 from core.orch_types import Candidate, FunctionTask, Hooks, Prepared
 from core.prepare import INDEX_SCHEMA, OUTPUT, _verdict
 from core.prepare_inputs import current_symbols, load_programs
-from core.prepare_types import Types, type_roots
+from core.prepare_types import Types, live_header_id, type_roots
 from core.sandbox import CheckResult
 from core.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
@@ -185,10 +185,11 @@ def _wanted(row: dict, unit: str | None) -> bool:
 
 def load_wave(
     project_json: str | Path, unit: str | None = None, wave_id: str | None = None, *,
-    allow_asm: Collection[str] = (), allow_tuning: bool = False,
+    allow_asm: Collection[str] = (), allow_tuning: bool = False, allow_tu_local_inline: bool = False,
 ) -> tuple[Path, dict[str, FunctionSpec], list[str]]:  # fmt: skip
     """The workspace, the functions to run and what was left out. `allow_asm` names the functions
-    whose source may have inline assembler; `allow_tuning` lets all have CodeWarrior's pragmas."""
+    whose source may have inline assembler; `allow_tuning` lets all have CodeWarrior's pragmas,
+    and `allow_tu_local_inline` helpers of their own that leave nothing in the object."""
     workspace = open_workspace(project_json)
     prepared = assert_clean_room_path(workspace.root / OUTPUT)
     index = read_json(prepared / "index.json", None)
@@ -219,6 +220,9 @@ def load_wave(
     headers = WaveHeaders(workspace, snapshot)
     primary = next(b for b in workspace.project.builds if b.id == workspace.project.primary_build)
     types = Types(roots, flag_defines(primary.base_cflags))
+    # Without `--wave` the types may be a frozen wave's, but the compilers read the live headers.
+    is_live = frozen_wave and not snapshot
+    header_id = live_header_id(workspace) if is_live else types.header_id
     rows = [row for row in index["functions"] if _wanted(row, unit)]
     require(bool(rows), f"no prepared function belongs to unit {unit!r}")
     names_in_wave = {row["name"] for row in rows}
@@ -263,7 +267,8 @@ def load_wave(
         task = FunctionTask(
             name, tuple(sorted(n for n in callees if n in names_in_wave and n != name)),
             mode_cap="mode_b" if "mode_b" in caps else None, unit=row["unit"],
-            missing_builds=tuple(missing), policy=SourcePolicy(name in allow_asm, allow_tuning),
+            missing_builds=tuple(missing), header_wave_id=header_id,
+            policy=SourcePolicy(name in allow_asm, allow_tuning, allow_tu_local_inline),
         )  # fmt: skip
         arch, compiler = compilers[0] if compilers else ("", "")
         specs[name] = FunctionSpec(

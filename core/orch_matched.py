@@ -77,6 +77,11 @@ def keys_of(check: CheckResult) -> dict[str, str]:
     return dict(zip(names, keys))
 
 
+def stamped(task: FunctionTask, entry: LedgerEntry) -> LedgerEntry:
+    """The match with the headers and the policy that its verdict keys stand for."""
+    return replace(entry, header_wave_id=task.header_wave_id, **task.policy.to_json())
+
+
 def try_again(
     task: FunctionTask, entry: LedgerEntry, source: bytes, hooks: Hooks, memo: VerdictMemo
 ) -> Reuse:
@@ -97,7 +102,7 @@ def _asked_again(
     # Another build's PASS under the same key is none of this one, and the audit would refuse it.
     if keys and all(build in builds_of(memo.lookup(key)) for build, key in keys.items()):
         closed = tuple(sorted({*keys, *task.twin_builds}))
-        return Reuse(replace(entry, closed_builds=closed, verdict_keys=dict(keys)))
+        return Reuse(stamped(task, replace(entry, closed_builds=closed, verdict_keys=dict(keys))))
     check = run_check(lambda data: hooks.check(task, data), source)
     if check.is_transient:
         raise RetryLater(check.detail)
@@ -106,4 +111,4 @@ def _asked_again(
     for key, result in check.memo_entries:
         memo.record(key, result)
     closed = tuple(sorted({*check.builds, *task.twin_builds}))
-    return Reuse(replace(entry, closed_builds=closed, verdict_keys=keys_of(check)))
+    return Reuse(stamped(task, replace(entry, closed_builds=closed, verdict_keys=keys_of(check))))

@@ -23,6 +23,7 @@ from modes.lint_text import Finding, blanked, comments, functions, joined, line_
 
 SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl"})
 HEADERS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
+_INCLUDED = HEADERS | {".inc"}
 EVIDENCE = frozenset({"__FILE__", "RTTI", "PEF"})
 # The comments that every project with `strict_no_quirk_comments` may keep: an empty one, a switch of
 # the formatter, and addresses or offsets with nothing beside them. Why a line is written as it is
@@ -126,7 +127,8 @@ def lint_source(
 ) -> LintReport:
     """Judge one source or header by its text. `beside` are the other texts of the same change: a
     header may hold the name that hides what a source does."""
-    is_header = PurePosixPath(path.replace("\\", "/")).suffix.lower() in HEADERS
+    suffix = PurePosixPath(path.replace("\\", "/")).suffix.lower()
+    is_header = suffix in HEADERS
     whole, code = _code(text)
     facts = facts_of((*(_code(other)[1] for other in beside), code))
     found = list(lint_code.anti_cheat(whole, code, policy.allow_asm_opcodes))
@@ -138,6 +140,8 @@ def lint_source(
     for view in views(code):
         defined = list(functions(view))
         found += lint_code.stubs(view, defined)
+        if suffix not in _INCLUDED:
+            found += lint_code.foreign_inlines(code, view, defined)
         for function in defined:
             found += lint_code.numbered_locals(view, function)
             found += casts(view, function, policy.members, facts)

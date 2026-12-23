@@ -14,6 +14,7 @@ from pathlib import Path
 from core.onboard import ingest, open_workspace
 from core.onboard_headers import freeze_headers
 from core.prepare import prepare
+from core.prepare_types import live_header_id
 from core.wave_fixture import CODE_VA, WaveResult, run_wave, small_spec, writes
 from core.wave_project import load_wave
 from matching.bench_5ver import BW1
@@ -77,10 +78,9 @@ class Project:
             "schema": "decompile-pipeline-project/1", "name": "made", "adapter": "made",
             "primary_build": "V1", "builds": [build], "header_roots": ["include"],
         }), encoding="utf-8")  # fmt: skip
-        self.wave_id = None
+        self.wave_id, self.workspace = None, open_workspace(self.file)
         if setup.is_frozen:
-            workspace = open_workspace(self.file)
-            content, _ = freeze_headers(workspace, ingest(workspace)[0]["key"])
+            content, _ = freeze_headers(self.workspace, ingest(self.workspace)[0]["key"])
             self.wave_id = content["wave_id"] if setup.is_asked else None
         prepare(self.file, None, None, ghidra=False, broker_factory=lambda *_: None)
         for starter in (home / ".work" / "prepare").rglob("starter.cpp"):
@@ -114,6 +114,13 @@ def live_header_plants(folder: Path) -> tuple[Checks, Checks]:
         controls[f"{name}: it is taken over for nothing"] = (
             again.entry.is_match and (again.checks, again.asked) == (0, 0)
         )
+        if setup.place == "include":  # the ledger names the headers that were compiled against
+            same = live_header_id(project.workspace)  # the frozen ones are still like them
+            controls[f"{name}: the ledger names its headers"] = first.kept.header_wave_id == same != ""
+            project.header.write_text(f"{RIGHT}struct New;\n", encoding="utf-8")
+            newer, now = project.wave(writes(NEAR)).kept, live_header_id(project.workspace)
+            is_right = newer.is_match and newer.header_wave_id == (same if setup.is_asked else now)
+            faults[f"{name}: a match is credited to other headers"] = now == same or not is_right
         project.header.write_text(WRONG, encoding="utf-8")
         later = project.wave(writes(NEAR))
         if setup.is_asked and setup.place == "include":  # the wave has its own copy

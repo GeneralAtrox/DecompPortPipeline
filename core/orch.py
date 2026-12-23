@@ -11,7 +11,7 @@ from pathlib import Path
 
 from core.louvain import bottom_up_order
 from core.orch_loop import Match, match_function
-from core.orch_matched import MatchedSources, RetryLater, keys_of, try_again
+from core.orch_matched import MatchedSources, RetryLater, keys_of, stamped, try_again
 from core.orch_support import Prefetcher, RateLimitError, read_ledger, record_entry
 from core.orch_types import Candidate, FunctionTask, Hooks, LedgerEntry, OrchSettings, WaveReport
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
@@ -111,7 +111,7 @@ class Orchestrator:
         path, digest = self.sources.save(task.fn_id, match.source)
         for key, result in match.check.memo_entries:
             self.memo.record(key, result)
-        return replace(
+        return stamped(task, replace(
             match.entry, matched_source_path=path, source_sha256=digest,
             verdict_keys=keys_of(match.check),
-        )  # fmt: skip
+        ))  # fmt: skip

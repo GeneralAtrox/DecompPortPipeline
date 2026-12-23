@@ -3,7 +3,7 @@ names that a decompiler gives, and places in an object that are written as numbe
 from __future__ import annotations
 
 import re
-from typing import Iterator, Mapping
+from typing import Iterable, Iterator, Mapping
 
 from modes.lint_text import Finding, Function, blanked, closing, line_of, words_of
 
@@ -49,6 +49,41 @@ RAW = frozenset(
     "wchar_t __int64 size_t uintptr_t intptr_t signed unsigned uint ushort UINT ULONG LONG UCHAR".split()
 )
 _INTEGERS = RAW - {"float", "double", "f32", "f64", "void"}
+
+
+_INLINE = frozenset("inline _inline __inline __inline__ __forceinline FORCEINLINE always_inline".split())
+_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)([^\n]*)", re.MULTILINE)
+_SCOPE = r"[A-Za-z_]\w*\s*(?:<[^;{}]*>\s*)?::\s*"
+# `Abode::Get` before its parameters, for which \x01 stands.
+_METHOD = re.compile(rf"((?:{_SCOPE})+)(~?\s*(?:operator[^\x01]*|\w+))\s*\x01")
+
+
+def _inline_words(code: str) -> set[str]:
+    """The words for `inline`, and the macros of the text that say one of them."""
+    words, bodies = set(_INLINE), {name: set(re.findall(r"\w+", body)) for name, body in _MACRO.findall(code)}
+    while more := {name for name, body in bodies.items() if name not in words and body & words}:
+        words |= more
+    return words
+
+
+def foreign_inlines(code: str, view: str, defined: Iterable[Function]) -> Iterator[Finding]:
+    """`inline int Abode::Get() {...}` in a source: the original had it in the header of the class,
+    where every other file sees it too. A class of the source's own may have such methods."""
+    words = _inline_words(code)
+    for function in defined:
+        start = max(view.rfind(mark, 0, function.offset) for mark in ";{}") + 1
+        head = view[start : view.find(function.body, function.offset)]
+        if words.isdisjoint(re.findall(r"\w+", head)):
+            continue
+        while (flat := re.sub(r"\([^()]*\)", "\x01", head)) != head:
+            head = flat
+        if not (method := _METHOD.search(re.split(r"(?<!:):(?!:)", head)[0])):
+            continue
+        owner = re.findall(r"([A-Za-z_]\w*)\s*(?:<[^;{}]*>\s*)?::", method[1])[-1]
+        own = rf"\b(?:class|struct|union)\b(?:[^;{{}}:]|::)*\b{owner}\s*(?::(?!:)[^;{{}}]*)?\{{"
+        if not re.search(own, view):
+            name = "".join((method[1] + method[2]).split())
+            yield Finding("inline-method", line_of(view, function.offset), f"{name} belongs into its header")
 
 
 def anti_cheat(text: str, code: str, proven: frozenset[str]) -> Iterator[Finding]:
