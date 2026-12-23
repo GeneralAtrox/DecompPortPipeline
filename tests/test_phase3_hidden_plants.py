@@ -101,6 +101,32 @@ def test_msvc_itself_tells_of_a_file_outside(msvc, unread, line):
         compile_against_snapshot(msvc.snapshot, source, [job])
 
 
+# With no `\` before a line end or `"`, the bytes say nothing: MSVC 7.0 takes any byte behind a lead
+# byte, so only `/E` can tell, by the pragma that it writes.
+_UNSEEN = {
+    "a quoted byte": "static int dp_c = '\x83\\'; static char* dp_s = \"'/*\";\n@\n// */",
+    "two backslashes": 'static char* dp_s = "\x83\\\\"/*";\n@\n// */',
+    "a trigraph": 'static char* dp_s = "\x83\\??/"/*";\n@\n// */',
+    "a taken quote": 'static char* dp_s = "\x83"x" "/*";\n@\n// */',
+    "a taken line end": "// \x83\n/*\n@\n//*/",
+}
+
+
+@needs(MSVC7 / "cl.exe")
+@pytest.mark.parametrize("form", _UNSEEN)
+def test_msvc_tells_of_a_pasted_locale(form):
+    with short_temp_dir("pasted locale") as folder:
+        project = HiddenProject(folder, _msvc7)
+        include = f'#include "{(project.extra / "Loose.h").as_posix()}"'
+        text = '#define C(a,b) a##b\nC(__prag,ma)(setlocale(".932"))\n'
+        text += _UNSEEN[form].replace("@", include)
+        source, job = text.encode() + b"\n" + SOURCE, project.job(SOURCE)
+        assert risky_readings(source) == ()
+        with pytest.raises(SnapshotError, match="another locale"):
+            compile_against_snapshot(project.snapshot, source, [job])
+        assert not project.freezes(text)
+
+
 @real
 def test_a_name_that_only_a_line_directive_gives_is_no_file(msvc):
     job = msvc.job(SOURCE)

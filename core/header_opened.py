@@ -2,8 +2,9 @@
 path of every file that it goes into.
 
 It is a backstop beside the reading of the text (`c_phases`, `header_escape`), not a replacement for
-it. `/E` need not read as the compile does: a locale that a pragma sets can change which lines are
-joined in the compile but not here, and what a PCH stands for is read here as plain text."""
+it. `/E` need not read as the compile does: what a PCH stands for is read here as plain text, and a
+locale that a pragma sets changes which bytes belong together in the compile but not here. So such a
+pragma is refused: `/E` writes it with its macros expanded, also one that `##` puts together."""
 from __future__ import annotations
 
 import os
@@ -19,6 +20,7 @@ from matching.multi_ver import CompileError, compiler_environment
 _OPENED = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"', re.MULTILINE)
 _SAID = re.compile(rb'#[ \t]*line[ \t]+\d+[ \t]+"([^"\r\n]*)"')
 _COMPILES = re.compile(r"[-/](?:c|Fo.*)", re.DOTALL)
+_LOCALE = re.compile(rb"(?:__pragma\s*\(|#[ \t]*pragma\b)\s*setlocale\b")
 
 
 def can_tell(job) -> bool:
@@ -32,8 +34,9 @@ def can_tell(job) -> bool:
 
 
 def refuse_opened(job, source: bytes, folder: Path, copies: Sequence[Path]) -> str:
-    """`EscapeError` if the compiler opens a file outside the snapshot `folder` for this source.
-    Otherwise what stopped the preprocessor before the end, or an empty text."""
+    """`EscapeError` if the compiler opens a file outside the snapshot `folder` for this source, or
+    is given another locale. Otherwise what stopped the preprocessor before the end, or an empty
+    text."""
     key = f"opened {folder} {job.build_id} {job.source_name} {source!r}"
     with short_temp_dir(key) as temp:
         names, error = _opened(job, source, temp)
@@ -66,7 +69,10 @@ def _opened(job, source: bytes, temp: Path) -> tuple[list[str], str]:
             raise CompileError(f"no list of opened files after {job.timeout_s:g} s") from None
         except OSError as error:
             raise CompileError(f"cannot start {command[0]}: {error}") from error
-    names = list(map(_path, dict.fromkeys(_OPENED.findall(text.read_bytes()))))
+    written = text.read_bytes()
+    if _LOCALE.search(written):
+        raise EscapeError(f"{job.build_id} is given another locale, which can hide an include")
+    names = list(map(_path, dict.fromkeys(_OPENED.findall(written))))
     told = log.read_bytes().decode("utf-8", "replace").strip()
     return names, f"exit code {result.returncode}: {told[-500:]}" if result.returncode else ""
 
