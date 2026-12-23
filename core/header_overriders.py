@@ -12,10 +12,11 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Collection, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
+from core.c_phases import joined_text
 from core.header_index import HeaderTree
 from core.header_macros import (
     WORD,
@@ -103,6 +104,18 @@ def _noted(code: str) -> str:
     return _HEAD.sub(lambda m: f"{m[0]}\x1e{m.end()}\x1e" if m[2] == "{" else m[0], code)
 
 
+def _only_joined(code: str, file: str) -> _Scan:
+    """What shows only when trigraphs and joined lines are read, as a name split over two lines
+    does. No compiler is asked about such a class: its place in the file is not known."""
+    joined = joined_text(code)
+    if joined == code:
+        return (), ()
+    derived, aliases = _scan(joined, file)
+    known = {(one.name, one.bases) for one in _scan(code, file)[0]}
+    new = (one for one in derived if (one.name, one.bases) not in known)
+    return tuple(replace(one, place=None) for one in new), aliases
+
+
 def unproven_overriders(
     tree: HeaderTree, target: str, names: Collection[str], shown: Collection[_Place],
     system: tuple[Path, ...] = (),
@@ -129,9 +142,11 @@ def unproven_overriders(
 
     for path, source in tree.files.items():
         note(_scan(source.code, str(path)))
+        note(_only_joined(source.code, str(path)))
         whole = macros.code(tree, path)
         if whole != source.code:
             note(_scan(whole, str(path)))
+            note(_only_joined(whole, str(path)))
         if used := macros.shaping(whole):
             for text in expansions(_noted(whole), used):
                 note(_scan(text, str(path), True))
@@ -165,7 +180,7 @@ def _is_unproven(one: _Derived, macros: MacroTable, names: Collection[str], is_s
     if not one.is_whole:
         return True
     body = without_strings(one.body)
-    words = macros.reach(WORD.findall(body))
+    words = macros.reach(WORD.findall(body) + WORD.findall(without_strings(joined_text(one.body))))
     if _ODD.search(body) or macros.pastes(words):  # not even its members are known
         return True
     return not is_shown and not words.isdisjoint(names)

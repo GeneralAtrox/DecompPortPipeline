@@ -50,6 +50,9 @@ def test_control_is_accepted(project, control):
     b"#define warning x", b"#define include_alias x", b"#/**/define/**/pack x", b"??=define pack x",
     b"#def\\\nine pack x", b"#pragma/**/A", b"__pragma(A(1))", b"#define P __pragma\nP(A)",
     b'_Pragma("A(1)")', b'#pragma hdrstop("C:/x.pch")', b"#include <\t D:/x.h>", b"#include < ../x.h>",
+    b'#pragma setlocale("japanese")', b'#pragma setlocale(".932")', b'__pragma(setlocale("japanese"))',
+    b'_Pragma("setlocale(\\".932\\")")', b'__pragma(warning(push)) __pragma(setlocale(".932"))',
+    b"__pragma(warning(push)) __pragma(A(1))",
 ])  # fmt: skip
 def test_what_may_hide_an_include_is_seen(data):
     assert risky_readings(data)

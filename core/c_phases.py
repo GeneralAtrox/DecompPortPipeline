@@ -34,18 +34,20 @@ _NAMED = re.compile(rf"{_BLANK}*{_LITERAL}")
 _BLANKS = "".join(map(chr, range(0x21)))
 _LONE_RETURN = re.compile(rb"\r(?!\n)")
 # MSVC expands macros in a `#pragma`, so only one that begins with a known word is what it seems, and
-# no macro may have the name of such a word.
+# no macro may have the name of such a word. `setlocale` is not one: under a Japanese locale 0x83 0x5C
+# is a single character, so MSVC does not join lines where these readings do.
 SAFE_PRAGMAS = frozenset(
     "once pack warning comment data_seg code_seg bss_seg const_seg init_seg inline_depth "
     "inline_recursion auto_inline intrinsic function optimize message hdrstop vtordisp component "
-    "push_macro pop_macro pointers_to_members setlocale runtime_checks check_stack strict_gs_check "
+    "push_macro pop_macro pointers_to_members runtime_checks check_stack strict_gs_check "
     "section alloc_text deprecated region endregion "
     # Other compilers' pragmas, which headers of MSVC, DirectX and games hold. MSVC skips them.
     "aux clang export force_align map option parameter".split()
 )
 _RESERVED = SAFE_PRAGMAS | {"include_alias"}
 _PRAGMA = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*pragma\b{_BLANK}*(\w*)([^\n]*)", re.MULTILINE)
-_PRAGMA_OPERATOR = re.compile(r"\b(?:__pragma|_Pragma)\b(?:\s*\(\s*(?:L?\"\s*)?(\w+))?[^\n]*")
+# It takes nothing after the word, so that a second one on the same line is read too.
+_PRAGMA_OPERATOR = re.compile(r"\b(?:__pragma|_Pragma)\b(?:\s*\(\s*(?:L?\"\s*)?(\w+))?")
 _DEFINE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*define\b{_BLANK}*(\w+)", re.MULTILINE)
 # Any other `#pragma` or `#define` than a plain one that is allowed: quick to look for.
 _UNUSUAL = re.compile(
@@ -80,10 +82,14 @@ def without_comments(text: str, lexer: re.Pattern[str] = _LEXERS[0]) -> str:
     return lexer.sub(lambda m: " " if m[0].startswith(("//", "/*")) else m[0], text)
 
 
+def joined_text(text: str) -> str:
+    """A text without trigraphs and joined lines."""
+    return _JOINED_LOOSELY.sub("", replace_trigraphs(text.replace("\r\n", "\n")))
+
+
 def plain_text(text: str) -> str:
     """A text without trigraphs, joined lines and comments."""
-    text = replace_trigraphs(text.replace("\r\n", "\n"))
-    return without_comments(_JOINED_LOOSELY.sub("", text))
+    return without_comments(joined_text(text))
 
 
 def _decoded(data: bytes) -> str:
@@ -149,7 +155,7 @@ def _readings(code: str) -> Iterator[Reading]:
             yield Reading(match[0].strip(), None)
     for match in _PRAGMA_OPERATOR.finditer(code):
         if match[1] not in SAFE_PRAGMAS:
-            yield Reading(match[0].strip(), None)
+            yield Reading(code[match.start() :].partition("\n")[0].strip(), None)
     for match in _DEFINE.finditer(code):
         if match[1] in _RESERVED:
             yield Reading(f"it defines {match[1]}, the name of a pragma", None)

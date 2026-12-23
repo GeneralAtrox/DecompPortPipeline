@@ -47,6 +47,9 @@ HEADERS = {
     + _family("ToneP", "Toll", "#ifdef KID_K\nclass KidP : public ToneP\n{\npublic:\n\t@LOUD\n};\n#endif")
     + _family("ToneQ", "Knock", "struct OuterQ\n{\n\tinterface KidQ : public ToneQ\n\t{\n\t\t@LOUD\n\t};\n};")
     + _family("ToneR", "OnStep", "class KidR : public ToneR\n{\npublic:\n\tLOUD_OF(Step);\n};")
+    + _family("ToneS", "Stomp", "struct OuterS\n{\n\tstruct KidS : public ToneS\n\t{\n\t\t"
+              + _LOUD.format("Sto\\\nmp") + "\n\t};\n};")
+    + _family("ToneT", "Wail", "struct OuterT\n{\n\tstruct KidT : public To\\\nneT\n\t{\n\t\t@LOUD\n\t};\n};")
     # Controls: the same forms, with bodies that say nothing of the function.
     + _family("ToneI", "Buzz", "DECLARE_KID(KidI, ToneI)\n{\npublic:\n\tvirtual void Drop();\n};")
     + _family("ToneJ", "Whir", "interface KidJ : public ToneJ\n{\n\tvirtual void Drop();\n};")
@@ -95,6 +98,11 @@ _SOURCES = {
         '#define pack include_ ## alias\n#pragma pack("z.h", "{0}")\n#include "z.h"'
     ),
     "a line joined behind two returns": '#inc\\\r\r\nlude "{0}"',
+    # Written as UTF-8, `\x83` is C2 83. To cp932 C2 is one character and 83 takes the `\` with it,
+    # so the comment ends at its line and the `#include` is live.
+    "a locale that keeps a comment from going on": (
+        '#pragma setlocale("japanese")\n// \x83\\\n#include "{0}"'
+    ),
 }
 Hidden = Callable[[HiddenProject], bool]
 FAULTS: dict[str, Hidden] = {
@@ -122,6 +130,8 @@ _HIDDEN_KIDS = {
     "a class by a macro that is defined again": ("ToneH", "Hiss"),
     "a class on a condition": ("ToneP", "Toll"),
     "a class that includes its members on a condition": ("ToneK", "Purr"),
+    "a function whose name a joined line splits": ("ToneS", "Stomp"),
+    "a base whose name a joined line splits": ("ToneT", "Wail"),
 }
 FAULTS |= {
     "an include with a zero byte in its path": lambda p: p.reads_with_zeros(),

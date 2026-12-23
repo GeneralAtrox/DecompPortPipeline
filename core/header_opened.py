@@ -1,5 +1,9 @@
 """Ask MSVC itself which files it opens. `cl /E` only preprocesses, and writes a `#line` with the
-path of every file that it goes into. That is the truth however a text spells its includes."""
+path of every file that it goes into.
+
+It is a backstop beside the reading of the text (`c_phases`, `header_escape`), not a replacement for
+it. `/E` need not read as the compile does: a locale that a pragma sets can change which lines are
+joined in the compile but not here, and what a PCH stands for is read here as plain text."""
 from __future__ import annotations
 
 import os
