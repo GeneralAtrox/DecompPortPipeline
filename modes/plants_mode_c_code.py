@@ -17,11 +17,12 @@ from matching.doctor_fixtures import ppc_compiler
 from matching.multi_ver import CompileError
 from modes.mode_c_oracle import CandidateError, OracleReport, judge_mode_c
 from modes.mode_c_ppc import ARCH, PpcFunction, PpcOracleBackend
-from modes.mode_c_vectors import Parameter
+from modes.mode_c_vectors import Parameter, make_vectors
 from modes.mode_c_zword import Callee, Code, ZwordEmulateBackend, visual_cpp
 from symbols.plant_report import PlantReport, judge_plants
 
 _VA, _TABLE, _HELPER = 0x80003100, 0x80004000, 0x80005000
+_BCTR, _NOP, _CMPLWI, _BGT = 0x4E800420, 0x60000000, 10, 0x4181
 _VALUES = ("b + 3", "b - 4", "b ^ 10", "b * 10", "b | 17", "b & 24", "b + 20", "b - 27", "b ^ 29", "b * 30",
            "b | 35", "b & 41")  # fmt: skip
 _CASES = [f"    case {number}: return {value};\n" for number, value in enumerate(_VALUES)]
@@ -40,6 +41,29 @@ _SWITCH_OTHERWISE = """int work(int a, int b)
     return r;
 }
 """
+
+
+def _tested(count: int, index: str, missing: Sequence[int] = (), *, test: str = "b < 3", first: int = 0,
+            otherwise: str = "") -> str:  # fmt: skip
+    """A switch behind a compare that says nothing of its index, or not on the way to it."""
+    cases = [f"    case {n}: return b * {7 * n + 3} + {n * n};\n"
+             for n in range(first, first + count) if n not in missing]  # fmt: skip
+    return (
+        f"int work(unsigned a, unsigned b)\n{{\n    if ({test}) return 1000;\n    switch ({index}) {{\n"
+        + "".join(cases) + otherwise + "    }\n    return 0;\n}\n"
+    )  # fmt: skip
+
+
+_LACKS_NINE = "mask of 16 with 9 cases missing, behind another compare"
+_MASK_OF_16 = "mask of 16 behind another compare"
+# The cases that no vector of two plain numbers comes to, of a switch on the low six bits of the first.
+_UNREACHED = tuple(sorted(set(range(64)) - {
+    one.arguments[0] & 63 for one in make_vectors((Parameter("int"), Parameter("int"))) if one.arguments[1] >= 3
+}))  # fmt: skip
+_NEVER = "    default: __assume(0);\n"
+_WIDE, _MASKED = _tested(64, "a & 63"), _tested(16, "a & 15")
+_ASSUMED = _tested(8, "a", otherwise=_NEVER)
+_SAME = _tested(8, "a", test="a < 3", first=3, otherwise=_NEVER)
 # Its last call is a jump, where the compiler knows how to make one of it.
 _THROUGH_POINTER = "typedef int (*Fn)(int);\nint work(Fn *a, int b)\n{\n    return b > 100 ? a[1](b) : b + 2;\n}\n"
 _LOCALS = """int helper(int *p, int n);
@@ -85,6 +109,7 @@ int work(int a, int b)
 """
 _INTS = (Parameter("int"), Parameter("int"))
 _INDEX = (Parameter("int", low=0, high=13), Parameter("int"))
+_FEW = Parameter("int", low=0, high=40)  # what else a switch of `_tested` is given
 _BUFFER = (Parameter("buffer", size=8), Parameter("int"))
 
 
@@ -109,6 +134,12 @@ def _without(text: str, *parts: str) -> str:
 def _is_whole(report: OracleReport) -> bool:
     """Every block was counted: twelve cases and what stands before them."""
     return report.blocks_hit == report.blocks_total >= 13 and "survived" not in dict(report.mutants).values()
+
+
+def _has_blocks(count: int) -> Callable[[OracleReport], bool]:
+    """The blocks of a switch of `_tested`: its cases, the compare, what it guards and the jump.
+    CodeWarrior also leaves one for no case, which a mask never comes to."""
+    return lambda report: report.blocks_hit >= max(count + 3, report.blocks_total - 1) and _none_survived(report)
 
 
 def _none_survived(report: OracleReport) -> bool:
@@ -139,6 +170,25 @@ FAULTS = {
     ),
     "the same local given twice": _Case(_TWO_LOCALS, _INTS, _TWO_LOCALS.replace("helper(m", "helper(l")),
     "local not changed between two calls": _Case(_KEEPS, _INTS, _without(_KEEPS, "    l[0] = r;\n")),
+    "mask of 64 without the 25 cases that no vector reaches, behind another compare": _Case(
+        _WIDE, (Parameter("int"), Parameter("int")), _tested(64, "a & 63", _UNREACHED)
+    ),
+    _LACKS_NINE: _Case(
+        _MASKED, (Parameter("int", low=0, high=6), _FEW), _tested(16, "a & 15", range(7, 16))
+    ),
+    "mask of 16 with 9 cases missing, behind a compare of the same number": _Case(
+        _tested(16, "a & 15", test="a < 3"), (Parameter("int", low=0, high=6), _FEW),
+        _tested(16, "a & 15", range(7, 16), test="a < 3"),
+    ),
+}  # fmt: skip
+_X64_UNBOUNDED = {
+    "switch without a default that lacks four cases": _Case(
+        _ASSUMED, (Parameter("int", low=0, high=3), _FEW), _tested(8, "a", range(4, 8), otherwise=_NEVER)
+    ),
+    "the same behind a compare of its own index": _Case(
+        _SAME, (Parameter("int", low=0, high=5), _FEW),
+        _tested(8, "a", range(6, 11), test="a < 3", first=3, otherwise=_NEVER),
+    ),
 }  # fmt: skip
 CONTROLS = {
     "switch of twelve cases": _Case(SWITCH, _INDEX, SWITCH, _is_whole),
@@ -150,16 +200,19 @@ CONTROLS = {
         _TWO_LOCALS, _INTS, _TWO_LOCALS.replace("l[2], m[2]", "m[2], l[2]"), _none_survived
     ),
     "local changed between two calls": _Case(_KEEPS, _INTS, _KEEPS, _none_survived),
+    _MASK_OF_16: _Case(
+        _MASKED, (Parameter("int", low=0, high=60), _FEW), _MASKED, _has_blocks(16)
+    ),
 }
 Judge = Callable[[_Case], OracleReport]
 
 
 def _judged(
     judge: Judge, faults: dict[str, _Case], controls: dict[str, _Case], others: dict[str, bool],
-    workers: int = 1,
+    sound: dict[str, bool], workers: int = 1,
 ) -> PlantReport:  # fmt: skip
-    """`others` are faults that were judged already. Cases with one original share its runs, so a
-    worker takes all of them."""
+    """`others` are faults that were judged already, and `sound` such controls. Cases with
+    one original share its runs, so a worker takes all of them."""
     groups: dict[str, dict[str, _Case]] = {}
     for name, case in (faults | controls).items():
         groups.setdefault(case.original, {})[name] = case
@@ -170,12 +223,30 @@ def _judged(
 
     with ThreadPoolExecutor(workers) as pool:
         found = {name: one for group in pool.map(judged, groups.values()) for name, one in group.items()}
-    return judge_plants(others | {name: found[name] for name in faults}, {name: found[name] for name in controls})
+    return judge_plants(
+        others | {name: found[name] for name in faults},
+        sound | {name: found[name] for name in controls},
+    )
 
 
 def _is_unread(report: OracleReport) -> bool:
     """Refused because of the jump, and not by chance for something else."""
     return not report.accepted and any("jump at" in reason for reason in report.reasons)
+
+
+_READ_WHOLE = "mask of 64, of which every case is read"
+
+
+def _reads_all(judge: Judge) -> bool:
+    """96 vectors do not reach 64 cases, so the switch itself is refused, but for that alone."""
+    report = judge(_Case(_WIDE, (Parameter("int", low=0, high=63), _FEW), _WIDE))
+    return report.blocks_total >= 64 + 3 and all("the vectors reach" in reason for reason in report.reasons)
+
+
+def _hide_a_block(backend: PpcOracleBackend | ZwordEmulateBackend) -> None:
+    """As if a jump to its last case had been overlooked. What lies behind that is for no case."""
+    last = sorted(set(backend._blocks.values()))[-2]
+    backend.__dict__["_blocks"] = {at: block for at, block in backend._blocks.items() if block != last}
 
 
 # --- PowerPC ------------------------------------------------------------------------------------
@@ -188,8 +259,10 @@ def _ppc_compiled(source: str) -> ObjectUnit:
         raise CandidateError(str(error)) from error
 
 
-def ppc_program(source: str, has_table: bool = True) -> PpcFunction:
-    """The function as a linker puts it into a program, with its jump table and its callee."""
+def ppc_program(source: str, has_table: bool = True, is_checked: bool = True) -> PpcFunction:
+    """The function as a linker puts it into a program, with its jump table and its callee. One that
+    is not `is_checked` lacks the last compare before its jump, as code of a compiler that sees that
+    a mask bounds the index."""
     record = _ppc_compiled(source).slice_symbol("work")
     code, table = bytearray(record.raw_bytes), b""
     for reloc in record.relocs:
@@ -200,6 +273,12 @@ def ppc_program(source: str, has_table: bool = True) -> PpcFunction:
         table = struct.pack(f">{len(reloc.target_relocs)}I", *(_VA + one.addend for one in reloc.target_relocs))
         half = _TABLE >> 16 if reloc.kind == "R_PPC_ADDR16_HA" else _TABLE & 0xFFFF
         struct.pack_into(">H", code, reloc.offset, half)
+    if not is_checked:
+        words = [struct.unpack_from(">I", code, at)[0] for at in range(0, len(code), 4)]
+        place = max(at for at, word in enumerate(words[: words.index(_BCTR)]) if word >> 26 == _CMPLWI)
+        if words[place + 1] >> 16 != _BGT:
+            raise AssertionError("the compare of the index has no branch behind it")
+        struct.pack_into(">2I", code, 4 * place, _NOP, _NOP)
     sections = [SectionView(1, ".text", _VA, len(code), 0, bytes(code), executable=True)]
     if table and has_table:
         sections.append(SectionView(2, ".data", _TABLE, len(table), 0, table))
@@ -207,18 +286,29 @@ def ppc_program(source: str, has_table: bool = True) -> PpcFunction:
     return PpcFunction(image, _VA, len(code), {"helper": _HELPER})
 
 
-def judge_ppc(case: _Case, has_table: bool = True) -> OracleReport:
+def judge_ppc(case: _Case, has_table: bool = True, is_checked: bool = True, hides: bool = False) -> OracleReport:
     callees = {"helper": 2} if "helper" in case.original else {}
-    original = ppc_program(case.original, has_table)
+    original = ppc_program(case.original, has_table, is_checked)
     backend = PpcOracleBackend(original, "work", case.parameters, _ppc_compiled, callees)
+    if hides:
+        _hide_a_block(backend)
     return judge_mode_c(backend, case.candidate)
 
 
 def run_ppc_code_plants() -> PlantReport:
     # No vector takes the jump, so that nothing but the look at the code can tell.
     beside = judge_ppc(_Case(SWITCH, (Parameter("int", low=12), Parameter("int")), SWITCH), has_table=False)
-    hidden = {"jump whose table is nowhere": not _is_unread(beside)}
-    return _judged(judge_ppc, FAULTS, CONTROLS, hidden)
+    lacking, sound = FAULTS[_LACKS_NINE], CONTROLS[_MASK_OF_16]
+    hidden = {
+        "jump whose table is nowhere": not _is_unread(beside),
+        "mask of 16 with 9 cases missing, and no compare of its own": judge_ppc(lacking, is_checked=False).accepted,
+        "run through a block that nobody saw": judge_ppc(sound, hides=True).accepted,
+    }
+    whole = judge_ppc(sound, is_checked=False)
+    return _judged(judge_ppc, FAULTS, CONTROLS, hidden, {
+        _READ_WHOLE: _reads_all(judge_ppc),
+        "mask of 16 without a compare of its own": whole.accepted and sound.needs(whole),
+    })
 
 
 # --- x86-64 -------------------------------------------------------------------------------------
@@ -227,8 +317,12 @@ def run_ppc_code_plants() -> PlantReport:
 _X64_FAULTS = (
     "switch with four of its twelve cases", "local array that is never filled", "local array half filled",
     "store after the call that reads it",
+    "mask of 64 without the 25 cases that no vector reaches, behind another compare",
+    "mask of 16 with 9 cases missing, behind a compare of the same number",
 )  # fmt: skip
-_X64_CONTROLS = ("switch of twelve cases", "local array filled", "store before the call")
+_X64_CONTROLS = (
+    "switch of twelve cases", "local array filled", "store before the call", _MASK_OF_16,
+)  # fmt: skip
 
 
 def x64_judge(compiler: Path, home: Path) -> Judge:
@@ -236,7 +330,7 @@ def x64_judge(compiler: Path, home: Path) -> Judge:
 
     @cache
     def backend(original: str, parameters: tuple[Parameter, ...]) -> ZwordEmulateBackend:
-        folder = home / hashlib.sha256(original.encode()).hexdigest()[:8]
+        folder = home / hashlib.sha256(repr((original, parameters)).encode()).hexdigest()[:8]
         (folder / "original").mkdir(parents=True)
         path = visual_cpp(compiler)(original, folder / "original")
         code = Code(path, "work", 0x10001000, load_object(path).slice_symbol("work").raw_bytes)
@@ -245,8 +339,11 @@ def x64_judge(compiler: Path, home: Path) -> Judge:
             code, "work", parameters, visual_cpp(compiler), folder / "candidates", callees
         )
 
-    def judge(case: _Case) -> OracleReport:
-        return judge_mode_c(backend(case.original, case.parameters), case.candidate, max_mutants=4)
+    def judge(case: _Case, hides: bool = False) -> OracleReport:
+        one = backend(case.original, case.parameters)
+        if hides:
+            _hide_a_block(one)
+        return judge_mode_c(one, case.candidate, max_mutants=4)
 
     return judge
 
@@ -256,8 +353,12 @@ def run_x64_code_plants(compiler: Path) -> PlantReport:
         judge = x64_judge(compiler, Path(folder) / "x")
         never = Parameter("int", low=0, high=100)
         pointer = judge(_Case(_THROUGH_POINTER, (Parameter("buffer", size=16), never), _THROUGH_POINTER))
+        unbounded = {name: not _is_unread(judge(case)) for name, case in _X64_UNBOUNDED.items()}
+        hidden = _Case(SWITCH, (Parameter("int", low=0, high=12), _FEW), SWITCH)
+        unbounded["run through a block that nobody saw"] = judge(hidden, hides=True).accepted
         return _judged(
             judge, {name: FAULTS[name] for name in _X64_FAULTS},
             {name: CONTROLS[name] for name in _X64_CONTROLS},
-            {"jump through a pointer": not _is_unread(pointer)}, workers=3,
+            {"jump through a pointer": not _is_unread(pointer)} | unbounded,
+            {_READ_WHOLE: _reads_all(judge)}, workers=3,
         )  # fmt: skip

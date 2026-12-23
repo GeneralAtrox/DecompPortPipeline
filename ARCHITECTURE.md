@@ -210,8 +210,10 @@ D:\DecompilePipeline\
 │   ├── mode_c_oracle.py         # 96-vector behavioral judge (48 dev + 48 hidden) + block cov + mutation kills
 │   ├── mode_c_callable.py       # Backend on small Python functions, to prove the judge itself
 │   ├── mode_c_ppc.py            # Backend for PowerPC: the retail code against what mwcceppc makes; nothing is started
+│   ├── jump_ranges.py           # What each way to an instruction leaves known of the registers: an index's bound, its copies
 │   ├── jump_tables.py           # Where PowerPC `switch` jumps lead; one that can't be read refuses the function
 │   ├── jump_tables_64.py        # The same for x86-64 and AArch64
+│   ├── linked_x64.py            # The code of an x86-64 object that nobody linked, as it reads in an image
 │   ├── ppc_model.py             # What 32-bit PowerPC integer code does, instruction by instruction
 │   ├── mode_c_portpipeline.py   # Backend for PowerPC through PortPipeline's emulator and judge
 │   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword's emulator

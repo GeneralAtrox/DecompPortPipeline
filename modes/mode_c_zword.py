@@ -12,7 +12,7 @@ import os
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from functools import cached_property
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Callable, Hashable, Mapping, Sequence
 
@@ -21,8 +21,9 @@ import capstone
 from core.broker_zword import ZWORD_DEFAULT, ZWORD_NAMES, vet_binary, vet_tool
 from core.cleanroom import assert_clean_room_path
 from formats import FormatError, load_binary, load_object
-from modes.jump_tables import Read, Targets
-from modes.jump_tables_64 import disassembled, jumps_64, linked_x64
+from modes.jump_tables import Read
+from modes.jump_tables_64 import disassembled, jumps_64
+from modes.linked_x64 import linked_x64
 from modes.mode_c_blocks import Step, blocks_of
 from modes.mode_c_memory import Moment, Stack, seen_by_callees
 from modes.mode_c_mutants import Mutant, c_mutants
@@ -44,7 +45,7 @@ _STACK_JUNK = 1024  # bytes below the frame of the caller
 _STACK_ENTRY = 0x7FEF_FFFF_EFF8
 _STACK_SIZE = 0x10_0000
 _HOME = 0x28  # above it: the return address, and room of the callee's own for four arguments
-MAX_WINDOWS = 8  # runs of MAX_TRACE instructions that are looked through for the calls
+MAX_WINDOWS = 32  # runs of MAX_TRACE instructions that are looked through
 # What the caller has in the registers that a function must give back. Where these numbers lie on the
 # stack, they were saved there.
 _KEPT = {
@@ -75,6 +76,16 @@ class Callee:
     original: str
     candidate: str
     arity: int
+
+
+@dataclass(frozen=True)
+class _Layout:
+    """The basic block of each instruction that a function can come to. One that `is_moved` was laid
+    out for `va`, and may be run at another address."""
+
+    va: int
+    blocks: Mapping[int, int]
+    is_moved: bool = False
 
 
 def visual_cpp(tool: Path, flags: Sequence[str] = ("/O2", "/GS-")) -> Compile:
@@ -113,6 +124,7 @@ class ZwordEmulateBackend:
     timeout_s: float = 60.0
     fills: tuple[Fill, ...] = ("zero", "junk")
     _objects: dict[str, Path] = field(default_factory=dict, repr=False)
+    _layouts: dict[Path, _Layout] = field(default_factory=dict, repr=False)  # of the candidates
     _known: dict[tuple, Trace] = field(default_factory=dict, repr=False)  # runs that were made
     _is_object: bool = field(default=False, repr=False)
 
@@ -130,29 +142,35 @@ class ZwordEmulateBackend:
     def vectors(self) -> Sequence[Vector]:
         return make_vectors(self.parameters, [callee.original for callee in self.callees])
 
-    @cached_property
-    def _jumps(self) -> dict[int, Targets]:
-        """The indirect jumps of the original. Its file is only opened if it has any."""
-        code, va, read = self.original.code, self.original.va, lambda place, size: None
-        if not jumps_64(disassembled(ARCHES[self.arch], code, va), read):
-            return {}
-        try:
-            code, read = self._memory()
-        except FormatError as error:
-            raise OracleError(f"the original's jump tables cannot be read: {error}") from error
-        jumps = jumps_64(disassembled(ARCHES[self.arch], code, va), read)
+    def _laid_out(self, code: bytes, va: int, memory: Callable[[], tuple[bytes, Read]], whose: str) -> dict[int, int]:
+        """The block of each instruction. `memory` is only asked for if there are indirect jumps."""
+        rows = disassembled(ARCHES[self.arch], code, va)
+        jumps = jumps_64(rows, lambda place, size: None)
+        if jumps:
+            try:
+                linked, read = memory()
+            except FormatError as error:
+                raise OracleError(f"the {whose}'s jump tables cannot be read: {error}") from error
+            jumps = jumps_64(disassembled(ARCHES[self.arch], linked, va), read)
         if unknown := [place for place, targets in jumps.items() if targets is None]:
-            raise OracleError(f"nobody knows where the original's jump at {unknown[0]:#x} leads")
-        return jumps
+            raise OracleError(f"nobody knows where the {whose}'s jump at {unknown[0]:#x} leads")
+        steps = []
+        for row in rows:
+            if (targets := jumps.get(row.address)) is not None:
+                steps.append(Step(row.address, targets, False))
+                continue
+            ends = row.group(capstone.CS_GRP_RET) or row.mnemonic in ("jmp", "b", "int3", "ud2", "udf")
+            targets = ()
+            if row.group(capstone.CS_GRP_JUMP) and row.operands and row.operands[-1].type == capstone.CS_OP_IMM:
+                targets = (row.operands[-1].imm,)
+            steps.append(Step(row.address, targets, not ends))
+        return blocks_of(steps)
 
     def _memory(self) -> tuple[bytes, Read]:
         """The original's code as it is in memory, and what lies around it."""
         code, va = self.original.code, self.original.va
         if self._is_object:
-            if self.arch != "x86_64":
-                return code, lambda place, size: None
-            record = load_object(self.original.path).slice_symbol(self.original.function)
-            return linked_x64(record.raw_bytes[: len(code)], va, record.relocs)
+            return self._object_memory(self.original.path, self.original.function, va, len(code))
         image = load_binary(self.original.path)
 
         def read(place: int, size: int) -> bytes | None:
@@ -163,30 +181,40 @@ class ZwordEmulateBackend:
 
         return code, read
 
+    def _object_memory(self, path: Path, name: str, va: int, size: int) -> tuple[bytes, Read]:
+        record = load_object(path).slice_symbol(name)
+        if self.arch != "x86_64":
+            return record.raw_bytes[:size], lambda place, size: None
+        return linked_x64(record.raw_bytes[:size], va, record.relocs)
+
     @cached_property
     def _blocks(self) -> dict[int, int]:
-        steps = []
-        for row in disassembled(ARCHES[self.arch], self.original.code, self.original.va):
-            if (targets := self._jumps.get(row.address)) is not None:
-                steps.append(Step(row.address, targets, False))
-                continue
-            ends = row.group(capstone.CS_GRP_RET) or row.mnemonic in ("jmp", "b", "int3", "ud2", "udf")
-            targets = ()
-            if row.group(capstone.CS_GRP_JUMP) and row.operands and row.operands[-1].type == capstone.CS_OP_IMM:
-                targets = (row.operands[-1].imm,)
-            steps.append(Step(row.address, targets, not ends))
-        return blocks_of(steps)
+        return self._laid_out(self.original.code, self.original.va, self._memory, "original")
+
+    def _candidate_layout(self, path: Path) -> _Layout:
+        if path not in self._layouts:
+            va = self.original.va
+            try:
+                code = load_object(path).slice_symbol(self.symbol).raw_bytes
+                memory = partial(self._object_memory, path, self.symbol, va, len(code))
+                blocks = self._laid_out(code, va, memory, "candidate")
+            except (FormatError, OracleError) as error:
+                raise CandidateError(str(error)) from error
+            self._layouts[path] = _Layout(va, blocks, True)
+        return self._layouts[path]
 
     def blocks(self) -> frozenset[int]:
         return frozenset(self._blocks.values())
 
     def reference(self, vectors: Sequence[Vector], fill: Fill) -> list[Trace]:
         names = {callee.original: callee for callee in self.callees}
-        return self._run_all(self.original.path, self.original.function, vectors, fill, names)
+        layout = _Layout(self.original.va, self._blocks)
+        return self._run_all(self.original.path, self.original.function, vectors, fill, names, layout)
 
     def candidate(self, source: str, vectors: Sequence[Vector], fill: Fill) -> list[Trace]:
         names = {callee.candidate: callee for callee in self.callees}
-        return self._run_all(self._object(source), self.symbol, vectors, fill, names)
+        path = self._object(source)
+        return self._run_all(path, self.symbol, vectors, fill, names, self._candidate_layout(path))
 
     def mutants(self, source: str) -> Sequence[Mutant]:
         return c_mutants(source, self.symbol)
@@ -205,20 +233,22 @@ class ZwordEmulateBackend:
         return self._objects[key]
 
     def _run_all(
-        self, path: Path, function: str, vectors: Sequence[Vector], fill: Fill, names: Mapping[str, Callee]
-    ) -> list[Trace]:
+        self, path: Path, function: str, vectors: Sequence[Vector], fill: Fill, names: Mapping[str, Callee],
+        layout: _Layout,
+    ) -> list[Trace]:  # fmt: skip
         def run(vector: Vector) -> Trace:
             key = path, function, vector.content, fill
             if key not in self._known:
-                self._known[key] = self._run(path, function, vector, fill, names)
+                self._known[key] = self._run(path, function, vector, fill, names, layout)
             return self._known[key]
 
         with ThreadPoolExecutor(WORKERS) as pool:
             return list(pool.map(run, vectors))
 
     def _run(
-        self, path: Path, function: str, vector: Vector, fill: Fill, names: Mapping[str, Callee]
-    ) -> Trace:
+        self, path: Path, function: str, vector: Vector, fill: Fill, names: Mapping[str, Callee],
+        layout: _Layout,
+    ) -> Trace:  # fmt: skip
         given = []
         for value in vector.arguments:
             given += ["--arg", f"hex:{value.hex()}" if isinstance(value, bytes) else str(value)]
@@ -234,7 +264,7 @@ class ZwordEmulateBackend:
             return self._emulate(path, function, [*given, "--max-instructions", str(limit), *more])
 
         try:
-            return self._trace(emulate, names)
+            return self._trace(emulate, names, layout)
         except subprocess.TimeoutExpired:
             return Trace(fault=f"no end after {self.timeout_s:g} s")
 
@@ -256,20 +286,26 @@ class ZwordEmulateBackend:
             raise OracleError(f"zword did not run {function}: {str(answer)[:300]}")
         return answer
 
-    def _trace(self, emulate: Callable[..., dict], names: Mapping[str, Callee]) -> Trace:
-        """What one run gave. Anything that is not wholly known makes it a fault."""
+    def _trace(self, emulate: Callable[..., dict], names: Mapping[str, Callee], layout: _Layout) -> Trace:
+        """What one run gave. Anything that is not wholly known makes it a fault, and so does an
+        instruction in none of the function's blocks: then a jump leads where nobody saw it lead."""
         answer = emulate()
         stop, calls, memory = answer["stop"], answer["calls"], answer["memory_written"]
-        ran = [int(row["at"], 16) for row in answer.get("trace", ())]
-        blocks = frozenset(filter(None, map(self._blocks.get, ran)))
         if answer["status"] != "complete" or stop["reason"] != "returned":
             why = stop.get("why") or stop.get("instruction") or ""
-            return Trace(blocks=blocks, fault=f"{stop['reason']} {why}".strip())
+            return Trace(fault=f"{stop['reason']} {why}".strip())
+        ran = self._ran(answer, emulate)
+        if len(ran) != answer["instructions"]:
+            return Trace(fault="it runs too long to see all of it")
+        moved = int(answer["entry"]["address"], 16) - layout.va if layout.is_moved else 0
+        blocks = frozenset(layout.blocks[at - moved] for at in ran if at - moved in layout.blocks)
+        if unseen := [at for at in ran if at - moved not in layout.blocks]:
+            return Trace(blocks=blocks, fault=f"it comes to {unseen[0]:#x}, which is in no known block")
         if calls["truncated"] or memory["next_offset"] is not None:
             return Trace(blocks=blocks, fault="it did more than Zword lists")
         try:
             writes, _ = self._written(answer)
-            made = self._calls(answer, emulate, names, bool(writes))
+            made = self._calls(answer, emulate, names, bool(writes), ran)
         except _NotKnown as error:
             return Trace(blocks=blocks, fault=str(error))
         found = answer["return"]
@@ -304,8 +340,9 @@ class ZwordEmulateBackend:
         return writes, own
 
     def _calls(
-        self, answer: dict, emulate: Callable[..., dict], names: Mapping[str, Callee], has_written: bool
-    ) -> tuple[Call, ...]:
+        self, answer: dict, emulate: Callable[..., dict], names: Mapping[str, Callee], has_written: bool,
+        ran: Sequence[int],
+    ) -> tuple[Call, ...]:  # fmt: skip
         """The calls, each with the memory that its callee finds. For that the run is made again, up
         to the call. A run that left nothing in memory, and gives no address of its own, needs none."""
         targets, given = [], []
@@ -319,7 +356,7 @@ class ZwordEmulateBackend:
         if not has_written and not any(low <= value < high for values in given for value in values):
             return tuple(map(Call, targets, given))
         moments = []
-        for values, count in zip(given, self._when(answer, emulate) if given else ()):
+        for values, count in zip(given, self._when(answer, ran)):
             writes, own = {}, {}
             if count:
                 before = emulate("--include-stack", limit=count)
@@ -330,20 +367,26 @@ class ZwordEmulateBackend:
         return tuple(Call(name, *seen) for name, seen in zip(targets, seen_by_callees(moments)))
 
     @staticmethod
-    def _when(answer: dict, emulate: Callable[..., dict]) -> list[int]:
-        """How many instructions ran before each call."""
+    def _ran(answer: dict, emulate: Callable[..., dict]) -> list[int]:
+        """The address of each instruction that ran, or only of the last ones if there are too many."""
         total, rows = answer["instructions"], list(answer["trace"])
-        while len(rows) < total and len(rows) < MAX_WINDOWS * MAX_TRACE:
-            rows = [*emulate(limit=total - len(rows))["trace"], *rows]
-        first, ran = total - len(rows), [int(row["at"], 16) for row in rows]
+        while len(rows) < total <= MAX_WINDOWS * MAX_TRACE:
+            earlier = emulate(limit=total - len(rows))["trace"]
+            if not earlier:
+                break
+            rows = [*earlier, *rows]
+        return [int(row["at"], 16) for row in rows]
+
+    @staticmethod
+    def _when(answer: dict, ran: Sequence[int]) -> list[int]:
+        """How many instructions ran before each call."""
         found: list[int] = []
-        for row in reversed(answer["calls"]["rows"]):  # the last ones are surely among the rows
-            place = int(row["at"], 16)
-            end = found[-1] - first if found else len(ran)
+        for row in reversed(answer["calls"]["rows"]):
+            place, end = int(row["at"], 16), found[-1] if found else len(ran)
             at = next((at for at in range(end - 1, -1, -1) if ran[at] == place), None)
             if at is None:
-                raise _NotKnown("it runs too long to see what its callees find")
-            found.append(first + at)
+                raise _NotKnown(f"a call at {place:#x} that is not among what ran")
+            found.append(at)
         return found[::-1]
 
 

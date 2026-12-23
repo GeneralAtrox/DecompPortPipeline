@@ -12,7 +12,7 @@ from functools import cached_property
 from core.schema import RelocSite, SliceRecord
 from formats import FormatError, ObjectUnit
 from formats.base import BinaryImage
-from modes.jump_tables import ppc_jumps
+from modes.jump_tables import Read, ppc_jumps
 from modes.mode_c_blocks import Step, blocks_of
 from modes.mode_c_memory import Moment, Stack, seen_by_callees
 from modes.mode_c_mutants import Mutant, c_mutants
@@ -44,6 +44,10 @@ class PpcFunction:
 
 def _words(code: bytes) -> tuple[int, ...]:
     return struct.unpack(f">{len(code) // 4}I", code[: len(code) & ~3])
+
+
+def _blocks_in(text: Text) -> dict[int, int]:
+    return blocks_of([Step(at, *text.step(at)) for at in range(text.va, text.end, 4)])
 
 
 class _Memory:
@@ -155,7 +159,7 @@ class PpcOracleBackend:
     callees: Mapping[str, int] = field(default_factory=dict)
     returns: int = 32
     fills: tuple[Fill, ...] = ("zero", "junk")
-    _made: dict[str, tuple[Text, bytes, Hashable]] = field(default_factory=dict, repr=False)
+    _made: dict[str, tuple[Text, bytes, dict[int, int], Hashable]] = field(default_factory=dict, repr=False)
 
     def __post_init__(self) -> None:
         if self.original.image.arch != ARCH:
@@ -178,10 +182,13 @@ class PpcOracleBackend:
             target = place + ((word & 0x03FFFFFC) ^ 0x02000000) - 0x02000000
             if word >> 26 == 18 and not one.va <= target < text.end and target in at:
                 calls[place] = at[target]
-        jumps = ppc_jumps(one.va, words, self._constant, one.registers)
+        return Text(one.va, words, calls, {}, self._jumps(words, self._constant, "original"))
+
+    def _jumps(self, words: Sequence[int], read: Read, whose: str) -> dict[int, tuple[int, ...]]:
+        jumps = ppc_jumps(self.original.va, words, read, self.original.registers)
         if unknown := [place for place, targets in jumps.items() if targets is None]:
-            raise OracleError(f"nobody knows where the original's jump at {unknown[0]:#x} leads")
-        return Text(one.va, words, calls, {}, jumps)
+            raise OracleError(f"nobody knows where the {whose}'s jump at {unknown[0]:#x} leads")
+        return jumps
 
     def _constant(self, place: int, size: int) -> bytes | None:
         try:
@@ -191,8 +198,7 @@ class PpcOracleBackend:
 
     @cached_property
     def _blocks(self) -> dict[int, int]:
-        places = range(self._text.va, self._text.end, 4)
-        return blocks_of([Step(at, *self._text.step(at)) for at in places])
+        return _blocks_in(self._text)
 
     def blocks(self) -> frozenset[int]:
         return frozenset(self._blocks.values())
@@ -201,23 +207,24 @@ class PpcOracleBackend:
         return [self._run(self._text, b"", vector, fill, self._blocks) for vector in vectors]
 
     def candidate(self, source: str, vectors: Sequence[Vector], fill: Fill) -> list[Trace]:
-        text, pool, _ = self._candidate(source)
-        return [self._run(text, pool, vector, fill, {}) for vector in vectors]
+        text, pool, blocks, _ = self._candidate(source)
+        return [self._run(text, pool, vector, fill, blocks) for vector in vectors]
 
     def mutants(self, source: str) -> Sequence[Mutant]:
         return c_mutants(source, self.symbol)
 
     def identity(self, source: str) -> Hashable | None:
-        return self._candidate(source)[2]
+        return self._candidate(source)[-1]
 
-    def _candidate(self, source: str) -> tuple[Text, bytes, Hashable]:
+    def _candidate(self, source: str) -> tuple[Text, bytes, dict[int, int], Hashable]:
         key = hashlib.sha256(source.encode("utf-8", "surrogateescape")).hexdigest()
         if key not in self._made:
             try:
                 record = self.compile(source).slice_symbol(self.symbol)
             except FormatError as error:
                 raise CandidateError(str(error)) from error
-            self._made[key] = *self._linked(record), (record.raw_bytes, record.relocs)
+            text, pool = self._linked(record)
+            self._made[key] = text, pool, _blocks_in(text), (record.raw_bytes, record.relocs)
         return self._made[key]
 
     def _linked(self, record: SliceRecord) -> tuple[Text, bytes]:
@@ -238,7 +245,17 @@ class PpcOracleBackend:
             if reloc.kind not in halves:
                 raise CandidateError(f"a reference of the kind {reloc.kind}")
             words[index] = words[index] & 0xFFFF0000 | halves[reloc.kind] & 0xFFFF
-        return Text(va, tuple(words), calls, places), bytes(pool.data)
+        data = bytes(pool.data)
+
+        def read(place: int, size: int) -> bytes | None:
+            at = place - _POOL
+            return data[at : at + size] if 0 <= at <= len(data) - size else self._constant(place, size)
+
+        try:
+            jumps = self._jumps(words, read, "candidate")
+        except OracleError as error:
+            raise CandidateError(str(error)) from error
+        return Text(va, tuple(words), calls, places, jumps), data
 
     def _run(
         self, text: Text, pool: bytes, vector: Vector, fill: Fill, blocks: Mapping[int, int]
@@ -263,6 +280,8 @@ class PpcOracleBackend:
         except Fault as error:
             fault = str(error)
         hit = frozenset(blocks[at] for at in cpu.visited if at in blocks)
+        if fault is None and (unseen := cpu.visited - blocks.keys()):
+            fault = f"it comes to {min(unseen):#x}, which is in no known block"
         value = cpu.r[3] & ((1 << self.returns) - 1) if self.returns else None
         seen = seen_by_callees([moment for _, moment in made])
         calls = tuple(Call(name, *what) for (name, _), what in zip(made, seen))
