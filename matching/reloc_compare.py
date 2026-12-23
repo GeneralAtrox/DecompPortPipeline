@@ -18,6 +18,7 @@ from formats.base import SCALAR_DELETE, VECTOR_DELETE
 
 # Names whose number differs from one compile to the next: MSVC, GCC/Clang, MWCC, section names.
 _COMPILER_MADE = re.compile(r"\$|\.|@\d|_\$[ES]\d")
+_WRITABLE_LITERAL = re.compile(r"\$SG\d")  # MSVC keeps string literals in .data
 _NAMED_BY_CONTENT = re.compile(r"__real@|__xmm@|\?\?_C@")
 _STATES_ADDRESS = re.compile(
     r"(?:0x|(?:lbl|fn|sub|FUN|DAT|jumptable|unk|loc|_\$E|(?:pad|gap)_\d\d)_)"
@@ -58,6 +59,14 @@ def stated_address(name: str) -> int | None:
 
 def is_compiler_made(name: str) -> bool:
     return bool(_COMPILER_MADE.match(name)) and stated_address(name) is None
+
+
+def is_writable_literal(name: str) -> bool:
+    """A string literal that MSVC put into writable data.
+
+    Its other made-up names there, such as `_$S1`, are variables: equal content is no proof.
+    """
+    return bool(_WRITABLE_LITERAL.match(name))
 
 
 def is_real_name(name: str) -> bool:
@@ -204,8 +213,8 @@ class RelocComparer:
             return "unproven, as the target's section may be writable or not"
         if both:
             # Two variables may start with equal content, so for writable data that is proof only
-            # where the compiler made the object, as it does for literals.
-            writable = "data" in kinds and not (by_content or is_compiler_made(c_name))
+            # where the object is a literal.
+            writable = "data" in kinds and not (by_content or is_writable_literal(c_name))
             return "unproven" if writable else None
         return "unproven"
 

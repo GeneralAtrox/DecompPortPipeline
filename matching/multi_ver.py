@@ -29,10 +29,15 @@ from core.verdict_memo import VerdictMemo
 from formats import FormatError, load_object
 from matching.fast_verify import VerifyReport, verify_slice
 from matching.linked_target import SMALL_DATA_KIND
-from matching.reloc_compare import is_compiler_made, is_real_name, normal_kind
+from matching.reloc_compare import (
+    is_compiler_made,
+    is_real_name,
+    is_writable_literal,
+    normal_kind,
+)
 
 REPO = Path(__file__).resolve().parent.parent
-COMPILERS = frozenset({"cl.exe", "mwcceppc.exe"})
+COMPILERS = frozenset({"cl.exe", "icl.exe", "mwcceppc.exe"})
 WRAPPERS = frozenset({"wibo", "wibo.exe", "wine", "wine64"})  # they run the program they are given
 GAME_FOLDER = "orig"
 # Variables that change what a compiler does without being in the verdict's key.
@@ -186,7 +191,9 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
 class BuildOutcome:
     """`how` says what the verdict rests on: `compiled` here, `memo` for a remembered PASS, `twin`
     for a compile shared with an identical job, `error` when there was nothing to compare.
-    `overhead_ms` is what the pipeline itself took beside the compiler."""
+    `overhead_ms` is what the pipeline itself took beside the compiler. The builds run at once and
+    wait for each other's turn in Python, so `overhead_cpu_ms`, the processor time of this build's
+    own thread, says what the work costs. Windows counts it in steps of about 16 ms."""
 
     build_id: str
     how: Literal["compiled", "memo", "twin", "error"]
@@ -196,6 +203,7 @@ class BuildOutcome:
     error: str | None = None
     compile_ms: float = 0.0
     overhead_ms: float = 0.0
+    overhead_cpu_ms: float = 0.0
 
 
 Compiler = Callable[[CompileJob, bytes, Path], Path]
@@ -250,14 +258,15 @@ def _verify_one(
     temp_root: str | os.PathLike[str],
     compiler: Compiler,
 ) -> BuildOutcome:
-    started = time.perf_counter()
+    started, started_cpu = time.perf_counter(), time.thread_time()
     try:
         if memo and memo.lookup(key):
             return BuildOutcome(job.build_id, "memo", True, key)
         with short_temp_dir(key, temp_root) as folder:
-            before = time.perf_counter()
+            before, before_cpu = time.perf_counter(), time.thread_time()
             path = compiler(job, source, folder)
             compile_s = time.perf_counter() - before
+            compile_cpu_s = time.thread_time() - before_cpu
             unit = load_object(path, job.build_id)
         report = verify_slice(job.target, unit.slice_symbol(job.target.symbol_id))
     # OSError includes a lock that someone else holds for too long.
@@ -278,6 +287,7 @@ def _verify_one(
         not_kept,
         compile_ms=compile_s * 1000,
         overhead_ms=(time.perf_counter() - started - compile_s) * 1000,
+        overhead_cpu_ms=(time.thread_time() - started_cpu - compile_cpu_s) * 1000,
     )
 
 
@@ -332,7 +342,8 @@ def twin_digest(record: SliceRecord) -> str:
         nested = [facts(inner) for inner in site.target_relocs]
         if is_real_name(name) and site.target_kind not in ("outside", "address"):
             return [*found, "name", name, content, nested]
-        if content and is_compiler_made(name):
+        literal = site.target_kind != "data" or is_writable_literal(name)
+        if content and is_compiler_made(name) and literal:
             return [*found, "content", numbers.setdefault(name, len(numbers)), content, nested]
         # An address says nothing about another build, so this one stays on its own.
         return [*found, "only in", record.build_id, name, content, nested]

@@ -5,7 +5,7 @@ import base64
 import bisect
 import dataclasses
 from dataclasses import dataclass
-from typing import Iterable, Literal, Sequence
+from typing import Iterable, Iterator, Literal, Sequence
 
 from arch import ArchAdapter, get_adapter
 from core.schema import RelocSite, SliceRecord
@@ -62,14 +62,15 @@ class SymbolDef:
     is_weak: bool = False
     weak_default: str | None = None  # what an undefined weak external falls back to
     alignment_nops: int = 0  # bytes at the end of a COMDAT function that are only padding
+    dropped_padding: int = 0  # bytes behind any other function that are left out of `size`
 
-    def sized(self, size: int, alignment_nops: int) -> SymbolDef:
-        """A copy with these two changed. `dataclasses.replace` takes three times as long, which
+    def sized(self, size: int, alignment_nops: int, dropped_padding: int) -> SymbolDef:
+        """A copy with these changed. `dataclasses.replace` takes three times as long, which
         shows when every symbol of an object is sized."""
         return SymbolDef(
             self.name, self.section, self.section_index, self.offset, self.va, size,
             self.storage_class, self.is_function, self.is_comdat, self.is_weak,
-            self.weak_default, alignment_nops,
+            self.weak_default, alignment_nops, dropped_padding,
         )  # fmt: skip
 
 
@@ -85,6 +86,14 @@ def c_string(data: bytes, offset: int, what: str = "string") -> str:
     if not 0 <= offset < len(data) or end < 0:
         raise FormatError(f"{what} at {offset:#x} has no end")
     return data[offset:end].decode("utf-8", "surrogateescape")
+
+
+def places_referred_to(sites: Iterable[RelocSite]) -> Iterator[int]:
+    """Offsets in the function that its relocations lead to, through jump tables too."""
+    for site in sites:
+        if site.target_kind == "self":
+            yield site.addend
+        yield from places_referred_to(site.target_relocs)
 
 
 def covered_bytes(adapter: ArchAdapter, relocs: Iterable[RelocSite]) -> set[int]:

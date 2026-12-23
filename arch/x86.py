@@ -8,6 +8,7 @@ import capstone
 from capstone import x86_const
 
 from arch.base import ArchAdapter, ArchError, DecoderPool, FrameInfo, InsnView, PcRelField
+from arch.x86_tables import CodeMap
 from core.schema import RelocSite
 
 # Bytes written by each relocation kind. PCREL* marks a reference that an assembler or linker had
@@ -77,7 +78,8 @@ class X86Adapter(ArchAdapter):
         fields, insns, jumps_to = set(relocated), [], []
         for offset, size, mnemonic, args in self._decoders.get().disasm_lite(code, 0):
             if offset in fields:  # an address where an opcode should be: a jump table begins
-                return _padding_after_table(code, sorted(f for f in fields if f >= offset), nops_only)
+                entries = sorted(field for field in fields if field >= offset)
+                return _padding_after_table(code, entries, nops_only)
             insns.append((offset, mnemonic))
             if mnemonic[0] in "jl" and fields.isdisjoint(range(offset, offset + size)):
                 jumps_to.append(_number(args))  # of jcc, jmp and loop; None for `jmp eax`
@@ -101,33 +103,57 @@ class X86Adapter(ArchAdapter):
         *,
         linked: bool = False,
     ) -> list[PcRelField]:
-        """See ArchAdapter. Decoding stops where the first inline jump table begins.
+        """See ArchAdapter. Inline jump tables are left out, and decoding goes on behind them.
 
         A table is found through the instruction that indexes it, by its relocation or, in a linked
         image, by the address it holds. A linked x86-64 image has an offset from the image base
         there, which is not recognised.
         """
-        fields = []
-        by_offset = {reloc.offset: reloc for reloc in relocs}
-        code_end = len(code)
-        for insn in self._decoders.get(detail=True).disasm(code, base_va):
+        fields: list[PcRelField] = []
+        layout = CodeMap(code, base_va if linked else None, {r.offset: r for r in relocs})
+        start = 0
+        while start < len(code):
+            if start not in layout.tables:
+                start = self._decode_until_table(layout, base_va, start, len(code), fields)
+                continue
+            start, limit = layout.after_table(start)
+            if start < limit:  # neither table nor known to be reached: it may be code all the same
+                self._decode_until_table(layout, base_va, start, limit, fields)
+                start = limit
+        return fields
+
+    def _decode_until_table(
+        self, layout: CodeMap, base_va: int, start: int, end: int, fields: list[PcRelField]
+    ) -> int:
+        """Collect the fields from `start` on; returns the next table's offset, or `end`."""
+        end = min((table for table in layout.tables if start < table < end), default=end)
+        decoder = self._decoders.get(detail=True)
+        for insn in decoder.disasm(layout.code[start:], base_va + start):
             offset = insn.address - base_va
-            if offset >= code_end:
+            if offset >= end:
                 break
             if insn.id == 0:  # skipped data has no operands
                 continue
-            table = self._indexed_table(insn, offset, base_va if linked else None, by_offset)
-            if table is not None and offset < table < code_end:
-                code_end = table
-            if field := self._pcrel_field(insn, offset):
-                fields.append(field)
-        return fields
+            if table := self._indexed_table(insn, offset, layout.base_va, layout.relocs):
+                if offset < table[0] < len(layout.code):
+                    layout.add_table(*table)
+                    inside = (place for place in layout.tables if offset < place < end)
+                    end = min(inside, default=end)
+            if found := self._pcrel_field(insn, offset):
+                fields.append(found)
+                site = layout.relocs.get(found.offset)
+                if site is None:
+                    layout.reached.add(found.target - base_va)
+                elif site.target_kind == "self":
+                    layout.reached.add(site.addend)
+        return end
 
     @staticmethod
     def _indexed_table(
         insn: capstone.CsInsn, offset: int, base_va: int | None, relocs: dict[int, RelocSite]
-    ) -> int | None:
-        """Offset of the inline table that a memory operand with a 32-bit displacement reads.
+    ) -> tuple[int, bool] | None:
+        """(offset, whether it holds addresses) of the inline table that a memory operand with a
+        32-bit displacement reads.
 
         Without a relocation, only `[index*4 + address]` in an image that starts at `base_va` is
         taken for one: `[esi+110h]` reads a field of a struct.
@@ -138,10 +164,10 @@ class X86Adapter(ArchAdapter):
         if not memory or memory[0].base == x86_const.X86_REG_RIP:
             return None
         if reloc := relocs.get(offset + insn.encoding.disp_offset):
-            return reloc.addend if reloc.target_kind == "self" else None
+            return (reloc.addend, memory[0].scale == 4) if reloc.target_kind == "self" else None
         if base_va is None or not memory[0].index or memory[0].scale != 4:
             return None
-        return (memory[0].disp & 0xFFFFFFFF) - base_va
+        return (memory[0].disp & 0xFFFFFFFF) - base_va, True
 
     def _pcrel_field(self, insn: capstone.CsInsn, offset: int) -> PcRelField | None:
         encoding, end = insn.encoding, offset + insn.size

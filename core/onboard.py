@@ -1,0 +1,360 @@
+"""`dp.py onboard`: stage 1 reads every binary of a project and names its compilers.
+
+Stage 2 is in `core.onboard_symbols`. Output goes to `<workspace>/.work/onboard/`. Binaries are
+only ever read. The files hold no times or machine paths, so equal inputs give equal bytes.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import struct
+import sys
+from dataclasses import dataclass, field
+from functools import cached_property
+from pathlib import Path
+from typing import Any
+
+from arch import ArchError
+from compilers.catalogue import CATALOGUE
+from compilers.fingerprint import (
+    fingerprint_functions,
+    fingerprint_image,
+    fingerprint_object,
+)
+from compilers.registry import CompilerRegistry, load_registry
+from core.cleanroom import assert_clean_room_path
+from core.codec import SchemaError, require
+from core.filelock import FileLock, lock_path_for, read_json, write_json
+from core.schema import BinarySpec, BuildSpec, ProjectConfig, load_project
+from formats import XexUnsupportedError, load_binary, load_object
+from formats.base import BinaryImage, FormatError
+from formats.object_unit import ObjectUnit
+from symbols.debug_model import DebugExtraction, DebugFormatError, DebugSymbol
+from symbols.debug_readers import read_debug_file
+from symbols.function_starts import flat_image
+
+INGEST_SCHEMA = "onboard-ingest/1"
+OUTPUT = Path(".work", "onboard")
+REPO = Path(__file__).resolve().parent.parent
+TOOL_FOLDERS = ("arch", "compilers", "core", "formats", "symbols")
+DREAMCAST_BASE = 0x8C010000  # where the console loads 1ST_READ.BIN
+_UNPLACEABLE = ("va is an offset", "no section headers")
+
+
+@dataclass
+class Binary:
+    """One file of a build. `key` is what its symbol claims are filed under."""
+
+    key: str
+    build: BuildSpec
+    spec: BinarySpec
+    path: Path
+    data: bytes
+    primary: bool  # the build's first binary, which its symbols_hint describes
+
+    @cached_property
+    def parsed(self) -> tuple[BinaryImage | None, ObjectUnit | None]:
+        """A linked program, or an object file. Neither for an encrypted Xbox 360 program."""
+        if self.build.format == "flat":
+            require(self.build.arch == "sh4", f"{self.key}: only sh4 has a known load address")
+            return flat_image(self.data, DREAMCAST_BASE, "sh4", self.key), None
+        try:
+            return load_binary(self.path, self.key), None
+        except XexUnsupportedError:
+            return None, None
+        except FormatError as not_program:
+            try:
+                return None, load_object(self.path, self.key)
+            except FormatError as not_object:
+                raise FormatError(f"{not_program}; as an object: {not_object}") from None
+
+    @property
+    def image(self) -> BinaryImage | None:
+        return self.parsed[0]
+
+
+@dataclass
+class Workspace:
+    root: Path
+    project_path: Path
+    project: ProjectConfig
+    binaries: list[Binary]
+    hints: dict[str, Path] = field(default_factory=dict)  # build id: symbols_hint
+
+    @property
+    def output(self) -> Path:
+        return self.root / OUTPUT
+
+    def debug_info(self, binary: Binary) -> list[tuple[str, DebugExtraction]]:
+        """Stream 1: the build's symbols_hint, then what the file itself carries.
+
+        A hint that cannot be read is an error. A binary without debug information is not.
+        """
+        found = []
+        if binary.primary and (hint := self.hints.get(binary.build.id)):
+            found.append((hint.name, read_debug_file(hint)))
+        if binary.build.format != "flat":
+            try:
+                found.append((binary.spec.name, read_debug_file(binary.path)))
+            except DebugFormatError:
+                pass  # stripped
+        return found
+
+
+def open_workspace(project_json: str | Path) -> Workspace:
+    """Load project.json, with its clean-room guards, and read every file it lists."""
+    project = load_project(project_json)
+    path = assert_clean_room_path(project_json)
+    root = path.parent
+    binaries = []
+    for build in project.builds:
+        for index, spec in enumerate(build.binaries):
+            key = build.id if len(build.binaries) == 1 else f"{build.id}/{spec.name}"
+            file = assert_clean_room_path(root / spec.path)
+            data = file.read_bytes()
+            if spec.sha1 and hashlib.sha1(data).hexdigest() != spec.sha1:
+                raise SchemaError(f"{key}: {spec.path} does not have the sha1 that the project gives")
+            binaries.append(Binary(key, build, spec, file, data, index == 0))
+    require(len({b.key for b in binaries}) == len(binaries), "two binaries of a build share a name")
+    hints = {}
+    for build in project.builds:
+        if build.symbols_hint:
+            hints[build.id] = assert_clean_room_path(root / build.symbols_hint)
+            require(hints[build.id].is_file(), f"{build.id}: no file {build.symbols_hint}")
+    for library in project.sdk_libraries:
+        require((root / library).exists(), f"sdk_libraries: {library} does not exist")
+    return Workspace(root, path, project, binaries, hints)
+
+
+# --- where a debug symbol lies -----------------------------------------------------------------
+
+
+def _pe_base(data: bytes) -> int | None:
+    if not data.startswith(b"MZ") or len(data) < 0x40:
+        return None
+    optional = struct.unpack_from("<I", data, 0x3C)[0] + 24
+    if optional + 32 > len(data):
+        return None
+    magic = struct.unpack_from("<H", data, optional)[0]
+    if magic == 0x10B:
+        return struct.unpack_from("<I", data, optional + 28)[0]
+    return struct.unpack_from("<Q", data, optional + 24)[0] if magic == 0x20B else None
+
+
+def placed(
+    extraction: DebugExtraction, binary: Binary
+) -> tuple[list[tuple[int, DebugSymbol]], str | None]:
+    """Each symbol with its address in the program. The text says what was left out and why."""
+    image = binary.image
+    if image is None:
+        return [], f"{binary.key}: no program to place symbols in"
+    base = 0
+    if "va is an RVA" in extraction.warnings:
+        base = _pe_base(binary.data)
+    if base is None or any(w.startswith(_UNPLACEABLE) for w in extraction.warnings):
+        return [], f"{binary.key}: the addresses of {extraction.format_name} cannot be placed"
+    ranges = [(s.va, s.va + s.size) for s in image.sections]
+    inside, outside = [], 0
+    for symbol in extraction.symbols:
+        va = base + symbol.va
+        if any(low <= va < high for low, high in ranges):
+            inside.append((va, symbol))
+        else:
+            outside += 1
+    note = f"{binary.key}: {outside} symbols of {extraction.format_name} are outside the program"
+    return inside, note if outside else None
+
+
+# --- stage 1 -----------------------------------------------------------------------------------
+
+
+def _tool_stamp() -> str:
+    """The content of the code that makes the verdicts, so that a changed rule is run again."""
+    digest = hashlib.sha256()
+    for folder in TOOL_FOLDERS:
+        for path in sorted((REPO / folder).glob("*.py")):
+            content = path.read_bytes()
+            digest.update(f"{folder}/{path.name}\0{len(content)}\0".encode())
+            digest.update(content)
+    return digest.hexdigest()
+
+
+def ingest_key(workspace: Workspace, registry: CompilerRegistry) -> str:
+    """Everything that stage 1 depends on."""
+    facts = {
+        "schema": INGEST_SCHEMA,
+        "project": hashlib.sha256(workspace.project_path.read_bytes()).hexdigest(),
+        "binaries": {b.key: hashlib.sha256(b.data).hexdigest() for b in workspace.binaries},
+        "hints": {
+            build: hashlib.sha256(path.read_bytes()).hexdigest()
+            for build, path in workspace.hints.items()
+        },
+        "compilers": {name: registry.is_available(name) for name in CATALOGUE},
+        "tool": _tool_stamp(),
+    }
+    return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()
+
+
+def _declared(build: BuildSpec, registry: CompilerRegistry) -> dict[str, Any]:
+    """The compilers that the project names, each capped where it is not to be had."""
+    named = dict(build.unit_compiler_overrides)
+    if build.default_compiler:
+        named["*"] = build.default_compiler
+    found = {}
+    for unit, compiler in sorted(named.items()):
+        available = registry.is_available(compiler)
+        reason = None if available else f"no compiler {compiler} is in the registry"
+        found[unit] = {
+            "compiler_id": compiler,
+            "available": available,
+            "mode_cap": None if available else "mode_b",
+            "compiler_gap_reason": reason,
+        }
+    return found
+
+
+def _units(
+    workspace: Workspace, binary: Binary, program, registry: CompilerRegistry, warnings: list[str]
+) -> dict[str, Any]:
+    """A fingerprint for each translation unit that debug information tells apart."""
+    units: dict[str, dict] = {}
+    for _, extraction in workspace.debug_info(binary):
+        symbols, note = placed(extraction, binary)
+        warnings += [note] if note else []
+        for va, symbol in symbols:
+            if symbol.unit and symbol.kind == "func" and symbol.size > 0:
+                units.setdefault(symbol.unit, {}).setdefault(va, symbol)
+    found = {}
+    for unit, functions in sorted(units.items()):
+        records, unread = [], 0
+        for va, symbol in sorted(functions.items()):
+            try:
+                name = symbol.name or f"0x{va:08X}"
+                records.append(binary.image.slice_va(va, symbol.size, name))
+            except (FormatError, ArchError, SchemaError):
+                unread += 1
+        if unread:
+            warnings.append(f"{binary.key}: {unread} functions of {unit} could not be read")
+        if records:
+            fingerprint = fingerprint_functions(records, program, registry.is_available)
+            found[unit] = fingerprint.to_json()
+    return found
+
+
+def _ingest_binary(
+    workspace: Workspace, binary: Binary, registry: CompilerRegistry, warnings: list[str]
+) -> dict[str, Any]:
+    image, unit = binary.parsed
+    units = {}
+    if unit is not None:
+        found = fingerprint_object(unit, None, registry.is_available, data=binary.data)
+    else:
+        found = fingerprint_image(binary.data, image, registry.is_available)
+        if image is not None:
+            units = _units(workspace, binary, found, registry, warnings)
+    loaded = image or unit
+    if loaded is not None and loaded.arch != binary.build.arch:
+        warnings.append(f"{binary.key}: the project says {binary.build.arch}, not {loaded.arch}")
+    return {
+        "key": binary.key,
+        "build": binary.build.id,
+        "role": binary.build.role,
+        "name": binary.spec.name,
+        "path": binary.spec.path,
+        "sha256": hashlib.sha256(binary.data).hexdigest(),
+        "size": len(binary.data),
+        "format": loaded.format_name if loaded else binary.build.format,
+        "arch": loaded.arch if loaded else binary.build.arch,
+        "fingerprint": found.to_json(),
+        "declared": _declared(binary.build, registry),
+        "units": units,
+    }
+
+
+def _gaps(binaries: list[dict]) -> list[dict[str, str]]:
+    found = []
+    for binary in binaries:
+        verdicts = [("", binary["fingerprint"]), *binary["units"].items()]
+        verdicts += [(f"declared {unit}", value) for unit, value in binary["declared"].items()]
+        for unit, verdict in verdicts:
+            if verdict["mode_cap"]:
+                found.append({
+                    "binary": binary["key"],
+                    "unit": unit,
+                    "compiler_id": verdict["compiler_id"],
+                    "mode_cap": verdict["mode_cap"],
+                    "compiler_gap_reason": verdict["compiler_gap_reason"],
+                })
+    return found
+
+
+def write_outputs(folder: Path, files: dict[str, Any]) -> None:
+    """Replace each file atomically, all under one lock so that a set stays together."""
+    with FileLock(lock_path_for(folder / "onboard")):
+        for name, content in files.items():
+            write_json(folder / name, content)
+
+
+def ingest(workspace: Workspace) -> tuple[dict[str, Any], bool]:
+    """Stage 1. Returns ingest.json's content, and whether the file on disk was already current."""
+    registry = load_registry(workspace.root)
+    key = ingest_key(workspace, registry)
+    target = workspace.output / "ingest.json"
+    try:
+        known = read_json(target)
+    except ValueError:
+        known = None  # damaged, so made again
+    if isinstance(known, dict) and known.get("key") == key:
+        return known, True
+    warnings: list[str] = []
+    binaries = [_ingest_binary(workspace, b, registry, warnings) for b in workspace.binaries]
+    content = {
+        "schema": INGEST_SCHEMA,
+        "key": key,
+        "project": workspace.project.name,
+        "primary_build": workspace.project.primary_build,
+        "binaries": binaries,
+        "gaps": _gaps(binaries),
+        "warnings": list(dict.fromkeys(warnings)),
+    }
+    write_outputs(workspace.output, {"ingest.json": content})
+    return content, False
+
+
+# --- the command -------------------------------------------------------------------------------
+
+
+def _print_ingest(content: dict, reused: bool) -> None:
+    for binary in content["binaries"]:
+        found = binary["fingerprint"]
+        cap = f", capped at {found['mode_cap']}" if found["mode_cap"] else ""
+        print(
+            f"{binary['key']}: {binary['format']} {binary['arch']}, {found['compiler_id']} "
+            f"({found['confidence']:.2f}){cap}, {len(binary['units'])} units"
+        )
+    state = "already current" if reused else "written"
+    print(f"ingest.json {state}: {len(content['gaps'])} compiler gaps")
+
+
+def run_onboard(project: str, until: str, as_json: bool) -> int:
+    """0 when the stage is done, 2 when the project or one of its files cannot be used."""
+    from core.onboard_symbols import unify
+
+    try:
+        workspace = open_workspace(project)
+        content, reused = ingest(workspace)
+        symbols = unify(workspace, content["key"]) if until == "symbols" else None
+    except (OSError, ValueError, ArchError) as error:
+        print(f"onboard: {error}", file=sys.stderr)
+        return 2
+    if as_json:
+        print(json.dumps(symbols or content, indent=2))
+        return 0
+    _print_ingest(content, reused)
+    if symbols:
+        counts = ", ".join(f"{name} {n}" for name, n in symbols["claims_by_stream"].items())
+        names = sum(len(build["names"]) for build in symbols["builds"].values())
+        print(f"symbols.json written: {names} names; claims: {counts}")
+        for warning in symbols["warnings"]:
+            print(f"  warning: {warning}")
+    return 0

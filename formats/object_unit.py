@@ -21,6 +21,7 @@ from formats.base import (
     SymbolDef,
     covered_bytes,
     make_slice,
+    places_referred_to,
 )
 
 # Compiler-made names that differ from one compile to the next: MSVC, GCC/Clang, MWCC.
@@ -117,9 +118,10 @@ def with_sizes(
                 [offset - symbol.offset for offset in offsets[low:high]],
                 nops_only=section.is_comdat,
             )
-        if not section.is_comdat:
-            size, padding = size - padding, 0
-        result[index] = symbol.sized(size, padding)
+        if section.is_comdat:
+            result[index] = symbol.sized(size, padding, 0)
+        else:
+            result[index] = symbol.sized(size - padding, 0, padding)
     return result
 
 
@@ -200,8 +202,16 @@ class ObjectUnit:
         section = self._section_by_index[symbol.section_index]
         if section.bss or not symbol.size:
             raise FormatError(f"{name} in {section.name} has no bytes to slice")
-        start, end = symbol.offset, symbol.offset + symbol.size
-        code = section.read(start, symbol.size)
+        record = self._slice(symbol, section, symbol.size)
+        if symbol.dropped_padding:
+            # A `nop` that a jump table or another reference leads to is no padding.
+            if any(place >= symbol.size for place in places_referred_to(record.relocs)):
+                return self._slice(symbol, section, symbol.size + symbol.dropped_padding)
+        return record
+
+    def _slice(self, symbol: SymbolDef, section: SectionView, size: int) -> SliceRecord:
+        start, end = symbol.offset, symbol.offset + size
+        code = section.read(start, size)
         frame = (section.index, start, end, symbol.name)
         recorded = [
             dataclasses.replace(reloc, offset=reloc.offset - start)

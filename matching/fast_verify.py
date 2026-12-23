@@ -14,7 +14,7 @@ from typing import Any
 from arch import ArchAdapter, get_adapter
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
-from formats.base import covered_bytes
+from formats.base import covered_bytes, places_referred_to
 from matching.alignment import Listing, align, diff_lines
 from matching.linked_target import (
     SMALL_DATA_KIND,
@@ -48,17 +48,15 @@ class _Side:
     def references_without_reloc(self) -> list[tuple[int, int]]:
         """(offset, distance from the start) of branches that leave the function unrecorded."""
         va, size = self.record.va, len(self.code)
-        # Cheap first look: a zeroed field refers to the next instruction, so nearly every
-        # function whose relocations are complete has no reference left here.
-        if not self.adapter.extract_outgoing_refs(self.masked, va):
+        fields = self.adapter.pcrel_fields(self.code, va, self.relocs, linked=self.record.linked)
+        leaving = [field for field in fields if not va <= field.target < va + size]
+        if not leaving:
             return []
         covered = covered_bytes(self.adapter, self.relocs)
         return [
             (field.offset, field.target - va)
-            for field in self.adapter.pcrel_fields(
-                self.code, va, self.relocs, linked=self.record.linked
-            )
-            if not va <= field.target < va + size and covered.isdisjoint(field.byte_range)
+            for field in leaving
+            if covered.isdisjoint(field.byte_range)
         ]
 
 
@@ -132,8 +130,13 @@ def _saved_register_diff(target: tuple[str, ...], compiled: tuple[str, ...]) -> 
 
 
 def _without_alignment(record: SliceRecord) -> SliceRecord:
-    """The record without the `nop`s that only align whatever comes after the function."""
+    """The record without the `nop`s that only align whatever comes after the function.
+
+    `nop`s that a jump table or another reference leads to are part of the function.
+    """
     size = record.size - record.alignment_nops
+    if any(place >= size for place in places_referred_to(record.relocs)):
+        return record
     code, padding = record.raw_bytes[:size], record.raw_bytes[size:]
     insns = get_adapter(record.arch).disasm(padding)
     if not padding or any(insn.mnemonic != "nop" for insn in insns):

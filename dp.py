@@ -17,7 +17,6 @@ REPO = Path(__file__).resolve().parent
 MIN_PYTHON = (3, 12)
 SKIPPED_DIRS = {".git", ".venv", ".work", "External", "__pycache__"}
 STUBS = {
-    "onboard": "recover symbols, types and compilers for a workspace",
     "prepare": "cluster twins and write starters and dossiers",
     "permute": "search source variants for a near miss",
     "wave": "run a matching wave",
@@ -239,12 +238,43 @@ def add_verify_command(commands: argparse._SubParsersAction) -> argparse.Argumen
     return parser
 
 
+def add_onboard_command(commands: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    parser = commands.add_parser("onboard", help="recover compilers and symbols for a workspace")
+    parser.add_argument("--project", help="the workspace's project.json")
+    parser.add_argument(
+        "--until", choices=("ingest", "symbols", "headers"), default="symbols",
+        help="the last stage to run",
+    )  # fmt: skip
+    parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    return parser
+
+
+def run_onboard(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.plant:
+        from core.onboard_gates import run_gates
+
+        return run_gates(args.json)
+    if args.until == "headers":
+        print(
+            "dp.py onboard --until headers: not implemented yet; see PHASE_GATES.md - Phase 3",
+            file=sys.stderr,
+        )
+        return EXIT_NOT_IMPLEMENTED
+    if not args.project:
+        parser.error("give --project, or --plant")
+    from core.onboard import run_onboard as onboard
+
+    return onboard(args.project, args.until, args.json)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dp.py", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("sizes", help="check the per-file line cap")
     commands.add_parser("doctor", help="check this machine can run the pipeline")
     verify = add_verify_command(commands)
+    onboard = add_onboard_command(commands)
     for name, summary in STUBS.items():
         commands.add_parser(name, help=f"{summary} (not implemented yet)")
 
@@ -254,6 +284,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_NOT_IMPLEMENTED
     if extra:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.command == "onboard":
+        return run_onboard(args, onboard)
     if args.command == "verify":
         if args.plant:
             return run_plants(args.json)
