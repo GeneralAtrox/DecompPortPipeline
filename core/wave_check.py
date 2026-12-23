@@ -32,7 +32,13 @@ from formats import BinaryImage, FormatError, load_binary, load_object
 from matching.doctor_evidence import Evidence
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.linked_target import LinkedTarget
-from matching.multi_ver import CompileError, CompileJob, Toolchain, run_compiler
+from matching.multi_ver import (
+    CompileError,
+    CompileJob,
+    CompilerUnavailable,
+    Toolchain,
+    run_compiler,
+)
 from matching.subtier_6d import BuildInput
 from matching.variant_compile import CompilerBackend, MatchGoal, check_source
 from symbols.function_starts import flat_image
@@ -77,6 +83,7 @@ class Build:
     va: int
     size: int
     policy: SourcePolicy = STRICT
+    headers: tuple[Path, ...] = ()  # hashed files and folders that it may read
 
     @property
     def symbol(self) -> str:
@@ -114,6 +121,7 @@ class Build:
             "timeout_s": job.timeout_s,
             "sealed_files": {text.name: text.sha256 for text in job.sealed_files},
             "policy": self.policy.to_json(),
+            "headers": [str(path) for path in self.headers],
             "program": str(self.program.path),
             "format": self.program.format,
             "key": self.program.key,
@@ -139,7 +147,7 @@ class Build:
         )
         policy = SourcePolicy.from_json(data["policy"])
         program = Program(Path(data["program"]), data["format"], symbols, data["key"])
-        return cls(job, program, data["va"], data["size"], policy)
+        return cls(job, program, data["va"], data["size"], policy, tuple(map(Path, data["headers"])))
 
 
 def spec_text(builds: Sequence[Build], snapshot: Path | None = None) -> str:
@@ -161,9 +169,11 @@ def read_spec(folder: Path) -> tuple[list[Build], Path | None]:
     return builds, Path(spec["snapshot"]) if spec["snapshot"] else None
 
 
-def _one(build: Build, source: bytes, temp_root: str) -> tuple[str, VerifyReport | None, str]:
-    """(verdict key, comparison, why there is none). An exact match also needs an object with
-    nothing invented in it, and macros that hide nothing."""
+def _one(
+    build: Build, source: bytes, temp_root: str
+) -> tuple[str, VerifyReport | None, str, bool]:
+    """(verdict key, comparison, why there is none, whether that is only the host's trouble). An
+    exact match also needs an object with nothing invented in it, and macros that hide nothing."""
     try:
         key = build.key(source)
         with short_temp_dir(f"wave {key}", temp_root) as folder:
@@ -174,15 +184,19 @@ def _one(build: Build, source: bytes, temp_root: str) -> tuple[str, VerifyReport
             if extra := extra_definition(unit, build.symbol):
                 raise CompileError(f"the source also defines {extra}")
             if report.verified:
-                if hidden := expansion_refusal(build.job, source, folder, build.policy):
+                if hidden := expansion_refusal(
+                    build.job, source, folder, build.policy, headers=build.headers, unit=unit,
+                    symbol=build.symbol,
+                ):  # fmt: skip
                     raise CompileError(f"not accepted: {hidden}")
                 for text in build.job.sealed_files:
                     text.verify(folder)
     except TamperError:
         raise
     except (CompileError, FormatError, ArchError, OSError) as error:
-        return "", None, str(error)
-    return key, report, ""
+        is_transient = isinstance(error, (CompilerUnavailable, OSError))
+        return "", None, str(error), is_transient and not isinstance(error, CleanRoomViolation)
+    return key, report, "", False
 
 
 def check_builds(
@@ -212,10 +226,10 @@ def check_builds(
         found = list(pool.map(lambda build: _one(build, source, temp_root), builds))
     if snapshot:
         assert_intact(snapshot, "after the compile")
-    reports = [report for _, report, _ in found]
+    reports = [report for _, report, _, _ in found]
     verified = all(report is not None and report.verified for report in reports)
     detail = []
-    for build, (_, report, error) in zip(builds, found):
+    for build, (_, report, error, _) in zip(builds, found):
         if report is None:
             detail.append(f"{build.job.build_id}: {error}")
         elif not report.verified:
@@ -230,8 +244,10 @@ def check_builds(
             for r in reports
         ),  # fmt: skip
         tuple(build.job.build_id for build in builds),
-        tuple((key, report) for key, report, _ in found) if verified else (),
+        tuple((key, report) for key, report, _, _ in found) if verified else (),
         "\n".join(detail),
+        # One build that was compiled and differs is an answer, whatever became of the others.
+        not verified and all(is_transient or r and r.verified for _, r, _, is_transient in found),
     )
 
 

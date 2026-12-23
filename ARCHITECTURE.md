@@ -99,12 +99,17 @@ D:\DecompilePipeline\
 │   ├── sandbox_guard.py          # The seal's manifest, path checks and what `work.cpp` may ask for
 │   ├── sealed_text.py            # A file whose bytes and SHA-256 stay in the host, checked at every compile
 │   ├── worker_policy.py          # What a source may hold: no assembler, no pragma that makes or moves code
-│   ├── worker_expansion.py       # The same after the compiler's own preprocessor has run (`/E`)
+│   ├── worker_expansion.py       # The same after the compiler's own preprocessor has run (`/E`), for all but hashed headers
+│   ├── windows_names.py          # The one usual form of a file name that Windows takes in many
+│   ├── source_definitions.py     # Which functions and variables a source defines itself, told from its text
 │   ├── object_audit.py           # Refuses an object that defines more than its one function
 │   ├── wave_project.py           # The functions of a wave and the orchestrator's hooks for them
+│   ├── wave_headers.py           # Hashes or redirects every header folder that a wave's compiles read
 │   ├── wave_check.py             # What a source scores in every build; also behind the worker's `check.py`
 │   ├── wave_fixture.py           # A small linked game and a wave over it, for the plants
 │   ├── wave_plants.py            # Hostile sources, broken seals and invented definitions to reject
+│   ├── escape_plants.py          # Sources that include themselves, and inline functions of their own, to reject
+│   ├── live_header_plants.py     # Headers edited during or after a match, and compilers without an answer
 │   ├── ledger_plants.py          # Lost or unproven matches, compiler gaps, dummy padding & wasted turns to reject
 │   ├── broker.py                 # One door to Zword, warm Ghidra slots and the RAM brake
 │   ├── broker_zword.py           # Zword 0.2.3 as a static parser: content-addressed store, bounded calls
@@ -271,7 +276,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 
 ### 4.4 `LedgerEntry` (`state/wave_ledger.json`)
 - `{outcome, match_ratio, closed_builds, attempts, output_tokens, reason, closed_by, matched_source_path, source_sha256, verdict_keys: {build_id: key}, padding_count}`
-- The source of every match is kept in `.work/wave/matched/<safe_id>.cpp`. The next wave takes it without a compile or a token if its SHA-256 is the ledger's and the memo holds a PASS for every target build. If only the keys changed, it is compiled once more before anything else is tried. A match is taken from the ledger only when its own source fails.
+- The source of every match is kept in `.work/wave/matched/<safe_id>.cpp`. The next wave takes it without a compile or a token if its SHA-256 is the ledger's and the memo holds a PASS for every target build. If only the keys changed, it is compiled once more before anything else is tried. A match is taken from the ledger only when its own source fails. If the host can't check it, this wave says `RETRY` and the entry stays.
 
 ---
 
@@ -322,9 +327,12 @@ For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-o
 
 Rules for a match, in every subtier:
 - The source keeps to `core/worker_policy.py` as written and as preprocessed. `--allow-asm <function>` and `--allow-tuning-pragmas` loosen this, and such a PASS has a key of its own.
+- A source may not include itself or another file of the compile's folder, under any name that Windows knows it by. After `/E` (or `-E` and `-M`) all text counts as the source's own unless it comes from a sealed or hashed header. A file that nobody hashed is refused.
+- Every folder and file that the flags include is frozen or hashed (`core/wave_headers.py`), in `header_roots` or not, with or without `--wave`. Relative ones get their full path first. The hashes are part of the verdict's key and are taken again before a match counts; a difference is `TAMPER`.
 - `lean_context.h` is written from the host's sealed bytes for each compile and checked after it; a difference is `TAMPER`. A worker is never told a path of the host's `.work`.
-- The object defines the function and nothing else that others can see (`core/object_audit.py`).
+- The object defines the function and nothing else that others can see (`core/object_audit.py`). An inline function, a template instance or a static member in it must come from a header, not from the source (`core/source_definitions.py`). `selectany`, explicit instances and variables of each thread are refused.
 - Every target build was compiled. If one has no compiler here, the outcome is `MODE_B_CAPPED`.
+- Only a compile that gives another result takes an earlier match away. If the compiler runs too long, crashes or can't be started, or the kept source can't be read, the outcome is `RETRY`: no token is spent, the ledger keeps the match, and `dp.py wave` ends with exit code 4.
 
 ### Stage 7: Wave Commit Gate & Out-of-Band Header Refresh
 - Every `N` matched units (default `25–50`), `modes/mode_a_linked.py` runs the full project splitter + linker (`dtk` + `lld-link` / `mwldeppc`) across all target versions, verifying exact `build.sha1` hashes, `0` broken item matches, `0` placeholder names, `minmax-scan`, and `clang-format`.

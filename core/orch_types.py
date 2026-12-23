@@ -18,7 +18,7 @@ from core.worker_policy import STRICT, SourcePolicy
 LEDGER_SCHEMA = "wave-ledger/1"
 Outcome = Literal[
     "MATCHED_6A", "MATCHED_6B", "MATCHED_6C", "MATCHED_6D", "HEADER_REQUEST", "TAMPER",
-    "UNMATCHED", "MODE_B_CAPPED",
+    "UNMATCHED", "MODE_B_CAPPED", "RETRY",
 ]  # fmt: skip
 
 
@@ -115,7 +115,8 @@ class OrchSettings:
 @dataclass(frozen=True)
 class LedgerEntry(Record):
     """A match names its source, that file's hash, what closed it, and each build's verdict key.
-    `padding_count` is how many declarations are missing where a request asks for them."""
+    `padding_count` is how many declarations are missing where a request asks for them. `RETRY` is
+    only what a wave says of an earlier match that the host failed to check: it replaces nothing."""
 
     outcome: Outcome
     match_ratio: float = 0.0

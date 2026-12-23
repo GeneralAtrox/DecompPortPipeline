@@ -22,18 +22,18 @@ from core.cleanroom import assert_clean_room_path
 from core.codec import require
 from core.config import load_config
 from core.filelock import read_json
-from core.header_compile import flag_defines, redirect
-from core.header_snapshot import assert_intact, frozen, load_snapshot, snapshot_root
+from core.header_compile import flag_defines
+from core.header_snapshot import assert_intact, snapshot_root
 from core.onboard import ingest, open_workspace
 from core.orch_types import Candidate, FunctionTask, Hooks, Prepared
 from core.prepare import INDEX_SCHEMA, OUTPUT, _verdict
 from core.prepare_inputs import current_symbols, load_programs
 from core.prepare_types import Types, type_roots
 from core.sandbox import CheckResult
-from core.sealed_text import SealedText, TamperError
+from core.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
-from core.stamp import hash_tree
 from core.wave_check import CHECK_SPEC, Build, Program, check_builds, names_digest, spec_text
+from core.wave_headers import Hashed, WaveHeaders, assert_unchanged
 from core.worker_policy import SourcePolicy
 from matching.multi_ver import CompileError, CompileJob, Toolchain
 from matching.subtier_6d import doctor_round, proposals
@@ -63,7 +63,7 @@ class FunctionSpec:
     arch: str
     compiler: str
     snapshot: Path | None = None
-    header_roots: tuple[tuple[Path, str], ...] = ()  # and the hash that is in the verdict's key
+    header_roots: Hashed = ()  # what is read live, and the hash that is in the verdict's key
 
     def sealed_builds(self) -> tuple[Build, ...]:
         """The builds as they are compiled: under the function's policy, and with the
@@ -78,10 +78,8 @@ class FunctionSpec:
         )  # fmt: skip
 
     def assert_headers(self) -> None:
-        """Headers of the workspace that changed since the wave began prove nothing."""
-        for root, digest in self.header_roots:
-            if hash_tree(root) != digest:
-                raise TamperError(f"the headers under {root} changed during the wave")
+        """Raise TamperError if a header changed since the wave began."""
+        assert_unchanged(self.header_roots, self.snapshot)
 
 
 def wave_hooks(
@@ -218,8 +216,7 @@ def load_wave(
         key = program.binary.key
         linked[key] = Program(program.binary.path, program.binary.build.format, symbols, key)
         stamps[key] = f"{hashlib.sha256(program.binary.data).hexdigest()} {names_digest(symbols)}"
-    header_roots = tuple((root, hash_tree(root)) for root in roots)
-    headers = " ".join(digest for _, digest in header_roots) or "no headers"
+    headers = WaveHeaders(workspace, snapshot)
     primary = next(b for b in workspace.project.builds if b.id == workspace.project.primary_build)
     types = Types(roots, flag_defines(primary.base_cflags))
     rows = [row for row in index["functions"] if _wanted(row, unit)]
@@ -231,6 +228,7 @@ def load_wave(
     for row in rows:
         name = row["name"]
         builds, seen, caps, callees, compilers, missing = [], set(), set(), set(), [], []
+        hashed: dict[Path, str] = {}
         for program in targets:
             build = program.binary.build
             function = program.functions.get(name)
@@ -252,21 +250,15 @@ def load_wave(
                 continue
             job = CompileJob(
                 toolchain, compile_flags(build.base_cflags, family),
-                f"{headers} {stamps[program.binary.key]}", function.record,
+                "not sealed yet", function.record,
                 working_dir=workspace.root,
             )  # fmt: skip
-            if snapshot:
-                frozen_at = load_snapshot(snapshot)
-                if any(flag.startswith("/Fp") for flag in job.flags):
-                    job = frozen(snapshot, frozen_at, job)
-                else:
-                    job = redirect(job, frozen_at.places(snapshot))
-                job = dataclasses.replace(
-                    job, header_stamp=f"{frozen_at.content_id} {stamps[program.binary.key]}"
-                )
-            builds.append(
-                Build(job, linked[program.binary.key], function.va, len(function.record.raw_bytes))
-            )
+            job, live = headers.seal(job, stamps[program.binary.key])
+            hashed |= dict(live)
+            builds.append(Build(
+                job, linked[program.binary.key], function.va, len(function.record.raw_bytes),
+                headers=headers.folders(live),
+            ))  # fmt: skip
             compilers.append((build.arch, compiler))
         task = FunctionTask(
             name, tuple(sorted(n for n in callees if n in names_in_wave and n != name)),
@@ -279,7 +271,7 @@ def load_wave(
             (prepared / row["starter"]).read_text(encoding="utf-8"),
             (prepared / row["dossier"]).read_text(encoding="utf-8"),
             "".join(f"{line}\n" for line in types.of(name)) or "// no types are known\n",
-            arch, compiler, snapshot, header_roots,
+            arch, compiler, snapshot, tuple(hashed.items()),
         )  # fmt: skip
     if frozen_wave and not wave_id:
         warnings.append(f"types from {frozen_wave}; give --wave to compile against it")

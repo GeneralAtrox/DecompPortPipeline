@@ -15,7 +15,12 @@ from pathlib import Path
 
 from core.header_escape import EscapeError, Reach
 from core.stamp import short_temp_dir
-from matching.multi_ver import CompileError, compiler_environment
+from matching.multi_ver import (
+    CompileError,
+    CompilerUnavailable,
+    compiler_environment,
+    is_crash,
+)
 
 _OPENED = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"', re.MULTILINE)
 _SAID = re.compile(rb'#[ \t]*line[ \t]+\d+[ \t]+"([^"\r\n]*)"')
@@ -67,9 +72,11 @@ def preprocessed(job, source: bytes, temp: Path, option: str = "/E") -> tuple[by
                 shell=False,
             )  # fmt: skip
         except subprocess.TimeoutExpired:
-            raise CompileError(f"no list of opened files after {job.timeout_s:g} s") from None
+            raise CompilerUnavailable(f"no list of opened files after {job.timeout_s:g} s") from None
         except OSError as error:
-            raise CompileError(f"cannot start {command[0]}: {error}") from error
+            raise CompilerUnavailable(f"cannot start {command[0]}: {error}") from error
+    if is_crash(result.returncode):
+        raise CompilerUnavailable(f"it crashed: exit code {result.returncode:#x}")
     told = log.read_bytes().decode("utf-8", "replace").strip()
     error = f"exit code {result.returncode}: {told[-500:]}" if result.returncode else ""
     return text.read_bytes(), error

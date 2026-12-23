@@ -11,7 +11,7 @@ from pathlib import Path
 
 from core.louvain import bottom_up_order
 from core.orch_loop import Match, match_function
-from core.orch_matched import MatchedSources, keys_of, try_again
+from core.orch_matched import MatchedSources, RetryLater, keys_of, try_again
 from core.orch_support import Prefetcher, RateLimitError, read_ledger, record_entry
 from core.orch_types import Candidate, FunctionTask, Hooks, LedgerEntry, OrchSettings, WaveReport
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
@@ -75,6 +75,8 @@ class Orchestrator:
                     break
                 except TamperError as error:
                     entry = LedgerEntry("TAMPER", reason=str(error))
+                except RetryLater as error:  # its match stays in the ledger
+                    entry = LedgerEntry("RETRY", reason=f"an earlier match: {error}")
                 except Exception as error:  # a failing tool costs this function, not the wave
                     entry = LedgerEntry("UNMATCHED", reason=f"{type(error).__name__}: {error}")
                 entries[task.fn_id] = entry

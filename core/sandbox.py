@@ -30,7 +30,7 @@ from core.sandbox_guard import (
     source_escape,
 )
 from core.worker_policy import STRICT, SourcePolicy
-from matching.multi_ver import CompileError
+from matching.multi_ver import CompileError, CompilerUnavailable
 
 SUBTIER_6D = "subtier_6d"
 SessionOutcome = Literal[
@@ -45,7 +45,8 @@ class CheckResult:
     """What the host's verifier says of one source, over all builds that it compiled.
 
     `match_ratio` is the worst build's. `memo_entries` are (verdict key, result) pairs to remember
-    if the source is accepted; the verifier itself must not remember them.
+    if the source is accepted; the verifier itself must not remember them. `is_transient` says that
+    all that kept it from a match is a compiler that gave no answer, which proves nothing.
     """
 
     match_ratio: float
@@ -54,6 +55,7 @@ class CheckResult:
     builds: tuple[str, ...] = ()
     memo_entries: tuple[tuple[str, FastVerifyResult], ...] = ()
     detail: str = ""
+    is_transient: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.match_ratio <= 1.0:
@@ -68,7 +70,8 @@ def run_check(check_fn: Callable[[bytes], CheckResult], source: bytes) -> CheckR
     try:
         return check_fn(source)
     except CompileError as error:
-        return CheckResult(0.0, detail=f"compile failed: {error}")
+        is_transient = isinstance(error, CompilerUnavailable)
+        return CheckResult(0.0, detail=f"compile failed: {error}", is_transient=is_transient)
 
 
 class SourceRefused(CompileError):

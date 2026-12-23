@@ -41,7 +41,7 @@ _OUTPUT_TAIL = 2000
 # The files of `core` that decide what counts as a match.
 _JUDGES = (
     "schema", "c_phases", "object_audit", "sealed_text", "wave_check", "worker_expansion",
-    "worker_policy",
+    "worker_policy", "source_definitions", "windows_names", "wave_headers", "header_escape",
 )  # fmt: skip
 
 
@@ -52,6 +52,11 @@ class CompileError(RuntimeError):
     def __init__(self, message: str, output: str = "") -> None:
         super().__init__(message)
         self.output = output
+
+
+class CompilerUnavailable(CompileError):
+    """The compiler ran too long, crashed or could not be started. That says nothing of the source:
+    the same compile may go through the next time."""
 
 
 # --- compiling --------------------------------------------------------------------------------
@@ -156,6 +161,13 @@ def compiler_environment(job: CompileJob, folder: Path) -> dict[str, str]:
     return {**kept, **job.env, "TMP": str(folder), "TEMP": str(folder)}
 
 
+def is_crash(code: int) -> bool:
+    """Whether a program was ended from outside or by a fault: a status of Windows, or a signal.
+    Codes from 0xE0000000 are a program's own: MSVC 6 gives 0xE0005031 for a fatal error in a
+    source, such as an include that is not there."""
+    return code < 0 or 0xC0000000 <= code < 0xE0000000
+
+
 def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     """Compile inside `folder`, a short temp folder, and return the object's path."""
     source_path, object_path = folder / job.source_name, folder / "work.obj"
@@ -186,13 +198,15 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
                 shell=False,
             )
         except subprocess.TimeoutExpired:
-            raise CompileError(f"no result after {job.timeout_s:g} s") from None
+            raise CompilerUnavailable(f"no result after {job.timeout_s:g} s") from None
         except OSError as error:
-            raise CompileError(f"cannot start {command[0]}: {error}") from error
+            raise CompilerUnavailable(f"cannot start {command[0]}: {error}") from error
     for text in sealed:
         text.verify(folder)
     if sealed and source_path.read_bytes() != source:
         raise TamperError(f"{job.source_name} was changed while it was compiled")
+    if is_crash(result.returncode):
+        raise CompilerUnavailable(f"it crashed: exit code {result.returncode:#x}")
     if result.returncode or not object_path.is_file():
         text = log.read_bytes().decode("utf-8", "replace").strip()
         raise CompileError(f"exit code {result.returncode}: {text[-_OUTPUT_TAIL:]}", text)

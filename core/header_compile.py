@@ -9,6 +9,7 @@ from threading import Lock
 from typing import TypeVar
 
 from core.cleanroom import assert_clean_room_path
+from core.header_escape import absolute_folders
 from core.stamp import short_temp_dir
 from formats import load_object
 from formats.object_unit import ObjectUnit
@@ -112,7 +113,7 @@ class HeaderCompiler:
 
 def redirect(job: Job, places: Mapping[Path, Path]) -> Job:
     """The job with every folder of `places` replaced in its flags and its environment, so that it
-    reads a copy of the headers."""
+    reads a copy of the headers. A folder given from the working folder gets its full path first."""
     patterns = []
     for old, new in places.items():
         parts = r"[\\/]+".join(map(re.escape, re.split(r"[\\/]+", str(old).rstrip("\\/"))))
@@ -124,7 +125,8 @@ def redirect(job: Job, places: Mapping[Path, Path]) -> Job:
         return text
 
     env = {name: change(value) for name, value in job.env.items()}
-    return replace(job, flags=tuple(map(change, job.flags)), env=env)
+    flags = absolute_folders(job.flags, job.working_dir) if job.working_dir else job.flags
+    return replace(job, flags=tuple(map(change, flags)), env=env)
 
 
 def error_lines(error: CompileError, file: str = PROBE_NAME) -> dict[int, str]:

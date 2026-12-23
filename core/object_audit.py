@@ -4,6 +4,9 @@ One function is matched at a time, so its object may hold that function, what th
 it, and inline functions of the headers. A body for a callee, a variable, or code that runs before
 `main` would be the source's own invention: the calls and references then look right, although
 nothing that they lead to is real.
+
+An object does not say whether an inline function came from a header. That is told from the source's
+text, in `source_definitions`.
 """
 from __future__ import annotations
 
@@ -13,6 +16,7 @@ from formats import ObjectUnit
 from formats.base import SectionView, SymbolDef
 
 _START_UP = re.compile(r"\.CRT\$X|\.(?:ctors|dtors|init_array|fini_array|preinit_array)\b|\.init$")
+_THREAD = re.compile(r"\.(?:tls|tdata|tbss)\b")  # variables of which each thread has its own
 _HANDLERS = re.compile(r"\.text\$[xy]$")  # where MSVC puts the funclets of a function's handlers
 # Names that a compiler makes for literals, tables, and the variables inside a function:
 # MSVC's $SG12, `_?n@?1??f@@YAHXZ@4HA` and __real@4@..., CodeWarrior's @12 and n$34.
@@ -41,6 +45,8 @@ def extra_definition(unit: ObjectUnit, name: str) -> str | None:
     for section in unit.sections:
         if section.size and _START_UP.match(section.name):
             return f"code that runs before main ({section.name})"
+        if section.size and _THREAD.match(section.name):
+            return f"a variable of each thread ({section.name})"
     for symbol in unit.symbols:
         if symbol.name == target.name or symbol.is_weak:
             continue
@@ -49,7 +55,7 @@ def extra_definition(unit: ObjectUnit, name: str) -> str | None:
         section = sections.get(symbol.section_index)
         if section is None or symbol.storage_class in ("section", "label"):
             continue
-        if section.is_replaceable:  # inline functions, templates, tables and literals
+        if section.is_replaceable:  # `source_definitions` tells those of the source from the rest
             continue
         is_public = symbol.storage_class == "external"
         if section.executable:

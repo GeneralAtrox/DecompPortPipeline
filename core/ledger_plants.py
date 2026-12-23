@@ -6,7 +6,9 @@ import dataclasses
 import hashlib
 from pathlib import Path
 
+from core.escape_plants import definition_plants, include_plants
 from core.header_requests import list_requests
+from core.live_header_plants import live_header_plants, retry_plants
 from core.sandbox import CheckResult, SessionLimits, WorkerTurn
 from core.sandbox_plants import run_session
 from core.wave_fixture import WaveResult, run_wave, small_spec, writes
@@ -157,6 +159,8 @@ def limit_plants(folder: Path) -> tuple[Checks, Checks]:
 GROUPS = {
     "source": source_plants, "seal": seal_plants, "object": object_plants,
     "ledger": ledger_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
+    "includes": include_plants, "defined": definition_plants, "headers": live_header_plants,
+    "retry": retry_plants,
 }  # fmt: skip
 
 

@@ -2,7 +2,7 @@
 can report a missing package.
 
 Exit codes: 0 passed, or a wave ran to its end; 1 a gate failed or a worker tampered; 2 the input or
-a compiler is missing; 4 the host was too busy or short of RAM to say.
+a compiler is missing; 4 the host was too busy or short of RAM to say, or failed to check a match.
 """
 from __future__ import annotations
 
@@ -258,4 +258,5 @@ def _wave(args: argparse.Namespace) -> int:
         )
     if tampered:
         return 1
-    return _NO_VERDICT if report.stopped else 0
+    is_open = any(e.outcome == "RETRY" for e in report.entries.values())
+    return _NO_VERDICT if report.stopped or is_open else 0

@@ -58,19 +58,19 @@ def header_roots(workspace: Workspace) -> list[Path]:
     for text in dict.fromkeys(named):
         root = assert_clean_room_input(workspace.root, text)
         require(root.is_dir(), f"header_roots: no folder {text}")
-        _refuse_whole_workspace(workspace, root, f"header_roots: {text!r}")
+        refuse_whole_workspace(workspace, root, f"header_roots: {text!r}")
         found.append(root)
-    return _outermost(found)
+    return outermost(found)
 
 
-def _refuse_whole_workspace(workspace: Workspace, root: Path, what: str) -> None:
+def refuse_whole_workspace(workspace: Workspace, root: Path, what: str) -> None:
     require(
         not workspace.root.is_relative_to(root),
         f"{what} holds the whole workspace; name the folder of the headers",
     )
 
 
-def _outermost(folders: list[Path]) -> list[Path]:
+def outermost(folders: list[Path]) -> list[Path]:
     return [f for f in folders if not any(f != other and f.is_relative_to(other) for other in folders)]
 
 
@@ -83,10 +83,10 @@ def included_roots(workspace: Workspace, roots: list[Path]) -> list[Path]:
             if not (workspace.root / text).is_dir():
                 continue
             root = assert_clean_room_input(workspace.root, os.fspath(workspace.root / text))
-            _refuse_whole_workspace(workspace, root, f"base_cflags of {build.id}: {text!r}")
+            refuse_whole_workspace(workspace, root, f"base_cflags of {build.id}: {text!r}")
             if root not in found:
                 found.append(root)
-    return _outermost(found)
+    return outermost(found)
 
 
 def _is_system(root: Path, roots: list[Path]) -> bool:

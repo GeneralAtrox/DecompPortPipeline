@@ -13,9 +13,10 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from core.c_phases import code_readings, pragma_words
+from core.c_phases import code_readings, included_names, pragma_words
 from core.codec import Record
 from core.schema import PAD_NAME
+from core.windows_names import names_stream, usual_path
 
 # They change how the text is read or what is warned of, but not the code of a function.
 PLAIN_PRAGMAS = frozenset(
@@ -35,6 +36,9 @@ _PLACED = re.compile(
 )
 _LINE = re.compile(r"^\s*(?:#|%:)\s*(?:line\b|\d)", re.MULTILINE)
 _DIRECTIVE = re.compile(r"^\s*(?:#|%:)\s*(include|define)\b([^\n]*)", re.MULTILINE)
+# What stands in the folder of a compile and is not sealed: the source itself, and what is written.
+_OF_THE_COMPILE = frozenset("work.cpp work.obj compiler.log opened.i opened.log".split())
+_COMPILER_NAME = re.compile(r"\w*\$\w*")
 _SIMPLE_MACRO = re.compile(r"\s*\w+(?:\s+\(?-?\w*\d\w*\)?)?\s*")  # no value, or a number
 
 
@@ -67,6 +71,8 @@ def _objections(code: str, policy: SourcePolicy) -> Iterator[str]:
             yield "a naked function"
     if found := _PLACED.search(code):
         yield f"code or data in a section of its own choice: {found[0][:80]}"
+    if found := _COMPILER_NAME.search(code):
+        yield f"a name with `$`, as only compilers give: {found[0]}"
     for word in pragma_words(code):
         if not policy.allows_pragma(word):
             enabled = " (it was not enabled for this function)" if word in TUNING_PRAGMAS else ""
@@ -82,6 +88,9 @@ def expanded_refusal(data: bytes, policy: SourcePolicy = STRICT) -> str | None:
 
 def policy_refusal(data: bytes, policy: SourcePolicy = STRICT) -> str | None:
     """Why a source may not be compiled, or None."""
+    for name in included_names(data):
+        if names_stream(name) or usual_path(name) in _OF_THE_COMPILE:
+            return f"it includes itself, or a file that is no header: {name[:80]!r}"
     for code in code_readings(data):
         if _LINE.search(code):
             return "a `#line`, which hides where text comes from"

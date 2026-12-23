@@ -51,6 +51,21 @@ def change_folders(flags: Iterable[str], change: Callable[[str], str | None]) ->
     return tuple(result)
 
 
+def absolute_folders(flags: Iterable[str], base: Path) -> tuple[str, ...]:
+    """The flags with the full path of every include folder that they give from `base`. Each keeps
+    its form: CodeWarrior takes `-Ifolder` but not `-I`, `folder`."""
+    result, is_next = [], False
+    for flag in flags:
+        match = None if is_next else _JOINED.fullmatch(flag) or _SPACED.fullmatch(flag)
+        start = 0 if is_next else match.start(2) if match and match[2] else len(flag)
+        value = flag[start:].strip(" \"'")
+        is_next = bool(match) and not value
+        if value and value != "-" and not value.startswith("{"):
+            flag = flag[:start] + os.path.abspath(base / value)
+        result.append(flag)
+    return tuple(result)
+
+
 def include_folders(flags: Iterable[str]) -> list[str]:
     found: list[str] = []
     change_folders(flags, lambda value: found.append(value))

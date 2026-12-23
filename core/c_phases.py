@@ -128,6 +128,13 @@ def _joined_readings(text: str) -> set[str]:
     return {pattern.sub("", one) for one in texts for pattern in (_JOINED, _JOINED_LOOSELY)}
 
 
+def included_names(data: bytes) -> set[str]:
+    """What stands between the quotes or the `<>` of every `#include`, in any reading."""
+    codes = {without_comments(t, x) for t in _joined_readings(_decoded(data)) for x in _LEXERS}
+    named = (_NAMED.match(match[2]) for code in codes for match in _DIRECTIVE.finditer(code))
+    return {match[1][1:-1] for match in named if match}
+
+
 def _is_harmless(text: str) -> bool:
     """Whether each include names a file by a plain relative path, commented out or not. That is
     quick to see, and true for nearly every header."""
