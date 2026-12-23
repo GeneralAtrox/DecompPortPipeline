@@ -52,12 +52,13 @@ def _program(code: bytes, data_size: int) -> bytes:
 def small_spec(
     folder: Path, wanted: str | ObjectUnit, starter: str, *, version: str = "6.5",
     lean: str = "// no types\n", flags: tuple[str, ...] = (),
-    header_roots: tuple[tuple[Path, str], ...] = (), **task: object,
+    header_roots: tuple[tuple[Path, str], ...] = (), symbol: str | None = None, **task: object,
 ) -> FunctionSpec:  # fmt: skip
-    """The function `f` of a game that was compiled from `wanted`."""
+    """The function `f` of a game that was compiled from `wanted`. `symbol` says which, if there
+    are several."""
     folder.mkdir(parents=True, exist_ok=True)
     unit = msvc(version).compile_one(wanted) if isinstance(wanted, str) else wanted
-    name = symbol_of(unit, "f")
+    name = symbol or symbol_of(unit, "f")
     cut = unit.slice_symbol(name)
     code, names = bytearray(cut.raw_bytes), {name: (CODE_VA,)}
     for site in cut.relocs:

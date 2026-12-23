@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 from pathlib import Path
 
+from core.definition_plants import form_plants
 from core.escape_plants import definition_plants, include_plants
 from core.header_requests import list_requests
 from core.live_header_plants import live_header_plants, retry_plants
@@ -159,8 +160,8 @@ def limit_plants(folder: Path) -> tuple[Checks, Checks]:
 GROUPS = {
     "source": source_plants, "seal": seal_plants, "object": object_plants,
     "ledger": ledger_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
-    "includes": include_plants, "defined": definition_plants, "headers": live_header_plants,
-    "retry": retry_plants,
+    "includes": include_plants, "defined": definition_plants, "forms": form_plants,
+    "headers": live_header_plants, "retry": retry_plants,
 }  # fmt: skip
 
 

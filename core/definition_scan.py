@@ -1,0 +1,315 @@
+"""Where a text of C++ defines functions, and variables of which a linker takes any copy, with the
+full name of each. The text is one that a preprocessor wrote, without comments, its literals empty.
+
+This reads heads, not bodies: what stands before each `{` or `;` that is in no parentheses. A
+declarator may stand in as many parentheses as its author likes. Where a head can be read in two
+ways, both names are given.
+"""
+from __future__ import annotations
+
+import re
+from bisect import bisect_right
+from collections.abc import Iterator
+from dataclasses import dataclass
+from typing import NamedTuple
+
+from core.symbol_scopes import Path, operator_name
+
+OWN, HEADER = "\x01", "\x02"  # stand before the text of the source and before that of a header
+_MARKS = re.compile(f"[{OWN}{HEADER}]")
+_DIRECTIVE = re.compile(r"^[ \t]*(?:#|%:)[^\n]*", re.MULTILINE)
+_BRACKET = re.compile(r"[;{}()\[\]]")
+# `X<::N::V>` has no digraph in it, whatever C++98 says: no compiler takes it for `X[:N::V>`.
+_DIGRAPH = re.compile(r"<%|%>|<:(?!:(?![:>]))|:>")
+_MEANT = {"<%": "{", "%>": "}", "<:": "[", ":>": "]"}
+_OPERATOR = re.compile(
+    r"\boperator\b\s*(\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|->\*?|<<=|>>=|<<|>>|&&|\|\|"
+    r"|\+\+|--|[-+*/%^&|=!<>]=|[-+*/%^&|~!=<>,]|[^()]*)"
+)
+_TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|\S")
+_LABEL = re.compile(r"\s*(?!case\b|default\b)\w+\s*:(?!:)")  # `public:` too
+_VARIABLE = re.compile(r"\btemplate\b|\b_*(?:selectany|weak|inline|constexpr)_*\b")
+_ANY_COPY = re.compile(r"_*(?:selectany|weak|inline|constexpr)_*")
+_CONTROL = frozenset("if for while switch catch return else do try case default goto".split())
+_WITH_GROUP = frozenset(
+    "__declspec _declspec __attribute__ __attribute throw noexcept alignas decltype __pragma".split()
+)
+_SPECIFIERS = frozenset(
+    "inline __inline _inline __inline__ __forceinline static extern virtual explicit friend typename "
+    "const volatile mutable register constexpr auto __cdecl _cdecl __stdcall _stdcall __fastcall "
+    "_fastcall __thiscall asm __asm".split()
+)
+_KEYWORDS = _CONTROL | _SPECIFIERS | _WITH_GROUP | frozenset(
+    "void bool char short int long float double signed unsigned wchar_t __int8 __int16 __int32 "
+    "__int64 _Bool class struct union enum template using namespace typedef sizeof new delete "
+    "__except __finally __try final override".split()
+)  # fmt: skip
+_CLASS = frozenset("class struct union".split())
+Tokens = list[str]
+
+
+class Definition(NamedTuple):
+    """`path` is the full name. None in it is a class without a name; at its start, any scopes."""
+
+    path: Path
+    is_own: bool  # any part of its head is the source's
+    is_template: bool
+    is_variable: bool = False
+
+
+@dataclass(frozen=True)
+class _Scope:
+    names: Path = ()
+    is_class: bool = False
+    is_block: bool = False  # of a function
+    is_template: bool = False
+
+
+# --- tokens -----------------------------------------------------------------------------------
+
+
+def _close(tokens: Tokens, at: int) -> int | None:
+    """Where the bracket at `at` closes. `<` and `>` in parentheses compare."""
+    opener = tokens[at]
+    closer, depth, index = {"(": ")", "[": "]", "<": ">"}[opener], 0, at
+    while index < len(tokens):
+        if opener == "<" and tokens[index] == "(":
+            index = _close(tokens, index) or len(tokens)
+        else:
+            depth += (tokens[index] == opener) - (tokens[index] == closer)
+            if not depth:
+                return index
+        index += 1
+    return None
+
+
+def _open(tokens: Tokens, at: int) -> int | None:
+    """Where the `<` of the `>` at `at` is."""
+    angle, round_ = 0, 0
+    for index in range(at, -1, -1):
+        round_ += (tokens[index] == ")") - (tokens[index] == "(")
+        if not round_:
+            angle += (tokens[index] == ">") - (tokens[index] == "<")
+            if not angle:
+                return index
+    return None
+
+
+def _outside(tokens: Tokens) -> Iterator[int]:
+    """The places that are in no brackets, those of `(` and `[` with them."""
+    at = 0
+    while at < len(tokens):
+        is_open = tokens[at] in ("(", "[", "<")
+        end = _close(tokens, at) if is_open else None
+        if not is_open or tokens[at] != "<" or end is None:
+            yield at
+        at = at + 1 if end is None else end + 1
+
+
+def _cut(tokens: Tokens, *signs: str) -> Tokens:
+    end = next((at for at in _outside(tokens) if tokens[at] in signs), len(tokens))
+    return tokens[:end]
+
+
+def _read(head: str) -> tuple[Tokens, bool]:
+    """The tokens of a head, and whether it is a template's."""
+    while label := _LABEL.match(head):
+        head = head[label.end() :]
+    text = _OPERATOR.sub(lambda m: f" {_operator(m[1])} ", _MARKS.sub(" ", head))
+    tokens, is_template = _TOKEN.findall(text), False
+    while tokens and tokens[0] in ("template", "export"):
+        end = _close(tokens, 1) if tokens[1:2] == ["<"] else 0
+        if end is None:
+            break
+        is_template |= end > 2  # `template<>` is one function
+        tokens = tokens[end + 1 :]
+    kept, at = [], 0
+    while at < len(tokens):
+        if tokens[at] in _WITH_GROUP and tokens[at + 1 : at + 2] == ["("]:
+            at = (_close(tokens, at + 1) or len(tokens)) + 1
+        else:
+            kept.append(tokens[at])
+            at += 1
+    return kept, is_template
+
+
+def _operator(text: str) -> str:
+    """The sign of an operator, or nothing for the type that a conversion gives."""
+    sign = "".join(text.split())
+    is_type = re.match(r"\w", sign) and not re.fullmatch(r"(?:new|delete)(?:\[\])?", sign)
+    return operator_name("" if is_type else sign)
+
+
+# --- declarators ------------------------------------------------------------------------------
+
+
+def _is_name(token: str) -> bool:
+    return token not in _KEYWORDS and re.match(r"[^\W\d]", token) is not None
+
+
+def _last_name(tokens: Tokens) -> tuple[Path, int] | None:
+    """The qualified name at the end of the tokens, and where it begins."""
+    at = len(tokens) - 1
+    if at >= 0 and tokens[at] == ">":
+        at = (_open(tokens, at) or 0) - 1
+    if at < 0 or not _is_name(tokens[at]):
+        return None
+    path: list[str | None] = [tokens[at]]
+    if at and tokens[at - 1] == "~":
+        path, at = ["~" + tokens[at]], at - 1
+    while at and tokens[at - 1] == "::":
+        at -= 1
+        before = at - 1
+        if before >= 0 and tokens[before] == ">":
+            start = _open(tokens, before)
+            if start is None:
+                return (None, *path), 0
+            before = start - 1
+        if before < 0 or not _is_name(tokens[before]):  # `int ::f(int)`
+            break
+        path.insert(0, tokens[before])
+        at = before
+    return tuple(path), at
+
+
+def _is_alone(tokens: Tokens, found: tuple[Path, int]) -> bool:
+    """Whether nothing before a name could be the type of it. It may then be the type itself, as
+    `Foo` in `inline Foo (Callee)(int)`."""
+    return len(found[0]) == 1 and all(token in _SPECIFIERS for token in tokens[: found[1]])
+
+
+def _functions(tokens: Tokens, is_called: bool = False) -> Iterator[Path]:
+    """The names of functions that a head without its body may declare. `is_called` says that the
+    parameters stand behind the tokens."""
+    tokens = _cut(tokens, ":", "=")
+    if is_called and "(" not in tokens and (name := _last_name(tokens)):
+        yield name[0]
+    for at in _outside(tokens):
+        if tokens[at] != "(" or (end := _close(tokens, at)) is None:
+            continue
+        inside, after = tokens[at + 1 : end], tokens[end + 1 : end + 2]
+        found = _last_name(tokens[:at])
+        if found:
+            yield found[0]
+        before = tokens[at - 1] if at else "*"
+        is_type = not found and (before in _KEYWORDS - _CONTROL or before in "*&>")
+        if after == ["("] or is_type or found and _is_alone(tokens, found):
+            if len(_cut(inside, ",")) < len(inside):
+                continue  # parameters
+            yield from _functions(inside, after == ["("] or is_called and not found)
+
+
+def _variables(tokens: Tokens) -> Iterator[Path]:
+    """The names of the variables that a statement declares."""
+    commas = [at for at in _outside(tokens) if tokens[at] == ","]
+    for start, end in zip([-1, *commas], [*commas, len(tokens)]):
+        yield from _variable(_cut(tokens[start + 1 : end], "="))
+
+
+def _variable(tokens: Tokens) -> Iterator[Path]:
+    while tokens and tokens[-1] == "]" and "[" in tokens:
+        tokens = tokens[: len(tokens) - 1 - tokens[::-1].index("[")]
+    start = next((at for at in _outside(tokens) if tokens[at] == "("), None)
+    found = _last_name(tokens[:start])
+    if found:
+        yield found[0]
+    if start is not None and (not found or len(found[0]) > 1 or _is_alone(tokens, found)):
+        yield from _variable(tokens[start + 1 : _close(tokens, start)])
+
+
+# --- the text ---------------------------------------------------------------------------------
+
+
+class _Origins:
+    """Whose text a place is: that of the last mark before it, or the source's."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        self.places = [match.start() for match in _MARKS.finditer(code)]
+
+    def is_own(self, start: int, end: int) -> bool:
+        """Whether anything but blanks between two places is the source's."""
+        first, last = bisect_right(self.places, start), bisect_right(self.places, end - 1)
+        edges = [start, *self.places[first:last], end]
+        return any(
+            (index == 0 or self.code[self.places[index - 1]] == OWN)
+            and not self.code[low:high].strip(OWN + HEADER).isspace()
+            and low < high
+            for index, (low, high) in enumerate(zip(edges, edges[1:]), first)
+        )
+
+
+def _scope_of(tokens: Tokens, is_template: bool) -> _Scope | None:
+    """What a `{` behind these tokens opens, if that is a namespace, a class or `extern "C"`."""
+    head = _cut(tokens, ":")
+    if "namespace" in head:
+        found = _last_name(head)
+        return _Scope(found[0] if found else ("",))
+    if head[:1] == ["extern"] and set(head[1:]) == {'"'}:
+        return _Scope()
+    if _CLASS.isdisjoint(head) or any(head[at] in ("(", "=") for at in _outside(head)):
+        return None
+    while head and head[-1] in ("final", "sealed", "abstract"):
+        head = head[:-1]
+    found = _last_name(head)
+    return _Scope(found[0] if found else (None,), True, is_template=is_template)
+
+
+def definitions(code: str) -> Iterator[Definition]:
+    """Every definition in the text. `OWN` and `HEADER` in it say whose the text behind them is."""
+    code = _DIGRAPH.sub(lambda match: _MEANT[match[0]], _DIRECTIVE.sub("", code))
+    origins = _Origins(code)
+    scopes: list[tuple[int, _Scope]] = []  # with the depth of the parentheses around each
+    opened: set[Path] = set()
+    start, depth, since_brace = 0, 0, 0
+
+    def around(is_friend: bool = False) -> Path:
+        names: Path = ()
+        for _, scope in scopes:
+            if not (is_friend and scope.is_class):
+                names = (None,) if scope.is_block else (*names, *scope.names)
+        return names
+
+    def found(paths: Iterator[Path], place: tuple[int, int], tokens: Tokens, is_template: bool,
+              is_variable: bool) -> Iterator[Definition]:  # fmt: skip
+        names = around("friend" in tokens)
+        is_template |= any(scope.is_template for _, scope in scopes)
+        for path in dict.fromkeys(paths):
+            full = (*names, *path)
+            if len(path) > 1 and full[:-1] not in opened:  # a typedef, or what `using` leaves out
+                is_class_name = path[-1].lstrip("~") == path[-2]
+                full = (None, None if is_class_name else path[-1])
+            yield Definition(full, origins.is_own(*place), is_template, is_variable)
+
+    for match in _BRACKET.finditer(code):
+        mark, at = match[0], match.start()
+        if mark in "([":
+            depth += 1
+        elif mark in ")]":
+            depth = max(0, depth - 1)
+        elif mark == ";" and depth:
+            continue
+        else:
+            head, place = code[start:at], (start, at + 1)
+            start = at + 1
+            if mark != "}" and _VARIABLE.search(head):
+                tokens, is_template = _read(head)
+                is_any = any(map(_ANY_COPY.fullmatch, re.findall(r"\w+", head)))
+                paths = (p for p in _variables(tokens) if is_any or is_template and len(p) > 1)
+                yield from found(paths, place, tokens, is_template, True)
+            if mark == "{":
+                tokens, is_template = _read(head)
+                scope = _scope_of(tokens, is_template)
+                if not tokens and since_brace < place[0]:  # `int f(a) int a; {`, as in old C
+                    place = since_brace, at + 1
+                    for one in code[since_brace:at].split(";"):
+                        yield from found(_functions(_read(one)[0]), place, [], False, False)
+                elif scope is None and tokens and tokens[0] not in _CONTROL:
+                    yield from found(_functions(tokens), place, tokens, is_template, False)
+                scopes.append((depth, scope or _Scope(is_block=True)))
+                if scope:
+                    opened.add(around())
+                depth, since_brace = 0, start
+            elif mark == "}":
+                depth = scopes.pop()[0] if scopes else 0
+                since_brace = start

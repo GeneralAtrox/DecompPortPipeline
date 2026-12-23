@@ -66,27 +66,26 @@ class _Places:
         return False
 
 
-def _own_of_cl(written: bytes, places: _Places) -> Iterator[bytes]:
-    """The parts of the preprocessor's output that are no header's. What stands before the first
-    mark counts too."""
+def _parts_of_cl(written: bytes, places: _Places) -> Iterator[tuple[bool, bytes]]:
+    """The preprocessor's output in parts, and whether each is the source's own and no header's.
+    What stands before the first mark counts as its own."""
     marks = list(_CL_MARK.finditer(written))
-    yield written[: marks[0].start()] if marks else written
+    yield True, written[: marks[0].start()] if marks else written
     known: dict[bytes, bool] = {}
     for mark, end in zip(marks, [*(m.start() for m in marks[1:]), len(written)]):
         if mark[1] not in known:
             known[mark[1]] = places.is_header(marked_path(mark[1]))
-        if not known[mark[1]]:
-            yield written[mark.end() : end]
+        yield not known[mark[1]], written[mark.end() : end]
 
 
-def _own_of_mwcc(written: bytes, source_name: str) -> Iterator[bytes]:
+def _parts_of_mwcc(written: bytes, source_name: str) -> Iterator[tuple[bool, bytes]]:
     """The same for CodeWarrior, whose marks give a file's name without its folder. `_check_reads`
     has seen to it that all but the source are headers."""
     marks = list(_MWCC_MARK.finditer(written))
-    yield written[: marks[0].start()] if marks else written
+    yield True, written[: marks[0].start()] if marks else written
     for mark, end in zip(marks, [*(m.start() for m in marks[1:]), len(written)]):
-        if int(mark[2]) == 0 or usual_path(marked_path(mark[1])) == usual_path(source_name):
-            yield written[mark.end() : end]
+        is_own = int(mark[2]) == 0 or usual_path(marked_path(mark[1])) == usual_path(source_name)
+        yield is_own, written[mark.end() : end]
 
 
 def _check_reads(listed: bytes, places: _Places) -> None:
@@ -117,18 +116,20 @@ def expansion_refusal(
         if is_mwcc and not error:
             listed, error = preprocessed(job, source, folder, "-M")
             _check_reads(listed, places)
-        parts = _own_of_mwcc(written, job.source_name) if is_mwcc else _own_of_cl(written, places)
-        own = b"\n".join(parts)
+        parts = list(
+            _parts_of_mwcc(written, job.source_name) if is_mwcc else _parts_of_cl(written, places)
+        )
     except CompilerUnavailable:
         raise  # that says nothing of the source
     except (CompileError, UnsealedRead) as failure:
         return str(failure)
     if error:
         return f"it could not be shown what the macros become: {error}"
+    own = b"\n".join(text for is_own, text in parts if is_own)
     if not own.strip():
         return "the preprocessor does not show the source"
     if why := expanded_refusal(own, policy):
         return f"its macros become {why}"
-    if unit is not None and (extra := own_definition(unit, symbol, own)):
+    if unit is not None and (extra := own_definition(unit, symbol, parts)):
         return f"the source also defines {extra}"
     return None

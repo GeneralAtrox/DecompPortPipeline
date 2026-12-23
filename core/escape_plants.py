@@ -165,11 +165,11 @@ _USES_MEMBER = "int f(int a) { return q(a) * 3 + X<int>::v; }\n"
 _LIKE_COMPILER = 'extern "C" { static int $E12(int a) { return q(a) - q(a + 1); } }\n'
 
 
-def _is_object_taken(whole: str, own: str) -> bool:
-    """Whether the object of `whole`, of which `own` is not from a header, defines only `f`."""
-    unit = msvc().compile_one(whole)
-    name = symbol_of(unit, "f")
-    return extra_definition(unit, name) is None and own_definition(unit, name, own.encode()) is None
+def _is_object_taken(header: str, own: str) -> bool:
+    """Whether the object of both texts defines only `f`."""
+    unit = msvc().compile_one(header + own)
+    name, parts = symbol_of(unit, "f"), [(False, header.encode()), (True, own.encode())]
+    return extra_definition(unit, name) is None and own_definition(unit, name, parts) is None
 
 
 def definition_plants(folder: Path) -> tuple[Checks, Checks]:
@@ -202,13 +202,13 @@ def definition_plants(folder: Path) -> tuple[Checks, Checks]:
         "an inline callee of the header": is_taken(callee + _USE, include + _USE, callee),
         "a class of the header": is_taken(whole, include + _USES_CLASS, _KNOWN + _CLASS),
         "a class of the header with a table": _is_object_taken(
-            _KNOWN + _TABLE + _USES_TABLE, _USES_TABLE
+            _KNOWN + _TABLE, _USES_TABLE
         ),
         "a static member of the header's template": is_taken(
             member, include + _USES_MEMBER, _KNOWN + _MEMBER
         ),
         "a selectany constant of the header": is_taken(shared + _USE, include + _USE, shared),
-        "literals and handlers": _is_object_taken(_LITERALS, _LITERALS),
+        "literals and handlers": _is_object_taken("", _LITERALS),
         "a class that is only declared": is_taken(
             plain := "struct V { V(int); ~V(); int m(int) const; int n; };\n"
             "int f(int a) { V v(a); return v.m(a) * 3 + a; }\n", plain
