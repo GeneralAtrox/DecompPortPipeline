@@ -1,0 +1,190 @@
+"""The gate that a matched source passes before it may be linked: it has to read like the C++ of its
+time, and its file has to be one that the original had.
+
+A match proves the bytes, not the source. Assembler, numbers for places in an object, a decompiler's
+names and invented files all match too. What is refused was fixed against real period files, which
+must pass: a rule that only sometimes means a fault gives a note for review, not a refusal.
+"""
+from __future__ import annotations
+
+import re
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from pathlib import Path, PurePosixPath
+from typing import Iterable, Mapping
+
+from core.cleanroom import assert_clean_room_path
+from core.schema import PAD_NAME
+from core.worker_policy import SourcePolicy, expanded_refusal
+from modes import lint_code
+from modes.lint_flow import casts, jumps
+from modes.lint_text import Finding, blanked, comments, functions, joined, line_of, views
+
+SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl"})
+HEADERS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
+EVIDENCE = frozenset({"__FILE__", "RTTI", "PEF"})
+# The comments that every project with `strict_no_quirk_comments` may keep: an empty one, a switch of
+# the formatter, and an address or offset. Why a line is written as it is belongs into the ledger.
+_COMMENT = re.compile(r"//\s*(?:clang-format (?:on|off)\b.*)?|/\*\s*0x[0-9a-fA-F]+.*\*/", re.DOTALL)
+_SPLIT_UNIT = re.compile(r"^([^\s:][^:\n]*\.(?:c|cc|cpp|cxx)):", re.MULTILINE)
+_CONFIGURED = re.compile(r"[\"']([\w./+ -]+\.(?:c|cc|cpp|cxx))[\"']")
+
+
+@dataclass(frozen=True)
+class LintPolicy:
+    """`allow_asm_opcodes` are instructions seen in the target's own slice. `allow_tuning` is for a
+    function that was proven to need CodeWarrior's pragmas. `members` maps the name of a member to
+    its type, which decides whether a cast of it hides a place in an object. `comments` are regular
+    expressions, each for a whole comment, of what the project itself keeps: its version guards, its
+    macros, its headings. They only matter with `strict_no_quirk_comments`."""
+
+    strict_no_quirk_comments: bool = False
+    allow_asm_opcodes: frozenset[str] = frozenset()
+    allow_tuning: bool = False
+    members: Mapping[str, str] = field(default_factory=dict)
+    comments: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class LintReport:
+    findings: tuple[Finding, ...]
+
+    @property
+    def bans(self) -> tuple[Finding, ...]:
+        return tuple(found for found in self.findings if found.severity == "ban")
+
+    @property
+    def passed(self) -> bool:
+        return not self.bans
+
+
+@dataclass(frozen=True)
+class UnitManifest:
+    """The files that the project may hold. `units` come from its splits and its build script,
+    `present` are the files it had before the change, and `evidence` maps a new file to how it is
+    known, such as ("__FILE__", "C:\\\\Black\\\\Abode.cpp")."""
+
+    units: frozenset[str]
+    present: frozenset[str] = frozenset()
+    evidence: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+
+    @classmethod
+    def read(cls, root: Path, present: Iterable[str] = ()) -> UnitManifest:
+        """From `config/*/splits.txt` and `configure.py`. The script is read, not run."""
+        root = assert_clean_room_path(root)
+        units = set()
+        for splits in sorted((root / "config").glob("**/splits.txt")):
+            units |= set(_SPLIT_UNIT.findall(splits.read_text(encoding="utf-8", errors="replace")))
+        script = root / "configure.py"
+        if script.is_file():
+            units |= set(_CONFIGURED.findall(script.read_text(encoding="utf-8", errors="replace")))
+        return cls(frozenset(map(_plain, units)), frozenset(map(_plain, present)))
+
+    def refusal(self, path: str) -> str | None:
+        """Why the project may not have this file, or None."""
+        pure = PurePosixPath(path.replace("\\", "/"))
+        if pure.is_absolute() or ".." in pure.parts or ":" in path:
+            return "it is not a path inside the project"
+        plain = _plain(path)
+        if plain in self.units or plain in self.present:
+            return None
+        known = {_plain(name): found for name, found in self.evidence.items()}.get(plain)
+        if known is None:
+            return "no split, build script or record of the original names this file"
+        kind, text = known
+        if kind not in EVIDENCE:
+            return f"{kind!r} is no evidence for a file; {', '.join(sorted(EVIDENCE))} are"
+        stem = re.escape(pure.stem)
+        wanted = re.escape(pure.name) if kind == "__FILE__" else rf"(?<![a-z]){stem}(?![a-z])"
+        if not re.search(wanted, text.replace("\\", "/"), re.IGNORECASE):
+            return f"its {kind} evidence does not name it: {text[:60]!r}"
+        return None
+
+
+def _plain(path: str) -> str:
+    text = PurePosixPath(path.replace("\\", "/")).as_posix().casefold()
+    return text.removeprefix("src/")
+
+
+def lint_source(text: str, path: str = "work.cpp", policy: LintPolicy = LintPolicy()) -> LintReport:
+    """Judge one source or header by its text."""
+    is_header = PurePosixPath(path.replace("\\", "/")).suffix.lower() in HEADERS
+    whole = joined(text)
+    code = blanked(whole)
+    found = list(lint_code.anti_cheat(whole, code, policy.allow_asm_opcodes))
+    # Assembler was judged above, with what the target proves; the rest is as for every worker.
+    allowed = SourcePolicy(allow_asm=bool(policy.allow_asm_opcodes), allow_tuning=policy.allow_tuning)
+    if not is_header and (why := expanded_refusal(text.encode("utf-8", "replace"), allowed)):
+        if not (found and why.startswith("inline assembler")):  # that has been said
+            found.append(Finding("policy", _line_of_policy(code, why), why))
+    if PAD_NAME in code:
+        found.append(Finding("dummy-declaration", line_of(code, code.index(PAD_NAME)), PAD_NAME))
+    found += lint_code.identifiers(code)
+    found += lint_code.macros(whole)
+    for view in views(code):
+        defined = list(functions(view))
+        found += lint_code.stubs(view, defined)
+        for function in defined:
+            found += lint_code.numbered_locals(view, function)
+            found += casts(view, function, policy.members)
+            found += jumps(view, function)
+    if policy.strict_no_quirk_comments:
+        found += _comment_findings(whole, policy.comments)
+    order = dict.fromkeys(sorted(found, key=lambda one: (one.line, one.rule, one.text)))
+    return LintReport(tuple(order))
+
+
+def _line_of_policy(code: str, why: str) -> int:
+    """The line of the pragma or word that a refusal speaks of, else the first."""
+    for word in re.findall(r"\w+", why)[::-1]:
+        if len(word) > 3 and (found := re.search(rf"\b{word}\b", code)):
+            return line_of(code, found.start())
+    return 1
+
+
+def _comment_findings(text: str, own: Iterable[str]) -> list[Finding]:
+    allowed = [_COMMENT, *(re.compile(pattern, re.DOTALL) for pattern in own)]
+    found = []
+    for offset, comment in comments(text):
+        if not any(pattern.fullmatch(comment.rstrip()) for pattern in allowed):
+            found.append(Finding("comment", line_of(text, offset), comment.strip()[:80]))
+    return found
+
+
+def _only_added(text: str, old: str, path: str, policy: LintPolicy) -> tuple[Finding, ...]:
+    """What stood on the very same line before the wave is a note; the rest is judged as it is."""
+
+    def keyed(source: str) -> list[tuple[tuple[str, str, str], Finding]]:
+        lines = source.split("\n")
+        found = lint_source(source, path, policy).findings
+        return [((one.rule, one.text, " ".join(lines[one.line - 1].split())), one) for one in found]
+
+    left = Counter(key for key, _ in keyed(old))
+    result = []
+    for key, one in keyed(text):
+        if left[key]:
+            left[key] -= 1
+            one = replace(one, severity="review")
+        result.append(one)
+    return tuple(result)
+
+
+def lint_change(
+    files: Mapping[str, str], manifest: UnitManifest, policy: LintPolicy = LintPolicy(),
+    before: Mapping[str, str] | None = None,
+) -> dict[str, LintReport]:  # fmt: skip
+    """Judge every file that a wave changed or added, its place in the project included.
+
+    `before` are the texts from the commit that the wave started from. Take them from the repository,
+    never from the worker. A file that is not in it is judged as a whole."""
+    reports = {}
+    for path, text in files.items():
+        assert_clean_room_path(Path(path))
+        old = (before or {}).get(path, "")
+        found = _only_added(text, old, path, policy)
+        if PurePosixPath(path.replace("\\", "/")).suffix.lower() not in SOURCES:
+            found = (Finding("invented-file", 1, f"{path}: not a source or a header"),)
+        elif why := manifest.refusal(path):
+            found = (Finding("invented-file", 1, f"{path}: {why}"), *found)
+        reports[path] = LintReport(found)
+    return reports

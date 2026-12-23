@@ -1,0 +1,110 @@
+"""Every planted fault of Phase 5's completion modes, in one table: `run_mode_gates()`."""
+from __future__ import annotations
+
+import base64
+from dataclasses import replace
+from functools import partial
+from pathlib import Path
+from typing import Callable, Sequence
+
+from core.onboard_gates import print_gates
+from core.schema import RelocSite, SliceRecord
+from matching.doctor_fixtures import find_mwcc, has_msvc
+from modes.mode_a_lint import LintPolicy
+from modes.mode_b_object import BlockerProvenance, ObjectPair, judge_mode_b
+from modes.plants_mode_a import run_cleanup_plants, run_linked_plants, run_lint_plants
+from modes.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_plants
+from symbols.plant_report import PlantReport, judge_plants
+
+_CODE = bytes.fromhex("e80000000033c0c3")  # call Next; xor eax, eax; ret
+_NAMES = ("?Open@@YAHXZ", "?Close@@YAHXZ")
+_UNIT = "Engine/Loader/ver3.0/Loader.cpp"
+_GAP = BlockerProvenance(
+    "compiler_gap", _UNIT, "msvc6.0_rtm_sp3", ("the Rich header gives linker 6.00.8168, of the first MSVC 6",)
+)
+_ORDER = BlockerProvenance(
+    "link_order", "Version.cpp", "the original has this unit's data before that of System",
+    ("map: Version.obj .rdata 0x8c1000, System.obj .rdata 0x8c1040",),
+)  # fmt: skip
+
+
+def _slice(name: str, code: bytes = _CODE, target: str = "?Next@@YAXXZ") -> SliceRecord:
+    reloc = RelocSite(1, "IMAGE_REL_I386_REL32", "function", target)
+    text = base64.b64encode(code).decode("ascii")
+    return SliceRecord("V1", "unit.obj", "x86_32", name, 0, len(code), ".text", text, (reloc,))
+
+
+def run_object_plants() -> PlantReport:
+    pairs = [ObjectPair(_slice(name), _slice(name)) for name in _NAMES]
+    expected = {"V1": frozenset(_NAMES)}
+
+    def accepted(
+        provenance: BlockerProvenance | None = _GAP, compared: list[ObjectPair] = pairs,
+        unit: str = _UNIT, has_compiler: bool = False,
+    ) -> bool:  # fmt: skip
+        return judge_mode_b(unit, compared, expected, provenance, lambda _: has_compiler).accepted
+
+    def second(compiled: SliceRecord) -> list[ObjectPair]:
+        return [pairs[0], ObjectPair(_slice(_NAMES[1]), compiled)]
+
+    other_code = _CODE.replace(b"\x33\xc0", b"\x2b\xc0")  # sub eax, eax: the same effect
+    faults = {
+        "no blocker_provenance": accepted(None),
+        "reason that says nothing": accepted(replace(_GAP, reason="too hard")),
+        "empty reason": accepted(replace(_ORDER, reason=" "), unit="Version.cpp"),
+        "no evidence": accepted(replace(_GAP, evidence=())),
+        "compiler that does not exist": accepted(replace(_GAP, reason="msvc6.0_special")),
+        "compiler that this machine has": accepted(has_compiler=True),
+        "provenance of another unit": accepted(_ORDER),
+        "bytes that are not exact": accepted(compared=second(_slice(_NAMES[1], other_code))),
+        "reference to another function": accepted(
+            compared=second(_slice(_NAMES[1], target="?Wrong@@YAXXZ"))
+        ),
+        "function that was not compared": accepted(compared=pairs[:1]),
+        "function compared twice": accepted(compared=[*pairs, pairs[0]]),
+    }
+    controls = {
+        "compiler that nobody has": accepted(),
+        "order of the link": accepted(_ORDER, unit="src/Version.cpp"),
+    }
+    return judge_plants(faults, controls)
+
+
+Authentic = Sequence[tuple[Path, LintPolicy]]
+
+
+def suites(authentic: Authentic = ()) -> tuple[dict[str, Callable[[], PlantReport]], tuple[str, ...]]:
+    """The suites that this machine can run, and the names of those that lack their compiler.
+    `authentic` are real sources that the lint must accept, with their projects' policies."""
+    found = {
+        "Mode A lint": partial(run_lint_plants, authentic),
+        "Mode A linked": run_linked_plants,
+        "Mode B object": run_object_plants,
+        "Mode C oracle": run_oracle_plants,
+    }
+    missing = []
+    if has_msvc():
+        found["Mode A clean-up, MSVC 6"] = run_cleanup_plants
+    else:
+        missing.append("Mode A clean-up, MSVC 6")
+    if find_mwcc():
+        found["Mode C on PowerPC"] = run_ppc_plants
+    else:
+        missing.append("Mode C on PowerPC")
+    if compiler := find_visual_cpp():
+        found["Mode C on Zword"] = partial(run_zword_plants, compiler)
+    else:
+        missing.append("Mode C on Zword")
+    return found, tuple(missing)
+
+
+def run_mode_plants(authentic: Authentic = ()) -> dict[str, PlantReport]:
+    return {name: run() for name, run in suites(authentic)[0].items()}
+
+
+def run_mode_gates(authentic: Authentic = (), as_json: bool = False) -> int:
+    """0 if every fault was rejected and every sound control accepted, else 1."""
+    missing = suites()[1]
+    if missing and not as_json:
+        print(f"not run, no compiler here: {', '.join(missing)}")
+    return print_gates(run_mode_plants(authentic), "modes --plant", as_json)

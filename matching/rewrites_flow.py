@@ -11,6 +11,10 @@ Edits = list[Edit]
 OPPOSITE = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}
 MIRRORED = {"==": "==", "!=": "!=", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
 _TRUTH = {"1": True, "true": True, "TRUE": True, "0": False, "false": False, "FALSE": False}
+# How a type's own truth values are written; every other type has 1 and 0.
+_TRUTH_WORDS = {
+    "bool": ("true", "false"), "bool32_t": ("true", "false"), "BOOL": ("TRUE", "FALSE"),
+}  # fmt: skip
 
 
 def top(fn: TypedFunction, part: Range) -> Node | None:
@@ -62,10 +66,17 @@ def exits(fn: TypedFunction) -> Iterator[tuple[Stmt, Stmt, Stmt, int]]:
                 yield stmt, stmt.kids[0], block.kids[index + 1], block.kids[index + 1].hi
 
 
+def _result_truth(fn: TypedFunction) -> tuple[str, str, str]:
+    """The type a function returns a truth value in, and that type's true and false."""
+    declared = fn.span(fn.first, fn.name_at).split()
+    kind = next((word for word in _TRUTH_WORDS if word in declared), "int")
+    return kind, *_TRUTH_WORDS.get(kind, ("1", "0"))
+
+
 def bool_result(fn: TypedFunction) -> Iterator[Edits]:
-    """`if (c) return 1; return 0;`, `return c;`, `c ? 1 : 0`, `!!x`, `x != 0`, and a flag."""
-    result = "bool" if "bool" in fn.span(fn.first, fn.name_at).split() else "int"
-    yes, no = ("true", "false") if result == "bool" else ("1", "0")
+    """`if (c) return 1; return 0;`, `return c;`, `c ? 1 : 0`, `!!x`, `x != 0`, and a flag. The
+    flag and its values are of the function's own type."""
+    result, yes, no = _result_truth(fn)
 
     def spellings(cond: str, opposite: str) -> list[str]:
         flag = fn.fresh("result")
@@ -121,7 +132,9 @@ def bool_result(fn: TypedFunction) -> Iterator[Edits]:
 
 def setcc(fn: TypedFunction) -> Iterator[Edits]:
     """Another spelling of one truth value inside an expression."""
+    whole = {(s.lo + 1, s.hi - 1) for s in fn.statements() if s.kind == "return"}
     for _, node in fn.all_nodes():
+        yes, no = _result_truth(fn)[1:] if (node.lo, node.hi) in whole else ("1", "0")
         if node.kind == "ternary" and (
             truth := _truth_pair(*(fn.span(*p) for p in node.parts[1:]))
         ) is not None:
@@ -132,10 +145,10 @@ def setcc(fn: TypedFunction) -> Iterator[Edits]:
             if fn.span(*node.parts[1]) not in ("0", "NULL"):
                 continue
             left, is_set = fn.atom(*node.parts[0]), fn.word(node.op) == "!="
-            texts = [f"({left} ? {'1 : 0' if is_set else '0 : 1'})", f"{'!!' if is_set else '!'}{left}"]
+            texts = [f"({left} ? {yes if is_set else no} : {no if is_set else yes})", f"{'!!' if is_set else '!'}{left}"]
         elif node.kind == "not":
             text = fn.atom(*node.parts[0])
-            texts = [f"({text} == 0)", f"({text} ? 0 : 1)"]
+            texts = [f"({text} == 0)", f"({text} ? {no} : {yes})"]
         else:
             continue
         for text in texts:

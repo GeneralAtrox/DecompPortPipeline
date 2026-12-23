@@ -1,0 +1,281 @@
+"""Proving Ground A: fifty functions of bw1-decomp through the real orchestrator, in five builds.
+
+The functions are drawn by the hash of their names, before anything is compiled. The verdict comes
+from the original programs, not from the project's own objects. No model is called: where a worker
+is needed, a script gives a wrong turn first and then the project's own source.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from core.codec import load_json_file
+from core.header_snapshot import assert_intact, discard_snapshot, frozen_state
+from core.orch import Orchestrator
+from core.orch_types import FunctionTask, Hooks, LedgerEntry, Prepared
+from core.sandbox import CheckResult
+from formats import FormatError, load_object
+from matching.dossier import DossierInput, annotate_disassembly, build_dossier, golden_neighbors
+from matching.fast_verify import verify_object_against_target
+from matching.starter import pretty_name
+from projects.base import ProvenFunction, ProvingWaveResult
+from projects.bw1_adapter import LHDLL, LHVERSION, Bw1Adapter, retail_binaries
+from projects.bw1_compile import RetailBuild, UnitCompiler, freeze_headers, retail_builds
+from projects.bw1_gates import mac_references
+from projects.bw1_layout import BW1_ROOT, PRIMARY, WINDOWS_BUILDS, is_plain_game_code
+from projects.dtk_files import configured_units
+from projects.holdout import by_hash, definition, name_hash, placeholder_names, scripted_turns, stubbed, why
+from projects.worker_adapter import SandboxedWorker, ScriptedRunner
+
+WAVE_ID = "ground-a"
+SIZES = {"small": (16, 96), "medium": (97, 400), "large": (401, 2000)}
+# stratum -> how many; the names say what the draw knows of a function before it is compiled
+STRATA = {
+    "matching/small": 12, "matching/medium": 12, "matching/large": 6, "matching/free": 4,
+    "hidden": 4, "open": 8, "blocker/LHDLL": 2, "blocker/LHVersion": 2,
+}  # fmt: skip
+EXPECTED = {"matching": "MATCHED_6A", "hidden": "MATCHED_6C", "open": "UNMATCHED", "blocker": "MODE_B_CAPPED"}
+_METHOD = re.compile(r"^\?\w+@\w+@@[A-Z]")
+_FREE = re.compile(r"^\?\w+@@Y")
+
+
+@dataclass(frozen=True)
+class Drawn:
+    """One function of the wave."""
+
+    symbol: str
+    unit: str
+    stratum: str
+    size: int
+
+    @property
+    def expected(self) -> str:
+        return EXPECTED[self.stratum.partition("/")[0]]
+
+
+def _source_text(root: Path, unit: str) -> str:
+    return (root / "src" / unit).read_bytes().decode("utf-8", "surrogateescape")
+
+
+def _open_functions(root: Path) -> set[str]:
+    """What the project's last report calls unfinished in the primary build."""
+    report = load_json_file(root / "build" / PRIMARY / "report.json")
+    functions = [f for unit in report["units"] for f in unit.get("functions", ())]
+    return {f["name"] for f in functions if f.get("fuzzy_match_percent", 0.0) < 100.0}
+
+
+@dataclass
+class Draw:
+    """Takes functions of units, two of a unit in a stratum at most."""
+
+    root: Path
+    retail: Mapping[str, RetailBuild]
+    taken: dict[str, Drawn] = field(default_factory=dict)
+
+    def functions(self, unit: str) -> list[str]:
+        """Those that every build has, by their place in the primary build's own object."""
+        path = self.root / "build" / PRIMARY / "obj" / Path(unit).with_suffix(".o")
+        if not path.is_file():
+            return []
+        names = {s.name for s in load_object(path, PRIMARY).symbols if s.is_function and s.section_index}
+        tables = [self.retail[build].symbols for build in WINDOWS_BUILDS]
+        return by_hash(
+            name for name in names
+            if (_METHOD.match(name) or _FREE.match(name))
+            and all((s := table.get(name)) and s.is_function and s.size for table in tables)
+        )  # fmt: skip
+
+    def take(
+        self, stratum: str, units: Sequence[str], fits: Callable[[str, int], bool], suits=definition
+    ) -> None:
+        """`suits` looks at the source, and is asked only of what `fits`. Each stratum goes through
+        the units in an order of its own, so that a few units do not fill the wave."""
+        wanted = STRATA[stratum]
+        for unit in sorted(units, key=lambda name: name_hash(f"{stratum} {name}")):
+            if wanted <= 0:
+                return
+            mine, source = 0, _source_text(self.root, unit)
+            for name in self.functions(unit):
+                size = self.retail[PRIMARY].symbols[name].size
+                if mine == min(2, wanted):
+                    break
+                if name not in self.taken and fits(name, size) and suits(source, name) is not None:
+                    self.taken[name] = Drawn(name, unit, stratum, size)
+                    mine += 1
+            wanted -= mine
+
+    def take_blockers(self, stratum: str, unit: str, object_path: Path) -> None:
+        sizes = {s.name: s.size for s in load_object(object_path).symbols if s.is_function and s.section_index}
+        names = [name for name in by_hash(sizes) if name.startswith("?")]
+        for name in names[: STRATA[stratum]]:
+            self.taken[name] = Drawn(name, unit, stratum, sizes[name])
+
+
+def draw_wave(root: Path, retail: Mapping[str, RetailBuild]) -> list[Drawn]:
+    plain = [u for u in configured_units(root) if is_plain_game_code(u) and (root / "src" / u.name).is_file()]
+    matching = [u.name for u in plain if u.state == "Matching"]
+    unfinished = [u.name for u in plain if u.state == "NonMatching"]
+    draw = Draw(root, retail)
+    for name, (low, high) in SIZES.items():
+        draw.take(
+            f"matching/{name}", matching, lambda n, size: bool(_METHOD.match(n)) and low <= size <= high
+        )  # fmt: skip
+    draw.take("matching/free", matching, lambda n, size: bool(_FREE.match(n)) and size >= 16)
+    draw.take("hidden", matching, lambda n, size: 40 <= size <= 400, stubbed)
+    scores = _open_functions(root)
+    draw.take("open", unfinished, lambda n, size: n in scores and size <= 2000)
+    build = root / "build" / PRIMARY
+    draw.take_blockers("blocker/LHDLL", LHDLL, build / "obj" / Path(LHDLL).with_suffix(".o"))
+    draw.take_blockers("blocker/LHVersion", LHVERSION, build / "LHLog/obj" / Path(LHVERSION).with_suffix(".o"))
+    return list(draw.taken.values())
+
+
+# --- the wave ----------------------------------------------------------------------------------
+
+
+@dataclass
+class GroundA:
+    """The hooks of the wave, and what they saw."""
+
+    root: Path
+    adapter: Bw1Adapter
+    drawn: dict[str, Drawn]
+    retail: Mapping[str, RetailBuild]
+    compiler: UnitCompiler
+    sources: dict[str, bytes] = field(default_factory=dict)  # as they were when the wave began
+    seconds: dict[str, float] = field(default_factory=dict)
+    verify_ms: dict[str, tuple[float, ...]] = field(default_factory=dict)
+    details: dict[str, str] = field(default_factory=dict)  # what kept each from a match, last
+    dossier_bytes: list[int] = field(default_factory=list)
+
+    def tasks(self) -> list[FunctionTask]:
+        caps = self.adapter.preflight_mode_caps(self.root)
+        return [
+            FunctionTask(name, unit=one.unit, mode_cap=caps.get(one.unit, (None, ""))[0])
+            for name, one in self.drawn.items()
+        ]
+
+    def source_of(self, name: str) -> str:
+        return self.sources[self.drawn[name].unit].decode("utf-8", "surrogateescape")
+
+    def starter(self, name: str) -> str:
+        """The project's source. That of a hidden function has no body, and the script has it."""
+        source = self.source_of(name)
+        stub = stubbed(source, name) if self.drawn[name].stratum == "hidden" else None
+        return stub or source
+
+    def prepare(self, task: FunctionTask) -> Prepared:
+        one = self.drawn[task.fn_id]
+        if task.is_capped:
+            return Prepared("", f"# {task.fn_id}\n", "", "")
+        vas = {build: retail.symbols[one.symbol].va for build, retail in self.retail.items()}
+        image, starter = self.retail[PRIMARY].target.image, self.starter(task.fn_id)
+        code = image.read_va(vas[PRIMARY], one.size)
+        others = {pretty_name(n) for n, d in self.drawn.items() if d.unit == one.unit} - {pretty_name(one.symbol)}
+        packet = build_dossier(DossierInput(
+            pretty_name(one.symbol), vas, compiler="msvc6.5_sp5",
+            disassembly=annotate_disassembly(image.arch, code, vas[PRIMARY]),
+            source_file=one.unit, style=self.adapter.style_card().splitlines(),
+            neighbors=golden_neighbors(starter, pretty_name(one.symbol), others),
+        ))  # fmt: skip
+        self.dossier_bytes.append(packet.byte_size)
+        return Prepared(starter, packet.markdown, "", "# the host checks this sandbox\n")
+
+    def check(self, task: FunctionTask, source: bytes) -> CheckResult:
+        one, reports, keys = self.drawn[task.fn_id], {}, []
+        if task.is_capped:
+            return CheckResult(0.0, detail="not compiled: a compiler or link-order gap")
+        found = self.compiler.compile(one.unit, source)
+        errors = []
+        for build, made in found.builds.items():
+            va, size = self.retail[build].extent(one.symbol)
+            try:
+                if made.unit is None:
+                    raise FormatError(made.error[-300:])
+                report = verify_object_against_target(
+                    self.retail[build].target, made.unit, one.symbol, va=va, size=size
+                )  # fmt: skip
+            except FormatError as error:
+                errors.append(f"{build}: {error}")
+                continue
+            reports[build] = report
+            keys.append((self._key(build, one, made.job, source), report))
+        times = tuple(report.elapsed_ms for report in reports.values())
+        self.verify_ms[task.fn_id] = self.verify_ms.get(task.fn_id, ()) + times
+        spent = found.seconds + sum(times) / 1000
+        self.seconds[task.fn_id] = self.seconds.get(task.fn_id, 0.0) + spent
+        errors += [f"{b}: {why(r)}" for b, r in reports.items() if not r.verified]
+        worst = 0.0 if len(reports) < len(found.builds) else min(r.match_ratio for r in reports.values())
+        self.details[task.fn_id] = "; ".join(errors)
+        if errors:
+            return CheckResult(min(worst, 0.9999), detail="; ".join(errors))
+        return CheckResult(1.0, True, True, tuple(reports), tuple(keys))
+
+    def _key(self, build: str, one: Drawn, job, source: bytes) -> str:
+        """Everything the verdict rests on: the frozen headers and compiler are in the job."""
+        va, size = self.retail[build].extent(one.symbol)
+        parts = [job.toolchain.stamp, job.header_stamp, *job.flags, one.symbol, hex(va), hex(size)]
+        digest = hashlib.sha256("\0".join(parts).encode() + b"\0" + source)
+        digest.update(self.retail[build].target.image.read_va(va, size))
+        return digest.hexdigest()
+
+    def script(self) -> ScriptedRunner:
+        hidden = [name for name, one in self.drawn.items() if one.stratum == "hidden"]
+        return ScriptedRunner({name: scripted_turns(self.source_of(name), name) for name in hidden})
+
+
+def run_ground_a(workspace: Path, root: Path = BW1_ROOT) -> ProvingWaveResult:
+    """`workspace` takes the snapshot and the ledger. The checkout is only read."""
+    adapter = Bw1Adapter()
+    snapshot = freeze_headers(workspace, root, WAVE_ID)
+    try:
+        retail = retail_builds(root, retail_binaries(root))
+        drawn = {one.symbol: one for one in draw_wave(root, retail)}
+        sources = {one.unit: (root / "src" / one.unit).read_bytes() for one in drawn.values()}
+        before = frozen_state(snapshot)
+        with UnitCompiler(root, snapshot) as compiler:
+            ground = GroundA(root, adapter, drawn, retail, compiler, sources)
+            script = ground.script()
+            worker = SandboxedWorker(script, check=ground.check)
+            started = time.perf_counter()
+            report = Orchestrator(Hooks(ground.prepare, ground.check, worker=worker), workspace).run_wave(
+                ground.tasks()
+            )  # fmt: skip
+            wall = time.perf_counter() - started
+        assert_intact(snapshot, "after the wave")
+        after = frozen_state(snapshot)
+        touched = [name for name in before.keys() | after.keys() if before.get(name) != after.get(name)]
+    finally:
+        discard_snapshot(snapshot)
+    return _result(ground, report.entries, wall, len(touched) + compiler.pch_writes, script)
+
+
+def _result(
+    ground: GroundA, entries: Mapping[str, LedgerEntry], wall: float, rebuilds: int, script: ScriptedRunner
+) -> ProvingWaveResult:  # fmt: skip
+    functions = tuple(
+        ProvenFunction(
+            name, one.stratum, entries[name].outcome, entries[name].match_ratio, one.size,
+            ground.seconds.get(name, 0.0), ground.verify_ms.get(name, ()), entries[name].output_tokens,
+            one.expected, entries[name].reason or ground.details.get(name, ""),
+        )
+        for name, one in ground.drawn.items()
+    )  # fmt: skip
+    matched = [function.fn_id for function in functions if function.is_match]
+    unnamed = {name: words for name in matched if (words := placeholder_names(ground.source_of(name), name))}
+    hashes, macs = ground.adapter.check_sha1(ground.root), mac_references(ground.root)
+    return ProvingWaveResult("ground-a", functions, wall, rebuilds, {
+        "builds": len(WINDOWS_BUILDS),
+        "units": len({one.unit for one in ground.drawn.values()}),
+        "compiles": ground.compiler.compiles,
+        "asked_of_the_worker": sorted({turn.fn_id for turn in script.asked}),
+        "mode_a": len(matched) - len(unnamed),
+        "held_back_for_names": unnamed,
+        "dossier_bytes_max": max(ground.dossier_bytes, default=0),
+        "sha1": f"{sum(hashes.values())}/{len(hashes)}",
+        "mac_sha1": f"{sum(macs.values())}/{len(macs)}",
+    })  # fmt: skip

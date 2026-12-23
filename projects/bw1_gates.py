@@ -1,0 +1,140 @@
+"""bw1-decomp's own checks: its hashes, its lint tools and the split coverage of its CI.
+
+The tools run as they are, but only in the ways that write nothing. A relink is not done here. The
+link gate says so, unless it is given something that does one.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from modes.mode_a_linked import LinterHook
+from projects.base import GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
+from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS, config_binaries
+
+type Relink = Callable[[Path], dict[str, bool]]
+
+_WRITING = frozenset({"--fix", "--apply", "--verify"})  # these change or compile the checkout
+_TOOL_FOLDERS = ("tools", ".work/tools")
+_TIMEOUT_S = 90.0
+_SHARED = "build/lib/"
+_CI_SPLITS = re.compile(r"^\s*(?:-\s*)?run: python tools/split-gaps\.py (--check .+?)\s*$", re.MULTILINE)
+_TAIL = 400
+
+
+def run_tool(root: Path, name: str, arguments: Sequence[str] = (), label: str = "") -> GateCheck:
+    """One of the project's static tools. A tool that is not there gives no verdict."""
+    label = label or name
+    if refused := _WRITING.intersection(arguments):
+        raise ValueError(f"{name} {', '.join(sorted(refused))} would write into the checkout")
+    script = next((p for f in _TOOL_FOLDERS if (p := root / f / name).is_file()), None)
+    if script is None:
+        return GateCheck(label, None, "not in this checkout")
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"}
+    started = time.perf_counter()
+    try:
+        done = subprocess.run(
+            [sys.executable, "-B", str(script), *arguments], cwd=root, env=env, shell=False,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S,
+        )  # fmt: skip
+    except subprocess.TimeoutExpired:
+        return GateCheck(label, None, f"no answer after {_TIMEOUT_S:g} s", _TIMEOUT_S)
+    text = (done.stdout + done.stderr).decode("utf-8", "replace").strip()
+    seconds = time.perf_counter() - started
+    if done.returncode not in (0, 1) or "Traceback (most recent call last)" in text:
+        return GateCheck(label, None, f"exit code {done.returncode}: {text[-_TAIL:]}", seconds)
+    return GateCheck(label, done.returncode == 0, text[-_TAIL:], seconds)
+
+
+def split_checks(root: Path) -> list[tuple[str, ...]]:
+    """The arguments of each split-gaps.py line in the project's CI, which names the ranges."""
+    workflow = root / ".github/workflows/lint.yml"
+    if not workflow.is_file():
+        return []
+    return [tuple(shlex.split(found)) for found in _CI_SPLITS.findall(read_input(workflow))]
+
+
+def static_checks(root: Path, changed: Sequence[str] = ()) -> tuple[GateCheck, ...]:
+    """Every tool, side by side. `changed` are the sources that minmax-scan.py reads."""
+    calls: list[tuple[str, Sequence[str], str]] = [
+        ("review-lint.py", ("--fail",), ""),
+        ("check_addr_comments.py", (), ""),
+        ("check-symbols-order.py", (), ""),
+        ("check-tables.py", (), ""),
+        ("mac-crosscheck.py", ("--no-callees",), ""),
+    ]
+    if changed:
+        calls.append(("minmax-scan.py", tuple(changed), ""))
+    for arguments in split_checks(root):
+        label = " ".join(["split-gaps.py", *(word for word in arguments if word != "--check")])
+        calls.append(("split-gaps.py", arguments, label))
+    with ThreadPoolExecutor(6) as pool:
+        return tuple(pool.map(lambda call: run_tool(root, *call), calls))
+
+
+def wave_hooks(base: str, paths: Sequence[str]) -> tuple[LinterHook, ...]:
+    """The checks that the project asks of every change since the commit `base`, for Mode A."""
+    return (
+        LinterHook("review-lint", ("tools/review-lint.py", base, *paths, "--fail"), required=True),
+        LinterHook("minmax-scan", ("tools/minmax-scan.py", "--verify")),
+        LinterHook("mac-crosscheck", (
+            ".work/tools/mac-crosscheck.py", "--repo", ".", "--base", base,
+        )),
+        LinterHook("clang-format", ("clang-format.exe", "--dry-run", "--Werror", *paths)),
+    )  # fmt: skip
+
+
+def expected_hashes(root: Path, build: str) -> dict[str, str]:
+    return read_sha1_list(read_input(root / "config" / build / "build.sha1"))
+
+
+def _same(root: Path, wanted: dict[str, str]) -> dict[str, bool]:
+    with ThreadPoolExecutor(8) as pool:
+        found = pool.map(lambda name: sha1_of(root / name), wanted)
+        return {name: digest == wanted[name] for name, digest in zip(wanted, found)}
+
+
+def game_binaries(root: Path) -> dict[str, bool]:
+    """The original and the built programs of all five Windows builds against build.sha1."""
+    wanted: dict[str, str] = {}
+    for build in WINDOWS_BUILDS:
+        listed = expected_hashes(root, build)
+        wanted |= {name: digest for name, digest in listed.items() if not name.startswith(_SHARED)}
+    return _same(root, wanted)
+
+
+def mac_references(root: Path) -> dict[str, bool]:
+    """The main program of each Mac build. Its fragments, `file:fragment`, have no file to hash."""
+    return _same(root, {f: h for b in MAC_BUILDS for f, h in config_binaries(root, b)[:1]})
+
+
+def shared_libraries(root: Path) -> dict[str, dict[str, bool]]:
+    """{build: {library: same}} for `build/lib`, which all builds share: it can only be right for
+    the builds that want the same libraries as the last one built."""
+    result = {}
+    for build in WINDOWS_BUILDS:
+        listed = expected_hashes(root, build)
+        result[build] = _same(root, {n: h for n, h in listed.items() if n.startswith(_SHARED)})
+    return result
+
+
+def link_gate(
+    root: Path, changed: Sequence[str] = (), relink: Relink | None = None, tools: bool = True
+) -> LinkGateResult:
+    """`relink` links all builds in a folder of its own and answers with its hashes' verdicts."""
+    checks = static_checks(root, changed) if tools else ()
+    if relink is not None:
+        return LinkGateResult("bw1_adapter", relink(root), checks, True)
+    shared = {b: [n for n, same in libs.items() if not same] for b, libs in shared_libraries(root).items()}
+    stale = [f"{build} {len(names)}" for build, names in shared.items() if names]
+    detail = "hashes of the binaries that stand in build/; nothing was linked for this gate"
+    if stale:
+        detail += f"; build/lib holds another build's libraries for: {', '.join(stale)}"
+    return LinkGateResult("bw1_adapter", game_binaries(root), checks, False, detail)

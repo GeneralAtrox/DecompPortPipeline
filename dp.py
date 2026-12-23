@@ -10,17 +10,16 @@ import sys
 from pathlib import Path
 from typing import Callable, Iterator
 
+from core.audit import add_audit_command, run_audit
 from core.config import load_config
+from core.serve import add_serve_command, run_serve
 from core.stamp import short_temp_dir
 from core.wave_cli import add_permute_command, add_wave_command, run_permute, run_wave
 
 REPO = Path(__file__).resolve().parent
 MIN_PYTHON = (3, 12)
 SKIPPED_DIRS = {".git", ".venv", ".work", "External", "__pycache__"}
-STUBS = {
-    "audit": "audit a workspace's verdicts and provenance",
-    "serve": "run the pipeline's local service",
-}
+STUBS: dict[str, str] = {}  # {command: summary} of what is announced and does nothing yet
 EXIT_NOT_IMPLEMENTED = 3
 EXIT_BAD_INPUT = 2
 EXIT_NO_VERDICT = 4
@@ -223,7 +222,7 @@ def add_verify_command(commands: argparse._SubParsersAction) -> argparse.Argumen
     number = {"type": lambda text: int(text, 0), "metavar": "N"}
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
     parser.add_argument(
-        "--bench-5ver", action="store_true", help="time a real compile for five bw1-decomp builds"
+        "--bench-5ver", action="store_true", help="time a real compile for five builds"
     )
     parser.add_argument("--rounds", help="how many rounds to time, 9 or more", **number)
     parser.add_argument("--target", help="object file or linked program holding the target")
@@ -295,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
     prepare = add_prepare_command(commands)
     permute = add_permute_command(commands)
     wave = add_wave_command(commands)
+    audit = add_audit_command(commands)
+    serve = add_serve_command(commands)
     for name, summary in STUBS.items():
         commands.add_parser(name, help=f"{summary} (not implemented yet)")
 
@@ -312,6 +313,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_permute(args, permute)
     if args.command == "wave":
         return run_wave(args, wave)
+    if args.command == "audit":
+        return run_audit(args, audit)
+    if args.command == "serve":
+        return run_serve(args, serve)
     if args.command == "verify":
         if args.plant:
             return run_plants(args.json)

@@ -49,6 +49,7 @@ MWCC_FLAGS = (
     "-c", "-O4,p", "-proc", "gekko", "-fp", "hard", "-fp_contract", "on", "-lang=c++",
     "{src}", "-o", "{obj}",
 )  # fmt: skip
+MSVC_ROOT = BW1 / "build/compilers/MSVC"
 MWCC_ROOT = Path("C:/Tools/decomp")
 MWCC_VERSIONS = ("2.6", "1.2.5", "1.3.2")  # the first that is installed
 X86, PPC = ("x86_32", "msvc6.5"), ("ppc_32_be", "mwcc_2.4.7")
@@ -163,13 +164,13 @@ class FixtureResult:
 
 
 def msvc(version: str = "6.5") -> CompilerBackend:
-    home = BW1 / "build/compilers/MSVC" / version
+    home = MSVC_ROOT / version
     binaries = tuple(home / name for name in ("cl.exe", "c1xx.dll", "c2.dll"))
     return CompilerBackend(Toolchain(binaries), MSVC_FLAGS)
 
 
 def has_msvc() -> bool:
-    return all((BW1 / "build/compilers/MSVC" / v / "cl.exe").is_file() for v in ("6.4", "6.5"))
+    return all((MSVC_ROOT / v / "cl.exe").is_file() for v in ("6.4", "6.5"))
 
 
 def find_mwcc() -> Path | None:

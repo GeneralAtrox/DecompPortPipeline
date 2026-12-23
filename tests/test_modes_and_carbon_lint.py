@@ -1,0 +1,50 @@
+"""Phase 5's completion modes. The faults live in `modes/plants_*.py`; a suite passes when it
+refuses every one of them and accepts its controls."""
+from __future__ import annotations
+
+import pytest
+
+from compilers.catalogue import CATALOGUE
+from core.c_phases import SAFE_PRAGMAS
+from matching.starter import synthesize_starter
+from modes.mode_plants import suites
+from modes.plants_mode_a import run_lint_plants
+from projects.authentic import authentic_sources
+
+AUTHENTIC = authentic_sources()
+FOUND, MISSING = suites(AUTHENTIC)
+CODEWARRIOR = {
+    "peephole", "optimization_level", "scheduling", "dont_inline", "cplusplus", "push", "pop",
+    "unused", "opt_propagation", "readonly_strings",
+}  # fmt: skip
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("name", [*FOUND, *MISSING])
+def test_planted_faults_are_refused_and_controls_accepted(name):
+    if name in MISSING:
+        pytest.skip("its compiler is not on this machine")
+    report = FOUND[name]()
+    assert report.survived == () and report.refused_controls == ()
+    assert report.passed
+
+
+@pytest.mark.parametrize("path", [path for path, _ in AUTHENTIC], ids=lambda path: path.name)
+def test_an_authentic_file_is_not_refused(path):
+    if not path.is_file():
+        pytest.skip("not on this machine")
+    assert f"authentic {path.name}" not in run_lint_plants(AUTHENTIC).refused_controls
+
+
+def test_codewarrior_pragmas_and_compilers_are_known():
+    assert CODEWARRIOR <= SAFE_PRAGMAS
+    places = [place for spec in CATALOGUE.values() for place in spec.places]
+    assert places.index("GC/1.2.5n") < places.index("GC/1.2.5")
+    assert {"GC/1.3", "GC/1.3.2r", "GC/2.0", "GC/2.5", "GC/2.7", "GC/3.0a3"} <= set(places)
+
+
+def test_a_starter_holds_no_alias_no_numbered_names_and_no_notes():
+    ghidra = "int __thiscall Abode::Get(void *this,int param_1)\n{\n  return *(int *)((int)this + 4) + param_1;\n}\n"
+    source = synthesize_starter("?Get@Abode@@QAEHH@Z", 0x1000, ghidra_code=ghidra).source_code
+    assert "this" in source and "self" not in source and "//" not in source
+    assert "arg1" not in source and "param_" not in source

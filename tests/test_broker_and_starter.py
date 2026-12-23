@@ -105,10 +105,11 @@ def test_starter_makes_a_member_function_and_reads_reference_types():
         symbols={0x76D4C0: "?GetRandom@FragMesh@@QAEHPAM@Z"},
     )  # fmt: skip
     code = result.source_code
-    assert "uint32_t Abode::Fire(float *arg1)\n{" in code
-    assert "int self = (int)this;  // Abode*" in code and "*(int *)(self + 0x90)" in code
-    assert "FragMesh::GetRandom(" in code and "param_" not in code
-    assert "Parameter types from that symbol: LHPoint*, long*" in code
+    # The file that a worker goes on with holds code only: no alias, no made-up name, no comment.
+    assert "uint32_t Abode::Fire(float *point)\n{" in code
+    assert "*(int *)((int)this + 0x90)" in code and "FragMesh::GetRandom(" in code
+    assert not any(text in code for text in ("self", "param_", "arg1", "//"))
+    assert "Parameter types from that symbol: LHPoint*, long*" in result.notes
     assert result.provenance_sources == ("ghidra", "symbols", "reference:BW1M119")
 
 

@@ -30,6 +30,7 @@ from core.prepare_inputs import (
     load_programs,
     scope_of,
 )
+from core.prepare_neighbors import Neighbors
 from core.prepare_types import Types, type_roots
 from core.ram_brake import RamBrakeTimeoutError
 from core.stamp import slug
@@ -221,9 +222,10 @@ def prepare(
     write_clusters(folder / "clusters.json", clusters)
     by_name = {c.symbol_id: c for c in clusters}
     primary = workspace.project.primary_build
+    placed = homes(programs, primary)
     work = [
         pair
-        for name, pair in sorted(homes(programs, primary).items())
+        for name, pair in sorted(placed.items())
         if unit is None or _matches_unit(pair[1], unit)
     ]
     require(unit is None or bool(work), f"no named function belongs to unit {unit!r}")
@@ -231,6 +233,7 @@ def prepare(
     primary_build = next(b for b in workspace.project.builds if b.id == primary)
     types = Types(roots, flag_defines(primary_build.base_cflags))
     reference = Reference.of(programs)
+    neighbors = Neighbors(workspace.root, {name: pair[1].unit for name, pair in placed.items()})
     jobs = []
     for program, function in work:
         compiler, mode_cap = _verdict(ingested, function)
@@ -246,6 +249,7 @@ def prepare(
             "mode_cap": mode_cap,
             "source_file": function.source_file,
             "callers": [pretty_name(n) for n in program.callers.get(function.va, ())],
+            "neighbors": neighbors.of(function.name),
             "types": types.of(function.name),  # read here: the tree is not for several threads
         }
         jobs.append((program, function, facts, vas))

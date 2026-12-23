@@ -45,7 +45,10 @@ SAFE_PRAGMAS = frozenset(
     "push_macro pop_macro pointers_to_members runtime_checks check_stack strict_gs_check "
     "section alloc_text deprecated region endregion "
     # Other compilers' pragmas, which headers of MSVC, DirectX and games hold. MSVC skips them.
-    "aux clang export force_align map option parameter".split()
+    "aux clang export force_align map option parameter "
+    # CodeWarrior's, in the headers of the GameCube SDK and of its games.
+    "peephole optimization_level scheduling dont_inline cplusplus push pop unused opt_propagation "
+    "readonly_strings".split()
 )
 _RESERVED = SAFE_PRAGMAS | {"include_alias"}
 _PRAGMA = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*pragma\b{_BLANK}*(\w*)([^\n]*)", re.MULTILINE)

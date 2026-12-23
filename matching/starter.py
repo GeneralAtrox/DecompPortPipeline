@@ -30,15 +30,35 @@ _CW_BASIC = {
     "v": "void", "b": "bool", "c": "char", "s": "short", "i": "int", "l": "long",
     "x": "long long", "f": "float", "d": "double", "w": "wchar_t", "e": "...",
 }  # fmt: skip
+_MACHINE_NAME = r"param_\d+|arg_?\d+|stack_[0-9a-f]+"
+_WRITTEN = (  # a name whose address is taken, or that gets another value
+    r"(?<![\w)\]])\s*&\s*{name}\b(?!\s*(?:\[|->))|(?:\+\+|--)\s*{name}\b|\b{name}\s*(?:\+\+|--)"
+    r"|(?<![*\w])\s*\b{name}\s*(?:[-+*/|&^%]|<<|>>)?=(?!=)"
+)
+_QUALIFIERS = frozenset("const volatile unsigned signed struct class enum".split())
+_PLAIN_NAMES = {
+    "bool": "flag", "float": "amount", "double": "amount", "void": "data", "wchar_t": "letter",
+    "char": "letter", "short": "value", "int": "value", "long": "value", "uint8_t": "byte",
+    "uint16_t": "value", "uint32_t": "value", "uint64_t": "value", "undefined": "byte",
+    "undefined1": "byte", "undefined2": "value", "undefined4": "value", "undefined8": "value",
+    "uint": "value", "ushort": "value", "byte": "byte", "code": "callback",
+}  # fmt: skip
+_TYPE_WORDS = _QUALIFIERS | _PLAIN_NAMES.keys() | frozenset(
+    "union new delete default case switch this operator template register".split()
+)
 MAX_LISTED = 12
 
 
 @dataclass(frozen=True)
 class StarterResult:
+    """`notes` say what the draft rests on. They are for the dossier: `source_code` is the file
+    that a worker goes on with, and holds code only."""
+
     source_code: str
     provenance_sources: tuple[str, ...]
     confidence: float
     elapsed_ms: float
+    notes: tuple[str, ...] = ()
 
 
 def pretty_name(symbol: str) -> str:
@@ -138,9 +158,8 @@ def _split_signature(code: str) -> tuple[str, str]:
     return (head, brace + body) if brace else ("", code)
 
 
-def _give_this(code: str, class_name: str) -> str:
-    """Make a member function of it: the first parameter becomes `this`, and the body keeps the
-    parameter's type under the name `self`."""
+def _give_this(code: str) -> str:
+    """Make a member function of it: the first parameter becomes `this`."""
     head, body = _split_signature(code)
     declared = re.search(r"\(\s*([A-Za-z_][\w ]*?[\s*]+)(param_1|ecx)\s*(?:,\s*|(?=\)))", head)
     if not declared:
@@ -148,18 +167,96 @@ def _give_this(code: str, class_name: str) -> str:
     kind, name = declared[1].strip(), declared[2]
     head = head[: declared.start()] + "(" + head[declared.end() :]
     head = re.sub(r"__(?:thiscall|fastcall)\s+", "", head)
-    body, uses = re.subn(rf"\b{name}\b", "self", body)
-    if uses:
-        body = body.replace("{", f"{{\n  {kind} self = ({kind})this;  // {class_name}*", 1)
-    return head + body
+    if re.search(_WRITTEN.format(name=name), body):  # `this` itself cannot be written
+        body = re.sub(rf"\b{name}\b", "cursor", body)
+        return head + body.replace("{", f"{{\n  {kind} cursor = ({kind})this;", 1)
+
+    def used(match: re.Match) -> str:
+        cast = f"({kind})this"
+        return f"({cast})" if body[match.end() :].lstrip().startswith(("[", "->", ".", "(")) else cast
+
+    return head + re.sub(rf"\b{name}\b", used, body)
 
 
-def _rename_parameters(code: str, member: bool, local_names: Mapping[str, str]) -> str:
-    code = _PARAMETER.sub(
-        lambda m: local_names.get(m[0], f"arg{int(m[1]) - 1 if member else int(m[1])}"), code
-    )
+def _split_types(text: str) -> list[str]:
+    """What stands between the commas of a parameter list, those of a template's not counted."""
+    parts, depth = [""], 0
+    for letter in text:
+        depth += (letter in "(<[") - (letter in ")>]")
+        if letter == "," and not depth:
+            parts.append("")
+        else:
+            parts[-1] += letter
+    return [part.strip() for part in parts if part.strip() not in ("", "void")]
+
+
+def declared_names(types: Sequence[str], method: str, count: int | None = None) -> tuple[str, ...]:
+    """The parameter names of `T::f` in the lines of a header; empty where it does not say. Of
+    several functions of that name only those of `count` parameters matter, and where they differ
+    in a name none is given."""
+    scope, _, name = method.rpartition("::")
+    owner, found = scope.rpartition("::")[2], []
+    inside = not scope
+    for line in types:
+        if opened := re.match(r"\s*(?:class|struct)\s+(\w+)\s*(?::[^:]|\{|$)", line):
+            inside = opened[1] == owner
+        listed = re.search(rf"(?<![\w~]){re.escape(name)}\s*\(([^;{{]*)\)", line)
+        if inside and listed:
+            parts = _split_types(listed[1])
+            names = [re.match(r"[^=]*?[\w>*&\s][\s*&]+([A-Za-z_]\w*)\s*(?:\[.*\]\s*)?(?:=.*)?$", part)
+                     for part in parts]  # fmt: skip
+            found.append(tuple(
+                "" if match is None or match[1] in _TYPE_WORDS else match[1] for match in names
+            ))  # fmt: skip
+    if len(found) > 1:
+        found = [names for names in found if count is None or len(names) == count]
+    if not found or len({len(names) for names in found}) > 1:
+        return ()
+    return tuple(names[0] if len(set(names)) == 1 else "" for names in zip(*found))
+
+
+def name_for(kind: str) -> str:
+    """A plain name for a parameter of which only the type is known: `point` for `LHPoint*`."""
+    if "(*" in kind:
+        return "callback"
+    is_address = kind.rstrip().endswith(("*", "&", "]"))
+    words = [w for w in re.findall(r"\w+", kind.rpartition("::")[2]) if w not in _QUALIFIERS]
+    base = words[-1] if words else "int"
+    if base not in _PLAIN_NAMES:
+        if re.fullmatch(r"[usf]\d+", base):  # the short names of the GameCube SDK
+            return "amount" if base[0] == "f" else "value"
+        base = re.sub(r"^[A-Z]+(?=[A-Z][a-z])", "", base)
+        return base.lower() if base.isupper() else base[:1].lower() + base[1:]
+    if base in ("char", "wchar_t") and is_address:
+        return "text"
+    return "data" if is_address and base == "void" else _PLAIN_NAMES[base] + "s" * is_address
+
+
+def _name_parameters(
+    code: str, member: bool, known: Sequence[str], kinds: Sequence[str], local_names: Mapping[str, str]
+) -> str:
+    """Give each parameter its name: the one from outside, that of the header, else one that says
+    its type. `kinds` are the types from a reference symbol; without them the draft's are taken."""
     for old, new in local_names.items():
         code = re.sub(rf"\b{re.escape(old)}\b", new, code)
+    head, _ = _split_signature(code)
+    listed = _split_types(head.partition("(")[2].rpartition(")")[0])
+    places = {}
+    for index, part in enumerate(listed):
+        if found := re.search(rf"({_MACHINE_NAME})(?:\s*\[.*\])?$", part):
+            places[found[1]] = index, part[: found.start()].strip()
+    for number in dict.fromkeys(_PARAMETER.findall(code)):  # used, but not in the signature
+        places.setdefault(f"param_{number}", (int(number) - 1 - member, "int"))
+    taken = set(re.findall(r"[A-Za-z_]\w*", code)) | _TYPE_WORDS
+    for old, (index, kind) in sorted(places.items(), key=lambda item: item[1][0]):
+        name = known[index] if 0 <= index < len(known) else ""
+        if not name:
+            name = stem = name_for(kinds[index] if 0 <= index < len(kinds) else kind)
+            number = 2
+            while name in taken:
+                name, number = f"{stem}{number}", number + 1
+        taken.add(name)
+        code = re.sub(rf"\b{old}\b", name, code)
     return code
 
 
@@ -178,13 +275,16 @@ def synthesize_starter(
     strings: Sequence[str] = (),
     build_id: str = "",
     ref_build_id: str = "",
+    types: Sequence[str] = (),
 ) -> StarterResult:
-    """Fuse the sources. `symbols` maps the target build's addresses to mangled names."""
+    """Fuse the sources. `symbols` maps the target build's addresses to mangled names, and `types`
+    are lines of the project's headers, which name the parameters."""
     start = time.perf_counter()
     symbols = dict(symbols or {})
     display = pretty_name(symbol_name)
     class_name, _, _ = display.rpartition("::")
     used: list[str] = []
+    parameters = codewarrior_parameters(reference_name or symbol_name)
     if ghidra_code:
         base, code, confidence = "ghidra", ghidra_code.strip(), 0.55
     elif zword_code:
@@ -206,36 +306,37 @@ def synthesize_starter(
         else:
             member = bool(class_name) and "__thiscall" in code
         if member:
-            code = _give_this(code, class_name)
-        code = _rename_parameters(code, member, local_names or {})
+            code = _give_this(code)
+        known = declared_names(types, display, None if parameters is None else len(parameters))
+        code = _name_parameters(code, member, known, parameters or (), local_names or {})
         code = _GHIDRA_TYPE.sub(lambda m: _GHIDRA_TYPES[m[1]], code)
         code = name_places(code, symbols)
         confidence -= 0.15 if unsure else 0.0
     if symbols:
         used.append("symbols")
 
-    notes = [f"// {display} ({build_id or 'target'} @ 0x{va:08X}). Unverified draft from {base}."]
+    notes = [f"Unverified draft from {base}: {display} ({build_id or 'target'} @ 0x{va:08X})."]
     if reference_code or reference_name:
         label = f"reference:{ref_build_id or 'build'}"
         used.append(label)
         confidence += 0.15
         if reference_name:
-            notes.append(f"// {ref_build_id or 'Reference'} symbol: {reference_name}")
-            parameters = codewarrior_parameters(reference_name)
+            notes.append(f"{ref_build_id or 'Reference'} symbol: {reference_name}")
             if parameters is not None:
                 listed = ", ".join(parameters) or "none"
-                notes.append(f"// Parameter types from that symbol: {listed}")
+                notes.append(f"Parameter types from that symbol: {listed}")
         if reference_code:
             own = pretty_name(reference_name) if reference_name else ""
             calls = calls_named(reference_code, reference_symbols or {}, own)
             if calls:
-                notes.append(f"// Reference calls: {', '.join(calls)}")
+                notes.append(f"Reference calls: {', '.join(calls)}")
     if strings:
         quoted = ", ".join(repr(text[:60]) for text in strings[:MAX_LISTED])
-        notes.append(f"// Strings referred to: {quoted}")
+        notes.append(f"Strings referred to: {quoted}")
     return StarterResult(
-        source_code="\n".join([*notes, "", code]) + "\n",
+        source_code=code + "\n",
         provenance_sources=tuple(dict.fromkeys(used)),
         confidence=round(min(max(confidence, 0.05), 0.9), 2),
         elapsed_ms=(time.perf_counter() - start) * 1000,
+        notes=tuple(notes),
     )

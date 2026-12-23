@@ -1,0 +1,248 @@
+"""Mode A: a wave is finished when every version of the game links from its sources to the very file
+that was shipped.
+
+The link is the dear part, so it is done once for a whole wave, and only after the cheap gates: the
+clean-room rule, the lint, and every function exact in its object. Then the linked files have to
+have the hashes of the project's `build.sha1`, nothing that matched before may be lost, and no unit
+of the wave may still come from the split original.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Callable, Mapping, Sequence
+
+from core.broker_zword import TOOL_ROOTS, ToolRefusedError, vet_tool
+from core.cleanroom import CleanRoomViolation, assert_clean_room_path
+from core.schema import FastVerifyResult
+from core.stamp import hash_file
+from modes.mode_a_lint import HEADERS, LintPolicy, LintReport, UnitManifest, lint_change
+
+LINK_TOOLS = frozenset({
+    "lld-link.exe", "mwldeppc.exe", "dtk.exe", "dtk-windows-x86_64.exe", "objdiff-cli.exe",
+})  # fmt: skip
+LINT_TOOLS = frozenset({"clang-format.exe"})
+HOOK_FOLDERS = ("tools", ".work/tools")
+SPLIT_FOLDER = "obj"  # of `build/<version>`: the objects cut out of the original
+_HASH_LINE = re.compile(r"^([0-9a-fA-F]{40})[ \t]+\*?(.+?)[ \t]*$", re.MULTILINE)
+_PLACEHOLDER = re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER|NOT_IMPLEMENTED|STUBBED|__opaque|halt_baddata)\b")
+_OBJECT = re.compile(r"[^\s\"]+\.(?:o|obj)\b", re.IGNORECASE)
+
+# (exit code, output) of a command in a folder, within a time.
+Runner = Callable[[Sequence[str], Path, float], tuple[int, str]]
+Matched = Mapping[str, frozenset[str]]  # version -> the functions that match
+
+
+@dataclass(frozen=True)
+class LinkStep:
+    """How one version is linked. `hash_list` is its `build.sha1`, and `hash_list_sha256` that
+    file's own hash from before the wave: a wave cannot choose what it is compared with."""
+
+    version: str
+    commands: tuple[tuple[str, ...], ...]
+    hash_list: Path
+    hash_list_sha256: str
+    timeout_s: float = 600.0
+
+
+@dataclass(frozen=True)
+class LinterHook:
+    """A check of the project's own. `command` starts with a script of its `HOOK_FOLDERS`, or with
+    `clang-format.exe`. One that is not `required` may be missing, which the verdict then says."""
+
+    name: str
+    command: tuple[str, ...]
+    required: bool = False
+    timeout_s: float = 300.0
+
+
+@dataclass(frozen=True)
+class LinkedWave:
+    """`files` are the sources and headers that the wave changed, by their path in the project.
+    `functions` are what it claims in each version, and `objects` the verdict on each of them.
+    `before` are the texts of its files in the commit that it started from, see `lint_change`."""
+
+    root: Path
+    versions: tuple[str, ...]
+    files: Mapping[str, str]
+    manifest: UnitManifest
+    functions: Matched
+    objects: Mapping[tuple[str, str], FastVerifyResult]
+    steps: tuple[LinkStep, ...]
+    matched_before: Matched
+    policy: LintPolicy = LintPolicy()
+    hooks: tuple[LinterHook, ...] = ()
+    before: Mapping[str, str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ModeAVerdict:
+    """`skipped` are hooks that this machine does not have. `linked` says whether it came to that."""
+
+    accepted: bool
+    reasons: tuple[str, ...]
+    linked: bool = False
+    skipped: tuple[str, ...] = ()
+    lint: Mapping[str, LintReport] = field(default_factory=dict)
+
+
+def run_tool(command: Sequence[str], folder: Path, timeout_s: float) -> tuple[int, str]:
+    try:
+        done = subprocess.run(
+            list(command), cwd=folder, capture_output=True, timeout=timeout_s, shell=False
+        )
+    except subprocess.TimeoutExpired:
+        return -1, f"no result after {timeout_s:g} s"
+    return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace")
+
+
+def hash_problems(root: Path, step: LinkStep) -> list[str]:
+    """Every file below `build` that the list of this version names has to be there and the same."""
+    if not step.hash_list.is_file() or hash_file(step.hash_list) != step.hash_list_sha256:
+        return [f"{step.version}: its build.sha1 is missing or was changed"]
+    wanted = [
+        (digest.lower(), name)
+        for digest, name in _HASH_LINE.findall(step.hash_list.read_text(encoding="utf-8"))
+        if PurePosixPath(name.replace("\\", "/")).parts[0] == "build"
+    ]
+    if not wanted:
+        return [f"{step.version}: its build.sha1 names no built file"]
+    found = []
+    for digest, name in wanted:
+        path = root / name
+        if not path.is_file():
+            found.append(f"{step.version}: {name} was not built")
+        elif hashlib.sha1(path.read_bytes(), usedforsecurity=False).hexdigest() != digest:
+            found.append(f"{step.version}: {name} is not the original file")
+    return found
+
+
+def _objects_of(step: LinkStep, folder: Path) -> list[str]:
+    """What is linked: the objects on the command lines and in their response files."""
+    found = []
+    for command in step.commands:
+        for word in command[1:]:
+            text = word
+            if word.startswith("@") and (folder / word[1:]).is_file():
+                text = (folder / word[1:]).read_text(encoding="utf-8", errors="replace")
+            found += [name.replace("\\", "/").casefold() for name in _OBJECT.findall(text)]
+    return found
+
+
+def placeholder_problems(wave: LinkedWave) -> list[str]:
+    """Units of the wave that are linked from the original's own object, or not at all."""
+    found = [
+        f"{path}: a placeholder, {match[0]}"
+        for path, text in wave.files.items()
+        if (match := _PLACEHOLDER.search(text))
+    ]
+    units = [
+        PurePosixPath(path.replace("\\", "/").casefold()).with_suffix("").as_posix().removeprefix("src/")
+        for path in wave.files
+        if PurePosixPath(path).suffix.lower() not in HEADERS
+    ]
+    for step in wave.steps:
+        linked = _objects_of(step, wave.root)
+        for unit in units:
+            of_unit = [n for n in linked if re.search(rf"(?:^|/){re.escape(unit)}\.(?:o|obj)$", n)]
+            if not of_unit:
+                found.append(f"{step.version}: {unit} is not linked")
+            elif any(SPLIT_FOLDER in name.removesuffix(unit).split("/") for name in of_unit):
+                found.append(f"{step.version}: {unit} is linked from the split original")
+    return found
+
+
+def _cheap_problems(wave: LinkedWave) -> tuple[list[str], Mapping[str, LintReport]]:
+    """All that can be said before the link."""
+    try:
+        assert_clean_room_path(wave.root)
+        lint = lint_change(wave.files, wave.manifest, wave.policy, wave.before)
+    except CleanRoomViolation as error:
+        return [f"clean room: {error}"], {}
+    found = [f"{path}:{one.line}: {one.rule}: {one.text}" for path, r in lint.items() for one in r.bans]
+    if not wave.files:
+        found.append("the wave changes no file")
+    linked = [step.version for step in wave.steps]
+    if not wave.versions or sorted(linked) != sorted(wave.versions):
+        found.append(f"not every version is linked: {sorted(set(wave.versions) - set(linked))}")
+    for version in wave.versions:
+        if not wave.functions.get(version):
+            found.append(f"{version}: no function is claimed")
+        for name in sorted(wave.functions.get(version, ())):
+            verdict = wave.objects.get((version, name))
+            if verdict is None or (verdict.build_id, verdict.symbol_id) != (version, name):
+                found.append(f"{version}: {name} was not compared")
+            elif not (verdict.verified and verdict.exact_bytes and verdict.exact_relocs):
+                found.append(f"{version}: {name} is not exact in its object")
+    return found + placeholder_problems(wave), lint
+
+
+def _link(wave: LinkedWave, step: LinkStep, run: Runner) -> list[str]:
+    """Link one version. The files have to be written by this link, not left from another."""
+    roots = (*TOOL_ROOTS, wave.root / "build" / "tools", wave.root / "build" / "compilers")
+    text = step.hash_list.read_text(encoding="utf-8") if step.hash_list.is_file() else ""
+    outputs = [wave.root / name for _, name in _HASH_LINE.findall(text)]
+    before = {path: path.stat().st_mtime_ns for path in outputs if path.is_file()}
+    if not step.commands:
+        return [f"{step.version}: no link command"]
+    for command in step.commands:
+        try:
+            tool = vet_tool(command[0], LINK_TOOLS, roots)
+        except ToolRefusedError as error:
+            return [f"{step.version}: {error}"]
+        code, output = run([str(tool), *command[1:]], wave.root, step.timeout_s)
+        if code:
+            return [f"{step.version}: {tool.name} gave code {code}: {output[-300:]}"]
+    if not any(path.is_file() and path.stat().st_mtime_ns != before.get(path) for path in outputs):
+        return [f"{step.version}: the link wrote none of the files of build.sha1"]
+    return hash_problems(wave.root, step)
+
+
+def _hook_command(root: Path, hook: LinterHook) -> list[str] | None:
+    """The hook's command, or None where this machine or project does not have it."""
+    first = hook.command[0]
+    if not first.endswith(".py"):
+        try:
+            tool = vet_tool(first, LINT_TOOLS, (*TOOL_ROOTS, root / "build" / "tools"))
+        except ToolRefusedError:
+            return None
+        return [str(tool), *hook.command[1:]]
+    script = (root / first).resolve()
+    folders = [(root / name).resolve() for name in HOOK_FOLDERS]
+    if not any(map(script.is_relative_to, folders)) or not script.is_file():
+        return None
+    return [sys.executable, "-B", str(script), *hook.command[1:]]
+
+
+def judge_mode_a(
+    wave: LinkedWave, matched_after: Callable[[], Matched], *, run: Runner = run_tool
+) -> ModeAVerdict:
+    """`matched_after` is asked after the link what matches now, as the project's report says."""
+    problems, lint = _cheap_problems(wave)
+    if problems:
+        return ModeAVerdict(False, tuple(problems), lint=lint)
+    for step in wave.steps:
+        problems += _link(wave, step, run)
+    after = matched_after()
+    for version, names in wave.matched_before.items():
+        if lost := sorted(names - after.get(version, frozenset())):
+            problems.append(f"{version}: {len(lost)} matched before and are broken: {', '.join(lost[:5])}")
+    for version in wave.versions:
+        if missing := sorted(wave.functions[version] - after.get(version, frozenset())):
+            problems.append(f"{version}: the report does not count {', '.join(missing[:5])}")
+    skipped = []
+    for hook in wave.hooks:
+        command = _hook_command(wave.root, hook)
+        if command is None:
+            skipped.append(hook.name)
+            if hook.required:
+                problems.append(f"{hook.name} is required, and is not here")
+            continue
+        code, output = run(command, wave.root, hook.timeout_s)
+        if code:
+            problems.append(f"{hook.name} gave code {code}: {output[-300:]}")
+    return ModeAVerdict(not problems, tuple(problems), True, tuple(skipped), lint)

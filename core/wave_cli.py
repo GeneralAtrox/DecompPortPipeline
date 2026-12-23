@@ -82,10 +82,10 @@ def run_wave(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
 
 def _require_msvc() -> None:
-    from matching.doctor_fixtures import BW1, has_msvc
+    from matching.doctor_fixtures import MSVC_ROOT, has_msvc
 
     if not has_msvc():
-        raise ValueError(f"MSVC 6.4 and 6.5 are not under {BW1 / 'build/compilers/MSVC'}")
+        raise ValueError(f"MSVC 6.4 and 6.5 are not under {MSVC_ROOT}")
 
 
 # --- planted faults ---------------------------------------------------------------------------

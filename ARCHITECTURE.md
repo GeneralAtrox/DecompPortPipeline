@@ -123,8 +123,14 @@ D:\DecompilePipeline\
 │   ├── onboard_headers.py        # Stage 3: freeze header roots & PCHs into the next wave when they change
 │   ├── prepare.py                # Stage 4 (`dp.py prepare`): clusters, starters and dossiers of a project
 │   ├── prepare_inputs.py         # Each build's named functions, cut out of its program
+│   ├── prepare_neighbors.py     # Matched functions of the same unit as examples for a dossier
 │   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
+│   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
+│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`
+│   ├── audit_checks.py          # The checks of the audit
+│   ├── audit_plants.py          # Tampered workspaces to reject
+│   ├── serve.py                 # `dp.py serve`: the monitor as a local page or once in the terminal
 │   ├── orch_loop.py              # The subtiers of one function: 6A, 6B, 6C, 6D
 │   ├── orch_matched.py           # Matched sources on disk, and which of them still hold
 │   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
@@ -184,26 +190,90 @@ D:\DecompilePipeline\
 │   └── tiebreak_solver.py        # Multi-version constraint solver (MSVC6 64-decl window, COMDAT/.bss order)
 │
 ├── modes/
-│   ├── mode_a_linked.py          # Amortized wave link gate (dtk/splat + linker + all-version build.sha1 + lint)
-│   ├── mode_b_object.py          # Object-level byte+relocation proof + explicit link-blocker provenance
-│   └── mode_c_oracle.py          # 96-vector behavioral judge (48 dev + 48 hidden) + block cov + mutation kills
+│   ├── lint_text.py             # C++ without comments and strings, one arm of each `#if` at a time, cut into functions
+│   ├── lint_code.py             # Tricks, decompiler names and hard-coded places that the lint refuses
+│   ├── lint_flow.py             # Member offsets written as numbers, and jumps
+│   ├── mode_a_lint.py           # Carbon lint; what one project allows comes in as its `LintPolicy`
+│   ├── mode_a_cleanup.py        # Clean-ups without a model, each kept only where every build's bytes stay the same
+│   ├── mode_a_linked.py         # Amortized wave link gate (dtk/splat + linker + all-version build.sha1 + lint)
+│   ├── mode_b_object.py         # Object-level byte+relocation proof + explicit link-blocker provenance
+│   ├── mode_b_records.py        # `state/mode_b.json`: accepted Mode B verdicts, read by the audit and the monitor
+│   ├── mode_c_vectors.py        # 48 dev + 48 hidden vectors, memory fills, and the trace of a run
+│   ├── mode_c_blocks.py         # Basic blocks, for the coverage
+│   ├── mode_c_mutants.py        # Seeded wrong versions, and tags for those that are equivalent
+│   ├── mode_c_oracle.py         # 96-vector behavioral judge (48 dev + 48 hidden) + block cov + mutation kills
+│   ├── mode_c_callable.py       # Backend on small Python functions, to prove the judge itself
+│   ├── mode_c_ppc.py            # Backend for PowerPC: the retail code against what mwcceppc makes; nothing is started
+│   ├── ppc_model.py             # What 32-bit PowerPC integer code does, instruction by instruction
+│   ├── mode_c_portpipeline.py   # Backend for PowerPC through PortPipeline's emulator and judge
+│   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword's emulator
+│   ├── plants_mode_a.py         # Faults that the lint, the clean-up and the link gate must reject
+│   ├── plants_mode_c.py         # Candidates that behave otherwise, to reject
+│   └── mode_plants.py           # All of these in one table, for `dp.py audit --plant`
 │
 ├── projects/
-│   ├── bw1_adapter.py            # 5-version Win32 + 4-version Mac PEF adapter for openblack/bw1-decomp
-│   ├── generic_dtk.py            # decomp-toolkit + objdiff + ninja adapter (GameCube/Wii/Win32/Xbox)
-│   └── generic_splat.py          # splat + asm-differ adapter (N64/PS1/PS2/PSP/GBA/NDS)
+│   ├── base.py                  # ProjectAdapter protocol, its records, and the registry of adapters
+│   ├── bw1_adapter.py           # 5-version Win32 + 4-version Mac PEF adapter for openblack/bw1-decomp
+│   ├── bw1_layout.py            # Its builds, units and symbols, read from the checkout
+│   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
+│   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage
+│   ├── bw1_holdout.py           # Proving Ground A: 50 functions in five builds
+│   ├── generic_dtk.py           # decomp-toolkit + objdiff + ninja adapter (GameCube/Wii)
+│   ├── dtk_layout.py            # The three shapes of dtk projects, read into one
+│   ├── dtk_files.py             # configure.py, symbols.txt, splits.txt & config.yml, read and never run
+│   ├── dtk_tools.py             # dtk, objdiff and ninja, each with a time limit
+│   ├── generic_splat.py         # splat + asm-differ adapter (N64/PS1/PS2/PSP/Saturn/GBA/NDS)
+│   ├── splat_yaml.py            # The part of YAML that splat's files use
+│   ├── waves.py                 # A finished wave for Mode A, with every text as it stood at the wave's first commit
+│   ├── authentic.py             # Real sources that the lint must accept, each with its project's policy
+│   ├── worker_adapter.py        # Subtier 6C's worker: a model or a script, with four tools, a budget and a sandbox
+│   ├── mwcc.py                  # SDK sources and dtk units through the real mwcceppc
+│   ├── holdout.py               # What both proving grounds share: the draw, stubs, scripts and the scan for project names
+│   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them
+│   ├── skies_behaviour.py       # Ground B's Mode C: retail functions against the same written anew
+│   └── debug_pair.py            # Ground B's `-O0 -g` build aligned with its `-O4,p` build, and starters from it
+│
+├── ui/
+│   ├── status.py                # One snapshot of a workspace: stages, ledger, header requests, RAM
+│   ├── monitor.py               # It as terminal text, JSON and one self-contained page
+│   └── server.py                # Read-only HTTP on 127.0.0.1 only
 │
 └── tests/
-    ├── test_sizes_and_reqs.py
-    ├── test_fast_verify_plants.py
-    ├── test_symbol_gates_plants.py
-    ├── test_header_snapshot.py
+    ├── binary_fixtures.py
+    ├── conftest.py
+    ├── test_apple_xbox_formats.py
     ├── test_broker_and_starter.py
-    ├── test_prepare_cli.py
+    ├── test_cleanroom_plants.py
+    ├── test_compilers_and_polish.py
+    ├── test_debug_and_rtc.py
+    ├── test_doctor_permuter.py
+    ├── test_dual_proving_ground.py
+    ├── test_fast_verify_plants.py
+    ├── test_formats_and_arch.py
+    ├── test_header_snapshot.py
+    ├── test_modes_and_carbon_lint.py
+    ├── test_multi_ver.py
+    ├── test_phase2_review_plants.py
+    ├── test_phase3_hidden_plants.py
     ├── test_phase3_recheck_plants.py
     ├── test_phase3_review_plants.py
-    ├── test_doctor_permuter.py
-    └── test_dual_proving_ground.py
+    ├── test_phase4_cli.py
+    ├── test_phase5_hooks.py
+    ├── test_prepare_cli.py
+    ├── test_project_adapters.py
+    ├── test_reference_proof_plants.py
+    ├── test_sandbox_and_orch.py
+    ├── test_schema.py
+    ├── test_short_temp.py
+    ├── test_sizes_and_reqs.py
+    ├── test_slicing_plants.py
+    ├── test_stamps_and_locks.py
+    ├── test_symbol_gates_plants.py
+    ├── test_symbol_matchers_plants.py
+    ├── test_symbol_priors_plants.py
+    ├── test_tree_plants.py
+    ├── test_ui_and_audit.py
+    └── test_worker_adapter.py
 ```
 
 ---

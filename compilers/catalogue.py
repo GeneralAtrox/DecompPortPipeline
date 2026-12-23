@@ -42,11 +42,25 @@ _SPECS = (
     ToolchainSpec("msvc10.0", "msvc", "Visual C++ 2010, cl 16.00", _MSVC, ("MSVC/10.0",)),
     ToolchainSpec("icc5.0.1", "icc", "Intel C++ 5.0.1 for 32-bit applications",
                   ("icl.exe", "mcpcom.exe"), ("ICC/5.0.1",)),
-    ToolchainSpec("mwcc_2.3.3", "mwcc", "CodeWarrior GC 1.2.5, build 163", _MWCC,
-                  ("GC/1.2.5", "GC/1.2.5n"), "mwcc_233_163"),
+    # An object names the compiler's version, not its build. So the id of a version stands for its
+    # usual build, and other builds of it follow under an id with the build number.
+    ToolchainSpec("mwcc_2.3.3", "mwcc", "CodeWarrior GC 1.2.5n, else 1.2.5, build 163", _MWCC,
+                  ("GC/1.2.5n", "GC/1.2.5"), "mwcc_233_163n"),
     ToolchainSpec("mwcc_2.4.2", "mwcc", "CodeWarrior GC 1.3.2, build 81", _MWCC,
                   ("GC/1.3.2",), "mwcc_242_81"),
-    ToolchainSpec("mwcc_2.4.7", "mwcc", "CodeWarrior GC 2.6, build 107", _MWCC,
+    ToolchainSpec("mwcc_2.4.7", "mwcc", "CodeWarrior GC 2.6, build 107, else another 2.4.7", _MWCC,
                   ("GC/2.6", "GC/2.5", "GC/2.0", "GC/2.7"), "mwcc_247_107"),
+    ToolchainSpec("mwcc_2.4.2_53", "mwcc", "CodeWarrior GC 1.3, build 53", _MWCC,
+                  ("GC/1.3",), "mwcc_242_53"),
+    ToolchainSpec("mwcc_2.4.2_81r", "mwcc", "CodeWarrior GC 1.3.2r, build 81", _MWCC,
+                  ("GC/1.3.2r",), "mwcc_242_81r"),
+    ToolchainSpec("mwcc_2.4.7_92", "mwcc", "CodeWarrior GC 2.0, build 92", _MWCC,
+                  ("GC/2.0",), "mwcc_247_92"),
+    ToolchainSpec("mwcc_2.4.7_105", "mwcc", "CodeWarrior GC 2.5, build 105", _MWCC,
+                  ("GC/2.5",), "mwcc_247_105"),
+    ToolchainSpec("mwcc_2.4.7_108", "mwcc", "CodeWarrior GC 2.7, build 108", _MWCC,
+                  ("GC/2.7",), "mwcc_247_108"),
+    ToolchainSpec("mwcc_4.1.0", "mwcc", "CodeWarrior GC 3.0a3, build 51213", _MWCC,
+                  ("GC/3.0a3",), "mwcc_41_51213"),
 )  # fmt: skip
 CATALOGUE = {spec.compiler_id: spec for spec in _SPECS}

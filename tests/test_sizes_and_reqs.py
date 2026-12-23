@@ -175,11 +175,13 @@ def test_doctor_command_passes():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.parametrize("command", sorted(dp.STUBS))
-def test_stub_commands_do_not_report_success(command):
-    result = run_dp(command, "--until", "ingest")
-    assert result.returncode == dp.EXIT_NOT_IMPLEMENTED
-    assert "not implemented" in result.stderr
+def test_no_command_is_a_stub():
+    assert dp.STUBS == {}
+    listed = run_dp("--help")
+    assert listed.returncode == 0 and "not implemented" not in listed.stdout
+    for command in ("audit", "serve"):  # without a project there is nothing to report on
+        result = run_dp(command)
+        assert result.returncode == dp.EXIT_BAD_INPUT and "--project" in result.stderr
 
 
 def test_every_third_party_import_is_declared():

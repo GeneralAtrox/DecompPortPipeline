@@ -1,0 +1,100 @@
+"""What bw1-decomp's own files say of its builds, units and symbols. The checkout is only read.
+
+`configure.py` is taken apart as text. Only its plain tables of source folders are evaluated, not the
+script, which would write a new build.ninja.
+"""
+from __future__ import annotations
+
+import ast
+from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
+
+from projects.base import AdapterError
+from projects.dtk_files import (
+    ConfiguredUnit,
+    Symbol,
+    hashed_objects,
+    parse_configure,
+    symbols_of,
+    units_of_splits,
+)
+
+BW1_ROOT = Path("D:/bw1-decomp")
+WINDOWS_BUILDS = ("BW1W100", "BW1W110", "BW1W120", "BW1W130", "BW1WCI")
+MAC_BUILDS = ("BW1M110", "BW1M115", "BW1M119", "BW1MCI119")
+PRIMARY = "BW1W120"
+_TABLES = frozenset(
+    "VERSIONS OriginalDirectory SOURCE_TREES game library released_headers paths "
+    "ORIGINAL_SOURCE_DIRECTORIES".split()
+)
+_BUILTINS = {"callable": callable, "str": str, "__build_class__": __build_class__}
+
+
+def is_plain_game_code(unit: ConfiguredUnit) -> bool:
+    """Compiled with the game's usual flags and precompiled header."""
+    return unit.maker == "GameCodeObject" and not unit.options
+
+
+def _names_of(node: ast.stmt) -> set[str]:
+    if isinstance(node, ast.FunctionDef | ast.ClassDef):
+        return {node.name}
+    if isinstance(node, ast.Assign):
+        return {target.id for target in node.targets if isinstance(target, ast.Name)}
+    return set()
+
+
+@dataclass(frozen=True)
+class SourceTrees:
+    """Where the original developers had each folder of `src`, in one build. `__FILE__` shows it."""
+
+    folders: dict[str, str]  # folder below src -> original
+    released_headers: str
+
+    @property
+    def game(self) -> str:
+        return self.folders["Black"]
+
+
+def source_trees(root: Path) -> dict[str, SourceTrees]:
+    """configure.py's table of them, for each Windows build."""
+    wanted = [node for node in parse_configure(root).body if _names_of(node) & _TABLES]
+    if missing := _TABLES - {name for node in wanted for name in _names_of(node)}:
+        raise AdapterError(f"configure.py has no {', '.join(sorted(missing))}")
+    space: dict[str, object] = {"__builtins__": _BUILTINS, "__name__": "tables"}
+    exec(compile(ast.Module(wanted, []), "configure.py", "exec"), space)  # tables, see _TABLES
+    originals = space["ORIGINAL_SOURCE_DIRECTORIES"]
+    return {
+        build: SourceTrees(
+            {folder: found.sources[build] for folder, found in originals.items()},
+            originals["Black"].headers[build],
+        )
+        for build in WINDOWS_BUILDS
+    }
+
+
+def split_units(root: Path, build: str) -> list[str]:
+    """The units that splits.txt gives an address range."""
+    return units_of_splits(root / "config" / build / "splits.txt")
+
+
+def read_symbols(root: Path, build: str) -> dict[str, Symbol]:
+    """The main program's symbols by name."""
+    return symbols_of(root / "config" / build / "symbols.txt")
+
+
+def config_binaries(root: Path, build: str) -> list[tuple[str, str]]:
+    """(path, SHA-1) of the binaries in a build's config.yml."""
+    return hashed_objects(root / "config" / build / "config.yml")
+
+
+def original_files(strings: Iterable[str], trees: Iterable[SourceTrees]) -> dict[str, str]:
+    """{path below the checkout: `__FILE__` string} for the strings that name a known folder."""
+    folders = {(original.lower(), name) for tree in trees for name, original in tree.folders.items()}
+    found = {}
+    for text in strings:
+        parent, _, name = text.replace("/", "\\").rpartition("\\")
+        for original, folder in folders:
+            if parent.lower() == original:
+                found[f"src/{folder}/{name}"] = text
+    return found
