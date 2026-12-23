@@ -71,10 +71,14 @@ D:\DecompilePipeline\
 │   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
 │
 ├── formats/
-│   ├── base.py                   # BinaryImage, SectionSlice, RelocSite, ObjectUnit protocols
-│   ├── pe_coff.py                # PE32/PE32+, DLLs, COFF .obj/.lib, COMDATs, associative .rdata$r/.xdata
+│   ├── base.py                   # SectionView, SymbolDef, BinaryImage (slices by address)
+│   ├── object_unit.py            # ObjectUnit: slices by symbol, relocations resolved down to constant bytes
+│   ├── archive.py                # `ar` members: Windows .lib, GNU and BSD .a
+│   ├── pe_coff.py                # PE32/PE32+, DLLs, base relocations, .lib
+│   ├── coff_object.py            # COFF .obj and /bigobj, COMDATs, associative .rdata$r/.xdata
 │   ├── xbox_xbe_xex.py           # Original Xbox .xbe & Xbox 360 .xex / Xenon PE
 │   ├── elf.py                    # 32/64-bit LE/BE ELF, .o/.a, PS2 EE, PS3 PPU/SPU, PSP PRX, Linux, Android
+│   ├── elf_addends.py            # Addends that SHT_REL keeps in the relocated field (x86, MIPS, ARM)
 │   ├── nintendo.py               # GC/Wii .dol/.rel/.rso/.sel, Wii U .rpx, 3DS .axf/.cro, Switch .nro/.nso
 │   ├── apple.py                  # Classic PowerPC Mac PEF (loader/traceback symbols) & thin/fat Mach-O
 │   └── legacy.py                 # PS1 PsyQ .cpe/.exe, DOS MZ/LE/NE, Dreamcast/Saturn flat/ABS images
@@ -173,7 +177,7 @@ Every target game lives in an external `<workspace>/` folder with `LOCATIONS.md`
 ```
 
 ### 4.2 `SliceRecord` & `FastVerifyResult`
-- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64}], frame_bytes, saved_regs, compiler_fingerprint}`
+- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint}`
 - `FastVerifyResult`: `{build_id, symbol_id, exact_bytes: bool, exact_relocs: bool, verified: bool, match_ratio: float, compiled_size: int, target_size: int, frame_delta: int, saved_reg_diff: [str], reloc_mismatches: [str], diff_shapes: [str], elapsed_ms: float}`
 
 ### 4.3 `HeaderChangeRequest`

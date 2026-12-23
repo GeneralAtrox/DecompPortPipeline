@@ -112,6 +112,10 @@ def test_ordinary_project_loads(work):
         ['-DHEADER=\\"../truth/inc/a.h\\"'],
         ["-unknown-option:{}/inc"],
         ["@../truth/flags.rsp"],
+        ["/Qoption,cpp,-I{}/inc"],
+        ["-Qoption,cpp,--x,-I,../truth/inc"],
+        ["/Qlocation,link,{}/inc"],
+        ["/clang:-I{}/inc"],
     ],
     ids=" ".join,
 )
@@ -119,6 +123,32 @@ def test_plant_clean_room_path_in_a_flag(work, truth, flags):
     project = write_project(work, [flag.replace("{}", str(truth)) for flag in flags])
     with pytest.raises(CleanRoomViolation):
         load_project(project)
+
+
+@pytest.mark.plant
+def test_plant_intel_option_naming_a_folder_of_clean_room_repositories(work):
+    repo = work / "External" / "truth"
+    repo.mkdir(parents=True)
+    (repo / "CLEANROOM.md").write_text("test truth only", encoding="utf-8")
+    with pytest.raises(CleanRoomViolation):
+        load_project(write_project(work, ["/Qoption,cpp,-I../External"]))
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [["-pragma warning(disable:4786)"], ["-pragma", "warning(disable:4786)"],
+     ["/D X=a::b"], ["/D", "X=a::b"], ["/Qoption,cpp,-DX=a::b"]],
+    ids=" ".join,
+)  # fmt: skip
+def test_flag_value_that_is_no_file_name_is_accepted(work, flags):
+    assert load_project(write_project(work, flags)).name == "sample"
+
+
+@pytest.mark.plant
+def test_plant_marker_beside_an_impossible_file_name(work, truth):
+    """Ignoring the bad name must not skip the check of the folders above it."""
+    with pytest.raises(CleanRoomViolation):
+        load_project(write_project(work, ["/D", f"{truth}/X=a::b"]))
 
 
 @pytest.mark.plant

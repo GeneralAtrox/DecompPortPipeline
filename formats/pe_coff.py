@@ -1,0 +1,99 @@
+"""Windows PE programs and DLLs, and the members of .lib archives."""
+from __future__ import annotations
+
+import struct
+from typing import Iterator
+
+import pefile
+
+from core.schema import RelocSite
+from formats.archive import archive_members
+from formats.base import BinaryImage, FormatError, SectionView, address_site
+from formats.coff_object import (
+    MACHINES,
+    import_member_unit,
+    is_import_member,
+    parse_coff_object as parse_coff_object,
+)
+from formats.object_unit import ObjectUnit
+
+_CNT_CODE, _EXECUTE, _WRITE = 0x20, 0x20000000, 0x80000000
+_BASE_RELOC_KINDS = {
+    ("x86_32", 3): ("IMAGE_REL_I386_DIR32", 4),
+    ("x86_64", 3): ("IMAGE_REL_AMD64_ADDR32", 4),
+    ("x86_64", 10): ("IMAGE_REL_AMD64_ADDR64", 8),
+}
+
+
+def parse_lib(data: bytes, binary_id: str = "", build_id: str = "") -> list[ObjectUnit]:
+    """Every member of a .lib; each unit's binary_id is `library(member)`."""
+    return [
+        (import_member_unit if is_import_member(content) else parse_coff_object)(
+            content, f"{binary_id}({name})", build_id
+        )
+        for name, content in archive_members(data)
+    ]
+
+
+def parse_pe(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryImage:
+    with pefile.PE(data=data, fast_load=True) as pe:
+        machine = pe.FILE_HEADER.Machine
+        if machine not in MACHINES:
+            raise FormatError(f"PE machine {machine:#06x} is not supported")
+        arch, base = MACHINES[machine], pe.OPTIONAL_HEADER.ImageBase
+        sections = tuple(_section_view(data, i, s, base) for i, s in enumerate(pe.sections, 1))
+        entry = pe.OPTIONAL_HEADER.AddressOfEntryPoint
+        directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+        directory = directories[5] if len(directories) > 5 else None
+    image = BinaryImage(
+        format_name="pe",
+        arch=arch,
+        endianness="little",
+        sections=sections,
+        entry_point=base + entry if entry else None,
+        build_id=build_id,
+        binary_id=binary_id,
+    )
+    if directory is None or not directory.Size:
+        return image
+    table = image.read_va(base + directory.VirtualAddress, directory.Size)
+    fixups = sorted(_base_relocs(image, table, base), key=lambda item: item[0])
+    return BinaryImage(**{**vars(image), "fixups": tuple(fixups)})
+
+
+def _section_view(data: bytes, index: int, header, base: int) -> SectionView:
+    size = header.Misc_VirtualSize or header.SizeOfRawData
+    stored = min(size, header.SizeOfRawData) if header.PointerToRawData else 0
+    content = data[header.PointerToRawData :][:stored]
+    if len(content) < stored:
+        raise FormatError(f"section {index} runs past the end of the file")
+    flags = header.Characteristics
+    return SectionView(
+        index=index,
+        name=header.Name.rstrip(b"\0").decode("utf-8", "surrogateescape"),
+        va=base + header.VirtualAddress,
+        size=size,
+        file_offset=header.PointerToRawData,
+        data=content,
+        executable=bool(flags & (_CNT_CODE | _EXECUTE)),
+        readonly=not flags & _WRITE,
+        bss=not stored,
+    )
+
+
+def _base_relocs(image: BinaryImage, table: bytes, base: int) -> Iterator[tuple[int, RelocSite]]:
+    """Every absolute address in the image, from the records that let Windows rebase it."""
+    position = 0
+    while position + 8 <= len(table):
+        page, size = struct.unpack_from("<II", table, position)
+        if size < 8:
+            break  # the directory may be padded with zeros
+        for (entry,) in struct.iter_unpack("<H", table[position + 8 : position + size]):
+            number, va = entry >> 12, base + page + (entry & 0xFFF)
+            if number == 0:
+                continue
+            if (image.arch, number) not in _BASE_RELOC_KINDS:
+                raise FormatError(f"base relocation of unknown type {number} at {va:#x}")
+            kind, width = _BASE_RELOC_KINDS[image.arch, number]
+            yield va, address_site(0, kind, int.from_bytes(image.read_va(va, width), "little"))
+        position += size

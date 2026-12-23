@@ -36,7 +36,11 @@ _PATH_OPTION = re.compile(
 )
 _JOINED_ONLY = re.compile(r"[-/](?:Y[cu]|F[pd]|J)")  # alone, these take no value
 _DEFINE = re.compile(r"[-/][DU]\s*")
-_PASS_THROUGH = re.compile(r"-W[lpa],|-X(?:linker|clang|preprocessor|assembler)[\s=]*")
+_PASS_THROUGH = re.compile(
+    r"-W[lpa],|-X(?:linker|clang|preprocessor|assembler)[\s=]*"
+    r"|[-/]clang:|[-/]Q(?:option|location),[^,]*,"  # clang-cl; Intel C++, after the tool's name
+)
+_ERROR_INVALID_NAME = 123  # Windows: no file can have this name
 
 
 class CleanRoomViolation(PermissionError):
@@ -70,6 +74,11 @@ def assert_clean_room_path(path: str | os.PathLike[str]) -> Path:
                 os.lstat(folder / MARKER)
             except (FileNotFoundError, NotADirectoryError):
                 continue
+            except OSError as error:
+                # A flag's value that is no path, such as `warning(disable:4786)`.
+                if getattr(error, "winerror", None) == _ERROR_INVALID_NAME:
+                    continue
+                raise
             raise CleanRoomViolation(f"{path} is inside clean-room repository {folder}")
     return absolute
 

@@ -1,0 +1,313 @@
+"""Relocatable objects: function slices whose relocations carry the constants they point at."""
+from __future__ import annotations
+
+import base64
+import bisect
+import dataclasses
+import re
+from collections import defaultdict
+from dataclasses import dataclass, field
+from functools import cached_property
+from typing import Iterable, Mapping, Sequence
+
+from arch import get_adapter, has_adapter
+from core.schema import RelocSite, SliceRecord
+from formats.base import (
+    Endianness,
+    FormatError,
+    SectionView,
+    SymbolDef,
+    covered_bytes,
+    make_slice,
+)
+
+# Compiler-made names that differ from one compile to the next: MSVC, GCC/Clang, MWCC.
+_ANONYMOUS = re.compile(r"\$|\.L|@\d")
+_MAX_DEPTH = 32
+_X86_PADDING = b"\x90\xcc"
+
+
+def _is_anonymous(symbol: SymbolDef | None) -> bool:
+    return (
+        symbol is None
+        or symbol.storage_class == "label"
+        or symbol.storage_class == "static"
+        and bool(_ANONYMOUS.match(symbol.name))
+    )
+
+
+def _dividers(section: SectionView, symbols: Iterable[SymbolDef]) -> list[SymbolDef]:
+    """The symbols that divide a section into objects, in order.
+
+    In code those are the functions. Other public names, such as the labels inside a hand-written
+    memcpy, count only where the file marks no functions at all.
+    """
+    found = sorted(symbols, key=lambda symbol: symbol.offset)
+    if section.executable:
+        functions = [symbol for symbol in found if symbol.is_function]
+        found = functions or [s for s in found if s.storage_class == "external"]
+    return found
+
+
+def _by_section(symbols: Iterable[SymbolDef]) -> dict[int, list[SymbolDef]]:
+    groups = defaultdict(list)
+    for symbol in symbols:
+        if symbol.section_index is not None and symbol.storage_class != "section":
+            groups[symbol.section_index].append(symbol)
+    return groups
+
+
+def with_unique_names(symbols: Mapping[int, SymbolDef]) -> dict[int, SymbolDef]:
+    """Rename local symbols that share a name to `name#index`, so a name finds one symbol."""
+    groups = defaultdict(list)
+    for index, symbol in symbols.items():
+        groups[symbol.name].append(index)
+    result = dict(symbols)
+    for indices in groups.values():
+        public = [i for i in indices if symbols[i].storage_class == "external"]
+        for index in indices:
+            symbol = symbols[index]
+            shared = len(indices) > 1 and symbol.section_index is not None
+            if shared and [index] != public:
+                result[index] = dataclasses.replace(symbol, name=f"{symbol.name}#{index}")
+    return result
+
+
+def with_sizes(
+    symbols: Mapping[int, SymbolDef], sections: Mapping[int, SectionView], trim_padding: bool
+) -> dict[int, SymbolDef]:
+    """Size every symbol that the file gives none: up to the next symbol or the section's end.
+
+    A function runs to the next function, over its own labels and inline tables. Alignment padding
+    after it is dropped, because it belongs to the layout and not to the function.
+    """
+    groups = _by_section(symbols.values())
+    starts = {index: sorted({s.offset for s in group}) for index, group in groups.items()}
+    objects = {
+        index: sorted({s.offset for s in _dividers(sections[index], group)})
+        for index, group in groups.items()
+    }
+    result = dict(symbols)
+    for index, symbol in symbols.items():
+        if symbol.size or symbol.section_index is None:
+            continue
+        section = sections[symbol.section_index]
+        end = section.size
+        if symbol.storage_class != "section":
+            bounds = objects[section.index]
+            at = bisect.bisect_left(bounds, symbol.offset)
+            if at == len(bounds) or bounds[at] != symbol.offset:  # a label inside an object
+                bounds = starts[section.index]
+            after = bisect.bisect_right(bounds, symbol.offset)
+            end = bounds[after] if after < len(bounds) else section.size
+        size = max(end - symbol.offset, 0)
+        if trim_padding and section.executable and symbol.storage_class != "section":
+            size = len(section.read(symbol.offset, size).rstrip(_X86_PADDING)) or size
+        result[index] = dataclasses.replace(symbol, size=size)
+    return result
+
+
+@dataclass
+class _Walk:
+    """The slice being described, and what its current relocation has already expanded."""
+
+    section: int
+    start: int
+    end: int
+    name: str
+    seen: set[tuple[int, int]] = field(default_factory=set)
+
+
+@dataclass(frozen=True, eq=False)
+class ObjectUnit:
+    """One object file.
+
+    `relocs_by_section` maps a section's index to its relocations as recorded: offsets from the
+    section's start, targets by unique symbol name. In a slice they are resolved, and `target_kind`
+    says what was found:
+
+    - `self`: inside the slice; the addend is the offset from its start
+    - `function`, `bss`, `data`, `const`: by name; local data and constants also carry their bytes
+    - `code`: an unnamed fragment such as an exception handler, with its bytes
+    - `extern`, `absolute`: not defined in this object
+    - `unexpanded`: already expanded for the same relocation, or nested too deeply; no bytes
+    - `outside`: a decoded branch to no section; the name is the distance from the slice's start
+    """
+
+    format_name: str
+    arch: str
+    endianness: Endianness
+    sections: tuple[SectionView, ...]
+    symbols: tuple[SymbolDef, ...]
+    relocs_by_section: Mapping[int, tuple[RelocSite, ...]]
+    build_id: str = ""
+    binary_id: str = ""
+
+    @cached_property
+    def _section_by_index(self) -> dict[int, SectionView]:
+        return {section.index: section for section in self.sections}
+
+    @cached_property
+    def _symbol_by_name(self) -> dict[str, SymbolDef]:
+        """Definitions win over references to the same name."""
+        ordered = sorted(self.symbols, key=lambda symbol: symbol.section_index is not None)
+        return {symbol.name: symbol for symbol in ordered}
+
+    @cached_property
+    def _layout(self) -> dict[int, list[SymbolDef]]:
+        """For each section, the symbols that divide it, in order."""
+        return {
+            index: _dividers(self._section_by_index[index], group)
+            for index, group in _by_section(self.symbols).items()
+        }
+
+    def symbol(self, name: str) -> SymbolDef:
+        if found := self._symbol_by_name.get(name):
+            return found
+        similar = [key for key in self._symbol_by_name if key.startswith(f"{name}#")]
+        hint = f"; it names several local symbols: {similar}" if similar else ""
+        raise FormatError(f"no symbol {name!r} in {self.binary_id}{hint}")
+
+    def associated_sections(self, index: int) -> list[SectionView]:
+        """COMDAT sections tied to section `index`: unwind data, handlers, debug records."""
+        return [section for section in self.sections if section.associated_with == index]
+
+    def slice_symbol(self, name: str) -> SliceRecord:
+        """The bytes of one defined symbol with every relocation resolved.
+
+        A PC-relative reference that the assembler resolved itself, and so left without a
+        relocation, is given one if it leaves the symbol.
+        """
+        symbol = self.symbol(name)
+        if symbol.section_index is None:
+            raise FormatError(f"{name} is not defined in {self.binary_id}")
+        section = self._section_by_index[symbol.section_index]
+        if section.bss or not symbol.size:
+            raise FormatError(f"{name} in {section.name} has no bytes to slice")
+        start, end = symbol.offset, symbol.offset + symbol.size
+        code = section.read(start, symbol.size)
+        frame = (section.index, start, end, symbol.name)
+        recorded = [
+            dataclasses.replace(reloc, offset=reloc.offset - start)
+            for reloc in self._relocs_in(section.index, start, end)
+        ]
+        sites = [self._resolve(reloc, _Walk(*frame), 0) for reloc in recorded]
+        if section.executable:
+            adapter = get_adapter(self.arch)
+            taken = covered_bytes(adapter, sites)
+            at_offset = {reloc.offset: i for i, reloc in enumerate(recorded)}
+            wrap = 1 << (64 if "_64" in self.arch else 32)
+            for found in adapter.pcrel_fields(code, start, sites):
+                target = found.target - wrap if found.target >= wrap // 2 else found.target
+                i = at_offset.get(found.offset)
+                trailing = found.insn_end - found.offset - found.width
+                if i is not None and trailing and self.format_name == "elf":
+                    # ELF addends count back from the end of the instruction, past any immediate.
+                    longer = dataclasses.replace(recorded[i], addend=recorded[i].addend + trailing)
+                    sites[i] = self._resolve(longer, _Walk(*frame), 0)
+                inside = start <= target < end
+                if not inside and taken.isdisjoint(found.byte_range):
+                    sites.append(
+                        self._describe(
+                            found.offset, found.kind, section, target, None, _Walk(*frame), 0
+                        )
+                    )
+        return make_slice(
+            self.arch,
+            section,
+            code,
+            section.va + start,
+            symbol.name,
+            sites,
+            self.build_id,
+            self.binary_id,
+        )
+
+    def resolve_const_bytes(self, reloc: RelocSite) -> bytes | None:
+        """The bytes that a recorded relocation points at, or None if they are not constant.
+
+        Relocated fields inside them are zero.
+        """
+        return self._resolve(reloc, _Walk(-1, 0, 0, ""), 0).target_const_bytes
+
+    def _relocs_in(self, index: int, start: int, end: int) -> Sequence[RelocSite]:
+        relocs = self.relocs_by_section.get(index, ())
+        low = bisect.bisect_left(relocs, start, key=lambda reloc: reloc.offset)
+        high = bisect.bisect_left(relocs, end, key=lambda reloc: reloc.offset)
+        return relocs[low:high]
+
+    def _resolve(self, reloc: RelocSite, walk: _Walk, depth: int) -> RelocSite:
+        symbol = self._symbol_by_name[reloc.target_name]
+        if symbol.section_index is None:
+            return reloc
+        section = self._section_by_index[symbol.section_index]
+        address = symbol.offset + reloc.addend
+        named = None if symbol.storage_class == "section" else symbol
+        return self._describe(reloc.offset, reloc.kind, section, address, named, walk, depth)
+
+    def _describe(
+        self,
+        offset: int,
+        kind: str,
+        section: SectionView,
+        address: int,
+        symbol: SymbolDef | None,
+        walk: _Walk,
+        depth: int,
+    ) -> RelocSite:
+        """Describe the target at `address` in `section`, which `symbol` names if it is known."""
+        anchor = symbol.offset if symbol else address
+        if section.index == walk.section and walk.start <= anchor < walk.end:
+            return RelocSite(offset, kind, "self", walk.name, address - walk.start)
+        if symbol is None:
+            if not 0 <= address <= section.size:
+                return RelocSite(offset, kind, "outside", f"{address - walk.start:#x}")
+            symbol = self._covering(section.index, address)
+        low, high = self._extent(section, address, symbol)
+        name, addend = (symbol.name if symbol else section.name), address - low
+        if section.bss:
+            return RelocSite(offset, kind, "bss", name, addend if symbol else address)
+        if section.executable and not _is_anonymous(symbol):
+            return RelocSite(offset, kind, "function", name, addend)
+        target_kind = "code" if section.executable else "const" if section.readonly else "data"
+        is_local = symbol is None or symbol.storage_class != "external"
+        if not is_local and (depth or not section.readonly):
+            return RelocSite(offset, kind, target_kind, name, addend)
+        if (section.index, low) in walk.seen or depth >= _MAX_DEPTH:
+            return RelocSite(offset, kind, "unexpanded", name, addend)
+        walk.seen.add((section.index, low))
+        nested = tuple(
+            self._resolve(dataclasses.replace(inner, offset=inner.offset - low), walk, depth + 1)
+            for inner in self._relocs_in(section.index, low, high)
+        )
+        content = section.read(low, high - low)
+        if nested and has_adapter(self.arch):
+            content = get_adapter(self.arch).mask_relocs(content, nested)
+        encoded = base64.b64encode(content).decode("ascii")
+        return RelocSite(offset, kind, target_kind, name, addend, encoded, nested)
+
+    def _covering(self, index: int, address: int) -> SymbolDef | None:
+        symbols = self._layout.get(index, [])
+        before = bisect.bisect_right(symbols, address, key=lambda symbol: symbol.offset)
+        if not before:
+            return None
+        symbol = symbols[before - 1]
+        return symbol if address < symbol.offset + symbol.size else None
+
+    def _extent(
+        self, section: SectionView, address: int, symbol: SymbolDef | None
+    ) -> tuple[int, int]:
+        """Range of the object at `address`. Without a symbol to end it, a mergeable constant is
+        one entry; anything else runs to the next symbol, too long rather than too short."""
+        if symbol:
+            return symbol.offset, symbol.offset + symbol.size
+        width = section.entry_size
+        if section.is_strings and width:
+            end = address
+            while end < section.size and any(section.read(end, min(width, section.size - end))):
+                end += width
+            return address, min(end + width, section.size)
+        if width:
+            return address, min(address + width, section.size)
+        later = (s.offset for s in self._layout.get(section.index, []) if s.offset > address)
+        return address, next(later, section.size)

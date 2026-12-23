@@ -1,0 +1,81 @@
+"""Binary loaders. `load_object`, `load_archive` and `load_binary` recognise the format.
+
+Files are only ever read, and never from a clean-room repository.
+"""
+from __future__ import annotations
+
+import os
+import struct
+from typing import Callable, TypeVar
+
+from elftools.common.exceptions import ELFError
+from pefile import PEFormatError
+
+from core.cleanroom import assert_clean_room_path
+from formats.archive import MAGIC as ARCHIVE_MAGIC, THIN_MAGIC, archive_members
+from formats.base import (
+    BinaryImage as BinaryImage,
+    FormatError as FormatError,
+    SectionView as SectionView,
+    SymbolDef as SymbolDef,
+)
+from formats.elf import MAGIC as ELF_MAGIC, parse_elf_archive, parse_elf_image, parse_elf_object
+from formats.nintendo import is_dol, is_rel, is_rpx, parse_dol, parse_rel, parse_rpx
+from formats.object_unit import ObjectUnit as ObjectUnit
+from formats.pe_coff import parse_coff_object, parse_lib, parse_pe
+
+T = TypeVar("T")
+_NOT_YET = {b"XBEH": "Xbox .xbe", b"XEX2": "Xbox 360 .xex", b"Joy!": "Mac PEF"}
+
+
+def _parse(
+    path: str | os.PathLike[str], build_id: str, choose: Callable[[bytes], Callable[..., T]]
+) -> T:
+    source = assert_clean_room_path(path)
+    data = source.read_bytes()
+    try:
+        return choose(data)(data, source.name, build_id)
+    except FormatError as error:
+        raise FormatError(f"{source}: {error}") from error
+    except (struct.error, IndexError, KeyError, ELFError, PEFormatError) as error:
+        raise FormatError(f"{source}: damaged file: {error!r}") from error
+
+
+def _object_parser(data: bytes) -> Callable[..., ObjectUnit]:
+    if data.startswith((ARCHIVE_MAGIC, THIN_MAGIC)):
+        raise FormatError("an archive holds many objects; use load_archive")
+    return parse_elf_object if data.startswith(ELF_MAGIC) else parse_coff_object
+
+
+def _archive_parser(data: bytes) -> Callable[..., list[ObjectUnit]]:
+    is_elf = any(content.startswith(ELF_MAGIC) for _, content in archive_members(data))
+    return parse_elf_archive if is_elf else parse_lib
+
+
+def _binary_parser(data: bytes) -> Callable[..., BinaryImage]:
+    if name := _NOT_YET.get(data[:4]):
+        raise FormatError(f"{name} files are not supported yet")
+    if data.startswith(b"MZ"):
+        return parse_pe
+    if data.startswith(ELF_MAGIC):
+        return parse_rpx if is_rpx(data) else parse_elf_image
+    if is_dol(data):
+        return parse_dol
+    if is_rel(data):
+        return parse_rel
+    raise FormatError("not a program format that is recognised")
+
+
+def load_object(path: str | os.PathLike[str], build_id: str = "") -> ObjectUnit:
+    """One COFF or ELF object file."""
+    return _parse(path, build_id, _object_parser)
+
+
+def load_archive(path: str | os.PathLike[str], build_id: str = "") -> list[ObjectUnit]:
+    """Every object in a .lib or .a."""
+    return _parse(path, build_id, _archive_parser)
+
+
+def load_binary(path: str | os.PathLike[str], build_id: str = "") -> BinaryImage:
+    """One linked program or module: PE, ELF, .dol, .rel or .rpx."""
+    return _parse(path, build_id, _binary_parser)

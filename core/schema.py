@@ -141,17 +141,31 @@ def load_project(project_json: str | os.PathLike[str]) -> ProjectConfig:
 
 @dataclass(frozen=True)
 class RelocSite(Record):
+    """One relocated field. `target_relocs` are those inside the target's constant bytes, such as
+    the entries of a jump table, with offsets from the start of those bytes."""
+
     offset: int
     kind: str
     target_kind: str
     target_name: str
     addend: int = 0
     target_const_bytes_b64: str | None = None
+    target_relocs: tuple[RelocSite, ...] = ()
 
     def __post_init__(self) -> None:
         require(self.offset >= 0, "relocation offset is negative")
-        if self.target_const_bytes_b64 is not None:
-            decode_b64(self.target_const_bytes_b64, "target_const_bytes_b64")
+        content = self.target_const_bytes
+        for reloc in self.target_relocs:
+            require(
+                content is not None and reloc.offset < len(content),
+                f"nested relocation at {reloc.offset} is outside the constant bytes",
+            )
+
+    @property
+    def target_const_bytes(self) -> bytes | None:
+        if self.target_const_bytes_b64 is None:
+            return None
+        return decode_b64(self.target_const_bytes_b64, "target_const_bytes_b64")
 
 
 @dataclass(frozen=True)
