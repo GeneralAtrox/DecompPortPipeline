@@ -1,0 +1,10 @@
+{
+  "schema": "decompile-pipeline-config/1",
+  "worker_limits": {"compile": 8, "agent": 4, "ghidra": 2},
+  "ram_brake_pct": 85,
+  "short_tmp_root": "C:\\tmp",
+  "max_stalled_attempts": 2,
+  "output_token_cap": 40000,
+  "default_mode": "mode_a",
+  "max_file_lines": 400
+}

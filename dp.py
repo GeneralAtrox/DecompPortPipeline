@@ -1,0 +1,152 @@
+"""DecompilePipeline command line."""
+from __future__ import annotations
+
+import argparse
+import importlib.metadata
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Callable, Iterator
+
+from core.schema import load_config
+from core.stamp import DEFAULT_SHORT_ROOT, short_temp_dir
+
+REPO = Path(__file__).resolve().parent
+MIN_PYTHON = (3, 12)
+SKIPPED_DIRS = {".git", ".venv", ".work", "External", "__pycache__"}
+STUBS = {
+    "onboard": "recover symbols, types and compilers for a workspace",
+    "prepare": "cluster twins and write starters and dossiers",
+    "verify": "compare a compiled function with its target slice",
+    "permute": "search source variants for a near miss",
+    "wave": "run a matching wave",
+    "audit": "audit a workspace's verdicts and provenance",
+    "serve": "run the pipeline's local service",
+}
+EXIT_NOT_IMPLEMENTED = 3
+
+
+def python_files(root: Path = REPO) -> Iterator[Path]:
+    for folder, dirs, files in os.walk(root):
+        dirs[:] = sorted(set(dirs) - SKIPPED_DIRS)
+        yield from (Path(folder, name) for name in sorted(files) if name.endswith(".py"))
+
+
+def check_sizes(root: Path = REPO) -> tuple[bool, str]:
+    """Check every .py file against the line cap; returns (passed, report)."""
+    limit = load_config(REPO / "config.json").max_file_lines
+    counts = {
+        path.relative_to(root).as_posix(): len(path.read_bytes().splitlines())
+        for path in python_files(root)
+    }
+    if not counts:
+        return False, f"no .py files found under {root}"
+    over = [f"OVER {name}: {count} lines" for name, count in counts.items() if count > limit]
+    largest = max(counts, key=counts.__getitem__)
+    summary = (
+        f"{len(counts)} files, largest {largest} at {counts[largest]} lines, "
+        f"limit {limit}, {len(over)} over"
+    )
+    return not over, "\n".join([*over, summary])
+
+
+def read_requirements(path: Path = REPO / "requirements.txt") -> dict[str, str]:
+    """Exact pins as {normalised name: version}; anything other than `name==version` is an error."""
+    pins = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.partition("#")[0].strip()
+        if not line:
+            continue
+        match = re.fullmatch(r"([A-Za-z0-9._-]+)==([A-Za-z0-9.+!_-]+)", line)
+        if not match:
+            raise ValueError(f"{path.name}: {line!r} is not an exact `name==version` pin")
+        pins[normalise_package(match[1])] = match[2]
+    return pins
+
+
+def normalise_package(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _check_python() -> tuple[bool, str]:
+    needed = ".".join(map(str, MIN_PYTHON))
+    return sys.version_info >= MIN_PYTHON, f"{sys.version.split()[0]} (needs >= {needed})"
+
+
+def _check_config() -> tuple[bool, str]:
+    load_config(REPO / "config.json")
+    return True, "config.json is valid"
+
+
+def _check_short_temp() -> tuple[bool, str]:
+    configured = load_config(REPO / "config.json").short_tmp_root
+    root = configured if os.name == "nt" else DEFAULT_SHORT_ROOT
+    with short_temp_dir(f"doctor-{os.getpid()}", root) as folder:
+        probe = folder / "probe"
+        probe.write_bytes(b"ok")
+        return probe.read_bytes() == b"ok", f"{folder} is writable"
+
+
+def _check_requirements() -> tuple[bool, str]:
+    problems = []
+    pins = read_requirements()
+    for name, wanted in pins.items():
+        try:
+            found = importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            found = "nothing"
+        if found != wanted:
+            problems.append(f"{name}: need {wanted}, found {found}")
+    return not problems, "; ".join(problems) or f"{len(pins)} pinned, all installed"
+
+
+DOCTOR_CHECKS: dict[str, Callable[[], tuple[bool, str]]] = {
+    "python": _check_python,
+    "config": _check_config,
+    "short temp": _check_short_temp,
+    "requirements": _check_requirements,
+    "sizes": check_sizes,
+}
+
+
+def run_doctor() -> int:
+    failures = 0
+    for name, check in DOCTOR_CHECKS.items():
+        try:
+            passed, detail = check()
+        except (OSError, ValueError) as error:
+            passed, detail = False, str(error)
+        failures += not passed
+        print(f"{'ok  ' if passed else 'FAIL'} {name}: {detail}")
+    return 1 if failures else 0
+
+
+def run_sizes() -> int:
+    try:
+        passed, report = check_sizes()
+    except (OSError, ValueError) as error:
+        passed, report = False, str(error)
+    print(f"sizes {'ok' if passed else 'FAIL'}: {report}")
+    return 0 if passed else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="dp.py", description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("sizes", help="check the per-file line cap")
+    commands.add_parser("doctor", help="check this machine can run the pipeline")
+    for name, summary in STUBS.items():
+        commands.add_parser(name, help=f"{summary} (not implemented yet)")
+
+    args, extra = parser.parse_known_args(argv)
+    if args.command in STUBS:
+        print(f"dp.py {args.command}: not implemented yet; see PHASE_GATES.md", file=sys.stderr)
+        return EXIT_NOT_IMPLEMENTED
+    if extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    return run_sizes() if args.command == "sizes" else run_doctor()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
