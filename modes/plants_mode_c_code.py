@@ -64,6 +64,18 @@ _NEVER = "    default: __assume(0);\n"
 _WIDE, _MASKED = _tested(64, "a & 63"), _tested(16, "a & 15")
 _ASSUMED = _tested(8, "a", otherwise=_NEVER)
 _SAME = _tested(8, "a", test="a < 3", first=3, otherwise=_NEVER)
+_DECLARED = "long _InterlockedCompareExchange(volatile long *, long, long);\n"
+
+
+def _between(what: str, missing: Sequence[int] = ()) -> str:
+    """`_SAME` with something between the compare and the switch that sets the flags anew."""
+    text = _tested(8, "a", missing, test="a < 3", first=3, otherwise=_NEVER)
+    text = text.replace("unsigned b)", "unsigned b, volatile long *p)")
+    return _DECLARED + text.replace("return 1000;\n", f"return 1000;\n    {what}\n")
+
+
+_TESTS_MEMORY = "if (*(unsigned char *)p & (unsigned char)b) return 2000;"
+_EXCHANGES = "long o; do { o = *p; } while (_InterlockedCompareExchange(p, o + 1, o) != o);"
 # Its last call is a jump, where the compiler knows how to make one of it.
 _THROUGH_POINTER = "typedef int (*Fn)(int);\nint work(Fn *a, int b)\n{\n    return b > 100 ? a[1](b) : b + 2;\n}\n"
 _LOCALS = """int helper(int *p, int n);
@@ -189,6 +201,12 @@ _X64_UNBOUNDED = {
         _SAME, (Parameter("int", low=0, high=5), _FEW),
         _tested(8, "a", range(6, 11), test="a < 3", first=3, otherwise=_NEVER),
     ),
+} | {
+    f"switch with one of its eight cases, behind a compare and {name}": _Case(
+        _between(what), (Parameter("int", low=0, high=3), _FEW, Parameter("buffer", size=8)),
+        _between(what, range(4, 11)),
+    )
+    for name, what in (("`test [mem], reg`", _TESTS_MEMORY), ("`lock cmpxchg`", _EXCHANGES))
 }  # fmt: skip
 CONTROLS = {
     "switch of twelve cases": _Case(SWITCH, _INDEX, SWITCH, _is_whole),

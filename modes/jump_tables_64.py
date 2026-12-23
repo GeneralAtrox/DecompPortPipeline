@@ -35,6 +35,13 @@ _JUMPS = frozenset({"jmp", "notrack jmp", "bnd jmp", "br", "braa", "brab", "braa
 _ENDS = frozenset({"int3", "ud2", "hlt", "udf", "brk"})
 _FLAGS = frozenset({"rflags", "eflags", "nzcv"})
 _TESTS = frozenset({"cmp", "cmn", "tst", "ccmp", "ccmn", "test"})
+# All of x86's that are trusted to leave the flags alone. Capstone's lists leave out that `cmpxchg`,
+# `xadd` and some forms of `test` write them, so any other instruction, or prefix, ends a compare.
+_CONDITIONS = ("a", "ae", "b", "be", "e", "ne", "g", "ge", "l", "le", "o", "no", "p", "np", "s", "ns")
+_KEEPS_FLAGS = frozenset({
+    "mov", "movabs", "movzx", "movsx", "movsxd", "lea", "push", "pop", "xchg", "nop", "fnop", "endbr64",
+    "cbw", "cwde", "cdqe", "cwd", "cdq", "cqo", *(f"{does}{when}" for does in ("set", "cmov") for when in _CONDITIONS),
+})  # fmt: skip
 _WRITE_RAX = ("cmpxchg", "xlatb")
 _SYSTEM_CALLS = frozenset({"syscall", "sysenter", "int", "svc", "hvc", "smc"})
 # These leave the upper half of a register alone at times, although they name its lower one.
@@ -184,7 +191,8 @@ class _Machine:
                 state.spans[register, 8] = whole(width)
             if value:
                 state.values[register] = value
-        if _FLAGS & written:
+        is_trusted = name in _KEEPS_FLAGS and not row.group(capstone.CS_GRP_PRIVILEGE)  # as `mov cr0` is
+        if _FLAGS & written or hasattr(row, "rex") and not is_trusted:
             state.compared.clear()
         if compared and (name == "cmp" or compared[0] not in written):
             state.compare(0, *compared)
