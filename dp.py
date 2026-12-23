@@ -12,13 +12,12 @@ from typing import Callable, Iterator
 
 from core.config import load_config
 from core.stamp import short_temp_dir
+from core.wave_cli import add_permute_command, add_wave_command, run_permute, run_wave
 
 REPO = Path(__file__).resolve().parent
 MIN_PYTHON = (3, 12)
 SKIPPED_DIRS = {".git", ".venv", ".work", "External", "__pycache__"}
 STUBS = {
-    "permute": "search source variants for a near miss",
-    "wave": "run a matching wave",
     "audit": "audit a workspace's verdicts and provenance",
     "serve": "run the pipeline's local service",
 }
@@ -294,6 +293,8 @@ def main(argv: list[str] | None = None) -> int:
     verify = add_verify_command(commands)
     onboard = add_onboard_command(commands)
     prepare = add_prepare_command(commands)
+    permute = add_permute_command(commands)
+    wave = add_wave_command(commands)
     for name, summary in STUBS.items():
         commands.add_parser(name, help=f"{summary} (not implemented yet)")
 
@@ -307,6 +308,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_onboard(args, onboard)
     if args.command == "prepare":
         return run_prepare(args, prepare)
+    if args.command == "permute":
+        return run_permute(args, permute)
+    if args.command == "wave":
+        return run_wave(args, wave)
     if args.command == "verify":
         if args.plant:
             return run_plants(args.json)

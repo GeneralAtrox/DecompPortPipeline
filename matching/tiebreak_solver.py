@@ -1,0 +1,199 @@
+"""Tie-breaks that MSVC 6 decides by the numbers of symbols, solved for all builds at once.
+
+`c2.dll` orders some registers and stores by the number that the front end gave a symbol, modulo 64.
+Every declaration before that symbol moves it by one, so a function matches while the number of
+declarations is within certain windows, which repeat every 64. The headers of each build of a game
+hold another number of declarations, and one change of a shared header moves all of them alike:
+
+    k is a solution  <=>  (base_offset[b] + k) % 64 is in valid_residues[b], for every build b
+
+A solution is a prediction. `solve_builds` compiles it alone in every build before it is reported,
+because some of the compiler's tie-breaks do not repeat after 64 (bw1-decomp has examples).
+
+Padding stands in for declarations that the original headers had and these lack. Where it is known
+which ones they are, add those instead.
+"""
+from __future__ import annotations
+
+import itertools
+import re
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
+
+from core.schema import ChangeEvidence, HeaderChangeRequest
+from matching.cxx_source import SourceError
+from matching.multi_ver import CompileError
+from matching.symbol_names import find_function
+from matching.variant_compile import Backend, MatchGoal, judge_alone
+
+CYCLE = 64
+PAD_NAME = "_dp_tiebreak_pad_"
+_PROBES_PER_RUN = 32
+
+
+@dataclass(frozen=True)
+class PaddingSite:
+    """Where a request for padding goes: before the class `target_type`, which must come before the
+    symbol whose number matters. Padding after that symbol changes nothing."""
+
+    unit: str
+    function: str
+    target_type: str
+    evidence: tuple[ChangeEvidence, ...]
+
+
+@dataclass(frozen=True)
+class WindowSolution:
+    """`padding` is the smallest solution and `window` holds all of them below 64. Without one,
+    `conflicts` names a smallest set of builds that rule each other out."""
+
+    solvable: bool
+    padding: int | None
+    window: tuple[int, ...]
+    declarations: tuple[str, ...] = ()
+    request: HeaderChangeRequest | None = None
+    conflicts: tuple[str, ...] = ()
+    reason: str = ""
+    confirmed: bool = False
+
+
+def padding_declarations(count: int, known_text: str = "") -> tuple[str, ...]:
+    """`count` forward declarations of new names. One that is known already would count nothing."""
+    taken = {int(number) for number in re.findall(rf"\b{PAD_NAME}(\d+)\b", known_text)}
+    numbers = itertools.islice((n for n in itertools.count() if n not in taken), count)
+    return tuple(f"struct {PAD_NAME}{number};" for number in numbers)
+
+
+def _check(base_offset: Mapping[str, int], valid: Mapping[str, Collection[int]]) -> None:
+    if not base_offset or set(base_offset) != set(valid):
+        raise ValueError("every build needs a base offset and its valid residues")
+    for build, base in base_offset.items():
+        if type(base) is not int or base < 0:
+            raise ValueError(f"{build}: the base offset must be a number of declarations")
+        if any(type(r) is not int or not 0 <= r < CYCLE for r in valid[build]):
+            raise ValueError(f"{build}: a residue is a whole number from 0 to {CYCLE - 1}")
+
+
+def solve_decl_window(
+    base_offset: Mapping[str, int], valid_residues: Mapping[str, Collection[int]], *,
+    site: PaddingSite | None = None, known_text: str = "", refuted: Collection[int] = (),
+) -> WindowSolution:  # fmt: skip
+    """The least number of declarations that is right for every build, or the proof that none is.
+
+    With a `site` the solution comes with a `HeaderChangeRequest` ready for the queue. `refuted`
+    are numbers that a compile has shown to be wrong.
+    """
+    _check(base_offset, valid_residues)
+    paddings = {
+        build: frozenset((residue - base) % CYCLE for residue in valid_residues[build])
+        for build, base in base_offset.items()
+    }
+    window = tuple(sorted(frozenset.intersection(*paddings.values()) - set(refuted)))
+    if not window:
+        return _infeasible(paddings, refuted)
+    padding = window[0]
+    lines = padding_declarations(padding, known_text)
+    request = _request(site, padding, lines) if site and padding else None
+    return WindowSolution(True, padding, window, lines, request)
+
+
+def _infeasible(paddings: Mapping[str, frozenset[int]], refuted: Collection[int]) -> WindowSolution:
+    for size in range(1, len(paddings) + 1):
+        for builds in itertools.combinations(paddings, size):
+            if not frozenset.intersection(*(paddings[build] for build in builds)):
+                shown = "; ".join(f"{b} needs {_ranges(paddings[b])}" for b in builds)
+                text = f"no number of declarations suits {' and '.join(builds)}: {shown}"
+                return WindowSolution(False, None, (), conflicts=builds, reason=text)
+    text = f"compiling refuted every number that the windows allow: {_ranges(refuted)}"
+    return WindowSolution(False, None, (), conflicts=tuple(paddings), reason=text)
+
+
+def _ranges(numbers: Collection[int]) -> str:
+    """`3-17, 60` for the numbers 3 to 17 and 60."""
+    parts = []
+    for _, group in itertools.groupby(enumerate(sorted(numbers)), lambda item: item[1] - item[0]):
+        run = [number for _, number in group]
+        parts.append(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}")
+    return ", ".join(parts) or "nothing"
+
+
+def _request(site: PaddingSite, padding: int, lines: Sequence[str]) -> HeaderChangeRequest:
+    return HeaderChangeRequest(
+        request_id=f"hcr_window_{re.sub(r'[^A-Za-z0-9]+', '_', site.unit)}_{padding}",
+        unit=site.unit, function=site.function, kind="decl_count_window",
+        target_type=site.target_type, proposed_c_decl=" ".join(lines), evidence=site.evidence,
+    )  # fmt: skip
+
+
+# --- with a compiler --------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BuildProbe:
+    """One build: its compiler, its target, its own source text with its headers in it, and how
+    many declarations those have before the sensitive symbol more than some common start."""
+
+    build_id: str
+    base_offset: int
+    backend: Backend
+    goal: MatchGoal
+    source: str
+
+
+def with_padding(source: str, count: int, symbol: str, target_type: str | None = None) -> str:
+    """The source with `count` more declarations: before the class `target_type`, or at the top."""
+    text = " ".join(padding_declarations(count, source))
+    if target_type is None:
+        return f"{text}\n{source}" if text else source
+    fn = find_function(source, symbol)
+    place = fn.class_body(target_type)
+    if place is None:
+        raise SourceError(f"the source does not define {target_type}")
+    at = place[0]
+    while at and fn.word(at - 1) not in (";", "}"):
+        at -= 1
+    start = fn.toks[at].start
+    return f"{source[:start]}{text}\n{source[start:]}" if text else source
+
+
+def probe_residues(probe: BuildProbe, target_type: str | None = None) -> frozenset[int]:
+    """Which residues match, found by compiling with 0 to 63 more declarations. Each is a file of
+    its own, because functions in one file would move each other's numbers."""
+    sources = [
+        with_padding(probe.source, count, probe.goal.symbol, target_type) for count in range(CYCLE)
+    ]
+    found = set()
+    for start in range(0, CYCLE, _PROBES_PER_RUN):
+        units = probe.backend.compile_each(sources[start : start + _PROBES_PER_RUN])
+        for count, unit in enumerate(units, start):
+            if isinstance(unit, CompileError):
+                raise CompileError(f"{probe.build_id} with {count} declarations: {unit}")
+            if probe.goal.verify(unit).verified:
+                found.add((probe.base_offset + count) % CYCLE)
+    return frozenset(found)
+
+
+def solve_builds(
+    probes: Sequence[BuildProbe], site: PaddingSite | None = None, target_type: str | None = None
+) -> WindowSolution:
+    """Probe every build, solve, and compile the solution alone in each build. What a compile
+    refutes is struck out, so nothing is returned as solvable that was not seen to match."""
+    if len({probe.build_id for probe in probes}) != len(probes):
+        raise ValueError("two probes have the same build id")
+    offsets = {probe.build_id: probe.base_offset for probe in probes}
+    valid = {probe.build_id: probe_residues(probe, target_type) for probe in probes}
+    known, refuted = "\n".join(probe.source for probe in probes), set()
+    while True:
+        found = solve_decl_window(offsets, valid, site=site, known_text=known, refuted=refuted)
+        if not found.solvable:
+            return found
+        results = [
+            judge_alone(
+                probe.backend, probe.goal,
+                with_padding(probe.source, found.padding, probe.goal.symbol, target_type),
+            )
+            for probe in probes
+        ]  # fmt: skip
+        if all(result.verified for result in results):
+            return replace(found, confirmed=True)
+        refuted.add(found.padding)

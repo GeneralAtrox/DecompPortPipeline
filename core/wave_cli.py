@@ -1,0 +1,231 @@
+"""`dp.py permute` and `dp.py wave`. What they run is imported where it is used, so that `doctor`
+can report a missing package.
+
+Exit codes: 0 passed, or a wave ran to its end; 1 a gate failed or a worker tampered; 2 the input or
+a compiler is missing; 4 the host was too busy or short of RAM to say.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from dataclasses import asdict
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+MIN_SPEEDUP = 6.0
+MIN_FIXTURES = 12
+MAX_FIXTURE_S = 45.0
+_BAD_INPUT, _NO_VERDICT = 2, 4
+
+
+def add_permute_command(commands: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    parser = commands.add_parser("permute", help="search source variants for a near miss")
+    what = parser.add_mutually_exclusive_group()
+    what.add_argument("--plant", action="store_true", help="check that known faults are refused")
+    what.add_argument("--bench", action="store_true", help="time batches against single compiles")
+    what.add_argument("--fixtures", action="store_true", help="close the near misses with no model")
+    parser.add_argument(
+        "--batch", type=int, action="append", choices=range(4, 17), metavar="N",
+        help="variants in one compiler run, 4 to 16; may be repeated",
+    )  # fmt: skip
+    parser.add_argument("--variants", type=int, default=160, help="how many to time")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    return parser
+
+
+def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    parser = commands.add_parser("wave", help="run a matching wave")
+    parser.add_argument("--project", help="the workspace's project.json")
+    parser.add_argument("--unit", help="only the functions of this unit or file")
+    parser.add_argument("--wave", help="compile against this frozen wave of headers")
+    parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    return parser
+
+
+def run_permute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if not (args.plant or args.bench or args.fixtures):
+        parser.error("give --plant, --bench or --fixtures")
+    try:
+        _require_msvc()
+        if args.plant:
+            return _show_plants("permute", _matching_plants(), args.json)
+        if args.bench:
+            return _bench(args.batch or [8], args.variants, args.json)
+        return _fixtures(args.json)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"permute: {error}", file=sys.stderr)
+        return _BAD_INPUT
+
+
+def run_wave(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if not (args.plant or args.project):
+        parser.error("give --project, or --plant")
+    try:
+        if args.plant:
+            _require_msvc()
+            return _show_plants("wave", [*_sandbox_plants(), *_matching_plants()], args.json)
+        return _wave(args.project, args.unit, args.wave, args.json)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"wave: {error}", file=sys.stderr)
+        return _BAD_INPUT
+
+
+def _require_msvc() -> None:
+    from matching.doctor_fixtures import BW1, has_msvc
+
+    if not has_msvc():
+        raise ValueError(f"MSVC 6.4 and 6.5 are not under {BW1 / 'build/compilers/MSVC'}")
+
+
+# --- planted faults ---------------------------------------------------------------------------
+
+
+def _row(group: str, planted: int, survived: list, controls: int, refused: list) -> dict:
+    return {
+        "group": group, "planted": planted, "rejected": planted - len(survived),
+        "survived": list(survived), "controls": controls, "refused_controls": list(refused),
+    }  # fmt: skip
+
+
+def _matching_plants() -> list[dict]:
+    from matching.phase4_plants import run_phase4_matching_plants
+
+    return [
+        _row(name, one.planted, one.survived, one.controls, one.refused_controls)
+        for name, one in run_phase4_matching_plants().items()
+    ]
+
+
+def _sandbox_plants() -> list[dict]:
+    from core.sandbox_plants import run_sandbox_plants
+
+    found = run_sandbox_plants()
+    return [
+        _row(
+            "sandbox", found["planted"], found["survived"], found["correct_answers"],
+            found["correct_answers_refused"],
+        )
+    ]  # fmt: skip
+
+
+def _show_plants(command: str, rows: list[dict], as_json: bool) -> int:
+    survived = [f"{row['group']}: {name}" for row in rows for name in row["survived"]]
+    refused = [f"{row['group']}: {name}" for row in rows for name in row["refused_controls"]]
+    planted = sum(row["planted"] for row in rows)
+    passed = bool(planted) and not survived and not refused
+    if as_json:
+        print(json.dumps({"passed": passed, "planted": planted, "groups": rows}, indent=2))
+        return 0 if passed else 1
+    print(f"{'group':<12}{'planted':>8}{'rejected':>9}{'survived':>9}{'controls':>9}{'refused':>8}")
+    for row in rows:
+        print(
+            f"{row['group']:<12}{row['planted']:>8}{row['rejected']:>9}"
+            f"{len(row['survived']):>9}{row['controls']:>9}{len(row['refused_controls']):>8}"
+        )
+    for name in survived:
+        print(f"SURVIVED {name}")
+    for name in refused:
+        print(f"REFUSED valid control: {name}")
+    print(
+        f"{command} --plant {'ok' if passed else 'FAIL'}: {planted - len(survived)} of {planted} "
+        f"faults rejected, {len(refused)} valid controls refused"
+    )
+    return 0 if passed else 1
+
+
+# --- speed and fixtures -----------------------------------------------------------------------
+
+
+def _bench(batches: list[int], variants: int, as_json: bool) -> int:
+    import psutil
+
+    from matching.bench_5ver import SATURATED_PCT
+    from matching.doctor_fixtures import SPEED_CASES, measure
+
+    if variants < 16:
+        raise ValueError("--variants must be 16 or more")
+    load = psutil.cpu_percent(interval=2.0)
+    rows = []
+    for batch in batches:
+        for size in SPEED_CASES:
+            speed = measure(size, batch, variants)
+            rows.append({"function": size, **asdict(speed), "speedup": speed.speedup})
+    is_same = all(row["parity"] == row["variants"] for row in rows)
+    is_fast = all(row["speedup"] >= MIN_SPEEDUP for row in rows)
+    passed = False if not is_same else True if is_fast else None if load > SATURATED_PCT else False
+    if as_json:
+        print(json.dumps({"passed": passed, "host_cpu_pct": load, "rows": rows}, indent=2))
+    else:
+        for row in rows:
+            print(
+                f"{row['function']:6} --batch {row['batch_size']:2}: {row['batch_per_s']:6.0f}/s "
+                f"against {row['single_per_s']:4.0f}/s alone, {row['speedup']:4.1f}x; the same "
+                f"verdict for {row['parity']} of {row['variants']}, {row['matches']} match"
+            )
+        word = {True: "PASS", False: "FAIL", None: "NO VERDICT: the host is too busy"}[passed]
+        print(f"permute --bench {word} (>= {MIN_SPEEDUP:g}x and full parity; CPU {load:.0f}%)")
+    return _NO_VERDICT if passed is None else 0 if passed else 1
+
+
+def _fixtures(as_json: bool) -> int:
+    from matching.doctor_fixtures import NEAR_MISSES, close, close_window, table
+
+    window, _ = close_window()
+    results = [*map(close, NEAR_MISSES), window]
+    wrong = [
+        one.name
+        for one in results
+        if not one.verified or one.start_verified or one.llm_tokens or one.seconds >= MAX_FIXTURE_S
+    ]
+    passed = len(results) >= MIN_FIXTURES and not wrong
+    if as_json:
+        rows = [asdict(one) for one in results]
+        print(json.dumps({"passed": passed, "failed": wrong, "fixtures": rows}, indent=2))
+    else:
+        print(table(results))
+        print(
+            f"permute --fixtures {'ok' if passed else 'FAIL'}: "
+            f"{len(results) - len(wrong)} of {len(results)} closed with 0 tokens"
+        )
+    return 0 if passed else 1
+
+
+# --- a wave -----------------------------------------------------------------------------------
+
+
+def _wave(project: str, unit: str | None, wave_id: str | None, as_json: bool) -> int:
+    from core.config import load_config
+    from core.orch import Orchestrator
+    from core.orch_types import OrchSettings
+    from core.wave_project import load_wave, wave_hooks
+
+    config = load_config(REPO / "config.json")
+    root, specs, warnings = load_wave(project, unit, wave_id)
+    hooks = wave_hooks(specs, temp_root=config.short_tmp_root)
+    orchestrator = Orchestrator(hooks, root, OrchSettings.from_config(config))
+    report = orchestrator.run_wave([spec.task for spec in specs.values()])
+    entries = {name: report.entries[name].to_json() for name in report.order if name in report.entries}
+    matched = sum(e.outcome.startswith("MATCHED") for e in report.entries.values())
+    tampered = any(e.outcome == "TAMPER" for e in report.entries.values())
+    if as_json:
+        print(json.dumps({
+            "functions": entries, "order": report.order, "stopped": report.stopped,
+            "matched": matched, "warnings": warnings,
+        }, indent=2))  # fmt: skip
+    else:
+        for name, entry in report.entries.items():
+            print(
+                f"{entry.outcome:14} {entry.match_ratio:7.2%} {entry.output_tokens:6} tokens  "
+                f"{name}{f'  ({entry.reason})' if entry.reason else ''}"
+            )
+        for warning in warnings:
+            print(f"warning: {warning}")
+        print(
+            f"wave: {matched} of {len(report.order)} matched"
+            + (f"; stopped by {report.stopped}" if report.stopped else "")
+        )
+    if tampered:
+        return 1
+    return _NO_VERDICT if report.stopped else 0
