@@ -22,6 +22,7 @@ from formats import FormatError, ObjectUnit, load_binary, load_object
 from matching.bench_headers import bw1_frozen_job, bw1_snapshot
 from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileError, CompileJob, run_compiler
+from projects import dtk_files
 from projects.bw1_layout import (
     WINDOWS_BUILDS,
     SourceTrees,
@@ -121,13 +122,18 @@ class UnitCompiler:
         flags = [flag for job in self.jobs.values() for flag in job.flags]
         return sum(flag.startswith(("/Yc", "/YX")) for flag in flags) * self.rounds
 
-    def _compile(self, build: str, unit: str, source: bytes) -> CompiledUnit:
+    def job_of(self, build: str, unit: str) -> CompileJob:
+        """The compile of one unit, which any temp folder can run. The compiler is told the path
+        that the original developers had, and `CL6_MAP` leads it from there to the source."""
         job, name = self.jobs[build], Path(unit).name
         original = rf"{self._trees[build].game}\{name}"
+        env = {**job.env, "CL6_MAP": f"{{src}}={original}|{job.env['CL6_MAP']}"}
+        flags = tuple(flag.replace("{src}", original) for flag in job.flags)
+        return replace(job, env=env, flags=flags, source_name=name)
+
+    def _compile(self, build: str, unit: str, source: bytes) -> CompiledUnit:
+        job = self.job_of(build, unit)
         with short_temp_dir(f"{build}:{unit}:{self.snapshot_folder}", self._temp_root) as folder:
-            env = {**job.env, "CL6_MAP": rf"{folder / name}={original}|{job.env['CL6_MAP']}"}
-            flags = tuple(flag.replace("{src}", original) for flag in job.flags)
-            job = replace(job, env=env, flags=flags, source_name=name)
             started = time.perf_counter()
             try:
                 path = run_compiler(job, source, folder)
@@ -180,6 +186,9 @@ def retail_builds(root: Path, binaries: Mapping[str, Path]) -> dict[str, RetailB
     def load(build: str) -> RetailBuild:
         symbols = read_symbols(root, build)
         names = {name: symbol.va for name, symbol in symbols.items()}
+        # Every address of a name that symbols.txt has more than once, where that can be read.
+        if vas_of := getattr(dtk_files, "symbol_vas_of", None):
+            names |= vas_of(root / "config" / build / "symbols.txt")
         image = load_binary(binaries[build], build)
         # The protector of Creature Isle left its constants writable. By name they are not.
         constants = {s.name: (s.va, len(s.data)) for s in image.sections if s.name == ".rdata"}

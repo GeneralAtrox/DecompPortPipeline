@@ -4,13 +4,26 @@ from __future__ import annotations
 
 import pytest
 
-from core.escape_plants import _codewarriors
-from core.inline_plants import CONTROLS, GC, HELPERS, MSVC, inline_plants
+from core.escape_plants import MAPPED_CONTROL, MAPPED_FAULTS, _codewarriors, mapped_refusal
+from core.inline_plants import (
+    CONTROLS,
+    GC,
+    HELPERS,
+    MSVC,
+    UNIT_CONTROLS,
+    UNIT_FAULTS,
+    inline_plants,
+    unit_refusal,
+)
+from core.stamp import short_temp_dir
+from core.worker_expansion import expansion_refusal
 from core.worker_policy import STRICT, SourcePolicy
 from matching import rewrites_data, rewrites_flow
 from matching.cxx_types import TypedFunction
 from matching.doctor_fixtures import PPC, X86, goal_of, has_msvc, msvc
 from matching.permuter import permute_near_miss
+from projects.bw1_compile import UnitCompiler, freeze_headers
+from projects.bw1_layout import BW1_ROOT, WINDOWS_BUILDS
 from symbols.plant_report import judge_plants
 
 needs_compilers = pytest.mark.skipif(
@@ -81,6 +94,74 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
         assert {f"{compiler}: {what}" for what in HELPERS} <= faults.keys()
         wanted = {f"{compiler}: {what}" for what, one in CONTROLS.items() if compiler in one.compilers}
         assert wanted <= controls.keys()
+
+
+# --- whole units ------------------------------------------------------------------------------
+
+
+@needs_compilers
+@pytest.mark.plant
+def test_plant_cl6_map_virtual_source_under_include_dir(work):
+    refused = {what: mapped_refusal(work, source) for what, source in MAPPED_FAULTS.items()}
+    assert all(refused.values()), refused
+    assert "inline assembler: __asm" in refused["assembler from a macro"]
+    assert "another function, inlined or not: turn" in refused["a `static inline` helper"]
+    assert "no folder of headers" in refused["a file of a folder that nobody hashed"]
+    assert mapped_refusal(work, MAPPED_CONTROL) is None
+
+
+@needs_compilers
+@pytest.mark.plant
+@pytest.mark.parametrize("compiler", (MSVC, GC))
+def test_plant_full_tu_worker_adds_static_inline_helper(compiler):
+    why = unit_refusal(compiler, UNIT_FAULTS["a new `static inline` helper"][0])
+    assert why == "the source also defines another function, inlined or not: clamp01"
+
+
+@needs_compilers
+@pytest.mark.plant
+@pytest.mark.parametrize("compiler", (MSVC, GC))
+@pytest.mark.parametrize("what", ("an edited sibling", "a sibling that a macro changes"))
+def test_plant_full_tu_worker_mutates_sibling_function(what, compiler):
+    why = unit_refusal(compiler, UNIT_FAULTS[what][0])
+    assert "another function, not as it was before: " in why and "second" in why
+
+
+@needs_compilers
+@pytest.mark.parametrize("compiler", (MSVC, GC))
+@pytest.mark.parametrize("what", UNIT_CONTROLS)
+def test_a_unit_with_one_function_filled_in_is_accepted(what, compiler):
+    assert unit_refusal(compiler, UNIT_CONTROLS[what]) is None
+
+
+def test_a_real_unit_with_one_function_filled_in_is_accepted(work):
+    source = BW1_ROOT / "src/Black/Animal.cpp"
+    if not source.is_file():
+        pytest.skip(f"{source} is not on this machine")
+    symbol, head = "?StandardAction@Animal@@UAEHXZ", b"bool32_t Animal::StandardAction()\n{\n"
+    whole = source.read_bytes().replace(b"\r\n", b"\n")
+    before, _, rest = whole.partition(head)
+    _, _, after = rest.partition(b"\n}\n")
+    stub = before + head + b"\treturn true;\n}\n" + after
+    sibling = whole.replace(b"\t\tTiredness = 0;\n", b"\t\tTiredness = 1;\n", 1)
+    helped = before + b"static inline float clamp01(float x) { return x < 0 ? 0 : x; }\n" + head + rest
+    assert len({whole, stub, sibling, helped}) == 4
+    with UnitCompiler(BW1_ROOT, freeze_headers(work, BW1_ROOT, "tu-audit")) as compiler:
+        assert compiler.job_of("BW1W120", "Black/Animal.cpp") == compiler.job_of("BW1W120", "Black/Animal.cpp")
+        old = compiler.compile("Black/Animal.cpp", stub).builds
+
+        def refusal(build: str, text: bytes) -> str | None:
+            made = compiler.compile("Black/Animal.cpp", text).builds[build]
+            assert "{src}=" in made.job.env["CL6_MAP"] and made.unit is not None, made.error
+            with short_temp_dir(f"tu audit {build} {len(text)}") as folder:
+                return expansion_refusal(
+                    made.job, text, folder, unit=made.unit, symbol=symbol,
+                    baseline_source=stub, baseline_unit=old[build].unit,
+                )  # fmt: skip
+
+        assert {build: refusal(build, whole) for build in WINDOWS_BUILDS} == dict.fromkeys(WINDOWS_BUILDS)
+        assert "not as it was before: ?Sleeps@Animal@@" in refusal("BW1W120", sibling)
+        assert "another function, inlined or not: clamp01" in refusal("BW1W120", helped)
 
 
 def test_the_policy_for_helpers_has_its_own_stamp():

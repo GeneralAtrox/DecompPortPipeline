@@ -9,18 +9,21 @@ source of which the compiler can't tell what it becomes.
 """
 from __future__ import annotations
 
+import ntpath
 import os
 import re
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 
-from core.header_escape import include_folders
+from core.header_escape import include_folders, shown_folders
 from core.header_opened import marked_path, preprocessed
+from core.object_audit import extra_definition
 from core.source_definitions import own_definition
 from core.windows_names import names_stream, usual_path
 from core.worker_policy import STRICT, SourcePolicy, expanded_refusal
 from formats import ObjectUnit
-from matching.multi_ver import CompileError, CompilerUnavailable
+from matching.multi_ver import CompileError, CompilerUnavailable, compiler_environment
 
 _CL_MARK = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"[^\r\n]*', re.MULTILINE)
 _MWCC_MARK = re.compile(
@@ -39,31 +42,52 @@ class _Places:
 
     def __init__(self, job, folder: Path, headers: Sequence[Path]) -> None:
         self.base = job.working_dir or folder
-        self.source = self._real(str(folder / job.source_name))
+        self.shown = shown_folders(compiler_environment(job, folder))
+        self.source = self._place(str(folder / job.source_name))
         copied = [*(text.name for text in job.sealed_files), *(p.name for p in job.support_files)]
-        self.copied = {self._real(str(folder / name)) for name in copied}
-        self.temp = self._real(str(folder))
+        self.copied = {self._place(str(folder / name)) for name in copied}
+        self.temp = self._place(str(folder))
         named = [text.replace("{tmp}", str(folder)) for text in include_folders(job.flags)]
-        self.roots = [Path(self._real(text)) for text in (*named, *map(str, headers))]
+        self.roots = [Path(place) for text in named for place in self._places(text)]
+        self.roots += [Path(self._place(str(path))) for path in headers]
 
-    def _real(self, text: str) -> str:
-        return os.path.realpath(usual_path(os.path.join(self.base, text))).casefold()
+    def _place(self, text: str) -> str:
+        return os.path.realpath(usual_path(text)).casefold()
+
+    def _unmap(self, path: str) -> str:
+        """What the compiler opens for a path: of the entries of `CL6_MAP` that fit, the first."""
+        for shown, real in self.shown:
+            if re.match(rf"{re.escape(shown)}(?=\\|$)", path, re.IGNORECASE):
+                return os.path.join(self.base, real) + path[len(shown) :]
+        return path
+
+    def _places(self, text: str) -> list[str]:
+        """The files that a path of the compiler may stand for. A `..` may be resolved before
+        `CL6_MAP` is asked or after that, and so may the other names that Windows has for a file."""
+        path = os.path.join(self.base, text)
+        if not self.shown:
+            return [self._place(path)]
+        path = path.replace("/", "\\")
+        readings = (path, ntpath.normpath(path), usual_path(path))
+        return list(dict.fromkeys(self._place(self._unmap(one)) for one in readings))
 
     def is_header(self, text: str) -> bool:
         """False for the source itself, and for a name that is that of no file, as a `#line` of a
         header may give one."""
-        place = self._real(text)
-        if place == self.source:
+        places = self._places(text)
+        if self.source in places:
             return False
-        if not names_stream(text):
-            if place in self.copied:
-                return True
-            is_beside = os.path.dirname(place) == self.temp
-            if not is_beside and any(Path(place).is_relative_to(root) for root in self.roots):
-                return True
-        if os.path.exists(place):
+        if not names_stream(text) and all(map(self._is_vouched, places)):
+            return True
+        if any(map(os.path.exists, places)):
             raise UnsealedRead(f"it reads {text}, which is in no folder of headers that is hashed")
         return False
+
+    def _is_vouched(self, place: str) -> bool:
+        if place in self.copied:
+            return True
+        is_beside = os.path.dirname(place) == self.temp
+        return not is_beside and any(Path(place).is_relative_to(root) for root in self.roots)
 
 
 def _parts_of_cl(written: bytes, places: _Places) -> Iterator[tuple[bool, bytes]]:
@@ -96,42 +120,79 @@ def _check_reads(listed: bytes, places: _Places) -> None:
             raise UnsealedRead(f"it includes itself as {text}")
 
 
+Parts = tuple[tuple[bool, bytes], ...]
+_BASELINES = 32
+_baselines: dict[tuple[str, tuple[Path, ...]], Parts] = {}  # what each became, only in memory
+
+
+def _expanded(job, source: bytes, folder: Path, places: _Places) -> Parts:
+    """The source as its compiler expands it. `CompileError` if that can't be told."""
+    name = Path(job.toolchain.command[-1]).name.lower()
+    is_mwcc = name == "mwcceppc.exe"
+    written, error = preprocessed(job, source, folder, _OPTIONS[name])
+    if is_mwcc and not error:
+        listed, error = preprocessed(job, source, folder, "-M")
+        _check_reads(listed, places)
+    parts = tuple(
+        _parts_of_mwcc(written, job.source_name) if is_mwcc else _parts_of_cl(written, places)
+    )
+    if error:
+        raise CompileError(f"it could not be shown what the macros become: {error}")
+    return parts
+
+
+def _baseline(job, source: bytes, folder: Path, places: _Places) -> Parts:
+    """The same for what a unit was before. Every try at its functions asks for that again."""
+    key = job.key(source), tuple(sorted(places.roots))
+    if (parts := _baselines.get(key)) is None:
+        parts = _expanded(job, source, folder, places)
+        while len(_baselines) >= _BASELINES:
+            _baselines.pop(next(iter(_baselines), None), None)
+        _baselines[key] = parts
+    return parts
+
+
 def expansion_refusal(
     job, source: bytes, folder: Path, policy: SourcePolicy = STRICT, *,
     headers: Sequence[Path] = (), unit: ObjectUnit | None = None, symbol: str = "",
+    baseline_source: bytes | None = None, baseline_unit: ObjectUnit | None = None,
 ) -> str | None:  # fmt: skip
     """Why the expanded source may not count as a match, or None. `folder` is that of the compile,
     with every file in it that the source includes. `headers` are the files and folders that are
     hashed beside those that the flags name. With its object `unit`, the source may define nothing
-    in it but `symbol`."""
+    in it but `symbol`.
+
+    `baseline_source` is a whole unit from before `symbol` was filled in, and `baseline_unit` its
+    object. Only what differs from them is judged, and all else that they define has to stay."""
     name = Path(job.toolchain.command[-1]).name.lower()
     if name not in _OPTIONS:
         return f"{name} cannot show what the macros become"
-    is_mwcc = name == "mwcceppc.exe"
-    if is_mwcc and b"stack depth" in source or _CL_MARK.search(source):
+    if name == "mwcceppc.exe" and b"stack depth" in source or _CL_MARK.search(source):
         return "text that looks like a mark of the preprocessor"
     places = _Places(job, folder, headers)
+    before: Parts | None = None
     try:
-        written, error = preprocessed(job, source, folder, _OPTIONS[name])
-        if is_mwcc and not error:
-            listed, error = preprocessed(job, source, folder, "-M")
-            _check_reads(listed, places)
-        parts = list(
-            _parts_of_mwcc(written, job.source_name) if is_mwcc else _parts_of_cl(written, places)
-        )
+        if baseline_source is not None:  # first, as it is written where the source then stands
+            before = _baseline(job, baseline_source, folder, places)
+        parts = _expanded(job, source, folder, places)
     except CompilerUnavailable:
         raise  # that says nothing of the source
     except (CompileError, UnsealedRead) as failure:
         return str(failure)
-    if error:
-        return f"it could not be shown what the macros become: {error}"
-    own = b"\n".join(text for is_own, text in parts if is_own)
-    if not own.strip():
+    if not any(is_own and text.strip() for is_own, text in parts):
         return "the preprocessor does not show the source"
-    if why := expanded_refusal(own, policy):
+    left = Counter(text for is_own, text in before or () if is_own)
+    changed = []
+    for text in (text for is_own, text in parts if is_own):
+        left[text] -= 1
+        if left[text] < 0:
+            changed.append(text)
+    if why := expanded_refusal(b"\n".join(changed), policy):
         return f"its macros become {why}"
-    if unit is not None and (extra := own_definition(
-        unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline
-    )):  # fmt: skip
-        return f"the source also defines {extra}"
-    return None
+    if unit is None:
+        return None
+    extra = baseline_unit and extra_definition(unit, symbol, baseline_unit) or own_definition(
+        unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline,
+        baseline_parts=before,
+    )  # fmt: skip
+    return f"the source also defines {extra}" if extra else None

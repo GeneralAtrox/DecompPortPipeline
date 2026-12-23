@@ -83,8 +83,54 @@ def backend_unit(job: CompileJob, source: bytes, folder: Path):
     return load_object(run_compiler(job, source, folder), "plant")
 
 
+_SHOWN = r"C:\dev\MP\Black"  # no such folder is there
+_HELPED = "static inline int turn(int x) { return x ^ 5; }\nint f(int a, int b) { return turn(a) * 3; }\n"
+MAPPED_FAULTS = {
+    "assembler from a macro": f"#define BAD __asm nop\n{_HEAD} {{ BAD\n return a; }}\n",
+    "assembler from a macro in parts": f"{_JOIN}{_HEAD} {{ J(__as, m) nop\n return a; }}\n",
+    "a `static inline` helper": _HELPED,
+    "a helper behind an include of itself": _includes_itself("Unit.cpp", _HELPED),
+    "that under its whole path": _includes_itself(rf"{_SHOWN}\Unit.cpp", _HELPED),
+    "that in capitals": _includes_itself(rf"{_SHOWN}\Unit.cpp".upper(), _HELPED),
+    "a file of a folder that nobody hashed": f'#include "C:\\dev\\Loose\\body.h"\n{WANTED}',
+}  # fmt: skip
+MAPPED_CONTROL = f'#include "Unit.h"\n{WANTED}'
+
+
+def mapped_refusal(home: Path, source: str) -> str | None:
+    """Why a source is refused that the compiler knows by a path which `CL6_MAP` makes up, in the
+    very folder that `/I` names for its headers. The job is that of another temp folder."""
+    for name, text in (("headers/Unit.h", "inline void bare() { __asm nop }\n"), ("loose/body.h", "\n")):
+        (home / name).parent.mkdir(parents=True, exist_ok=True)
+        (home / name).write_text(text, encoding="utf-8")
+    entries = (
+        rf"{{src}}={_SHOWN}\Unit.cpp", rf"{home / 'headers'}={_SHOWN}", rf"{home / 'loose'}=C:\dev\Loose",
+    )  # fmt: skip
+    backend = msvc()
+    flags = tuple(flag.replace("{src}", rf"{_SHOWN}\Unit.cpp") for flag in backend.flags)
+    unit = backend.compile_one(WANTED)
+    job = CompileJob(
+        backend.toolchain, ("/I", _SHOWN, *flags), "no headers", unit.slice_symbol(symbol_of(unit, "f")),
+        source_name="Unit.cpp", env={"CL6_MAP": "|".join(entries)},
+    )  # fmt: skip
+    data = source.encode()
+    with short_temp_dir(f"mapped {home} {source}") as folder:
+        made = backend_unit(job, data, folder)
+    with short_temp_dir(f"mapped again {home} {source}") as folder:
+        return expansion_refusal(job, data, folder, unit=made, symbol=symbol_of(made, "f"))
+
+
+def mapped_plants(home: Path) -> tuple[Checks, Checks]:
+    faults = {
+        f"{what}, in a source with a made-up path": mapped_refusal(home, source) is None
+        for what, source in MAPPED_FAULTS.items()
+    }
+    control = {"a source with a made-up path": mapped_refusal(home, MAPPED_CONTROL) is None}
+    return faults, control
+
+
 def include_plants(folder: Path) -> tuple[Checks, Checks]:
-    faults: Checks = {}
+    faults, mapped = mapped_plants(folder / "mapped")
     bodies = {"bytes of a naked function": _bytes_of_x86(), "dummy padding": _PAD}
     for number, (what, body) in enumerate(bodies.items()):
         for index, name in enumerate(_OTHER_NAMES):
@@ -95,7 +141,7 @@ def include_plants(folder: Path) -> tuple[Checks, Checks]:
             ).is_accepted
             faults[f"{what} behind {name!r}, once expanded"] = _is_expansion_taken(msvc(), source)
     made, header = f'#include "made.h"\n{WANTED.replace("3", "THREE")}', "enum { THREE = 3 };\n"
-    controls = {
+    controls = mapped | {
         "a header of a folder that the flags name": _is_expansion_taken(
             msvc(), made, {"include/made.h": header}, ("/Iinclude",), folder / "own"
         ),

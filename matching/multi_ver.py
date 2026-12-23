@@ -101,7 +101,8 @@ class Toolchain:
 class CompileJob:
     """How one build compiles the source, and the function it must match.
 
-    In `flags`, `{src}`, `{obj}` and `{tmp}` stand for the source, the object and the temp folder.
+    In `flags`, `{src}`, `{obj}` and `{tmp}` stand for the source, the object and the temp folder;
+    in the values of `env`, `{src}` and `{tmp}` do.
     Every output has to go to `{tmp}`. `header_stamp` covers the PCH and all headers the compiler
     reads. `support_files` are copied into the temp folder first, such as the PDB beside a PCH.
     `sealed_files` are written there from the host's memory, and must be the same afterwards.
@@ -156,10 +157,15 @@ def verifier_stamp() -> str:
 def compiler_environment(job: CompileJob, folder: Path) -> dict[str, str]:
     """The host's environment without what could change the compiler's flags or include paths.
 
-    The job's own variables are in its key, so those may.
+    The job's own variables are in its key, so those may. `{src}` and `{tmp}` in them stand for the
+    same as in the flags, so that a key does not depend on where the job happens to run.
     """
     kept = {k: v for k, v in os.environ.items() if k.upper() not in _COMPILER_VARIABLES}
-    return {**kept, **job.env, "TMP": str(folder), "TEMP": str(folder)}
+    own = {
+        name: value.replace("{src}", str(folder / job.source_name)).replace("{tmp}", str(folder))
+        for name, value in job.env.items()
+    }
+    return {**kept, **own, "TMP": str(folder), "TEMP": str(folder)}
 
 
 def is_crash(code: int) -> bool:

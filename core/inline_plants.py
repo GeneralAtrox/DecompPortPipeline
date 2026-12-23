@@ -2,6 +2,8 @@
 them: `static inline`, in a namespace without a name, in a class inside the function. Only the text
 tells. Each goes through the real MSVC 6.5 and CodeWarrior GC 2.6, and what each leaves in the
 object is checked, so that a plant can't pass for another reason than the one it is about.
+
+The same in a whole unit, whose other functions were there before: `unit_plants`.
 """
 from __future__ import annotations
 
@@ -174,9 +176,124 @@ def _stamp_plants(folder: Path) -> tuple[Checks, Checks]:
     return faults, controls
 
 
-def inline_plants(folder: Path) -> tuple[Checks, Checks]:
+# --- whole units ------------------------------------------------------------------------------
+
+_HOLE = "int f(int a) { return 0; }\n"
+_FILLED = "int f(int a) { return turn(a) * 3 + q(a); }\n"
+_SECOND = "int second(int a) { return q(a + K) - 2; }\n"
+_LONE = "static inline int lone(int x) { return x; }\n"
+_OVERLOAD = "static inline int f(float x) { return (int)x; }\n"
+_UNIT = (
+    f"{_INCLUDE}enum {{ K = 9 }};\nint g_seen = 4;\nstatic inline int turn(int x) {{ return x ^ 5; }}\n"
+    f"{_LONE}{_OVERLOAD}int first(int a) {{ g_seen = a; return turn(a) * 7 + q(a); }}\n"
+    f"{_SECOND}{_HOLE}"
+    'int third(int a) { static int n; n += "more"[a]; return first(a) * q(n); }\n'
+)
+_DONE = _UNIT.replace(_HOLE, _FILLED)
+_JOINED = "#define J2(a, b) a##b\n#define J(a, b) J2(a, b)\n"
+_ANOTHER = "another function, inlined or not"
+_CHANGED = "another function, not as it was before"
+_CLAMP = "static inline float clamp01(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }\n"
+_CLAMPS = "int f(int a) { return (int)clamp01((float)a) * 3 + q(a); }\n"
+# What a worker makes of the unit, and why that is refused: first with the object from before, then
+# from the texts alone, or None where they can't tell.
+UNIT_FAULTS: dict[str, tuple[str, str, str | None]] = {
+    "a new `static inline` helper": (_UNIT.replace(_HOLE, _CLAMP + _CLAMPS), _ANOTHER, _ANOTHER),
+    "a new helper in a namespace without a name": (
+        _DONE.replace("int f(int a)", f"namespace {{ inline int h(int x) {_BODY} }}\nint f(int a)"),
+        _ANOTHER, _ANOTHER,
+    ),
+    "a new member of a class of the source": (
+        _DONE.replace("int f(int a)", f"struct W {{ static int h(int x) {_BODY} }};\nint f(int a)"),
+        _ANOTHER, _ANOTHER,
+    ),
+    "a new template": (
+        _DONE.replace("int f(int a)", f"template<class T> inline T h(T x) {_BODY}\nint f(int a)"),
+        _ANOTHER, _ANOTHER,
+    ),
+    "a new overload of the function": (
+        _DONE.replace("int f(int a)", "static inline int f(char x) { return x; }\nint f(int a)"),
+        _ANOTHER, _ANOTHER,
+    ),
+    "a new variable": (_DONE.replace("int f(int a)", "int g_new = 3;\nint f(int a)"), "a variable", None),
+    "an edited sibling": (_DONE.replace("- 2;", "- 3;"), _CHANGED, _ANOTHER),
+    "a sibling that a macro changes": (
+        _DONE.replace(_SECOND, f"#define K 8\n{_SECOND}#undef K\n"), _CHANGED, _ANOTHER
+    ),
+    "a sibling that a macro makes assembler": (
+        _DONE.replace(_SECOND, f"{_JOINED}{_SECOND.replace('return', 'J(__as, m) { nop } return')}"),
+        "inline assembler", "inline assembler",
+    ),
+    "an edited helper that no object shows": (
+        _DONE.replace(_LONE, _LONE.replace("x;", "x + 1;")), _ANOTHER, _ANOTHER
+    ),
+    "a sibling that is no longer there": (
+        _DONE.replace(_SECOND, ""), "another function no longer", None
+    ),
+    "another first value of a variable": (
+        _DONE.replace("g_seen = 4", "g_seen = 5"), "a variable, not as it was before", None
+    ),
+}  # fmt: skip
+UNIT_CONTROLS = {
+    "a function that is filled in": _DONE,
+    "the unit as it was": _UNIT,
+    # The compilers number such things, so those of the sibling behind it get other names.
+    "one with a string and a static variable of its own": _DONE.replace(
+        _FILLED, 'int f(int a) { static int n; n += "text"[a]; return turn(n) * 3 + q(a); }\n'
+    ),
+    "one with a comment and lines between": _DONE.replace("int f(", "// as in the original\n\nint f("),
+}
+
+
+def unit_refusal(
+    compiler: str, unit: str, before: str = _UNIT, *, has_object: bool = True
+) -> str | None:
+    """Why a compiler's whole unit is refused, that was `before` until its function `f(int)` was
+    filled in. Without `has_object` only the texts are compared."""
+    backend = _backends()[compiler]
+    sealed = (SealedText.of("lean_context.h", _KNOWN),)
+    names = {MSVC: "?f@@YAHH@Z", GC: "f__Fi"}
+    with short_temp_dir(f"unit {compiler} {has_object} {unit} {before}") as folder:
+        target = backend.compile_one(before.replace(_INCLUDE, _KNOWN)).slice_symbol(names[compiler])
+        job = CompileJob(backend.toolchain, backend.flags, "no headers", target, sealed_files=sealed)
+        old = load_object(run_compiler(job, before.encode(), folder), "plant")
+        new = load_object(run_compiler(job, unit.encode(), folder), "plant")
+        return expansion_refusal(
+            job, unit.encode(), folder, unit=new, symbol=names[compiler],
+            baseline_source=before.encode(), baseline_unit=old if has_object else None,
+        )  # fmt: skip
+
+
+def unit_plants() -> tuple[Checks, Checks]:
     faults: Checks = {}
     controls: Checks = {}
+    for compiler in _backends():
+        for what, (unit, *reasons) in UNIT_FAULTS.items():
+            for has_object, reason in zip((True, False), reasons):
+                if reason is None:
+                    continue
+                why = unit_refusal(compiler, unit, has_object=has_object)
+                if why and reason not in why:
+                    raise ValueError(f"{compiler}: {what}: refused for another reason: {why}")
+                told = "" if has_object else ", from the texts"
+                faults[f"{compiler}: a unit with {what}{told}"] = why is None
+        # The function was right before, and calls the overload that the worker changes.
+        calls = _UNIT.replace(_HOLE, "int f(int a) { return f(1.5f) + q(a); }\n")
+        changed = calls.replace("(int)x;", "(int)x + 7;").replace("f(1.5f)", "f(1.5f) - 7")
+        only = calls.replace("(int)x;", "(int)x + 7;")
+        for what, unit in (("and its overload", changed), ("by its overload alone", only)):
+            faults[f"{compiler}: a function changed {what}"] = unit_refusal(compiler, unit, calls) is None
+        for what, unit in UNIT_CONTROLS.items():
+            for has_object in (True, False):
+                told = "" if has_object else ", from the texts"
+                controls[f"{compiler}: {what}{told}"] = (
+                    unit_refusal(compiler, unit, has_object=has_object) is None
+                )
+    return faults, controls
+
+
+def inline_plants(folder: Path) -> tuple[Checks, Checks]:
+    faults, controls = unit_plants()
     for compiler, backend in _backends().items():
         for what, helper in HELPERS.items():
             faults[f"{compiler}: {what}"] = _is_text_taken(compiler, backend, helper, STRICT)

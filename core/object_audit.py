@@ -7,11 +7,18 @@ nothing that they lead to is real.
 
 An object does not say whether an inline function came from a header. That is told from the source's
 text, in `source_definitions`.
+
+A whole unit has more functions than the one. What it had before its function was filled in is given
+as a baseline: that may stay, but only as it was.
 """
 from __future__ import annotations
 
 import re
+from collections import Counter
+from collections.abc import Iterator
 
+from arch import get_adapter
+from core.schema import RelocSite
 from core.symbol_scopes import symbol_names
 from formats import ObjectUnit
 from formats.base import SectionView, SymbolDef
@@ -47,20 +54,143 @@ def _is_class_table(symbol: SymbolDef, target: SymbolDef) -> bool:
     return not table.is_plain and any(table.path[:-1] == one.path[:-1] for one in function)
 
 
-def extra_definition(unit: ObjectUnit, name: str) -> str | None:
-    """What the object defines besides the function `name`, or None."""
+# --- what a unit had before -------------------------------------------------------------------
+
+# A name with a number that shifts when anything is added: $SG12, _$E3, @45, n$34 and `with_sizes`'s
+# `name#7`. The bytes of `_f@8` are no such number.
+_COUNTED = re.compile(r"(^_?\$[A-Z]*|^@|^\.L|\$|#)\d+(?:#\d+)?$")
+Content = tuple[object, ...]
+
+
+class _Contents:
+    """What each symbol of an object stands for, the same in two objects of the same code."""
+
+    def __init__(self, unit: ObjectUnit) -> None:
+        self.unit = unit
+        self.sections = {section.index: section for section in unit.sections}
+        self.defined = {
+            symbol.name: symbol for symbol in unit.symbols
+            if symbol.section_index in self.sections and symbol.storage_class not in ("section", "label")
+        }  # fmt: skip
+        self._known: dict[str, Content] = {}
+
+    def of(self, name: str) -> Content:
+        if name not in self._known:
+            self._known[name] = ("itself",)  # if it leads back here
+            self._known[name] = self._read(self.defined[name])
+        return self._known[name]
+
+    def _read(self, symbol: SymbolDef) -> Content:
+        section = self.sections[symbol.section_index]
+        kind = (symbol.storage_class, symbol.is_weak, section.name, section.is_replaceable)
+        if section.bss or not symbol.size:
+            return kind
+        cut = self.unit.slice_symbol(symbol.name)
+        code = get_adapter(cut.arch).mask_relocs(cut.raw_bytes, cut.relocs)
+        # How many zeros follow a variable depends on what stands behind it.
+        code = code if symbol.is_function else code.rstrip(b"\0")
+        return *kind, code, tuple(map(self._site, cut.relocs))
+
+    def _site(self, site: RelocSite) -> Content:
+        name, content = site.target_name, site.target_const_bytes
+        told: object = name
+        if site.target_kind == "self":
+            told = ""
+        elif _COUNTED.search(name):
+            is_code = name in self.defined and self.defined[name].is_function
+            told = self.of(name) if is_code else _COUNTED.sub(r"\1", name)
+            content = content and content.rstrip(b"\0")
+        inner = tuple(map(self._site, site.target_relocs))
+        return (
+            site.offset, site.kind, site.target_kind, told, site.addend, content, inner,
+            site.weak_default, site.has_vector_twin,
+        )  # fmt: skip
+
+    def of_section(self, section: SectionView) -> Content:
+        sites = self.unit.relocs_by_section.get(section.index, ())
+        held = get_adapter(self.unit.arch).mask_relocs(section.read(0, section.size), sites)
+        return section.name, held, tuple(map(self._site, sites))
+
+    def counted(self) -> Counter[Content]:
+        """The symbols whose names say nothing, by the rest of the name and what they stand for."""
+        names = filter(_COUNTED.search, self.defined)
+        return Counter((_COUNTED.sub(r"\1", name), self.of(name)) for name in names)
+
+    def takes(self, name: str, left: Counter[Content]) -> bool:
+        """Whether one of those that are `left` of another object is this one. It is used up."""
+        key = (_COUNTED.sub(r"\1", name), self.of(name))
+        left[key] -= 1
+        return left[key] >= 0
+
+
+def _changes(now: _Contents, before: _Contents, name: str) -> Iterator[str]:
+    """What the unit had before and has no longer as it was. What only the function `name` used
+    may go: a `static` that nothing calls, and a header's inline function."""
+    for old in before.defined.values():
+        if old.name == name or _COUNTED.search(old.name):
+            continue
+        what = "another function" if old.is_function else "a variable"
+        if old.name in now.defined:
+            if now.of(old.name) != before.of(old.name):
+                yield f"{what}, not as it was before: {old.name}"
+        elif old.storage_class == "external" and not (
+            old.is_weak or before.sections[old.section_index].is_replaceable
+        ):
+            yield f"{what} no longer: {old.name}"
+
+
+def _special_sections(unit: ObjectUnit) -> Counter[Content]:
+    """What runs before `main`, and the variables of each thread."""
+    contents = _Contents(unit)
+    return Counter(
+        contents.of_section(section) for section in unit.sections
+        if section.size and (_START_UP.match(section.name) or _THREAD.match(section.name))
+    )  # fmt: skip
+
+
+def _known_symbols(unit: ObjectUnit, name: str, baseline: ObjectUnit) -> frozenset[str] | str:
+    """The symbols that the unit had before, or what has changed of them."""
+    now, before = _Contents(unit), _Contents(baseline)
+    if changed := next(_changes(now, before, name), None):
+        return changed
+    left = before.counted()
+    shared = {(s.name, s.size) for s in baseline.symbols if s.storage_class == "common"}
+    return frozenset(
+        symbol.name for symbol in unit.symbols
+        if (symbol.name, symbol.size) in shared and symbol.storage_class == "common"
+        or symbol.name in now.defined
+        and (now.takes(symbol.name, left) if _COUNTED.search(symbol.name) else symbol.name in before.defined)
+    )  # fmt: skip
+
+
+# --- the audit --------------------------------------------------------------------------------
+
+
+def extra_definition(
+    unit: ObjectUnit, name: str, baseline_unit: ObjectUnit | None = None
+) -> str | None:
+    """What the object defines besides the function `name`, or None. With `baseline_unit`, the
+    object of the unit before that function was filled in, whatever was in it has to be there
+    unchanged, and only what is new counts."""
     sections = {section.index: section for section in unit.sections}
     target = unit.symbol(name)
     home = sections.get(target.section_index)
     if home is None or not home.executable or not target.is_function:
         return f"{name} is not a function of this object"
+    known = _known_symbols(unit, name, baseline_unit) if baseline_unit else frozenset()
+    if isinstance(known, str):
+        return known
+    old = _special_sections(baseline_unit) if baseline_unit else Counter()
+    new = _special_sections(unit) - old if baseline_unit else None
     for section in unit.sections:
+        if new is not None and not any(section.name == held[0] for held in new):
+            continue
         if section.size and _START_UP.match(section.name):
             return f"code that runs before main ({section.name})"
         if section.size and _THREAD.match(section.name):
             return f"a variable of each thread ({section.name})"
     for symbol in unit.symbols:
-        if symbol.name == target.name or symbol.is_weak:
+        if symbol.name == target.name or symbol.is_weak or symbol.name in known:
             continue
         if symbol.storage_class == "common":
             return f"a variable: {symbol.name}"
