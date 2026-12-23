@@ -61,7 +61,7 @@ D:\DecompilePipeline\
 │   ├── short_root.py             # Short compiler temp root rule (<= 32 chars, no AppData, no drive root)
 │   ├── stamp.py                  # Scoped content hashes (compiler, SDK, PCH, Zword, Ghidra identity)
 │   ├── filelock.py               # Cross-process msvcrt/fcntl atomic RMW locks + 5s Windows Errno-13 backoff
-│   ├── verdict_memo.py           # Content-addressed PASS memoization & compact ledger writer
+│   ├── verdict_memo.py           # Content-addressed PASS memoization, with every build that shares a key
 │   ├── remote_command.py         # The only commands and ssh hosts that a settings file may name
 │   ├── header_sources.py         # Header files of a tree: finding, reading, clean-room guard
 │   ├── header_parse.py           # Headers to declarations: conditionals, macros, scopes, enum values
@@ -129,8 +129,11 @@ D:\DecompilePipeline\
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
 │   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`
 │   ├── audit_checks.py          # The checks of the audit
+│   ├── audit_fixture.py         # One small, sound workspace for those plants and the tests
 │   ├── audit_plants.py          # Tampered workspaces to reject
 │   ├── serve.py                 # `dp.py serve`: the monitor as a local page or once in the terminal
+│   ├── worker_local.py           # 6C's worker on a local model: Ollama, LM Studio, llama-server (loopback only)
+│   ├── worker_local_plants.py    # Addresses, replies and clean-room texts that it must reject, on a planted server
 │   ├── orch_loop.py              # The subtiers of one function: 6A, 6B, 6C, 6D
 │   ├── orch_matched.py           # Matched sources on disk, and which of them still hold
 │   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
@@ -193,22 +196,28 @@ D:\DecompilePipeline\
 │   ├── lint_text.py             # C++ without comments and strings, one arm of each `#if` at a time, cut into functions
 │   ├── lint_code.py             # Tricks, decompiler names and hard-coded places that the lint refuses
 │   ├── lint_flow.py             # Member offsets written as numbers, and jumps
+│   ├── lint_facts.py            # Aliases, constants, overlays and macros that could hide a cast of `this`
 │   ├── mode_a_lint.py           # Carbon lint; what one project allows comes in as its `LintPolicy`
 │   ├── mode_a_cleanup.py        # Clean-ups without a model, each kept only where every build's bytes stay the same
 │   ├── mode_a_linked.py         # Amortized wave link gate (dtk/splat + linker + all-version build.sha1 + lint)
 │   ├── mode_b_object.py         # Object-level byte+relocation proof + explicit link-blocker provenance
+│   ├── mode_b_evidence.py       # Whether the words of a Mode B blocker show anything: filler and excuses do not
 │   ├── mode_b_records.py        # `state/mode_b.json`: accepted Mode B verdicts, read by the audit and the monitor
 │   ├── mode_c_vectors.py        # 48 dev + 48 hidden vectors, memory fills, and the trace of a run
+│   ├── mode_c_memory.py         # What each callee can see of memory at the moment it is called
 │   ├── mode_c_blocks.py         # Basic blocks, for the coverage
 │   ├── mode_c_mutants.py        # Seeded wrong versions, and tags for those that are equivalent
 │   ├── mode_c_oracle.py         # 96-vector behavioral judge (48 dev + 48 hidden) + block cov + mutation kills
 │   ├── mode_c_callable.py       # Backend on small Python functions, to prove the judge itself
 │   ├── mode_c_ppc.py            # Backend for PowerPC: the retail code against what mwcceppc makes; nothing is started
+│   ├── jump_tables.py           # Where PowerPC `switch` jumps lead; one that can't be read refuses the function
+│   ├── jump_tables_64.py        # The same for x86-64 and AArch64
 │   ├── ppc_model.py             # What 32-bit PowerPC integer code does, instruction by instruction
 │   ├── mode_c_portpipeline.py   # Backend for PowerPC through PortPipeline's emulator and judge
 │   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword's emulator
 │   ├── plants_mode_a.py         # Faults that the lint, the clean-up and the link gate must reject
 │   ├── plants_mode_c.py         # Candidates that behave otherwise, to reject
+│   ├── plants_mode_c_code.py    # Faults behind jump tables and in the memory that callees see, to reject
 │   └── mode_plants.py           # All of these in one table, for `dp.py audit --plant`
 │
 ├── projects/
@@ -217,6 +226,10 @@ D:\DecompilePipeline\
 │   ├── bw1_layout.py            # Its builds, units and symbols, read from the checkout
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
 │   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage
+│   ├── bw1_comments.py          # The comments that it writes itself, by their whole form
+│   ├── bw1_relink.py            # Its five Windows builds linked again in a temp folder, against 25 SHA-1s
+│   ├── bw1_judges.py            # Ground A before the real Mode A and Mode B judges
+│   ├── ninja_graph.py           # The build edges of a `build.ninja`
 │   ├── bw1_holdout.py           # Proving Ground A: 50 functions in five builds
 │   ├── generic_dtk.py           # decomp-toolkit + objdiff + ninja adapter (GameCube/Wii)
 │   ├── dtk_layout.py            # The three shapes of dtk projects, read into one
@@ -224,12 +237,14 @@ D:\DecompilePipeline\
 │   ├── dtk_tools.py             # dtk, objdiff and ninja, each with a time limit
 │   ├── generic_splat.py         # splat + asm-differ adapter (N64/PS1/PS2/PSP/Saturn/GBA/NDS)
 │   ├── splat_yaml.py            # The part of YAML that splat's files use
+│   ├── wave_judge.py            # A proving wave before the Mode A judge in rounds, until one is accepted
 │   ├── waves.py                 # A finished wave for Mode A, with every text as it stood at the wave's first commit
 │   ├── authentic.py             # Real sources that the lint must accept, each with its project's policy
 │   ├── worker_adapter.py        # Subtier 6C's worker: a model or a script, with four tools, a budget and a sandbox
 │   ├── mwcc.py                  # SDK sources and dtk units through the real mwcceppc
 │   ├── holdout.py               # What both proving grounds share: the draw, stubs, scripts and the scan for project names
 │   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them
+│   ├── skies_relink.py          # Its retail DOL split by dtk and linked again by mwldeppc, in a temp folder
 │   ├── skies_behaviour.py       # Ground B's Mode C: retail functions against the same written anew
 │   └── debug_pair.py            # Ground B's `-O0 -g` build aligned with its `-O4,p` build, and starters from it
 │
@@ -273,7 +288,8 @@ D:\DecompilePipeline\
     ├── test_symbol_priors_plants.py
     ├── test_tree_plants.py
     ├── test_ui_and_audit.py
-    └── test_worker_adapter.py
+    ├── test_worker_adapter.py
+    └── test_worker_local.py
 ```
 
 ---
@@ -392,7 +408,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-only wave `.pch`):
 1. **Subtier 6A (`0` tokens, `< 1.5 s`):** Compile starter C/C++ (or sibling twin port) across all active versions in parallel via `multi_ver.py` + `fast_verify.py`. If 100%, auto-close all twin versions. If `>= 92%` byte similarity with matching CFG, jump straight to **Subtier 6D**.
 2. **Subtier 6B (`0` tokens, `1–5 s`):** Deterministic compiler pre-probes (inline-budget/pragma sweep, calling-convention flip `__stdcall` ↔ member `__thiscall`, float-contract flag check). If 6A was `>= 75%`, one round of the Doctor comes before any model tokens are spent.
-3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 90%` near-miss plateau, **2 consecutive attempts that gain less than 1 point**, 5 attempts, 12,000 output tokens, or a `HeaderChangeRequest`.
+3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 90%` near-miss plateau, **2 consecutive attempts that gain less than 1 point**, 5 attempts, 12,000 output tokens, or a `HeaderChangeRequest`. `dp.py wave --local-provider {ollama,lmstudio,llama-server} --local-model <model> [--local-url <url>]` gives the turns to a model on this machine (`core/worker_local.py`); without them no worker is asked.
 4. **Subtier 6D (`0` tokens, `5–45 s`):**
    - `matching/doctor.py` classifies the exact instruction/register/frame diff (`bool-result`, `exit-order`, `store-run`, `ftol`, `hoisted-load`, `reg-swap`, `const-fold`, `setcc`, `r_self_this`, `r_store_via_ref`, `minmax`, PPC `cror`/`fmadds`/`lwzu`/const-slab) and applies targeted AST rewrites first.
    - `matching/permuter.py` runs `compile_many` (`8–16` variants per single compiler startup) guided by the Doctor's top candidates.
@@ -417,6 +433,6 @@ Rules for a match, in every subtier:
 
 `machines.local.json` allows `core/orch.py` and `compilers/registry.py` to dispatch stateless `compile_many` + `fast_verify` batches and consult remote read-only corpora without copying 150+ GiB across machines:
 - **Fields of a machine:** `host`, `machine_id`, `compilers` (id to path), `pdb_library_root` (the library's path on that machine), `pdb_library_mount` (the same folder as seen from here; without it `ssh` is used), `ssh` (alias, default the host's name) and `python` (default `py -3.12`; only `py`, `python`, `python3` or the full path of a `python.exe`, with an optional version flag). A `machines.local.json` beside `project.json` says which machines the project uses and where their library is (`pdb_library_root`, `pdb_library_mount`); `ssh`, `python`, `compilers` and `machine_id` always come from the repository's own file.
-- **Main Machine (`D:\DecompilePipeline`):** Orchestrator, Zword `0.2.3`, warm Ghidra slots, local `C:\Projects\Phangrade` SDKs/maps & `External\` 69-repo corpus.
+- **Main Machine (`D:\DecompilePipeline`):** Orchestrator, Zword `0.2.3`, warm Ghidra slots, local `C:\Projects\Phangrade` SDKs/maps & `External\` 78-directory corpus.
 - **`Laptop2` (`a0971f9c-744c-43ef-8c87-1d131c4f18bd`):** Hosts `D:\bw1-decomp` (Proving Ground A) and the **242-build / 147-engine / 151.8 GiB** PDB & Symbol Library (`D:\Workspaces\samuel_DevTools\Dev-Tools\PDBs`).
 - **`MAGNUS` (`ac48de86-f5d1-4842-90e6-8a7e75ecc144`):** High-core parallel worker & ASan/oracle verification node.

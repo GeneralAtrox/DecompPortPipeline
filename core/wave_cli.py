@@ -1,8 +1,8 @@
 """`dp.py permute` and `dp.py wave`. What they run is imported where it is used, so that `doctor`
 can report a missing package.
 
-Exit codes: 0 passed, or a wave ran to its end; 1 a gate failed or a worker tampered; 2 the input or
-a compiler is missing; 4 the host was too busy or short of RAM to say, or failed to check a match.
+Exit codes: 0 passed, or a wave ran to its end; 1 a gate failed or a worker tampered; 2 the input, a
+compiler or the local model's server is missing; 4 the host was too busy or short of RAM to say, or failed to check a match.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ REPO = Path(__file__).resolve().parents[1]
 MIN_SPEEDUP = 6.0
 MIN_FIXTURES = 12
 MAX_FIXTURE_S = 45.0
+LOCAL_PROVIDERS = ("ollama", "lmstudio", "llama-server")  # `core.worker_local.PRESETS`
 _BAD_INPUT, _NO_VERDICT = 2, 4
 
 
@@ -47,6 +48,10 @@ def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentP
         "--allow-tuning-pragmas", action="store_true",
         help="sources may have CodeWarrior's pragmas such as peephole and scheduling",
     )  # fmt: skip
+    local = parser.add_argument_group("a model on this machine as the worker of Subtier 6C")
+    local.add_argument("--local-provider", choices=LOCAL_PROVIDERS, help="the server that runs it")
+    local.add_argument("--local-model", metavar="MODEL", help="its name there")
+    local.add_argument("--local-url", metavar="URL", help="another loopback address of the server")
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     return parser
@@ -70,10 +75,14 @@ def run_permute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
 def run_wave(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not (args.plant or args.project):
         parser.error("give --project, or --plant")
+    if bool(args.local_provider) != bool(args.local_model) or args.local_url and not args.local_model:
+        parser.error("a local model needs --local-provider and --local-model")
     try:
         if args.plant:
             _require_msvc()
-            rows = [*_sandbox_plants(), *_wave_plants(), *_matching_plants()]
+            rows = [
+                *_sandbox_plants(), *_wave_plants(), *_local_worker_plants(), *_matching_plants(),
+            ]  # fmt: skip
             return _show_plants("wave", rows, args.json)
         return _wave(args)
     except (OSError, ValueError, RuntimeError) as error:
@@ -129,6 +138,12 @@ def _sandbox_plants() -> list[dict]:
             found["correct_answers_refused"],
         )
     ]  # fmt: skip
+
+
+def _local_worker_plants() -> list[dict]:
+    from core.worker_local_plants import run_local_worker_plants
+
+    return _rows({"local model": run_local_worker_plants()})
 
 
 def _show_plants(command: str, rows: list[dict], as_json: bool) -> int:
@@ -219,18 +234,35 @@ def _fixtures(as_json: bool) -> int:
 # --- a wave -----------------------------------------------------------------------------------
 
 
+def _local_worker(args: argparse.Namespace):
+    """The worker that the flags ask for, or None. ValueError if its server does not answer, since
+    a wave would only find out after its first function."""
+    if not args.local_provider:
+        return None
+    from core.worker_local import LocalModelConfig, make_local_worker, probe_local_server
+
+    address = {"base_url": args.local_url} if args.local_url else {}
+    config = LocalModelConfig.preset(args.local_provider, args.local_model, **address)
+    worker = make_local_worker(config)
+    status = probe_local_server(config)
+    if not status.reachable:
+        raise ValueError(f"{args.local_provider} does not answer: {status.error}")
+    return worker
+
+
 def _wave(args: argparse.Namespace) -> int:
     from core.config import load_config
     from core.orch import Orchestrator
     from core.orch_types import OrchSettings
     from core.wave_project import load_wave, wave_hooks
 
+    worker = _local_worker(args)
     config = load_config(REPO / "config.json")
     root, specs, warnings = load_wave(
         args.project, args.unit, args.wave, allow_asm=args.allow_asm,
         allow_tuning=args.allow_tuning_pragmas,
     )  # fmt: skip
-    hooks = wave_hooks(specs, temp_root=config.short_tmp_root)
+    hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker)
     orchestrator = Orchestrator(hooks, root, OrchSettings.from_config(config))
     report = orchestrator.run_wave([spec.task for spec in specs.values()])
     entries = {name: report.entries[name].to_json() for name in report.order if name in report.entries}

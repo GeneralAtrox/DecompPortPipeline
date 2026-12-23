@@ -56,7 +56,7 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
 
 ---
 
-## 2. External Reference Corpus (`C:\Projects\Phangrade\External` — 71 directories)
+## 2. External Reference Corpus (`C:\Projects\Phangrade\External` — 78 directories)
 
 - **GameCube / Wii (PPC):** `ac-decomp`, `melee`, `pikmin`, `pikmin2`, `tp`, `oot-gc`, `forecast`, `dolsdk2004`, `pso-decomp` *(WIP)*
 - **N64 (MIPS):** `oot`, `mm`, `conker-decomp`, `libreultra`
@@ -69,6 +69,9 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
 - **Xbox / Embedded:** `Jet2Decomp` (Original Xbox XBE, 100%), `pw` (H8/300H Pokéwalker firmware)
 - **Windows / DOS / Linux / Mac / Mobile / WASM:**
   - `homm2-decomp` (Win32 MSVC, 100%), `Lemmings-For-Windows-95` (Win32 MSVC 2.2, 1 EXE + 7 DLLs, 100%), `scarface_decomp` (Win32 MSVC 7.1, WIP)
+  - `homm1-decomp` (Win32 MSVC 6.0 SP5, `HEROES.EXE` + `EDITOR.EXE`, 100%), `homm3-decomp` (Win32 MSVC 6.0 SP3, 100% byte-exact `HEROES3.EXE` + map/campaign editors, 227k LOC), `gruntz-decomp` (Win32 MSVC, 1999 Monolith WAP32, WIP: 91.64% of functions exact)
+  - `no-one-lives-forever` (official Monolith v1.003 Win32 MSVC 6 source), `nolfsrc` (NOLF recreation/modern port, built with the original 2000-era compilers)
+  - `HoAE_Evolution_Legacy_Engine` & `HoAE_Evolution_Engine` (GSC Game World 2006 Win32 MSVC; the second is ported from VS2003 to VS2022)
   - `borland-reborn` (DOS Borland C++ 2.0), `poolrad-decomp` (DOS Turbo Pascal 6.0), `theme-hospital-decomp` (DOS Watcom C, 100%), `KKND-Decomp` (DOS Watcom C, WIP)
   - `harvest` (Linux amd64 ELF GCC 4.4.3, 65.34% + Mac debug map)
   - `mac_rom` (Classic 68k Mac ROM, bit-identical), `apple_68lc040_dyarec` (PowerPC Mac 680x0 emu ROM)
