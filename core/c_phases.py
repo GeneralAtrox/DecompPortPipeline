@@ -32,6 +32,7 @@ _DIRECTIVE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*{_READS}([^\n]*)", re.MULT
 _LITERAL = r"(\"[^\"\n]+\"|<[^>\n]+>)"
 _NAMED = re.compile(rf"{_BLANK}*{_LITERAL}")
 _BLANKS = "".join(map(chr, range(0x21)))
+_SHIFTS = {code: 0xE000 + code for code in range(0x100)}  # of a text read as Latin-1
 _LONE_RETURN = re.compile(rb"\r(?!\n)")
 # Under a double-byte code page, of the host or of `#pragma setlocale`, a high byte takes the `\`
 # behind it: it joins no lines and escapes no quote. A macro can write the pragma, so no name shows it.
@@ -98,11 +99,19 @@ def plain_text(text: str) -> str:
     return without_comments(joined_text(text))
 
 
-def code_readings(data: bytes) -> set[str]:
-    """Every reading of a text without its comments, and with every literal empty."""
+def shifted(text: str) -> str:
+    """The text in characters that no source has, so that no pattern for code finds any in it."""
+    return text.translate(_SHIFTS)
+
+
+def code_readings(data: bytes, *, keeps_literals: bool = False) -> set[str]:
+    """Every reading of a text without its comments, and with every literal empty. With
+    `keeps_literals` each has its own text `shifted` between the quotes, and is not lost."""
 
     def blank(match: re.Match[str]) -> str:
-        return " " if match[0].startswith(("//", "/*")) else '""'
+        if match[0].startswith(("//", "/*")):
+            return " "
+        return f'"{shifted(match[0])}"' if keeps_literals else '""'
 
     texts = _joined_readings(_decoded(data))
     return {lexer.sub(blank, text) for text in texts for lexer in _LEXERS}

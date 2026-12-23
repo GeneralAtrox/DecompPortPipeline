@@ -2,6 +2,8 @@
 to a place, and a value kept between two bounds. On the real MSVC 6.5 and CodeWarrior GC 2.6."""
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from core.escape_plants import MAPPED_CONTROL, MAPPED_FAULTS, _codewarriors, mapped_refusal
@@ -15,6 +17,8 @@ from core.inline_plants import (
     inline_plants,
     unit_refusal,
 )
+from core.lock_plants import CONTROLS as LOCK_CONTROLS
+from core.lock_plants import FAULTS as LOCK_FAULTS
 from core.orch_types import FunctionTask
 from core.worker_policy import STRICT, SourcePolicy
 from matching import rewrites_data, rewrites_flow
@@ -25,6 +29,7 @@ from projects.bw1_adapter import Bw1Adapter, retail_binaries
 from projects.bw1_compile import UnitCompiler, freeze_headers, retail_builds
 from projects.bw1_holdout import Drawn, GroundA
 from projects.bw1_layout import BW1_ROOT, PRIMARY, WINDOWS_BUILDS
+from projects.holdout import stubbed
 from projects.worker_adapter import TARGET_LISTING
 from symbols.plant_report import judge_plants
 
@@ -96,6 +101,9 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
         assert {f"{compiler}: {what}" for what in HELPERS} <= faults.keys()
         wanted = {f"{compiler}: {what}" for what, one in CONTROLS.items() if compiler in one.compilers}
         assert wanted <= controls.keys()
+        for told in ("", ", from the texts"):
+            assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_FAULTS} <= faults.keys()
+            assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_CONTROLS} <= controls.keys()
 
 
 # --- whole units ------------------------------------------------------------------------------
@@ -168,6 +176,36 @@ def test_a_real_unit_with_one_function_filled_in_is_accepted(work):
             found = ground.check(task, text)
             assert not found.verified and not found.memo_entries and found.match_ratio < 1.0
             assert found.detail.count(why) == len(WINDOWS_BUILDS), found.detail
+        job = compiler.job_of(PRIMARY, unit)
+        other = dataclasses.replace(job, env={**job.env, "CL6_MAP": f"{job.env['CL6_MAP']}|x=y"})
+        assert len({ground._key(PRIMARY, one, each, whole) for each in (job, other)}) == 2
+
+
+# (unit, function, a declaration beside it, what a worker makes of that): each of these variables is
+# `static`, so MSVC leaves it out of the object until its function is there.
+REAL_LOCKS = {
+    "GetDebugText": ("Black/Camera.cpp", "?GetDebugText@GCamera@@", b"DebugText[100];", b"DebugText[1];"),
+    "Display": ("Black/CameraEditor.cpp", "?Display@GCameraEditor@@", b"TimeText[256];", b"TimeText[1];"),
+    "Init": ("Black/Creature3D.cpp", "?Init@LH3DCreature@@", b"BruiseColours[3];", b"BruiseColours[1];"),
+}
+
+
+def test_real_units_whose_function_is_the_first_to_use_a_static(work):
+    if not (BW1_ROOT / "src/Black/Camera.cpp").is_file():
+        pytest.skip(f"{BW1_ROOT} is not on this machine")
+    known = retail_builds(BW1_ROOT, retail_binaries(BW1_ROOT))[PRIMARY].symbols
+    with UnitCompiler(BW1_ROOT, freeze_headers(work, BW1_ROOT, "tu-lock")) as compiler:
+        for what, (unit, start, old, new) in REAL_LOCKS.items():
+            whole = (BW1_ROOT / "src" / unit).read_bytes()
+            text = whole.decode("utf-8", "surrogateescape")
+            symbol, = (name for name in known if name.startswith(start) and stubbed(text, name))
+            stub = stubbed(text, symbol)
+            before = stub.encode("utf-8", "surrogateescape")
+            assert whole.count(old) == 1 and before != whole, what
+            assert compiler.refusals(unit, symbol, whole, before) == {}, what
+            found = compiler.refusals(unit, symbol, whole.replace(old, new), before)
+            assert found.keys() == set(WINDOWS_BUILDS), (what, found)
+            assert all(new.decode() in why for why in found.values()), (what, found)
 
 
 def test_the_policy_for_helpers_has_its_own_stamp():

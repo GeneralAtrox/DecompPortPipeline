@@ -9,13 +9,14 @@ An object does not say whether an inline function came from a header. That is to
 text, in `source_definitions`.
 
 A whole unit has more functions than the one. What it had before its function was filled in is given
-as a baseline: that may stay, but only as it was.
+as a baseline: that may stay, but only as it was. A COFF object does not say how long a variable is,
+so what an object can't tell of a change is told from the texts, in `unit_lock`.
 """
 from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 
 from arch import get_adapter
 from core.schema import RelocSite
@@ -59,6 +60,7 @@ def _is_class_table(symbol: SymbolDef, target: SymbolDef) -> bool:
 # A name with a number that shifts when anything is added: $SG12, _$E3, @45, n$34 and `with_sizes`'s
 # `name#7`. The bytes of `_f@8` are no such number.
 _COUNTED = re.compile(r"(^_?\$[A-Z]*|^@|^\.L|\$|#)\d+(?:#\d+)?$")
+_MOST_PADDING = 8  # bytes: no variable of MSVC 6 is aligned to more
 Content = tuple[object, ...]
 
 
@@ -73,6 +75,7 @@ class _Contents:
             if symbol.section_index in self.sections and symbol.storage_class not in ("section", "label")
         }  # fmt: skip
         self._known: dict[str, Content] = {}
+        self.has_sizes = unit.format_name == "elf"
 
     def of(self, name: str) -> Content:
         if name not in self._known:
@@ -80,15 +83,24 @@ class _Contents:
             self._known[name] = self._read(self.defined[name])
         return self._known[name]
 
+    def is_exact(self, symbol: SymbolDef) -> bool:
+        """Whether the size of a variable is its own. Elsewhere it runs up to the next symbol: over
+        padding, and in a .bss of MSVC over variables that nothing refers to and that have none."""
+        if self.has_sizes:
+            return not symbol.name.startswith("...")  # CodeWarrior's names for whole sections
+        return self.sections[symbol.section_index].is_comdat
+
     def _read(self, symbol: SymbolDef) -> Content:
         section = self.sections[symbol.section_index]
         kind = (symbol.storage_class, symbol.is_weak, section.name, section.is_replaceable)
+        if not symbol.is_function and self.is_exact(symbol):
+            kind = (*kind, symbol.size)
         if section.bss or not symbol.size:
             return kind
         cut = self.unit.slice_symbol(symbol.name)
         code = get_adapter(cut.arch).mask_relocs(cut.raw_bytes, cut.relocs)
-        # How many zeros follow a variable depends on what stands behind it.
-        code = code if symbol.is_function else code.rstrip(b"\0")
+        if not symbol.is_function and not self.is_exact(symbol):
+            code = code.rstrip(b"\0")
         return *kind, code, tuple(map(self._site, cut.relocs))
 
     def _site(self, site: RelocSite) -> Content:
@@ -99,7 +111,8 @@ class _Contents:
         elif _COUNTED.search(name):
             is_code = name in self.defined and self.defined[name].is_function
             told = self.of(name) if is_code else _COUNTED.sub(r"\1", name)
-            content = content and content.rstrip(b"\0")
+            if not (name in self.defined and self.is_exact(self.defined[name])):
+                content = content and content.rstrip(b"\0")
         inner = tuple(map(self._site, site.target_relocs))
         return (
             site.offset, site.kind, site.target_kind, told, site.addend, content, inner,
@@ -123,6 +136,15 @@ class _Contents:
         return left[key] >= 0
 
 
+def _is_resized(now: _Contents, before: _Contents, name: str) -> bool:
+    """Whether a variable with a first value differs by more than padding. All that stand between
+    such have a symbol, referred to or not."""
+    new, old = now.defined[name], before.defined[name]
+    if new.is_function or now.is_exact(new) or now.sections[new.section_index].bss:
+        return False
+    return abs(new.size - old.size) >= _MOST_PADDING
+
+
 def _changes(now: _Contents, before: _Contents, name: str) -> Iterator[str]:
     """What the unit had before and has no longer as it was. What only the function `name` used
     may go: a `static` that nothing calls, and a header's inline function."""
@@ -131,7 +153,7 @@ def _changes(now: _Contents, before: _Contents, name: str) -> Iterator[str]:
             continue
         what = "another function" if old.is_function else "a variable"
         if old.name in now.defined:
-            if now.of(old.name) != before.of(old.name):
+            if now.of(old.name) != before.of(old.name) or _is_resized(now, before, old.name):
                 yield f"{what}, not as it was before: {old.name}"
         elif old.storage_class == "external" and not (
             old.is_weak or before.sections[old.section_index].is_replaceable
@@ -167,11 +189,13 @@ def _known_symbols(unit: ObjectUnit, name: str, baseline: ObjectUnit) -> frozens
 
 
 def extra_definition(
-    unit: ObjectUnit, name: str, baseline_unit: ObjectUnit | None = None
-) -> str | None:
+    unit: ObjectUnit, name: str, baseline_unit: ObjectUnit | None = None,
+    was_left_out: Callable[[SymbolDef], bool] | None = None,
+) -> str | None:  # fmt: skip
     """What the object defines besides the function `name`, or None. With `baseline_unit`, the
     object of the unit before that function was filled in, whatever was in it has to be there
-    unchanged, and only what is new counts."""
+    unchanged, and only what is new counts. `was_left_out` tells of a new symbol whether it is a
+    `static` that the unit's source had all along, and that nothing referred to: such may appear."""
     sections = {section.index: section for section in unit.sections}
     target = unit.symbol(name)
     home = sections.get(target.section_index)
@@ -199,14 +223,16 @@ def extra_definition(
             continue
         if section.is_replaceable:  # `source_definitions` tells those of the source from the rest
             continue
-        is_public = symbol.storage_class == "external"
+        is_public, what = symbol.storage_class == "external", None
         if section.executable:
             if (symbol.is_function or is_public) and not _is_funclet(symbol, section, target):
-                return f"another function: {symbol.name}"
+                what = "another function"
         elif _is_class_table(symbol, target):
             continue
         elif is_public or (section.bss or not section.readonly) and _is_variable(symbol, section):
-            return f"a variable: {symbol.name}"
+            what = "a variable"
+        if what and (is_public or was_left_out is None or not was_left_out(symbol)):
+            return f"{what}: {symbol.name}"
     return None
 
 

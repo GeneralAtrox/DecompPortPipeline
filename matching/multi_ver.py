@@ -42,7 +42,7 @@ _OUTPUT_TAIL = 2000
 _JUDGES = (
     "schema", "c_phases", "object_audit", "sealed_text", "wave_check", "worker_expansion",
     "worker_policy", "source_definitions", "windows_names", "wave_headers", "header_escape",
-    "definition_scan", "symbol_scopes",
+    "definition_scan", "symbol_scopes", "unit_text", "unit_lock",
 )  # fmt: skip
 
 

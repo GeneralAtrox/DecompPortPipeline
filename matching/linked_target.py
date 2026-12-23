@@ -291,6 +291,7 @@ class LinkedTarget:
         A name with several addresses does not say which one is meant. Where the content has to be
         the proof, the address is shown. Functions and variables have no content to compare: their
         name gets the address as its index, so that it stands for one of them within a function.
+        The same goes for the name that is known at an address where the compiled one is not.
         """
         plain = address_site(0, "", address).target_name
         name = without_local_index(wanted)
@@ -299,7 +300,12 @@ class LinkedTarget:
             if len(known) == 1:
                 return name
             return plain if by_content else f"{name}#{address}"
-        return plain if stated_address(wanted) is not None else self._name_at.get(address, plain)
+        found = self._name_at.get(address)
+        if found is None or stated_address(wanted) is not None:
+            return plain
+        if len(self._vas_of.get(found, ())) == 1:
+            return found
+        return plain if by_content and not is_real_name(name) else f"{found}#{address}"
 
 
 def _join_halves(

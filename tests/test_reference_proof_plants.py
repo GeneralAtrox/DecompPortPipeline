@@ -228,6 +228,20 @@ def test_plant_multi_va_static_const_cannot_bind_two_addresses_in_one_fn(work, k
 
 
 @plant
+@pytest.mark.parametrize("local", [True, False], ids=["static", "extern"])
+def test_plant_one_made_up_name_at_two_addresses_of_one_listed_name(work, local):
+    def unit(*names: str) -> bytes:
+        return reader_unit(list(names), dict.fromkeys(names, ONE), local=local)
+
+    symbols, places = {"_foo": [RDATA_VA, RDATA_VA + 4]}, (RDATA_VA, RDATA_VA + 4)
+    assert verify_reader(work, unit("$S5", "$S6"), *places, symbols=symbols).verified
+    assert verify_reader(work, unit("$S5", "$S5"), RDATA_VA, RDATA_VA, symbols=symbols).verified
+    for names, at in ((("$S5", "$S5"), places), (("$S5", "$S6"), (RDATA_VA, RDATA_VA))):
+        assert rejected(verify_reader(work, unit(*names), *at, symbols=symbols), "elsewhere")
+    assert rejected(verify_reader(work, unit("_bar"), RDATA_VA, symbols=symbols), "wrong symbol")
+
+
+@plant
 def test_plant_static_variable_is_one_of_its_listed_addresses(work):
     """Content proves nothing about a variable, so its name and a listed address have to."""
     compiled = static_reader("_count", "_count", flags=COFF_DATA)

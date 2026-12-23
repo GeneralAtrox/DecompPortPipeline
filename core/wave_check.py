@@ -27,7 +27,7 @@ from core.schema import SliceRecord
 from core.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
-from core.worker_expansion import expansion_refusal
+from core.worker_expansion import expansion_refusal, left_out_before
 from core.worker_policy import STRICT, SourcePolicy, policy_refusal
 from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_object
 from matching.alignment import fit_hunks, head_and_tail
@@ -209,7 +209,8 @@ def _one(
             report = verify_object_against_target(
                 build.program.target(), unit, build.symbol, va=build.va, size=build.size
             )
-            if extra := extra_definition(unit, build.symbol, before):
+            left_out = before and left_out_before(build.job, build.baseline, folder, build.headers)
+            if extra := extra_definition(unit, build.symbol, before, left_out):
                 raise CompileError(f"the source also defines {extra}")
             if report.verified:
                 if hidden := expansion_refusal(

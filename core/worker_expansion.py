@@ -13,16 +13,18 @@ import ntpath
 import os
 import re
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from core.header_escape import include_folders, shown_folders
 from core.header_opened import marked_path, preprocessed
 from core.object_audit import extra_definition
 from core.source_definitions import own_definition
+from core.unit_lock import Parts, changed_unit, was_left_out
 from core.windows_names import names_stream, usual_path
 from core.worker_policy import STRICT, SourcePolicy, expanded_refusal
 from formats import ObjectUnit
+from formats.base import SymbolDef
 from matching.multi_ver import CompileError, CompilerUnavailable, compiler_environment
 
 _CL_MARK = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"[^\r\n]*', re.MULTILINE)
@@ -120,7 +122,6 @@ def _check_reads(listed: bytes, places: _Places) -> None:
             raise UnsealedRead(f"it includes itself as {text}")
 
 
-Parts = tuple[tuple[bool, bytes], ...]
 _BASELINES = 32
 _baselines: dict[tuple[str, tuple[Path, ...]], Parts] = {}  # what each became, only in memory
 
@@ -133,12 +134,19 @@ def _expanded(job, source: bytes, folder: Path, places: _Places) -> Parts:
     if is_mwcc and not error:
         listed, error = preprocessed(job, source, folder, "-M")
         _check_reads(listed, places)
-    parts = tuple(
-        _parts_of_mwcc(written, job.source_name) if is_mwcc else _parts_of_cl(written, places)
-    )
+    found = _parts_of_mwcc(written, job.source_name) if is_mwcc else _parts_of_cl(written, places)
+    shown = str(folder).encode()  # in what `__FILE__` becomes, and another one for every compile
+    spelled = shown.replace(b"\\", b"\\\\"), shown
+    parts = tuple((is_own, _with_any_folder(text, spelled)) for is_own, text in found)
     if error:
         raise CompileError(f"it could not be shown what the macros become: {error}")
     return parts
+
+
+def _with_any_folder(text: bytes, spelled: Sequence[bytes]) -> bytes:
+    for folder in spelled:
+        text = text.replace(folder, b"{tmp}")
+    return text
 
 
 def _baseline(job, source: bytes, folder: Path, places: _Places) -> Parts:
@@ -152,6 +160,20 @@ def _baseline(job, source: bytes, folder: Path, places: _Places) -> Parts:
     return parts
 
 
+def left_out_before(
+    job, baseline_source: bytes, folder: Path, headers: Sequence[Path] = ()
+) -> Callable[[SymbolDef], bool]:
+    """What `was_left_out` tells of a unit. Its compiler is only asked once that matters."""
+
+    def before() -> Parts:
+        try:
+            return _baseline(job, baseline_source, folder, _Places(job, folder, headers))
+        except UnsealedRead as failure:
+            raise CompileError(str(failure)) from failure
+
+    return was_left_out(before)
+
+
 def expansion_refusal(
     job, source: bytes, folder: Path, policy: SourcePolicy = STRICT, *,
     headers: Sequence[Path] = (), unit: ObjectUnit | None = None, symbol: str = "",
@@ -163,7 +185,7 @@ def expansion_refusal(
     in it but `symbol`.
 
     `baseline_source` is a whole unit from before `symbol` was filled in, and `baseline_unit` its
-    object. Only what differs from them is judged, and all else that they define has to stay."""
+    object. Only what differs from them is judged, and all else that they declare has to stay."""
     name = Path(job.toolchain.command[-1]).name.lower()
     if name not in _OPTIONS:
         return f"{name} cannot show what the macros become"
@@ -191,8 +213,13 @@ def expansion_refusal(
         return f"its macros become {why}"
     if unit is None:
         return None
-    extra = baseline_unit and extra_definition(unit, symbol, baseline_unit) or own_definition(
+    left_out = None if before is None else was_left_out(lambda: before)
+    extra = baseline_unit and extra_definition(unit, symbol, baseline_unit, left_out)
+    extra = extra or own_definition(
         unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline,
         baseline_parts=before,
     )  # fmt: skip
-    return f"the source also defines {extra}" if extra else None
+    if extra:
+        return f"the source also defines {extra}"
+    changed = None if before is None else changed_unit(parts, before, symbol, policy)
+    return f"the source changes more than its function: {changed}" if changed else None

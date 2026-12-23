@@ -1,0 +1,216 @@
+"""Whether a whole unit is still what it was before one of its functions was filled in.
+
+An object can't tell all of that. MSVC gives a helper that it puts into its callers no symbol, and an
+uninitialised variable no size, and a macro or an `enum` leaves nothing anywhere. So the expanded
+texts are compared: with the function that was asked for taken out of both, every declaration has to
+stand there as it did, in the same order and with the same literals. Only blanks, comments and the
+headers that are included between two declarations may differ. All of those are hashed.
+
+What stands there unchanged may also turn up in the object for the first time. A compiler leaves out
+a `static` that nothing refers to, until the new function does.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Callable, Iterable, Iterator
+from functools import lru_cache
+from typing import NamedTuple
+
+from core.c_phases import code_readings, shifted
+from core.definition_scan import _DIRECTIVE, _functions, _read, _variables, HEADER, OWN
+from core.definition_scan import definitions
+from core.source_definitions import has_name, is_same
+from core.symbol_scopes import Path, SymbolName, symbol_names
+from core.unit_text import Body, blanked, bodies, readable, words
+from core.worker_policy import STRICT, TUNING_PRAGMAS, SourcePolicy
+from formats.base import SymbolDef
+
+Parts = tuple[tuple[bool, bytes], ...]
+_NO_CODE = frozenset("warning message region endregion".split())  # these pragmas change none
+_PRAGMA = re.compile(r"(?:#|%:)\s*pragma\s+(\w+)")
+_OPERATOR = re.compile(r"\b(?:__pragma|_Pragma)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
+_PUT_ASIDE = re.compile("[\ue000-\ue0ff]+;")  # a directive, by `_aside`; a literal has a quote there
+_CUT = "\x03"  # stands where the function was
+_STATEMENT = re.compile(r"[^;{}]*[;{}]?")
+
+
+class _Reading(NamedTuple):
+    """One reading of a unit: its whole text, and the text without each function that may be the one
+    that was asked for."""
+
+    whole: str
+    cuts: tuple[str, ...]
+
+
+def _unit_text(parts: Iterable[tuple[bool, bytes]]) -> bytes:
+    """The source's own text. A header's is not read here: a hash of it stands in its place."""
+    return b"\n".join(
+        OWN.encode() + b"\n" + text if is_own
+        else HEADER.encode() + hashlib.sha256(text).hexdigest().encode() + b"\n"
+        for is_own, text in parts
+    )  # fmt: skip
+
+
+def _without_idle_headers(code: str) -> str:
+    """The text without the headers that stand between two declarations. One inside of a class or
+    among the values of an array is part of that."""
+    kept, depth, last = [], 0, ";"
+    for piece in re.split(f"({HEADER}[^{OWN}]*)", code):
+        if not piece.startswith(HEADER):
+            kept.append(piece)
+            depth = max(0, depth + piece.count("{") - piece.count("}"))
+            last = piece.translate({1: " "}).rstrip()[-1:] or last
+        elif depth or last not in ";}":
+            kept.append(piece.removeprefix(HEADER))
+    return "".join(kept)
+
+
+def _aside(line: str, policy: SourcePolicy) -> str:
+    """A directive as a statement of its own, or nothing if it can't change any code."""
+    found = _PRAGMA.match(line.strip())
+    if found and (found[1] in _NO_CODE or policy.allow_tuning and found[1] in TUNING_PRAGMAS):
+        return ""
+    return f"{shifted(words(readable(line)))};"
+
+
+def _is_target(body: Body, target: tuple[SymbolName, ...]) -> bool:
+    head = blanked(body.text.partition("{")[0])
+    scopes = f"{blanked(body.scopes)} {{ " if body.scopes else ""
+    text = f"{scopes}{head}{{}}{'}' * scopes.count('{')}"
+    return has_name([one for one in definitions(text) if not one.is_variable], target, True)
+
+
+def _names_class(body: Body, target: tuple[SymbolName, ...]) -> bool:
+    """Whether the text names the class of the function. A name behind one that is not known, such
+    as `W::m`, may be that of any class."""
+    text = f"{body.scopes} {body.text.partition('{')[0]}"
+    owners = [name.path[-2] for name in target if len(name.path) > 1 and name.path[-2]]
+    return any(re.search(rf"\b{re.escape(owner)}\b", text) for owner in owners)
+
+
+def _inner_pragmas(text: str) -> str:
+    """What the function's own text tells the compiler, which counts for all that follows it."""
+    kept = [*_PUT_ASIDE.findall(text)]
+    for match in _OPERATOR.finditer(text):
+        if _NO_CODE.isdisjoint(re.findall(r"\w+", readable(match[0]))[1:2]):
+            kept.append(match[0])
+    return "".join(kept)
+
+
+def _reading(code: str, target: tuple[SymbolName, ...]) -> _Reading:
+    found = [one for one in bodies(code) if _is_target(one[0], target)]
+    found = [one for one in found if _names_class(one[0], target)] or found
+    cuts = (
+        words(f"{code[:start]} {_CUT}{_inner_pragmas(code[start:end])} {code[end:]}")
+        for _, start, end in found
+    )
+    return _Reading(words(code), tuple(cuts))
+
+
+def _codes(parts: Iterable[tuple[bool, bytes]], policy: SourcePolicy = STRICT) -> list[str]:
+    readings = code_readings(_unit_text(parts), keeps_literals=True)
+    aside = lambda match: _aside(match[0], policy)  # noqa: E731
+    return [OWN + _without_idle_headers(_DIRECTIVE.sub(aside, code)) for code in readings]
+
+
+@lru_cache(maxsize=16)
+def _readings_before(parts: Parts, name: str, policy: SourcePolicy) -> tuple[_Reading, ...]:
+    return tuple(_reading(code, symbol_names(name)) for code in _codes(parts, policy))
+
+
+def _without_new(code: str, known: set[Body], target: tuple[SymbolName, ...]) -> str:
+    """The text without the functions that it did not have before, but for the target."""
+    kept, last = [], 0
+    for body, start, end in bodies(code):
+        is_function = "=" not in blanked(body.text.partition("{")[0])
+        if is_function and body not in known and not _is_target(body, target):
+            kept.append(code[last:start])
+            last = end
+    return "".join(kept) + code[last:]
+
+
+def _is_kept(now: _Reading, before: _Reading) -> bool:
+    if now.whole == before.whole:
+        return True
+    if not before.cuts:  # the function was not there at all
+        return any(words(cut.replace(_CUT, " ")) == before.whole for cut in now.cuts)
+    return not set(now.cuts).isdisjoint(before.cuts)
+
+
+def _difference(now: _Reading, before: _Reading) -> str:
+    """The first statement that is another one, as the source writes it."""
+    new, old = (
+        [one.strip() for one in _STATEMENT.findall((reading.cuts or (reading.whole,))[0])]
+        for reading in (now, before)
+    )
+    at = next((i for i, (a, b) in enumerate(zip(new, old)) if a != b), min(len(new), len(old)))
+    shown = (readable(one[at] if at < len(one) else "")[:80].strip(f" {_CUT}") for one in (new, old))
+    return "{!r}, where it had {!r}".format(*shown)
+
+
+def changed_unit(
+    parts: Iterable[tuple[bool, bytes]], before: Parts, name: str, policy: SourcePolicy = STRICT
+) -> str | None:
+    """What a unit has otherwise than `before` outside of its function `name`, or None. Both are
+    what the preprocessor makes of the texts, and each part says whether it is the source's own."""
+    target, codes = symbol_names(name), _codes(parts, policy)
+    old = _readings_before(before, name, policy)
+    if policy.allow_tu_local_inline:  # `source_definitions` tells which of the new ones may stay
+        known = {body for code in _codes(before, policy) for body, *_ in bodies(code)}
+        codes = [_without_new(code, known, target) for code in codes]
+    new = [_reading(code, target) for code in codes]
+    for now in new:
+        if not any(_is_kept(now, was) for was in old):
+            return _difference(now, old[0])
+    for was in old:
+        if not any(_is_kept(now, was) for now in new):
+            return _difference(new[0], was)
+    return None
+
+
+# --- what a compiler left out ---------------------------------------------------------------------
+
+
+@lru_cache(maxsize=16)
+def _declared(parts: Parts) -> tuple[frozenset[Path], frozenset[Path]]:
+    """The full names of the functions that the source defines, and of its variables."""
+    functions, variables = set(), set()
+    for code in _codes(parts):
+        for body, *_ in bodies(code, has_statements=True):
+            scopes = _namespaces(blanked(body.scopes))
+            if scopes is None:  # what is in a class is no `static` of the file
+                continue
+            head, brace, _ = blanked(body.text).partition("{")
+            tokens, _ = _read(head.rstrip(";"))
+            if "typedef" in tokens or "extern" in tokens:
+                continue
+            is_function = bool(brace) and "=" not in tokens
+            names = _functions(tokens) if is_function else _variables(tokens)
+            (functions if is_function else variables).update((*scopes, *path) for path in names)
+    return frozenset(functions), frozenset(variables)
+
+
+def _namespaces(scopes: str) -> Path | None:
+    """The names of the namespaces around a statement, or None if there is a class among them."""
+    found: list[str] = []
+    for head in filter(None, scopes.split("{")):
+        tokens = head.split()
+        if "namespace" in tokens:
+            found.append(tokens[-1] if tokens[-1] != "namespace" else "")
+        elif tokens[0] != "extern":
+            return None
+    return tuple(found)
+
+
+def was_left_out(before: Callable[[], Parts]) -> Callable[[SymbolDef], bool]:
+    """Tells of a symbol whether it is a variable or a function of the file alone that the source
+    had `before`. That it is still the same there is told by `changed_unit`."""
+
+    def is_known(symbol: SymbolDef) -> bool:
+        if symbol.storage_class != "static" or symbol.is_weak:
+            return False
+        known = _declared(before())[0 if symbol.is_function else 1]
+        return any(is_same(path, name.path) for path in known for name in symbol_names(symbol.name))
+
+    return is_known

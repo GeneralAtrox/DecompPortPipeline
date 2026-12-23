@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from core.escape_plants import _codewarriors
+from core.lock_plants import lock_check_plants, lock_plants
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText
 from core.stamp import short_temp_dir
@@ -195,11 +196,12 @@ _DONE = _UNIT.replace(_HOLE, _FILLED)
 _JOINED = "#define J2(a, b) a##b\n#define J(a, b) J2(a, b)\n"
 _ANOTHER = "another function, inlined or not"
 _CHANGED = "another function, not as it was before"
+_MORE = "the source changes more than its function"
 _CLAMP = "static inline float clamp01(float x) { return x < 0 ? 0 : x > 1 ? 1 : x; }\n"
 _CLAMPS = "int f(int a) { return (int)clamp01((float)a) * 3 + q(a); }\n"
 # What a worker makes of the unit, and why that is refused: first with the object from before, then
-# from the texts alone, or None where they can't tell.
-UNIT_FAULTS: dict[str, tuple[str, str, str | None]] = {
+# from the texts alone.
+UNIT_FAULTS: dict[str, tuple[str, str, str]] = {
     "a new `static inline` helper": (_UNIT.replace(_HOLE, _CLAMP + _CLAMPS), _ANOTHER, _ANOTHER),
     "a new helper in a namespace without a name": (
         _DONE.replace("int f(int a)", f"namespace {{ inline int h(int x) {_BODY} }}\nint f(int a)"),
@@ -217,7 +219,7 @@ UNIT_FAULTS: dict[str, tuple[str, str, str | None]] = {
         _DONE.replace("int f(int a)", "static inline int f(char x) { return x; }\nint f(int a)"),
         _ANOTHER, _ANOTHER,
     ),
-    "a new variable": (_DONE.replace("int f(int a)", "int g_new = 3;\nint f(int a)"), "a variable", None),
+    "a new variable": (_DONE.replace("int f(int a)", "int g_new = 3;\nint f(int a)"), "a variable", _MORE),
     "an edited sibling": (_DONE.replace("- 2;", "- 3;"), _CHANGED, _ANOTHER),
     "a sibling that a macro changes": (
         _DONE.replace(_SECOND, f"#define K 8\n{_SECOND}#undef K\n"), _CHANGED, _ANOTHER
@@ -230,10 +232,10 @@ UNIT_FAULTS: dict[str, tuple[str, str, str | None]] = {
         _DONE.replace(_LONE, _LONE.replace("x;", "x + 1;")), _ANOTHER, _ANOTHER
     ),
     "a sibling that is no longer there": (
-        _DONE.replace(_SECOND, ""), "another function no longer", None
+        _DONE.replace(_SECOND, ""), "another function no longer", _MORE
     ),
     "another first value of a variable": (
-        _DONE.replace("g_seen = 4", "g_seen = 5"), "a variable, not as it was before", None
+        _DONE.replace("g_seen = 4", "g_seen = 5"), "a variable, not as it was before", _MORE
     ),
 }  # fmt: skip
 UNIT_CONTROLS = {
@@ -272,8 +274,6 @@ def unit_plants() -> tuple[Checks, Checks]:
     for compiler in _backends():
         for what, (unit, *reasons) in UNIT_FAULTS.items():
             for has_object, reason in zip((True, False), reasons):
-                if reason is None:
-                    continue
                 why = unit_refusal(compiler, unit, has_object=has_object)
                 if why and reason not in why:
                     raise ValueError(f"{compiler}: {what}: refused for another reason: {why}")
@@ -315,7 +315,7 @@ def unit_check_plants(folder: Path) -> tuple[Checks, Checks]:
     """The game of a wave holds only zeros, so the function has no constants in these."""
     whole = "int f(int a)"
     helped = _DONE.replace(whole, f"static inline int h(int x) {_BODY}\n{whole}")
-    units = UNIT_FAULTS | {"a new `static inline` helper": (helped, _ANOTHER, None)}
+    units = UNIT_FAULTS | {"a new `static inline` helper": (helped, _ANOTHER, _ANOTHER)}
     faults: Checks = {}
     for number, (what, (unit, reason, _)) in enumerate(units.items()):
         why = _checked(folder / f"f{number}", unit, _UNIT)
@@ -336,8 +336,12 @@ def unit_check_plants(folder: Path) -> tuple[Checks, Checks]:
 
 def inline_plants(folder: Path) -> tuple[Checks, Checks]:
     faults, controls = unit_plants()
-    for told, more in zip((faults, controls), unit_check_plants(folder / "unit")):
-        told |= more
+    for found in (
+        unit_check_plants(folder / "unit"), lock_plants(unit_refusal, tuple(_backends())),
+        lock_check_plants(_checked, folder / "lock", _UNIT),
+    ):  # fmt: skip
+        faults |= found[0]
+        controls |= found[1]
     for compiler, backend in _backends().items():
         for what, helper in HELPERS.items():
             faults[f"{compiler}: {what}"] = _is_text_taken(compiler, backend, helper, STRICT)

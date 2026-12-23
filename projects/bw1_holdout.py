@@ -235,6 +235,7 @@ class GroundA:
         """Everything the verdict rests on: the frozen headers and compiler are in the job."""
         va, size = self.retail[build].extent(one.symbol)
         parts = [job.toolchain.stamp, job.header_stamp, *job.flags, one.symbol, hex(va), hex(size)]
+        parts += [f"env {name}={value}" for name, value in sorted(job.env.items())]
         parts.append(hashlib.sha256(self.baseline(one.symbol)).hexdigest())
         digest = hashlib.sha256("\0".join(parts).encode() + b"\0" + source)
         digest.update(self.retail[build].target.image.read_va(va, size))
