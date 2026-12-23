@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from pathlib import Path
 
+from core.definition_scan import OWN, definitions
 from core.worker_policy import STRICT, SourcePolicy
 
 Checks = dict[str, bool]
@@ -20,6 +21,7 @@ HEADERS = {
     "pack1.h": "#pragma pack(push, 1)\n",
     "pop.h": "#pragma pack(pop)\n",
     "cfg.h": "#ifndef LEN\n#define LEN 100\n#endif\nstatic char g_cfg[LEN];\n"
+    "static int of_cfg(int x) { return q(x) + 2; }\n"
     "#define NAMED_(a, b) a##b\n#define NAMED(a, b) NAMED_(a, b)\n"
     "#define STAMP typedef char NAMED(stamp_, __LINE__)[1]\n",
 }
@@ -51,6 +53,14 @@ int second(int a) { g_buf[a] = (char)a; g_pair.n = a; return q(g_tab[a] + g_buf[
 """ + f'{_HOLE}int third(int a) {{ return q("more"[a]); }}\nint g_last;\n'  # fmt: skip
 # The same with a declaration and a function behind the hole that have the numbers of their lines.
 _NUMBERED = f"{_LOCKED}STAMP;\nint numbered(int a) {{ return q(a + __LINE__); }}\n"
+
+_JOINED_BEHIND = _NUMBERED.replace("q(a + __LINE__)", "q(a + \\\n__LINE__) \\\n + __LINE__")
+_RENUMBERED = _NUMBERED.replace("a + __LINE__", "a + 1 + __LINE__")
+_ON_JOINED_LINES = "\nint \\\nx = \\\nq(a) + \\\n1;\nreturn \\\nx;\n"  # MSVC does not count them
+_OF_CHAR = (
+    "static int of_cfg(char x) { return q(x) * 9; }\n"
+    "int f(int a) { return of_cfg((char)a) + of_cfg((char)q(a)); }\n"
+)
 
 
 def _filled(body: str, unit: str = _LOCKED) -> str:
@@ -107,13 +117,27 @@ FAULTS = {
         '#include "cfg.h"', '#define LEN 4\n#include "cfg.h"'
     ),
     "a header that is no longer there": _edited('#include "cfg.h"\n', ""),
-    "another number behind a longer function": _filled(
-        "\n\nreturn q(a);", _NUMBERED.replace("a + __LINE__", "a + 1 + __LINE__")
+    "another number behind a longer function": _filled("\n\nreturn q(a);", _RENUMBERED),
+    "another number behind joined lines": _filled(_ON_JOINED_LINES, _RENUMBERED),
+    "another number between other blank lines": _filled("\n\nreturn q(a);", f"\n{_RENUMBERED}\n// end\n"),
+    "a `static` variable with the name of a header's": _LOCKED.replace(
+        _HOLE, "namespace deep { static char g_cfg[4]; }\n"
+        "int f(int a) { deep::g_cfg[a] = 1; return deep::g_cfg[q(a)]; }\n"
     ),
-}
+    "a header's `static` that a macro makes shorter, and that it uses": _edited(
+        '#include "cfg.h"', '#define LEN 4\n#include "cfg.h"', "g_cfg[a] = 1; return g_cfg[q(a)];"
+    ),
+    "an overload of a header's `static` function": _LOCKED.replace(_HOLE, _OF_CHAR),
+}  # fmt: skip
 CONTROLS = {
     "a function that uses a `static` function and variable for the first time": _filled(
         "buf[a] = q(a); return helper(a) + buf[1];"
+    ),
+    "a function that is the first to use a header's `static` variable": _filled(
+        "g_cfg[a] = 1; return g_cfg[q(a)];"
+    ),
+    "a function that is the first to use a header's `static` function": _filled(
+        "return of_cfg(a) * of_cfg(q(a));"
     ),
     "one that uses every `static` for the first time": _filled(
         "DebugText[a] = 1; moved[a] = q(a); zeros[a] = 2; deep::kept[a] = 3;"
@@ -135,11 +159,38 @@ CONTROLS = {
     "lines that no compiler reads behind a longer function": _filled(
         "\nreturn q(a) * 3;\n", _NUMBERED.replace(_HOLE, f"{_HOLE}#ifdef NEVER\nint a;\nint b;\n#endif\n")
     ),
+    "a function on joined lines": _filled(_ON_JOINED_LINES, _NUMBERED),
+    "joined lines behind a longer function": _filled("\n\nreturn q(a);\n", _JOINED_BEHIND),
+    "a longer function in a unit that had carriage returns": _filled("\nreturn q(a);", _JOINED_BEHIND),
+    "a longer function, and as many blank lines fewer behind a number": _filled(
+        "\n\nreturn q(a);", _NUMBERED
+    ),
+    "a longer function, and as many blank lines fewer behind them all": _filled(
+        "\n\nreturn q(a);", _NUMBERED + "int g_end;\n"
+    ),
+    "a longer function, and another comment behind a number": _filled(
+        "\n\n\nreturn q(a);", _NUMBERED.replace("STAMP;\n", "STAMP; /* one\nmore */\n// line\n")
+    ),
+    "a longer function, and blank lines before and in what is behind it": _filled(
+        "\nreturn q(a);",
+        _NUMBERED.replace("STAMP;", "\n\nSTAMP;").replace("{ return q(a + _", "{\n\nreturn q(a + _"),
+    ),
 }
 # The unit as it was, where that is not `_LOCKED`.
 _BEFORE = {
     "another number behind a longer function": _NUMBERED,
     "a function that is longer than before": _NUMBERED,
+    "another number behind joined lines": _NUMBERED,
+    "another number between other blank lines": _NUMBERED,
+    "a function on joined lines": _NUMBERED,
+    "joined lines behind a longer function": _JOINED_BEHIND,
+    "a longer function in a unit that had carriage returns": _JOINED_BEHIND.replace("\n", "\r\n"),
+    "a longer function, and as many blank lines fewer behind a number": _NUMBERED.replace(
+        "STAMP;\n", "STAMP;\n\n\n"
+    ),
+    "a longer function, and as many blank lines fewer behind them all": f"{_NUMBERED}\n\nint g_end;\n",
+    "a longer function, and another comment behind a number": _NUMBERED,
+    "a longer function, and blank lines before and in what is behind it": _NUMBERED,
     "a function that is shorter than before": _filled("\n\n\n\n\n\n\n\n    return 0;\n", _NUMBERED),
     "lines that no compiler reads behind a longer function": _NUMBERED.replace(
         _HOLE, f"{_HOLE}#ifdef NEVER\nint a;\n#endif\n"
@@ -147,6 +198,13 @@ _BEFORE = {
 }
 # With helpers allowed that no other file can see, as long as none is left in the object.
 _LOCAL = SourcePolicy(allow_tu_local_inline=True)
+
+
+def _numbered_between(helper: str, function: str) -> str:
+    ahead = "typedef short Count;\n"
+    return _LOCKED.replace(ahead, f"{helper}{ahead}STAMP;\n").replace(_HOLE, function)
+
+
 _USES = "int f(int a) { return helper(%s) + helper(%s); }\n"
 LOCAL_FAULTS = {
     "a new overload of a `static` function that nothing used": _LOCKED.replace(
@@ -155,8 +213,31 @@ LOCAL_FAULTS = {
     "a new overload in a namespace, and one that nothing used": _LOCKED.replace(
         _HOLE, "namespace { int helper(char x) { return q(x) * 9; } }\n" + _USES % ("(char)a", "q(a)")
     ),
+    "a new overload of a header's `static` function that nothing used": _LOCKED.replace(_HOLE, _OF_CHAR),
+    "a new template's variable with values in braces": _LOCKED.replace(
+        _HOLE, "template<class T> struct X { static int v[2]; };\n"
+        "template<class T> int X<T>::v[2] = { 5, 6 };\nint f(int a) { return X<int>::v[q(a)]; }\n"
+    ),
 }
-LOCAL_CONTROLS = dict(list(CONTROLS.items())[:2])  # the first uses of each `static`
+_HELPER = "inline int my_helper(int x) { return x * 5; }"
+_USES_HELPER = "int f(int a) {\nreturn my_helper(a) + q(a);\n}\n"
+# Variables of which a linker takes any copy, in the forms that these compilers take or refuse.
+VARIABLES = (
+    "static inline int g_var = 1;", "static inline int g_two[2] = { 1, 2 };",
+    "inline int g_one = 1, g_two = { 2 };", "inline int g_size(sizeof(struct { int a; }));",
+    "inline int g_sum = (1 > 0) + f<1>(2), g_two = { 2 };",
+    "__declspec(selectany) struct S { int a; } g_s = { 1 };",
+    "template<class T> int X<T>::v = 5;", "template<class T> int (X<T>::v)[2] = { 1, 2 };",
+)  # fmt: skip
+LOCAL_CONTROLS = dict(list(CONTROLS.items())[:3]) | {  # the first uses of each `static`
+    "a `static inline` helper that is put in": _LOCKED.replace(_HOLE, f"static {_HELPER}\n{_USES_HELPER}"),
+    "an `inline` helper in a namespace that is put in": _LOCKED.replace(
+        _HOLE, f"namespace {{ {_HELPER} }}\n{_USES_HELPER}"
+    ),
+    "a helper far ahead of the function, and a number between": _numbered_between(
+        f"static {_HELPER}\n", _USES_HELPER
+    ),
+}
 
 
 def lock_check_plants(checked: Refusal, folder: Path, unit: str) -> tuple[Checks, Checks]:
@@ -171,6 +252,7 @@ def lock_check_plants(checked: Refusal, folder: Path, unit: str) -> tuple[Checks
     controls: Checks = {}
     for number, (what, body) in enumerate({
         "function": "return helper(a) * helper(a + 1);", "variable": "\nbuf[a] = q(a);\nreturn buf[1];\n",
+        "variable, on joined lines": "\nbuf[a] = \\\nq(a);\nreturn buf[1];\n",
     }.items()):  # fmt: skip
         now = _filled(body, before)
         what = f"the check of a function that is the first to use a `static` {what}"
@@ -187,7 +269,12 @@ def _is_taken(compiler: str, what: str, why: str | None) -> bool:
 
 
 def lock_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, Checks]:
-    faults: Checks = {}
+    faults: Checks = {
+        f"a scan that does not see a variable in `{text}`": not any(
+            one.is_variable or one.is_unclear for one in definitions(OWN + text)
+        )
+        for text in VARIABLES
+    }
     controls: Checks = {}
     for compiler in compilers:
         for has_object in (True, False):
@@ -199,7 +286,8 @@ def lock_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, C
                     checks[f"{compiler}: a unit with {what}{told}"] = _is_taken(compiler, what, why)
         for units, checks in ((LOCAL_FAULTS, faults), (LOCAL_CONTROLS, controls)):
             for what, unit in units.items():
-                why = refusal(compiler, unit, _LOCKED, policy=_LOCAL)
+                before = _numbered_between("", _HOLE) if "number" in what else _LOCKED
+                why = refusal(compiler, unit, before, policy=_LOCAL)
                 told = f"{compiler}: a unit with {what}, where local ones are allowed"
                 checks[told] = _is_taken(compiler, what, why)
     return faults, controls

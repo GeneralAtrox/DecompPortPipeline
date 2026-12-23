@@ -273,6 +273,18 @@ def _scope_of(tokens: Tokens, is_template: bool) -> _Scope | None:
     return _Scope(found[0] if found else (None,), True, is_template=is_template)
 
 
+def _is_body(head: str, depth: int) -> bool:
+    """Whether the `{` behind a head begins the body of a function. It may also open the values of a
+    variable, a class, or something in parentheses that are still open."""
+    if depth:
+        return False
+    for tokens, is_template in (_read(head, has_shifts) for has_shifts in (False, True)):
+        scope = _scope_of(tokens, is_template)
+        if scope and scope.is_class or any(tokens[at] == "=" for at in _outside(tokens)):
+            return False
+    return True
+
+
 def definitions(code: str) -> Iterator[Definition]:
     """Every definition in the text. `OWN` and `HEADER` in it say whose the text behind them is."""
     code = _DIGRAPH.sub(lambda match: _MEANT[match[0]], _DIRECTIVE.sub("", code))
@@ -312,6 +324,7 @@ def definitions(code: str) -> Iterator[Definition]:
             start = at + 1
             is_inner = bool(scopes) and scopes[-1][1].is_block
             is_variable = mark != "}" and _VARIABLE.search(head) is not None
+            is_variable = is_variable and not (mark == "{" and _is_body(head, depth))
             if not is_inner and (mark == "{" or is_variable):
                 if all(_is_unclear(_read(head, has_shifts)[0]) for has_shifts in (False, True)):
                     yield Definition((), origins.is_own(*place), False, is_unclear=True)

@@ -24,6 +24,7 @@ from matching.multi_ver import (
 
 _OPENED = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"', re.MULTILINE)
 _SAID = re.compile(rb'#[ \t]*line[ \t]+\d+[ \t]+"([^"\r\n]*)"')
+PREPROCESS = {"cl.exe": "/E", "icl.exe": "/E", "mwcceppc.exe": "-E"}  # to write what macros become
 _COMPILES = re.compile(r"[-/](?:c|o|Fo.*)", re.DOTALL)
 _LOCALE = re.compile(rb"(?:__pragma\s*\(|#[ \t]*pragma\b)\s*setlocale\b")
 

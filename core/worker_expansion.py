@@ -17,7 +17,7 @@ from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
 from core.header_escape import include_folders, shown_folders
-from core.header_opened import marked_path, preprocessed
+from core.header_opened import PREPROCESS, marked_path, preprocessed
 from core.object_audit import extra_definition
 from core.source_definitions import own_definition
 from core.unit_lines import aligned
@@ -33,7 +33,6 @@ _MWCC_MARK = re.compile(
     rb'^/\* #line \d+\t"([^"\r\n]*)"\t/\* stack depth (\d+) \*/[^\r\n]*', re.MULTILINE
 )
 _MWCC_READ = re.compile(rb"^\t(.+?) ?\\?\r?$", re.MULTILINE)  # a line of what `-M` writes
-_OPTIONS = {"cl.exe": "/E", "icl.exe": "/E", "mwcceppc.exe": "-E"}
 
 
 class UnsealedRead(ValueError):
@@ -132,10 +131,11 @@ def _expanded(job, source: bytes, folder: Path, places: _Places, plain: bytes = 
     source without the `#line` of `aligned`, for which CodeWarrior would list it as a header."""
     name = Path(job.toolchain.command[-1]).name.lower()
     is_mwcc = name == "mwcceppc.exe"
-    written, error = preprocessed(job, source, folder, _OPTIONS[name])
+    written, error = preprocessed(job, source, folder, PREPROCESS[name])
     if is_mwcc and not error:
         listed, error = preprocessed(job, plain or source, folder, "-M")
         _check_reads(listed, places)
+    written = written.replace(b"\r\r\n", b"\r\n")  # MSVC's end of a line behind a `\\` that it keeps
     found = _parts_of_mwcc(written, job.source_name) if is_mwcc else _parts_of_cl(written, places)
     shown = str(folder).encode()  # in what `__FILE__` becomes, and another one for every compile
     spelled = shown.replace(b"\\", b"\\\\"), shown
@@ -154,7 +154,7 @@ def _with_any_folder(text: bytes, spelled: Sequence[bytes]) -> bytes:
 def _baseline(job, before: bytes, source: bytes, folder: Path, places: _Places) -> Parts:
     """The same for what a unit was before, with the line numbers that it has in `source`. Every try
     at its functions asks for that again."""
-    text = aligned(before, source)
+    text = aligned(before, source, job, folder)
     key = job.key(text), tuple(sorted(places.roots))
     if (parts := _baselines.get(key)) is None:
         parts = _expanded(job, text, folder, places, before)
@@ -193,7 +193,7 @@ def expansion_refusal(
     object of that, compiled as `aligned` with the source. Only what differs from them is judged,
     and all else that they declare has to stay."""
     name = Path(job.toolchain.command[-1]).name.lower()
-    if name not in _OPTIONS:
+    if name not in PREPROCESS:
         return f"{name} cannot show what the macros become"
     if name == "mwcceppc.exe" and b"stack depth" in source or _CL_MARK.search(source):
         return "text that looks like a mark of the preprocessor"

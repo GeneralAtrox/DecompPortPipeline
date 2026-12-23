@@ -17,7 +17,7 @@ from core.lock_plants import HEADERS, lock_check_plants, lock_plants
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText
 from core.stamp import short_temp_dir
-from core.unit_lines import aligned
+from core.unit_lines import aligned_to_compile
 from core.wave_check import CHECK_SPEC, check_builds, read_spec, spec_text
 from core.wave_fixture import run_wave, small_spec, writes
 from core.worker_expansion import expansion_refusal
@@ -262,7 +262,8 @@ def unit_refusal(
     with short_temp_dir(f"unit {compiler} {has_object} {policy} {unit} {before}") as folder:
         target = backend.compile_one(_KNOWN + _HOLE).slice_symbol(names[compiler])
         job = CompileJob(backend.toolchain, backend.flags, "no headers", target, sealed_files=sealed)
-        old = load_object(run_compiler(job, aligned(before.encode(), unit.encode()), folder), "plant")
+        was = aligned_to_compile(before.encode(), unit.encode(), job, folder)
+        old = load_object(run_compiler(job, was, folder), "plant")
         new = load_object(run_compiler(job, unit.encode(), folder), "plant")
         return expansion_refusal(
             job, unit.encode(), folder, policy, unit=new, symbol=names[compiler],

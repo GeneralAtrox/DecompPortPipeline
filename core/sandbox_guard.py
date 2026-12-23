@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.c_phases import Reading, plain_text, risky_readings
+from core.c_phases import _BLANK, _SHARP, Reading, plain_text, risky_readings
 from core.cleanroom import assert_clean_room_path
 from core.sealed_text import TamperError
 from core.worker_policy import STRICT, TUNING_PRAGMAS, SourcePolicy, policy_refusal
@@ -23,8 +23,10 @@ WORK_FILE = "work.cpp"
 CORE_SEALED = ("check.py", "lean_context.h", "dossier.md")
 MAX_WORK_BYTES = 1024 * 1024
 _FILE_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}")
-_TUNING_PRAGMA = re.compile(r"\s*(?:#|%:)\s*pragma\s+(\w+)")
-_TUNING_DEFINE = re.compile(rf"(?:#|%:)\s*define\s+(?:{'|'.join(sorted(TUNING_PRAGMAS))})\b")
+_TUNING_PRAGMA = re.compile(rf"{_BLANK}*{_SHARP}{_BLANK}*pragma{_BLANK}+(\w+)")
+_TUNING_DEFINE = re.compile(
+    rf"{_SHARP}{_BLANK}*define{_BLANK}+(?:{'|'.join(sorted(TUNING_PRAGMAS))})\b"
+)
 _ASSEMBLER_READS = re.compile(rb"\.(?:incbin|include)\b")
 _READING = re.compile(r"(?:#|%:)(?:include|import|using|embed)")
 _HIDING = re.compile(r"\b(?:include_alias|setlocale)\b")

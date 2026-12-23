@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol
 
-from core.c_phases import plain_text, risky_readings
+from core.c_phases import _BLANK, _SHARP, control_byte, plain_text, risky_readings
 from core.cleanroom import (
     CleanRoomViolation,
     assert_clean_room_path,
@@ -31,20 +31,26 @@ from matching.fast_verify import TargetSides, VerifyReport, verify_object_agains
 from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileError, Toolchain, run_compiler
 
-_INCLUDE = re.compile(r"^\s*(?:#|%:)\s*(?:include\w*|import)\s*[\"<]([^\">\n]+)", re.MULTILINE)
+_INCLUDE = re.compile(
+    rf"^{_BLANK}*{_SHARP}{_BLANK}*(?:include\w*|import){_BLANK}*[\"<]([^\">\n]+)", re.MULTILINE
+)
 # Pragmas of CodeWarrior and of the batches, which `c_phases` does not know. None names a file.
 _CODE_PRAGMA = re.compile(
-    r"#\s*pragma\s+(?:peephole|schedule(?:d|ing)?|fp_contract|optimi[sz]ation_level|push|pop|"
-    r"opt_\w+|global_optimizer|unused|pool_data|dont_inline|inline_\w+|auto_inline|use_lmw_stmw)\b"
+    rf"{_SHARP}{_BLANK}*pragma{_BLANK}+(?:peephole|schedule(?:d|ing)?|fp_contract|push|pop|"
+    r"optimi[sz]ation_level|opt_\w+|global_optimizer|unused|pool_data|"
+    r"dont_inline|inline_\w+|auto_inline|use_lmw_stmw)\b"
 )
 _LINKS = re.compile(r"[-/](?:link|Fe|LD|dll)", re.IGNORECASE)
 
 
 def check_source(source: str) -> None:
     """Refuse a source that reads a clean-room file, or that hides which file it reads."""
+    data = source.encode("utf-8", "surrogateescape")
+    if why := control_byte(data):
+        raise CleanRoomViolation(f"the source does not say what it reads: {why}")
     for name in _INCLUDE.findall(plain_text(source)):
         refuse_forbidden_names(name)
-    for reading in risky_readings(source.encode("utf-8", "surrogateescape")):
+    for reading in risky_readings(data):
         if reading.name is not None:
             assert_clean_room_path(reading.name)
         elif not _CODE_PRAGMA.match(reading.directive):

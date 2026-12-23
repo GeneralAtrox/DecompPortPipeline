@@ -18,7 +18,7 @@ from collections.abc import Callable, Iterable, Iterator
 from functools import lru_cache
 from typing import NamedTuple
 
-from core.c_phases import code_readings, shifted
+from core.c_phases import _BLANK, _SHARP, code_readings, shifted
 from core.definition_scan import _DIRECTIVE, _functions, _read, _variables, HEADER, OWN
 from core.definition_scan import definitions
 from core.source_definitions import has_name, is_same
@@ -29,10 +29,11 @@ from formats.base import SymbolDef
 
 Parts = tuple[tuple[bool, bytes], ...]
 _NO_CODE = frozenset("warning message region endregion".split())  # these pragmas change none
-_PRAGMA = re.compile(r"(?:#|%:)\s*pragma\s+(\w+)")
+_PRAGMA = re.compile(rf"{_BLANK}*{_SHARP}{_BLANK}*pragma{_BLANK}+(\w+)")
 _OPERATOR = re.compile(r"\b(?:__pragma|_Pragma)\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)")
 _PUT_ASIDE = re.compile("[\ue000-\ue0ff]+;")  # a directive, by `_aside`; a literal has a quote there
 _CUT = "\x03"  # stands where the function was
+_EMPTY = re.compile(rf"\bnamespace\b\s*\w*\s*\{{[\s{OWN}]*\}}")
 _STATEMENT = re.compile(r"[^;{}]*[;{}]?")
 _INCLUDED = re.compile(f"{HEADER}([0-9a-f]{{64}})")
 _SHOWN = re.compile(r"(#include <[0-9a-f]{8})[0-9a-f]{56}>")
@@ -110,7 +111,10 @@ def _codes(parts: Iterable[tuple[bool, bytes]], policy: SourcePolicy = STRICT) -
 
 @lru_cache(maxsize=16)
 def _readings_before(parts: Parts, name: str, policy: SourcePolicy) -> tuple[_Reading, ...]:
-    return tuple(_reading(code, symbol_names(name)) for code in _codes(parts, policy))
+    codes = _codes(parts, policy)
+    if policy.allow_tu_local_inline:
+        codes = list(map(_without_empty, codes))
+    return tuple(_reading(code, symbol_names(name)) for code in codes)
 
 
 def _known_bodies(before: Parts, policy: SourcePolicy) -> set[Body]:
@@ -132,7 +136,15 @@ def _without_new(code: str, known: set[Body], target: tuple[SymbolName, ...]) ->
     for _, start, end in _new_functions(code, known, target):
         kept.append(code[last:start])
         last = end
-    return "".join(kept) + code[last:]
+    return _without_empty("".join(kept) + code[last:])
+
+
+def _without_empty(code: str) -> str:
+    """The text without the namespaces that hold nothing, as one whose only function was taken out."""
+    count = 1
+    while count:
+        code, count = _EMPTY.subn(" ", code)
+    return code
 
 
 def _is_kept(now: _Reading, before: _Reading) -> bool:
@@ -179,9 +191,12 @@ def changed_unit(
 
 
 @lru_cache(maxsize=16)
-def _declared(parts: Parts) -> tuple[frozenset[Path], frozenset[Path]]:
-    """The full names of the functions that the source defines, and of its variables."""
+def _declared(parts: Parts, has_headers: bool) -> tuple[frozenset[Path], frozenset[Path]]:
+    """The full names of the functions that the source defines, and of its variables. With
+    `has_headers`, also of those that its headers define."""
     functions, variables = set(), set()
+    if has_headers:
+        parts = tuple((True, text) for _, text in parts)
     for code in _codes(parts):
         for body, *_ in bodies(code, has_statements=True):
             scopes = _namespaces(blanked(body.scopes))
@@ -224,17 +239,21 @@ def _added_names(parts: Parts, before: Parts, target: str) -> set[str | None]:
 def was_left_out(
     before: Callable[[], Parts], now: Parts | None = None, target: str = ""
 ) -> Callable[[SymbolDef], bool]:
-    """Tells of a symbol whether it is a variable or a function of the file alone that the source
-    had `before`. That it is still the same there is told by `changed_unit`. A name does not tell
-    one overload from another, so with the source as it is `now` none counts of which that has a
-    new one beside its function `target`."""
+    """Tells of a symbol whether it is a variable or a function of the file alone that the source or
+    a header of it had `before`. That it is still the same there is told by `changed_unit`. A name
+    does not tell one overload from another, so with the source as it is `now` none counts of which
+    that has a new one beside its function `target`."""
     added: list[set[str | None]] = []
 
     def is_known(symbol: SymbolDef) -> bool:
         if symbol.storage_class != "static" or symbol.is_weak:
             return False
-        names, known = symbol_names(symbol.name), _declared(before())[0 if symbol.is_function else 1]
-        if not any(is_same(path, name.path) for path in known for name in names):
+        names, index = symbol_names(symbol.name), 0 if symbol.is_function else 1
+        if not any(
+            is_same(path, name.path)
+            for has_headers in (False, True)  # the headers are long, and seldom asked for
+            for path in _declared(before(), has_headers)[index] for name in names
+        ):  # fmt: skip
             return False
         if now is not None and not added:
             added.append(_added_names(now, before(), target))

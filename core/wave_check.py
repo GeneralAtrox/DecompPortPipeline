@@ -27,7 +27,7 @@ from core.schema import SliceRecord
 from core.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
-from core.unit_lines import aligned
+from core.unit_lines import aligned_to_compile
 from core.worker_expansion import expansion_refusal, left_out_before
 from core.worker_policy import STRICT, SourcePolicy, policy_refusal
 from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_object
@@ -114,7 +114,7 @@ class Build:
         call for such numbers compiles it in `folder`."""
         if self.baseline is None:
             return None
-        text = aligned(self.baseline, source)
+        text = aligned_to_compile(self.baseline, source, self.job, folder)
         if (unit := self._before.get(text)) is None:
             try:
                 path = run_compiler(self.job, text, folder)

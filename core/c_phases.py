@@ -26,6 +26,9 @@ _LEXERS = tuple(
 )
 _BLANK = r"[\0-\t\v-\x20]"  # a compiler skips more than blanks and tabs; not the end of a line
 _SHARP = r"(?:#|%:)"
+# No source needs these, and compilers differ in what they make of them: CodeWarrior skips 4 and 5
+# like blanks, and MSVC takes 26 for the end of the file.
+_CONTROL = re.compile(rb"[\0-\x08\x0e-\x1f]")
 _READS = r"(include\w*|import|using|embed)\b"
 _ANY = re.compile(rf"{_SHARP}(?:[\0-\x20]|/\*.*?\*/)*{_READS}", re.DOTALL)
 _DIRECTIVE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*{_READS}([^\n]*)", re.MULTILINE)
@@ -115,6 +118,12 @@ def code_readings(data: bytes, *, keeps_literals: bool = False) -> set[str]:
 
     texts = _joined_readings(_decoded(data))
     return {lexer.sub(blank, text) for text in texts for lexer in _LEXERS}
+
+
+def control_byte(data: bytes) -> str | None:
+    """What is said of a source with a byte that is no text, or None."""
+    found = _CONTROL.search(data)
+    return found and f"a control byte {found[0][0]:#04x}, which compilers read in different ways"
 
 
 def pragma_words(code: str) -> Iterator[str]:

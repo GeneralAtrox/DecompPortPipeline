@@ -13,7 +13,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from core.c_phases import code_readings, included_names, pragma_words
+from core.c_phases import _BLANK, _SHARP, code_readings, control_byte, included_names, pragma_words
 from core.codec import Record
 from core.schema import PAD_NAME
 from core.windows_names import names_stream, usual_path
@@ -34,13 +34,13 @@ _PLACED = re.compile(
     rf"\b(?:__declspec|_declspec|__attribute__|__attribute){_INSIDE}"
     r"\b_*(?:allocate|code_seg|section|alias|ifunc|constructor|destructor)_*\b"
 )
-_LINE = re.compile(r"^\s*(?:#|%:)\s*(?:line\b|\d)", re.MULTILINE)
-_DIRECTIVE = re.compile(r"^\s*(?:#|%:)\s*(include|define)\b([^\n]*)", re.MULTILINE)
+_LINE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*(?:line\b|\d)", re.MULTILINE)
+_DIRECTIVE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*(include|define)\b([^\n]*)", re.MULTILINE)
 # What stands in the folder of a compile and is not sealed: the source itself, and what is written.
 _OF_THE_COMPILE = frozenset("work.cpp work.obj compiler.log opened.i opened.log".split())
 _COMPILER_NAME = re.compile(r"\w*\$\w*")
 # No value, or a number: `#define Next Callee2` gives a header's function another name.
-_SIMPLE_MACRO = re.compile(r"\s*\w+(?:\s+\(?-?\d\w*\)?)?\s*")
+_SIMPLE_MACRO = re.compile(rf"{_BLANK}*\w+(?:{_BLANK}+\(?-?\d\w*\)?)?{_BLANK}*")
 
 
 @dataclass(frozen=True)
@@ -92,6 +92,8 @@ def expanded_refusal(data: bytes, policy: SourcePolicy = STRICT) -> str | None:
 
 def policy_refusal(data: bytes, policy: SourcePolicy = STRICT) -> str | None:
     """Why a source may not be compiled, or None."""
+    if why := control_byte(data):
+        return why
     for name in included_names(data):
         if names_stream(name) or usual_path(name) in _OF_THE_COMPILE:
             return f"it includes itself, or a file that is no header: {name[:80]!r}"

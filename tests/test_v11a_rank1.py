@@ -214,6 +214,17 @@ def test_real_units_whose_function_is_the_first_to_use_a_static(work):
             found = compiler.refusals(unit, symbol, packed, before)
             assert found.keys() == set(WINDOWS_BUILDS), (what, found)
             assert all("changes more" in why and "#include <" in why for why in found.values()), (what, found)
+        # The `static` of a header, `CreatureMindVersion.h`, that no other function of the unit uses.
+        unit, start = "Black/CreatureMentalSaveAndLoad.cpp", "?Load@Creature@@UAEHAAVGameOSFile@@@Z"
+        whole = (BW1_ROOT / "src" / unit).read_bytes()
+        head = b"bool32_t Creature::Load(GameOSFile& file)\r\n{"  # it has overloads, so `stubbed` gives none
+        first, _, rest = whole.partition(head)
+        body, _, last = rest.partition(b"\r\n}\r\n")
+        assert b"MindSavedInsideCitadel" in body and b"MindSavedInsideCitadel" not in first + last
+        before = first + head + b"\r\n\treturn 0;\r\n}\r\n" + last
+        assert compiler.refusals(unit, start, whole, before) == {}
+        shadowed = whole.replace(b"\n", b"\nnamespace other { static int MindSavedInsideCitadel[4]; }\n", 1)
+        assert compiler.refusals(unit, start, shadowed, before).keys() == set(WINDOWS_BUILDS)
 
 
 # `static_assert` stands behind these, and gives a type the number of its line.
