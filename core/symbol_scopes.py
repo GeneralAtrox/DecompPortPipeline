@@ -23,6 +23,8 @@ _MWCC_OPERATORS = dict(zip(
     "/= %= >>= <<= &= |= ^= new[] delete[]".split(),
 ))  # fmt: skip
 _MSVC_MADE = re.compile(r"\?\?_[7-9A-TW-Z_]")  # tables, literals, type records, deleting destructors
+# Behind the scopes of `V& operator=(const V&)`: how it is called, and the same class twice.
+_MSVC_ASSIGNS = re.compile(r"[A-Z][EFI]*[A-D][A-Z]A[EFI]*A[TUV](.+)(?:A|\$\$Q)[EFI]*[AB][TUV]\1@Z$")
 _MWCC_THUNK = re.compile(r"@(?:\d+@)+")
 _MWCC_LOCAL = re.compile(r"(\w+)\$localstatic\d+\$(.+)")
 _MWCC_CONVERSION = re.compile(r"__op[CVPR]*(?:[US]?[a-z]|\d+\D.*|[QFA]\d?.*)")
@@ -37,9 +39,9 @@ def operator_name(sign: str) -> str:
 @dataclass(frozen=True)
 class SymbolName:
     """`within` is the function whose static variable this is. `is_implicit` is true of what a
-    class has without being told: a constructor, a destructor, an assignment. `is_plain` names have
-    no decoration that says where they belong. `is_start` is the code that gives a static member of
-    a template its first value."""
+    class has without being told: a constructor, a destructor, an assignment from the same class.
+    `is_plain` names have no decoration that says where they belong. `is_start` is the code that
+    gives a static member of a template its first value."""
 
     path: Path
     within: Path | None = None
@@ -73,6 +75,7 @@ class _Reader:
     def __init__(self, text: str, at: int = 0) -> None:
         self.text, self.at, self.known = text, at, []
         self.within: Path | None = None
+        self.places = ""  # where in `known` the scopes that were read last are
 
     def _next(self) -> str:
         if self.at >= len(self.text):
@@ -104,9 +107,19 @@ class _Reader:
             return SymbolName((*scopes, own), is_implicit=True)
         is_static = self.within is not None and scopes == self.within
         return SymbolName(
-            (*scopes, own), self.within if is_static else None, own == operator_name("="),
+            (*scopes, own), self.within if is_static else None, self._is_assignment(),
             is_start=self.text.endswith("$E"),
         )  # fmt: skip
+
+    def _is_assignment(self) -> bool:
+        """Whether this is `operator=` of a class for the same class, told behind its scopes. MSVC
+        writes a name out only once: the class is `01@` there, and `0...` inside a function."""
+        found = _MSVC_ASSIGNS.search(self.text, self.at)
+        if not found or not self.text.startswith("??4"):
+            return False
+        if self.within is not None:
+            return found[1].startswith("0")
+        return found.start() == self.at and found[1] == f"{self.places}@"
 
     def _own_name(self) -> str:
         """`0` and `1` for a constructor and a destructor."""
@@ -135,11 +148,14 @@ class _Reader:
     def _scopes(self) -> Path:
         """What encloses a name, the outermost first."""
         found: list[str | None] = []
+        places = ""
         while not self._takes("@"):
+            index = len(self.known)
             if self._takes("?$"):
                 found.insert(0, self._template())
             elif self._takes("?A") or self._takes("?%"):
                 self._until_at()  # a namespace without a name
+                self.known.append("")
                 found.insert(0, "")
             elif self._takes("?"):  # the block of a function, whose whole symbol follows
                 self._number()
@@ -154,6 +170,8 @@ class _Reader:
             else:
                 self.known.append(self._until_at())
                 found.insert(0, self.known[-1])
+            places += str(index)
+        self.places = places
         return tuple(found)
 
     def _number(self) -> None:
@@ -261,18 +279,20 @@ def _mwcc_name(symbol: str) -> SymbolName | None:
         if symbol.startswith("__", at) and (found := _mwcc_scopes(symbol[at + 2 :])):
             scopes, rest = found
             if (scopes or rest) and _MWCC_REST.fullmatch(rest):
-                return _mwcc_own(symbol[:at], scopes)
+                written = symbol[at + 2 : len(symbol) - len(rest)]
+                is_same = rest in (f"FRC{written}", f"FR{written}")  # it takes its own class
+                return _mwcc_own(symbol[:at], scopes, is_same)
         at += 1
     return None
 
 
-def _mwcc_own(text: str, scopes: Path) -> SymbolName:
+def _mwcc_own(text: str, scopes: Path, takes_itself: bool) -> SymbolName:
     name = text.partition("<")[0]
     if scopes and name in ("__ct", "__dt"):
         return SymbolName((*scopes, "~" * (name == "__dt") + scopes[-1]), is_implicit=True)
     if name.startswith("__") and name[2:] in _MWCC_OPERATORS:
         own = operator_name(_MWCC_OPERATORS[name[2:]])
-        return SymbolName((*scopes, own), is_implicit=name == "__as")
+        return SymbolName((*scopes, own), is_implicit=name == "__as" and takes_itself)
     if scopes and _MWCC_CONVERSION.fullmatch(text):
         return SymbolName((*scopes, operator_name("")))
     return SymbolName((*scopes, name))

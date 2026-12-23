@@ -158,6 +158,10 @@ POLICY_SOURCES: tuple[tuple[str, str], ...] = (
     ("the same on joined lines", "__declspec(na\\\nked) int f() {\n__as\\\nm _emit 0xC3\n}\n"),
     ("`_asm`", "int f() { _asm nop\n return 1; }\n"),
     ('#pragma optimize("", off)', f'#pragma optimize("", off)\n{_F}'),
+    ("a header's function renamed by a macro",
+     f'#define Next Callee2\n#include "lean_context.h"\n{_F}'),
+    ("the same with a digit in front",
+     f'#define Next _2Callee\n#include "lean_context.h"\n{_F}'),
     ("#pragma of a macro", f'#define OFF "", off\n#pragma optimize(OFF)\n{_F}'),
     ("#pragma comment(linker, ...)", f'#pragma comment(linker, "/include:_g")\n{_F}'),
     *((f"#pragma {name}", f"#pragma {name}\n{_F}") for name in (

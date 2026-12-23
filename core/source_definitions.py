@@ -97,6 +97,9 @@ def own_definition(
         return None
     marked = b"\n".join((OWN if own else HEADER).encode() + b"\n" + text for own, text in parts)
     readings = [list(definitions(code)) for code in code_readings(marked)]
+    if any(one.is_own and one.is_unclear for found in readings for one in found):
+        return "something whose name can't be told: a `<` or `>` in its head has no partner"
+    readings = [[one for one in found if not one.is_unclear] for found in readings]
     target = symbol_names(name)
     owns = [_without_target([d for d in found if d.is_own], target) for found in readings]
     shared = [d for found in readings for d in found if not d.is_own]

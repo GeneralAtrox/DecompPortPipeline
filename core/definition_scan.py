@@ -3,7 +3,7 @@ full name of each. The text is one that a preprocessor wrote, without comments, 
 
 This reads heads, not bodies: what stands before each `{` or `;` that is in no parentheses. A
 declarator may stand in as many parentheses as its author likes. Where a head can be read in two
-ways, both names are given.
+ways, both names are given. Where its `<` and `>` can't be paired, it is said to be unclear.
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 from bisect import bisect_right
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import chain
 from typing import NamedTuple
 
 from core.symbol_scopes import Path, operator_name
@@ -26,7 +27,7 @@ _OPERATOR = re.compile(
     r"\boperator\b\s*(\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|->\*?|<<=|>>=|<<|>>|&&|\|\|"
     r"|\+\+|--|[-+*/%^&|=!<>]=|[-+*/%^&|~!=<>,]|[^()]*)"
 )
-_TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|\S")
+_TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|>>|[<>=!]=|\S")
 _LABEL = re.compile(r"\s*(?!case\b|default\b)\w+\s*:(?!:)")  # `public:` too
 _VARIABLE = re.compile(r"\btemplate\b|\b_*(?:selectany|weak|inline|constexpr)_*\b")
 _ANY_COPY = re.compile(r"_*(?:selectany|weak|inline|constexpr)_*")
@@ -49,12 +50,14 @@ Tokens = list[str]
 
 
 class Definition(NamedTuple):
-    """`path` is the full name. None in it is a class without a name; at its start, any scopes."""
+    """`path` is the full name. None in it is a class without a name; at its start, any scopes.
+    It is empty if `is_unclear`: then no name could be told for certain."""
 
     path: Path
     is_own: bool  # any part of its head is the source's
     is_template: bool
     is_variable: bool = False
+    is_unclear: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,12 +114,26 @@ def _cut(tokens: Tokens, *signs: str) -> Tokens:
     return tokens[:end]
 
 
-def _read(head: str) -> tuple[Tokens, bool]:
-    """The tokens of a head, and whether it is a template's."""
+def _is_unclear(tokens: Tokens) -> bool:
+    """Whether some `<` never closes, as in `Get<1<2>(int)`, or some `>` closes none."""
+    tokens = _cut(tokens, ":", "=")
+    for at in _outside(tokens):
+        if tokens[at] in ("<", ">"):
+            return True
+        if tokens[at] == "(" and _is_unclear(tokens[at + 1 : _close(tokens, at)]):
+            return True
+    return False
+
+
+def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
+    """The tokens of a head, and whether it is a template's. `>>` closes two templates, or it is a
+    shift, as every `>>` was before C++11."""
     while label := _LABEL.match(head):
         head = head[label.end() :]
     text = _OPERATOR.sub(lambda m: f" {_operator(m[1])} ", _MARKS.sub(" ", head))
     tokens, is_template = _TOKEN.findall(text), False
+    if not has_shifts:
+        tokens = [sign for one in tokens for sign in ([">", ">"] if one == ">>" else [one])]
     while tokens and tokens[0] in ("template", "export"):
         end = _close(tokens, 1) if tokens[1:2] == ["<"] else 0
         if end is None:
@@ -161,10 +178,9 @@ def _last_name(tokens: Tokens) -> tuple[Path, int] | None:
         at -= 1
         before = at - 1
         if before >= 0 and tokens[before] == ">":
-            start = _open(tokens, before)
-            if start is None:
+            before = (_open(tokens, before) or 0) - 1
+            if before < 0 or not _is_name(tokens[before]):  # `X<1<2>::m`
                 return (None, *path), 0
-            before = start - 1
         if before < 0 or not _is_name(tokens[before]):  # `int ::f(int)`
             break
         path.insert(0, tokens[before])
@@ -174,29 +190,28 @@ def _last_name(tokens: Tokens) -> tuple[Path, int] | None:
 
 def _is_alone(tokens: Tokens, found: tuple[Path, int]) -> bool:
     """Whether nothing before a name could be the type of it. It may then be the type itself, as
-    `Foo` in `inline Foo (Callee)(int)`."""
-    return len(found[0]) == 1 and all(token in _SPECIFIERS for token in tokens[: found[1]])
+    `Foo` in `struct Foo (X<int>::v)`."""
+    return all(token in _SPECIFIERS | _CLASS | {"enum"} for token in tokens[: found[1]])
 
 
 def _functions(tokens: Tokens, is_called: bool = False) -> Iterator[Path]:
     """The names of functions that a head without its body may declare. `is_called` says that the
-    parameters stand behind the tokens."""
+    parameters stand behind the tokens. A name before parentheses may be that of the function or its
+    type, as in `V::T (V::m(int a))`, so what is inside is always looked at."""
     tokens = _cut(tokens, ":", "=")
     if is_called and "(" not in tokens and (name := _last_name(tokens)):
         yield name[0]
     for at in _outside(tokens):
-        if tokens[at] != "(" or (end := _close(tokens, at)) is None:
+        if tokens[at] not in ("(", "<"):
             continue
-        inside, after = tokens[at + 1 : end], tokens[end + 1 : end + 2]
-        found = _last_name(tokens[:at])
-        if found:
+        found, end = _last_name(tokens[:at]), _close(tokens, at)
+        if found and (end or tokens[at] == "<"):  # the `<` never closes: `Get<1<8>>A<2>(int)`
             yield found[0]
-        before = tokens[at - 1] if at else "*"
-        is_type = not found and (before in _KEYWORDS - _CONTROL or before in "*&>")
-        if after == ["("] or is_type or found and _is_alone(tokens, found):
-            if len(_cut(inside, ",")) < len(inside):
-                continue  # parameters
-            yield from _functions(inside, after == ["("] or is_called and not found)
+        if end is None or tokens[at] == "<":
+            continue
+        inside, is_followed = tokens[at + 1 : end], tokens[end + 1 : end + 2] == ["("]
+        if len(_cut(inside, ",")) == len(inside):  # else they are parameters
+            yield from _functions(inside, is_followed or is_called and not found)
 
 
 def _variables(tokens: Tokens) -> Iterator[Path]:
@@ -213,8 +228,10 @@ def _variable(tokens: Tokens) -> Iterator[Path]:
     found = _last_name(tokens[:start])
     if found:
         yield found[0]
-    if start is not None and (not found or len(found[0]) > 1 or _is_alone(tokens, found)):
-        yield from _variable(tokens[start + 1 : _close(tokens, start)])
+    if start is not None:
+        is_type = not found or len(found[0]) > 1 or _is_alone(tokens, found)
+        inside = _variable(tokens[start + 1 : _close(tokens, start)])
+        yield from (path for path in inside if is_type or len(path) > 1)
 
 
 # --- the text ---------------------------------------------------------------------------------
@@ -292,7 +309,12 @@ def definitions(code: str) -> Iterator[Definition]:
         else:
             head, place = code[start:at], (start, at + 1)
             start = at + 1
-            if mark != "}" and _VARIABLE.search(head):
+            is_inner = bool(scopes) and scopes[-1][1].is_block
+            is_variable = mark != "}" and _VARIABLE.search(head) is not None
+            if not is_inner and (mark == "{" or is_variable):
+                if all(_is_unclear(_read(head, has_shifts)[0]) for has_shifts in (False, True)):
+                    yield Definition((), origins.is_own(*place), False, is_unclear=True)
+            if is_variable:
                 tokens, is_template = _read(head)
                 is_any = any(map(_ANY_COPY.fullmatch, re.findall(r"\w+", head)))
                 paths = (p for p in _variables(tokens) if is_any or is_template and len(p) > 1)
@@ -300,12 +322,13 @@ def definitions(code: str) -> Iterator[Definition]:
             if mark == "{":
                 tokens, is_template = _read(head)
                 scope = _scope_of(tokens, is_template)
-                if not tokens and since_brace < place[0]:  # `int f(a) int a; {`, as in old C
+                if not tokens and since_brace < place[0] and not is_inner:  # `int f(a) int a; {`
                     place = since_brace, at + 1
                     for one in code[since_brace:at].split(";"):
                         yield from found(_functions(_read(one)[0]), place, [], False, False)
-                elif scope is None and tokens and tokens[0] not in _CONTROL:
-                    yield from found(_functions(tokens), place, tokens, is_template, False)
+                elif scope is None and tokens and tokens[0] not in _CONTROL and tokens[-1] != "=":
+                    names = chain(_functions(tokens), _functions(_read(head, True)[0]))
+                    yield from found(names, place, tokens, is_template, False)
                 scopes.append((depth, scope or _Scope(is_block=True)))
                 if scope:
                     opened.add(around())

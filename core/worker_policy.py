@@ -39,7 +39,8 @@ _DIRECTIVE = re.compile(r"^\s*(?:#|%:)\s*(include|define)\b([^\n]*)", re.MULTILI
 # What stands in the folder of a compile and is not sealed: the source itself, and what is written.
 _OF_THE_COMPILE = frozenset("work.cpp work.obj compiler.log opened.i opened.log".split())
 _COMPILER_NAME = re.compile(r"\w*\$\w*")
-_SIMPLE_MACRO = re.compile(r"\s*\w+(?:\s+\(?-?\w*\d\w*\)?)?\s*")  # no value, or a number
+# No value, or a number: `#define Next Callee2` gives a header's function another name.
+_SIMPLE_MACRO = re.compile(r"\s*\w+(?:\s+\(?-?\d\w*\)?)?\s*")
 
 
 @dataclass(frozen=True)
