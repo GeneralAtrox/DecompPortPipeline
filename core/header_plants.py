@@ -25,6 +25,9 @@ from core.header_snapshot import (
     verify_snapshot_intact,
 )
 from core.header_sources import HeaderSources
+from core.hidden_plants import CONTROLS as HIDDEN_CONTROLS
+from core.hidden_plants import FAULTS as HIDDEN_FAULTS
+from core.hidden_plants import HiddenProject
 from core.layout_plants import CONTROLS as LAYOUT_CONTROLS
 from core.layout_plants import FAULTS as LAYOUT_FAULTS
 from core.layout_plants import LayoutProject
@@ -252,6 +255,10 @@ def run_header_plants(folder: Path | None = None) -> PlantReport:
     recheck = RecheckProject(folder / "recheck", _mock)
     faults |= {name: check(recheck) for name, check in RECHECK_FAULTS.items()}
     controls |= {name: check(recheck) for name, check in RECHECK_CONTROLS.items()}
+    (folder / "hidden").mkdir()
+    hidden = HiddenProject(folder / "hidden", _mock)
+    faults |= {name: check(hidden) for name, check in HIDDEN_FAULTS.items()}
+    controls |= {name: check(hidden) for name, check in HIDDEN_CONTROLS.items()}
     return judge_plants(faults, controls)
 
 

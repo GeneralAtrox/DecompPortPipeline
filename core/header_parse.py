@@ -9,12 +9,19 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Callable, Iterator
 
 _QUOTED = r'"(?:\\.|[^"\\\n])*"' + r"|'(?:\\.|[^'\\\n])*'"
 _COMMENT = re.compile(rf"//(?:\\\n|[^\n])*|/\*.*?\*/|{_QUOTED}", re.DOTALL)
 _DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(\w+)((?:\\\n|[^\n])*)", re.MULTILINE)
 _VISIBLE = re.compile(r"[^\n]")
+# Stands in the code where a file is included, or where a directive is that nobody knows. A blank for
+# every other purpose.
+UNREAD = "\x1f"
+_KNOWN = frozenset(
+    "if ifdef ifndef elif else endif define undef pragma line error warning ident".split()
+)
 _DEFINE = re.compile(r"\s*(\w+)(\([^)]*\))?(.*)", re.DOTALL)
 _STOP = re.compile(rf"[;{{}}]|{_QUOTED}")
 _BRACE = re.compile(rf"[{{}}]|{_QUOTED}")
@@ -51,6 +58,7 @@ def blank(text: str) -> str:
     return _VISIBLE.sub(" ", text)
 
 
+@lru_cache(maxsize=16384)  # the trees of all builds share the headers
 def without_comments(text: str) -> str:
     return _COMMENT.sub(lambda m: m[0] if m[0][0] in "\"'" else blank(m[0]), text)
 
@@ -169,14 +177,18 @@ class SourceText:
         return found[-1] if found else None
 
 
-def preprocess(raw: str, defines: dict[str, Macro], global_value: Lookup) -> SourceText:
+def preprocess(
+    raw: str, defines: dict[str, Macro], global_value: Lookup,
+    in_doubt: Callable[[str], bool] = lambda name: False,
+) -> SourceText:  # fmt: skip
     """`global_value` knows macros of other files. They count in `#if` only: whether another file
-    was included before is not known, so for `#ifdef` they are not defined."""
+    was included before is not known, so for `#ifdef` they are not defined. Every branch is active
+    whose condition holds a name that is `in_doubt`."""
     text = without_comments(raw)
     macros, own, includes = dict(defines), {}, []
     packs, pack_stack, pack = [], [], None
     pieces, at = [], 0
-    stack: list[tuple[bool, bool, bool]] = []  # active outside, a branch was taken, active now
+    stack: list[tuple[bool, bool, bool]] = []  # active outside, a branch was taken, in doubt
     active = True
 
     def value(name: str) -> int | None:
@@ -198,17 +210,19 @@ def preprocess(raw: str, defines: dict[str, Macro], global_value: Lookup) -> Sou
 
     for match in _DIRECTIVE.finditer(text):
         before = text[at : match.start()]
-        pieces += (before if active else blank(before), blank(match[0]))
         at, (name, rest) = match.end(), match.groups()
+        mark = UNREAD if active and name not in _KNOWN else ""
+        pieces += (before if active else blank(before), mark + blank(match[0])[len(mark) :])
         if name in ("if", "ifdef", "ifndef"):
             word = (rest.split() or [""])[0]
             taken = active and (holds(rest) if name == "if" else (word in macros) == (name[2] == "d"))
-            stack.append((active, taken, taken))
-            active = taken
+            doubt = active and any(map(in_doubt, re.findall(r"[A-Za-z_]\w*", rest)))
+            stack.append((active, taken, doubt))
+            active = taken or doubt
         elif name in ("elif", "else") and stack:
-            outside, done, _ = stack[-1]
-            active = outside and not done and (name == "else" or holds(rest))
-            stack[-1] = outside, done or active, active
+            outside, done, doubt = stack[-1]
+            active = outside and (doubt or not done and (name == "else" or holds(rest)))
+            stack[-1] = outside, done or active, doubt
         elif name == "endif" and stack:
             active = stack.pop()[0]
         elif not active:

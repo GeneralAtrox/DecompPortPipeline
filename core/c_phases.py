@@ -1,6 +1,6 @@
 """Read C and C++ text as a compiler does before it looks for directives: trigraphs, joined lines,
 comments. Compilers differ in some of that, so a text has several readings; what must not be in it
-must be in none of them."""
+must be in none of them. What MSVC itself opens is asked in `header_opened`."""
 from __future__ import annotations
 
 import codecs
@@ -28,10 +28,33 @@ _BLANK = r"[\0-\t\v-\x20]"  # a compiler skips more than blanks and tabs; not th
 _SHARP = r"(?:#|%:)"
 _READS = r"(include\w*|import|using|embed)\b"
 _ANY = re.compile(rf"{_SHARP}(?:[\0-\x20]|/\*.*?\*/)*{_READS}", re.DOTALL)
-_HARMLESS = re.compile(r"[ \t]*(?:\"(?![A-Za-z]:|[\\/])[^\"\n]*\"|<(?![A-Za-z]:|[\\/])[^>\n]*>)")
 _DIRECTIVE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*{_READS}([^\n]*)", re.MULTILINE)
 _LITERAL = r"(\"[^\"\n]+\"|<[^>\n]+>)"
 _NAMED = re.compile(rf"{_BLANK}*{_LITERAL}")
+_BLANKS = "".join(map(chr, range(0x21)))
+_LONE_RETURN = re.compile(rb"\r(?!\n)")
+# MSVC expands macros in a `#pragma`, so only one that begins with a known word is what it seems, and
+# no macro may have the name of such a word.
+SAFE_PRAGMAS = frozenset(
+    "once pack warning comment data_seg code_seg bss_seg const_seg init_seg inline_depth "
+    "inline_recursion auto_inline intrinsic function optimize message hdrstop vtordisp component "
+    "push_macro pop_macro pointers_to_members setlocale runtime_checks check_stack strict_gs_check "
+    "section alloc_text deprecated region endregion "
+    # Other compilers' pragmas, which headers of MSVC, DirectX and games hold. MSVC skips them.
+    "aux clang export force_align map option parameter".split()
+)
+_RESERVED = SAFE_PRAGMAS | {"include_alias"}
+_PRAGMA = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*pragma\b{_BLANK}*(\w*)([^\n]*)", re.MULTILINE)
+_PRAGMA_OPERATOR = re.compile(r"\b(?:__pragma|_Pragma)\b(?:\s*\(\s*(?:L?\"\s*)?(\w+))?[^\n]*")
+_DEFINE = re.compile(rf"^{_BLANK}*{_SHARP}{_BLANK}*define\b{_BLANK}*(\w+)", re.MULTILINE)
+# Any other `#pragma` or `#define` than a plain one that is allowed: quick to look for.
+_UNUSUAL = re.compile(
+    rf"{_SHARP}(?:[\0-\x20]|/\*.*?\*/)*(?:"
+    rf"pragma\b(?![ \t]+(?:{'|'.join(sorted(SAFE_PRAGMAS - {'hdrstop'}))})\b)|"
+    rf"define\b(?![ \t]+(?!(?:{'|'.join(sorted(_RESERVED))})\b)[A-Za-z_]))"
+    r"|\b(?:__pragma|_Pragma)\b|include_alias",
+    re.DOTALL,
+)
 _ALIAS = re.compile(
     rf"^{_BLANK}*{_SHARP}{_BLANK}*pragma{_BLANK}+include_alias{_BLANK}*\({_BLANK}*{_LITERAL}"
     rf"{_BLANK}*,{_BLANK}*{_LITERAL}{_BLANK}*\)",
@@ -42,7 +65,7 @@ _ALIAS = re.compile(
 @dataclass(frozen=True)
 class Reading:
     """A directive that makes the compiler read another file. `name` is None where the text does
-    not say which, as in `#include MACRO`."""
+    not say which, as in `#include MACRO`, or whether, as in `#pragma MACRO`."""
 
     directive: str
     name: str | None
@@ -64,15 +87,13 @@ def plain_text(text: str) -> str:
 
 
 def _decoded(data: bytes) -> str:
-    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
-        return data.decode("utf-16", "replace").lstrip("\ufeff")
     return data.removeprefix(codecs.BOM_UTF8).decode("latin-1")
 
 
 def _joined_readings(text: str) -> set[str]:
     """With and without trigraphs, and with the lines joined in either way."""
     text = text.replace("\r\n", "\n")
-    texts = {text, text.replace("\r", "\n")} if "\r" in text else {text}
+    texts = {text}
     if "??" in text:
         texts |= set(map(replace_trigraphs, texts))
     if "\\" not in text and "??/" not in text:
@@ -83,17 +104,24 @@ def _joined_readings(text: str) -> set[str]:
 def _is_harmless(text: str) -> bool:
     """Whether each include names a file by a plain relative path, commented out or not. That is
     quick to see, and true for nearly every header."""
-    if "include_alias" in text:
+    if _UNUSUAL.search(text):
         return False
     for match in _ANY.finditer(text):
-        named = _HARMLESS.match(text, match.end())
-        if not match[1].startswith("include") or not named or ".." in named[0]:
+        named = _NAMED.match(text, match.end())
+        if not match[1].startswith("include") or not named or is_risky(_name(named[1])):
             return False
     return True
 
 
 def risky_readings(data: bytes) -> tuple[Reading, ...]:
-    """What a source or a header may read by a full path, by `..`, or without saying what."""
+    """What a source or a header may read by a full path, by `..`, or without saying what.
+
+    MSVC skips a zero byte anywhere, and reads a carriage return in ways of its own. No text of a
+    project needs either, UTF-16 aside, which the compilers of these games can't read."""
+    if b"\0" in data:
+        return (Reading("there is a zero byte in it", None),)
+    if _LONE_RETURN.search(data):
+        return (Reading("there is a carriage return without a line feed in it", None),)
     found: dict[Reading, None] = {}
     for text in _joined_readings(_decoded(data)):
         if not _is_harmless(text):
@@ -107,14 +135,29 @@ def _readings(code: str) -> Iterator[Reading]:
         named = _NAMED.match(match[2])
         if not named or not match[1].startswith("include"):  # a type library, an assembly
             yield Reading(f"#{match[1]}{match[2]}".strip(), None)
-        elif is_risky(name := named[1][1:-1].strip()):
+        elif is_risky(name := _name(named[1])):
             yield Reading(f"#{match[1]} {named[1]}", name, named[1][0] == '"')
     aliases = list(_ALIAS.finditer(code))
     for match in aliases:
-        if is_risky(name := match[2][1:-1].strip()):
+        if is_risky(name := _name(match[2])):
             yield Reading(f"#pragma include_alias to {match[2]}", name)
     if len(re.findall(r"\binclude_alias\b", code)) > len(aliases):
         yield Reading("include_alias", None)
+    for match in _PRAGMA.finditer(code):
+        is_file = match[1] == "hdrstop" and "(" in match[2]  # it may name a PCH
+        if match[1] not in _RESERVED or is_file:
+            yield Reading(match[0].strip(), None)
+    for match in _PRAGMA_OPERATOR.finditer(code):
+        if match[1] not in SAFE_PRAGMAS:
+            yield Reading(match[0].strip(), None)
+    for match in _DEFINE.finditer(code):
+        if match[1] in _RESERVED:
+            yield Reading(f"it defines {match[1]}, the name of a pragma", None)
+
+
+def _name(literal: str) -> str:
+    """The file that `"name"` or `<name>` means: MSVC skips blanks behind `<`."""
+    return literal[1:-1].strip(_BLANKS)
 
 
 def is_risky(name: str) -> bool:

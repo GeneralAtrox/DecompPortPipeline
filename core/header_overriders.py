@@ -1,29 +1,42 @@
 """Find the classes whose virtual tables a change can reach, but that no compile here shows.
 
 The canary compares the tables of the classes that it can name and define in one file. A class
-inside another one, a template, and the second class of a name that two headers define are none of
-those. For these the text decides: a class whose body never mentions the old or the new name of the
-function has the same table order as before. Any other is reason enough to refuse.
+inside another one, a template, one that macros write, and the second class of a name that two
+headers define are none of those. For these the text decides, as it stands and with its macros
+expanded: a class whose body never mentions the old or the new name of the function has the same
+table order as before. Any other is reason enough to refuse, and so is a body that can't be read
+whole: it includes a file, or puts names together with `##`.
 """
 from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
 from core.header_index import HeaderTree
-from core.header_parse import closing_brace, declarator_names
+from core.header_macros import (
+    WORD,
+    MacroTable,
+    expansions,
+    without_strings,
+    words_of,
+)
+from core.header_parse import UNREAD, closing_brace, declarator_names
 
-_HEAD = re.compile(r"\b(?:class|struct)\b([^;{}]*)\{")
+_KEYWORD = r"\b(?:class|struct|__interface)\b"
+_HEAD = re.compile(rf"{_KEYWORD}([^;{{}}{UNREAD}]*)(\{{|{UNREAD}|\Z)")
 _COLON = re.compile(r"(?<!:):(?!:)")
 _CLASS_NAME = re.compile(r"(\w+)\s*(?:<.*>)?\s*(?:\bfinal\s*)?$", re.DOTALL)
 _PARAMETER = re.compile(r"\b(?:class|typename|struct)\s+(\w+)\s*[,=>]")
 _TYPEDEF = re.compile(r"\btypedef\b([^;{}]*);")
 _USING = re.compile(r"\busing\s+(\w+)\s*=([^;{}]*);")
-_WORD = re.compile(r"[A-Za-z_]\w*")
+_ODD = re.compile(rf"{UNREAD}|#|%:|\?\?")  # a directive, or one that `header_parse` does not know
+# In code that gets expanded, the place of every class body is noted behind its brace.
+_NOTED = re.compile("\x1e(\\d+)\x1e")
+_Place = tuple[str, int]
 
 
 @dataclass(frozen=True)
@@ -33,10 +46,12 @@ class _Derived:
     name: str
     aliases: tuple[str, ...]
     bases: frozenset[str]  # every name in the list of bases
-    is_open: bool  # derives from a parameter of a template, so from anything
+    is_open: bool  # derives from a parameter of a template, or from what is not known
     code: str
     start: int
     file: str  # or the macro that writes it
+    place: _Place | None  # of the body in the file; None if only a macro makes this a class
+    is_cut: bool = False  # another file goes on with it before the body
 
     @property
     def body(self) -> str:
@@ -44,61 +59,63 @@ class _Derived:
 
     @property
     def is_whole(self) -> bool:
-        return closing_brace(self.code, self.start - 1) < len(self.code)
+        return not self.is_cut and closing_brace(self.code, self.start - 1) < len(self.code)
 
 
-def _derived(code: str, file: str) -> Iterator[_Derived]:
+def _derived(code: str, file: str, is_expanded: bool, is_file: bool) -> Iterator[_Derived]:
     for match in _HEAD.finditer(code):
-        if not (colon := _COLON.search(match[1])):
+        colon, is_cut = _COLON.search(match[1]), match[2] != "{"
+        if not colon and match[2] != UNREAD or is_cut and not is_file:
             continue
-        before, bases = match[1][: colon.start()], frozenset(_WORD.findall(match[1][colon.end() :]))
+        split = colon.start() if colon else len(match[1])
+        before, bases = match[1][:split], frozenset(WORD.findall(match[1][split:]))
         name = _CLASS_NAME.search(before.rstrip())
-        close = closing_brace(code, match.end() - 1)
+        close = len(code) if is_cut else closing_brace(code, match.end() - 1)
         tail = code[close + 1 : max(code.find(";", close), close + 1)]
         parameters = set(_PARAMETER.findall(f"class{before}"))
+        place = (file, match.end())
+        if is_expanded:
+            noted = _NOTED.match(code, match.end())
+            place = (file, int(noted[1])) if noted else None
         yield _Derived(
-            name[1] if name else "", tuple(_WORD.findall(tail[:200])), bases,
-            bool(parameters & bases), code, match.end(), file,
+            name[1] if name else "", tuple(WORD.findall(tail[:200])), bases,
+            bool(parameters & bases) or is_cut and not bases, code, match.end(), file, place, is_cut,
         )  # fmt: skip
 
 
+_Scan = tuple[tuple[_Derived, ...], tuple[tuple[str, tuple[str, ...]], ...]]
+
+
 @lru_cache(maxsize=8192)  # the trees of all builds share most files
-def _scan(code: str, file: str) -> tuple[tuple[_Derived, ...], tuple[tuple[str, tuple[str, ...]], ...]]:
+def _scan(code: str, file: str, is_expanded: bool = False, is_file: bool = True) -> _Scan:
     """The classes with bases, and other names for types, each with the words that it stands for."""
-    aliases = [(match[1], _WORD.findall(match[2])) for match in _USING.finditer(code)]
+    aliases = [(match[1], WORD.findall(match[2])) for match in _USING.finditer(code)]
     for match in _TYPEDEF.finditer(code):
-        names, words = declarator_names(match[1]), _WORD.findall(match[1])
+        names, words = declarator_names(match[1]), WORD.findall(match[1])
         aliases += [(name, [word for word in words if word not in names]) for name in names]
-    return tuple(_derived(code, file)), tuple((name, tuple(words)) for name, words in aliases)
+    derived = tuple(_derived(code, file, is_expanded, is_file))
+    return derived, tuple((name, tuple(words)) for name, words in aliases)
 
 
-@lru_cache(maxsize=65536)
-def _words(text: str) -> tuple[str, ...]:
-    return tuple(_WORD.findall(text))
-
-
-def _macro_words(tree: HeaderTree, words: Iterable[str]) -> set[str]:
-    """The words, and all that the macros among them stand for."""
-    found, pending = set(), list(words)
-    while pending:
-        word = pending.pop()
-        if word not in found:
-            found.add(word)
-            for _, macro in tree.macros.get(word, ()):
-                pending += _words(macro.body)
-    return found
+@lru_cache(maxsize=8192)
+def _noted(code: str) -> str:
+    """The code with the place of every class body in it."""
+    return _HEAD.sub(lambda m: f"{m[0]}\x1e{m.end()}\x1e" if m[2] == "{" else m[0], code)
 
 
 def unproven_overriders(
-    tree: HeaderTree, target: str, names: Collection[str], shown: Collection[tuple[str, int]]
-) -> list[str]:
+    tree: HeaderTree, target: str, names: Collection[str], shown: Collection[_Place],
+    system: tuple[Path, ...] = (),
+) -> list[str]:  # fmt: skip
     """The classes that may derive from `target`, over any number of steps, and that mention one of
-    `names`. `shown` are those that the compilers are asked about: file and start of the body."""
+    `names` or can't be read. `shown` are those that the compilers are asked about: file and start
+    of the body. `system` are the folders of headers that are not in the tree."""
+    macros = MacroTable.of(tree, system)
     users: dict[str, list[_Derived | str]] = defaultdict(list)
     open_ones: list[_Derived] = []
 
-    def note(code: str, file: str, extra: str = "") -> None:
-        derived, aliases = _scan(code, file)
+    def note(scan: _Scan, extra: str = "") -> None:
+        derived, aliases = scan
         for one in derived:
             for word in one.bases:
                 users[word].append(one)
@@ -111,29 +128,44 @@ def unproven_overriders(
                 users[word].append(alias)
 
     for path, source in tree.files.items():
-        note(source.code, str(path))
-    for name, found in tree.macros.items():
-        for _, macro in found:
-            if "class" in macro.body or "struct" in macro.body or "typedef" in macro.body:
-                note(macro.body, f"macro {name}", name)
-            for word in _words(macro.body):
-                users[word].append(name)
+        note(_scan(source.code, str(path)))
+        whole = macros.code(tree, path)
+        if whole != source.code:
+            note(_scan(whole, str(path)))
+        if used := macros.shaping(whole):
+            for text in expansions(_noted(whole), used):
+                note(_scan(text, str(path), True))
+    for macro in macros.own:
+        if "class" in macro.body or "struct" in macro.body or "typedef" in macro.body:
+            note(_scan(macro.body, f"macro {macro.name}", True, False), macro.name)
+        for word in words_of(macro.body):
+            users[word].append(macro.name)
 
     pending: list[_Derived | str] = [target, *open_ones]
     seen_names: set[str] = set()
-    seen: dict[tuple[str, int], _Derived] = {}
+    seen: dict[_Derived, None] = {}
     while pending:
         item = pending.pop()
         if isinstance(item, str):
             if item not in seen_names:
                 seen_names.add(item)
                 pending += users[item]
-        elif (item.file, item.start) not in seen:
-            seen[item.file, item.start] = item
+        elif item not in seen:
+            seen[item] = None
             pending += [item.name, *item.aliases]
-    return sorted(
+    found = {
         f"{one.name or 'a class'} in {Path(one.file).name}"
-        for place, one in seen.items()
-        if place not in shown
-        and (not one.is_whole or not _macro_words(tree, _WORD.findall(one.body)).isdisjoint(names))
-    )
+        for one in seen
+        if _is_unproven(one, macros, names, one.place in shown)
+    }
+    return sorted(found)
+
+
+def _is_unproven(one: _Derived, macros: MacroTable, names: Collection[str], is_shown: bool) -> bool:
+    if not one.is_whole:
+        return True
+    body = without_strings(one.body)
+    words = macros.reach(WORD.findall(body))
+    if _ODD.search(body) or macros.pastes(words):  # not even its members are known
+        return True
+    return not is_shown and not words.isdisjoint(names)

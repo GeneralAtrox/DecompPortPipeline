@@ -28,6 +28,7 @@ from core.filelock import FileLock, retry_permission_error, write_json
 from core.header_compile import HeaderCompiler, Job, redirect
 from core.c_phases import Reading, risky_readings
 from core.header_escape import EscapeError, Reach
+from core.header_opened import can_tell, refuse_opened
 from core.header_sources import frozen_files
 from core.snapshot_model import (
     PLAIN_NAME,
@@ -189,7 +190,11 @@ def _freeze_pch(folder: Path, source: PchSource, places: Mapping[Path, Path]) ->
         builder = redirect(compiler.pch_builder(), places)
         with short_temp_dir(f"pch {folder} {compiler.build_id} {source.profile}") as temp:
             Reach.of(builder, folder, [*places.values()], temp).refuse_flags()
-            builder.run(f'#include "{compiler.pch_header}"\n', temp)
+            text = f'#include "{compiler.pch_header}"\n'
+            with ThreadPoolExecutor(1) as side:
+                opened = side.submit(_refuse_opened, folder, [*places.values()], builder, text.encode())
+                builder.run(text, temp)
+                opened.result()
             made = sorted(p for p in temp.iterdir() if p.suffix.lower() in (".pch", ".pdb"))
             made.sort(key=lambda path: path.suffix.lower() != ".pch")
             if not made or made[0].suffix.lower() != ".pch":
@@ -318,8 +323,20 @@ def assert_intact(folder: Path, when: str) -> None:
         raise SnapshotError(f"{folder.name} is damaged {when}: {'; '.join(problems[:4])}")
 
 
+def _copies(folder: Path, snapshot: Snapshot) -> list[Path]:
+    return [folder / "headers" / root.name for root in snapshot.header_roots]
+
+
 def _reach(folder: Path, snapshot: Snapshot, job: Job) -> Reach:
-    return Reach.of(job, folder, [folder / "headers" / root.name for root in snapshot.header_roots])
+    return Reach.of(job, folder, _copies(folder, snapshot))
+
+
+def _refuse_opened(folder: Path, copies: Sequence[Path], job: Job, source: bytes) -> str:
+    """What a real compiler opens has to be in the snapshot. Returns what kept it from the end."""
+    try:
+        return refuse_opened(job, source, folder, copies) if can_tell(job) else ""
+    except CompileError as error:
+        return str(error)
 
 
 def frozen(folder: Path, snapshot: Snapshot, job: Job) -> Job:
@@ -362,9 +379,19 @@ def compile_against_snapshot(
             _reach(folder, snapshot, job).refuse_source(source)
     except EscapeError as error:
         raise SnapshotError(str(error)) from error
-    started = time.perf_counter()
-    outcomes = verify_builds(source, ready, workers=workers, compiler=compiler)
-    seconds = time.perf_counter() - started
+    # What the compilers say they open is compared beside the compile: it takes about as long.
+    copies, started = _copies(folder, snapshot), time.perf_counter()
+    with ThreadPoolExecutor(max(1, len(ready))) as pool:
+        opened = [pool.submit(_refuse_opened, folder, copies, job, source) for job in ready]
+        outcomes = verify_builds(source, ready, workers=workers, compiler=compiler)
+        seconds = time.perf_counter() - started
+        try:
+            stopped = {job.build_id: found.result() for job, found in zip(ready, opened)}
+        except EscapeError as error:
+            raise SnapshotError(str(error)) from error
+    for build, why in stopped.items():
+        if why and outcomes[build].error is None:
+            raise SnapshotError(f"{build} compiles, but does not tell what it reads: {why}")
     assert_intact(folder, "after the compile")
     after = frozen_state(folder)
     changed = sorted(n for n in before.keys() | after.keys() if before.get(n) != after.get(n))

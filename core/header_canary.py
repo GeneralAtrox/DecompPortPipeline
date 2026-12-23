@@ -41,6 +41,7 @@ from core.type_facts import TypeFacts
 from core.virtual_tables import has_overloads
 from matching.multi_ver import CompileError
 
+_Asked = tuple[HeaderChangeRequest, Edit]
 _NOTHING = {"described": (), "tables": ()}
 
 
@@ -80,6 +81,7 @@ class Canary:
         self.deadline, self.checks = deadline, 0
         self.unread: dict[str, tuple[str, ...]] = {}  # dependents that a build can't compile
         self.roots = [folder / "headers" / root.name for root in self.snapshot.header_roots]
+        self.system = tuple(p for p, r in zip(self.roots, self.snapshot.header_roots) if r.is_system)
         self.sources = HeaderSources(self.snapshot.project_folders(folder))
         self.compilers = {
             source.compiler.build_id: frozen(folder, self.snapshot, source.compiler)
@@ -109,12 +111,13 @@ class Canary:
 
     def attempt(self, requests: Sequence[HeaderChangeRequest], wave_id: str) -> Path:
         """The new snapshot, or `Refused`. Each build is checked by its own compiler."""
-        trees, texts, layouts = self._change(requests)
+        trees, texts, layouts, edits = self._change(requests)
         names, scopes = self.names, self.scopes
         with ThreadPoolExecutor(len(self.compilers) + 1) as pool:
             self._refuse_lean(trees, layouts)
             folder = self._create(wave_id, texts)
             try:
+                unproven = pool.submit(self._refuse_unproven, edits)  # the compilers are slower
                 snapshot = load_snapshot(folder)
                 compilers = {
                     s.compiler.build_id: frozen(folder, snapshot, s.compiler)
@@ -128,6 +131,7 @@ class Canary:
                         trees,
                     )
                 )
+                unproven.result()
             except BaseException:
                 discard_snapshot(folder)
                 raise
@@ -136,7 +140,8 @@ class Canary:
     def check_alone(self, requests: Sequence[HeaderChangeRequest]) -> None:
         """Compile the changed classes on their own, without a PCH and without the classes that
         depend on them: a quick way to `Refused`."""
-        trees, _, layouts = self._change(requests)
+        trees, _, layouts, edits = self._change(requests)
+        self._refuse_unproven(edits)
         self._refuse_lean(trees, layouts)
 
     def _refuse_lean(self, trees: Mapping[str, HeaderTree], layouts: Mapping[str, Layout]) -> None:
@@ -145,12 +150,12 @@ class Canary:
 
     def _change(
         self, requests: Sequence[HeaderChangeRequest]
-    ) -> tuple[dict[str, HeaderTree], dict[Path, str], dict[str, Layout]]:
-        """Every build's changed headers, and the layouts that have to come out."""
+    ) -> tuple[dict[str, HeaderTree], dict[Path, str], dict[str, Layout], list[_Asked]]:
+        """Every build's changed headers, the layouts that have to come out, and the edits."""
         self._learn(requests)
         layouts = dict(self.layouts)
-        trees, texts = self._edit(requests, layouts)
-        return trees, texts, layouts
+        trees, edits = self._edit(requests, layouts)
+        return trees, {edit.path: edit.text for _, edit in edits}, layouts, edits
 
     def _learn(self, requests: Sequence[HeaderChangeRequest]) -> None:
         """Ask the compilers about the classes as they are. What they said for a whole batch does
@@ -257,32 +262,37 @@ class Canary:
 
     def _edit(
         self, requests: Sequence[HeaderChangeRequest], layouts: dict[str, Layout]
-    ) -> tuple[dict[str, HeaderTree], dict[Path, str]]:
+    ) -> tuple[dict[str, HeaderTree], list[_Asked]]:
         """Every build's tree with the new texts. `layouts` is changed to what has to come out."""
-        trees, texts = dict(self.trees), {}
+        trees, edits = dict(self.trees), []
         for request in requests:
             home = next((e.build_id for e in request.evidence if e.build_id in trees), None)
             if home is None:
                 raise ChangeRefused("the evidence is from none of the snapshot's builds")
             seen = layouts[home].types.of(request.target_type)
             edit = edit_header(request, trees[home], layouts[home])
-            texts[edit.path] = edit.text
+            edits.append((request, edit))
             for build, layout in layouts.items():
-                self._refuse_unproven(request, edit, build)
                 is_same = layout.types.of(request.target_type) == seen
                 trees[build] = trees[build].with_changes({edit.path: edit.text})
                 layouts[build] = (edit if is_same else edit.on_other_layout()).after(layout)
-        return trees, texts
+        return trees, edits
 
-    def _refuse_unproven(self, request: HeaderChangeRequest, edit: Edit, build: str) -> None:
-        """What the compilers of this build are not asked about, but the change may reach."""
+    def _refuse_unproven(self, edits: Sequence[_Asked]) -> None:
+        """What the compilers are not asked about, but a change may reach."""
+        for request, edit in edits:
+            for build in self.trees:
+                self._refuse_unproven_on(request, edit, build)
+
+    def _refuse_unproven_on(self, request: HeaderChangeRequest, edit: Edit, build: str) -> None:
         tree, target = self.trees[build], request.target_type
         if edit.function:
             names = {edit.function, edit.removed.partition("(")[0]}
-            if found := unproven_overriders(tree, target, names, self.scopes[build].bodies):
+            shown = self.scopes[build].bodies
+            if found := unproven_overriders(tree, target, names, shown, self.system):
                 raise ChangeRefused(
                     f"{build}: nothing shows the virtual tables of {', '.join(found[:4])}, which "
-                    f"may derive from {target} and mention {' or '.join(sorted(names))}"
+                    f"may derive from {target} and override {' or '.join(sorted(names))}"
                 )
         elif request.kind == "decl_count_window" and (decl := tree.find_type(target)):
             refuse_unless_inert(declaration_text(request.proposed_c_decl), tree, decl)

@@ -9,7 +9,7 @@ from __future__ import annotations
 import ntpath
 import os
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -129,6 +129,19 @@ class Reach:
 
     def _is_temp(self, path: str) -> bool:
         return Path(os.path.realpath(path)).is_relative_to(os.path.realpath(self.temp))
+
+    def refuse_opened(self, names: Iterable[str], said: Collection[str] = ()) -> None:
+        """`names` are the files that the compiler says it opened, as it knows them. Each has to
+        be in the snapshot, or beside the source. `said` are names that a `#line` of the source
+        gives: one of those need not be a file."""
+        for name in names:
+            path = os.path.join(self.working_dir or self.temp, name)
+            found = [real for real, _ in self._real(path) if os.path.exists(real)]
+            if not found and name not in said:
+                raise EscapeError(f"the compiler opened {name}, and it can't be told what that is")
+            for real in found:
+                if not self._is_temp(real) and self._is_outside(real):
+                    raise EscapeError(f"the compiler opened {name}, which is not in {self.folder.name}")
 
     def refuse_source(self, data: bytes, name: str = "the source") -> None:
         """No directive of the source may lead out of the snapshot."""

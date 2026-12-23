@@ -71,7 +71,8 @@ D:\DecompilePipeline\
 │   ├── header_snapshot.py        # Wave-immutable header tree & precompiled .pch snapshot builder
 │   ├── snapshot_model.py         # The manifest of a snapshot
 │   ├── header_escape.py          # Refuses include folders, mapped paths and `#include`s that lead out of a snapshot
-│   ├── c_phases.py               # What a header may ask a compiler to read: trigraphs, joined lines, comments, macros
+│   ├── header_opened.py          # Asks MSVC (`/E`) which files it opens: all must be in the snapshot
+│   ├── c_phases.py               # What a header may ask a compiler to read: trigraphs, joined lines, comments, macros, pragmas
 │   ├── lean_select.py            # Per-unit transitive struct/enum/decl slicer (<= 20 KB output)
 │   ├── lean_names.py             # Forward declarations, typedefs, constants & enums of a lean header
 │   ├── lean_emit.py              # Classes of a lean header, from vtable slots only to every member
@@ -85,12 +86,14 @@ D:\DecompilePipeline\
 │   ├── header_declaration.py     # Which declarations a `decl_count_window` may add
 │   ├── header_dependents.py      # Classes whose layout hangs on a changed one
 │   ├── header_overriders.py      # Classes that may override a changed slot where no compile shows it
+│   ├── header_macros.py          # Every definition of a macro, and code with them expanded, for `header_overriders`
 │   ├── header_canary.py          # Tries requests on a copy, with every build's compiler and all dependents
 │   ├── header_requests.py        # Out-of-band HeaderChangeRequest queue + <= 15s canary batch applier
 │   ├── header_mock.py            # Stand-in compiler that lays out simple classes, for the plants
 │   ├── header_mock_types.py      # Type records and virtual tables of the stand-in compiler
 │   ├── header_plants.py          # Faults that the snapshot, the proof & the canary must reject
 │   ├── recheck_plants.py         # Hidden includes, hidden overriders, declarations & enumerators to reject
+│   ├── hidden_plants.py          # Includes and overriders hidden by blanks, zero bytes, pragmas & macros to reject
 │   ├── layout_plants.py          # Layout faults for the stand-in and for a real compiler
 │   ├── sandbox.py                # Read-only SHA-256-guarded worker sandbox (TAMPER detection, output caps)
 │   ├── broker.py                 # One door to Zword, warm Ghidra slots and the RAM brake

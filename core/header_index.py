@@ -136,6 +136,11 @@ class HeaderTree:
         except ConstantError:
             return None
 
+    @property
+    def defines(self) -> Mapping[str, Macro]:
+        """The macros that the flags and the compiler define."""
+        return self._defines
+
     # --- names --------------------------------------------------------------------------------
 
     def start_from(self, files: Iterable[Path], first: Iterable[Path] = ()) -> None:

@@ -1,0 +1,75 @@
+"""Ask MSVC itself which files it opens. `cl /E` only preprocesses, and writes a `#line` with the
+path of every file that it goes into. That is the truth however a text spells its includes."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+from core.header_escape import EscapeError, Reach
+from core.stamp import short_temp_dir
+from matching.multi_ver import CompileError, compiler_environment
+
+_OPENED = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"', re.MULTILINE)
+_SAID = re.compile(rb'#[ \t]*line[ \t]+\d+[ \t]+"([^"\r\n]*)"')
+_COMPILES = re.compile(r"[-/](?:c|Fo.*)", re.DOTALL)
+
+
+def can_tell(job) -> bool:
+    """Whether the job's compiler is a real `cl.exe`, and not the file that stands for one in the
+    checks with `header_mock`. `job` is a `HeaderCompiler` or a `CompileJob`."""
+    compiler = Path(job.toolchain.command[-1])
+    if compiler.name.lower() != "cl.exe" or not compiler.is_file():
+        return False
+    with open(compiler, "rb") as file:
+        return file.read(2) == b"MZ"
+
+
+def refuse_opened(job, source: bytes, folder: Path, copies: Sequence[Path]) -> str:
+    """`EscapeError` if the compiler opens a file outside the snapshot `folder` for this source.
+    Otherwise what stopped the preprocessor before the end, or an empty text."""
+    key = f"opened {folder} {job.build_id} {job.source_name} {source!r}"
+    with short_temp_dir(key) as temp:
+        names, error = _opened(job, source, temp)
+        said = {text for name in _SAID.findall(source) for text in (_path(name), _decoded(name))}
+        Reach.of(job, folder, copies, temp).refuse_opened(names, said)
+        if not error and str(temp / job.source_name).lower() not in map(str.lower, names):
+            raise EscapeError(f"the compiler of {job.build_id} does not tell what it reads")
+    return error
+
+
+def _opened(job, source: bytes, temp: Path) -> tuple[list[str], str]:
+    places = {"{src}": temp / job.source_name, "{obj}": temp / "work.obj", "{tmp}": temp}
+    places["{src}"].write_bytes(source)
+    command = [*job.toolchain.command, "/E"]
+    for flag in job.flags:
+        if not _COMPILES.fullmatch(flag):
+            for mark, path in places.items():
+                flag = flag.replace(mark, str(path))
+            command.append(flag)
+    # Files, as in `run_compiler`: a pipe held open by a helper would outlive the time limit.
+    text, log = temp / "opened.i", temp / "opened.log"
+    with open(text, "wb") as output, open(log, "wb") as errors:
+        try:
+            result = subprocess.run(
+                command, cwd=job.working_dir or temp, env=compiler_environment(job, temp),
+                stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=job.timeout_s,
+                shell=False,
+            )  # fmt: skip
+        except subprocess.TimeoutExpired:
+            raise CompileError(f"no list of opened files after {job.timeout_s:g} s") from None
+        except OSError as error:
+            raise CompileError(f"cannot start {command[0]}: {error}") from error
+    names = list(map(_path, dict.fromkeys(_OPENED.findall(text.read_bytes()))))
+    told = log.read_bytes().decode("utf-8", "replace").strip()
+    return names, f"exit code {result.returncode}: {told[-500:]}" if result.returncode else ""
+
+
+def _decoded(name: bytes) -> str:
+    return name.decode("mbcs" if os.name == "nt" else "utf-8", "replace")
+
+
+def _path(name: bytes) -> str:
+    return re.sub(r"\\(.)", r"\1", _decoded(name))
