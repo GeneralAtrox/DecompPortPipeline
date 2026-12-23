@@ -133,7 +133,8 @@ class Backend(Protocol):
 
 @dataclass
 class CompilerBackend:
-    """A real compiler. In `flags`, `{src}`, `{obj}` and `{tmp}` are as in `CompileJob`."""
+    """A real compiler. In `flags`, `{src}`, `{obj}` and `{tmp}` are as in `CompileJob`. `{src}` may
+    stand in `env` instead, where `CL6_MAP` shows the source under the path that the flags name."""
 
     toolchain: Toolchain
     flags: tuple[str, ...]
@@ -148,8 +149,9 @@ class CompilerBackend:
     _turn: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        if not {"/c", "-c"} & set(self.flags) or "{src}" not in self.flags:
-            raise ValueError("the flags must compile only (/c or -c), and name {src}")
+        is_mapped = any("{src}" in value for value in self.env.values())
+        if not {"/c", "-c"} & set(self.flags) or not ("{src}" in self.flags or is_mapped):
+            raise ValueError("the flags must compile only (/c or -c), and they or env name {src}")
         if linking := [flag for flag in self.flags if _LINKS.match(flag)]:
             raise ValueError(f"{linking[0]} would link; variants are never linked or run")
         base = self.working_dir or Path(self.temp_root)
@@ -182,6 +184,8 @@ class CompilerBackend:
         another, and a source that does not compile leaves the others alone."""
         for source in sources:
             check_source(source)
+        if "{src}" not in self.flags:  # the variable shows one file, so each has a run of its own
+            return FunctionBackend(self.compile_one).compile_each(sources)
         suffix = Path(self.source_name).suffix
         names = [self.source_name, *(f"u{i:03}{suffix}" for i in range(1, len(sources)))]
         files = [str(Path("{tmp}") / name) for name in names]

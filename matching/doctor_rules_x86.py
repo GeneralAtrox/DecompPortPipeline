@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 from matching import rewrites_data as data
 from matching import rewrites_flow as flow
+from matching import rewrites_x86_fp as fp
 from matching.cxx_types import TypedFunction
 from matching.doctor_evidence import X86_REGISTER, Evidence
 from matching.rewrites_flow import Edits
@@ -135,6 +136,50 @@ def _minmax(seen: Evidence, fn: TypedFunction) -> Finding:
     return 0.94, "a minimum or maximum is compared the other way"
 
 
+# The rules for x87 code. Each asks for float instructions in the comparison, and for a place in the
+# source that it could change, so none has a word to say about code without floats.
+_X87_SUM = r"f(?:add|sub|mul|div)p?"
+
+
+def _fp_add_neg(seen: Evidence, fn: TypedFunction) -> Finding:
+    if not (seen.has("fchs") or seen.has("faddp?") and seen.has("fsubp?")):
+        return None
+    return (0.72, "a sum stands for a difference") if any(fp.fp_add_neg(fn)) else None
+
+
+def _fp_paren_call(seen: Evidence, fn: TypedFunction) -> Finding:
+    # An argument pushed earlier or later may be all that differs: then the x87 code is around it.
+    listing = " ".join(getattr(seen.result, "diff_lines", ())) if seen.is_permuted else ""
+    if not (seen.has(_X87_SUM) and seen.has("push|add") or re.search(rf"\b{_X87_SUM}\b", listing)):
+        return None
+    found = any(fp.fp_paren_call(fn))
+    return (0.74, "a call's stack and x87 arithmetic are interleaved otherwise") if found else None
+
+
+def _fp_double_widen(seen: Evidence, fn: TypedFunction) -> Finding:
+    if not seen.has(rf"{_X87_SUM}|fxch|fstp?"):
+        return None
+    sure = 0.73 if seen.has("fxch") else 0.45
+    found = any(fp.fp_double_widen(fn))
+    return (sure, "x87 operands are taken in another order") if found else None
+
+
+def _wide_reals(side) -> int:
+    return sum(line.mnemonic[0] == "f" and "qword ptr" in line.operands for line in side)
+
+
+def _fp_lit_suffix(seen: Evidence, fn: TypedFunction) -> Finding:
+    if _wide_reals(seen.target) == _wide_reals(seen.compiled) or not any(fp.fp_lit_suffix(fn)):
+        return None
+    return 0.75, "a number is read with 8 bytes in one of them, with 4 in the other"
+
+
+FP_RULES = (
+    Rule("fp-paren-call", _fp_paren_call, fp.fp_paren_call),
+    Rule("fp-double-widen", _fp_double_widen, fp.fp_double_widen),
+    Rule("fp-add-neg", _fp_add_neg, fp.fp_add_neg),
+    Rule("fp-lit-suffix", _fp_lit_suffix, fp.fp_lit_suffix),
+)
 X86_RULES = (
     Rule("bool-result", _bool_result, flow.bool_result),
     Rule("exit-order", _exit_order, flow.exit_order),
@@ -146,4 +191,5 @@ X86_RULES = (
     Rule("r_self_this", _self_this, data.self_this),
     Rule("r_store_via_ref", _store_via_ref, data.store_via_ref),
     Rule("minmax", _minmax, flow.minmax),
+    *FP_RULES,
 )

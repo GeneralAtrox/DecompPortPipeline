@@ -6,6 +6,7 @@ from collections.abc import Iterator
 
 from core.schema import FastVerifyResult
 from matching.doctor import classify_diff, rules_for, variants
+from matching.doctor_rules_x86 import FP_RULES
 from matching.symbol_names import find_function
 
 # What is tried where no diagnosis helps, the cheapest and most often useful first.
@@ -13,6 +14,8 @@ _ORDER = (
     "reg-swap", "r_self_this", "r_store_via_ref", "store-run", "hoisted-load", "exit-order",
     "ftol", "bool-result", "minmax", "const-fold",
 )  # fmt: skip
+# Tried only where a diagnosis names them: without x87 code in the difference they cannot help.
+_ONLY_DIAGNOSED = frozenset(rule.shape for rule in FP_RULES)
 
 
 class Steerer:
@@ -30,7 +33,10 @@ class Steerer:
         fn = find_function(source, self.function)
         self._seen.add(tuple(token.text for token in fn.toks))
         weights = {shape: 1 for shape in _ORDER if shape in self._rules}
-        weights |= {shape: 1 for shape in self._rules if shape not in weights}
+        weights |= {
+            shape: 1 for shape in self._rules
+            if shape not in weights and shape not in _ONLY_DIAGNOSED
+        }  # fmt: skip
         if report is not None:
             found = classify_diff(
                 report, source, arch=self.arch, compiler=self.compiler, function=self.function

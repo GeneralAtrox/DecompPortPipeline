@@ -204,7 +204,7 @@ class SessionLimits:
 
     max_stalls: int = 2
     output_token_cap: int = 12000
-    plateau_threshold: float = 0.90
+    plateau_threshold: float = 0.85
     handoff_on_plateau: bool = True
     max_attempts: int = 5  # a bound even for a worker that reports no tokens
     min_ratio_delta: float = 0.01

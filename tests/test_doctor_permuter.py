@@ -5,6 +5,7 @@ import pytest
 
 from matching.doctor_fixtures import (
     NEAR_MISSES,
+    NearMiss,
     WINDOW_BUILDS,
     X86,
     close,
@@ -21,13 +22,73 @@ from matching.phase4_plants import run_phase4_matching_plants
 pytestmark = pytest.mark.skipif(not has_msvc(), reason="needs the MSVC 6 of bw1-decomp")
 LIMIT_S = 45
 
+# `Animal::GetFleeingPositionFromMovingObject` of bw1-decomp in small: calls of a macro in a sum,
+# and an `if` whose arms share their tail only if both add and one operand is a double.
+_FLEEING = """struct P { float x, y, z; };
+extern const float CellMeters;
+float __cdecl rnd(float scale, const char* file, int line);
+#define FLOAT_RAND(line, scale) rnd(scale, "a.cpp", line)
+#define SPREAD 8.0f
+struct Coords {
+    int x, z;
+    float MetersX() const { return x * CellMeters * (1.0f / 65536.0f); }
+    float MetersZ() const { return z * CellMeters * (1.0f / 65536.0f); }
+    void SetMetersX(float v) { x = (int)(v * 65536.0f / CellMeters); }
+    void SetMetersZ(float v) { z = (int)(v * 65536.0f / CellMeters); }
+};
+void f(Coords* pos, P* side, P* away, float distance)
+{
+    P offset;
+    offset.x = side->x * distance + FLOAT_RAND(204, SPREAD) - SPREAD / 2.0f;
+    offset.z = side->z * distance + FLOAT_RAND(205, SPREAD) - SPREAD / 2.0f;
+    if (side->x * away->x + side->z * away->z >= 0.0f) {
+        pos->SetMetersX(pos->MetersX() + offset.x);
+        pos->SetMetersZ(pos->MetersZ() + offset.z);
+    } else {
+        pos->SetMetersX(pos->MetersX() - offset.x);
+        pos->SetMetersZ(pos->MetersZ() - offset.z);
+    }
+}
+"""
 
-@pytest.mark.parametrize("case", NEAR_MISSES, ids=lambda case: case.name)
+
+def _spelled(source: str, *idioms: str) -> str:
+    changes = {
+        "paren": [(f"FLOAT_RAND({n}, SPREAD)", f"(FLOAT_RAND({n}, SPREAD))") for n in (204, 205)],
+        "widen": [("SetMetersZ(pos->MetersZ()", "SetMetersZ((double)pos->MetersZ()")],
+        "neg": [("- offset.x", "+ (-offset.x)"), ("- offset.z", "+ (-offset.z)")],
+    }
+    for old, new in (change for idiom in idioms for change in changes[idiom]):
+        assert old in source
+        source = source.replace(old, new)
+    return source
+
+
+_WIDE = "extern double g(double); double f(float x) { return g(x * 2.5) + 1.5; }"
+X87_NEAR_MISSES = (
+    NearMiss("fp-paren-call", _FLEEING, _spelled(_FLEEING, "paren")),
+    NearMiss("fp-double-widen", _FLEEING, _spelled(_FLEEING, "widen")),
+    NearMiss("fp-add-neg", _FLEEING, _spelled(_FLEEING, "neg")),
+    NearMiss("fp-lit-suffix", _WIDE.replace("2.5", "2.5f"), _WIDE),
+)
+
+
+@pytest.mark.parametrize("case", (*NEAR_MISSES, *X87_NEAR_MISSES), ids=lambda case: case.name)
 def test_a_near_miss_is_closed_without_tokens(case):
     done = close(case)
     assert not done.start_verified and 0 < done.start_ratio < 1
     assert done.verified and done.seconds < LIMIT_S and done.llm_tokens == 0
     assert case.name.startswith(done.closed_by)
+
+
+def test_three_x87_idioms_at_once_are_closed_without_tokens():
+    case = NearMiss("x87", _FLEEING, _spelled(_FLEEING, "paren", "widen", "neg"))
+    backend, _ = compiler_for(case)
+    goal = goal_for(case, backend)
+    done = permute_near_miss(case.near, goal, backend, arch=X86[0], compiler=X86[1])
+    assert not done.start.verified and done.start.ratio < 1
+    assert done.verified and done.result.ratio == 1 and done.llm_tokens == 0
+    assert done.source == case.wanted and done.seconds < LIMIT_S
 
 
 def test_one_number_of_declarations_closes_five_builds():

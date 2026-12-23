@@ -21,7 +21,8 @@ from core.layout_plants import LayoutProject
 from core.schema import ChangeEvidence, HeaderChangeRequest
 from core.stamp import short_temp_dir
 from formats import ObjectUnit
-from matching.doctor import DiffDiagnosis, propose_rewrites, run_doctor
+from matching.cxx_types import TypedFunction
+from matching.doctor import DiffDiagnosis, classify_diff, propose_rewrites, run_doctor
 from matching.doctor_fixtures import (
     MSVC_FLAGS,
     X86,
@@ -30,8 +31,10 @@ from matching.doctor_fixtures import (
     solve_window_offline,
     window_probe,
 )
+from matching.doctor_rules_x86 import FP_RULES
 from matching.permuter import permute_near_miss
 from matching.permuter_batch import compile_many_batch
+from matching.permuter_steerer import Steerer
 from matching.tiebreak_solver import (
     PAD_NAME,
     WindowSolution,
@@ -113,6 +116,66 @@ def _batch_plants() -> tuple[Checks, Checks]:
     renamed = _RIGHT.replace("int f(", "int f2(")
     other = compile_many_batch([renamed] * 4, goal, backend, base=_BASE)
     faults["the right code under another name"] = other.winner is not None
+    return faults, controls
+
+
+# --- float arithmetic -------------------------------------------------------------------------
+
+# (near miss, target): none has float instructions among the rows that differ.
+_WITHOUT_X87 = {
+    "sums and calls of integers": (_BASE, _RIGHT),
+    "a counter and a pointer": (
+        _HEAD + "int f(int *p, int n) { int i = n - 1; g_a = *(p + i - 1); return one(i) + i; }",
+        _HEAD + "int f(int *p, int n) { int i = n - 1; g_a = *(p + i - 2); return one(i) - i; }",
+    ),
+    "a float function that differs in an integer": (
+        _HEAD + "float f(float x, int a) { if (a < 3) g_a = a; return x - 2.0f; }",
+        _HEAD + "float f(float x, int a) { if (a > 3) g_a = a; return x - 2.0f; }",
+    ),
+}
+_REALS = (
+    "double h(float); float f(float x, float y) { float r = (h(x) + 10.0f) * 0.1f - y / 2;"
+    " if (r > 1e3) r = (double)x - 0.5; else r = x + 0.5f; return h(r - 16777217.0) / 4.0f; }"
+)
+
+
+def _numbers(text: str) -> list[float]:
+    """The numbers of a source, in order, whatever their width."""
+    return [float(one) for one in re.findall(r"(?<![\w.])\d[\d.]*(?:e\d+)?", text)]
+
+
+def _x87_plants() -> tuple[Checks, Checks]:
+    backend, how = msvc(), {"arch": X86[0], "compiler": X86[1]}
+    shapes = {rule.shape for rule in FP_RULES}
+    faults: Checks = {}
+    for name, (near, wanted) in _WITHOUT_X87.items():
+        goal = goal_of(backend.compile_one(wanted), "f")
+        report, steerer = goal.verify(backend.compile_one(near)), Steerer(goal.symbol, *X86)
+        found = classify_diff(report, near, function="f", **how)
+        faults[f"a diagnosis of x87 code for {name}"] = bool(shapes & {one.shape for one in found})
+        made = [*steerer.candidates(near, report), *steerer.candidates(near + " ", None)]
+        faults[f"an x87 variant for {name}"] = bool(shapes & {steerer.shapes[one] for one in made})
+    fn, controls = TypedFunction(_REALS, "f"), {}
+    for rule in FP_RULES:
+        made = [fn.with_edits(edits) for edits in rule.rewrite(fn)]
+        faults[f"{rule.shape} gives a number another value"] = any(
+            _numbers(text) != _numbers(_REALS) for text in made
+        )
+        faults[f"{rule.shape} repeats itself, or the source"] = len({*made, _REALS}) <= len(made)
+        faults[f"{rule.shape} makes too many variants"] = len(made) > 12
+        controls[f"{rule.shape} has something to change"] = bool(made)
+    near = "float f(float x, float y) { return x * 10.0f - y; }"
+    goal = goal_of(backend.compile_one(near.replace("10.0f", "10.0001f")), "f")
+    faults["10.0f for 10.0001f"] = permute_near_miss(near, goal, backend, depth=1, **how).verified
+    mapped = tuple(flag.replace("{src}", r"C:\dev\f.cpp") for flag in MSVC_FLAGS)
+    for name, env, kind in (
+        ("flags and a variable without the source", {"CL6_MAP": r"C:\a=C:\dev"}, faults),
+        ("a variable that shows the source", {"CL6_MAP": r"{src}=C:\dev\f.cpp"}, controls),
+    ):
+        try:
+            kind[name] = bool(CompilerBackend(backend.toolchain, mapped, env=env))
+        except ValueError:
+            kind[name] = False
     return faults, controls
 
 
@@ -314,6 +377,7 @@ def run_phase4_matching_plants(folder: Path | None = None) -> dict[str, PlantRep
     (folder / "rooms").mkdir()
     return {
         "batch": judge_plants(*_batch_plants()),
+        "x87": judge_plants(*_x87_plants()),
         "window": judge_plants(*_window_plants()),
         "request": judge_plants(*_request_plants(folder / "headers")),
         "clean room": judge_plants(*_clean_room_plants(folder / "rooms")),
