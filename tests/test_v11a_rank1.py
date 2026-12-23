@@ -15,15 +15,17 @@ from core.inline_plants import (
     inline_plants,
     unit_refusal,
 )
-from core.stamp import short_temp_dir
-from core.worker_expansion import expansion_refusal
+from core.orch_types import FunctionTask
 from core.worker_policy import STRICT, SourcePolicy
 from matching import rewrites_data, rewrites_flow
 from matching.cxx_types import TypedFunction
 from matching.doctor_fixtures import PPC, X86, goal_of, has_msvc, msvc
 from matching.permuter import permute_near_miss
-from projects.bw1_compile import UnitCompiler, freeze_headers
-from projects.bw1_layout import BW1_ROOT, WINDOWS_BUILDS
+from projects.bw1_adapter import Bw1Adapter, retail_binaries
+from projects.bw1_compile import UnitCompiler, freeze_headers, retail_builds
+from projects.bw1_holdout import Drawn, GroundA
+from projects.bw1_layout import BW1_ROOT, PRIMARY, WINDOWS_BUILDS
+from projects.worker_adapter import TARGET_LISTING
 from symbols.plant_report import judge_plants
 
 needs_compilers = pytest.mark.skipif(
@@ -146,22 +148,26 @@ def test_a_real_unit_with_one_function_filled_in_is_accepted(work):
     sibling = whole.replace(b"\t\tTiredness = 0;\n", b"\t\tTiredness = 1;\n", 1)
     helped = before + b"static inline float clamp01(float x) { return x < 0 ? 0 : x; }\n" + head + rest
     assert len({whole, stub, sibling, helped}) == 4
+    retail, unit = retail_builds(BW1_ROOT, retail_binaries(BW1_ROOT)), "Black/Animal.cpp"
     with UnitCompiler(BW1_ROOT, freeze_headers(work, BW1_ROOT, "tu-audit")) as compiler:
         assert compiler.job_of("BW1W120", "Black/Animal.cpp") == compiler.job_of("BW1W120", "Black/Animal.cpp")
-        old = compiler.compile("Black/Animal.cpp", stub).builds
-
-        def refusal(build: str, text: bytes) -> str | None:
-            made = compiler.compile("Black/Animal.cpp", text).builds[build]
-            assert "{src}=" in made.job.env["CL6_MAP"] and made.unit is not None, made.error
-            with short_temp_dir(f"tu audit {build} {len(text)}") as folder:
-                return expansion_refusal(
-                    made.job, text, folder, unit=made.unit, symbol=symbol,
-                    baseline_source=stub, baseline_unit=old[build].unit,
-                )  # fmt: skip
-
-        assert {build: refusal(build, whole) for build in WINDOWS_BUILDS} == dict.fromkeys(WINDOWS_BUILDS)
-        assert "not as it was before: ?Sleeps@Animal@@" in refusal("BW1W120", sibling)
-        assert "another function, inlined or not: clamp01" in refusal("BW1W120", helped)
+        assert all("{src}=" in compiler.job_of(build, unit).env["CL6_MAP"] for build in WINDOWS_BUILDS)
+        assert compiler.refusals(unit, symbol, whole, stub) == {}
+        # The same through the hooks of Ground A, as a hidden function of its wave.
+        one, task = Drawn(symbol, unit, "hidden", retail[PRIMARY].symbols[symbol].size), FunctionTask(symbol)
+        ground = GroundA(BW1_ROOT, Bw1Adapter(), {symbol: one}, retail, compiler, {unit: whole})
+        prepared = ground.prepare(task)
+        assert prepared.starter != whole.decode() and "omitted" not in prepared.dossier
+        assert prepared.sealed_files()[TARGET_LISTING] in prepared.dossier
+        found = ground.check(task, whole)
+        assert found.verified and found.builds == tuple(WINDOWS_BUILDS), found.detail
+        for text, why in (
+            (sibling, "not as it was before: ?Sleeps@Animal@@"),
+            (helped, "another function, inlined or not: clamp01"),
+        ):
+            found = ground.check(task, text)
+            assert not found.verified and not found.memo_entries and found.match_ratio < 1.0
+            assert found.detail.count(why) == len(WINDOWS_BUILDS), found.detail
 
 
 def test_the_policy_for_helpers_has_its_own_stamp():

@@ -3,7 +3,8 @@ them: `static inline`, in a namespace without a name, in a class inside the func
 tells. Each goes through the real MSVC 6.5 and CodeWarrior GC 2.6, and what each leaves in the
 object is checked, so that a plant can't pass for another reason than the one it is about.
 
-The same in a whole unit, whose other functions were there before: `unit_plants`.
+The same in a whole unit, whose other functions were there before: `unit_plants`, and through the
+check of a wave: `unit_check_plants`.
 """
 from __future__ import annotations
 
@@ -15,12 +16,13 @@ from core.escape_plants import _codewarriors
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText
 from core.stamp import short_temp_dir
+from core.wave_check import CHECK_SPEC, check_builds, read_spec, spec_text
 from core.wave_fixture import run_wave, small_spec, writes
 from core.worker_expansion import expansion_refusal
 from core.worker_policy import STRICT, SourcePolicy
 from formats import ObjectUnit, load_object
 from matching.doctor_fixtures import msvc
-from matching.multi_ver import CompileJob, run_compiler
+from matching.multi_ver import CompileError, CompileJob, run_compiler
 from matching.permuter_batch import symbol_of
 from matching.variant_compile import CompilerBackend
 
@@ -292,8 +294,50 @@ def unit_plants() -> tuple[Checks, Checks]:
     return faults, controls
 
 
+def _checked(home: Path, unit: str, before: str | None) -> str | None:
+    """Why the check of a wave refuses a whole unit, whose function is always exact here. The builds
+    are read back from the spec of a sandbox, as its `check.py` does it."""
+    wanted = unit.replace(_INCLUDE, _KNOWN)
+    spec = small_spec(home, wanted, _UNIT, lean=_KNOWN, symbol="?f@@YAHH@Z")
+    baseline = None if before is None else before.encode()
+    builds = [dataclasses.replace(build, baseline=baseline) for build in spec.sealed_builds()]
+    (home / CHECK_SPEC).write_text(spec_text(builds), encoding="utf-8")
+    (home / "lean_context.h").write_bytes(_KNOWN.encode())
+    builds, _ = read_spec(home)
+    try:
+        found = check_builds(builds, unit.encode())
+    except CompileError as error:
+        return str(error)
+    return None if found.verified else found.detail
+
+
+def unit_check_plants(folder: Path) -> tuple[Checks, Checks]:
+    """The game of a wave holds only zeros, so the function has no constants in these."""
+    whole = "int f(int a)"
+    helped = _DONE.replace(whole, f"static inline int h(int x) {_BODY}\n{whole}")
+    units = UNIT_FAULTS | {"a new `static inline` helper": (helped, _ANOTHER, None)}
+    faults: Checks = {}
+    for number, (what, (unit, reason, _)) in enumerate(units.items()):
+        why = _checked(folder / f"f{number}", unit, _UNIT)
+        if why and reason not in why and _CHANGED not in why:  # the objects are compared first
+            raise ValueError(f"the check: {what}: refused for another reason: {why}")
+        faults[f"the check of a unit with {what}"] = why is None
+    faults["the check of a unit without its baseline"] = _checked(folder / "n", _DONE, None) is None
+    alone = _wave_spec(folder / "k", STATIC_INLINE).builds[0]
+    keys = {
+        dataclasses.replace(alone, baseline=text).key(b"") for text in (None, b"", b"int a;", b"int b;")
+    }
+    faults["a verdict that does not say what its baseline was"] = len(keys) < 4
+    return faults, {
+        f"the check of {what}": _checked(folder / f"c{number}", unit, _UNIT) is None
+        for number, (what, unit) in enumerate(UNIT_CONTROLS.items()) if '"text"' not in unit
+    }
+
+
 def inline_plants(folder: Path) -> tuple[Checks, Checks]:
     faults, controls = unit_plants()
+    for told, more in zip((faults, controls), unit_check_plants(folder / "unit")):
+        told |= more
     for compiler, backend in _backends().items():
         for what, helper in HELPERS.items():
             faults[f"{compiler}: {what}"] = _is_text_taken(compiler, backend, helper, STRICT)

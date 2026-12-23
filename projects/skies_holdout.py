@@ -23,7 +23,7 @@ from core.orch_types import FunctionTask, Hooks, Prepared
 from core.sandbox import CheckResult
 from core.stamp import short_temp_dir
 from formats import FormatError, load_binary
-from matching.dossier import DossierInput, annotate_disassembly, build_dossier, golden_neighbors
+from matching.dossier import DossierInput, build_dossier, full_listing, golden_neighbors
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.linked_target import LinkedTarget
 from modes.mode_b_object import judge_mode_b
@@ -42,7 +42,7 @@ from projects.mwcc import (
 )
 from projects.skies_relink import DolLink, split_name
 from projects.wave_judge import Claim
-from projects.worker_adapter import SandboxedWorker, ScriptedRunner
+from projects.worker_adapter import TARGET_LISTING, SandboxedWorker, ScriptedRunner
 from symbols.cross_build import align_builds
 from symbols.function_facts import function_bounds, gather
 from symbols.function_starts import find_starts, fixed_registers, flat_image
@@ -180,15 +180,17 @@ class GroundB:
         one, source = self.drawn[task.fn_id], self.source_of(task.fn_id)
         starter = (stubbed(source, one.symbol) if one.stratum == "sdk/hidden" else None) or source
         image, version = self.ground.target.image, self.ground.version
+        listing = full_listing(image.arch, image.read_va(one.va, one.size), one.va)
         others = {d.symbol for d in self.drawn.values() if d.source == one.source} - {one.symbol}
         packet = build_dossier(DossierInput(
             one.symbol, {version.build_id: one.va},
             compiler=SDK_COMPILER if one.stratum.startswith("sdk/") else str(version.compiler),
-            disassembly=annotate_disassembly(image.arch, image.read_va(one.va, one.size), one.va),
+            disassembly=listing.splitlines(),
             source_file=one.source, style=self.ground.adapter.style_card().splitlines(),
             neighbors=golden_neighbors(starter, one.symbol, others),
         ))  # fmt: skip
-        return Prepared(starter, packet.markdown, "", "# the host checks this sandbox\n")
+        support = {TARGET_LISTING: listing}
+        return Prepared(starter, packet.markdown, "", "# the host checks this sandbox\n", support)
 
     def verify(self, one: Drawn, source: bytes) -> tuple[VerifyReport | None, float, str]:
         made = self.compiler.compile(one.source, source)

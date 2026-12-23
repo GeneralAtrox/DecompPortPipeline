@@ -12,7 +12,7 @@ import json
 import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
 
@@ -29,7 +29,7 @@ from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
 from core.worker_expansion import expansion_refusal
 from core.worker_policy import STRICT, SourcePolicy, policy_refusal
-from formats import BinaryImage, FormatError, load_binary, load_object
+from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_object
 from matching.alignment import fit_hunks, head_and_tail
 from matching.doctor_evidence import Evidence
 from matching.fast_verify import VerifyReport, verify_object_against_target
@@ -81,7 +81,9 @@ class Build:
     """One build's compile of one function, and where that function is in its program.
 
     `job.target` is the function as cut from the program; it is what the verdict key is made of.
-    `policy` is what the source may hold.
+    `policy` is what the source may hold. Where the source is a whole unit with other functions,
+    `baseline` is that unit before this one was filled in: all else has to stay as it is there.
+    Without it the source may define nothing but the function.
     """
 
     job: CompileJob
@@ -90,16 +92,30 @@ class Build:
     size: int
     policy: SourcePolicy = STRICT
     headers: tuple[Path, ...] = ()  # hashed files and folders that it may read
+    baseline: bytes | None = None
+    _before: list[ObjectUnit] = field(default_factory=list, init=False, repr=False, compare=False)
 
     @property
     def symbol(self) -> str:
         return self.job.target.symbol_id
 
     def key(self, source: bytes) -> str:
-        """The verdict's key: that of the job, and what the policy lets through."""
-        stamp = f"{self.job.header_stamp}{self.policy.stamp}"
-        job = dataclasses.replace(self.job, header_stamp=stamp, sole_function=True)
+        """The verdict's key: that of the job, and what the policy and the baseline let through."""
+        stamp, is_alone = f"{self.job.header_stamp}{self.policy.stamp}", self.baseline is None
+        if not is_alone:
+            stamp += f" in the unit {hashlib.sha256(self.baseline).hexdigest()}"
+        job = dataclasses.replace(self.job, header_stamp=stamp, sole_function=is_alone)
         return job.key(source)
+
+    def unit_before(self, folder: Path) -> ObjectUnit | None:
+        """The object of the baseline, if there is one. The first call compiles it in `folder`."""
+        if self.baseline is not None and not self._before:
+            try:
+                path = run_compiler(self.job, self.baseline, folder)
+            except CompileError as error:
+                raise type(error)(f"the unit as it was before: {error}") from error
+            self._before.append(load_object(path, self.job.build_id))
+        return self._before[0] if self._before else None
 
     def goal(self) -> MatchGoal:
         return MatchGoal(self.program.target(), self.symbol, va=self.va, size=self.size)
@@ -128,6 +144,7 @@ class Build:
             "sealed_files": {text.name: text.sha256 for text in job.sealed_files},
             "policy": self.policy.to_json(),
             "headers": [str(path) for path in self.headers],
+            "baseline": None if self.baseline is None else self.baseline.decode("utf-8", "surrogateescape"),
             "program": str(self.program.path),
             "format": self.program.format,
             "key": self.program.key,
@@ -153,7 +170,11 @@ class Build:
         )
         policy = SourcePolicy.from_json(data["policy"])
         program = Program(Path(data["program"]), data["format"], symbols, data["key"])
-        return cls(job, program, data["va"], data["size"], policy, tuple(map(Path, data["headers"])))
+        before = data["baseline"]
+        return cls(
+            job, program, data["va"], data["size"], policy, tuple(map(Path, data["headers"])),
+            None if before is None else before.encode("utf-8", "surrogateescape"),
+        )  # fmt: skip
 
 
 def spec_text(builds: Sequence[Build], snapshot: Path | None = None) -> str:
@@ -183,16 +204,17 @@ def _one(
     try:
         key = build.key(source)
         with short_temp_dir(f"wave {key}", temp_root) as folder:
+            before = build.unit_before(folder)
             unit = load_object(run_compiler(build.job, source, folder), build.job.build_id)
             report = verify_object_against_target(
                 build.program.target(), unit, build.symbol, va=build.va, size=build.size
             )
-            if extra := extra_definition(unit, build.symbol):
+            if extra := extra_definition(unit, build.symbol, before):
                 raise CompileError(f"the source also defines {extra}")
             if report.verified:
                 if hidden := expansion_refusal(
                     build.job, source, folder, build.policy, headers=build.headers, unit=unit,
-                    symbol=build.symbol,
+                    symbol=build.symbol, baseline_source=build.baseline, baseline_unit=before,
                 ):  # fmt: skip
                     raise CompileError(f"not accepted: {hidden}")
                 for text in build.job.sealed_files:

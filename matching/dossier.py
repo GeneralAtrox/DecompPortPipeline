@@ -114,6 +114,14 @@ def annotate_disassembly(
     return lines
 
 
+def full_listing(
+    arch: str, code: bytes, va: int, names: Mapping[int, str] | None = None
+) -> str:
+    """Every instruction, in the same lines: `target.asm`, which a cut dossier refers to."""
+    lines = annotate_disassembly(arch, code, va, names, max_lines=len(code))
+    return "".join(f"{line}\n" for line in lines)
+
+
 def _header(data: DossierInput) -> str:
     builds = list(data.vas.items())
     vas = ", ".join(f"{_clip(build, 32)}=0x{va:08X}" for build, va in builds[:MAX_BUILDS])

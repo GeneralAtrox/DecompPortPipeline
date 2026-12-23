@@ -36,7 +36,7 @@ from core.short_root import DEFAULT_SHORT_ROOT
 from core.wave_check import CHECK_SPEC, Build, Program, check_builds, names_digest, spec_text
 from core.wave_headers import Hashed, WaveHeaders, assert_unchanged
 from core.worker_policy import SourcePolicy
-from matching.dossier import annotate_disassembly
+from matching.dossier import full_listing
 from matching.multi_ver import CompileError, CompileJob, Toolchain
 from matching.subtier_6d import doctor_round, proposals
 from projects.worker_adapter import TARGET_LISTING
@@ -80,9 +80,7 @@ class FunctionSpec:
             names = {va: name for name, vas in first.program.symbols.items() for va in vas}
         else:
             return ""
-        code = record.raw_bytes
-        lines = annotate_disassembly(record.arch, code, record.va, names, max_lines=len(code))
-        return "".join(f"{line}\n" for line in lines)
+        return full_listing(record.arch, record.raw_bytes, record.va, names)
 
     def sealed_builds(self) -> tuple[Build, ...]:
         """The builds as they are compiled: under the function's policy, and with the

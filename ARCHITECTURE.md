@@ -107,7 +107,7 @@ D:\DecompilePipeline\
 │   ├── object_audit.py           # Refuses an object that defines more than its one function
 │   ├── wave_project.py           # The functions of a wave and the orchestrator's hooks for them
 │   ├── wave_headers.py           # Hashes or redirects every header folder that a wave's compiles read
-│   ├── wave_check.py             # What a source scores in every build; also behind the worker's `check.py`
+│   ├── wave_check.py             # What a source scores in every build, alone or as a whole unit against its baseline; also behind the worker's `check.py`
 │   ├── wave_fixture.py           # A small linked game and a wave over it, for the plants
 │   ├── wave_plants.py            # Hostile sources, broken seals and invented definitions to reject
 │   ├── escape_plants.py          # Sources that include themselves, and inline functions of their own, to reject
@@ -136,6 +136,7 @@ D:\DecompilePipeline\
 │   ├── audit_plants.py          # Tampered workspaces to reject
 │   ├── serve.py                 # `dp.py serve`: the monitor as a local page or once in the terminal
 │   ├── worker_local.py           # 6C's worker on a local model: Ollama, LM Studio, llama-server (loopback only)
+│   ├── worker_local_http.py      # Which addresses a model server may have, and one bounded request to it
 │   ├── worker_local_plants.py    # Addresses, replies and clean-room texts that it must reject, on a planted server
 │   ├── orch_loop.py              # The subtiers of one function: 6A, 6B, 6C, 6D
 │   ├── orch_matched.py           # Matched sources on disk, and which of them still hold
@@ -191,7 +192,9 @@ D:\DecompilePipeline\
 │   ├── broker_plants.py          # Faults that the broker, dossier and RAM brake must refuse
 │   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
 │   ├── dossier.py                # Compact <12 KB unit/function packet builder for workers & reviewers
+│   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
+│   ├── rewrites_x86_fp.py        # Other spellings of float arithmetic that MSVC 6 compiles to other x87 code
 │   ├── permuter.py               # Batch compile_many AST permuter + r_self_this / r_store_via_ref steerer
 │   └── tiebreak_solver.py        # Multi-version constraint solver (MSVC6 64-decl window, COMDAT/.bss order)
 │
@@ -416,7 +419,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-only wave `.pch`):
 1. **Subtier 6A (`0` tokens, `< 1.5 s`):** Compile starter C/C++ (or sibling twin port) across all active versions in parallel via `multi_ver.py` + `fast_verify.py`. If 100%, auto-close all twin versions. If `>= 92%` byte similarity with matching CFG, jump straight to **Subtier 6D**.
 2. **Subtier 6B (`0` tokens, `1–5 s`):** Deterministic compiler pre-probes (inline-budget/pragma sweep, calling-convention flip `__stdcall` ↔ member `__thiscall`, float-contract flag check). If 6A was `>= 75%`, one round of the Doctor comes before any model tokens are spent.
-3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 90%` near-miss plateau, **2 consecutive attempts that gain less than 1 point**, 5 attempts, 12,000 output tokens, or a `HeaderChangeRequest`. `dp.py wave --local-provider {ollama,lmstudio,llama-server} --local-model <model> [--local-url <url>]` gives the turns to a model on this machine (`core/worker_local.py`); without them no worker is asked.
+3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`, and `target.asm` with the whole disassembly; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 90%` near-miss plateau, **2 consecutive attempts that gain less than 1 point**, 5 attempts, 12,000 output tokens, or a `HeaderChangeRequest`. `dp.py wave --local-provider {ollama,lmstudio,llama-server} --local-model <model> [--local-url <url>]` gives the turns to a model on this machine (`core/worker_local.py`); without them no worker is asked.
 4. **Subtier 6D (`0` tokens, `5–45 s`):**
    - `matching/doctor.py` classifies the exact instruction/register/frame diff (`bool-result`, `exit-order`, `store-run`, `ftol`, `hoisted-load`, `reg-swap`, `const-fold`, `setcc`, `r_self_this`, `r_store_via_ref`, `minmax`, PPC `cror`/`fmadds`/`lwzu`/const-slab) and applies targeted AST rewrites first.
    - `matching/permuter.py` runs `compile_many` (`8–16` variants per single compiler startup) guided by the Doctor's top candidates.

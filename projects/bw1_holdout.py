@@ -21,7 +21,7 @@ from core.orch_types import FunctionTask, Hooks, LedgerEntry, Prepared
 from core.sandbox import CheckResult
 from core.stamp import short_temp_dir
 from formats import FormatError, load_object
-from matching.dossier import DossierInput, annotate_disassembly, build_dossier, golden_neighbors
+from matching.dossier import DossierInput, build_dossier, full_listing, golden_neighbors
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.starter import pretty_name
 from projects.base import ProvenFunction, ProvingWaveResult
@@ -34,7 +34,7 @@ from projects.bw1_relink import prepare_links, relink_with
 from projects.dtk_files import configured_units
 from projects.holdout import by_hash, definition, name_hash, placeholder_names, scripted_turns, stubbed, why
 from projects.wave_judge import Claim, WaveOutcome
-from projects.worker_adapter import SandboxedWorker, ScriptedRunner
+from projects.worker_adapter import TARGET_LISTING, SandboxedWorker, ScriptedRunner
 
 WAVE_ID = "ground-a"
 SIZES = {"small": (16, 96), "medium": (97, 400), "large": (401, 2000)}
@@ -174,22 +174,27 @@ class GroundA:
         stub = stubbed(source, name) if self.drawn[name].stratum == "hidden" else None
         return stub or source
 
+    def baseline(self, name: str) -> bytes:
+        """The whole unit before anybody wrote its function. All else in it has to stay."""
+        return self.starter(name).encode("utf-8", "surrogateescape")
+
     def prepare(self, task: FunctionTask) -> Prepared:
         one = self.drawn[task.fn_id]
         if task.is_capped:
             return Prepared("", f"# {task.fn_id}\n", "", "")
         vas = {build: retail.symbols[one.symbol].va for build, retail in self.retail.items()}
         image, starter = self.retail[PRIMARY].target.image, self.starter(task.fn_id)
-        code = image.read_va(vas[PRIMARY], one.size)
+        listing = full_listing(image.arch, image.read_va(vas[PRIMARY], one.size), vas[PRIMARY])
         others = {pretty_name(n) for n, d in self.drawn.items() if d.unit == one.unit} - {pretty_name(one.symbol)}
         packet = build_dossier(DossierInput(
             pretty_name(one.symbol), vas, compiler="msvc6.5_sp5",
-            disassembly=annotate_disassembly(image.arch, code, vas[PRIMARY]),
+            disassembly=listing.splitlines(),
             source_file=one.unit, style=self.adapter.style_card().splitlines(),
             neighbors=golden_neighbors(starter, pretty_name(one.symbol), others),
         ))  # fmt: skip
         self.dossier_bytes.append(packet.byte_size)
-        return Prepared(starter, packet.markdown, "", "# the host checks this sandbox\n")
+        support = {TARGET_LISTING: listing}
+        return Prepared(starter, packet.markdown, "", "# the host checks this sandbox\n", support)
 
     def check(self, task: FunctionTask, source: bytes) -> CheckResult:
         one, reports, keys = self.drawn[task.fn_id], {}, []
@@ -212,9 +217,13 @@ class GroundA:
             keys.append((self._key(build, one, made.job, source), report))
         times = tuple(report.elapsed_ms for report in reports.values())
         self.verify_ms[task.fn_id] = self.verify_ms.get(task.fn_id, ()) + times
-        spent = found.seconds + sum(times) / 1000
-        self.seconds[task.fn_id] = self.seconds.get(task.fn_id, 0.0) + spent
         errors += [f"{b}: {why(r)}" for b, r in reports.items() if not r.verified]
+        started = time.perf_counter()
+        if not errors:  # exact, so now whether anything else was written
+            refused = self.compiler.refusals(one.unit, one.symbol, source, self.baseline(task.fn_id))
+            errors = [f"{build}: not accepted: {text}" for build, text in refused.items()]
+        spent = found.seconds + sum(times) / 1000 + time.perf_counter() - started
+        self.seconds[task.fn_id] = self.seconds.get(task.fn_id, 0.0) + spent
         worst = 0.0 if len(reports) < len(found.builds) else min(r.match_ratio for r in reports.values())
         self.details[task.fn_id] = "; ".join(errors)
         if errors:
@@ -226,6 +235,7 @@ class GroundA:
         """Everything the verdict rests on: the frozen headers and compiler are in the job."""
         va, size = self.retail[build].extent(one.symbol)
         parts = [job.toolchain.stamp, job.header_stamp, *job.flags, one.symbol, hex(va), hex(size)]
+        parts.append(hashlib.sha256(self.baseline(one.symbol)).hexdigest())
         digest = hashlib.sha256("\0".join(parts).encode() + b"\0" + source)
         digest.update(self.retail[build].target.image.read_va(va, size))
         return digest.hexdigest()

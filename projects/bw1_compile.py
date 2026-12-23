@@ -18,18 +18,18 @@ from core.header_compile import HeaderCompiler
 from core.header_snapshot import PchSource, frozen, load_snapshot
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
+from core.worker_expansion import expansion_refusal
 from formats import FormatError, ObjectUnit, load_binary, load_object
 from matching.bench_headers import bw1_frozen_job, bw1_snapshot
 from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileError, CompileJob, run_compiler
-from projects import dtk_files
 from projects.bw1_layout import (
     WINDOWS_BUILDS,
     SourceTrees,
     read_symbols,
     source_trees,
 )
-from projects.dtk_files import Symbol
+from projects.dtk_files import Symbol, symbol_vas_of
 
 _BENCH_BUILD = "BW1W120"  # whose spelling of the source folders `bw1_frozen_job` has
 _WORKERS = 10
@@ -162,6 +162,27 @@ class UnitCompiler:
                 future.set_exception(error)
         return future.result()
 
+    def refusals(self, unit: str, symbol: str, source: bytes, before: bytes) -> dict[str, str]:
+        """Why a unit may not count, by build: whatever differs from the unit `before`, apart from
+        the function `symbol`. Empty if nothing else does."""
+        if source == before:  # nobody wrote anything
+            return {}
+        new, old = (self.compile(unit, text).builds for text in (source, before))
+
+        def refusal(build: str) -> str | None:
+            made, was = new[build], old[build]
+            for made_of, one in (("the unit", made), ("the unit as it was before", was)):
+                if one.unit is None:
+                    return f"{made_of} does not compile: {one.error[-300:]}"
+            with short_temp_dir(f"audit {build}:{unit}:{self.snapshot_folder}", self._temp_root) as folder:
+                return expansion_refusal(
+                    made.job, source, folder, unit=made.unit, symbol=symbol,
+                    baseline_source=before, baseline_unit=was.unit,
+                )  # fmt: skip
+
+        found = zip(WINDOWS_BUILDS, self._pool.map(refusal, WINDOWS_BUILDS))
+        return {build: why for build, why in found if why}
+
 
 @dataclass(frozen=True)
 class RetailBuild:
@@ -185,10 +206,7 @@ class RetailBuild:
 def retail_builds(root: Path, binaries: Mapping[str, Path]) -> dict[str, RetailBuild]:
     def load(build: str) -> RetailBuild:
         symbols = read_symbols(root, build)
-        names = {name: symbol.va for name, symbol in symbols.items()}
-        # Every address of a name that symbols.txt has more than once, where that can be read.
-        if vas_of := getattr(dtk_files, "symbol_vas_of", None):
-            names |= vas_of(root / "config" / build / "symbols.txt")
+        names = symbol_vas_of(root / "config" / build / "symbols.txt")
         image = load_binary(binaries[build], build)
         # The protector of Creature Isle left its constants writable. By name they are not.
         constants = {s.name: (s.va, len(s.data)) for s in image.sections if s.name == ".rdata"}
