@@ -7,7 +7,7 @@ from typing import Iterator, Sequence
 import capstone
 from capstone import x86_const
 
-from arch.base import ArchAdapter, ArchError, FrameInfo, InsnView, PcRelField
+from arch.base import ArchAdapter, ArchError, DecoderPool, FrameInfo, InsnView, PcRelField
 from core.schema import RelocSite
 
 # Bytes written by each relocation kind. PCREL* marks a reference that an assembler or linker had
@@ -39,6 +39,8 @@ _CALLEE_SAVED = {
 _PROLOGUE_BYTES = 256
 _PAGE = 0x1000  # MSVC probes the stack from one page upwards
 _LOWEST_IMAGE_BASE = 0x400000  # so a constant this large is an address, not a frame size
+_JUMPS = frozenset({"ret", "repz ret", "bnd ret", "retf", "retfq", "jmp", "bnd jmp", "ljmp"})
+_NOP = 0x90
 _READ_ONLY_INSNS = frozenset({"push", "cmp", "test"})
 
 
@@ -46,20 +48,15 @@ class X86Adapter(ArchAdapter):
     def __init__(self, bits: int) -> None:
         self.name = f"x86_{bits}"
         self._bits = bits
-        self._mode = capstone.CS_MODE_64 if bits == 64 else capstone.CS_MODE_32
+        mode = capstone.CS_MODE_64 if bits == 64 else capstone.CS_MODE_32
+        self._decoders = DecoderPool(capstone.CS_ARCH_X86, mode)
         prefix = "r" if bits == 64 else "e"
         self._sp, self._bp, self._ax = (prefix + name for name in ("sp", "bp", "ax"))
-
-    def _decoder(self, detail: bool) -> capstone.Cs:
-        decoder = capstone.Cs(capstone.CS_ARCH_X86, self._mode)
-        decoder.skipdata = True
-        decoder.detail = detail
-        return decoder
 
     def disasm(self, code: bytes, base_va: int = 0) -> list[InsnView]:
         return [
             InsnView(address - base_va, size, mnemonic, op_str, code[address - base_va :][:size])
-            for address, size, mnemonic, op_str in self._decoder(False).disasm_lite(code, base_va)
+            for address, size, mnemonic, op_str in self._decoders.get().disasm_lite(code, base_va)
         ]
 
     def reloc_field(self, kind: str, offset: int) -> tuple[int, bytes]:
@@ -67,24 +64,59 @@ class X86Adapter(ArchAdapter):
             raise ArchError(f"{self.name}: unknown relocation kind {kind!r}")
         return offset, _MASKS[kind]
 
+    def trailing_padding(
+        self, code: bytes, relocated: Sequence[int] = (), *, nops_only: bool = False
+    ) -> int:
+        """`nop` and `int3` after an instruction that never falls through.
+
+        A call may return, so an `int3` after one may run; `nop` there can only be padding, since
+        the function would otherwise run on into the next one.
+        """
+        if code[-1:] not in (b"\x90", b"\xcc") and b"\x0f\x1f" not in code[-16:]:
+            return 0
+        fields, insns, jumps_to = set(relocated), [], []
+        for offset, size, mnemonic, args in self._decoders.get().disasm_lite(code, 0):
+            if offset in fields:  # an address where an opcode should be: a jump table begins
+                return _padding_after_table(code, sorted(f for f in fields if f >= offset), nops_only)
+            insns.append((offset, mnemonic))
+            if mnemonic[0] in "jl" and fields.isdisjoint(range(offset, offset + size)):
+                jumps_to.append(_number(args))  # of jcc, jmp and loop; None for `jmp eax`
+        padding = {"nop"} if nops_only else {"nop", "int3"}
+        first = len(insns)
+        while first and insns[first - 1][1] in padding:
+            first -= 1
+        if first in (0, len(insns)):
+            return 0
+        start, before = insns[first][0], insns[first - 1][1]
+        only_nops = all(mnemonic == "nop" for _, mnemonic in insns[first:])
+        if before not in _JUMPS and not (before == "call" and only_nops):
+            return 0
+        return 0 if any(to in range(start, len(code)) for to in jumps_to) else len(code) - start
+
     def pcrel_fields(
-        self, code: bytes, base_va: int, relocs: Sequence[RelocSite] = ()
+        self,
+        code: bytes,
+        base_va: int,
+        relocs: Sequence[RelocSite] = (),
+        *,
+        linked: bool = False,
     ) -> list[PcRelField]:
         """See ArchAdapter. Decoding stops where the first inline jump table begins.
 
-        A table is found through the instruction that indexes it. In a linked x86-64 image that
-        instruction holds an offset from the image base, which is not recognised here.
+        A table is found through the instruction that indexes it, by its relocation or, in a linked
+        image, by the address it holds. A linked x86-64 image has an offset from the image base
+        there, which is not recognised.
         """
         fields = []
         by_offset = {reloc.offset: reloc for reloc in relocs}
         code_end = len(code)
-        for insn in self._decoder(True).disasm(code, base_va):
+        for insn in self._decoders.get(detail=True).disasm(code, base_va):
             offset = insn.address - base_va
             if offset >= code_end:
                 break
             if insn.id == 0:  # skipped data has no operands
                 continue
-            table = self._indexed_table(insn, offset, base_va, by_offset)
+            table = self._indexed_table(insn, offset, base_va if linked else None, by_offset)
             if table is not None and offset < table < code_end:
                 code_end = table
             if field := self._pcrel_field(insn, offset):
@@ -93,9 +125,13 @@ class X86Adapter(ArchAdapter):
 
     @staticmethod
     def _indexed_table(
-        insn: capstone.CsInsn, offset: int, base_va: int, relocs: dict[int, RelocSite]
+        insn: capstone.CsInsn, offset: int, base_va: int | None, relocs: dict[int, RelocSite]
     ) -> int | None:
-        """Offset of the inline table that a memory operand with a 32-bit displacement reads."""
+        """Offset of the inline table that a memory operand with a 32-bit displacement reads.
+
+        Without a relocation, only `[index*4 + address]` in an image that starts at `base_va` is
+        taken for one: `[esi+110h]` reads a field of a struct.
+        """
         if insn.encoding.disp_size != 4:
             return None
         memory = [op.mem for op in insn.operands if op.type == x86_const.X86_OP_MEM]
@@ -103,7 +139,9 @@ class X86Adapter(ArchAdapter):
             return None
         if reloc := relocs.get(offset + insn.encoding.disp_offset):
             return reloc.addend if reloc.target_kind == "self" else None
-        return (memory[0].disp & 0xFFFFFFFF) - base_va if base_va else None
+        if base_va is None or not memory[0].index or memory[0].scale != 4:
+            return None
+        return (memory[0].disp & 0xFFFFFFFF) - base_va
 
     def _pcrel_field(self, insn: capstone.CsInsn, offset: int) -> PcRelField | None:
         encoding, end = insn.encoding, offset + insn.size
@@ -175,6 +213,17 @@ class X86Adapter(ArchAdapter):
             if insn.mnemonic.startswith(("j", "ret", "loop", ".byte", "int")):
                 return
             yield insn.mnemonic, insn.op_str.split(", ") if insn.op_str else []
+
+
+def _padding_after_table(code: bytes, fields: list[int], nops_only: bool) -> int:
+    """Padding after an inline jump table with entries at `fields`.
+
+    Only a table of byte indexes may stand in between, and each index is below the entry count.
+    """
+    tail = code[fields[-1] + 4 :]
+    indexes = tail.rstrip(b"\x90" if nops_only else b"\x90\xcc")
+    is_table = len(fields) <= _NOP and all(index < len(fields) for index in indexes)
+    return len(tail) - len(indexes) if is_table else 0
 
 
 def _number(text: str) -> int | None:

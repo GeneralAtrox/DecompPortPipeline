@@ -13,6 +13,8 @@ from typing import Iterable, Mapping, Sequence
 from arch import get_adapter, has_adapter
 from core.schema import RelocSite, SliceRecord
 from formats.base import (
+    SCALAR_DELETE,
+    VECTOR_DELETE,
     Endianness,
     FormatError,
     SectionView,
@@ -24,7 +26,6 @@ from formats.base import (
 # Compiler-made names that differ from one compile to the next: MSVC, GCC/Clang, MWCC.
 _ANONYMOUS = re.compile(r"\$|\.L|@\d")
 _MAX_DEPTH = 32
-_X86_PADDING = b"\x90\xcc"
 
 
 def _is_anonymous(symbol: SymbolDef | None) -> bool:
@@ -64,23 +65,30 @@ def with_unique_names(symbols: Mapping[int, SymbolDef]) -> dict[int, SymbolDef]:
         groups[symbol.name].append(index)
     result = dict(symbols)
     for indices in groups.values():
+        if len(indices) == 1:
+            continue
         public = [i for i in indices if symbols[i].storage_class == "external"]
         for index in indices:
             symbol = symbols[index]
-            shared = len(indices) > 1 and symbol.section_index is not None
-            if shared and [index] != public:
+            if symbol.section_index is not None and [index] != public:
                 result[index] = dataclasses.replace(symbol, name=f"{symbol.name}#{index}")
     return result
 
 
 def with_sizes(
-    symbols: Mapping[int, SymbolDef], sections: Mapping[int, SectionView], trim_padding: bool
+    symbols: Mapping[int, SymbolDef],
+    sections: Mapping[int, SectionView],
+    arch: str = "",
+    relocated: Mapping[int, Sequence[int]] | None = None,
 ) -> dict[int, SymbolDef]:
     """Size every symbol that the file gives none: up to the next symbol or the section's end.
 
-    A function runs to the next function, over its own labels and inline tables. Alignment padding
-    after it is dropped, because it belongs to the layout and not to the function.
+    A function runs to the next function, over its own labels and inline tables. `relocated` gives
+    the offsets of each section's relocated fields. With it, alignment padding after a function is
+    dropped, because it belongs to the layout. A COMDAT section is one function and nothing is
+    dropped from it; the `nop`s at its end are only counted.
     """
+    adapter = get_adapter(arch) if relocated is not None and has_adapter(arch) else None
     groups = _by_section(symbols.values())
     starts = {index: sorted({s.offset for s in group}) for index, group in groups.items()}
     objects = {
@@ -100,10 +108,18 @@ def with_sizes(
                 bounds = starts[section.index]
             after = bisect.bisect_right(bounds, symbol.offset)
             end = bounds[after] if after < len(bounds) else section.size
-        size = max(end - symbol.offset, 0)
-        if trim_padding and section.executable and symbol.storage_class != "section":
-            size = len(section.read(symbol.offset, size).rstrip(_X86_PADDING)) or size
-        result[index] = dataclasses.replace(symbol, size=size)
+        size, padding = max(end - symbol.offset, 0), 0
+        if adapter and section.executable and symbol.storage_class != "section":
+            offsets = relocated.get(section.index, ())
+            low, high = (bisect.bisect_left(offsets, at) for at in (symbol.offset, end))
+            padding = adapter.trailing_padding(
+                section.read(symbol.offset, size),
+                [offset - symbol.offset for offset in offsets[low:high]],
+                nops_only=section.is_comdat,
+            )
+        if not section.is_comdat:
+            size, padding = size - padding, 0
+        result[index] = symbol.sized(size, padding)
     return result
 
 
@@ -221,6 +237,7 @@ class ObjectUnit:
             sites,
             self.build_id,
             self.binary_id,
+            alignment_nops=symbol.alignment_nops,
         )
 
     def resolve_const_bytes(self, reloc: RelocSite) -> bytes | None:
@@ -238,12 +255,20 @@ class ObjectUnit:
 
     def _resolve(self, reloc: RelocSite, walk: _Walk, depth: int) -> RelocSite:
         symbol = self._symbol_by_name[reloc.target_name]
-        if symbol.section_index is None:
-            return reloc
-        section = self._section_by_index[symbol.section_index]
-        address = symbol.offset + reloc.addend
-        named = None if symbol.storage_class == "section" else symbol
-        return self._describe(reloc.offset, reloc.kind, section, address, named, walk, depth)
+        if symbol.section_index is not None:
+            section = self._section_by_index[symbol.section_index]
+            address = symbol.offset + reloc.addend
+            named = None if symbol.storage_class == "section" else symbol
+            reloc = self._describe(reloc.offset, reloc.kind, section, address, named, walk, depth)
+        if self._defines_vector_twin(symbol.name):
+            reloc = dataclasses.replace(reloc, has_vector_twin=True)
+        return reloc
+
+    def _defines_vector_twin(self, name: str) -> bool:
+        if not name.startswith(SCALAR_DELETE):
+            return False
+        twin = self._symbol_by_name.get(VECTOR_DELETE + name.removeprefix(SCALAR_DELETE))
+        return twin is not None and twin.section_index is not None and not twin.is_weak
 
     def _describe(
         self,
@@ -264,9 +289,9 @@ class ObjectUnit:
                 return RelocSite(offset, kind, "outside", f"{address - walk.start:#x}")
             symbol = self._covering(section.index, address)
         low, high = self._extent(section, address, symbol)
-        name, addend = (symbol.name if symbol else section.name), address - low
+        name, addend = symbol.name if symbol else f"{section.name}+{address:#x}", address - low
         if section.bss:
-            return RelocSite(offset, kind, "bss", name, addend if symbol else address)
+            return RelocSite(offset, kind, "bss", name, addend)
         if section.executable and not _is_anonymous(symbol):
             return RelocSite(offset, kind, "function", name, addend)
         target_kind = "code" if section.executable else "const" if section.readonly else "data"

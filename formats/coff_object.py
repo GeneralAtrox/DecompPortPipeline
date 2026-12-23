@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import dataclasses
 import struct
 from dataclasses import dataclass
 
@@ -90,11 +91,20 @@ def parse_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -> O
     symbols = {
         index: _symbol_def(raw, sections, selections) for index, raw in raw_symbols.items()
     }
-    symbols = with_unique_names(with_sizes(symbols, sections, trim_padding=True))
-    relocs = {
-        index: _read_relocs(data, header.arch, sections[index], raw, symbols)
+    rows = {
+        index: _reloc_rows(data, raw)
         for index, raw in raw_sections.items()
         if raw.reloc_count and not raw.flags & (_LNK_INFO | _LNK_REMOVE | _DISCARDABLE)
+    }
+    fields = {index: sorted(row[0] for row in rows[index]) for index in rows}
+    symbols = with_unique_names(with_sizes(symbols, sections, header.arch, fields))
+    for index, raw in raw_symbols.items():
+        if raw.weak_default in symbols:
+            default = symbols[raw.weak_default].name
+            symbols[index] = dataclasses.replace(symbols[index], weak_default=default)
+    relocs = {
+        index: _read_relocs(header.arch, sections[index], found, symbols)
+        for index, found in rows.items()
     }
     return ObjectUnit(
         format_name="coff",
@@ -126,6 +136,7 @@ class _RawSymbol:
     section: int
     type: int
     storage: int
+    weak_default: int | None = None  # index of the symbol that is used if nothing defines this one
 
 
 def _read_sections(data: bytes, header: _Header, string) -> dict[int, _RawSection]:
@@ -172,7 +183,10 @@ def _read_symbols(
                 if sections[section].flags & _LNK_COMDAT:
                     wide = size == 20
                     selections[section] = selection, low | (high << 16 if wide else 0)
-        symbols[own_index] = _RawSymbol(text, value, section, kind, storage)
+        default = None
+        if storage == _WEAK and aux:
+            (default,) = struct.unpack_from("<I", data, at + size)
+        symbols[own_index] = _RawSymbol(text, value, section, kind, storage, default)
     return symbols, selections
 
 
@@ -226,25 +240,36 @@ def _symbol_def(
     )
 
 
+def _reloc_rows(data: bytes, raw: _RawSection) -> list[tuple[int, int, int]]:
+    """(offset in the section, symbol index, type) of every relocation that changes a field."""
+    table = take(data, raw.relocs, 10 * raw.reloc_count, f"relocations of {raw.name}")
+    rows = struct.iter_unpack("<IIH", table)
+    return [(va - raw.va, symbol, number) for va, symbol, number in rows if number]
+
+
 def _read_relocs(
-    data: bytes, arch: str, section: SectionView, raw: _RawSection, symbols: dict[int, SymbolDef]
+    arch: str,
+    section: SectionView,
+    rows: list[tuple[int, int, int]],
+    symbols: dict[int, SymbolDef],
 ) -> tuple[RelocSite, ...]:
     """The addend is what the field held: the linker adds the target's address to it."""
     adapter, kinds = get_adapter(arch), _KINDS[arch]
-    table = take(data, raw.relocs, 10 * raw.reloc_count, f"relocations of {raw.name}")
     sites = []
-    for va, symbol, number in struct.iter_unpack("<IIH", table):
-        if number == 0:  # ABSOLUTE: no field to change
-            continue
+    for offset, symbol, number in rows:
         if number not in kinds or symbol not in symbols:
-            raise FormatError(f"{raw.name}+{va:#x}: bad relocation {number} or symbol {symbol}")
-        kind, offset = kinds[number], va - raw.va
+            where = f"{section.name}+{offset:#x}"
+            raise FormatError(f"{where}: bad relocation {number} or symbol {symbol}")
+        kind = kinds[number]
         width = len(adapter.reloc_field(kind, offset)[1])
         addend = int.from_bytes(section.read(offset, width), "little", signed=True)
         target = symbols[symbol]
         target_kind = target.storage_class if target.section_index is None else "defined"
         target_kind = "extern" if target_kind in ("undefined", "common") else target_kind
-        sites.append(RelocSite(offset, kind, target_kind, target.name, addend))
+        default = target.weak_default if target.section_index is None else None
+        sites.append(
+            RelocSite(offset, kind, target_kind, target.name, addend, weak_default=default)
+        )
     return tuple(sorted(sites, key=lambda site: site.offset))
 
 

@@ -15,6 +15,10 @@ StorageClass = Literal[
     "external", "static", "label", "section", "undefined", "common", "absolute", "import"
 ]
 _LONGEST_FIELD = 8
+# Sections that no program writes to, although some linkers and compilers (MWCC) mark them writable.
+READ_ONLY_NAMES = frozenset({".rodata", ".rdata", ".sdata2", ".sbss2"})
+WRITABLE_NAMES = frozenset({".data", ".sdata", ".bss", ".sbss"})
+VECTOR_DELETE, SCALAR_DELETE = "??_E", "??_G"  # MSVC's deleting destructors
 
 
 class FormatError(ValueError):
@@ -36,6 +40,7 @@ class SectionView:
     associated_with: int | None = None  # COMDAT section that this one is kept or dropped with
     entry_size: int = 0  # for sections of mergeable constants
     is_strings: bool = False
+    access_known: bool = True  # False where the format does not say if data is read-only
 
     def read(self, offset: int, size: int) -> bytes:
         if offset < 0 or size < 0 or offset + size > self.size:
@@ -55,6 +60,17 @@ class SymbolDef:
     is_function: bool = False
     is_comdat: bool = False
     is_weak: bool = False
+    weak_default: str | None = None  # what an undefined weak external falls back to
+    alignment_nops: int = 0  # bytes at the end of a COMDAT function that are only padding
+
+    def sized(self, size: int, alignment_nops: int) -> SymbolDef:
+        """A copy with these two changed. `dataclasses.replace` takes three times as long, which
+        shows when every symbol of an object is sized."""
+        return SymbolDef(
+            self.name, self.section, self.section_index, self.offset, self.va, size,
+            self.storage_class, self.is_function, self.is_comdat, self.is_weak,
+            self.weak_default, alignment_nops,
+        )  # fmt: skip
 
 
 def take(data: bytes, offset: int, size: int, what: str) -> bytes:
@@ -89,6 +105,9 @@ def make_slice(
     relocs: Sequence[RelocSite],
     build_id: str,
     binary_id: str,
+    *,
+    linked: bool = False,
+    alignment_nops: int = 0,
 ) -> SliceRecord:
     """A SliceRecord with its prologue analysed; every relocated field must lie inside it."""
     relocs = tuple(sorted(relocs, key=lambda reloc: reloc.offset))
@@ -110,6 +129,8 @@ def make_slice(
         relocs=relocs,
         frame_bytes=stack,
         saved_regs=saved,
+        linked=linked,
+        alignment_nops=alignment_nops,
     )
 
 
@@ -151,22 +172,30 @@ class BinaryImage:
         section = self.section_at(va, size)
         code = section.read(va - section.va, size)
         sites = list(relocs or ())
-        fixups = self._fixups_in(va, size)
+        fixups = self.fixups_in(va, size)
         if section.executable or sites or fixups:
             adapter = get_adapter(self.arch)
             taken = covered_bytes(adapter, sites)
             sites += [site for site in fixups if taken.isdisjoint(covered_bytes(adapter, [site]))]
         if section.executable:
             taken = covered_bytes(adapter, sites)
-            for field in adapter.pcrel_fields(code, va, sites):
+            for field in adapter.pcrel_fields(code, va, sites, linked=True):
                 inside = va <= field.target < va + size
                 if not inside and taken.isdisjoint(field.byte_range):
                     sites.append(address_site(field.offset, field.kind, field.target))
         return make_slice(
-            self.arch, section, code, va, symbol_id, sites, self.build_id, self.binary_id
+            self.arch,
+            section,
+            code,
+            va,
+            symbol_id,
+            sites,
+            self.build_id,
+            self.binary_id,
+            linked=True,
         )
 
-    def _fixups_in(self, va: int, size: int) -> list[RelocSite]:
+    def fixups_in(self, va: int, size: int) -> list[RelocSite]:
         """Recorded relocations of a range, with offsets from its start."""
         low = bisect.bisect_left(self.fixups, va - _LONGEST_FIELD + 1, key=lambda item: item[0])
         high = bisect.bisect_left(self.fixups, va + size, key=lambda item: item[0])

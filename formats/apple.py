@@ -151,7 +151,7 @@ class _Thin:
             entry = text_base + entry_offset
         symbols = {}
         for table in tables[:1]:
-            symbols = with_sizes(self._symbols(*table, sections), sections, trim_padding=False)
+            symbols = with_sizes(self._symbols(*table, sections), sections)
         arch = _ARCHS[self.cputype]
         return BinaryImage(
             format_name="macho",

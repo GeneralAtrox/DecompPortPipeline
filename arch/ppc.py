@@ -7,7 +7,7 @@ from typing import Iterator, Sequence
 
 import capstone
 
-from arch.base import ArchAdapter, ArchError, FrameInfo, InsnView, PcRelField
+from arch.base import ArchAdapter, ArchError, DecoderPool, FrameInfo, InsnView, PcRelField
 from core.schema import RelocSite
 
 _REL24, _REL14 = "R_PPC_REL24", "R_PPC_REL14"
@@ -41,7 +41,8 @@ _DATA_BYTES = {
 _DATA = {kind: b"\xff" * size for size, kinds in _DATA_BYTES.items() for kind in kinds.split()}
 
 _MFLR_R0 = 0x7C0802A6
-_BLR = 0x4E800020
+_BLR, _BCTR = 0x4E800020, 0x4E800420
+_MAX_ALIGNMENT = 32  # a cache line
 _FIRST_SAVED = 14  # r14..r31 and f14..f31 belong to the caller
 _SAVE_HELPER = re.compile(r"_*save_?(gpr|fpr)_?(\d+)(?:_l)?")
 _PROLOGUE_WORDS = 64
@@ -84,18 +85,17 @@ class PpcAdapter(ArchAdapter):
         mode = capstone.CS_MODE_64 if bits == 64 or variant == "xenon" else capstone.CS_MODE_32
         if bits == 32 and variant != "xenon":
             mode |= capstone.CS_MODE_PS
-        self._mode = mode | capstone.CS_MODE_BIG_ENDIAN
+        mode |= capstone.CS_MODE_BIG_ENDIAN
+        self._decoders = DecoderPool(capstone.CS_ARCH_PPC, mode)
 
     def disasm(self, code: bytes, base_va: int = 0) -> list[InsnView]:
-        decoder = capstone.Cs(capstone.CS_ARCH_PPC, self._mode)
-        decoder.skipdata = True
         return [
             _fcmpo(
                 InsnView(
                     address - base_va, size, mnemonic, op_str, code[address - base_va :][:size]
                 )
             )
-            for address, size, mnemonic, op_str in decoder.disasm_lite(code, base_va)
+            for address, size, mnemonic, op_str in self._decoders.get().disasm_lite(code, base_va)
         ]
 
     def reloc_field(self, kind: str, offset: int) -> tuple[int, bytes]:
@@ -105,8 +105,29 @@ class PpcAdapter(ArchAdapter):
             return offset, _DATA[kind]
         raise ArchError(f"{self.name}: unknown relocation kind {kind!r}")
 
+    def trailing_padding(
+        self, code: bytes, relocated: Sequence[int] = (), *, nops_only: bool = False
+    ) -> int:
+        """Zero words after an unconditional branch, as many as an alignment can need."""
+        fields = {offset & ~3 for offset in relocated}
+        end = len(code)
+        while end >= 4 and not any(code[end - 4 : end]) and end - 4 not in fields:
+            end -= 4
+        padding = len(code) - end
+        if nops_only or len(code) % 4 or not end or not 0 < padding < _MAX_ALIGNMENT:
+            return 0
+        (last,) = struct.unpack_from(">I", code, end - 4)
+        jumps = last in (_BLR, _BCTR) or last >> 26 == 18 and not last & 1
+        reached = any(end <= field.target < len(code) for field in self.pcrel_fields(code[:end], 0))
+        return padding if jumps and not reached else 0
+
     def pcrel_fields(
-        self, code: bytes, base_va: int, relocs: Sequence[RelocSite] = ()
+        self,
+        code: bytes,
+        base_va: int,
+        relocs: Sequence[RelocSite] = (),
+        *,
+        linked: bool = False,
     ) -> list[PcRelField]:
         fields = []
         for offset, word in _words(code):

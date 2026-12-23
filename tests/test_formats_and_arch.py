@@ -339,9 +339,9 @@ def test_real_compiled_function_matches_its_target():
     """Inline jump tables, compiled by MSVC 6 and split from the game: the same slice."""
     name, path = "?Read@CatInfo@@QAEDPAU_iobuf@@@Z", "Black/CreatureAnimInfo.o"
     ours, target = (load_object(BW1 / side / path).slice_symbol(name) for side in ("src", "obj"))
-    assert X86.mask_relocs(ours.raw_bytes, ours.relocs) == X86.mask_relocs(
-        target.raw_bytes, target.relocs
-    )
+    code, padding = (X86.mask_relocs(ours.raw_bytes, ours.relocs), ours.alignment_nops)
+    assert code[-padding:] == b"\x90" * padding  # the target was split without its alignment
+    assert code[:-padding] == X86.mask_relocs(target.raw_bytes, target.relocs)
     tables = [[r for r in rec.relocs if r.target_kind == "self"] for rec in (ours, target)]
     assert len(tables[0]) == 8 and tables[0] == tables[1]
 

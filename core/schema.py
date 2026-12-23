@@ -142,7 +142,12 @@ def load_project(project_json: str | os.PathLike[str]) -> ProjectConfig:
 @dataclass(frozen=True)
 class RelocSite(Record):
     """One relocated field. `target_relocs` are those inside the target's constant bytes, such as
-    the entries of a jump table, with offsets from the start of those bytes."""
+    the entries of a jump table, with offsets from the start of those bytes.
+
+    `weak_default` is what the linker takes for an undefined weak external that nothing defines.
+    `has_vector_twin` marks a scalar deleting destructor whose own file, or linked image, holds a
+    separate vector deleting destructor of the same class.
+    """
 
     offset: int
     kind: str
@@ -151,6 +156,8 @@ class RelocSite(Record):
     addend: int = 0
     target_const_bytes_b64: str | None = None
     target_relocs: tuple[RelocSite, ...] = ()
+    weak_default: str | None = None
+    has_vector_twin: bool = False
 
     def __post_init__(self) -> None:
         require(self.offset >= 0, "relocation offset is negative")
@@ -170,6 +177,9 @@ class RelocSite(Record):
 
 @dataclass(frozen=True)
 class SliceRecord(Record):
+    """One function. `linked` means that `va` is its address in a linked image. `alignment_nops`
+    counts the bytes at the end that only align the next section; a COMDAT's slice keeps them."""
+
     build_id: str
     binary_id: str
     arch: str
@@ -182,11 +192,14 @@ class SliceRecord(Record):
     frame_bytes: int = 0
     saved_regs: tuple[str, ...] = ()
     compiler_fingerprint: str | None = None
+    linked: bool = False
+    alignment_nops: int = 0
 
     def __post_init__(self) -> None:
         require(bool(_IDENTIFIER.fullmatch(self.arch)), f"bad arch {self.arch!r}")
         require(self.size > 0, "size must be > 0")
         require(self.va >= 0 and self.frame_bytes >= 0, "va and frame_bytes must be >= 0")
+        require(0 <= self.alignment_nops < self.size, "alignment_nops must be within the size")
         actual = len(self.raw_bytes)
         require(actual == self.size, f"size is {self.size} but raw_bytes_b64 holds {actual}")
         for reloc in self.relocs:

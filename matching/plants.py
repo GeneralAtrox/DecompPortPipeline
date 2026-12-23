@@ -70,6 +70,8 @@ def x86_sample(
     data: str = "_counter",
     frame: int = 0x24,
     pcrel: str = "IMAGE_REL_I386_REL32",
+    real_kind: str = "const",
+    **callee_facts: str | bool,
 ) -> SliceRecord:
     """sub esp, 24h; fld [real]; jmp [eax*4+table]; call callee; inc [counter]; add esp, 24h; ret"""
     code = bytes.fromhex(
@@ -78,12 +80,20 @@ def x86_sample(
     absolute = "IMAGE_REL_I386_DIR32"
     constant = _b64(struct.pack("<I", real))
     relocs = [
-        RelocSite(5, absolute, "const", real_name, 0, constant),
+        RelocSite(5, absolute, real_kind, real_name, 0, constant),
         RelocSite(12, absolute, "const", table, 0, **_table(absolute, cases)),
-        RelocSite(17, pcrel, "extern", callee),
+        RelocSite(17, pcrel, "extern", callee, **callee_facts),
         RelocSite(23, absolute, "extern", data),
     ]
     return _record(_X86, code, relocs)
+
+
+def _two_constants(first: str, second: str) -> SliceRecord:
+    """fld [first]; fld [second]; ret, where both hold 1.0."""
+    one = _b64(struct.pack("<I", ONE))
+    absolute, names = "IMAGE_REL_I386_DIR32", {2: first, 8: second}
+    relocs = [RelocSite(at, absolute, "const", name, 0, one) for at, name in names.items()]
+    return _record(_X86, bytes.fromhex("d90500000000 d90500000000 c3"), relocs)
 
 
 def ppc_sample(
@@ -168,6 +178,18 @@ def planted_faults() -> Iterator[Fault]:
     for name, (wanted, wrong) in destructors.items():
         target = x86_sample(callee=wanted)
         yield Fault(2, _X86, name, target, x86_sample(callee=wrong), _only_reference)
+    weak = x86_sample(callee=vector, weak_default=scalar)
+    twins = x86_sample(callee=scalar, has_vector_twin=True)
+    yield Fault(2, _X86, "vector destructor with a body", x86_sample(callee=scalar),
+                x86_sample(callee=vector), _only_reference)  # fmt: skip
+    yield Fault(2, _X86, "target has both destructors", twins, weak, _only_reference)
+    for name in ("__real@4@3fff8000000000000000", "lbl_00403000", "0x00403000"):
+        variable = x86_sample(real_name=name, real_kind="data")
+        yield Fault(2, _X86, f"literal for variable {name}", variable, x86, _only_reference)
+    one, other = _two_constants("lbl_00402000", "lbl_00402004"), _two_constants("_kA", "_kA")
+    yield Fault(2, _X86, "one constant for two", one, other, _only_reference)
+    one, other = _two_constants("lbl_00402000", "lbl_00402000"), _two_constants("_kA", "_kB")
+    yield Fault(2, _X86, "two constants for one", one, other, _only_reference)
     named = ppc_sample(table="table", register=2)
     swaps = {
         "R_PPC_REL24": (ppc, ppc_sample(callee="other")),
@@ -216,7 +238,13 @@ def correct_answers() -> dict[str, tuple[SliceRecord, SliceRecord]]:
         "x86 resolved call": (x86_sample(pcrel="PCREL32"), x86_sample()),
         "x86 weak destructor": (
             x86_sample(callee="??_GThing@@UAEPAXI@Z"),
-            x86_sample(callee="??_EThing@@UAEPAXI@Z"),
+            x86_sample(
+                callee="??_EThing@@UAEPAXI@Z", weak_default="??_GThing@@UAEPAXI@Z"
+            ),
+        ),
+        "x86 equal constants": (
+            _two_constants("lbl_00402000", "lbl_00402004"),
+            _two_constants("_kA", "_kB"),
         ),
         "ppc": (ppc_sample(), ppc_sample(real_name="@7", table="@8")),
         "ppc linked r2": (ppc_sample(register=2), ppc_sample()),

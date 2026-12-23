@@ -5,6 +5,7 @@ to align the two functions and say what differs.
 """
 from __future__ import annotations
 
+import base64
 import dataclasses
 import time
 from dataclasses import dataclass
@@ -22,9 +23,6 @@ from matching.linked_target import (
     small_data_register,
 )
 from matching.reloc_compare import RelocComparer
-
-
-_SECTION_REGISTERS = {".sdata2": 2, ".sbss2": 2, ".sdata": 13, ".sbss": 13}
 
 
 @dataclass(frozen=True)
@@ -57,7 +55,9 @@ class _Side:
         covered = covered_bytes(self.adapter, self.relocs)
         return [
             (field.offset, field.target - va)
-            for field in self.adapter.pcrel_fields(self.code, va, self.relocs)
+            for field in self.adapter.pcrel_fields(
+                self.code, va, self.relocs, linked=self.record.linked
+            )
             if not va <= field.target < va + size and covered.isdisjoint(field.byte_range)
         ]
 
@@ -131,11 +131,28 @@ def _saved_register_diff(target: tuple[str, ...], compiled: tuple[str, ...]) -> 
     return tuple(changes)
 
 
+def _without_alignment(record: SliceRecord) -> SliceRecord:
+    """The record without the `nop`s that only align whatever comes after the function."""
+    size = record.size - record.alignment_nops
+    code, padding = record.raw_bytes[:size], record.raw_bytes[size:]
+    insns = get_adapter(record.arch).disasm(padding)
+    if not padding or any(insn.mnemonic != "nop" for insn in insns):
+        return record
+    encoded = base64.b64encode(code).decode("ascii")
+    return dataclasses.replace(record, size=len(code), raw_bytes_b64=encoded, alignment_nops=0)
+
+
 def verify_slice(
     target: SliceRecord, compiled: SliceRecord, *, arch_adapter: ArchAdapter | None = None
 ) -> VerifyReport:
-    """Compare two function slices. `verified` means every byte and every reference is the same."""
+    """Compare two function slices. `verified` means every byte and every reference is the same.
+
+    MSVC 6 fills each COMDAT up with `nop`s, and a target split from a linked file may lack them.
+    So they are left out where the sizes differ; anything else at the end, `int3` too, is compared.
+    """
     started = time.perf_counter()
+    if target.size != compiled.size:
+        target, compiled = _without_alignment(target), _without_alignment(compiled)
     same_arch = target.arch == compiled.arch
     ours = _Side(target, arch_adapter or get_adapter(target.arch))
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
@@ -196,13 +213,6 @@ def _explain(
     }
 
 
-def _section_of(unit: ObjectUnit, name: str) -> str | None:
-    """The section that holds `name`, which may be a section's own name."""
-    if any(section.name == name for section in unit.sections):
-        return name
-    return unit.symbol(name).section
-
-
 def verify_object_against_target(
     target: ObjectUnit | BinaryImage | LinkedTarget,
     compiled: ObjectUnit,
@@ -224,12 +234,6 @@ def verify_object_against_target(
     else:
         linked = LinkedTarget(target) if isinstance(target, BinaryImage) else target
         named = dataclasses.replace(ours, symbol_id=target_symbol or symbol)
-        registers = {
-            site.target_name: _SECTION_REGISTERS[section]
-            for site in ours.relocs
-            if site.kind == SMALL_DATA_KIND and site.target_kind != "self"
-            if (section := _section_of(compiled, site.target_name)) in _SECTION_REGISTERS
-        }
-        wanted = linked.slice_for(named, va=va, size=size, registers=registers)
+        wanted = linked.slice_for(named, va=va, size=size)
     report = verify_slice(wanted, ours)
     return dataclasses.replace(report, elapsed_ms=(time.perf_counter() - started) * 1000)

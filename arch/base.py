@@ -1,9 +1,12 @@
 """What every architecture adapter provides to the loaders and the verifier."""
 from __future__ import annotations
 
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Sequence
+
+import capstone
 
 from core.schema import RelocSite
 
@@ -43,6 +46,24 @@ class PcRelField:
         return range(self.offset, self.offset + self.width)
 
 
+class DecoderPool:
+    """Capstone decoders, one per thread and level of detail: making one takes longer than
+    decoding a typical function, and one may not be shared between threads."""
+
+    def __init__(self, arch: int, mode: int) -> None:
+        self._arch, self._mode, self._local = arch, mode, threading.local()
+
+    def get(self, detail: bool = False) -> capstone.Cs:
+        name = "detailed" if detail else "plain"
+        decoder = getattr(self._local, name, None)
+        if decoder is None:
+            decoder = capstone.Cs(self._arch, self._mode)
+            decoder.skipdata = True
+            decoder.detail = detail
+            setattr(self._local, name, decoder)
+        return decoder
+
+
 class ArchAdapter(ABC):
     name: str
 
@@ -56,16 +77,33 @@ class ArchAdapter(ABC):
 
     @abstractmethod
     def pcrel_fields(
-        self, code: bytes, base_va: int, relocs: Sequence[RelocSite] = ()
+        self,
+        code: bytes,
+        base_va: int,
+        relocs: Sequence[RelocSite] = (),
+        *,
+        linked: bool = False,
     ) -> list[PcRelField]:
         """Every PC-relative field, whether its target is inside the code or not.
 
         `relocs` are the code's resolved relocations, used to tell inline tables from code.
+        `linked` says that `base_va` is a real address, so that the code may hold addresses for
+        which there is no relocation. In an object file it is only a place in a section.
         """
 
     @abstractmethod
     def analyze_frame(self, code: bytes, relocs: Sequence[RelocSite] = ()) -> FrameInfo:
         """Stack allocation and saved registers of the prologue at the start of `code`."""
+
+    def trailing_padding(
+        self, code: bytes, relocated: Sequence[int] = (), *, nops_only: bool = False
+    ) -> int:
+        """How many bytes at the end of `code` are whole padding instructions that never run.
+
+        `relocated` lists the offsets of relocated fields. Where the end may be reached, or is not
+        understood, the answer is 0.
+        """
+        return 0
 
     def mask_relocs(self, code: bytes, relocs: Sequence[RelocSite]) -> bytes:
         """Zero exactly the bits that each relocation rewrites. An unknown kind is an error."""

@@ -9,13 +9,20 @@ import base64
 import dataclasses
 import struct
 from collections import defaultdict
-from typing import Mapping, Sequence
+from typing import Collection, Mapping, Sequence
 
-from arch import get_adapter
+from arch import ArchError, get_adapter
 from core.schema import RelocSite, SliceRecord
 from formats import BinaryImage, FormatError
-from formats.base import address_site
-from matching.reloc_compare import stated_address
+from formats.base import (
+    READ_ONLY_NAMES,
+    SCALAR_DELETE,
+    VECTOR_DELETE,
+    WRITABLE_NAMES,
+    SectionView,
+    address_site,
+)
+from matching.reloc_compare import is_real_name, stated_address, without_local_index
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
 SMALL_DATA_REGISTERS = (2, 13)  # .sdata2 and .sdata
@@ -75,69 +82,115 @@ def _small_data_bases(image: BinaryImage) -> dict[int, int]:
 class LinkedTarget:
     """A linked image prepared once, from which any number of target slices are taken.
 
-    `symbols` gives the addresses of known names, beside those in the image itself.
+    `symbols` gives the addresses of known names, beside those in the image itself: all of them
+    for a constant that a header puts into many files, or a match may be refused. `sections`
+    gives (address, size) of sections by their original names, such as `.rodata`. A .dol or .rel
+    does not say which of its data is read-only, so without them a constant there is unproven,
+    unless it is reached through r2 or its name has a known address.
     """
 
-    def __init__(self, image: BinaryImage, symbols: Mapping[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        image: BinaryImage,
+        symbols: Mapping[str, int | Collection[int]] | None = None,
+        sections: Mapping[str, tuple[int, int]] | None = None,
+    ) -> None:
         self.image = image
         self._adapter = get_adapter(image.arch)
-        self._va_of = {s.name: s.va for s in image.symbols if s.section_index is not None}
-        self._size_of = {s.name: s.size for s in image.symbols if s.section_index is not None}
-        self._va_of |= symbols or {}
+        self._sections = dict(sections or {})
+        if unknown := self._sections.keys() - READ_ONLY_NAMES - WRITABLE_NAMES:
+            raise FormatError(f"not known whether {sorted(unknown)} are read-only")
+        defined = [symbol for symbol in image.symbols if symbol.section_index is not None]
+        self._size_of = {symbol.name: symbol.size for symbol in defined}
+        self._vas_of: dict[str, set[int]] = defaultdict(set)  # local names may come up repeatedly
+        for symbol in defined:
+            self._vas_of[symbol.name].add(symbol.va)
+        for name, known in (symbols or {}).items():
+            self._vas_of[name] = {known} if isinstance(known, int) else set(known)
         self._name_at: dict[int, str] = {}
-        for name, va in self._va_of.items():
-            self._name_at.setdefault(va, name)
+        for name, vas in self._vas_of.items():
+            for va in vas:
+                self._name_at.setdefault(va, name)
         self._bases = _small_data_bases(image) if image.arch == "ppc_32_be" else {}
 
     def slice_for(
-        self,
-        compiled: SliceRecord,
-        *,
-        va: int | None = None,
-        size: int | None = None,
-        registers: Mapping[str, int] | None = None,
+        self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None
     ) -> SliceRecord:
         """The target of `compiled`, with the fields that the compiled relocations name resolved.
 
         The size is never taken from the compiled function: one that lacks the target's last
         instructions would then look complete.
-
-        `registers` maps names in the compiled object to the small-data register of the section
-        they are in. A literal in .sdata2 is then not taken for a variable in .sdata that happens
-        to start with the same value.
         """
-        registers = registers or {}
         name = compiled.symbol_id
-        va = self._va_of.get(name, stated_address(name)) if va is None else va
+        va = self._address_of(name) if va is None else va
         size = size or self._size_of.get(name)
         if va is None or not size:
             missing = "address" if va is None else "size"
             raise FormatError(f"the {missing} of {name} in {self.image.binary_id} is not known")
         code = self.image.read_va(va, size)
-        addresses = self._addresses(code, va, compiled.relocs)
-        sites = []
-        for site in compiled.relocs:
-            start, mask = self._adapter.reloc_field(site.kind, site.offset)
-            if start + len(mask) > size:
-                continue
-            address, span = addresses.get(site.offset), range(va, va + size)
-            if site.kind == SMALL_DATA_KIND and address is not None:
-                actual = small_data_register(code, start)
-                if registers.get(site.target_name, actual) != actual:
-                    site = dataclasses.replace(site, target_const_bytes_b64=None, target_relocs=())
-            sites.append(self._describe(site, address, span, name))
+        sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name)
         return self.image.slice_va(va, size, name, sites)
 
-    def _addresses(self, code: bytes, va: int, sites: Sequence[RelocSite]) -> dict[int, int]:
+    def _address_of(self, name: str) -> int | None:
+        vas = self._vas_of.get(name, ())
+        if len(vas) > 1:
+            raise FormatError(f"{name} is at {len(vas)} addresses; say which one is meant")
+        return next(iter(vas), stated_address(name))
+
+    def _recorded(self, va: int, size: int) -> dict[int, RelocSite]:
+        """The image's own relocations of a range, by where the field starts.
+
+        Only for a .rel: its fields hold nothing until the game loads the module. The fields of
+        other images are final.
+        """
+        if self.image.format_name != "rel":
+            return {}
+        found = self.image.fixups_in(va, size)
+        return {self._adapter.reloc_field(site.kind, site.offset)[0]: site for site in found}
+
+    def _describe_all(
+        self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str
+    ) -> list[RelocSite]:
+        """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
+        recorded = self._recorded(va, len(code))
+        addresses = self._addresses(code, va, sites, recorded)
+        found = []
+        for site in sites:
+            start, mask = self._adapter.reloc_field(site.kind, site.offset)
+            if start + len(mask) > len(code):
+                continue
+            record, address = recorded.get(start), addresses.get(site.offset)
+            if record and address is None:  # it refers to a module that is not at hand
+                found.append(record)
+                continue
+            if record:  # its kind is the target's, whatever the compiled one is
+                site = dataclasses.replace(site, offset=record.offset, kind=record.kind)
+            small_data = site.kind == SMALL_DATA_KIND
+            register = small_data_register(code, start) if small_data else None
+            found.append(self._describe(site, address, span, symbol_id, register))
+        return found
+
+    def _addresses(
+        self, code: bytes, va: int, sites: Sequence[RelocSite], recorded: Mapping[int, RelocSite]
+    ) -> dict[int, int]:
         """The full address, addend included, that each relocated field of linked code holds."""
         found, highs, lows = {}, defaultdict(list), defaultdict(list)
-        targets = {f.offset: f.target for f in self._adapter.pcrel_fields(code, va, sites)}
+        fields = self._adapter.pcrel_fields(code, va, sites, linked=True)
+        targets = {field.offset: field.target for field in fields}
         for site in sites:
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
             if start + len(mask) > len(code):
                 continue
             field = int.from_bytes(code[start:][: len(mask)], self.image.endianness)
-            if site.kind in _HIGH:
+            if start in recorded:
+                address = stated_address(recorded[start].target_name)
+                if address is not None:
+                    found[site.offset] = address + recorded[start].addend
+            elif start in targets:
+                found[site.offset] = targets[start]
+            elif self.image.format_name == "rel":
+                continue  # without a record the field is not an address
+            elif site.kind in _HIGH:
                 highs[site.target_name].append((site, field & 0xFFFF))
             elif site.kind == _LOW:
                 lows[site.target_name].append((site, field & 0xFFFF))
@@ -147,14 +200,17 @@ class LinkedTarget:
                     found[site.offset] = base + _signed16(field & 0xFFFF)
             elif site.kind in _ABSOLUTE:
                 found[site.offset] = field
-            elif start in targets:
-                found[site.offset] = targets[start]
         for name in highs.keys() & lows.keys():
             found |= _join_halves(highs[name], lows[name])
         return found
 
     def _describe(
-        self, site: RelocSite, address: int | None, span: range, symbol_id: str
+        self,
+        site: RelocSite,
+        address: int | None,
+        span: range,
+        symbol_id: str,
+        register: int | None = None,
     ) -> RelocSite:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:
@@ -162,33 +218,74 @@ class LinkedTarget:
         at_end = site.target_kind == "self" and address == span.stop
         if address in span or at_end:
             return RelocSite(site.offset, site.kind, "self", symbol_id, address - span.start)
-        base = address - site.addend & 0xFFFFFFFFFFFFFFFF
+        base = address - site.addend & (1 << (64 if "_64" in self.image.arch else 32)) - 1
+        section = self._section(base, len(site.target_const_bytes or b""))
+        storage = self._storage(site, base, section, register)
         name = self._name(base, site.target_name)
-        content = self._content(base, len(site.target_const_bytes or b""))
-        if not content:
-            return RelocSite(site.offset, site.kind, "address", name, site.addend)
-        entries = self._addresses(content, base, site.target_relocs)
-        nested = tuple(
-            self._describe(entry, entries.get(entry.offset), span, symbol_id)
-            for entry in site.target_relocs
+        plain = RelocSite(
+            site.offset,
+            site.kind,
+            storage,
+            name,
+            site.addend,
+            has_vector_twin=self._has_vector_twin(name),
         )
-        content = self._adapter.mask_relocs(content, nested)
+        if section is None or section.bss or not site.target_const_bytes:
+            return plain
+        if self._is_elsewhere(site.target_name, base):
+            return plain  # equal content there proves nothing
+        content = section.read(base - section.va, len(site.target_const_bytes))
+        try:
+            nested = self._describe_all(site.target_relocs, content, base, span, symbol_id)
+            starts = {self._adapter.reloc_field(s.kind, s.offset)[0] for s in nested}
+            # Pointers in a .rel's data that the compiled object does not have.
+            records = self._recorded(base, len(content)).items()
+            nested += [record for start, record in records if start not in starts]
+            content = self._adapter.mask_relocs(content, nested)
+        except (ArchError, FormatError):  # the range cuts a pointer in two: another object
+            return plain
         encoded = base64.b64encode(content).decode("ascii")
         return dataclasses.replace(
-            site, target_name=name, target_const_bytes_b64=encoded, target_relocs=nested
+            plain, target_const_bytes_b64=encoded, target_relocs=tuple(nested)
         )
 
-    def _content(self, address: int, size: int) -> bytes:
-        """Initialised bytes of the image; empty where there are none, as in .bss."""
+    def _section(self, address: int, size: int) -> SectionView | None:
         try:
-            section = self.image.section_at(address, size)
+            return self.image.section_at(address, max(size, 1))
         except FormatError:
-            return b""
-        return b"" if section.bss else section.read(address - section.va, size)
+            return None
+
+    def _storage(
+        self, site: RelocSite, address: int, section: SectionView | None, register: int | None
+    ) -> str:
+        """The target_kind of what is at `address`, from the target's side alone."""
+        if section is None:
+            return "address"
+        if section.bss:
+            return "bss"
+        if section.executable and site.target_kind not in ("const", "data"):
+            return "code" if site.target_const_bytes else "address"
+        for name, (start, size) in self._sections.items():
+            if start <= address < start + size:
+                return "const" if name in READ_ONLY_NAMES else "data"
+        if section.access_known:
+            return "const" if section.readonly else "data"
+        if register in SMALL_DATA_REGISTERS:
+            return "const" if register == 2 else "data"
+        return "unclassified"
+
+    def _is_elsewhere(self, wanted: str, address: int) -> bool:
+        """Whether the image is known to have `wanted` at other addresses only."""
+        name = without_local_index(wanted)
+        return is_real_name(name) and address not in self._vas_of.get(name, {address})
+
+    def _has_vector_twin(self, name: str) -> bool:
+        twin = VECTOR_DELETE + name.removeprefix(SCALAR_DELETE)
+        return name.startswith(SCALAR_DELETE) and twin in self._vas_of
 
     def _name(self, address: int, wanted: str) -> str:
         """The name to show for an address: the compiled one where that is known to be right."""
-        if self._va_of.get(wanted) == address:
+        if self._vas_of.get(wanted) == {address}:
             return wanted
         plain = address_site(0, "", address).target_name
         return plain if stated_address(wanted) is not None else self._name_at.get(address, plain)

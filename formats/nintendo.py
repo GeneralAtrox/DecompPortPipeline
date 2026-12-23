@@ -54,6 +54,7 @@ def parse_dol(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryIma
             file_offset=fields[index],
             data=take(data, fields[index], fields[36 + index], name),
             executable=index < 7,
+            access_known=False,
         )
         for index, name in enumerate(_DOL_NAMES)
         if fields[36 + index]
@@ -112,6 +113,7 @@ def parse_rel(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryIma
             data=b"" if is_bss else take(data, start, size, f"section {index}"),
             executable=executable,
             bss=is_bss,
+            access_known=is_bss,
         )
     fixups = []
     for entry in range(imports, imports + imports_size, 8):

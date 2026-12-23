@@ -26,6 +26,7 @@ STUBS = {
 }
 EXIT_NOT_IMPLEMENTED = 3
 EXIT_BAD_INPUT = 2
+EXIT_NO_VERDICT = 4
 
 
 def python_files(root: Path = REPO) -> Iterator[Path]:
@@ -159,6 +160,21 @@ def run_plants(as_json: bool) -> int:
     return 0 if result["passed"] else 1
 
 
+def run_bench(rounds: int | None, as_json: bool) -> int:
+    """Exit code 0 if the limits are met, 1 if not, 4 when the machine is too busy to tell."""
+    from matching import bench_5ver
+
+    try:
+        result = bench_5ver.run_bench(rounds or bench_5ver.MIN_ROUNDS)
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"bench-5ver: {error}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    print(json.dumps(result, indent=2) if as_json else bench_5ver.report_text(result))
+    if result["passed"] is None:
+        return EXIT_NO_VERDICT
+    return 0 if result["passed"] else 1
+
+
 def run_verify(args: argparse.Namespace) -> int:
     """Exit code 0 for a match, 1 for a mismatch, 2 when the files cannot be compared."""
     from arch import ArchError
@@ -209,6 +225,10 @@ def add_verify_command(commands: argparse._SubParsersAction) -> argparse.Argumen
     parser = commands.add_parser("verify", help="compare a compiled function with its target")
     number = {"type": lambda text: int(text, 0), "metavar": "N"}
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
+    parser.add_argument(
+        "--bench-5ver", action="store_true", help="time a real compile for five bw1-decomp builds"
+    )
+    parser.add_argument("--rounds", help="how many rounds to time, 9 or more", **number)
     parser.add_argument("--target", help="object file or linked program holding the target")
     parser.add_argument("--compiled", help="object file holding the compiled function")
     parser.add_argument("--symbol", help="the function's name in the compiled object")
@@ -237,8 +257,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "verify":
         if args.plant:
             return run_plants(args.json)
+        if args.bench_5ver:
+            return run_bench(args.rounds, args.json)
         if not (args.target and args.compiled and args.symbol):
-            verify.error("give --target, --compiled and --symbol, or --plant")
+            verify.error("give --target, --compiled and --symbol, or --plant or --bench-5ver")
         return run_verify(args)
     return run_sizes() if args.command == "sizes" else run_doctor()
 

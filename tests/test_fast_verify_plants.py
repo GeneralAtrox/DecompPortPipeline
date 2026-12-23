@@ -98,7 +98,8 @@ def linked_ppc(
         *(0x3DA00000 | r13 >> 16, 0x61AD0000 | r13 & 0xFFFF, 0x4E800020),
     )
     image = load(work, dol_file(code, words(real, VA + 8, VA + case)), load_binary, "main.dol")
-    return LinkedTarget(image, {"f": VA, "g": VA + 24, "callee": VA + 28})
+    symbols = {"f": VA, "g": VA + 24, "callee": VA + 28}
+    return LinkedTarget(image, symbols, {".rodata": (table, 8)})
 
 
 def test_object_matches_its_linked_dol(work):
@@ -113,7 +114,7 @@ def test_object_matches_its_linked_dol(work):
     ("change", "text"),
     [
         ({"register": 5}, "small-data base register is r0, target has r5"),
-        ({"register": 13}, "unproven"),  # a variable, though it starts with the same 1.0
+        ({"register": 13}, "target is in writable data"),  # a variable, though it starts with the same 1.0
         ({"high": 0x8001}, "unproven"),
         ({"callee": 24}, "wrong symbol: refers to callee, target has g"),
         ({"real": ULP}, "constant differs"),
@@ -135,7 +136,7 @@ def test_plant_zeroed_variable_is_not_the_constant_zero(work):
     unit = load(work, ppc_unit(real=0))
     in_bss = linked_ppc(work, base=DATA_VA + 0x90)
     report = verify_object_against_target(in_bss, unit, "f", size=F_SIZE)
-    assert "unproven" in report.reloc_mismatches[0]
+    assert "target is in writable data" in report.reloc_mismatches[0]
     in_data = linked_ppc(work, real=0)
     assert verify_object_against_target(in_data, unit, "f", size=F_SIZE).verified
 

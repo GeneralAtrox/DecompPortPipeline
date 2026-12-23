@@ -20,14 +20,16 @@ class Sym(NamedTuple):
     value: int = 0
     is_function: bool = False
     local: bool = False
+    weak_default: int | None = None  # COFF: index of the symbol used if nothing defines this one
 
 
-COFF_TEXT, COFF_RDATA = 0x60000020, 0x40000040
-SHF_ALLOC, SHF_EXEC, SHF_RPL_ZLIB = 2, 4, 0x08000000
+COFF_TEXT, COFF_RDATA, COFF_DATA, COFF_COMDAT = 0x60000020, 0x40000040, 0xC0000040, 0x1000
+SHF_WRITE, SHF_ALLOC, SHF_EXEC, SHF_RPL_ZLIB = 1, 2, 4, 0x08000000
 
 
 def coff_object(sections: list[Sec], symbols: list[Sym], big: bool = False) -> bytes:
-    """An x86-32 object, optionally in the /bigobj layout."""
+    """An x86-32 object, optionally in the /bigobj layout. Weak symbols have to come last: each
+    takes two rows of the table, so later ones would have another index."""
     header_size, symbol_layout = (56, "<8sIiHBB") if big else (20, "<8sIhHBB")
     position = header_size + 40 * len(sections)
     table, body, strings = b"", b"", b""
@@ -46,13 +48,18 @@ def coff_object(sections: list[Sec], symbols: list[Sym], big: bool = False) -> b
         name = struct.pack("<II", 0, 4 + len(strings))
         strings += sym.name.encode() + b"\0"
         kind, storage = 0x20 if sym.is_function else 0, 3 if sym.local else 2
-        rows += struct.pack(symbol_layout, name, sym.value, sym.section, kind, storage, 0)
+        weak = sym.weak_default is not None
+        storage = 105 if weak else storage
+        rows += struct.pack(symbol_layout, name, sym.value, sym.section, kind, storage, weak)
+        if weak:
+            rows += struct.pack("<II", sym.weak_default, 3).ljust(20 if big else 18, b"\0")
+    row_count = len(rows) // struct.calcsize(symbol_layout)
     if big:
         class_id = bytes.fromhex("d1baa1c7baeea94baf20faf66aa4dcb8")
         header = struct.pack("<HHHHI16s", 0, 0xFFFF, 2, 0x14C, 0, class_id) + bytes(16)
-        header += struct.pack("<III", len(sections), position, len(symbols))
+        header += struct.pack("<III", len(sections), position, row_count)
     else:
-        header = struct.pack("<HHIIIHH", 0x14C, len(sections), 0, position, len(symbols), 0, 0)
+        header = struct.pack("<HHIIIHH", 0x14C, len(sections), 0, position, row_count, 0, 0)
     return header + table + body + rows + struct.pack("<I", 4 + len(strings)) + strings
 
 
@@ -138,6 +145,27 @@ def rel_file(code: bytes, relocs: list[tuple[int, int, int, int]], module: int =
     sections = struct.pack(">6I", 0, 0, 0x100 | 1, len(code), 0, 0x20)
     imports = struct.pack(">II", module, at_relocs)
     return (header + sections + imports).ljust(0x100, b"\0") + code + table
+
+
+def pe_file(sections: list[Sec], base: int = 0x400000) -> bytes:
+    """A linked x86-32 program; the sections' addresses are given in full."""
+    position = 0x400
+    table, body = b"", b""
+    for sec in sections:
+        raw = sec.data.ljust(-len(sec.data) % 0x200 + len(sec.data), b"\0")
+        table += struct.pack(
+            "<8sIIIIIIHHI",
+            *(sec.name.encode(), len(sec.data), sec.va - base, len(raw), position),
+            *(0, 0, 0, 0, sec.flags),
+        )
+        body, position = body + raw, position + len(raw)
+    optional = struct.pack("<HBBIIIIII", 0x10B, 6, 0, 0x1000, 0, 0, 0x1000, 0x1000, 0x2000)
+    optional += struct.pack("<III", base, 0x1000, 0x200) + struct.pack("<6HI", *[4, 0] * 3, 0)
+    optional += struct.pack("<IIIHH", 0x100000, 0x400, 0, 3, 0) + bytes(24)
+    optional = optional.ljust(92, b"\0")[:92] + struct.pack("<I", 16) + bytes(128)
+    coff = struct.pack("<HHIIIHH", 0x14C, len(sections), 0, 0, 0, len(optional), 0x102)
+    dos = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40)
+    return (dos + b"PE\0\0" + coff + optional + table).ljust(0x400, b"\0") + body
 
 
 def ar_file(members: list[tuple[str, bytes]]) -> bytes:

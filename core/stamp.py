@@ -125,6 +125,8 @@ def verdict_key(
         "relocs": [reloc.to_json() for reloc in target.relocs],
         "frame_bytes": target.frame_bytes,
         "saved_regs": target.saved_regs,
+        "linked": target.linked,
+        "alignment_nops": target.alignment_nops,
     }
     return _digest(
         "verdict/2",

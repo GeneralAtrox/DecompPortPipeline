@@ -31,7 +31,8 @@ class Listing:
         # whenever an instruction between branch and target does. `align` compares the targets.
         blank, self.branch_targets = bytearray(masked), {}
         relocated = covered_bytes(adapter, record.relocs)
-        for found in adapter.pcrel_fields(code, record.va, record.relocs):
+        fields = adapter.pcrel_fields(code, record.va, record.relocs, linked=record.linked)
+        for found in fields:
             target = found.target - record.va
             if 0 <= target < record.size and relocated.isdisjoint(found.byte_range):
                 self.branch_targets[found.offset] = target

@@ -110,6 +110,7 @@ D:\DecompilePipeline\
 │
 ├── matching/
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
+│   ├── bench_5ver.py             # Real 5-build compile + verify timing (`dp.py verify --bench-5ver`)
 │   ├── multi_ver.py              # Parallel multi-build compile_many runner & twin auto-porter
 │   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
 │   ├── dossier.py                # Compact <12 KB unit/function packet builder for workers & reviewers

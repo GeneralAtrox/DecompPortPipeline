@@ -3,29 +3,30 @@ from __future__ import annotations
 
 import dataclasses
 import re
-import statistics
+import shutil
 import threading
 import time
 from pathlib import Path
 
 import pytest
 
-from core.stamp import hash_file
+from core.cleanroom import CleanRoomViolation
+from core.filelock import LockTimeout
 from core.verdict_memo import VerdictMemo
-from formats import load_object
+from matching import bench_5ver
+from matching.bench_5ver import BW1, BW1_BUILDS, bw1_job
 from matching.multi_ver import (
     CompileError,
     CompileJob,
     Toolchain,
     cluster_twins,
+    compiler_environment,
     run_compiler,
     verify_builds,
 )
 from matching.plants import ppc_sample, x86_sample
 from tests.test_formats_and_arch import coff_unit, load, needs
 
-BW1 = Path("D:/bw1-decomp")
-BW1_BUILDS = dict(BW1W100="6.4", BW1W110="6.4", BW1W120="6.5", BW1W130="6.5", BW1WCI="6.5")
 BUILDS = ("A", "B", "C")
 
 
@@ -102,6 +103,95 @@ def test_plant_program_that_is_not_a_compiler_is_never_started(work, jobs):
         run_compiler(jobs[0], b"", work)
 
 
+@pytest.mark.plant
+@pytest.mark.parametrize("wrapper", ["wibo", "wibo.exe", "wine"])
+def test_plant_wrapper_does_not_start_a_game(work, wrapper):
+    good = Toolchain((work / wrapper, work / "cl.exe"))
+    assert good.command == [str(work / wrapper), str(work / "cl.exe")]
+    for binaries in (
+        (work / wrapper,),
+        (work / wrapper, work / "orig" / "game.exe"),
+        (work / wrapper, work / "Orig" / "BW1W120" / "cl.exe"),
+        (work / "orig" / wrapper, work / "cl.exe"),
+        (work / "orig" / "cl.exe",),
+    ):
+        with pytest.raises(ValueError):
+            Toolchain(binaries)
+    with pytest.raises(CleanRoomViolation):
+        Toolchain((work / wrapper, work / "melee" / "mwcceppc.exe"))
+
+
+@pytest.mark.plant
+def test_plant_host_variables_do_not_reach_the_compiler(work, jobs, monkeypatch):
+    for name in ("CL", "_CL_", "INCLUDE"):
+        monkeypatch.setenv(name, "/Od")
+    job = dataclasses.replace(jobs[0], env={"INCLUDE": "its own"})
+    names = {name.upper(): value for name, value in compiler_environment(job, work).items()}
+    assert names["INCLUDE"] == "its own" and names["TMP"] == str(work)
+    assert "CL" not in names and "_CL_" not in names and "PATH" in names
+    assert job.key(b"") != jobs[0].key(b"")
+
+
+@pytest.mark.plant
+def test_plant_file_system_error_stops_one_build_only(work, jobs):
+    """A lock held elsewhere, an unreadable support file, a memo that cannot be written."""
+    compiler = FakeCompiler()
+
+    def locked(job: CompileJob, source: bytes, folder: Path) -> Path:
+        if job.build_id == "B":
+            raise LockTimeout("could not lock")
+        return compiler(job, source, folder)
+
+    jobs[2] = dataclasses.replace(jobs[2], support_files=(work / "missing.pdb",))
+    outcomes = verify_builds(b"_callee", jobs, compiler=locked)
+    assert [o.how for o in outcomes.values()] == ["compiled", "error", "error"]
+    assert "could not lock" in outcomes["B"].error and "missing.pdb" in outcomes["C"].error
+
+    class ReadOnlyMemo:
+        def lookup(self, key):
+            return None
+
+        def record(self, key, report):
+            raise PermissionError("read-only")
+
+    kept = verify_builds(b"_callee", jobs[:1], memo=ReadOnlyMemo(), compiler=compiler)["A"]
+    assert kept.verified and "not remembered" in kept.error
+
+
+def test_pipeline_overhead_per_build(work, jobs):
+    """Processor time, which other programs do not change; the real wall clock is measured by
+    `dp.py verify --bench-5ver`. Five builds at a time, as there."""
+    prebuilt = work / "prebuilt.obj"
+    prebuilt.write_bytes(coff_unit())
+
+    def copy(job: CompileJob, source: bytes, folder: Path) -> Path:
+        return Path(shutil.copyfile(prebuilt, folder / "work.obj"))
+
+    five = [
+        dataclasses.replace(
+            jobs[0], flags=(f"/D{i}",), target=dataclasses.replace(jobs[0].target, build_id=str(i))
+        )
+        for i in range(5)
+    ]
+    rounds, started = 20, time.process_time()
+    for _ in range(rounds):
+        assert all(o.verified for o in verify_builds(b"", five, compiler=copy).values())
+    per_build_ms = (time.process_time() - started) * 1000 / (rounds * len(five))
+    print(f"\n{per_build_ms:.1f} ms of processor time per build")
+    assert per_build_ms < bench_5ver.OVERHEAD_LIMIT_MS
+
+
+@pytest.mark.plant
+def test_plant_benchmark_gives_no_verdict_on_a_busy_host():
+    fast, slow, overhead = [1.0] * 9, [2.0] * 9, [5.0] * 45
+    assert bench_5ver.judge(fast, overhead, [10.0] * 9)["passed"] is True
+    assert bench_5ver.judge(slow, overhead, [10.0] * 9)["passed"] is False
+    assert bench_5ver.judge(fast, [60.0] * 45, [10.0] * 9)["passed"] is False
+    assert bench_5ver.judge(fast, overhead, [95.0] * 9)["passed"] is None
+    with pytest.raises(ValueError, match="too few"):
+        bench_5ver.run_bench(3)
+
+
 def test_twins_are_grouped_by_content():
     def built(build: str, record):
         return dataclasses.replace(record, build_id=build)
@@ -132,54 +222,13 @@ def test_plant_addresses_do_not_make_twins():
 # --- real compiler, writing only to the temp folder -------------------------------------------
 
 
-def bw1_job(build: str, symbol: str) -> CompileJob:
-    """The project's own command for Black/Alignment.cpp, with every output moved to the temp
-    folder. The compiler maps the original developers' paths to the checkout through CL6_MAP."""
-    version, compiler = list(BW1_BUILDS).index(build), BW1_BUILDS[build]
-    ninja = (BW1 / "build.ninja").read_text(encoding="utf-8")
-    path_map = re.search(r"^cl6_map = (.*?)\n(?! )", ninja, re.DOTALL | re.MULTILINE)[1]
-    home = BW1 / "build/compilers/MSVC" / compiler
-    folder = BW1 / "build" / build / "src/Black"
-    includes = [
-        r"C:\dev\MP\Black", r"C:\Black\include", r"C:\Black\orig\directx7.0\include",
-        r"C:\Black\src", rf"C:\Black\build\{build}\include",
-        r"C:\DEV\MP\LIBS\LHALL\RELEASED\HEADERS", r"C:\DEV\Libs\LIONHEAD\LH3DLIB\DEVELOPMENT",
-        rf"C:\Black\build\compilers\MSVC\{compiler}\include",
-    ]  # fmt: skip
-    flags = ["/nologo", "/W0", "/O2", "/Og", "/Ob1", "/MT", "/GR"]
-    flags += [word for path in includes for word in ("/I", path)]
-    flags += [f"/DBUILD_VERSION={version}", f"/DVERSION_{build}", "/DNDEBUG=1", "/Zi"]
-    flags += ["/D_GOLD", "/D_GOLD_", "/G6", *(["/Gy"] if version == 0 else [])]
-    # The compiler takes the PCH only with the defines and the kind of path it was made with.
-    flags += [r'/DSOURCE_DIRECTORY="C:\\dev\\MP\\Black\\"', "/FIBlackPCH.h", "/YuBlackPCH.h"]
-    flags += [rf"/Fpbuild\{build}\src\Black\BlackPCH.pch"]
-    flags += ["/c", "{src}", "/Fo{obj}", r"/Fd{tmp}\blackpch.pdb"]
-    target = load_object(BW1 / "build" / build / "obj/Black/Alignment.o", build)
-    return CompileJob(
-        Toolchain(tuple(home / name for name in ("cl.exe", "c1xx.dll", "c2.dll"))),
-        tuple(flags),
-        hash_file(folder / "BlackPCH.pch"),
-        target.slice_symbol(symbol),
-        source_name="Alignment.cpp",
-        env={"CL6_MAP": re.sub(r" ?\$\n\s*", " ", path_map).strip()},
-        working_dir=BW1,
-        support_files=(folder / "blackpch.pdb",),
-    )
-
-
 @needs(BW1 / "build/BW1WCI/src/Black/BlackPCH.pch")
 def test_real_five_version_compile_and_verify():
     source = (BW1 / "src/Black/Alignment.cpp").read_bytes()
-    jobs = [bw1_job(build, "?Update@GAlignment@@QAEXAAVCreature@@@Z") for build in BW1_BUILDS]
-    walls = []
-    for _ in range(7):
-        started = time.perf_counter()
-        outcomes = verify_builds(source, jobs)
-        walls.append(time.perf_counter() - started)
-        assert all(o.verified for o in outcomes.values()), outcomes
-    print(f"\n5 builds: median {statistics.median(walls):.2f} s, best {min(walls):.2f} s")
+    jobs = [bw1_job(build) for build in BW1_BUILDS]
+    outcomes = verify_builds(source, jobs)
+    assert all(o.how == "compiled" and o.verified for o in outcomes.values()), outcomes
     print([cluster.build_ids for cluster in cluster_twins({j.build_id: [j.target] for j in jobs})])
-    assert min(walls) < 1.5  # the median depends on what else the machine is running
 
     wrong = source.replace(b"0.5f", b"0.25f") + b"\nint planted( { return 0; }\n"
     outcomes = verify_builds(wrong, jobs[:1])

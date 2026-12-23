@@ -1,17 +1,22 @@
 """ELF objects, archives and linked images, 32/64-bit and either byte order."""
 from __future__ import annotations
 
+import functools
 import io
 import struct
 from dataclasses import dataclass
-from typing import Callable, Iterator
+from typing import Callable, Iterator, TypeVar
 
+from elftools.common.exceptions import ELFError
+from elftools.construct import ConstructError
 from elftools.elf import enums
 from elftools.elf.elffile import ELFFile
 
+from arch import ArchError
 from core.schema import RelocSite
 from formats.archive import archive_members
 from formats.base import (
+    READ_ONLY_NAMES,
     BinaryImage,
     Endianness,
     FormatError,
@@ -48,6 +53,10 @@ _SHF_WRITE, _SHF_ALLOC, _SHF_EXEC, _SHF_MERGE, _SHF_STRINGS, _SHF_GROUP = 1, 2, 
 _SHN_LORESERVE, _SHN_ABS, _SHN_COMMON, _SHN_XINDEX = 0xFF00, 0xFFF1, 0xFFF2, 0xFFFF
 _STT_FUNC, _STT_SECTION, _STT_FILE = 2, 3, 4
 _STB_LOCAL, _STB_WEAK = 0, 2
+_DAMAGE = (
+    struct.error, IndexError, KeyError, ValueError, TypeError, AttributeError, OverflowError,
+    MemoryError, ELFError, ConstructError,
+)  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -70,6 +79,24 @@ SectionReader = Callable[[bytes, SectionHeader], bytes]
 
 def stored_bytes(data: bytes, header: SectionHeader) -> bytes:
     return take(data, header.offset, header.size, "ELF section")
+
+
+T = TypeVar("T")
+
+
+def _damage_is_format_error(parse: Callable[..., T]) -> Callable[..., T]:
+    """Whatever a damaged table makes pyelftools or the reader raise, callers see FormatError."""
+
+    @functools.wraps(parse)
+    def wrapper(*args, **kwargs) -> T:
+        try:
+            return parse(*args, **kwargs)
+        except (FormatError, ArchError):
+            raise
+        except _DAMAGE as error:
+            raise FormatError(f"damaged ELF file: {error!r}") from error
+
+    return wrapper
 
 
 class _ElfReader:
@@ -122,15 +149,16 @@ class _ElfReader:
                 continue
             content, bss = self.content(index), header.type == _SHT_NOBITS
             writable = header.flags & _SHF_WRITE
+            name = c_string(self.content(names), header.name_offset, "section name")
             views[index] = SectionView(
                 index=index,
-                name=c_string(self.content(names), header.name_offset, "section name"),
+                name=name,
                 va=header.va,
                 size=header.size if bss else len(content),
                 file_offset=header.offset,
                 data=content,
                 executable=bool(header.flags & _SHF_EXEC),
-                readonly=not writable and not bss,
+                readonly=not bss and (not writable or name in READ_ONLY_NAMES),
                 bss=bss,
                 is_comdat=bool(header.flags & _SHF_GROUP),
                 entry_size=header.entry_size if header.flags & _SHF_MERGE else 0,
@@ -221,6 +249,7 @@ class _ElfReader:
         return rows
 
 
+@_damage_is_format_error
 def parse_elf_object(data: bytes, binary_id: str = "", build_id: str = "") -> ObjectUnit:
     reader = _ElfReader(data, stored_bytes)
     if reader.header.e_type != "ET_REL":
@@ -228,14 +257,18 @@ def parse_elf_object(data: bytes, binary_id: str = "", build_id: str = "") -> Ob
     sections = reader.sections()
     tables = list(reader.tables(_SHT_SYMTAB))
     symbols = reader.symbols(tables[0], sections) if tables else {}
-    symbols = with_unique_names(with_sizes(symbols, sections, trim_padding=False))
-    relocs: dict[int, list[RelocSite]] = {}
+    rows: list[tuple[SectionView, list[Row]]] = []
+    fields: dict[int, list[int]] = {}
     for table in reader.tables(_SHT_RELA, _SHT_REL):
-        target = sections.get(reader.headers[table].info)
-        if target is None:  # debug information
-            continue
+        if target := sections.get(reader.headers[table].info):  # the others are debug information
+            rows.append((target, reader.relocs(table)))
+            fields.setdefault(target.index, []).extend(row[0] for row in rows[-1][1])
+    fields = {index: sorted(offsets) for index, offsets in fields.items()}
+    symbols = with_unique_names(with_sizes(symbols, sections, reader.arch, fields))
+    relocs: dict[int, list[RelocSite]] = {}
+    for target, found in rows:
         sites = relocs.setdefault(target.index, [])
-        for offset, kind, index, addend in reader.in_section(reader.relocs(table), target):
+        for offset, kind, index, addend in reader.in_section(found, target):
             if index not in symbols:
                 raise FormatError(f"{target.name}+{offset:#x} refers to missing symbol {index}")
             symbol = symbols[index]
@@ -265,6 +298,7 @@ def parse_elf_archive(data: bytes, binary_id: str = "", build_id: str = "") -> l
     ]
 
 
+@_damage_is_format_error
 def parse_elf_image(
     data: bytes,
     binary_id: str = "",

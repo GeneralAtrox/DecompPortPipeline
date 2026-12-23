@@ -21,6 +21,7 @@ from typing import Callable, Iterable, Literal, Mapping, Sequence
 import capstone
 
 from arch import ArchError, get_adapter
+from core.cleanroom import assert_clean_room_path
 from core.schema import RelocSite, SliceRecord
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import compiler_identity_stamp, hash_file, short_temp_dir, verdict_key
@@ -31,7 +32,13 @@ from matching.linked_target import SMALL_DATA_KIND
 from matching.reloc_compare import is_compiler_made, is_real_name, normal_kind
 
 REPO = Path(__file__).resolve().parent.parent
-COMPILERS = frozenset({"cl.exe", "mwcceppc.exe", "wibo", "wibo.exe"})
+COMPILERS = frozenset({"cl.exe", "mwcceppc.exe"})
+WRAPPERS = frozenset({"wibo", "wibo.exe", "wine", "wine64"})  # they run the program they are given
+GAME_FOLDER = "orig"
+# Variables that change what a compiler does without being in the verdict's key.
+_COMPILER_VARIABLES = frozenset(
+    {"CL", "_CL_", "INCLUDE", "EXTERNAL_INCLUDE", "LIBPATH", "MWCINCLUDES", "CL6_MAP"}
+)
 _OUTPUT_TAIL = 2000
 
 
@@ -47,15 +54,29 @@ class Toolchain:
     """A compiler identified by the content of its binaries. The first one is started.
 
     List every binary that affects the generated code: for MSVC `cl.exe`, `c1xx.dll`, `c2.dll`.
+    After a wrapper such as `wibo` comes the compiler that it runs. None of them may come from a
+    game's `orig` folder or a clean-room repository.
     """
 
     binaries: tuple[Path, ...]
     sdk_roots: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
-        name = Path(self.binaries[0]).name if self.binaries else ""
-        if name.lower() not in COMPILERS:
-            raise ValueError(f"{name!r} is not a known compiler; known: {sorted(COMPILERS)}")
+        names = [Path(path).name for path in self.binaries]
+        wrapped = bool(names) and names[0].lower() in WRAPPERS
+        compiler = names[wrapped] if len(names) > wrapped else ""
+        if compiler.lower() not in COMPILERS:
+            raise ValueError(f"{compiler!r} is not a known compiler; known: {sorted(COMPILERS)}")
+        for path in self.binaries:
+            for place in (assert_clean_room_path(path), Path(os.path.realpath(path))):
+                if GAME_FOLDER in (part.rstrip(" .").casefold() for part in place.parts):
+                    raise ValueError(f"{path} is in a game's {GAME_FOLDER} folder")
+
+    @property
+    def command(self) -> list[str]:
+        """The program to start, and for a wrapper the compiler that it is to run."""
+        wrapped = Path(self.binaries[0]).name.lower() in WRAPPERS
+        return [str(path) for path in self.binaries[: 1 + wrapped]]
 
     @cached_property
     def stamp(self) -> str:
@@ -113,6 +134,15 @@ def verifier_stamp() -> str:
     return digest.hexdigest()
 
 
+def compiler_environment(job: CompileJob, folder: Path) -> dict[str, str]:
+    """The host's environment without what could change the compiler's flags or include paths.
+
+    The job's own variables are in its key, so those may.
+    """
+    kept = {k: v for k, v in os.environ.items() if k.upper() not in _COMPILER_VARIABLES}
+    return {**kept, **job.env, "TMP": str(folder), "TEMP": str(folder)}
+
+
 def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     """Compile inside `folder`, a short temp folder, and return the object's path."""
     source_path, object_path = folder / job.source_name, folder / "work.obj"
@@ -120,7 +150,7 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     for path in job.support_files:
         shutil.copyfile(path, folder / path.name)
     places = {"{src}": source_path, "{obj}": object_path, "{tmp}": folder}
-    command = [str(job.toolchain.binaries[0])]
+    command = job.toolchain.command
     for flag in job.flags:
         for mark, path in places.items():
             flag = flag.replace(mark, str(path))
@@ -132,7 +162,7 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
             result = subprocess.run(
                 command,
                 cwd=job.working_dir or folder,
-                env={**os.environ, **job.env, "TMP": str(folder), "TEMP": str(folder)},
+                env=compiler_environment(job, folder),
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=subprocess.STDOUT,
@@ -155,7 +185,8 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
 @dataclass(frozen=True)
 class BuildOutcome:
     """`how` says what the verdict rests on: `compiled` here, `memo` for a remembered PASS, `twin`
-    for a compile shared with an identical job, `error` when there was nothing to compare."""
+    for a compile shared with an identical job, `error` when there was nothing to compare.
+    `overhead_ms` is what the pipeline itself took beside the compiler."""
 
     build_id: str
     how: Literal["compiled", "memo", "twin", "error"]
@@ -164,6 +195,7 @@ class BuildOutcome:
     report: VerifyReport | None = None
     error: str | None = None
     compile_ms: float = 0.0
+    overhead_ms: float = 0.0
 
 
 Compiler = Callable[[CompileJob, bytes, Path], Path]
@@ -187,13 +219,18 @@ def verify_builds(
     if len({job.build_id for job in jobs}) != len(jobs):
         raise ValueError("two jobs have the same build id")
     groups: dict[str, list[CompileJob]] = defaultdict(list)
+    outcomes = {}
     for job in jobs:
-        groups[job.key(source)].append(job)
+        try:
+            groups[job.key(source)].append(job)
+        except OSError as error:  # a compiler or support file that cannot be read
+            outcomes[job.build_id] = BuildOutcome(
+                job.build_id, "error", False, "", error=str(error)
+            )
 
     def run(key: str) -> BuildOutcome:
         return _verify_one(source, groups[key][0], key, memo, temp_root, compiler)
 
-    outcomes = {}
     with ThreadPoolExecutor(max_workers=max(1, min(workers, len(groups)))) as pool:
         for (key, group), first in zip(groups.items(), pool.map(run, groups)):
             outcomes[first.build_id] = first
@@ -213,20 +250,34 @@ def _verify_one(
     temp_root: str | os.PathLike[str],
     compiler: Compiler,
 ) -> BuildOutcome:
-    if memo and memo.lookup(key):
-        return BuildOutcome(job.build_id, "memo", True, key)
     started = time.perf_counter()
     try:
+        if memo and memo.lookup(key):
+            return BuildOutcome(job.build_id, "memo", True, key)
         with short_temp_dir(key, temp_root) as folder:
-            unit = load_object(compiler(job, source, folder), job.build_id)
-        compile_ms = (time.perf_counter() - started) * 1000
+            before = time.perf_counter()
+            path = compiler(job, source, folder)
+            compile_s = time.perf_counter() - before
+            unit = load_object(path, job.build_id)
         report = verify_slice(job.target, unit.slice_symbol(job.target.symbol_id))
-    except (CompileError, FormatError, ArchError) as error:
+    # OSError includes a lock that someone else holds for too long.
+    except (CompileError, FormatError, ArchError, OSError) as error:
         return BuildOutcome(job.build_id, "error", False, key, error=str(error))
+    not_kept = None
     if memo:
-        memo.record(key, report)
+        try:
+            memo.record(key, report)
+        except OSError as error:  # the verdict stands, but the next run compiles again
+            not_kept = f"verdict not remembered: {error}"
     return BuildOutcome(
-        job.build_id, "compiled", report.verified, key, report, compile_ms=compile_ms
+        job.build_id,
+        "compiled",
+        report.verified,
+        key,
+        report,
+        not_kept,
+        compile_ms=compile_s * 1000,
+        overhead_ms=(time.perf_counter() - started - compile_s) * 1000,
     )
 
 

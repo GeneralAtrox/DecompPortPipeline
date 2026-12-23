@@ -44,7 +44,7 @@
 - [ ] **Dual-ISA Real Object Slicing:** Parses and verifies both:
   1. Little-endian Win32 COFF `.obj` (including associative COMDAT `.text$mn`, `.rdata$r` RTTI, `__real@` float COMDATs, and EH tables from `bw1-decomp`), and
   2. Big-endian PowerPC ELF `.o` / GameCube `.dol` + `.rel` (`dolsdk2004` / `Bratz_NGC_M.elf`), including split algebraic relocations (`R_PPC_ADDR16_HA` + `R_PPC_ADDR16_LO`, `R_PPC_REL24`, `R_PPC_EMB_SDA21`) and PowerPC Mac `PEF` code/loader sections (`BW1M119`).
-- [ ] **Latency SLA:** In-memory slice + recursive relocation comparison runs in **`< 50 ms` p95** per function (excluding compiler subprocess time); 5-version parallel compile + verify on `bw1-decomp` finishes in **`< 1.5 s` median** against prebuilt `.pch`.
+- [ ] **Latency SLA:** In-memory slice + recursive relocation comparison runs in **`< 50 ms` p95** per function (excluding compiler subprocess time); 5-version parallel compile + verify on `bw1-decomp` finishes in **`< 1.5 s` median** against prebuilt `.pch`. Measured by `python dp.py verify --bench-5ver`, which gives no verdict on a busy host; `pytest` checks only the pipeline's own overhead (`< 50 ms` per build).
 - [ ] **`--plant` Fault-Injection Gate (`100%` rejection required):**
   1. 1-bit / 1-byte non-relocated opcode mutation → **REJECTED**
   2. Swapped relocation symbol target at identical instruction encoding → **REJECTED**
