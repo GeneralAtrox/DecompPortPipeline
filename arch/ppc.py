@@ -45,10 +45,25 @@ _BLR = 0x4E800020
 _FIRST_SAVED = 14  # r14..r31 and f14..f31 belong to the caller
 _SAVE_HELPER = re.compile(r"_*save_?(gpr|fpr)_?(\d+)(?:_l)?")
 _PROLOGUE_WORDS = 64
+# fcmpo crfD,frA,frB (primary 63, extended 32, reserved bits clear), which capstone cannot decode.
+_FCMPO_MASK, _FCMPO = 0xFC6007FF, 0xFC000040
+# "gekko" is GameCube, Wii and Wii U code; "xenon" is Xbox 360 code. Both are 32-bit programs.
+_VARIANTS = ("", "gekko", "xenon")
 
 
 def _signed(value: int, bits: int) -> int:
     return value - (1 << bits) if value >> (bits - 1) else value
+
+
+def _fcmpo(insn: InsnView) -> InsnView:
+    """An `fcmpo` that came out as raw data, decoded; anything else unchanged."""
+    if not insn.mnemonic.startswith(".") or insn.size != 4:
+        return insn
+    word = int.from_bytes(insn.raw_bytes, "big")
+    if word & _FCMPO_MASK != _FCMPO:
+        return insn
+    operands = f"cr{word >> 23 & 7}, f{word >> 16 & 31}, f{word >> 11 & 31}"
+    return InsnView(insn.offset, 4, "fcmpo", operands, insn.raw_bytes)
 
 
 def _words(code: bytes) -> Iterator[tuple[int, int]]:
@@ -57,17 +72,29 @@ def _words(code: bytes) -> Iterator[tuple[int, int]]:
 
 
 class PpcAdapter(ArchAdapter):
-    def __init__(self, bits: int) -> None:
-        self.name = f"ppc_{bits}_be"
+    """`ppc_32_be` is what 32-bit ELF objects and most loaders report, GameCube ones included,
+    so it decodes paired singles like `ppc_gekko_be`. `ppc_xenon_be` must not: the paired-single
+    opcodes hold vector instructions there."""
+
+    def __init__(self, bits: int, variant: str = "") -> None:
+        if variant not in _VARIANTS or (variant and bits != 32):
+            raise ArchError(f"no PowerPC variant {variant!r} with {bits} bits")
+        self.name = f"ppc_{variant or bits}_be"
         self._bits = bits
-        mode = capstone.CS_MODE_64 if bits == 64 else capstone.CS_MODE_32 | capstone.CS_MODE_PS
+        mode = capstone.CS_MODE_64 if bits == 64 or variant == "xenon" else capstone.CS_MODE_32
+        if bits == 32 and variant != "xenon":
+            mode |= capstone.CS_MODE_PS
         self._mode = mode | capstone.CS_MODE_BIG_ENDIAN
 
     def disasm(self, code: bytes, base_va: int = 0) -> list[InsnView]:
         decoder = capstone.Cs(capstone.CS_ARCH_PPC, self._mode)
         decoder.skipdata = True
         return [
-            InsnView(address - base_va, size, mnemonic, op_str, code[address - base_va :][:size])
+            _fcmpo(
+                InsnView(
+                    address - base_va, size, mnemonic, op_str, code[address - base_va :][:size]
+                )
+            )
             for address, size, mnemonic, op_str in decoder.disasm_lite(code, base_va)
         ]
 

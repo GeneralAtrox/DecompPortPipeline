@@ -13,7 +13,14 @@ from arch.x86 import X86Adapter
 
 _ADAPTERS: dict[str, ArchAdapter] = {
     adapter.name: adapter
-    for adapter in (X86Adapter(32), X86Adapter(64), PpcAdapter(32), PpcAdapter(64))
+    for adapter in (
+        X86Adapter(32),
+        X86Adapter(64),
+        PpcAdapter(32),
+        PpcAdapter(64),
+        PpcAdapter(32, "gekko"),
+        PpcAdapter(32, "xenon"),
+    )
 }
 
 

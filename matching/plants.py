@@ -1,0 +1,255 @@
+"""Planted faults: known wrong answers that the verifier must reject (`dp.py verify --plant`).
+
+Each fault has to be rejected for its own reason, and a separately built correct answer has to
+pass, so a verifier that rejects everything does not pass this test either.
+"""
+from __future__ import annotations
+
+import base64
+import dataclasses
+import struct
+from typing import Callable, Iterator, NamedTuple
+
+from arch import get_adapter
+from core.schema import RelocSite, SliceRecord
+from matching.fast_verify import VerifyReport, verify_slice
+
+ONE, ONE_AND_ONE_ULP = 0x3F800000, 0x3F800001
+_X86, _PPC = "x86_32", "ppc_32_be"
+GATES = {
+    1: "changed bit outside the relocated fields",
+    2: "wrong symbol or base register, same encoding",
+    3: "float constant one ULP off",
+    4: "wrong jump-table entry",
+    5: "wrong stack-frame size",
+}
+
+
+class Fault(NamedTuple):
+    gate: int
+    arch: str
+    name: str
+    target: SliceRecord
+    compiled: SliceRecord
+    shown: Callable[[VerifyReport], bool]  # the report says what is wrong
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def _record(arch: str, code: bytes, relocs: list[RelocSite]) -> SliceRecord:
+    frame = get_adapter(arch).analyze_frame(code, relocs)
+    return SliceRecord(
+        build_id="plant",
+        binary_id="plant",
+        arch=arch,
+        symbol_id="f",
+        va=0,
+        size=len(code),
+        section=".text",
+        raw_bytes_b64=_b64(code),
+        relocs=tuple(relocs),
+        frame_bytes=frame.stack_size,
+        saved_regs=frame.saved_regs,
+    )
+
+
+def _table(kind: str, cases: tuple[int, ...]) -> dict:
+    """A jump table: zeroed entries, each with a relocation to a place in the function."""
+    entries = tuple(RelocSite(4 * i, kind, "self", "f", case) for i, case in enumerate(cases))
+    return {"target_const_bytes_b64": _b64(bytes(4 * len(cases))), "target_relocs": entries}
+
+
+def x86_sample(
+    real: int = ONE,
+    real_name: str = "__real@4@3fff8000000000000000",
+    table: str = "$L100",
+    cases: tuple[int, ...] = (16, 21),
+    callee: str = "_callee",
+    data: str = "_counter",
+    frame: int = 0x24,
+    pcrel: str = "IMAGE_REL_I386_REL32",
+) -> SliceRecord:
+    """sub esp, 24h; fld [real]; jmp [eax*4+table]; call callee; inc [counter]; add esp, 24h; ret"""
+    code = bytes.fromhex(
+        f"83ec{frame:02x} d90500000000 ff248500000000 e800000000 ff0500000000 83c4{frame:02x} c3"
+    )
+    absolute = "IMAGE_REL_I386_DIR32"
+    constant = _b64(struct.pack("<I", real))
+    relocs = [
+        RelocSite(5, absolute, "const", real_name, 0, constant),
+        RelocSite(12, absolute, "const", table, 0, **_table(absolute, cases)),
+        RelocSite(17, pcrel, "extern", callee),
+        RelocSite(23, absolute, "extern", data),
+    ]
+    return _record(_X86, code, relocs)
+
+
+def ppc_sample(
+    real: int = ONE,
+    real_name: str = "@12",
+    table: str = "@20",
+    cases: tuple[int, ...] = (24, 28),
+    callee: str = "callee",
+    high: str = "",
+    low: str = "",
+    frame: int = 0x30,
+    register: int = 0,
+) -> SliceRecord:
+    """stwu; mflr; lfs f1, real@sda21; lis/addi r3, table; bl callee; addi r1; blr
+
+    `register` is rA of the lfs: 0 as compiled, 2 as linked. `high` and `low` replace the table's
+    name in one half of its address.
+    """
+    code = struct.pack(
+        ">8I",
+        *(0x94210000 | -frame & 0xFFFF, 0x7C0802A6, 0xC0200000 | register << 16, 0x3C600000),
+        *(0x38630000, 0x48000001, 0x38210000 | frame, 0x4E800020),
+    )
+    content = _table("R_PPC_ADDR32", cases)
+    constant = _b64(struct.pack(">I", real))
+    relocs = [
+        RelocSite(8, "R_PPC_EMB_SDA21", "const", real_name, 0, constant),
+        RelocSite(14, "R_PPC_ADDR16_HA", "const", high or table, 0, **content),
+        RelocSite(18, "R_PPC_ADDR16_LO", "const", low or table, 0, **content),
+        RelocSite(20, "R_PPC_REL24", "extern", callee),
+    ]
+    return _record(_PPC, code, relocs)
+
+
+def _bit_flips(good: SliceRecord, target: SliceRecord) -> Iterator[Fault]:
+    """Every bit that the linker does not write, one at a time."""
+    adapter = get_adapter(good.arch)
+    kept = bytearray(adapter.mask_relocs(b"\xff" * good.size, good.relocs))
+    for site in good.relocs:
+        if site.kind == "R_PPC_EMB_SDA21":
+            kept[(site.offset & ~3) + 1] &= 0xE0  # the base register: planted under gate 2
+    for bit in range(8 * good.size):
+        if kept[bit // 8] >> bit % 8 & 1:
+            code = bytearray(good.raw_bytes)
+            code[bit // 8] ^= 1 << bit % 8
+            bad = dataclasses.replace(good, raw_bytes_b64=_b64(bytes(code)))
+            name = f"byte {bit // 8:#x} bit {bit % 8}"
+            yield Fault(1, good.arch, name, target, bad, lambda r: not r.exact_bytes)
+
+
+def _wrong_reference(report: VerifyReport) -> bool:
+    return not report.exact_relocs and bool(report.reloc_mismatches)
+
+
+def _only_reference(report: VerifyReport) -> bool:
+    return report.exact_bytes and _wrong_reference(report)
+
+
+def _frame_off_by(delta: int) -> Callable[[VerifyReport], bool]:
+    return lambda report: not report.exact_bytes and report.frame_delta == delta
+
+
+def planted_faults() -> Iterator[Fault]:
+    x86, ppc = x86_sample(), ppc_sample(register=2)
+    yield from _bit_flips(x86_sample(), x86)
+    yield from _bit_flips(ppc_sample(), ppc)
+
+    named = x86_sample(table="_table")
+    swaps = {
+        "DIR32": (x86, x86_sample(data="_other")),
+        "DIR32, equal content": (named, x86_sample(table="_other")),
+        "REL32": (x86, x86_sample(callee="_other")),
+        "REL32 against PCREL32": (x86_sample(pcrel="PCREL32"), x86_sample(callee="_other")),
+    }
+    for name, (target, bad) in swaps.items():
+        yield Fault(2, _X86, name, target, bad, _only_reference)
+    scalar, vector = "??_GThing@@UAEPAXI@Z", "??_EThing@@UAEPAXI@Z"
+    destructors = {
+        "scalar for vector destructor": (vector, scalar),
+        "other class's destructor": (scalar, "??_EOther@@UAEPAXI@Z"),
+    }
+    for name, (wanted, wrong) in destructors.items():
+        target = x86_sample(callee=wanted)
+        yield Fault(2, _X86, name, target, x86_sample(callee=wrong), _only_reference)
+    named = ppc_sample(table="table", register=2)
+    swaps = {
+        "R_PPC_REL24": (ppc, ppc_sample(callee="other")),
+        "R_PPC_ADDR16_HA": (named, ppc_sample(table="table", high="other")),
+        "R_PPC_ADDR16_LO": (named, ppc_sample(table="table", low="other")),
+        "R_PPC_EMB_SDA21": (
+            ppc_sample(real_name="one", register=2),
+            ppc_sample(real_name="other"),
+        ),
+    }
+    for name, (target, bad) in swaps.items():
+        yield Fault(2, _PPC, name, target, bad, _only_reference)
+    for register in range(1, 32):
+        if register != 2:
+            bad = ppc_sample(register=register)
+            yield Fault(2, _PPC, f"SDA21 rA=r{register}", ppc, bad, _wrong_reference)
+    for register in {*range(1, 32)} - {2, 13}:
+        linked = ppc_sample(register=register)
+        yield Fault(2, _PPC, f"SDA21 linked r{register}", linked, ppc_sample(), _wrong_reference)
+
+    # The made-up and the public name of the constant: neither may hide its value.
+    for name in ("__real@4@3fff8000000000000000", "$T7"):
+        bad = x86_sample(real=ONE_AND_ONE_ULP, real_name=name)
+        yield Fault(3, _X86, name, x86, bad, _only_reference)
+    for name in ("@12", "@99"):
+        bad = ppc_sample(real=ONE_AND_ONE_ULP, real_name=name)
+        yield Fault(3, _PPC, name, ppc, bad, _only_reference)
+
+    for name, cases in {"entry": (16, 24), "order": (21, 16), "length": (16, 21, 21)}.items():
+        yield Fault(4, _X86, name, x86, x86_sample(cases=cases), _only_reference)
+    for name, cases in {"entry": (24, 24), "order": (28, 24), "length": (24, 28, 28)}.items():
+        yield Fault(4, _PPC, name, ppc, ppc_sample(cases=cases), _only_reference)
+
+    for size, delta in {0x28: 4, 0x1C: -8}.items():
+        name = f"sub esp, {size:#x}"
+        yield Fault(5, _X86, name, x86, x86_sample(frame=size), _frame_off_by(delta))
+    for size, delta in {0x38: 8, 0x28: -8}.items():
+        name = f"stwu r1, -{size:#x}(r1)"
+        yield Fault(5, _PPC, name, ppc, ppc_sample(frame=size), _frame_off_by(delta))
+
+
+def correct_answers() -> dict[str, tuple[SliceRecord, SliceRecord]]:
+    """Pairs that must pass, although made-up names, kinds and the linked register differ."""
+    return {
+        "x86": (x86_sample(), x86_sample(table="$L7")),
+        "x86 resolved call": (x86_sample(pcrel="PCREL32"), x86_sample()),
+        "x86 weak destructor": (
+            x86_sample(callee="??_GThing@@UAEPAXI@Z"),
+            x86_sample(callee="??_EThing@@UAEPAXI@Z"),
+        ),
+        "ppc": (ppc_sample(), ppc_sample(real_name="@7", table="@8")),
+        "ppc linked r2": (ppc_sample(register=2), ppc_sample()),
+        "ppc linked r13": (ppc_sample(register=13), ppc_sample()),
+    }
+
+
+def run_planted_self_test() -> dict:
+    """`passed` is true only if every fault is rejected and every correct answer accepted."""
+    rows = {
+        (gate, arch): {"gate": gate, "fault": text, "arch": arch, "planted": 0, "rejected": 0}
+        for gate, text in GATES.items()
+        for arch in (_X86, _PPC)
+    }
+    survived = []
+    for fault in planted_faults():
+        report = verify_slice(fault.target, fault.compiled)
+        rejected = not report.verified and report.match_ratio < 1.0 and fault.shown(report)
+        row = rows[fault.gate, fault.arch]
+        row["planted"] += 1
+        row["rejected"] += rejected
+        if not rejected:
+            survived.append(f"gate {fault.gate} {fault.arch}: {fault.name}")
+    refused = [
+        name for name, pair in correct_answers().items() if not verify_slice(*pair).verified
+    ]
+    unplanted = [f"gate {gate} {arch}" for (gate, arch), row in rows.items() if not row["planted"]]
+    return {
+        "passed": not (survived or refused or unplanted),
+        "planted": sum(row["planted"] for row in rows.values()),
+        "rejected": sum(row["rejected"] for row in rows.values()),
+        "survived": survived,
+        "correct_answers": len(correct_answers()),
+        "correct_answers_refused": refused,
+        "gates": list(rows.values()),
+    }

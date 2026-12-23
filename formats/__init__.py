@@ -12,6 +12,7 @@ from elftools.common.exceptions import ELFError
 from pefile import PEFormatError
 
 from core.cleanroom import assert_clean_room_path
+from formats.apple import is_macho, is_pef, parse_macho, parse_pef
 from formats.archive import MAGIC as ARCHIVE_MAGIC, THIN_MAGIC, archive_members
 from formats.base import (
     BinaryImage as BinaryImage,
@@ -23,9 +24,15 @@ from formats.elf import MAGIC as ELF_MAGIC, parse_elf_archive, parse_elf_image, 
 from formats.nintendo import is_dol, is_rel, is_rpx, parse_dol, parse_rel, parse_rpx
 from formats.object_unit import ObjectUnit as ObjectUnit
 from formats.pe_coff import parse_coff_object, parse_lib, parse_pe
+from formats.xbox_xbe_xex import (
+    XexUnsupportedError as XexUnsupportedError,
+    is_xbe,
+    is_xex,
+    parse_xbe,
+    parse_xex,
+)
 
 T = TypeVar("T")
-_NOT_YET = {b"XBEH": "Xbox .xbe", b"XEX2": "Xbox 360 .xex", b"Joy!": "Mac PEF"}
 
 
 def _parse(
@@ -35,6 +42,8 @@ def _parse(
     data = source.read_bytes()
     try:
         return choose(data)(data, source.name, build_id)
+    except XexUnsupportedError as error:  # keeps the metadata it carries
+        raise XexUnsupportedError(f"{source}: {error}", error.metadata) from error
     except FormatError as error:
         raise FormatError(f"{source}: {error}") from error
     except (struct.error, IndexError, KeyError, ELFError, PEFormatError) as error:
@@ -53,8 +62,14 @@ def _archive_parser(data: bytes) -> Callable[..., list[ObjectUnit]]:
 
 
 def _binary_parser(data: bytes) -> Callable[..., BinaryImage]:
-    if name := _NOT_YET.get(data[:4]):
-        raise FormatError(f"{name} files are not supported yet")
+    for matches, parser in (
+        (is_pef, parse_pef),
+        (is_macho, parse_macho),
+        (is_xbe, parse_xbe),
+        (is_xex, parse_xex),
+    ):
+        if matches(data):
+            return parser
     if data.startswith(b"MZ"):
         return parse_pe
     if data.startswith(ELF_MAGIC):
@@ -77,5 +92,5 @@ def load_archive(path: str | os.PathLike[str], build_id: str = "") -> list[Objec
 
 
 def load_binary(path: str | os.PathLike[str], build_id: str = "") -> BinaryImage:
-    """One linked program or module: PE, ELF, .dol, .rel or .rpx."""
+    """One linked program or module: PE, ELF, .dol, .rel, .rpx, PEF, Mach-O, .xbe or .xex."""
     return _parse(path, build_id, _binary_parser)

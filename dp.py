@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import json
 import os
 import re
 import sys
@@ -18,13 +19,13 @@ SKIPPED_DIRS = {".git", ".venv", ".work", "External", "__pycache__"}
 STUBS = {
     "onboard": "recover symbols, types and compilers for a workspace",
     "prepare": "cluster twins and write starters and dossiers",
-    "verify": "compare a compiled function with its target slice",
     "permute": "search source variants for a near miss",
     "wave": "run a matching wave",
     "audit": "audit a workspace's verdicts and provenance",
     "serve": "run the pipeline's local service",
 }
 EXIT_NOT_IMPLEMENTED = 3
+EXIT_BAD_INPUT = 2
 
 
 def python_files(root: Path = REPO) -> Iterator[Path]:
@@ -130,11 +131,100 @@ def run_sizes() -> int:
     return 0 if passed else 1
 
 
+# The verifier is imported where it is used, so that `doctor` can report a missing package.
+
+
+def run_plants(as_json: bool) -> int:
+    from matching.plants import run_planted_self_test
+
+    result = run_planted_self_test()
+    if as_json:
+        print(json.dumps(result, indent=2))
+        return 0 if result["passed"] else 1
+    print(f"{'gate':<5}{'arch':<11}{'planted':>8}{'rejected':>9}{'survived':>9}  fault")
+    for row in result["gates"]:
+        survived = row["planted"] - row["rejected"]
+        counts = f"{row['planted']:>8}{row['rejected']:>9}{survived:>9}"
+        print(f"{row['gate']:<5}{row['arch']:<11}{counts}  {row['fault']}")
+    for name in result["survived"]:
+        print(f"SURVIVED {name}")
+    for name in result["correct_answers_refused"]:
+        print(f"REFUSED correct answer: {name}")
+    print(
+        f"verify --plant {'ok' if result['passed'] else 'FAIL'}: "
+        f"{result['rejected']} of {result['planted']} faults rejected, "
+        f"{len(result['correct_answers_refused'])} of {result['correct_answers']} "
+        "correct answers refused"
+    )
+    return 0 if result["passed"] else 1
+
+
+def run_verify(args: argparse.Namespace) -> int:
+    """Exit code 0 for a match, 1 for a mismatch, 2 when the files cannot be compared."""
+    from arch import ArchError
+    from formats import FormatError, load_binary, load_object
+    from matching.fast_verify import verify_object_against_target
+
+    try:
+        compiled = load_object(args.compiled)
+        try:
+            target = load_object(args.target)
+        except FormatError as not_object:
+            try:
+                target = load_binary(args.target)
+            except FormatError as not_binary:
+                raise FormatError(f"{not_binary}; as an object: {not_object}") from None
+        report = verify_object_against_target(
+            target,
+            compiled,
+            args.symbol,
+            target_symbol=args.target_symbol,
+            va=args.va,
+            size=args.size,
+        )
+    except (OSError, FormatError, ArchError) as error:
+        print(f"verify: {error}", file=sys.stderr)
+        return EXIT_BAD_INPUT
+    if args.json:
+        print(json.dumps(report.to_json(), indent=2))
+        return 0 if report.verified else 1
+    relocs = "exact" if report.exact_relocs else f"{len(report.reloc_mismatches)} differ"
+    print(
+        f"{'MATCH' if report.verified else 'MISMATCH'} {report.symbol_id}: "
+        f"{report.match_ratio:.2%}, {report.elapsed_ms:.2f} ms\n"
+        f"  size {report.compiled_size} (target {report.target_size}), "
+        f"bytes {'exact' if report.exact_bytes else 'differ'}, relocations {relocs}, "
+        f"frame delta {report.frame_delta:+#x}"
+    )
+    if report.saved_reg_diff:
+        print(f"  saved registers: {', '.join(report.saved_reg_diff)}")
+    for message in report.reloc_mismatches:
+        print(f"  reloc {message}")
+    for line in report.diff_lines:
+        print(line)
+    return 0 if report.verified else 1
+
+
+def add_verify_command(commands: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    parser = commands.add_parser("verify", help="compare a compiled function with its target")
+    number = {"type": lambda text: int(text, 0), "metavar": "N"}
+    parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
+    parser.add_argument("--target", help="object file or linked program holding the target")
+    parser.add_argument("--compiled", help="object file holding the compiled function")
+    parser.add_argument("--symbol", help="the function's name in the compiled object")
+    parser.add_argument("--target-symbol", help="its name in the target, if that differs")
+    parser.add_argument("--va", help="its address, for a linked target without symbols", **number)
+    parser.add_argument("--size", help="its size there in bytes", **number)
+    parser.add_argument("--json", action="store_true", help="print the result as JSON")
+    return parser
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="dp.py", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("sizes", help="check the per-file line cap")
     commands.add_parser("doctor", help="check this machine can run the pipeline")
+    verify = add_verify_command(commands)
     for name, summary in STUBS.items():
         commands.add_parser(name, help=f"{summary} (not implemented yet)")
 
@@ -144,6 +234,12 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_NOT_IMPLEMENTED
     if extra:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.command == "verify":
+        if args.plant:
+            return run_plants(args.json)
+        if not (args.target and args.compiled and args.symbol):
+            verify.error("give --target, --compiled and --symbol, or --plant")
+        return run_verify(args)
     return run_sizes() if args.command == "sizes" else run_doctor()
 
 
