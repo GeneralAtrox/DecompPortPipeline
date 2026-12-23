@@ -21,13 +21,19 @@ STREAMS: tuple[str, ...] = get_args(get_type_hints(ProvenanceRecord)["stream"])
 _RANK = {stream: rank for rank, stream in enumerate(STREAMS)}
 
 # Names that tools make from an address, a stack slot or an offset. `fn_1_2A40` is one from a
-# relocatable module. The number must hold a digit or be long, so `data_face` stays a real name.
-_ADDRESS = r"(?:\d{1,3}_)?(?:0x)?(?=[0-9A-Fa-f]*\d|[0-9A-Fa-f]{8})[0-9A-Fa-f]{2,16}"
+# relocatable module. The number must hold a digit or be long, so `data_face` stays a real name, or
+# be in capitals, as IDA writes `sub_ABCDEF`. `word_16` is no address, so data needs four digits.
+_ADDRESS = (
+    r"(?:\d{1,3}_)?(?:0x)?"
+    r"(?:(?=[0-9A-Fa-f]*\d|[0-9A-Fa-f]{8})[0-9A-Fa-f]{2,16}|[0-9A-F]{5,16})"
+)
+_LONG_ADDRESS = r"(?:0x)?(?=[0-9A-Fa-f]*\d|[0-9A-Fa-f]{8}|[0-9A-F]{5})[0-9A-Fa-f]{4,16}"
 _PLACEHOLDER = re.compile(
-    r"(?<![A-Za-z0-9_])_*(?:"
+    r"(?<![A-Za-z0-9_])_*(?:(?:thunk|j|nullsub)_+)*(?:"
     rf"(?:fn|sub|func|lbl|gap|data|off|flt|dbl|loc|unk|jpt|jumptable)_{_ADDRESS}"
+    rf"|(?:D|jtbl|byte|word|dword|qword|xmmword|stru|asc)_{_LONG_ADDRESS}"
     rf"|(?:DAT|FUN|LAB|PTR|SUB|PTR_\w+|switchD)_{_ADDRESS}"
-    r"|field_?0x[0-9A-Fa-f]+|field_[0-9A-Fa-f]*\d[0-9A-Fa-f]*|param_\d+"
+    r"|field_?0x[0-9A-Fa-f]+|field_[0-9A-Fa-f]*\d[0-9A-Fa-f]*|param_(?:\d+|N)"
     r"|(?:local|arg)_[0-9A-Fa-f]*\d[0-9A-Fa-f]*|\w+_vfunc\d+"
     r")(?![A-Za-z0-9])"
 )

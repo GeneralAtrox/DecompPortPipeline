@@ -125,6 +125,25 @@ def _wrong_callee() -> bool:
     return program.place(code, "_base1") in program.found()
 
 
+def _lookalike(size: int, inner: int = 40) -> bool:
+    """The code of `_outer` beside its library, calling a function that is not `_inner`, which the
+    program does not have at all."""
+    program, code = _Program(), _body("outer", size, 1)
+    program.library("_inner", _body("inner", inner))
+    program.library("_outer", code, "_inner")
+    program.place(_body("not inner", 40), name="_inner")
+    return program.place(code, "_inner") in program.found()
+
+
+def _through_a_jump() -> bool:
+    """An incremental linker lets calls go through a table of jumps."""
+    program = _Program()
+    inner = program.both("_inner", _body("inner", 40))
+    jump = program.place(b"\xe9" + bytes(4), name="_inner")
+    struct.pack_into("<i", program.code, jump - _BASE + 1, inner - (jump + 5))
+    return program.both("_outer", _body("outer", 24, 1), "_inner") in program.found()
+
+
 def _not_the_one_called() -> bool:
     """The code of `_helper` somewhere, while its callers call another function."""
     program = _Program()
@@ -152,12 +171,16 @@ def run_plants() -> PlantReport:
         "one name for two places": _two_places(),
         "short and far from its library": _far_and_short(),
         "calls another function": _wrong_callee(),
+        "a copy that calls a function that is not the library's": _lookalike(120),
+        "a short copy that does so beside its library": _lookalike(24),
+        "a copy whose callee is too short to match alone": _lookalike(120, inner=12),
         "callers mean another address": _not_the_one_called(),
         "mostly filled in by the linker": _mostly_masked(),
     }
     controls = {
         "a long function": _simple("_long", _body("long", 120)),
         "a short function beside its library": _simple("_small", _body("small", 24)),
+        "a call through a table of jumps": _through_a_jump(),
         "a twin that a matched function calls": _twins(called=True),
     }
     return judge_plants(faults, controls)

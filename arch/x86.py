@@ -42,6 +42,7 @@ _PAGE = 0x1000  # MSVC probes the stack from one page upwards
 _LOWEST_IMAGE_BASE = 0x400000  # so a constant this large is an address, not a frame size
 _JUMPS = frozenset({"ret", "repz ret", "bnd ret", "retf", "retfq", "jmp", "bnd jmp", "ljmp"})
 _NOP = 0x90
+_BYTE_LOADS = (x86_const.X86_INS_MOV, x86_const.X86_INS_MOVZX)
 _READ_ONLY_INSNS = frozenset({"push", "cmp", "test"})
 
 
@@ -111,34 +112,49 @@ class X86Adapter(ArchAdapter):
         """
         fields: list[PcRelField] = []
         layout = CodeMap(code, base_va if linked else None, {r.offset: r for r in relocs})
-        start = 0
-        while start < len(code):
+        self._walk(layout, base_va, 0, fields)
+        while missed := layout.missed():
+            self._walk(layout, base_va, missed[0], fields)
+        return list({field.offset: field for field in fields}.values())
+
+    def _walk(self, layout: CodeMap, base_va: int, start: int, fields: list[PcRelField]) -> None:
+        """Read code and tables in turn, to the end or to where an instruction was read before."""
+        size = len(layout.code)
+        while start is not None and start < size:
             if start not in layout.tables:
-                start = self._decode_until_table(layout, base_va, start, len(code), fields)
+                start = self._decode_until_table(layout, base_va, start, size, fields)
                 continue
             start, limit = layout.after_table(start)
             if start < limit:  # neither table nor known to be reached: it may be code all the same
-                self._decode_until_table(layout, base_va, start, limit, fields)
-                start = limit
-        return fields
+                start = self._decode_until_table(layout, base_va, start, limit, fields)
 
     def _decode_until_table(
         self, layout: CodeMap, base_va: int, start: int, end: int, fields: list[PcRelField]
-    ) -> int:
-        """Collect the fields from `start` on; returns the next table's offset, or `end`."""
+    ) -> int | None:
+        """Collect the fields from `start` on; returns the next table's offset, or `end`. None
+        where an instruction was read before, so that all behind it is known."""
         end = min((table for table in layout.tables if start < table < end), default=end)
+        layout.bounds.forget()
         decoder = self._decoders.get(detail=True)
         for insn in decoder.disasm(layout.code[start:], base_va + start):
             offset = insn.address - base_va
             if offset >= end:
                 break
+            if offset in layout.decoded:
+                return None
+            layout.decoded.add(offset)
             if insn.id == 0:  # skipped data has no operands
                 continue
-            if table := self._indexed_table(insn, offset, layout.base_va, layout.relocs):
+            if offset in layout.reached:
+                layout.bounds.forget()  # another way leads here
+            if indexed := self._byte_table(insn, offset, layout.base_va, layout.relocs):
+                layout.add_indexes(*indexed)
+            elif table := self._indexed_table(insn, offset, layout.base_va, layout.relocs):
                 if offset < table[0] < len(layout.code):
                     layout.add_table(*table)
                     inside = (place for place in layout.tables if offset < place < end)
                     end = min(inside, default=end)
+            layout.bounds.step(insn)
             if found := self._pcrel_field(insn, offset):
                 fields.append(found)
                 site = layout.relocs.get(found.offset)
@@ -147,6 +163,25 @@ class X86Adapter(ArchAdapter):
                 elif site.target_kind == "self":
                     layout.reached.add(site.addend)
         return end
+
+    @staticmethod
+    def _byte_table(
+        insn: capstone.CsInsn, offset: int, base_va: int | None, relocs: dict[int, RelocSite]
+    ) -> tuple[int, int] | None:
+        """(offset, register) for `mov r8, [register + table]` or `movzx` with a table that lies
+        in the function."""
+        if insn.id not in _BYTE_LOADS or insn.encoding.disp_size != 4:
+            return None
+        source = insn.operands[1]
+        if source.type != x86_const.X86_OP_MEM or source.size != 1:
+            return None
+        registers = [r for r in (source.mem.base, source.mem.index) if r]
+        if len(registers) != 1 or source.mem.scale != 1:
+            return None
+        if reloc := relocs.get(offset + insn.encoding.disp_offset):
+            return (reloc.addend, registers[0]) if reloc.target_kind == "self" else None
+        start = (source.mem.disp & 0xFFFFFFFF) - (base_va or 0)
+        return (start, registers[0]) if base_va and start >= 0 else None
 
     @staticmethod
     def _indexed_table(

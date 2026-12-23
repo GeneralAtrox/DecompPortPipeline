@@ -12,9 +12,10 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Iterable, Iterator, Sequence
 
-from core.schema import ProvenanceRecord, RelocSite
+from core.schema import ProvenanceRecord
 from formats.base import BinaryImage
 from symbols.plant_report import PlantReport
+from symbols.sdk_callees import CalleeCheck, Callees, Links, target_of
 from symbols.sdk_signature import Library, Signature
 
 ALONE_BYTES = 64  # a unique function with this many fixed bytes needs no corroboration
@@ -54,7 +55,7 @@ class SdkReport:
 class _Candidate:
     va: int
     signatures: list[Signature]  # all with the same name
-    links: tuple[tuple[str, int], ...]  # names that its relocations put at addresses
+    links: Links  # names that its relocations put at addresses
 
     @property
     def name(self) -> str:
@@ -70,10 +71,10 @@ def match_libraries(image: BinaryImage, libraries: Sequence[Library]) -> SdkRepo
     report = SdkReport([], skipped=[f"{lib.name}: {s}" for lib in libraries for s in lib.skipped])
     for library in libraries:
         report.refused.update(library.refused)
-    signatures = [s for library in libraries if library.arch == image.arch or
-                  _same_isa(library.arch, image.arch) for s in library.signatures]  # fmt: skip
-    candidates = _candidates(image, signatures, report.refused)
-    report.matches = _Solver(candidates, report.refused).solve()
+    fitting = [library for library in libraries if library.arch == image.arch or
+               _same_isa(library.arch, image.arch)]  # fmt: skip
+    found = _candidates(image, fitting, report.refused)
+    report.matches = _Solver(*found, report.refused).solve()
     return report
 
 
@@ -92,13 +93,15 @@ def _same_isa(library: str, image: str) -> bool:
 
 
 def _candidates(
-    image: BinaryImage, signatures: Iterable[Signature], refused: Counter[str]
-) -> list[_Candidate]:
-    """Each place where a signature fits. Copies of a function in several libraries count once."""
+    image: BinaryImage, libraries: Sequence[Library], refused: Counter[str]
+) -> tuple[list[_Candidate], Links]:
+    """Each place where a signature fits and calls what it should. Copies of a function in several
+    libraries count once. Then, what long functions refer to that is not the library's."""
     unique: dict[tuple[int, int], list[Signature]] = defaultdict(list)
-    for signature in signatures:
-        unique[signature.content].append(signature)
-    found = []
+    for library in libraries:
+        for signature in library.signatures:
+            unique[signature.content].append(signature)
+    found, disputed, check = [], [], CalleeCheck(image, libraries)
     code = [section for section in image.sections if section.executable]
     aligned = 4 if image.arch.startswith("ppc") else 1
     for group in unique.values():
@@ -114,11 +117,32 @@ def _candidates(
         for signature in group:
             by_name[signature.name].append(signature)
         for va in places:
-            found += [
-                _Candidate(va, same, tuple(_links(image, va, same[0])))
-                for same in by_name.values()
-            ]
-    return found
+            for same in by_name.values():
+                callees = [check.callees(va, signature) for signature in same]
+                fitting = [index for index, its in enumerate(callees) if not its.wrong]
+                if fitting:
+                    kept, its = [same[index] for index in fitting], callees[fitting[0]]
+                    found.append((_Candidate(va, kept, tuple(_links(image, va, kept[0]))), its))
+                    continue
+                refused["a callee is not the library's"] += 1
+                if same[0].fixed >= ALONE_BYTES:
+                    disputed += callees[0].wrong
+    return _supported(found, refused), tuple(disputed)
+
+
+def _supported(
+    found: list[tuple[_Candidate, Callees]], refused: Counter[str]
+) -> list[_Candidate]:
+    """Without the places that only call code which the libraries do not have, unless another
+    place means the same function by the same name."""
+    users = Counter(link for _, link in {(item.va, u) for item, its in found for u in its.unsure})
+    kept = []
+    for item, its in found:
+        if its.proven or all(users[link] > 1 for link in its.unsure):
+            kept.append(item)
+        else:
+            refused["a callee is not the library's"] += 1
+    return kept
 
 
 def _places(data: bytes, signature: Signature, aligned: int) -> Iterator[int]:
@@ -136,7 +160,7 @@ def _links(image: BinaryImage, va: int, signature: Signature) -> Iterator[tuple[
     for site in signature.relocs:
         if site.target_kind in ("absolute", "import") or not _is_public(site.target_name):
             continue
-        address = _target(image, va, site)
+        address = target_of(image, va, site)
         if address is not None:
             yield site.target_name, address
 
@@ -146,31 +170,15 @@ def _is_public(name: str) -> bool:
     return bool(name) and name[0] not in "$@." and not name.startswith(("??_C@", "_$", "__real@"))
 
 
-def _target(image: BinaryImage, va: int, site: RelocSite) -> int | None:
-    """Where the linked program says the relocation's target is."""
-    at = va + site.offset
-    order = image.endianness
-    if site.kind.endswith(("_DIR32", "_ADDR64", "R_386_32")):
-        width = 8 if site.kind.endswith("64") else 4
-        return int.from_bytes(image.read_va(at, width), order) - site.addend
-    if site.kind.endswith(("I386_REL32", "AMD64_REL32", "R_386_PC32")):
-        implied = 4 if site.kind.startswith("IMAGE") else 0  # ELF puts the -4 in the addend
-        distance = int.from_bytes(image.read_va(at, 4), order, signed=True)
-        return at + distance + implied - site.addend
-    if site.kind == "R_PPC_REL24":
-        word = int.from_bytes(image.read_va(at & ~3, 4), "big")
-        distance = (word & 0x03FFFFFC) - (0x04000000 if word & 0x02000000 else 0)
-        return (at & ~3) + distance - site.addend
-    return None
-
-
 # --- agreement --------------------------------------------------------------------------------
 
 
 class _Solver:
     """Accepts what is certain, then what the accepted functions corroborate, until no more is."""
 
-    def __init__(self, candidates: list[_Candidate], refused: Counter[str]) -> None:
+    def __init__(
+        self, candidates: list[_Candidate], disputed: Links, refused: Counter[str]
+    ) -> None:
         self.refused = refused
         self.at: dict[int, list[_Candidate]] = defaultdict(list)
         self.named: dict[str, list[_Candidate]] = defaultdict(list)
@@ -179,6 +187,8 @@ class _Solver:
             self.named[candidate.name].append(candidate)
         self.accepted: dict[int, tuple[_Candidate, tuple[str, ...]]] = {}
         self.expected: dict[str, Counter[int]] = defaultdict(Counter)  # name: address: votes
+        for name, address in disputed:
+            self.expected[name][address] += 1
         self.places: dict[str, int] = {}
         self.order: list[int] = []
 

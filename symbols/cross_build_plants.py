@@ -118,9 +118,12 @@ _FAULTS: dict[str, Change] = {
 }
 
 
+def _by_address(functions: Functions) -> Functions:
+    return {function.va: function for function in functions.values()}
+
+
 def _program(build_id: str, functions: Functions, tables: dict | None = None) -> ProgramFacts:
-    by_address = {function.va: function for function in functions.values()}
-    return ProgramFacts(build_id, build_id, by_address, tables or {})
+    return ProgramFacts(build_id, build_id, _by_address(functions), tables or {})
 
 
 def _reports(change: Change | None, pair: tuple[int, int]) -> bool:
@@ -151,10 +154,60 @@ def _shifted_slot(added: bool) -> bool:
     return found.get(_at(_LEFT, 4)) == _at(_RIGHT, 4)
 
 
+def _twins(right_order: tuple[str, str], pairs: str, both: bool = False) -> bool:
+    """`f1` and `f2` have the same code, between the same neighbours. `f1` calls X and `f2` calls Y,
+    which others call too.
+    The build on the right has them in `right_order`. Says whether `pairs` came out: the twins
+    "swapped" or "right", at least one of them or `both`."""
+
+    def build(base: int, order: tuple[str, str]) -> tuple[ProgramFacts, dict[str, int]]:
+        names = ["before", *order, "after", "X", "Y"]
+        at = {name: _at(base, index) for index, name in enumerate(names)}
+        functions = {}
+        for index, (name, va) in enumerate(at.items()):
+            if name in order:
+                callee = at["X" if name == "f1" else "Y"]
+                functions[index] = FunctionFacts(va, 0x60, calls=(callee,), digest="one code")
+            else:
+                strings = (f"a unique message of {name}",)
+                functions[index] = FunctionFacts(va, 0x100, strings, digest=f"code of {name}")
+        for index in range(20, 28):
+            va, callee = _at(base, index), at["X" if index % 2 else "Y"]
+            functions[index] = FunctionFacts(va, 0x40, calls=(callee,), digest=f"{base} {index}")
+        return ProgramFacts(f"build {base:x}", "x86_32", _by_address(functions)), at
+
+    (left, ours), (right, theirs) = build(_LEFT, ("f1", "f2")), build(_RIGHT, right_order)
+    found = align_builds(left, right).pairs
+    partner = {"f1": "f2", "f2": "f1"} if pairs == "swapped" else {"f1": "f1", "f2": "f2"}
+    hits = [found.get(ours[a]) == theirs[b] for a, b in partner.items()]
+    return all(hits) if both else any(hits)
+
+
+def _silent_twins() -> bool:
+    """Twins that call nothing and that nobody calls: only their order speaks, which proves
+    nothing."""
+
+    def build(base: int) -> ProgramFacts:
+        functions = {
+            index: FunctionFacts(_at(base, index), 0x60, digest="one code") for index in (1, 2)
+        }
+        for index in (0, 3):
+            text = (f"a unique message {index}",)
+            functions[index] = FunctionFacts(_at(base, index), 0x100, text, digest=f"code {index}")
+        return ProgramFacts(f"build {base:x}", "x86_32", _by_address(functions))
+
+    found = align_builds(build(_LEFT), build(_RIGHT)).pairs
+    return any(_at(_LEFT, index) in found for index in (1, 2))
+
+
 def run_plants() -> PlantReport:
     faults = {name: _reports(change, (_SUBJECT, _OTHER)) for name, change in _FAULTS.items()}
     faults["a slot after an added virtual function"] = _shifted_slot(added=True)
+    faults["twins in swapped order, each with one callee"] = _twins(("f2", "f1"), "swapped")
+    faults["twins that only their order tells apart"] = _silent_twins()
     controls = {
+        "twins in swapped order, by their callee": _twins(("f2", "f1"), "right", both=True),
+        "twins in the same order, by their callee": _twins(("f1", "f2"), "right", both=True),
         "a function known by its callers": _reports(None, (_SUBJECT, _SUBJECT)),
         "a function with a unique string": _reports(None, (7, 7)),
         "a slot of an unchanged class": _shifted_slot(added=False),

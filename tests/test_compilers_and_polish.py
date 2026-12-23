@@ -202,7 +202,12 @@ def test_registry_finds_local_wrapped_and_remote_compilers(work):
     registry = load_registry(config=work / "config.json", machines=work / "machines.json")
     assert registry.resolve("msvc7.1").remote.host == "laptop2"
     assert registry.is_available("msvc6.x") and not registry.is_available("mwcc_2.4.x")
-    wrapped = dataclasses.replace(registry, wrapper=Path("/usr/bin/wibo")).resolve("msvc6.5_sp5")
+    wrapper = work / "wibo"
+    absent = dataclasses.replace(registry, wrapper=wrapper)
+    assert not absent.is_available("msvc6.5_sp5")
+    assert "does not exist" in absent.resolve("msvc6.5_sp5").reason
+    wrapper.write_bytes(b"")
+    wrapped = dataclasses.replace(registry, wrapper=wrapper).resolve("msvc6.5_sp5")
     assert wrapped.kind == "wrapped" and wrapped.toolchain.binaries[0].name == "wibo"
 
 

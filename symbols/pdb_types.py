@@ -221,7 +221,7 @@ class TypeTable:
             elif sub in (0x0407, 0x0408, 0x0409, 0x0404, 0x1403, 0x1406, 0x1407, 0x1408) or (
                 family in (0x0C, 0x0E, 0x0F, 0x10)
             ):  # static member, method, nested type, friend function: two words and a name
-                at += 2 + width if short or sub in (0x0406, 0x1406, 0x150E) else width + 2
+                at += width if sub in (0x0404, 0x0409) else width + 2  # 16-bit: only the type
                 _, at = name_at(body, at, prefixed)
             elif sub in (0x040A, 0x040B, 0x1409, 0x140A):  # vtable pointer, friend class
                 at += width if short else width + 2

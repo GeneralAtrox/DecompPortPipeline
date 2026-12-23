@@ -1,13 +1,15 @@
 """Read the catalogue of symbol files (`pdb-library-root/1`), here or on another machine.
 
 The library is never written to, and nothing in it is run. Before anything is read, its place is
-checked for clean-room repositories. Another machine can only be checked by asking it, which is
-what a `RemoteHostProbe` does: this module opens no connection of its own, and without a probe that
-confirms the absence of the marker, a remote path is refused.
+checked for clean-room repositories: every folder and every file, also where links lead. Another
+machine can only be checked by asking it, which is what a `RemoteHostProbe` does
+(`symbols.library_probes`): without a probe that confirms the absence of the marker, a remote path
+is refused.
 """
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import os
 import zlib
@@ -30,6 +32,10 @@ SUMMARY_SCHEMAS = frozenset({"crucible-pdb-library-summary/1", "crucible-pdb-lib
 BUILD_SCHEMA = "crucible-pdb-library-index/1"
 _KINDS = frozenset("CSFME")
 _MAX_NAMES = 4 << 30  # characters in an unpacked names.txt.gz; the largest has over half a billion
+
+
+class HostUnreachable(ConnectionError):
+    """The machine gave no answer at all, so nothing on it was read."""
 
 
 class RemoteHostProbe(Protocol):
@@ -68,7 +74,7 @@ def assert_remote_clean(spec: str, probe: RemoteHostProbe | None) -> None:
                 answer = probe.exists(host, str(folder / MARKER))
                 if answer is not False:
                     raise CleanRoomViolation(f"{spec}: {host} did not rule out {folder / MARKER}")
-    except CleanRoomViolation:
+    except (CleanRoomViolation, HostUnreachable):
         raise
     except Exception as error:
         raise CleanRoomViolation(f"{spec}: the check on {host} failed: {error}") from error
@@ -82,6 +88,20 @@ class LibraryBuild:
     engine: str
     folder: str
     has_types: bool = False
+
+
+@dataclass(frozen=True)
+class BuildFile:
+    """One file of a build. `path` is relative to the build's folder."""
+
+    path: str
+    format: str
+    size: int
+    sha256: str
+
+    @property
+    def name(self) -> str:
+        return PureWindowsPath(self.path).name
 
 
 @dataclass(frozen=True)
@@ -113,10 +133,9 @@ class SymbolLibrary:
             raise SchemaError(f"{relative!r} is not a place inside the library")
         if self.remote:
             spec = "/".join((self.spec, *parts))
-            folder = spec.rpartition("/")[0]
-            if folder not in self._cleared:
-                assert_remote_clean(folder, self._probe)
-                self._cleared.add(folder)
+            if spec not in self._cleared:  # the file itself, which may be a link, and its folders
+                assert_remote_clean(spec, self._probe)
+                self._cleared.add(spec)
             return self._probe.read_bytes(*_split_remote(spec))
         return assert_clean_room_path(self._root.joinpath(*parts)).read_bytes()
 
@@ -134,10 +153,55 @@ class SymbolLibrary:
                 continue  # an engine's own builds, laid out differently
             folder = _text(entry, "folder", "index.json")
             index = _text(entry, "index", "index.json")
-            for build in _items(self._json(index, SUMMARY_SCHEMAS), "builds", index):
-                engine, name = _text(build, "engine", index), _text(build, "build", index)
-                place = f"{folder}/{_text(build, 'index', index)}".rpartition("/")[0]
-                yield LibraryBuild(name, engine, place, build.get("has_types") is True)
+            yield from _summary(self._json(index, SUMMARY_SCHEMAS), folder, index)
+
+    def select(self, place: str = "") -> list[LibraryBuild]:
+        """The builds that `place` stands for: `engine/build`, an engine, or a build's folder.
+        Without it, all that this folder holds, which may also be one collection or one build."""
+        wanted = "/".join(PureWindowsPath(place).parts).casefold()
+        if wanted:
+            return [
+                build
+                for build in self.builds()
+                if wanted in (f"{build.engine}/{build.build_id}".casefold(),
+                              build.engine.casefold(), build.folder.casefold())  # fmt: skip
+            ]
+        content = self._json("index.json", SUMMARY_SCHEMAS | {ROOT_SCHEMA, BUILD_SCHEMA})
+        if content["schema"] == ROOT_SCHEMA:
+            return list(self.builds())
+        if content["schema"] in SUMMARY_SCHEMAS:
+            return list(_summary(content, ".", "index.json"))
+        name = content.get("build") or PureWindowsPath(self.spec).name
+        require(isinstance(name, str), "index.json: build must be a string")
+        return [LibraryBuild(name, _text(content, "engine", "index.json"), ".")]
+
+    def files(self, build: LibraryBuild) -> list[BuildFile]:
+        index = f"{build.folder}/index.json"
+        found = []
+        for entry in _items(self._json(index, frozenset({BUILD_SCHEMA})), "files", index):
+            size = entry.get("size", 0)
+            require(type(size) is int and size >= 0, f"{index}: a file has a bad size")
+            texts = [_text(entry, key, index) for key in ("path", "format", "sha256")]
+            found.append(BuildFile(texts[0], texts[1], size, texts[2].lower()))
+        return found
+
+    def fetch(self, build: LibraryBuild, file: BuildFile, cache: Path) -> Path:
+        """Where the file can be read here: its own place, or a copy in `cache` of a remote one.
+        Either way it is the file that the catalogue describes."""
+        relative = f"{build.folder}/{file.path}"
+        kept = cache / file.sha256[:16] / file.name
+        if self.remote and kept.is_file() and _sha256(kept.read_bytes()) == file.sha256:
+            return kept
+        data = self._read(relative)
+        if _sha256(data) != file.sha256:
+            raise SchemaError(f"{relative} is not the file that the catalogue describes")
+        if not self.remote:
+            return self._root.joinpath(*PureWindowsPath(relative).parts)
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        part = kept.with_name(f"{kept.name}.part")
+        part.write_bytes(data)
+        os.replace(part, kept)
+        return kept
 
     def names(self, build: LibraryBuild) -> LibraryNames | None:
         """None if the build has no list of names."""
@@ -149,6 +213,17 @@ class SymbolLibrary:
             return None
         require(isinstance(listed, str), f"{index}: names_file must be a string")
         return parse_names(self._read(f"{build.folder}/{listed}"), listed)
+
+
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _summary(content: dict[str, Any], folder: str, index: str) -> Iterator[LibraryBuild]:
+    for build in _items(content, "builds", index):
+        engine, name = _text(build, "engine", index), _text(build, "build", index)
+        place = f"{folder}/{_text(build, 'index', index)}".rpartition("/")[0]
+        yield LibraryBuild(name, engine, place, build.get("has_types") is True)
 
 
 def _items(content: dict[str, Any], key: str, where: str) -> list[dict[str, Any]]:

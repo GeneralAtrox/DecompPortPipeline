@@ -31,6 +31,7 @@ _CNT_CODE, _CNT_UNINITIALIZED, _LNK_INFO, _LNK_REMOVE = 0x20, 0x80, 0x200, 0x800
 _LNK_COMDAT, _MANY_RELOCS = 0x1000, 0x01000000
 _DISCARDABLE, _EXECUTE, _WRITE = 0x02000000, 0x20000000, 0x80000000
 _ASSOCIATIVE = 5
+_ANY, _SAME_SIZE, _LARGEST = 2, 3, 6
 
 _EXTERNAL, _STATIC, _LABEL, _FUNCTION_LINES, _FILE, _SECTION, _WEAK = 2, 3, 6, 101, 103, 104, 105
 _FUNCTION_TYPE = 0x20
@@ -206,6 +207,7 @@ def _section_view(
         bss=bss,
         is_comdat=bool(raw.flags & _LNK_COMDAT),
         associated_with=comdat[1] if comdat and comdat[0] == _ASSOCIATIVE else None,
+        is_replaceable=bool(comdat and comdat[0] in (_ANY, _SAME_SIZE, _LARGEST)),
     )
 
 

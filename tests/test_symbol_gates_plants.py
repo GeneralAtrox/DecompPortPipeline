@@ -117,6 +117,7 @@ def workspace(root: Path) -> Path:
         symbol_priors=["../donor", "laptop2:lionhead/Some Game"],
     )  # fmt: skip
     (game / "project.json").write_text(json.dumps(content))
+    (game / "machines.local.json").write_text('{"machines": []}')  # not those of this machine
     return game / "project.json"
 
 
@@ -130,7 +131,7 @@ def test_plant_cli_rejects_every_phase_2_fault():
     result = json.loads(done.stdout)
     assert done.returncode == 0 and result["passed"], done.stdout + done.stderr
     assert result["planted"] == result["rejected"] >= 70 and not result["refused_controls"]
-    assert len(result["suites"]) == 5
+    assert len(result["suites"]) == 6
     assert all(suite["planted"] and suite["controls"] for suite in result["suites"].values())
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Literal, Mapping
 
 from compilers.catalogue import CATALOGUE, ToolchainSpec as ToolchainSpec
@@ -24,20 +24,37 @@ from matching.multi_ver import WRAPPERS, Toolchain
 
 REPO = Path(__file__).resolve().parent.parent
 WORKSPACE_COMPILERS = "build/compilers"
+MACHINES = "machines.local.json"
 
 
 @dataclass(frozen=True)
 class RemoteMachine(Record):
-    """A machine that can compile. `compilers` maps a compiler to its folder there."""
+    """A machine that can compile or that has the symbol library.
+
+    `compilers` maps a compiler to its folder there. `pdb_library_root` is where the library is,
+    and `pdb_library_mount` a place on this machine where the same folder can be read. Without a
+    mount the library is read over ssh, from the ssh host `ssh` and with its `python`."""
 
     host: str
     machine_id: str | None = None
     compilers: dict[str, str] = field(default_factory=dict)
+    pdb_library_root: str | None = None
+    pdb_library_mount: str | None = None
+    ssh: str | None = None
+    python: str = "py -3.12"
 
     def __post_init__(self) -> None:
         require(self.host in REMOTE_HOSTS, f"{self.host!r} is not one of {sorted(REMOTE_HOSTS)}")
         for folder in self.compilers.values():
             refuse_forbidden_names(folder)
+        if root := self.pdb_library_root:
+            refuse_forbidden_names(root)
+            absolute = PureWindowsPath(root).is_absolute() or root.startswith("/")
+            require(absolute, f"{self.host}: pdb_library_root must be an absolute path")
+        require(
+            not self.pdb_library_mount or bool(self.pdb_library_root),
+            f"{self.host}: pdb_library_mount needs pdb_library_root",
+        )
 
 
 @dataclass(frozen=True)
@@ -120,6 +137,8 @@ class CompilerRegistry:
         assert_clean_room_path(folder)
         if os.name != "nt" and self.wrapper is None:
             raise ValueError(f"{spec.binaries[0]} needs wibo or wine on this system")
+        if self.wrapper is not None and not Path(self.wrapper).is_file():
+            raise ValueError(f"the wrapper {self.wrapper} does not exist")
         wrapper = (Path(self.wrapper),) if self.wrapper else ()
         return Toolchain(wrapper + tuple(folder / name for name in spec.binaries))
 
@@ -138,14 +157,27 @@ class _MachineSettings(Record):
     machines: tuple[RemoteMachine, ...] = ()
 
 
+def load_machines(
+    workspace: str | os.PathLike[str] | None = None,
+    file: str | os.PathLike[str] | None = None,
+) -> tuple[RemoteMachine, ...]:
+    """The other machines, from `file`, the project's own `machines.local.json`, or this
+    repository's."""
+    own = Path(workspace) / MACHINES if workspace else None
+    path = Path(file) if file else own if own and own.is_file() else REPO / MACHINES
+    if not path.is_file():
+        return ()
+    return _MachineSettings.from_json(load_json_file(path), MACHINES).machines
+
+
 def load_registry(
     workspace: str | os.PathLike[str] | None = None,
     *,
     config: str | os.PathLike[str] = REPO / "config.local.json",
-    machines: str | os.PathLike[str] = REPO / "machines.local.json",
+    machines: str | os.PathLike[str] | None = None,
 ) -> CompilerRegistry:
     """The registry of this machine; a project's own `build/compilers` comes first."""
-    settings, remote = _CompilerSettings(), _MachineSettings()
+    settings = _CompilerSettings()
     if Path(config).is_file():
         content = load_json_file(config)
         require(isinstance(content, dict), f"{config} must hold an object")
@@ -153,14 +185,12 @@ def load_registry(
         settings = _CompilerSettings.from_json(
             {key: content[key] for key in known if key in content}, "config.local.json"
         )
-    if Path(machines).is_file():
-        remote = _MachineSettings.from_json(load_json_file(machines), "machines.local.json")
     own = [Path(workspace) / WORKSPACE_COMPILERS] if workspace else []
     return CompilerRegistry(
         {name: Path(folder) for name, folder in settings.compilers.items()},
         tuple(own + [Path(root) for root in settings.compiler_roots]),
         Path(settings.wrapper) if settings.wrapper else None,
-        remote.machines,
+        load_machines(workspace, machines),
     )
 
 

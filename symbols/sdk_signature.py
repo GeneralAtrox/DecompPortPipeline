@@ -45,14 +45,32 @@ class Signature:
         return len(code) == len(self.code) and int.from_bytes(code, "big") & mask == value
 
 
+@dataclass(frozen=True)
+class Definition:
+    """What a function of a library looks like where something calls it, however short it is."""
+
+    library: str
+    unit: str
+    size: int
+    content: tuple[int, int]  # the masked code, the mask
+    is_static: bool = False
+    is_replaceable: bool = False  # the program may have its own version, compiled otherwise
+
+    def matches(self, code: bytes) -> bool:
+        value, mask = self.content
+        return len(code) == self.size and int.from_bytes(code, "big") & mask == value
+
+
 @dataclass
 class Library:
-    """`refused` counts the functions left out, by reason; `skipped` lists members not read."""
+    """`refused` counts the functions left out, by reason; `skipped` lists members not read.
+    `defined` has every function under each of its names, also those left out."""
 
     name: str
     arch: str = ""
     signatures: list[Signature] = field(default_factory=list)
     refused: dict[str, int] = field(default_factory=dict)
+    defined: dict[str, list[Definition]] = field(default_factory=dict)
     skipped: list[str] = field(default_factory=list)
 
 
@@ -78,7 +96,7 @@ def load_library(path: str | os.PathLike[str]) -> Library:
 def add_units(library: Library, units: Iterable[ObjectUnit]) -> Library:
     for unit in units:
         library.arch = library.arch or unit.arch
-        for found in _signatures(library.name, unit):
+        for found in _signatures(library, unit):
             if isinstance(found, Signature):
                 library.signatures.append(found)
             else:
@@ -86,7 +104,7 @@ def add_units(library: Library, units: Iterable[ObjectUnit]) -> Library:
     return library
 
 
-def _signatures(library: str, unit: ObjectUnit) -> Iterator[Signature | str]:
+def _signatures(library: Library, unit: ObjectUnit) -> Iterator[Signature | str]:
     """Each function of a unit, or the reason why it can't be used."""
     groups: dict[tuple[int, int], list[SymbolDef]] = {}
     code = {section.index: section for section in unit.sections if section.executable}
@@ -104,7 +122,7 @@ def _signatures(library: str, unit: ObjectUnit) -> Iterator[Signature | str]:
 
 
 def _signature(
-    library: str, unit: ObjectUnit, section: SectionView, offset: int, symbols: list[SymbolDef]
+    library: Library, unit: ObjectUnit, section: SectionView, offset: int, symbols: list[SymbolDef]
 ) -> Signature | str:
     adapter = get_adapter(unit.arch)
     size = max(symbol.size for symbol in symbols)
@@ -119,6 +137,14 @@ def _signature(
                 mask[at] &= ~bit & 0xFF
             relocs.append(RelocSite(site.offset - offset, site.kind, site.target_kind,
                                     site.target_name, site.addend))  # fmt: skip
+    pattern = int.from_bytes(mask, "big")
+    content = int.from_bytes(code, "big") & pattern, pattern
+    for symbol in symbols:
+        definition = Definition(
+            library.name, unit.binary_id, size, content, symbol.storage_class == "static",
+            section.is_replaceable or symbol.is_weak,
+        )  # fmt: skip
+        library.defined.setdefault(symbol.name, []).append(definition)
     if reason := _too_plain(unit.arch, code):
         return reason
     ignored = {at for run in _FILL.finditer(code) for at in range(*run.span())}
@@ -127,11 +153,10 @@ def _signature(
         return f"fewer than {MIN_FIXED_BYTES} fixed bytes"
     runs = [m.span() for m in re.finditer(rb"\xff+", bytes(mask))]
     start, end = max(runs, key=lambda run: run[1] - run[0])
-    pattern = int.from_bytes(mask, "big")
     return Signature(
-        symbols[0].name, library, unit.binary_id, section.index, offset, code, bytes(mask),
+        symbols[0].name, library.name, unit.binary_id, section.index, offset, code, bytes(mask),
         tuple(relocs), fixed, (start, end - start), tuple(s.name for s in symbols[1:]),
-        symbols[0].storage_class == "static", (int.from_bytes(code, "big") & pattern, pattern),
+        symbols[0].storage_class == "static", content,
     )  # fmt: skip
 
 

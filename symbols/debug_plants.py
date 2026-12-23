@@ -35,6 +35,7 @@ def _file_faults() -> dict[str, bytes]:
         "pdb2_root_page": _patched(pdb2, 60, struct.pack("<H", 0xFFF0)),
         "dwarf_truncated": elf[:-60],
         "dwarf_unit_length": _patched(elf, info_at, struct.pack("<I", 0x7FFFFFF0)),
+        "dwarf_unit_version": fixtures.build_elf(fixtures.dwarf_sections(1)),
         "dwarf_stripped": fixtures.build_elf({".text": b"\xc3"}),
         "mdebug_magic": fixtures.build_elf({".mdebug": mdebug}),
         "stabs_partial_entry": fixtures.build_elf({".stab": bytes(13), ".stabstr": b"\0"}),

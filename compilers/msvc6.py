@@ -12,24 +12,24 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Iterable, Iterator
+from types import MappingProxyType
+from typing import Collection, Iterable, Iterator, Mapping
 
 from arch import ArchError, get_adapter
+from compilers.callees import VARIADIC, CalleeNames
 from compilers.clues import Clue
 from core.schema import SliceRecord
 from formats.base import FormatError
 from formats.object_unit import ObjectUnit
 
 RTM_SP3 = "msvc6.0_rtm_sp3"
+_VC7 = "msvc7.0"
 GAP_REASON = (
     "the Visual C++ 6.0 RTM/SP3 compiler (cl 12.00.8168 or 8447) is not in the registry; SP4 and "
     "SP5 remove cdecl arguments before a variadic call, so they cannot reproduce this unit"
 )
 MIN_MERGED, MIN_MERGED_SHARE = 5, 0.25
 
-_VARIADIC = re.compile(
-    r"(?:__imp_)?(?:\?.*ZZ|_(?:printf|sprintf|fprintf|sscanf|scanf|fscanf|_snprintf|wsprintfA))$"
-)
 _CDECL = re.compile(r"(?:__imp_)?(?:\?.*@@[YS]A|_[A-Za-z_]\w*$)")
 _NO_ARGUMENTS = re.compile(r"(?:__imp_)?\?.*XZ$")
 # Names of string literals: 6.0 writes a hash of up to five letters, 7.0 and later eight.
@@ -52,27 +52,32 @@ class PopCount:
         return self.merged >= MIN_MERGED and self.merged >= MIN_MERGED_SHARE * total
 
 
-def count_pops(record: SliceRecord) -> PopCount:
+def count_pops(
+    record: SliceRecord,
+    names: Mapping[int, str] = MappingProxyType({}),
+    variadic_slots: frozenset[int] = frozenset(),
+) -> PopCount:
     """Follow the stack through one function, and look at the `add esp` after each variadic call:
     it is merged if that removes more than the call's own arguments while others are waiting.
 
-    A branch or a call to an unnamed target ends what is known about the stack.
+    A branch or a call to an unnamed target ends what is known about the stack. In a linked
+    program `names` has the functions by address, and `variadic_slots` is where the program
+    keeps the addresses of variadic functions of DLLs.
     """
-    names = {site.offset: site.target_name for site in record.relocs}
+    callees = CalleeNames(record, names, variadic_slots)
     clean = merged = pushed = pending = 0
     own = None  # bytes of arguments of a variadic call made while others were waiting
     for insn in get_adapter(record.arch).disasm(record.raw_bytes):
+        name = callees.follow(insn)
         if insn.mnemonic == "push":
             pushed += 4
         elif insn.op_str == "qword ptr [esp]" and pushed < 8:
             # A double takes over the place of an earlier argument, which is then not waiting.
             pending, pushed = max(0, pending + pushed - 8), 8
         elif insn.mnemonic == "call":
-            places = range(insn.offset, insn.offset + insn.size)
-            name = next((names[at] for at in places if at in names), "")
             if _NO_ARGUMENTS.match(name):
                 continue  # what is on the stack is for a later call
-            if _VARIADIC.match(name):
+            if VARIADIC.match(name):
                 if pending:
                     own = pushed
                 else:
@@ -105,16 +110,30 @@ def functions_of(unit: ObjectUnit, smallest: int = 16) -> Iterator[SliceRecord]:
                 continue
 
 
-def pop_clues(records: Iterable[SliceRecord]) -> list[Clue]:
-    """The clue for RTM/SP3, for code that is known to be from 6.0: 7.0 does the same."""
-    total = sum(map(count_pops, records), PopCount())
+def pop_clues(
+    records: Iterable[SliceRecord],
+    is_vc6: bool,
+    linked: Collection[str],
+    names: Mapping[int, str] = MappingProxyType({}),
+    variadic_slots: frozenset[int] = frozenset(),
+) -> list[Clue]:
+    """What the pops say. RTM, SP3 and 7.0 leave the arguments alike, so 6.0 needs a proof of its
+    own: `is_vc6`, the unit's literals say so, or of these compilers the program was `linked`
+    from RTM or SP3 only. The compiler of most of the program proves nothing about the unit."""
+    old, new = is_vc6 or RTM_SP3 in linked, _VC7 in linked and not is_vc6
+    if not (old or new or not linked or any(name.startswith("msvc6.") for name in linked)):
+        return []
+    total = sum((count_pops(record, names, variadic_slots) for record in records), PopCount())
     if not total.is_rtm_sp3:
         return []
     text = (
         f"{total.merged} of {total.clean + total.merged} variadic calls are made over the "
-        "arguments of an earlier cdecl call, which SP4 and SP5 remove first"
+        "arguments of an earlier cdecl call, which 6.0 SP4 and SP5 remove first"
     )
-    return [Clue(RTM_SP3, "msvc", 0.95, text)]
+    if old != new:
+        return [Clue(RTM_SP3 if old else _VC7, "msvc", 0.95, text)]
+    open_question = f"{text}; nothing tells 6.0 RTM or SP3 from 7.0"
+    return [Clue(name, "msvc", 0.5, open_question) for name in (RTM_SP3, _VC7)]
 
 
 def literal_clues(names: Iterable[str]) -> list[Clue]:

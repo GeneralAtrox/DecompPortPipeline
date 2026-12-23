@@ -17,13 +17,13 @@ _WEIGHTS = {"strings": 1.0, "floats": 0.6, "ints": 0.4}
 _CAPS = {"strings": 4.0, "floats": 2.0, "ints": 1.0}
 _LONG_STRING = 6  # a unique string twice as long settles a pair by itself
 _DIGEST_SIZE = 24
-_LARGE = 64  # smaller functions can be equal by chance
+LARGE = 64  # smaller functions can be equal by chance
 
 Pairs = Mapping[int, int]
 
 
 class Votes:
-    """Weights by pair, with the sources that gave them."""
+    """Weights by pair, and how much of each came from which source."""
 
     def __init__(self) -> None:
         self.weight: Counter[tuple[int, int]] = Counter()
@@ -31,7 +31,7 @@ class Votes:
 
     def add(self, a: int, b: int, weight: float, source: str) -> None:
         self.weight[a, b] += weight
-        self.sources[a, b][source] += 1
+        self.sources[a, b][source] += weight
 
     def update(self, other: Votes) -> None:
         self.weight.update(other.weight)
@@ -82,7 +82,7 @@ def digest_votes(left: ProgramFacts, right: ProgramFacts) -> Votes:
     for digest in groups[0].keys() & groups[1].keys():
         ours, theirs = groups[0][digest], groups[1][digest]
         if len(ours) == len(theirs) == 1:
-            small = left.functions[ours[0]].size < _LARGE
+            small = left.functions[ours[0]].size < LARGE
             votes.add(ours[0], theirs[0], 1.5 if small else 3.0, "code")
         elif len(ours) * len(theirs) <= 64:
             for a in ours:

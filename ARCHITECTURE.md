@@ -106,6 +106,8 @@ D:\DecompilePipeline\
 │   ├── rtc_rtti_asserts.py       # MSVC _RTC_framedesc locals, MSVC/Itanium/MWCC RTTI & vtables, __FILE__ macros
 │   ├── sdk_matcher.py            # Relocation-masked static .lib/.a matcher (neighbor & range guards)
 │   ├── cross_build.py            # Same-game patch & cross-OS aligner (strings -> RTTI/vtables -> consts -> call graph)
+│   ├── symbol_library.py         # Catalogue of a PDB library: builds, their files and names, here or on another host
+│   ├── library_probes.py         # How a library on another host is read: ssh (read-only script on stdin) or a mount
 │   └── cross_game.py             # Laptop2 242-build library matcher (blind callee >=50 pairs, >=90%, MIN_OWN=50)
 │
 ├── matching/
@@ -177,6 +179,13 @@ Every target game lives in an external `<workspace>/` folder with `LOCATIONS.md`
 }
 ```
 
+Each entry of `symbol_priors` is one of these (a folder of a library must hold an `index.json`):
+- another workspace's `project.json`, or the folder that holds it;
+- a `pdb-library-root/1` folder on this machine, one of its collections, or one build in it;
+- `host:engine/build` or `host:engine`, relative to that host's `pdb_library_root` in `machines.local.json`, or `host:` and an absolute path.
+
+Only the files that a donor needs are copied, to `.work/onboard/library/`, and checked against the catalogue's SHA-256. The clean-room check covers the folder and the resolved path of every file. A host that is not configured or does not answer is a warning.
+
 ### 4.2 `SliceRecord` & `FastVerifyResult`
 - `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint}`
 - `FastVerifyResult`: `{build_id, symbol_id, exact_bytes: bool, exact_relocs: bool, verified: bool, match_ratio: float, compiled_size: int, target_size: int, frame_delta: int, saved_reg_diff: [str], reloc_mismatches: [str], diff_shapes: [str], elapsed_ms: float}`
@@ -246,6 +255,7 @@ For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-o
 ## 6. Distributed Execution Across Local + `Laptop2` + `MAGNUS`
 
 `machines.local.json` allows `core/orch.py` and `compilers/registry.py` to dispatch stateless `compile_many` + `fast_verify` batches and consult remote read-only corpora without copying 150+ GiB across machines:
+- **Fields of a machine:** `host`, `machine_id`, `compilers` (id to path), `pdb_library_root` (the library's path on that machine), `pdb_library_mount` (the same folder as seen from here; without it `ssh` is used), `ssh` (alias, default the host's name) and `python` (default `py -3.12`). A `machines.local.json` beside `project.json` wins over the repository's.
 - **Main Machine (`D:\DecompilePipeline`):** Orchestrator, Zword `0.2.3`, warm Ghidra slots, local `C:\Projects\Phangrade` SDKs/maps & `External\` 69-repo corpus.
 - **`Laptop2` (`a0971f9c-744c-43ef-8c87-1d131c4f18bd`):** Hosts `D:\bw1-decomp` (Proving Ground A) and the **242-build / 147-engine / 151.8 GiB** PDB & Symbol Library (`D:\Workspaces\samuel_DevTools\Dev-Tools\PDBs`).
 - **`MAGNUS` (`ac48de86-f5d1-4842-90e6-8a7e75ecc144`):** High-core parallel worker & ASan/oracle verification node.

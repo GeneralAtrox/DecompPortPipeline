@@ -5,6 +5,7 @@ only ever read. The files hold no times or machine paths, so equal inputs give e
 """
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import struct
@@ -16,15 +17,18 @@ from typing import Any
 
 from arch import ArchError
 from compilers.catalogue import CATALOGUE
-from compilers.fingerprint import (
-    fingerprint_functions,
-    fingerprint_image,
-    fingerprint_object,
-)
+from compilers.fingerprint import fingerprint_image, fingerprint_object
 from compilers.registry import CompilerRegistry, load_registry
 from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError, require
 from core.filelock import FileLock, lock_path_for, read_json, write_json
+from core.onboard_units import (
+    fingerprint_units,
+    group_units,
+    guessed_functions,
+    read_splits,
+    splits_beside,
+)
 from core.schema import BinarySpec, BuildSpec, ProjectConfig, load_project
 from formats import XexUnsupportedError, load_binary, load_object
 from formats.base import BinaryImage, FormatError
@@ -80,6 +84,7 @@ class Workspace:
     project: ProjectConfig
     binaries: list[Binary]
     hints: dict[str, Path] = field(default_factory=dict)  # build id: symbols_hint
+    splits: dict[str, Path] = field(default_factory=dict)  # build id: the splits.txt beside it
 
     @property
     def output(self) -> Path:
@@ -113,7 +118,7 @@ def open_workspace(project_json: str | Path) -> Workspace:
             file = assert_clean_room_path(root / spec.path)
             data = file.read_bytes()
             if spec.sha1 and hashlib.sha1(data).hexdigest() != spec.sha1:
-                raise SchemaError(f"{key}: {spec.path} does not have the sha1 that the project gives")
+                raise SchemaError(f"{key}: {spec.path} has another sha1 than the project gives")
             binaries.append(Binary(key, build, spec, file, data, index == 0))
     require(len({b.key for b in binaries}) == len(binaries), "two binaries of a build share a name")
     hints = {}
@@ -123,7 +128,9 @@ def open_workspace(project_json: str | Path) -> Workspace:
             require(hints[build.id].is_file(), f"{build.id}: no file {build.symbols_hint}")
     for library in project.sdk_libraries:
         require((root / library).exists(), f"sdk_libraries: {library} does not exist")
-    return Workspace(root, path, project, binaries, hints)
+    beside = {build: splits_beside(hint) for build, hint in hints.items()}
+    splits = {build: file for build, file in beside.items() if file}
+    return Workspace(root, path, project, binaries, hints, splits)
 
 
 # --- where a debug symbol lies -----------------------------------------------------------------
@@ -179,16 +186,18 @@ def _tool_stamp() -> str:
     return digest.hexdigest()
 
 
+def _hashes(files: dict[str, Path]) -> dict[str, str]:
+    return {build: hashlib.sha256(path.read_bytes()).hexdigest() for build, path in files.items()}
+
+
 def ingest_key(workspace: Workspace, registry: CompilerRegistry) -> str:
     """Everything that stage 1 depends on."""
     facts = {
         "schema": INGEST_SCHEMA,
         "project": hashlib.sha256(workspace.project_path.read_bytes()).hexdigest(),
         "binaries": {b.key: hashlib.sha256(b.data).hexdigest() for b in workspace.binaries},
-        "hints": {
-            build: hashlib.sha256(path.read_bytes()).hexdigest()
-            for build, path in workspace.hints.items()
-        },
+        "hints": _hashes(workspace.hints),
+        "splits": _hashes(workspace.splits),
         "compilers": {name: registry.is_available(name) for name in CATALOGUE},
         "tool": _tool_stamp(),
     }
@@ -216,28 +225,24 @@ def _declared(build: BuildSpec, registry: CompilerRegistry) -> dict[str, Any]:
 def _units(
     workspace: Workspace, binary: Binary, program, registry: CompilerRegistry, warnings: list[str]
 ) -> dict[str, Any]:
-    """A fingerprint for each translation unit that debug information tells apart."""
-    units: dict[str, dict] = {}
+    """A fingerprint for each translation unit, as far as they can be told apart."""
+    image = binary.image
+    functions: dict[int, DebugSymbol] = {}
     for _, extraction in workspace.debug_info(binary):
         symbols, note = placed(extraction, binary)
         warnings += [note] if note else []
         for va, symbol in symbols:
-            if symbol.unit and symbol.kind == "func" and symbol.size > 0:
-                units.setdefault(symbol.unit, {}).setdefault(va, symbol)
-    found = {}
-    for unit, functions in sorted(units.items()):
-        records, unread = [], 0
-        for va, symbol in sorted(functions.items()):
-            try:
-                name = symbol.name or f"0x{va:08X}"
-                records.append(binary.image.slice_va(va, symbol.size, name))
-            except (FormatError, ArchError, SchemaError):
-                unread += 1
-        if unread:
-            warnings.append(f"{binary.key}: {unread} functions of {unit} could not be read")
-        if records:
-            fingerprint = fingerprint_functions(records, program, registry.is_available)
-            found[unit] = fingerprint.to_json()
+            if symbol.kind == "func" and symbol.size > 0:
+                known = functions.get(va)
+                if known is None or symbol.unit and not known.unit:
+                    functions[va] = dataclasses.replace(symbol, va=va)
+    if not functions and image.arch == "x86_32" and len(program.linked or ()) > 1:
+        functions = guessed_functions(image)  # several compilers, so it matters which made what
+    splits = workspace.splits.get(binary.build.id) if binary.primary else None
+    ranges = read_splits(splits) if splits else ()
+    groups = group_units(image, functions, ranges, binary.build.unit_compiler_overrides)
+    found, unread = fingerprint_units(image, functions, groups, program, registry.is_available)
+    warnings += [f"{binary.key}: {text}" for text in unread]
     return found
 
 
@@ -272,9 +277,17 @@ def _ingest_binary(
 
 
 def _gaps(binaries: list[dict]) -> list[dict[str, str]]:
+    """Every compiler that is missing, by the unit that needs it."""
     found = []
     for binary in binaries:
-        verdicts = [("", binary["fingerprint"]), *binary["units"].items()]
+        own = binary["fingerprint"]
+        # The program's own gap stands for all units that its compiler made.
+        verdicts = [("", own)]
+        verdicts += [
+            (name, unit)
+            for name, unit in binary["units"].items()
+            if unit["compiler_id"] != own["compiler_id"]
+        ]
         verdicts += [(f"declared {unit}", value) for unit, value in binary["declared"].items()]
         for unit, verdict in verdicts:
             if verdict["mode_cap"]:

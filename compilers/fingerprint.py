@@ -6,11 +6,14 @@ something else wins for its own unit.
 """
 from __future__ import annotations
 
+import dataclasses
 import os
 from pathlib import Path
-from typing import Callable, Iterable
+from types import MappingProxyType
+from typing import Callable, Iterable, Mapping
 
 from compilers import msvc6, msvc_modern, mwcc
+from compilers.callees import variadic_imports
 from compilers.clues import (
     UNKNOWN,
     Clue,
@@ -46,9 +49,7 @@ def _with_gap(
     reason = f"no compiler {found.compiler_id} is in the registry"
     if found.compiler_id == msvc6.RTM_SP3:
         reason = msvc6.GAP_REASON
-    return CompilerFingerprint(
-        found.compiler_id, found.family, found.confidence, found.evidence, "mode_b", reason
-    )
+    return dataclasses.replace(found, mode_cap="mode_b", compiler_gap_reason=reason)
 
 
 def _inherited(program: CompilerFingerprint | None) -> list[Clue]:
@@ -61,17 +62,18 @@ def _inherited(program: CompilerFingerprint | None) -> list[Clue]:
 def _x86_clues(
     code: bytes,
     records: Iterable[SliceRecord],
-    names: Iterable[str],
+    literals: Iterable[str],
     program: CompilerFingerprint | None,
+    names: Mapping[int, str],
 ) -> list[Clue]:
     """What a unit without a record of its compiler shows. The program's own verdict makes it
     more precise, unless the unit says something else."""
-    clues = msvc_modern.code_clues(code) + msvc6.literal_clues(names)
+    clues = msvc_modern.code_clues(code) + msvc6.literal_clues(literals)
     inherited = _inherited(program)
-    # 7.0 leaves arguments on the stack like RTM and SP3, so something else has to say 6.0.
-    said = {clue.compiler_id[:6] for clue in clues or inherited}
-    if said == {"msvc6."}:
-        clues += msvc6.pop_clues(records)
+    if all(clue.compiler_id.startswith("msvc6.") for clue in clues):
+        slots = frozenset(program.variadic_imports or ()) if program else frozenset()
+        used = {program.compiler_id, *(program.linked or ())} if program else set()
+        clues += msvc6.pop_clues(records, bool(clues), used, names, slots)
     fits = all(covers(own.compiler_id, clue.compiler_id) for own in clues for clue in inherited)
     return clues + inherited if fits else clues
 
@@ -97,8 +99,8 @@ def fingerprint_object(
         clues.append(Clue(tool.compiler_id, "msvc", 0.99, text))
     if not clues:
         code = b"".join(section.data for section in unit.sections if section.executable)
-        names = [symbol.name for symbol in unit.symbols]
-        clues = _x86_clues(code, msvc6.functions_of(unit), names, program)
+        literals = [symbol.name for symbol in unit.symbols]
+        clues = _x86_clues(code, msvc6.functions_of(unit), literals, program, {})
     return _with_gap(combine(clues), is_available)
 
 
@@ -106,17 +108,20 @@ def fingerprint_functions(
     records: Iterable[SliceRecord],
     program: CompilerFingerprint | None = None,
     is_available: IsAvailable | None = None,
+    *,
+    names: Mapping[int, str] = MappingProxyType({}),
 ) -> CompilerFingerprint:
     """The unit that `records`, functions cut from a linked program, came from.
 
-    Give the whole unit: one function seldom shows enough.
+    Give the whole unit: one function seldom shows enough. `names` has the program's functions
+    by address, where a map gives them.
     """
     records = list(records)
     clues: list[Clue] = []
     code = b"".join(record.raw_bytes for record in records)
     if records and records[0].arch.startswith("x86"):
-        names = [site.target_name for record in records for site in record.relocs]
-        clues = _x86_clues(code, records, names, program)
+        literals = [site.target_name for record in records for site in record.relocs]
+        clues = _x86_clues(code, records, literals, program, names)
     elif records and records[0].arch.startswith("ppc"):
         clues = mwcc.code_clues(code, 1)
     return _with_gap(combine(clues or _inherited(program)), is_available)
@@ -130,6 +135,8 @@ def fingerprint_image(
     An Xbox 360 program names its development kit even where the rest is encrypted and `image`
     is None."""
     clues = msvc_modern.xbox_clues(data)
+    linked: tuple[str, ...] | None = None
+    slots: tuple[int, ...] | None = None
     if image is None:
         return _with_gap(combine(clues), is_available)
     if not clues and image.arch.startswith("ppc"):
@@ -141,11 +148,14 @@ def fingerprint_image(
             share = objects / counts.total()
             text = f"the Rich header counts {objects} of {counts.total()} C and C++ objects for it"
             clues.append(Clue(name, "msvc", 0.5 + 0.49 * share, text))
+            linked = tuple(sorted(counts))
+        slots = variadic_imports(data) or None
         clues += msvc_modern.linker_clue(linker_version(data))
         for section in image.sections:
             if section.executable:
                 clues += msvc_modern.code_clues(section.data)
-    return _with_gap(combine(clues), is_available)
+    found = dataclasses.replace(combine(clues), linked=linked, variadic_imports=slots)
+    return _with_gap(found, is_available)
 
 
 def fingerprint_file(

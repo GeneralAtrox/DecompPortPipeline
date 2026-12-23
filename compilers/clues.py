@@ -24,7 +24,10 @@ class Clue:
 @dataclass(frozen=True)
 class CompilerFingerprint(Record):
     """`mode_cap` is the best proof still possible when the compiler itself cannot be had;
-    `compiler_gap_reason` says why. Both are None where nothing is missing."""
+    `compiler_gap_reason` says why. Both are None where nothing is missing.
+
+    Only the verdict on a linked program has the last two: every compiler that its Rich header
+    names, and the places where it keeps the addresses of variadic functions of DLLs."""
 
     compiler_id: str
     family: Family
@@ -32,6 +35,8 @@ class CompilerFingerprint(Record):
     evidence: tuple[str, ...] = ()
     mode_cap: Mode | None = None
     compiler_gap_reason: str | None = None
+    linked: tuple[str, ...] | None = None
+    variadic_imports: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         require(bool(self.compiler_id), "a fingerprint needs a compiler id")
@@ -61,7 +66,7 @@ def combine(clues: Iterable[Clue]) -> CompilerFingerprint:
             doubt *= 1.0 - clue.weight * (1.0 if clue.compiler_id == best.compiler_id else 0.5)
         else:
             against = max(against, clue.weight)
-    evidence = tuple(clue.text for clue in ordered)
+    evidence = tuple(dict.fromkeys(clue.text for clue in ordered))
     if against >= best.weight:
         return CompilerFingerprint("unknown", "unknown", 0.0, evidence)
     confidence = round((1.0 - doubt) * (1.0 - against / 2), 4)

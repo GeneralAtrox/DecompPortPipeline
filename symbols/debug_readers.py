@@ -11,7 +11,7 @@ import os
 import struct
 from pathlib import Path
 
-from elftools.common.exceptions import ELFError
+from elftools.common.exceptions import DWARFError, ELFError
 from elftools.construct import ConstructError
 from elftools.elf.elffile import ELFFile
 
@@ -33,7 +33,8 @@ from symbols.stabs_mdebug import elf_stabs, macho_stabs, read_mdebug, read_stabs
 
 _DAMAGE = (
     struct.error, IndexError, KeyError, ValueError, TypeError, AttributeError, OverflowError,
-    AssertionError, MemoryError, RecursionError, ELFError, ConstructError,
+    AssertionError, MemoryError, RecursionError, ELFError, DWARFError,
+    ConstructError,
 )  # fmt: skip
 
 

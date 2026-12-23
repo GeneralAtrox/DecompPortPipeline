@@ -82,9 +82,14 @@ def test_agreement_raises_confidence_and_a_conflict_lowers_it():
 def test_plant_placeholders_are_found_and_refused():
     made_up = (
         "fn_00401000 sub_401000 func_80003100 lbl_80003100 gap_01 data_1234 DAT_00401000 "
-        "off_401000 flt_401000 dbl_401000 field_0x10 param_1 fn_1_2A40 ?fn_00401000@@YAXXZ"
+        "off_401000 flt_401000 dbl_401000 field_0x10 param_1 fn_1_2A40 ?fn_00401000@@YAXXZ "
+        "thunk_FUN_00401000 j_sub_401000 D_80012345 jtbl_80012345 byte_401000 word_401000 "
+        "dword_401000 sub_ABCDEF param_N"
     ).split()
-    real = "data_face func_table offset param_count off_road fn_add ?Update@Room@@UAEXXZ".split()
+    real = (
+        "data_face func_table offset param_count off_road fn_add ?Update@Room@@UAEXXZ "
+        "word_16 byte_count D_Main j_random thunk_table param_Name sub_total sub_FACE"
+    ).split()
     assert all(map(is_placeholder, made_up)) and not any(map(is_placeholder, real))
     graph = SymbolGraph()
     assert not graph.add(claim("fn_00401000", "debug_info")) and not len(graph)

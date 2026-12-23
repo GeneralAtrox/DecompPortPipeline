@@ -24,6 +24,7 @@ from symbols.build_votes import (
 )
 from symbols.function_facts import ProgramFacts
 from symbols.plant_report import PlantReport
+from symbols.build_twins import Twins
 from symbols.table_alignment import TableAligner, leaf_score
 
 MIN_WEIGHT = 2.0
@@ -73,6 +74,7 @@ class _Solver:
         self.fixed = total([constant_votes(left, right), digest_votes(left, right)])
         self.aligner = TableAligner(left, right)
         self.tables = Votes()
+        self.twins = Twins(left, right)
         self.result = BuildAlignment()
         self.known: dict[int, int] = {}
         self.taken: set[int] = set()
@@ -82,7 +84,8 @@ class _Solver:
         for index in range(_MAX_ROUNDS):
             if index % _TABLE_ROUNDS == 0:
                 self.tables = self._table_votes()
-            votes = total([self.fixed, self.tables, *self._graph_votes()])
+            twins = self.twins.votes(self.known, {b: a for a, b in self.known.items()})
+            votes = total([self.fixed, self.tables, twins, *self._graph_votes()])
             if not self._accept(votes, index):
                 break
             self._drop_contradicted()
@@ -111,8 +114,11 @@ class _Solver:
     def _accept(self, votes: Votes, index: int) -> int:
         ours: dict[int, list[tuple[float, int]]] = defaultdict(list)
         theirs: dict[int, list[tuple[float, int]]] = defaultdict(list)
+        reverse = {b: a for a, b in self.known.items()}
         for (a, b), weight in votes.weight.items():
-            if a not in self.known and b not in self.taken and (a, b) not in self.blocked:
+            if a in self.known or b in self.taken or (a, b) in self.blocked:
+                continue
+            if not self.twins.is_excluded(a, b, self.known, reverse):
                 ours[a].append((weight, b))
                 theirs[b].append((weight, a))
         self.result.refused = Counter()
@@ -125,6 +131,8 @@ class _Solver:
                 self.result.refused["a rival is close"] += 1
             elif not self._is_plausible(a, b):
                 self.result.refused["the functions differ"] += 1
+            elif not self.twins.is_settled(a, b, votes, self.known, reverse):
+                self.result.refused["other functions have the same code"] += 1
             else:
                 sources = tuple(sorted(votes.sources[a, b]))
                 self.result.matches[a] = BuildMatch(a, b, round(weight, 3), sources, index)
@@ -141,14 +149,22 @@ class _Solver:
         ratio = left.size / right.size
         return left.size < 64 or right.size < 64 or 1 / 6 < ratio < 6
 
-
     def _drop_contradicted(self) -> None:
         """Take back pairs whose own calls go to functions that are matched otherwise."""
-        while wrong := [pair for pair in self.known.items() if self._is_contradicted(*pair)]:
+        while wrong := self._contradicted():
             for a, b in wrong:
                 del self.known[a], self.result.matches[a]
                 self.taken.discard(b)
                 self.blocked.add((a, b))
+
+    def _contradicted(self) -> list[tuple[int, int]]:
+        reverse = {b: a for a, b in self.known.items()}
+        return [
+            (a, b)
+            for a, b in self.known.items()
+            if self._is_contradicted(a, b)
+            or self.twins.is_excluded(a, b, self.known, reverse)
+        ]
 
     def _is_contradicted(self, a: int, b: int) -> bool:
         ours, theirs = (graph.calls.get(va, ()) for graph, va in zip(self.graphs, (a, b)))

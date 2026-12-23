@@ -7,6 +7,7 @@ from compilers.plants import run_compiler_plants
 from symbols.cross_build import run_cross_build_plants
 from symbols.cross_game import run_cross_game_plants
 from symbols.debug_plants import run_controls
+from symbols.library_plants import run_library_plants
 from symbols.plant_report import PlantReport
 from symbols.rtc_rtti_asserts import run_debug_rtc_plants
 from symbols.sdk_matcher import run_sdk_plants
@@ -28,6 +29,7 @@ SUITES = {
     "SDK sweeper": run_sdk_plants,
     "cross-build aligner": run_cross_build_plants,
     "cross-game transplant": run_cross_game_plants,
+    "symbol library": run_library_plants,
 }
 
 

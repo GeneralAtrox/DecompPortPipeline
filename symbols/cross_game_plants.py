@@ -49,6 +49,31 @@ def _wrong_calls(count: int) -> Donor:
     return _donor(_program(_DONOR, callees))
 
 
+def _wrong_second_callee(right: bool = False) -> tuple[ProgramFacts, Donor]:
+    """60 functions that call each other in a chain and 100 that call one of these and one more.
+    In the donor that second one is a function that nothing matches, unless `right`."""
+    chain, users, extra = 60, 100, 100
+    count = chain + users + 2 * extra
+
+    def build(base: int, seconds: int) -> ProgramFacts:
+        functions = {}
+        for index in range(count):
+            calls: tuple[int, ...] = ()
+            if index < chain - 1:
+                calls = (index + 1,)
+            elif chain <= index < chain + users:
+                calls = (index % chain, seconds + index - chain)
+            va = base + 0x100 * index
+            code = f"code {index}" if index < chain + users + extra else f"{base:x} {index}"
+            functions[va] = FunctionFacts(
+                va, 0x80, calls=tuple(base + 0x100 * callee for callee in calls), digest=code
+            )
+        return ProgramFacts(f"build {base:x}", "x86_32", functions)
+
+    seconds = chain + users
+    return build(_TARGET, seconds), _donor(build(_DONOR, seconds + (0 if right else extra)))
+
+
 def _same_callee() -> tuple[ProgramFacts, Donor]:
     """Every function calls the first one, so all calls agree whichever functions are paired."""
     callees: list[int | None] = [None, *[0] * (_COUNT - 1)]
@@ -96,6 +121,9 @@ def run_plants() -> PlantReport:
             _donor(_program(_DONOR, _chain(MIN_PAIRS - 1))),
         ),
         "89% agreement": _accepts(target, _wrong_calls(round(0.11 * (_COUNT - 1)))),
+        "61% agreement, the rest with functions that nothing matches": _accepts(
+            *_wrong_second_callee()
+        ),
         "a control that agrees as often": _accepts(*_same_callee()),
         f"{MIN_OWN - 1} functions of its own": _accepts(target, good, library=frozenset(chosen)),
         "one code, two functions": _TARGET in ambiguous.transplants,
@@ -113,6 +141,7 @@ def run_plants() -> PlantReport:
     }
     controls = {
         "a donor with the same engine": _accepts(target, good),
+        "callers whose second callee is right too": _accepts(*_wrong_second_callee(right=True)),
         "two donors that agree": _accepts(target, good, replace(good, build_id="Second")),
         "a clean library on another machine": _opens(library, _Host()),
     }

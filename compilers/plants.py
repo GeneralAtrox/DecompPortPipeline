@@ -14,6 +14,7 @@ from symbols.plant_report import PlantReport, judge_plants
 
 _CALL = b"\xe8\0\0\0\0"
 _LITERAL = "??_C@_05ABCDE@hello@"  # named the way Visual C++ 6 does
+_SLOT = 0x8A935C
 
 
 def _record(code: bytes, arch: str, relocs: tuple[RelocSite, ...] = ()) -> SliceRecord:
@@ -23,11 +24,12 @@ def _record(code: bytes, arch: str, relocs: tuple[RelocSite, ...] = ()) -> Slice
     )  # fmt: skip
 
 
-def _variadic(calls: int, merged: bool) -> SliceRecord:
+def _variadic(calls: int, merged: bool, literal: bool = True) -> SliceRecord:
     """`calls` times: a cdecl call, then `printf`, with the first call's argument removed before
     that (SP4, SP5) or left there until after it (RTM, SP3, 7.0)."""
     code, relocs = bytearray(b"\x68\0\0\0\0"), []
-    relocs.append(RelocSite(1, "IMAGE_REL_I386_DIR32", "extern", _LITERAL))
+    text = _LITERAL if literal else "_some_data"
+    relocs.append(RelocSite(1, "IMAGE_REL_I386_DIR32", "extern", text))
     code += b"\x83\xc4\x04"
 
     def call(name: str) -> None:
@@ -43,6 +45,24 @@ def _variadic(calls: int, merged: bool) -> SliceRecord:
         call("_printf")
         code.extend(b"\x83\xc4\x08" if merged else b"\x83\xc4\x04")
     return _record(bytes(code + b"\xc3"), "x86_32", tuple(relocs))
+
+
+def _linked(calls: int, merged: bool) -> SliceRecord:
+    """The same code cut from a linked program: no names, and `printf` is an import whose address
+    stays in `ebp`."""
+    code = bytearray(b"\x8b\x2d" + _SLOT.to_bytes(4, "little"))  # mov ebp, [slot]
+    for _ in range(calls):
+        code += b"\x50\xff\xd5" + (b"" if merged else b"\x83\xc4\x04")  # push eax; call ebp
+        code += b"\x50\xff\xd5" + (b"\x83\xc4\x08" if merged else b"\x83\xc4\x04")
+    return _record(bytes(code + b"\xc3"), "x86_32")
+
+
+def _in_program(record: SliceRecord, *linked: str) -> str:
+    """The verdict on a unit of a program that is mostly SP5, and linked from these compilers."""
+    program = CompilerFingerprint(
+        "msvc6.5_sp5", "msvc", 0.9, ("planted",), linked=linked, variadic_imports=(_SLOT,)
+    )
+    return fingerprint_functions([record], program, lambda _: True).compiler_id
 
 
 def _words(*words: int) -> bytes:
@@ -79,6 +99,12 @@ def run_compiler_plants() -> PlantReport:
             _fingerprint([_variadic(6, merged=False)]).compiler_id == RTM_SP3,
         "four merged calls decide":
             _fingerprint([_variadic(4, merged=True)]).compiler_id == RTM_SP3,
+        "a program made by SP5 proves 6.0 for a unit without literals":
+            _in_program(_variadic(6, merged=True, literal=False), "msvc6.5_sp5") == RTM_SP3,
+        "7.0 beside RTM/SP3 is not told apart":
+            _in_program(_linked(6, merged=True), RTM_SP3, "msvc7.0") == RTM_SP3,
+        "a linked unit that removes its arguments":
+            _in_program(_linked(6, merged=False), RTM_SP3) == RTM_SP3,
         "two frames decide a version": bool(mwcc.code_clues(_NEW_FRAME * 2)),
         "Mac frames read as GameCube": bool(mwcc.code_clues(_MAC_FRAME * 4)),
         "a .comment outside an ELF file": bool(mwcc.comment_clues(_COMMENT)),
@@ -87,6 +113,10 @@ def run_compiler_plants() -> PlantReport:
     controls = {
         "merged arguments are RTM/SP3":
             _fingerprint([_variadic(6, merged=True)]).compiler_id == RTM_SP3,
+        "a linked unit without names is RTM/SP3":
+            _in_program(_linked(6, merged=True), "msvc6.5_sp5", RTM_SP3) == RTM_SP3,
+        "of these compilers only 7.0 was linked":
+            _in_program(_linked(6, merged=True), "msvc6.5_sp5", "msvc7.0") == "msvc7.0",
         "frame-first code is 2.4": _fingerprint(
             [_record(_NEW_FRAME, "ppc_32_be")] * 4
         ).compiler_id == mwcc.NEW,

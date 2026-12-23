@@ -8,12 +8,12 @@ from __future__ import annotations
 import dataclasses
 from collections import Counter
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from arch import ArchError, get_adapter
-from core.cleanroom import is_remote
 from core.codec import SchemaError
 from core.onboard import Binary, Workspace, open_workspace, placed, write_outputs
+from core.onboard_priors import Priors
 from core.schema import ProvenanceRecord
 from formats.base import BinaryImage, FormatError
 from symbols.cross_build import align_builds
@@ -25,6 +25,7 @@ from symbols.pef_pointers import resolve_pointers
 from symbols.rtc_rtti_asserts import extract_metadata
 from symbols.sdk_matcher import match_libraries
 from symbols.sdk_signature import Library, load_library
+from symbols.symbol_library import LibraryNames
 
 SYMBOLS_SCHEMA = "onboard-symbols/1"
 _LIBRARY_SUFFIXES = (".lib", ".a", ".obj", ".o")
@@ -52,6 +53,10 @@ class _Unifier:
 
     def warn(self, message: str) -> None:
         self.warnings.setdefault(message)
+
+    def warn_all(self, messages: Iterable[str], who: str) -> None:
+        for message in messages:
+            self.warn(f"{who}: {message}")
 
     def claim(
         self, key: str, va: int, name: str, stream: str, source: str, confidence: float
@@ -179,7 +184,9 @@ class _Unifier:
         guessed = find_starts(image)
         inside = _covered(known, guessed)
         bounds = function_bounds(image, sorted(set(known) | guessed - inside))
-        sized = [(va, _unpadded(image, va, min(size, known.get(va) or size))) for va, size in bounds]
+        sized = [
+            (va, _unpadded(image, va, min(size, known.get(va) or size))) for va, size in bounds
+        ]
         return gather(image, sized, registers=registers)
 
     def cross_build(self) -> None:
@@ -211,18 +218,9 @@ class _Unifier:
 
     def cross_game(self) -> list[str]:
         """Returns the priors that could not be used, with the reason."""
-        donors, skipped = [], []
-        for prior in self.workspace.project.symbol_priors:
-            if is_remote(prior):
-                skipped.append(f"{prior}: on another machine, and nothing here can read it")
-                continue
-            path = self.workspace.root / prior
-            if path.is_dir():
-                path /= "project.json"
-            if path.name.lower() != "project.json" or not path.is_file():
-                skipped.append(f"{prior}: not a donor workspace (no project.json)")
-                continue
-            donors.append(self._donor(path))
+        priors = Priors(self.workspace.root, self.workspace.output / "library", self._donor)
+        priors.read(self.workspace.project.symbol_priors)
+        donors, skipped = priors.donors, priors.skipped
         if not donors:
             return skipped
         for binary in self.workspace.binaries:
@@ -238,7 +236,9 @@ class _Unifier:
                 self.graph.add(found.provenance(binary.key))
         return skipped
 
-    def _donor(self, project_json: Path) -> Donor:
+    def _donor(
+        self, project_json: Path, engine: str | None, listed: LibraryNames | None
+    ) -> Donor:
         """The primary build of another workspace, with the names its own streams give."""
         workspace = open_workspace(project_json)
         other = _Unifier(workspace)
@@ -257,7 +257,8 @@ class _Unifier:
         names = {va: (name,) for va, name in other.names(binary.key).items()}
         library = frozenset(other.library_vas.get(binary.key, ()))
         name = workspace.project.name
-        return Donor(f"{name}:{binary.key}", name, program, names, library)
+        self.warn_all(other.warnings, f"donor {name}")
+        return Donor(f"{name}:{binary.key}", engine or name, program, names, library, listed)
 
 
 def _detail(details: dict[str, dict], va: int, symbol) -> None:

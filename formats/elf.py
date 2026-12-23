@@ -163,6 +163,7 @@ class _ElfReader:
                 is_comdat=bool(header.flags & _SHF_GROUP),
                 entry_size=header.entry_size if header.flags & _SHF_MERGE else 0,
                 is_strings=bool(header.flags & _SHF_STRINGS),
+                is_replaceable=bool(header.flags & _SHF_GROUP),
             )
         return views
 

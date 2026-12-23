@@ -103,15 +103,16 @@ def _compare_calls(
     target: ProgramFacts, donor: ProgramFacts, pairs: Pairs, callers: Pairs
 ) -> tuple[Counter[int], Counter[int]]:
     """For each function, the calls to or from it that agree with `pairs`, and those that do not.
-    `callers` says whose calls are compared. Only calls between matched functions count, and each
-    caller and callee once."""
+    `callers` says whose calls are compared. A call counts if either side of it goes to a matched
+    function: if the other side then goes to one without a partner, that is a difference too. Each
+    caller and callee count once."""
     agree, differ = Counter(), Counter()
     matched = set(pairs.values())
     for a, b in callers.items():
         ours, theirs = target.functions[a].calls, donor.functions[b].calls
         for x, y in dict.fromkeys(zip(ours, theirs)):
-            if x in pairs and y in matched and x != a:
-                side = agree if pairs[x] == y else differ
+            if (x, y) != (a, b) and (x in pairs or y in matched):
+                side = agree if pairs.get(x) == y else differ
                 side[a] += 1
                 side[x] += 1
     return agree, differ

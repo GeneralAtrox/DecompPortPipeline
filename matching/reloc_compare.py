@@ -69,6 +69,11 @@ def is_writable_literal(name: str) -> bool:
     return bool(_WRITABLE_LITERAL.match(name))
 
 
+def _may_be_literal(name: str) -> bool:
+    named = is_writable_literal(name) or _NAMED_BY_CONTENT.match(name)
+    return bool(named) or stated_address(name) is not None
+
+
 def is_real_name(name: str) -> bool:
     return not is_compiler_made(name) and stated_address(name) is None
 
@@ -213,8 +218,9 @@ class RelocComparer:
             return "unproven, as the target's section may be writable or not"
         if both:
             # Two variables may start with equal content, so for writable data that is proof only
-            # where the object is a literal.
-            writable = "data" in kinds and not (by_content or is_writable_literal(c_name))
+            # where both objects are literals. A target known by its address may be one.
+            literals = _may_be_literal(t_name) and (by_content or is_writable_literal(c_name))
+            writable = "data" in kinds and not literals
             return "unproven" if writable else None
         return "unproven"
 
