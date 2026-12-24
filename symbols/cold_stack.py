@@ -11,8 +11,9 @@ And if new room is made next to places that seem left, they are not: the callee 
 Arguments with a call in them begin on a clean stack, Visual C++ takes off before what is left there. So
 a call that proves to be inside another one has only places for that one above it, `f(g(a), h(), b)`.
 
-A `struct` is copied, by `mov edx, esp` and stores through that register, or by `rep movsd`. A local gets
-its address with `lea`, and is there until the function ends.
+A `struct` is copied, by `mov edx, esp` and stores through that register, or by `rep movsd`; one with a
+copy constructor is made in place, with that register in `ecx`. A local gets its address with `lea`, and
+is there until the function ends.
 """
 from __future__ import annotations
 
@@ -92,6 +93,36 @@ class Stack(Places):
         else:
             state.open = state.open + left
 
+    def _cleaned_behind(self, after: Sequence[Insn], function: int) -> int | None:
+        """Bytes that the caller takes off right behind a call, None if it does so later. A result can go
+        where the last argument was: `pop ecx; fstp [esp]` is the end of 8 bytes, not of 4."""
+        state, cleaned = self.state, None
+        for index, later in enumerate(after):
+            if index > 2 and not (cleaned and later.name == "pop" and cleaned < 4 * len(state.pushes)):
+                break
+            if later.name == "add" and later.ops[0] == "esp":
+                by = later.ops[1]
+                if isinstance(by, int) and by < 0x80000000:  # below 0 it makes room, for the next call
+                    cleaned = by
+            elif later.name == "pop" and later.ops[0] == "ecx":
+                cleaned = (cleaned or 0) + 4
+                continue
+            elif later.name in ("mov", "test", "fstp") and not (
+                later.name == "fstp" and self._is_left(later.ops[0])  # the next argument, no clean-up
+            ):
+                continue
+            break
+        if not cleaned or state.sp is None or self.pops.get(function):
+            return cleaned
+        end = cleaned
+        for how, places in self._uses(after):
+            if how == "call":
+                break
+            is_over = places.start >= cleaned and state.sp + places.start in state.pushes
+            if is_over and how in ("store", "set"):
+                end = max(end, places.stop)
+        return end
+
     def _written(self, places: range) -> None:
         """What an earlier call left is used again: that is an argument of the next call."""
         state = self.state
@@ -110,7 +141,7 @@ class Stack(Places):
         state.open = [one for one in state.open if one not in again]
         state.spent = [one for one in state.spent if one not in again]
         if len(again) > count:  # there is a call around it, and all that lies above is for that one
-            self._give_back(self._reachable())
+            self._give_back([one for one in self._reachable() if one[0] > top])
 
     def _stored_soon(self) -> set[int]:
         """The other dwords of the frame that get a value before the next call."""
@@ -162,10 +193,14 @@ class Stack(Places):
         for insn in later:
             name, ops = insn.name, insn.ops
             if name == "call":
+                own = copies.get("ecx", at)
+                if own != at:
+                    yield "escape", range(own, own + 1)
                 yield "call", range(at, at)
-                if self.pops.get(ops[0] if isinstance(ops[0], int) else 0) is None:
+                pops = self.pops.get(ops[0] if isinstance(ops[0], int) else 0)
+                if pops is None and own <= at:
                     return
-                at += self.pops[ops[0]]
+                at += own - at if pops is None else pops  # what a constructor gets lies below its object
                 yield "free", range(at, at)
                 for register in _SCRATCH:
                     copies.pop(register, None)
@@ -244,14 +279,14 @@ class Stack(Places):
     def _opens_with_arguments(self, size: int, later: Sequence[Insn]) -> bool:
         """The same where a function begins, as most of them make room for their locals there. So it has
         to be filled as only arguments are, and to be gone once the call is over."""
-        empty, is_called = set(range(0, size, 4)), False
+        empty, is_called, is_copied = set(range(0, size, 4)), False, False
+        saved = {name for name in SAVED if self.state.regs.get(name) == ("E", name)}
         for insn in later:
             if insn.name == "call":
                 break
-            if insn.name == "push" and insn.ops[0] in SAVED and (
-                self.state.regs.get(insn.ops[0]) == ("E", insn.ops[0])
-            ):
+            if insn.name == "push" and insn.ops[0] in saved:
                 return False  # registers are kept below the locals
+            saved.difference_update(insn.ops[:1])
         for how, places in self._uses(later):
             if how == "call":
                 if empty:
@@ -260,28 +295,42 @@ class Stack(Places):
             elif how == "free":
                 if is_called and places.start >= size:
                     return True
-            elif how != "copy" and places.start < size and places.stop > 0:
+            elif how == "copy":
+                is_copied |= places.start == 0 and not is_called
+            elif how == "escape" and is_copied:
+                empty.clear()  # a constructor fills it, or a callee with its result
+            elif places.start < size and places.stop > 0:
                 if how != "store":
                     return False
                 empty -= {at for at in empty if at in places}
-        return is_called and self._is_taken_off(later)
+        return is_called and (is_copied or self._is_taken_off(size))
 
-    def _is_taken_off(self, later: Sequence[Insn]) -> bool:
+    def _to_the_end(self) -> Iterator[Insn]:
+        """The rest of the block, and one way from there to where the function ends."""
+        block, index = self._after
+        yield from block.insns[index:]
+        seen = {block.va}
+        while at := next((at for at in block.after if at not in seen), None):
+            seen.add(at)
+            block = self.code.blocks[at]
+            yield from block.insns
+
+    def _is_taken_off(self, size: int) -> bool:
         """Whether a callee that is not known, a pointer or an import, took off the room that is made now:
         up to the end of the function, only what lay there before is."""
-        more, is_called = 0, False
-        for insn in later:
+        there, more, pushed, unsure, is_called = -(self.state.sp or 0), 0, 0, 0, False
+        for insn in self._to_the_end():
             name, target = insn.name, insn.ops[0] if insn.ops else None
             if name == "ret":
-                return is_called and self.state.sp is not None and more <= -self.state.sp
+                return is_called and more <= there and more + unsure < there + size
             if name == "call":
                 pops = self.pops.get(target) if isinstance(target, int) else None
-                if is_called and pops is None:
-                    return False
                 more += pops or 0 if is_called else 0
-                is_called |= pops is None
+                if pops is None:  # it may take off all that was pushed since then, or nothing
+                    is_called, unsure = True, pushed
             elif is_called and name in ("push", "pop"):
                 more += 4 if name == "pop" else -4
+                pushed += 4 if name == "push" else 0
             elif target == "esp" and name not in _READERS or name == "leave":
                 if name not in ("add", "sub") or not isinstance(insn.ops[1], int):
                     return False
@@ -294,6 +343,9 @@ class Stack(Places):
         what was pushed, unless the rest of the block tells: where the function ends, `esp` is back at
         the return address, and a clean-up in between shows what was still there."""
         state = self.state
+        own = state.regs.get("ecx")
+        if own and own[0] == "S" and own[1] in state.pushes and own[1] not in state.stack:
+            return own[1] - state.sp  # a constructor of an argument: what it gets lies below the object
         likely = 4 * (len(state.pushes) + len(self._reachable()))
         if state.sp is None:
             return likely

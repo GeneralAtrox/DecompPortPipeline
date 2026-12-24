@@ -10,6 +10,7 @@ from symbols.cold_places import object_of
 from symbols.cold_stack import Stack, copied_bytes, drop_below, is_copying
 
 _MAX_VISITS = 4  # of one block, each with other registers holding objects
+_MAX_LATER = 64  # instructions, from which on no further block is looked at
 _MAX_ALLOCATION = 0x100000
 _MAX_ROOM = 0x400  # bytes that one `sub esp` makes for arguments
 _MAX_ARGUMENTS = 0x400  # bytes that are looked through for one call
@@ -63,8 +64,16 @@ class Flow(Stack):
                 getattr(self, f"_do_{name}", self._other)(insn)
 
     def _later(self) -> list[Insn]:
+        """What runs next, for sure: the rest of the block, and of those that nothing else can follow."""
         block, index = self._after
-        return block.insns[index:]
+        found, seen = block.insns[index:], {block.va}
+        while len(block.after) == 1 and block.after[0] not in seen and len(found) < _MAX_LATER:
+            if block.insns[-1].name == "jmp":
+                del found[-1:]
+            block = self.code.blocks[block.after[0]]
+            seen.add(block.va)
+            found += block.insns
+        return found
 
     # --- instructions -------------------------------------------------------------------------
 
@@ -252,32 +261,20 @@ class Flow(Stack):
             self._touch(place, "p4")
         elif isinstance(operand, str) and (value := self._read(operand)) and value[0] == "F":
             out.pointers.add(value[1:])
-        cleaned = None
-        for later in after[:3]:
-            if later.name == "add" and later.ops[0] == "esp":
-                by = later.ops[1]
-                if isinstance(by, int) and by < 0x80000000:  # below 0 it makes room, for the next call
-                    cleaned = by
-            elif later.name == "pop" and later.ops[0] == "ecx":
-                cleaned = (cleaned or 0) + 4
-                continue
-            elif later.name in ("mov", "test", "fstp") and not (
-                later.name == "fstp" and self._is_left(later.ops[0])  # the next argument, no clean-up
-            ):
-                continue
-            break
         if target in self.helpers:
             return self._frame_helper(self.helpers[target])
         function = target if isinstance(operand, int) else 0
+        cleaned = self._cleaned_behind(after, function)
         self._gather_arguments(function)
         # What lies there before a callee without arguments is for a call around this one: `f(g(), a)`.
-        pushed = 0 if function in self.takes_none else len(state.pushes)
+        pushed, pops = 0 if function in self.takes_none else len(state.pushes), self.pops.get(function)
+        if cleaned and not pops:  # nor is the rest, behind the clean-up for this one
+            pushed = min(pushed, cleaned // 4)
         idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
         out.calls.append(CallSite(
             insn.va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0
         ))  # fmt: skip
         self._pass_on(target)
-        pops = self.pops.get(function)
         if pops is None:
             pops = 0 if cleaned is not None else self._pops_unknown(after)
         top = state.stack.get(state.sp) if pushed else None

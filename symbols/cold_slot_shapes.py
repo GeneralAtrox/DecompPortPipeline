@@ -1,10 +1,12 @@
-"""Two more programs like those of `cold_call_shapes`, for arguments that are not simply pushed.
+"""Three more programs like those of `cold_call_shapes`, for arguments that are not simply pushed.
 
 Visual C++ 6 stores a `float` or `double` argument with `fstp` in a place that it made with `push ecx`
 or `sub esp`, or in one that an earlier call has left on the stack. `SLOT_SOURCE` has each of these,
 and close to them the locals that look the same. `COPY_SOURCE` has more calls inside the arguments of
-others, and a `struct` that is copied to be one, also where a function begins. It is built both for speed
-and for size, as the code for these differs most.
+others, and a `struct` that is copied to be one, also where a function begins. `ROOM_SOURCE` has calls
+that ignore several arguments inside others, objects that a constructor makes where they are passed, and
+callees behind a pointer that take a `struct` off before a branch or another such call. These two are
+built both for speed and for size, as the code for them differs most.
 """
 from __future__ import annotations
 
@@ -229,10 +231,135 @@ extern "C" void __cdecl Start() {
 """
 
 
+ROOM_SOURCE = START + """
+float __cdecl FloatFromTwoIg(uint32_t a, uint32_t) { return blended * (float)(int)a; }
+float __cdecl FloatFromTwoStub(uint32_t, uint32_t) { return blended; }
+double __cdecl WideFromThreeStub(uint32_t, uint32_t, uint32_t) { return blended * 5.0; }
+uint32_t __cdecl WholeFromTwoStub(uint32_t, uint32_t) { return ticks; }
+float __cdecl DeepStub(uint32_t, uint32_t) { return blended * 3.0f; }
+float __cdecl MiddleStub(float, uint32_t) { return blended * 7.0f; }
+void __cdecl OuterOneFloat(float) {}
+void __cdecl OuterTwoFloat(float, uint32_t) {}
+void __cdecl OuterWide(double, uint32_t) {}
+void __cdecl OuterWhole(uint32_t, uint32_t) {}
+void __cdecl OuterDeep(float) { ticks++; }
+void __cdecl CallNested1(uint32_t a, uint32_t b) { OuterOneFloat(FloatFromTwoIg(a, b)); }
+void __cdecl CallNested2(uint32_t a, uint32_t b, uint32_t z) { OuterTwoFloat(FloatFromTwoStub(a, b), z); }
+void __cdecl CallWide(uint32_t a, uint32_t b, uint32_t z) { OuterWide(WideFromThreeStub(a, b, a), z); }
+void __cdecl CallWhole(uint32_t a, uint32_t b, uint32_t z) { OuterWhole(WholeFromTwoStub(a, b), z); }
+void __cdecl CallDeep(uint32_t a, uint32_t b, uint32_t c) { OuterDeep(MiddleStub(DeepStub(a, b), c)); }
+void __cdecl BeforeA(uint32_t) {}
+void __cdecl BeforeB(uint32_t, uint32_t) {}
+void __cdecl AfterBoth(float) {}
+void __cdecl InLine(uint32_t a) { BeforeA(a); BeforeB(a, 2); AfterBoth(blended * 2.0f); }  // none inside
+
+class NonTriv {
+public:
+    NonTriv(const NonTriv& from);
+    uint32_t a, b, c;
+};
+NonTriv::NonTriv(const NonTriv& from) { a = from.a; b = from.b; c = from.c + 1; }
+class Handle {
+public:
+    Handle(const Handle& from);
+    uint32_t a;
+};
+Handle::Handle(const Handle& from) { a = from.a + 1; }
+static uint32_t object_room[3];
+#define A_NT (*(NonTriv*)object_room)
+#define A_HANDLE (*(Handle*)object_room)
+void __cdecl TakeNonTrivStub(NonTriv) {}
+void __cdecl TakeNonTrivIg(NonTriv) { ticks++; }
+void __cdecl TakeHandle(Handle) {}
+void __cdecl PassNonTrivStub() { TakeNonTrivStub(A_NT); }
+void __cdecl PassNonTrivIg() { TakeNonTrivIg(A_NT); }
+void __cdecl PassHandle() { TakeHandle(A_HANDLE); }  // in room that `push ecx` makes
+uint32_t __cdecl Idle() { return ticks; }
+void __cdecl FillNonTriv(NonTriv* one) { ticks += one->a; }
+void __cdecl KeepLocalNonTriv() { NonTriv one(A_NT); Idle(); }
+void __cdecl KeepLocalFill() { NonTriv one(A_NT); FillNonTriv(&one); Idle(); }
+
+struct Big { uint32_t all[8]; };
+Big a_big;
+uint32_t __stdcall CheckFar(Big) { return ticks; }
+uint32_t __stdcall CheckMore(uint32_t, Big) { return ticks; }
+void __stdcall NotifyFar() { ticks++; }
+uint32_t (__stdcall *ExtCheckFar)(Big) = CheckFar;  // called as imports are, through a slot
+uint32_t (__stdcall *ExtCheckMore)(uint32_t, Big) = CheckMore;
+void (__stdcall *ExtNotifyFar)() = NotifyFar;
+void __cdecl Sink(float what) { blended += what; }
+class Gauge2 {
+public:
+    Gauge2();
+    virtual void Send();
+    virtual void Show();
+    uint32_t a;
+    float gain;
+};
+uint32_t __cdecl PassFarBranch(Gauge2* g, float extra) {
+    if (ExtCheckFar(a_big)) { Sink(extra); return g->a; }
+    return 0;
+}
+uint32_t __cdecl PassFarTwice(uint32_t a, uint32_t b) { ExtCheckFar(a_big); ExtNotifyFar(); return a * b; }
+uint32_t __cdecl PassFarMore(uint32_t a, uint32_t b) {
+    if (ExtCheckMore(a, a_big)) { Idle(); return a; }
+    return b;
+}
+uint32_t __cdecl PassFarLoop(uint32_t a, uint32_t b) {
+    while (ExtCheckFar(a_big)) ticks += a;
+    return b;
+}
+uint32_t __cdecl KeepBigFar(uint32_t a, uint32_t b) {
+    volatile Big one;
+    *(Big*)&one = a_big;
+    ExtNotifyFar();
+    if (a) { Idle(); return b; }
+    return a * b + one.all[2];
+}
+double __cdecl KeepWideFar(uint32_t a, uint32_t b) {
+    double one = blended * 2.0;
+    ExtNotifyFar();
+    if (a) { Idle(); return one; }
+    return one + b;
+}
+Gauge2::Gauge2() { a = ticks; gain = blended; }
+void Gauge2::Send() { PassFarBranch(this, gain); }
+void Gauge2::Show() { ticks += a; }
+
+Gauge2* gauge;
+extern "C" void __cdecl Start() {
+    CallNested1(1, 2);
+    CallNested2(1, 2, 3);
+    CallWide(1, 2, 3);
+    CallWhole(1, 2, 3);
+    CallDeep(1, 2, 3);
+    InLine(4);
+    PassNonTrivStub();
+    PassNonTrivIg();
+    PassHandle();
+    KeepLocalNonTriv();
+    KeepLocalFill();
+    ticks += PassFarTwice(1, 2) + PassFarMore(1, 2) + PassFarLoop(1, 2) + KeepBigFar(1, 2);
+    blended += (float)KeepWideFar(1, 2);
+    gauge = new Gauge2;
+    gauge->Send();
+    gauge->Show();
+}
+"""
+
+
 def build_slots(parent: Path) -> Probe:
     return build_probe(parent, False, "SLOTS", source=SLOT_SOURCE)
 
 
 def build_copies(parent: Path, is_small: bool) -> Probe:
-    options = ("/O1" if is_small else "/O2", "/Ob1")
-    return build_probe(parent, False, "SMALL" if is_small else "FAST", source=COPY_SOURCE, options=options)
+    return _build_twice(parent, is_small, "COPIES", COPY_SOURCE)
+
+
+def build_rooms(parent: Path, is_small: bool) -> Probe:
+    return _build_twice(parent, is_small, "ROOMS", ROOM_SOURCE)
+
+
+def _build_twice(parent: Path, is_small: bool, name: str, source: str) -> Probe:
+    size, options = "SMALL" if is_small else "FAST", ("/O1" if is_small else "/O2", "/Ob1")
+    return build_probe(parent, False, size, name, source=source, options=options)
