@@ -68,7 +68,7 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
 - **Sega (Genesis / Saturn / Dreamcast / Arcade):** `toejam-earl-decomp` (Genesis 68k+Z80), `atolm` (Saturn SH-2), `sonic-adventure`, `sonic-adventure-2`, `jet-set-radio` (DC SH-4), `cvs2-naomi-dc` (NAOMI/DC SH-4), `sfIII-cps3-decomp` (CPS3 SH-2)
 - **Xbox / Embedded:** `Jet2Decomp` (Original Xbox XBE, 100%), `pw` (H8/300H Pokéwalker firmware)
 - **Windows / DOS / Linux / Mac / Mobile / WASM:**
-  - `homm2-decomp` (Win32 MSVC, 100%), `Lemmings-For-Windows-95` (Win32 MSVC 2.2, 1 EXE + 7 DLLs, 100%), `scarface_decomp` (Win32 MSVC 7.1, WIP)
+  - `homm2-decomp` (Win32 MSVC, 100%), `Lemmings-For-Windows-95` (Win32 MSVC 2.2, 1 EXE + 7 DLLs, 100%), `scarface_decomp` (Win32 MSVC 7.1, 100%* PC `Scarface.exe` 1.00.2 — 23,809/23,819 fns)
   - `homm1-decomp` (Win32 MSVC 6.0 SP5, `HEROES.EXE` + `EDITOR.EXE`, 100%), `homm3-decomp` (Win32 MSVC 6.0 SP3, 100% byte-exact `HEROES3.EXE` + map/campaign editors, 227k LOC), `gruntz-decomp` (Win32 MSVC, 1999 Monolith WAP32, WIP: 91.64% of functions exact)
   - `no-one-lives-forever` (official Monolith v1.003 Win32 MSVC 6 source), `nolfsrc` (NOLF recreation/modern port, built with the original 2000-era compilers)
   - `HoAE_Evolution_Legacy_Engine` & `HoAE_Evolution_Engine` (GSC Game World 2006 Win32 MSVC; the second is ported from VS2003 to VS2022)
