@@ -66,6 +66,7 @@ class Lookup(Declarations):
         self.scope: Names | None = ()  # None if it can't be told
         self.place: Place | None = None
         self.head: tuple[Place, ...] = ()
+        self.taken: set[str] = set()  # the parameters that stand ahead, which may hide what is around
         self._declare_tagged()
 
     def _base(self, tokens: Tokens) -> tuple[Type, int]:
@@ -78,14 +79,14 @@ class Lookup(Declarations):
         raise NotImplementedError
 
     @contextmanager
-    def _at(self, scope: Names | None, place: Place | None = None) -> Iterator[None]:
+    def _at(self, scope: Names | None, place: Place | None = None, taken: Iterable[str] = ()) -> Iterator[None]:
         with self.lock:
-            before = self.scope, self.place
-            self.scope, self.place = scope, place
+            before = self.scope, self.place, self.taken
+            self.scope, self.place, self.taken = scope, place, {*taken}
             try:
                 yield
             finally:
-                self.scope, self.place = before
+                self.scope, self.place, self.taken = before
 
     def _told(self, name: str, one: Declared, owner: Names, has_values: bool = False) -> Type:
         """What a declaration in the scope `owner` says of a name. One that leads to itself, or too

@@ -13,6 +13,7 @@ from core.head_tokens import (
 from core.symbol_scopes import Path
 
 _DECLARATOR = _SPECIFIERS | {"*", "&"}
+_AHEAD_OF_OWN = _DECLARATOR | _TYPE_OF | {"("}
 
 
 def _to_member(tokens: Tokens, at: int) -> int | None:
@@ -39,6 +40,20 @@ def _is_ahead_of_name(tokens: Tokens) -> bool:
         at = at if tokens[at] in _DECLARATOR else _to_member(tokens, at)
         at = at if at is None else at + 1
     return at is not None
+
+
+def _parameter_name(tokens: Tokens) -> str | None:
+    """The name that a parameter has in the declarator behind its type, if it has one. In `(*)(int x)` the
+    `x` is that of another."""
+    at = 0
+    while at < len(tokens):
+        is_named = any(map(_is_name, tokens[at + 1 : at + 2]))
+        if (member := _to_member(tokens, at)) is not None:
+            at = member
+        elif tokens[at] not in _AHEAD_OF_OWN and not (is_named and tokens[at][:2] == "__"):  # `* __restrict p`
+            return tokens[at] if _is_name(tokens[at]) and not is_named else None
+        at += 1
+    return None
 
 
 def _last_name(tokens: Tokens) -> tuple[Path, int] | None:

@@ -17,7 +17,9 @@ from pathlib import Path
 from core.definition_scan import definitions
 from core.head_tokens import _conversion, _head_once, _is_unclear, _read, _read_once, _template_lists
 from core.overload_cases import KNOWN, UNITS
-from core.overload_heads import ADDED, ADDED_TWICE, CONVERSIONS, HEADED, HEADS, LONG, UNCLEAR
+from core.overload_heads import (
+    _LISTS, ADDED, ADDED_TWICE, CONVERSIONS, HEADED, HEADS, LISTED, LONG, LOOKED_UP, UNCLEAR,
+)  # fmt: skip
 from core.overload_hidden import HIDDEN
 from core.overload_picks import NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
 from core.overloads import Target
@@ -75,11 +77,33 @@ def _tagged(text: str) -> set[str]:
     return {name for name in named.scopes if any(one.kind == "class" for one in named.all(name))}
 
 
+def _is_told(head: str) -> bool:
+    """Whether anything is told of the arguments of the `Outer` in a head."""
+    types = Types([_LISTS])
+    if head.endswith("{"):
+        found = types.scopes(head)
+    else:
+        written = types.signature("", _read(head)[0], "f", False, None, head)
+        found = *written.parameters, *written.owners
+    return "('Outer', (None,))" not in str(found)
+
+
+def _signature_steps(count: int) -> int:
+    """How many steps it takes to read what a function takes that has parameters by the hundred."""
+    head = "int f({})".format(", ".join(f"int h{at}, int (*c{at})(int i{at}, X<int>* a)" for at in range(count)))
+    types, tokens = Types([_LISTS]), _read(head)[0]
+    return _counted(lambda: types.signature("", tokens, "f", False, None, head))
+
+
 def _steps(code: str) -> int:
     """How many steps it takes to read what a text declares. Unlike the time, they are always the same."""
-    steps, before = 0, sys.gettrace()
     for cached in (_head_once, _read_once):  # what was read before would cost nothing
         cached.cache_clear()
+    return _counted(lambda: Types([code]))
+
+
+def _counted(run: Callable[[], object]) -> int:
+    steps, before = 0, sys.gettrace()
 
     def count(*_) -> Callable:
         nonlocal steps
@@ -88,7 +112,7 @@ def _steps(code: str) -> int:
 
     sys.settrace(count)
     try:
-        Types([code])
+        run()
     finally:
         sys.settrace(before)
     return steps
@@ -124,7 +148,7 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     }  # fmt: skip
     controls |= {
         f"the function of {symbol} in `{own}`": _picked(own, symbol) == number
-        for own, wanted in PICKS for symbol, number in wanted.items()
+        for own, wanted in (*PICKS, *LOOKED_UP) for symbol, number in wanted.items()
     }  # fmt: skip
     controls |= {f"what `{text}` tags": _tagged(text) == wanted for text, wanted in TAGGED.items()}
     controls |= {f"how `{head}` is read": _head(head) == wanted for head, wanted in HEADS.items()}
@@ -137,6 +161,8 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
         (faults if wanted else controls)[f"`{head}` is read as that of a function"] = not _is_unclear(head, True)
     faults |= {f"a long `{long[0]}{long[1]}` is read slowly": _is_long_slow(*long) for long in LONG}
     faults |= {f"a header that says `{text}` many times is read slowly": _is_slow(text) for text in REPEATED}
+    faults |= {f"something is told of the list in `{head}`": _is_told(head) for head in LISTED}
+    faults["what a function takes is read slowly"] = _signature_steps(320) > 10 * _signature_steps(40)
     for head, wanted in NAMELESS.items():
         is_unclear = any(one.is_unclear for one in definitions(f"{head} {{ int n; }} g;"))
         (faults if wanted else controls)[f"`{head}` is that of a function without a name"] = not is_unclear

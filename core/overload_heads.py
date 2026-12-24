@@ -65,6 +65,36 @@ def _of_template(function: str, header: str, *symbols: str) -> Unit:
     return Unit("inline int f(Id<float>::Q x) { return (int)x$; }\n", own, symbols, lean)
 
 
+# The same `<` as those of `_of_template` where the name ahead of the first is that of no template: then there are
+# three arguments, `sizeof h < 8 >> b`, `sizeof Var<int>::K<2>(0)` and 1.
+_COMPARED = "Outer<sizeof {} < 8 >> b, sizeof Var<int>::K<2>(0), 1>"
+_BRACKETS = "Outer<sizeof {}<8 >> b, Var<int>::K < 2>(0)>"
+_F_COMPARED = ("?f@@YAHPAU?$Outer@$0A@$03$00@@@Z", "f__FP12Outer<0,4,1>")
+
+
+def _of_compared(taken: str, header: str, *symbols: str) -> Unit:
+    """A function that takes a list in which `_COMPARED` compares, maybe behind an `int h`."""
+    first, given, used = ("int h, ", "h, ", "h") if taken.startswith("int h, ") else ("", "", "a->n")
+    lean = (
+        f"{_OPEN}enum {{ b = 1 }};\n"
+        "template<class T> struct Var { template<int N> struct K { K(int); int m; }; };\n"
+        f"{header}template<int A, int B, int C = 9> struct Outer {{ int n; }};\n"
+        f"inline int f({first}float x);\nint f({taken.replace('$', 'Outer<0, 4, 1>')});\n"
+    )
+    own = f"int f({taken.replace('$', _COMPARED.format('h'))}) {{ return f({given}1.5f) + q({used})$; }}\n"
+    return Unit(f"inline int f({first}Id<float>::Q x) {{ return (int)x$; }}\n", own, symbols, lean)
+
+
+def _of_object(written: str, header: str, is_template: bool) -> Unit:
+    """One with the member `h` of an object, beside another `h` that is what the member is not."""
+    header = f"{header}extern G g;\nextern G* p;\n"
+    if is_template:  # MSVC 6.5 takes no such list
+        return _of_template(written, f"enum {{ h = 5 }};\n{header}", "", _F_OUTER[1])
+    unit = _of_compared("$* a", f"{_H}{header}", *_F_COMPARED)
+    return unit._replace(own=unit.own.replace("sizeof h <", f"sizeof {written} <"))
+
+
+_G, _G_OF_H = "struct G { int h; };\n", f"struct G {{ int m; {_H.replace('inline ', '')} }};\n"
 HEADED = {
     "one whose head can be read in two ways": _of_free(_TWICE, _XY, *_F_XY),
     "a constructor that sets one more to what is compared": _of_foo("m_a(0), m_b(1 < 2)"),
@@ -138,6 +168,20 @@ HEADED = {
     ),
     "one of a function of another namespace that is a template": _of_template(
         "h", f"namespace M {{ {_H} }}\nusing M::h;\n", "", _F_OUTER[1]
+    ),
+    "one of a member of an object, beside a template": _of_object("g.h", _G, False),
+    "one of a member behind a pointer, beside a template": _of_object("p->h", _G, False),
+    "one of a member of a scope of an object, beside a template": _of_object(
+        "g.A::h", "struct A { int h; };\nstruct G : A {};\n", False
+    )._replace(symbols=("", _F_COMPARED[1])),
+    "one of a member of an object that is a template": _of_object("g.h", _G_OF_H, True),
+    "one of a member behind a pointer that is a template": _of_object("p->h", _G_OF_H, True),
+    # MSVC 6.5 sees a parameter in what stands behind it, and CodeWarrior does not.
+    "one of a parameter that hides a template": _of_compared(
+        "int h, $* a", _H, "?f@@YAHHPAU?$Outer@$0A@$03$00@@@Z", ""
+    ),
+    "one of a parameter that hides a template from what another takes": _of_compared(
+        "int h, int (*c)($* a)", _H, "?f@@YAHHP6AHPAU?$Outer@$0A@$03$00@@@Z@Z", ""
     ),
     "a conversion of an instance that another conversion counts": Unit(
         "template<> inline S<1>::operator Id<float>::Q() { return (float)(n$); }\n",
@@ -218,6 +262,57 @@ CONVERSIONS = {
     "S::operator Box<sizeof(g.operator char())>*()": "Box < sizeof ( g . operator char ( ) ) > *",
     "S::S(int a) : n(g.operator int())": "", "int f(int a = g.operator int())": "", "int S::operator+(int a)": "",
 }  # fmt: skip
+# Of which function a symbol is, as in `overload_picks`, if the names ahead of each `<` tell how a list is read. The
+# two differ in a last argument alone, so that a list of which nothing is told may be that of either: 0.
+_LISTS = (
+    "enum { b = 1, B = 9, S = 9 }; template<class T> struct Var { enum { K = 1 }; };"
+    " template<int A, int C, class U = char> struct Outer {};"
+    " template<int A, int C, int D, class U = char> struct More {};"
+    " struct G { template<int A, int C> int B(int x); template<int A, int C> static int S(int x); };"
+    " extern G g; extern G* p; template<int A, int B> int h(int x); "
+)
+
+
+def _of_two(taken: str, function: str = "h", more: str = "") -> str:
+    lists = (f"{_BRACKETS.format(function)[:-1]}, {last}>* a" for last in (5, 6))
+    if more:  # one more list ahead
+        lists = (f"More<sizeof {more}<8 >> b, 1>(0), {one.partition('<')[2]}" for one in lists)
+    return " ".join(f"int f({taken.replace('$', one)}) {{{at};}}" for at, one in enumerate(lists, 1))
+
+
+_IN_M = "enum { b = 1 }; template<class T> struct Var { enum { K = 1 }; }; template<int A, int B> int h(int x);" \
+    " template<int A, int C, int D, class U = char> struct More {}; namespace M { enum { h = 9 }; "
+_OF_VALUES = (
+    "enum { b = 1 }; template<class T> struct Var { template<int N> struct K { K(int); }; }; template<int A, int B>"
+    " int h(int x); template<int A, int B, int C = 9> struct Outer {}; struct V { enum { h = 1 }; }; extern V v; "
+)
+LOOKED_UP = (
+    # Neither the name of a parameter itself is seen in what it takes, nor one of a list that has ended.
+    (_LISTS + _of_two("int (*h)($)"), {"?f@@YAHP6AHPAU?$Outer@$03$04D@@@Z@Z": 1, "f__FPFP12Outer<4,5,c>_i": 1}),
+    (_LISTS + _of_two("int (*c)(int h), $"), {
+        "?f@@YAHP6AHH@ZPAU?$Outer@$03$04D@@@Z": 1, "f__FPFi_iP12Outer<4,5,c>": 1,
+    }),
+    (_LISTS + _of_two("$, int h"), {"?f@@YAHPAU?$Outer@$03$04D@@H@Z": 1, "f__FP12Outer<4,5,c>i": 1}),
+    (_LISTS + _of_two("int h, $", "::h"), {"?f@@YAHHPAU?$Outer@$03$04D@@@Z": 1, "f__FiP12Outer<4,5,c>": 1}),
+    (_LISTS + _of_two("$", "~h"), {"?f@@YAHPAU?$Outer@$03$04D@@@Z": 1, "f__FP12Outer<4,5,c>": 1}),
+    (_LISTS + _of_two("int h, $"), {"f__FiP12Outer<4,5,c>": 0}),
+    (_LISTS + _of_two("int (*h)(int), $"), {"f__FPFi_iP12Outer<4,5,c>": 0}),
+    # Behind a `template` stands one, whatever else has its name.
+    *((_LISTS + _of_two("$", more=more), {"f__FP13More<4,4,5,c>": 1})
+      for more in ("G::template S", "g.template B", "p->template B")),
+    (f"{_IN_M}{_of_two('$', '::h', '::template h')} }}", {
+        "?f@M@@YAHPAU?$More@$03$03$04D@@@Z": 1, "f__1MFP13More<4,4,5,c>": 1,
+    }),
+    # What a scope is that is no mere name is not told, nor is it left out.
+    *((f"{_OF_VALUES}int f({_COMPARED.format(one)}* a) {{1;}} int f(char* a) {{2;}}", {_F_COMPARED[1]: 1})
+      for one in ("decltype(v)::h", "__typeof__(v)::h", "Var<int>::h")),
+)  # fmt: skip
+# Heads of templates, whose own parameters hide what is around: of the list in them nothing is told.
+LISTED = (
+    f"template<int h> int f({_BRACKETS.format('h')}* a)", f"template<class T, T h> int f({_BRACKETS.format('h')}* a)",
+    f"template<int h> int R<{_BRACKETS.format('h')} >::f(int a)",
+    f"template<int h> struct R<{_BRACKETS.format('h')} > {{",
+)  # fmt: skip
 # Long heads. The second is said many times, with a number for its `#` and the third between, and so is what
 # stands between two `@` of the last.
 LONG = (
@@ -228,5 +323,7 @@ LONG = (
     ("int ", "a# = b < c", ", ", ";"), ("typedef ", "X<", "", "int@ >@ T;"),
     ("int f(", "int (**cb#)(Outer<sizeof h<8 >> b, K < 2>(0)>* a)", ", ", ");"),
     ("int f(Outer<", "sizeof h<8 >> b, Var<int>::K < 2>(0)", ", ", ">* a);"),
+    ("int f(", "int h#, int (*c#)(int i#, Outer<sizeof h#<8 >> b, K < 2>(0)>* a)", ", ", ");"),
+    ("int f(Outer<", "sizeof A::template B<8 >> b, Var<int>::K < 2>(0)", ", ", ">* a);"),
     ("int f(int a = ", "g<", "", "1@ >@(3));"), ("int f(int a = ", "(", "", "1 < 2@)@);"),
 )  # fmt: skip
