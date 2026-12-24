@@ -11,7 +11,8 @@ from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
 from core.c_phases import code_readings, shifted
-from core.definition_scan import _read, _scope_of, HEADER, OWN
+from core.definition_scan import _scope_of, HEADER, OWN
+from core.head_tokens import _read_clear
 
 _SHIFTED = re.compile("[\ue000-\ue0ff]+")
 _VALUES = re.compile(r"=\s*(\{)")
@@ -86,7 +87,7 @@ def bodies(code: str, *, has_statements: bool = False) -> Iterator[tuple[Body, i
             del scopes[-1:]
         elif stop[0] == "{":
             head = code[start : stop.start()]
-            tokens, is_template = _read(blanked(head))
+            tokens, is_template = _read_clear(blanked(head))
             if _scope_of(tokens, is_template):
                 scopes.append(words(head))
             else:

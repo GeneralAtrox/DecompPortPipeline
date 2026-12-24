@@ -85,7 +85,8 @@ class Declarations:
     `opened` what `using namespace` says in each scope and reading, with its first place. `templates` are
     the classes that take arguments, and `varied` the names of those that are something else for some of
     them. `takes` is what the templates of a name take in each scope, and `elaborated` each `struct V`
-    that may declare a class, with its first place. `values` are the names that are no types."""
+    that may declare a class, with its first place. `values` are the names that are no types, and `heads`
+    where the text defines the function with a head in a scope, or None if it does so more than once."""
 
     def __init__(self, codes: Iterable[str]) -> None:
         self.named, self.values, self.bases = Table(), Table(), Table()
@@ -97,6 +98,7 @@ class Declarations:
         self.varied: set[str | None] = set()
         self.opened: defaultdict[Path, dict[tuple[int, tuple[str, ...]], Place]] = defaultdict(dict)
         self.late: set[str] = set()
+        self.heads: dict[tuple[str, Path], Place | None] = {}
         for index, code in enumerate(sorted(codes)):
             self._walk(index, code)
 
@@ -175,6 +177,8 @@ class Declarations:
                 self._add_values(enumerators(inside), scope, place)
                 self._tag(tagged_values(inside), scope, place)
             return True
+        key = "".join(head.split()), scope
+        self.heads[key] = None if key in self.heads else start
         has_values = any(tokens[at] == "=" for at in _outside(tokens))
         if has_values:
             self._tag(tagged_values(inside), scope, place, doubt=INNER if "::" in tokens else 0)
@@ -184,7 +188,11 @@ class Declarations:
     def _declare(self, tokens: Tokens, head: str, scope: Path, start: Place, place: Place,
                  is_behind: bool, is_template: bool) -> None:  # fmt: skip
         """The functions and variables of a statement, and the classes that it names by a `struct V`. What
-        `int C::f(struct V* a)` takes may be a class of `C`."""
+        `int C::f(struct V* a)` takes may be a class of `C`. If it isn't told where the list behind a
+        `template` ends, each name may be that of anything."""
+        if tokens[:1] == ["template"]:
+            for name in filter(_is_name, tokens):
+                self._add(name, Declared("open", scope, place))
         is_friend = "friend" in tokens
         self._tag(tagged(tokens), scope, start, is_friend, INNER if "::" in tokens else 0)
         found = dict.fromkeys(loose_names(tokens), False) if _is_unclear(tokens) else {}

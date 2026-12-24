@@ -159,15 +159,57 @@ def value_names(tokens: Tokens, is_behind: bool) -> Iterator[tuple[str, bool]]:
     come, as no `<` is read as a bracket: in `int a = b < c, d = e > f` it is none. With each comes
     whether it surely is one, which the `K` in `V(K);` and `WORD K f();` is not."""
     tokens = ["int", *tokens] if is_behind else tokens
-    rest, depth, start = tokens[base_end(tokens) :], 0, 0
-    for at, token in enumerate([*rest, ","]):
+    names, places = [], []
+    for one in (parts := _parted(tokens[base_end(tokens) :])):
+        names.append(own_name(one, True))
+        places.append(one.index(names[-1]) + 1 if names[-1] else 0)
+    is_set = [bool(at) and one[at : at + 1] == ["="] for one, at in zip(parts, places)]
+    for one, name, at, is_apart in zip(parts, names, places, _apart(parts, is_set)):
+        if name:
+            is_clear = is_apart and "(" not in one[:at]
+            yield name, is_clear and one[at : at + 1] in ([], ["("], ["["], ["="], [":"])
+
+
+def _parted(tokens: Tokens) -> list[Tokens]:
+    """What stands between the commas that are in no parentheses. One in the arguments of a template, as in
+    `X<1, K>::V`, parts these as well, as in `a < b, c > d` it is none of such a list."""
+    parts, depth = [[]], 0
+    for token in tokens:
         depth += (token in ("(", "[")) - (token in (")", "]"))
         if token == "," and not depth:
-            one, start = rest[start:at], at + 1
-            if name := own_name(one, True):
-                place = one.index(name)
-                is_clear = "<" not in rest[:at] and "(" not in one[:place]
-                yield name, is_clear and one[place + 1 : place + 2] in ([], ["("], ["["], ["="], [":"])
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    return parts
+
+
+def _outer_signs(tokens: Tokens) -> set[str]:
+    """What stands in no parentheses."""
+    found, depth = set(), 0
+    for token in tokens:
+        depth += (token in ("(", "[")) - (token in (")", "]"))
+        if not depth:
+            found.add(token)
+    return found
+
+
+def _apart(parts: list[Tokens], is_set: list[bool]) -> list[bool]:
+    """Whether the comma ahead of each part surely is one of the whole list. It is if a name `is_set` to
+    something there, as no argument of a template is. Else it may stand behind a `<` that a part has since
+    the last such name, if a `>` comes ahead of the next one."""
+    found, is_open, doubtful = [True] * len(parts), False, []
+    for at, part in enumerate(parts):
+        if is_set[at]:
+            is_open, doubtful = False, []
+        elif is_open:
+            doubtful.append(at)
+        signs = _outer_signs(part)
+        if not signs.isdisjoint((">", ">>")):
+            for one in doubtful:
+                found[one] = False
+            doubtful = []
+        is_open |= "<" in signs
+    return found
 
 
 def loose_names(tokens: Tokens) -> Iterator[str]:
@@ -177,13 +219,13 @@ def loose_names(tokens: Tokens) -> Iterator[str]:
 
 
 def enumerators(body: str) -> Iterator[tuple[str, bool]]:
-    """What stands behind the `{` and each `,` of an enumeration, and whether that `,` surely is none in
-    a value."""
-    tokens, is_clear = [",", *_TOKEN.findall(body)], True
-    for before, name in zip(tokens, tokens[1:]):
-        is_clear = is_clear and before not in ("(", "<")
-        if before == "," and _is_name(name):
-            yield name, is_clear
+    """What stands behind the `{` and each `,` of an enumeration that is in no parentheses, and whether that
+    `,` surely is none in a value."""
+    parts = _parted(_TOKEN.findall(body))
+    is_set = [one[1:2] == ["="] for one in parts]
+    for one, is_apart in zip(parts, _apart(parts, is_set)):
+        if one and _is_name(one[0]):
+            yield one[0], is_apart and (len(one) == 1 or one[1] == "=")
 
 
 def tagged(tokens: Tokens) -> Iterator[str]:

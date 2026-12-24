@@ -246,7 +246,7 @@ class Target:
         is_instance = not is_template and any(True for _ in _behind_templates(head))
         for name in self._last_names():
             if written := self.text.types.signature(
-                blanked(body.scopes), tokens, name, is_instance, result
+                blanked(body.scopes), tokens, name, is_instance, result, head
             ):
                 return written
         return None

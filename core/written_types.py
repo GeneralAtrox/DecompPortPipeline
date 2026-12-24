@@ -18,6 +18,7 @@ from core.head_tokens import (
 from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
 from core.written_heads import BASIC, CV, KEEPS, SKIPPED, basic, keeps, number, split
 from core.written_names import VALUE, Lookup, Names, size
+from core.written_scopes import Place
 
 # A name ahead of a `::`, the arguments of its template, and whether it is known to be this one.
 Owner = tuple[str | None, tuple | None, bool]
@@ -207,10 +208,27 @@ class Types(Lookup):
         return (*(() if ahead == ["void"] else ahead), *found)
 
     def signature(self, scopes: str, tokens: Tokens, name: str, is_instance: bool,
-                  result: Tokens | None) -> Signature | None:  # fmt: skip
-        """That of the function `name` with this head, or None if it is not found there. `scopes`
-        are the heads around it, and `result` is what a conversion gives. A friend is of no class."""
+                  result: Tokens | None, head: str = "") -> Signature | None:  # fmt: skip
+        """That of the function `name` with this `head`, whose tokens are given, or None if it is not
+        found there. `scopes` are the heads around it, and `result` is what a conversion gives. A friend
+        is of no class."""
         around = self.scopes(scopes)
+        with self._at(()):
+            self.head = self._head_place(head, tuple(one[0] for one in around))
+            try:
+                return self._signature(around, tokens, name, is_instance, result)
+            finally:
+                self.head = None
+
+    def _head_place(self, head: str, path: tuple[str | None, ...]) -> Place | None:
+        """Where the function with a head stands in the text. Of a template it is none, as compilers differ
+        in from where they look up what is in it."""
+        if any(path[:end] in self.templates for end in range(1, len(path) + 1)):
+            return None
+        return self.heads.get(("".join(head.split()), path))
+
+    def _signature(self, around: tuple[Owner, ...], tokens: Tokens, name: str, is_instance: bool,
+                   result: Tokens | None) -> Signature | None:  # fmt: skip
         scope = around[-1][0] if around else None
         ahead = tuple(one[:2] for one in around if not (one[2] and "friend" in tokens))
         with self._at(ahead):
@@ -228,6 +246,8 @@ class Types(Lookup):
                 owners = self.owners(ahead, names[:-1], is_global)
                 inside = next(iter(owners)) if len(owners) == 1 else _ANY
                 inside = tuple(one[:2] for one in inside) if all(one[2] for one in inside) else None
+                if len(names) == 1 and inside is not None:  # what a friend takes is looked up in its class
+                    inside = tuple(one[:2] for one in around)
                 with self._at(inside):
                     return Signature(
                         names, None if taken is None else self.parameters(taken),

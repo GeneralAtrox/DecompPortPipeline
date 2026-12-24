@@ -20,6 +20,7 @@ from typing import NamedTuple
 
 from core.c_phases import _BLANK, _SHARP, code_readings, shifted
 from core.definition_scan import _DIRECTIVE, _functions, _is_body, _read, _variables, HEADER, OWN
+from core.head_tokens import _read_clear
 from core.overloads import Target, is_same
 from core.symbol_scopes import Path, symbol_names
 from core.unit_text import Body, blanked, bodies, readable, words
@@ -193,7 +194,7 @@ def _declared(parts: Parts, has_headers: bool) -> tuple[frozenset[Path], frozens
             if scopes is None:  # what is in a class is no `static` of the file
                 continue
             head, brace, _ = blanked(body.text).partition("{")
-            tokens, _ = _read(head.rstrip(";"))
+            tokens, _ = _read_clear(head.rstrip(";"))
             if "typedef" in tokens or "extern" in tokens:
                 continue
             is_function = bool(brace) and _is_body(head, 0)

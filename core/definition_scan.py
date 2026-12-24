@@ -18,8 +18,8 @@ from typing import NamedTuple
 from core.c_phases import _BLANK
 from core.head_tokens import (
     _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN,
-    _behind_templates, _class_name, _close, _cut, _is_instance_head, _is_name, _is_nameless, _is_unclear, _open,
-    _outside, _read, _read_clear, _scope_sign,
+    _behind_templates, _class_name, _close, _cut, _has_shifts, _is_instance_head, _is_name, _is_nameless, _is_unclear, _open,
+    _outside, _read, _read_clear, _scope_sign, _template_end,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -241,12 +241,18 @@ def _is_type(head: Tokens, tags: frozenset[str]) -> bool:
 def _behind_type(head: str) -> str | None:
     """With what a head goes on behind the `}` if its `{` opens a type: what it says ahead of that, and
     `int` for the type. None if it opens no type."""
-    if not _is_type(_cut(_read(head)[0], ":"), _TAGS):
+    if not _is_type(_cut(_read_clear(head)[0], ":"), _TAGS):
         return None
-    signs = list(_TOKEN.finditer(head.replace(">>", "> >")))
+    head = head if _has_shifts(head) else head.replace(">>", "> >")
+    signs = list(_TOKEN.finditer(head))
     tokens = [sign[0] for sign in signs]
-    first = next((at for at in _outside(tokens) if tokens[at] in _TAGS), None)
-    return "" if first is None else f"{head.replace('>>', '> >')[: signs[first].start()]} int "
+    lists = [  # a `class` in one of these is a parameter
+        range(at, _template_end(tokens, at + 1) or at)
+        for at, pair in enumerate(zip(tokens, tokens[1:])) if pair == ("template", "<")
+    ]  # fmt: skip
+    tags = (at for at in _outside(tokens) if tokens[at] in _TAGS)
+    first = next((at for at in tags if not any(at in one for one in lists)), None)
+    return "" if first is None else f"{head[: signs[first].start()]} int "
 
 
 def _scope_of(tokens: Tokens, is_template: bool) -> _Scope | None:
@@ -268,11 +274,9 @@ def _is_body(head: str, depth: int) -> bool:
     variable, a class, or something in parentheses that are still open."""
     if depth:
         return False
-    for tokens, is_template in (_read(head, has_shifts) for has_shifts in (False, True)):
-        scope = _scope_of(tokens, is_template)
-        if scope and scope.is_class or any(tokens[at] == "=" for at in _outside(tokens)):
-            return False
-    return True
+    tokens, is_template = _read_clear(head)
+    scope = _scope_of(tokens, is_template)
+    return not (scope and scope.is_class) and all(tokens[at] != "=" for at in _outside(tokens))
 
 
 def _is_local(scopes: list[_Scope], tokens: Tokens, path: Path, full: Path, is_template: bool,
@@ -318,7 +322,8 @@ def definitions(code: str) -> Iterator[Definition]:
     def found(paths: Iterable[Path], place: tuple[int, int], tokens: Tokens, is_template: bool,
               is_variable: bool, is_special: bool = False) -> Iterator[Definition]:  # fmt: skip
         names = around("friend" in tokens)
-        is_template |= any(scope.is_template for _, scope, _ in scopes)
+        if "friend" not in tokens:  # that is no member, but one function, whatever its class is
+            is_template |= any(scope.is_template for _, scope, _ in scopes)
         for path in dict.fromkeys(paths):
             full = (*names, *path)
             if len(path) > 1 and full[:-1] not in opened:  # a typedef, or what `using` leaves out
@@ -352,7 +357,7 @@ def definitions(code: str) -> Iterator[Definition]:
                 if all(_is_unclear(_read(head, has_shifts)[0]) for has_shifts in (False, True)):
                     yield Definition((), origins.is_own(*place), False, is_unclear=True)
             if is_variable:
-                tokens, is_template = _read(head)
+                tokens, is_template = _read_clear(head)
                 is_any = any(map(_ANY_COPY.fullmatch, re.findall(r"\w+", head)))
                 paths = (p for p in _variables(tokens) if is_any or is_template and len(p) > 1)
                 yield from found(paths, place, tokens, is_template, True)
@@ -361,14 +366,14 @@ def definitions(code: str) -> Iterator[Definition]:
                 is_c = any(scope.is_c for _, scope, _ in scopes)
                 seen_outside.update(_seen_names(head, is_hidden, is_c))
             if mark == "{":
-                tokens, is_template = _read(head)
-                scope, names = _scope_of(*_read_clear(head)), []
+                tokens, is_template = _read_clear(head)
+                scope, names = _scope_of(tokens, is_template), []
                 if not tokens and since_brace < place[0] and not is_inner:  # `int f(a) int a; {`
                     place, parts = (since_brace, at + 1), code[since_brace:at].split(";")
-                    names = [path for one in parts for path in _functions(_read(one)[0])]
+                    names = [path for one in parts for path in _functions(_read_clear(one)[0])]
                     yield from found(names, place, [], False, False)
                 elif scope is None and tokens and tokens[0] not in _CONTROL and tokens[-1] != "=":
-                    names = [*_functions(tokens), *_functions(_read(head, True)[0])]
+                    names = [p for has_shifts in (False, True) for p in _functions(_read(head, has_shifts)[0])]
                     is_special = not is_template and any(True for _ in _behind_templates(head))
                     yield from found(names, place, tokens, is_template, False, is_special)
                 is_named = names or is_inner or depth or tokens[-1:] == ["="]

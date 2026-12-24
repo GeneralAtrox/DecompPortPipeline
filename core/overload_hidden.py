@@ -70,6 +70,58 @@ def _of_kinds(sibling: str, target: str, header: str, *symbols: str) -> Unit:
     return Unit(f"{sibling}\n", f"{target}\n", symbols, f"{_OPEN}{header}\n")
 
 
+def _of_parameter(parameters: str, *symbols: str) -> Unit:
+    """One that takes what a parameter `T` of a template stands for, beside a `T` further out."""
+    own = "int V::f(X<1, int>::P* a) { return f(1.5f) + q(*a)$; }\n"
+    header = (
+        f"{_OPEN}enum {{ K = 1, J = 1 }};\ntypedef float T;\ntemplate<{parameters}> struct X {{ typedef T P; }};\n"
+        "struct V { int n; inline int f(float x); int f(X<1, int>::P* a); };\n"
+    )
+    return Unit(_SIBLING.format("V::"), own, symbols or ("?f@V@@QAEHPAH@Z", "f__1VFPi"), header)
+
+
+def _of_name(written: str) -> Unit:
+    """One of `M` that takes a `T` which is said to be an `int` there, beside a `T` further out."""
+    return Unit(
+        _SIBLING.format("M::"), "int M::f(T* a) { return f(1.5f) + q(*a)$; }\n", ("?f@M@@YAHPAH@Z", "f__1MFPi"),
+        f"{_OPEN}enum {{ K = 1, J = 1 }};\ntypedef float T;\ntemplate<int N> struct X {{ typedef int P; }};\n"
+        f"namespace M {{ typedef {written}::P T; inline int f(float x); int f(T* a); }}\n",
+    )  # fmt: skip
+
+
+def _of_member_pointer(default: str, compared: str, msvc: str = "?f@M@@YAHPAH@Z") -> Unit:
+    """One of `M` that takes the `P` of the `X` there. The list of that has a default behind a number that is
+    compared, with a list of its own in it."""
+    own = "int M::f(X<1>::P* a) { return f(1.5f) + q(*a)$; }\n"
+    header = (
+        f"{_OPEN}enum {{ K = 1 }};\nstruct S {{ int x; }};\nnamespace N {{ struct S {{ int x; }}; }}\n"
+        "template<class U> struct Box { int n; };\n"
+        "template<int A, class U = int, class W = int> struct X { struct P { int n; }; };\n"
+        f"namespace M {{ template<int A = {compared}, class U = {default}, class W = int> struct X"
+        " { typedef int P; }; inline int f(float x); int f(X<1>::P* a); }\n"
+    )
+    return Unit(_SIBLING.format("M::"), own, (msvc, "f__1MFPi"), header)
+
+
+def _of_friend(head: str, instance: str, msvc: str = "?f@@YAHH@Z") -> Unit:
+    """A friend that a template defines, which is no template itself."""
+    own = (
+        f"{head} struct Holder {{ int n; friend int f(int a) {{ return f(1.5f) + q(a)$; }} }};\n"
+        f"Holder<{instance}> g_h;\ntypedef int (*Pf)(int);\nPf g() {{ return &f; }}\n"
+    )
+    header = f"{_OPEN}enum {{ K = 1 }};\ninline int f(float x);\nint f(int a);\n"
+    return Unit(_SIBLING.format("").replace("inline ", ""), own, (msvc, "f__Fi"), header)
+
+
+def _of_value(declared: str) -> Unit:
+    """An instance for the class `K`, beside one for the number `K` that hides it in `M`."""
+    return _of_kinds(
+        "namespace M { template<> int h<K>(int x) { return x$; } }",
+        "namespace M { template<> int h< ::K >(Id<int>::Q a) { return h<4>(a) + q(a)$; } }",
+        f"struct K {{ int n; }};\nnamespace M {{ {declared} {_H} }}", "", "h<1K>__1MFi",
+    )  # fmt: skip
+
+
 _X = "template<int N> struct X { struct P { int n; }; };"
 _M_F = "inline int f(float x); int f(V* a);"
 _C_F = f"int n; {_M_F}"
@@ -221,6 +273,33 @@ HIDDEN = {
         "int M::f(Other::Box<Id< ::K* >::Q>* a) { Box<4> b; b.n = 1; return f(&b) + q(a->n)$; }\n",
         ("?f@M@@YAHPAU?$Box@PAUK@@@Other@@@Z", "f__1MFPQ25Other8Box<P1K>"), f"{_OPEN}{_BOTH_BOXES}\n",
     ),
+    # Where both signs of a `>>` could close something, but the head can be read with a shift.
+    "a parameter behind a default `1 < 8 >> 1 && 1 < 2`": _of_parameter("int B = 1 < 8 >> 1 && 1 < 2, class T = char"),
+    "a parameter behind a default `K < 8 >> J && K < 2`": _of_parameter(
+        "int B = K < 8 >> J && K < 2, class T = char", "", "f__1VFPi"
+    ),
+    "a member of a typedef for an instance for `1 < 8 >> K && K < 2`": _of_name("X<1 < 8 >> K && K < 2>"),
+    "a member of a typedef for an instance for `K < 8 >> J || J < 2`": _of_name("X<K < 8 >> J || J < 2>"),
+    # A list in the list behind a `template`, whose `>` has a name behind it, as the last one has.
+    "a member of a template with a pointer to a member for a default": _of_member_pointer("Box<int> S::*", "1 < 2"),
+    "a member of a template with a pointer to a `const` member for a default": _of_member_pointer(
+        "Box<int> const S::*", "K < 2", ""
+    ),
+    "a member of a template with a pointer to a member of a scope for a default": _of_member_pointer(
+        "Box<int> N::S::*", "1 < 2"
+    ),
+    # What a class defines whose head has to be read right, or which is a template.
+    "a friend in a template with a default `8 >> 1`": _of_friend("template<int A = 8 >> 1, class T = int>", "4, int"),
+    "a friend in a template with a default `K < 2`": _of_friend("template<int A = K < 2, class T = int>", "4, int", ""),
+    "a friend in a template": _of_friend("template<class T>", "int"),
+    # A number that hides a class from ahead of the function, whatever stands ahead of it in its list.
+    "an instance for a class beside one for an enumerator": _of_value("enum { K = 4 };"),
+    "an instance for a class beside one for an enumerator behind `(1 << 0)`": _of_value("enum { F = (1 << 0), K = 4 };"),
+    "an instance for a class beside one for an enumerator behind `1 < 2`": _of_value("enum { F = 1 < 2, K = 4 };"),
+    "an instance for a class beside one for an enumerator without a value": _of_value("enum { F = 3 < 2, J = 3, K };"),
+    "an instance for a class beside one for a constant": _of_value("const int K = 4;"),
+    "an instance for a class beside one for a constant behind `(1 < 2)`": _of_value("const int A = (1 < 2), K = 4;"),
+    "an instance for a class beside one for a constant behind `1 < 2`": _of_value("const int A = 1 < 2, K = 4;"),
     # The class that a `struct V` declares in the namespace around, where none is seen.
     "one of a class that a parameter declares": _of_tag(f"int g(struct V* a); {_M_F}"),
     "one of a class that a parameter declares, where the name is a type": _of_tag(

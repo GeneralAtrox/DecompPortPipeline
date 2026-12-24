@@ -39,7 +39,9 @@ def _path(names: Names) -> Path:
 class Lookup(Declarations):
     """A name is looked up from `scope`, where it stands, outwards. Of what stands at no known
     `place`, such as the head of a function, it is not known what was declared ahead of it, so there
-    each scope around may be meant. `Types` reads the types that this asks for."""
+    each scope around may be meant. But if the text says where the function stands, that is `head`, and
+    a value that is declared ahead of it hides what is further out. `Types` reads the types that this
+    asks for."""
 
     def __init__(self, codes: Iterable[str]) -> None:
         """`codes` are the readings of the text, without comments, its literals empty."""
@@ -49,6 +51,7 @@ class Lookup(Declarations):
         self.lock, self.depth, self.instances = threading.RLock(), 0, 0
         self.scope: Names | None = ()  # None if it can't be told
         self.place: Place | None = None
+        self.head: Place | None = None
         self._declare_tagged()
 
     def _base(self, tokens: Tokens) -> tuple[Type, int]:
@@ -204,9 +207,16 @@ class Lookup(Declarations):
         for end in range(len(self.scope), -1, -1) if self.scope is not None else ():
             here, is_own = self._members(self.scope[:end], name, has_values=has_values)
             found |= here
-            if is_own and self.place is not None:
+            if is_own and (self.place is not None or here == {VALUE} and self._is_hiding(name, self.scope[:end])):
                 break
         return found
+
+    def _is_hiding(self, name: str, scope: Names) -> bool:
+        """Whether a name surely is that of a value in a scope from ahead of the function that is read."""
+        found = self.values.of(name, _path(scope))
+        return self.head is not None and any(
+            one.kind == "value" and one.place[0] == self.head[0] and one.place < self.head for one in found
+        )
 
     def _tagged(self, found: set[Type], name: str) -> set[Type]:
         """What of that a `struct V` may mean, which is no `typedef`."""

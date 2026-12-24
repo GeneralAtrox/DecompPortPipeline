@@ -14,9 +14,10 @@ from itertools import product
 from pathlib import Path
 
 from core.definition_scan import definitions
+from core.head_tokens import _read_clear, _template_lists
 from core.overload_cases import KNOWN, UNITS
 from core.overload_hidden import HIDDEN
-from core.overload_picks import NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
+from core.overload_picks import HEADS, NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
 from core.overloads import Target
 from core.symbol_scopes import symbol_names
 from core.symbol_types import symbol_signature
@@ -62,6 +63,10 @@ def _picked(own: str, symbol: str) -> int:
     return int(chosen.text.rpartition("{")[2].strip(";} ")) if chosen else 0
 
 
+def _head(text: str) -> str:
+    return " ".join(next(_template_lists(text, False), None) or _read_clear(text)[0])
+
+
 def _tagged(text: str) -> set[str]:
     named = Types([text]).named
     return {name for name in named.scopes if any(one.kind == "class" for one in named.all(name))}
@@ -102,6 +107,7 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
         for own, wanted in PICKS for symbol, number in wanted.items()
     }  # fmt: skip
     controls |= {f"what `{text}` tags": _tagged(text) == wanted for text, wanted in TAGGED.items()}
+    controls |= {f"how `{head}` is read": _head(head) == wanted for head, wanted in HEADS.items()}
     faults |= {f"a header that says `{text}` many times is read slowly": _is_slow(text) for text in REPEATED}
     for head, wanted in NAMELESS.items():
         is_unclear = any(one.is_unclear for one in definitions(f"{head} {{ int n; }} g;"))
