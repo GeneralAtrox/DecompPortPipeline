@@ -1,6 +1,6 @@
 """What a name in a text of C++ stands for, looked up in what `written_scopes` found declared. The
 members of `X<int>` are those of the template `X` with `int` for its parameter, unless the text has
-another `X` for some arguments: what is different there is not told, so such members stay open.
+another `X` for some arguments: unless these surely are others, such members stay open.
 """
 from __future__ import annotations
 
@@ -9,10 +9,11 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 
 from core.head_tokens import Tokens
+from core.open_types import Specials
 from core.symbol_scopes import Path
 from core.symbol_types import Type
 from core.written_numbers import number
-from core.written_scopes import ELSEWHERE, INNER, Declarations, Declared, Place
+from core.written_scopes import ELSEWHERE, INNER, Declarations, Declared, Place, Varied
 
 Names = tuple[tuple[str | None, tuple | None], ...]
 VALUE = "N", None  # what is surely a number, but it is not told which
@@ -54,19 +55,25 @@ class Lookup(Declarations):
     """A name is looked up from `scope`, where it stands, outwards. Of what stands at no known
     `place`, such as the head of a function, it is not known what was declared ahead of it, so there
     each scope around may be meant. But if the text says where the function stands, that is `head`, in
-    each reading that has it, and a value that is declared ahead of it hides what is further out. `Types` reads the types that this
-    asks for."""
+    each reading that has it, and a value that is declared ahead of it hides what is further out. `Types` reads
+    the types that this asks for.
+
+    The parameters of a `template` ahead of what is read are `own`, and hide all of their name, ahead of a
+    `::` too: what they stand for is not told. Those of a function, `taken`, are objects: none hides a type,
+    and what else they hide is not the same for each compiler."""
 
     def __init__(self, codes: Iterable[str]) -> None:
         """`codes` are the readings of the text, without comments, its literals empty."""
         super().__init__(codes)
         self.known: dict[tuple[Declared, Names, bool], Type] = {}
         self.reaches: dict[Path, frozenset[Path] | None] = {}
+        self.specials: dict[str, Specials] = {}
         self.lock, self.depth, self.instances = threading.RLock(), 0, 0
         self.scope: Names | None = ()  # None if it can't be told
         self.place: Place | None = None
         self.head: tuple[Place, ...] = ()
-        self.taken: set[str] = set()  # the parameters that stand ahead, which may hide what is around
+        self.taken: set[str] = set()
+        self.own: frozenset[str] = frozenset()
         self._declare_tagged()
 
     def _base(self, tokens: Tokens) -> tuple[Type, int]:
@@ -79,14 +86,14 @@ class Lookup(Declarations):
         raise NotImplementedError
 
     @contextmanager
-    def _at(self, scope: Names | None, place: Place | None = None, taken: Iterable[str] = ()) -> Iterator[None]:
+    def _at(self, scope: Names | None, place: Place | None = None, own: Iterable[str] = ()) -> Iterator[None]:
         with self.lock:
-            before = self.scope, self.place, self.taken
-            self.scope, self.place, self.taken = scope, place, {*taken}
+            before = self.scope, self.place, self.taken, self.own
+            self.scope, self.place, self.taken, self.own = scope, place, set(), frozenset(own)
             try:
                 yield
             finally:
-                self.scope, self.place, self.taken = before
+                self.scope, self.place, self.taken, self.own = before
 
     def _told(self, name: str, one: Declared, owner: Names, has_values: bool = False) -> Type:
         """What a declaration in the scope `owner` says of a name. One that leads to itself, or too
@@ -148,6 +155,7 @@ class Lookup(Declarations):
                 self._add(name, Declared(kind, space, place))
         self.known.clear()
         self.reaches.clear()
+        self.specials.clear()
         self.instances = 0
 
     def _spaces_told(self, owner: Names, space: tuple[str, ...], place: Place) -> set[Type]:
@@ -176,10 +184,7 @@ class Lookup(Declarations):
 
     def _says(self, name: str, path: Path, is_whole: bool, has_values: bool) -> list[Declared]:
         """What is declared of a name in one scope. See `Declared` for what counts only alone."""
-        found = [
-            one for one in self.named.of(name, path)
-            if self._is_before(one.place, is_whole) and not (is_whole and one.kind == "parameter")
-        ]  # fmt: skip
+        found = [one for one in self.named.of(name, path) if self._is_before(one.place, is_whole)]
         if has_values:
             found += (one for one in self.values.of(name, path) if self._is_before(one.place, is_whole))
         return [one for one in found if one.kind not in _WEAK] or found
@@ -190,10 +195,16 @@ class Lookup(Declarations):
         from, and no `using namespace` in it. `is_whole` says that this is a class that is asked for
         its member from outside: then the place does not matter, and it has no parameters. From
         inside, a class that depends on a parameter may be passed over, as compilers differ. With
-        `has_values` it need not be a type."""
+        `has_values` it need not be a type.
+
+        A parameter of the class itself is hidden by a member of what it is made from (C++98 14.6.1/7), but
+        if that depends on a parameter only MSVC 6.5 has it so. Behind the braces of the class the name is that
+        of what is around, as in `template<> int R<float>::f(P a)`, but not for MSVC 6.5: so it may be both."""
         path, found, unknown = _path(owner), set(), ("?", ((name, None),))
-        is_varied = any(one in self.varied and path[:at] not in self.spaces for at, one in enumerate(path, 1))
-        says = self._says(name, path, is_whole, has_values)
+        says, bases = self._says(name, path, is_whole, has_values), self.bases.of("", path)
+        is_varied = self._is_varied(owner, [one.place for one in (*says, *bases)])
+        if not is_varied and path[-1:] and path[-1] in self.varied and path not in self.spaces:
+            says, bases = ([one for one in some if self._is_in_main(one.place, path)] for some in (says, bases))
         for one in says:
             if is_varied or one.kind == "loose":  # what another instance says of it may be this one's
                 found.add(unknown)
@@ -209,16 +220,26 @@ class Lookup(Declarations):
             return {unknown}, True
         seen |= {path}
         inside = owner if is_whole else tuple((one, None) for one in path)
-        for base in self.bases.of("", path):
+        listed = [one for one in self.listed.of(name, path) if self.place is None or one.place[0] == self.place[0]]
+        listed = [] if is_whole else listed
+        for base in bases:
             if not self._is_before(base.place, is_whole):  # what stands in the head of the class itself
                 continue
             told = None if is_varied else self._told("", base, inside)
             if told is None or told[0] != "C" or not is_whole and _is_dependent(told[1]):
-                found.add(unknown)
+                own = self._told("", base, owner) if listed and not is_varied else None
+                if own is None or own[0] != "C" or self._members(own[1], name, True, has_values, seen)[0]:
+                    found.add(unknown)
             else:
                 found |= self._members(told[1], name, True, has_values, seen)[0]
         if found:
             return found, True
+        if listed:
+            mains = {} if is_varied else self.mains.get(path, {})
+            found = {
+                self._told(name, one, owner) if mains.get(one.place[0]) == one.place else unknown for one in listed
+            }  # fmt: skip
+            return found, any(self._is_inside(one.place) for one in listed)
         opened = self.opened.get(path, {})
         if opened and (reach := self._reach(path)) is not None:
             if all(reach.isdisjoint(table.scopes.get(name, ())) for table in (self.named, self.values)):
@@ -235,6 +256,8 @@ class Lookup(Declarations):
 
     def _lookup(self, name: str, has_values: bool = False) -> set[Type]:
         """What a name without its scopes may be."""
+        if name in self.own:
+            return {("?", ((name, None),))}
         found: set[Type] = set()
         for end in range(len(self.scope), -1, -1) if self.scope is not None else ():
             here, is_own = self._members(self.scope[:end], name, has_values=has_values)
@@ -242,6 +265,42 @@ class Lookup(Declarations):
             if is_own and (self.place is not None or _are_values(here) and self._is_hiding(name, self.scope[:end])):
                 break
         return found
+
+    def _is_inside(self, opened: Place) -> bool:
+        """Whether what is read stands in the braces that open at a place, or in the head of these."""
+        return self.place is not None and self._is_within(self.place, opened)
+
+    def _is_within(self, place: Place, opened: Place) -> bool:
+        return opened <= place < (opened[0], self.ends.get(opened, place[1] + 1))
+
+    def _is_in_main(self, place: Place, path: Path) -> bool:
+        return self._is_within(place, self.mains[path][place[0]])
+
+    def _is_varied(self, owner: Names, places: Iterable[Place] = ()) -> bool:
+        """Whether some class of a scope may be another than what its template is for most arguments. Of the last
+        it is none if its arguments surely are others than those that it is something else for, and if it can be
+        told what of all that these `places` say is said of it."""
+        path = _path(owner)
+        varied = [at for at, one in enumerate(path, 1) if one in self.varied and path[:at] not in self.spaces]
+        if not varied:
+            return False
+        (name, arguments), mains = owner[-1], self.mains.get(path, {})
+        is_told = varied == [len(path)] and all(one[0] in mains and one >= mains[one[0]] for one in places)
+        if arguments is None or not is_told:
+            return True
+        return not self._specials(name).are_others(arguments)
+
+    def _specials(self, name: str) -> Specials:
+        """The arguments for which the text has something else than the template of a name."""
+        if name not in self.specials:
+            self.specials[name] = Specials([None])  # what leads to itself is not told
+            self.specials[name] = Specials([self._given(name, one, at) for one, at in self.varied[name].items()])
+        return self.specials[name]
+
+    def _given(self, name: str, one: Varied, place: Place) -> tuple | None:
+        _, scope, given, own = one
+        with self._at(tuple((around, None) for around in scope), place, own):
+            return None if given is None else self._names([name, "<", *given, ">"], 0)[0][0][1]
 
     def _is_hiding(self, name: str, scope: Names) -> bool:
         """Whether a name surely is that of a value in a scope from ahead of the function that is read."""

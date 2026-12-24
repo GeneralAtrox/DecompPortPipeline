@@ -4,8 +4,8 @@ into its callers, and that it is `inline` may only be said by a declaration of i
 
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
 texts alone, with symbols that these compilers gave, and a long text may take no more steps to read
-than its length asks for. The cases are in `overload_cases`, `overload_hidden`, `overload_heads` and
-`overload_picks`.
+than its length asks for. The cases are in `overload_cases`, `overload_hidden`, `overload_heads`,
+`overload_picks` and `overload_templates`.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from core.overload_heads import (
 )  # fmt: skip
 from core.overload_hidden import HIDDEN
 from core.overload_picks import NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
+from core.overload_templates import AROUND, HIDING, OF_TEMPLATES, TEMPLATED
 from core.overloads import Target
 from core.symbol_scopes import symbol_names
 from core.symbol_types import symbol_signature
@@ -37,7 +38,7 @@ def _unit_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, 
     faults: Checks = {}
     controls: Checks = {}
     for (what, unit), (index, compiler), has_object in product(
-        (UNITS | HIDDEN | HEADED).items(), enumerate(compilers), (True, False)
+        (UNITS | HIDDEN | HEADED | TEMPLATED).items(), enumerate(compilers), (True, False)
     ):
         if not unit.symbols[index]:
             continue
@@ -77,15 +78,15 @@ def _tagged(text: str) -> set[str]:
     return {name for name in named.scopes if any(one.kind == "class" for one in named.all(name))}
 
 
-def _is_told(head: str) -> bool:
-    """Whether anything is told of the arguments of the `Outer` in a head."""
-    types = Types([_LISTS])
+def _said(text: str, head: str) -> str:
+    """The types and scopes that a text gives to a head."""
+    types = Types([text])
     if head.endswith("{"):
         found = types.scopes(head)
     else:
         written = types.signature("", _read(head)[0], "f", False, None, head)
         found = *written.parameters, *written.owners
-    return "('Outer', (None,))" not in str(found)
+    return str(found)
 
 
 def _signature_steps(count: int) -> int:
@@ -161,7 +162,18 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
         (faults if wanted else controls)[f"`{head}` is read as that of a function"] = not _is_unclear(head, True)
     faults |= {f"a long `{long[0]}{long[1]}` is read slowly": _is_long_slow(*long) for long in LONG}
     faults |= {f"a header that says `{text}` many times is read slowly": _is_slow(text) for text in REPEATED}
-    faults |= {f"something is told of the list in `{head}`": _is_told(head) for head in LISTED}
+    faults |= {
+        f"something is told of the list in `{head}`": "('Outer', (None,))" not in _said(_LISTS, head)
+        for head in LISTED
+    }  # fmt: skip
+    controls |= {
+        f"which functions the symbols mean in `{own}`": wanted == {symbol: _picked(own, symbol) for symbol in wanted}
+        for own, wanted in OF_TEMPLATES
+    }  # fmt: skip
+    controls |= {
+        f"what `{head}` hides, and `{other}` does not": hidden not in _said(AROUND, head)
+        and told in _said(AROUND, other) for head, hidden, other, told in HIDING
+    }  # fmt: skip
     faults["what a function takes is read slowly"] = _signature_steps(320) > 10 * _signature_steps(40)
     for head, wanted in NAMELESS.items():
         is_unclear = any(one.is_unclear for one in definitions(f"{head} {{ int n; }} g;"))

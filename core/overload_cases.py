@@ -6,6 +6,11 @@ from __future__ import annotations
 from typing import NamedTuple
 
 KNOWN = "extern int q(int);\n"
+# Whether `Id<float>` is what the second line says can't be told, as the size is not.
+OPEN = (
+    "template<class T> struct Id { typedef T Q; };\ntemplate<int N> struct Size { typedef char P; };\n"
+    "template<> struct Size<1> { typedef char P; };\ntemplate<> struct Id<Size<sizeof(char)>::P> { typedef int Q; };\n"
+)
 _FREE, _MEMBER = ("?f@@YAHH@Z", "f__Fi"), ("?f@V@@QAEHH@Z", "f__1VFi")  # of MSVC and CodeWarrior
 _CONST = ("?f@V@@QBEHH@Z", "f__1VCFi")
 

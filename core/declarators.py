@@ -14,6 +14,8 @@ from core.symbol_scopes import Path
 
 _DECLARATOR = _SPECIFIERS | {"*", "&"}
 _AHEAD_OF_OWN = _DECLARATOR | _TYPE_OF | {"("}
+# That of a function up to its name, what it takes, or None if this is in doubt, and what is behind.
+Head = tuple[Tokens, Tokens | None, Tokens]
 
 
 def _to_member(tokens: Tokens, at: int) -> int | None:
@@ -85,6 +87,30 @@ def _is_alone(tokens: Tokens, found: tuple[Path, int]) -> bool:
     """Whether nothing before a name could be the type of it. It may then be the type itself, as
     `Foo` in `struct Foo (X<int>::v)`."""
     return all(token in _SPECIFIERS | _CLASS | {"enum"} for token in tokens[: found[1]])
+
+
+def _called(behind: Tokens) -> tuple[Tokens, Tokens] | None:
+    """What a function takes, and what is behind that, if its parameters stand here."""
+    end = _close(behind, 0) if behind[:1] == ["("] else None
+    return None if end is None else (behind[1:end], behind[end + 1 :])
+
+
+def _inner_heads(tokens: Tokens, outer: tuple[Tokens, Tokens] | None) -> Iterator[Head]:
+    """The function that the inside of a declarator's parentheses names. `outer` is what `_called`
+    tells of the place behind them: `(V::f)(int a)` has its parameters there, `(*f(int a))(int)` not."""
+    at = next((at for at in _outside(tokens) if tokens[at] == "("), len(tokens))
+    ahead, end = tokens[:at], _close(tokens, at) if at < len(tokens) else None
+    found = _last_name(ahead)
+    if not _is_ahead_of_name(ahead[: found[1]] if found else ahead):  # these are parameters
+        return
+    if any(ahead[one] in ("*", "&") for one in _outside(ahead)):  # what is behind is what this gives
+        outer = None
+    if found and end is not None:
+        yield ahead, tokens[at + 1 : end], tokens[end + 1 :]
+    elif found and outer:
+        yield ahead, *outer
+    elif end is not None:
+        yield from _inner_heads(tokens[at + 1 : end], _called(tokens[end + 1 :]) or outer)
 
 
 def _is_instance(tokens: Tokens, path: Path) -> bool:

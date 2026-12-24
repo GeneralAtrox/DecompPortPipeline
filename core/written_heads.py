@@ -8,10 +8,10 @@ import re
 from collections.abc import Iterator
 from typing import NamedTuple
 
-from core.declarators import _to_member
+from core.declarators import _parameter_name, _to_member
 from core.head_tokens import (
-    _SPECIFIERS, _TAGS, _TOKEN, _TYPE_OF, _WITH_GROUP, Tokens, _close, _cut, _is_instance_head, _is_name,
-    _is_unclear, _outside, _template_lists, _tokens,
+    _SPECIFIERS, _TAGS, _TOKEN, _TYPE_OF, _WITH_GROUP, Angles, Tokens, _close, _cut, _is_instance_head,
+    _is_name, _is_unclear, _outside, _template_lists, _tokens, doubtful,
 )  # fmt: skip
 
 BASIC = frozenset(
@@ -84,16 +84,21 @@ def base_end(tokens: Tokens) -> int:
     return at
 
 
-def own_name(tokens: Tokens, is_near: bool = False) -> str | None:
-    """The name that a declarator gives, which `Box<char>` is not in `(Box<char>::*PM)(int)`. If it
-    `is_near`, it is one of the scope around: `V::f` and `~V` are none."""
+def own_name(tokens: Tokens) -> str | None:
+    """The name that a declarator gives, which `Box<char>` is not in `(Box<char>::*PM)(int)`."""
+    at = own_place(tokens)
+    return None if at is None else tokens[at]
+
+
+def own_place(tokens: Tokens, is_near: bool = False) -> int | None:
+    """Where that name stands. If it `is_near`, it is one of the scope around: `V::f` and `~V` are none."""
     at = 0
     while at < len(tokens):
         if (member := _to_member(tokens, at)) is not None:
             at = member
         elif _is_name(tokens[at]) and tokens[at + 1 : at + 2] != ["::"]:
             is_far = tokens[max(at - 1, 0)] in ("::", "~") or tokens[at + 1 : at + 2] == ["<"]
-            return None if is_near and is_far else tokens[at]
+            return None if is_near and is_far else at
         at += 1
     return None
 
@@ -101,14 +106,34 @@ def own_name(tokens: Tokens, is_near: bool = False) -> str | None:
 def parameters(head: str) -> set[tuple[str, int | None]]:
     """The parameters that a head names behind a `template`, each with the number of its argument. Of
     two such lists, of a head that is unclear, or of a number that is no `int`, it is not told which value
-    a name has. What stands behind a `=` is no parameter."""
-    lists, found, is_clear = list(_template_lists(head)), set(), not _is_unclear(head)
+    a name has. What stands behind a `=` is no parameter, nor is one of a parameter that is a template. If a
+    head is unclear each name may be one."""
+    if _is_unclear(head):
+        return {(name, None) for tokens in _template_lists(head) for name in filter(_is_name, tokens)}
+    lists, found = list(_template_lists(head, False)), set()
     for index, one in ((at, _cut(one, "=")) for tokens in lists for at, one in _listed(tokens)):
-        names = [token for token in one if _is_name(token)]
-        is_told = is_clear and len(lists) == 1 and len(one) == 2 and one[0] in ("class", "typename", "int")
-        # `int (*F)(X x)`: which of the names it is, is not told.
-        found |= {(name, index if is_told else None) for name in (names if "(" in one else names[-1:])}
+        is_told = len(lists) == 1 and len(one) == 2 and one[0] in ("class", "typename", "int")
+        if name := _listed_name([token for token in one if token != "."]):
+            found.add((name, index if is_told else None))
     return found
+
+
+def _listed_name(tokens: Tokens) -> str | None:
+    """The name of a parameter of a template, if it has one. In `template<K>` it has none, but a type."""
+    if tokens[:1] == ["template"] or len(tokens) == 2 and tokens[0] in ("class", "typename"):
+        return tokens[-1] if _is_name(tokens[-1]) else None
+    return _parameter_name(tokens[base_end(tokens) :])
+
+
+def lists_ahead(head: str) -> list[Tokens]:
+    """What each `template` ahead of a function has between its brackets. That of one that is written out has
+    none, as if it were empty."""
+    return [*_template_lists(head, False)] or [[]] * _is_instance_head(head)
+
+
+def listed_names(tokens: Tokens) -> set[str | None]:
+    """The names of the parameters in one such list."""
+    return {_listed_name([token for token in _cut(one, "=") if token != "."]) for one in split(tokens)}
 
 
 def _listed(tokens: Tokens) -> Iterator[tuple[int | None, Tokens]]:
@@ -139,24 +164,19 @@ def typedef_text(code: str, start: int) -> tuple[str, str | None, int] | None:
 
 def value_names(tokens: Tokens, is_behind: bool) -> Iterator[tuple[str, bool]]:
     """The functions and variables that a statement declares in the scope that it stands in. `is_behind`
-    says that its type ends ahead of the tokens, as in `struct S {} s;`. More names than these may
-    come, as no `<` is read as a bracket: in `int a = b < c, d = e > f` it is none. With each comes
-    whether it surely is one, which the `K` in `V(K);` and `WORD K f();` is not."""
+    says that its type ends ahead of the tokens, as in `struct S {} s;`. With each comes whether it surely
+    is one, which the `K` in `V(K);` and `WORD K f();` is not. The tokens are those of a head that is not
+    unclear, so that each `<` in them is a bracket: no comma of `Pair<int, S>::* h` parts anything."""
     tokens = ["int", *tokens] if is_behind else tokens
-    names, places = [], []
-    for one in (parts := _parted(tokens[base_end(tokens) :])):
-        names.append(own_name(one, True))
-        places.append(one.index(names[-1]) + 1 if names[-1] else 0)
-    is_set = [bool(at) and one[at : at + 1] == ["="] for one, at in zip(parts, places)]
-    for one, name, at, is_apart in zip(parts, names, places, _apart(parts, is_set)):
-        if name:
-            is_clear = is_apart and "(" not in one[:at]
-            yield name, is_clear and one[at : at + 1] in ([], ["("], ["["], ["="], [":"])
+    for one in split(tokens[base_end(tokens) :]):
+        if (at := own_place(one, True)) is not None:
+            is_clear = all(one[place] != "(" for place in _outside(one) if place < at)
+            yield one[at], is_clear and one[at + 1 : at + 2] in ([], ["("], ["["], ["="], [":"])
 
 
 def _parted(tokens: Tokens) -> list[Tokens]:
-    """What stands between the commas that are in no parentheses. One in the arguments of a template, as in
-    `X<1, K>::V`, parts these as well, as in `a < b, c > d` it is none of such a list."""
+    """What stands between the commas that are in no parentheses, where it can't be told which `<` are
+    brackets. One in the arguments of a template, as in `X<1, K>::V`, parts these as well."""
     parts, depth = [[]], 0
     for token in tokens:
         depth += (token in ("(", "[")) - (token in (")", "]"))
@@ -214,13 +234,13 @@ class Enumerator(NamedTuple):
 
 
 def enumerators(body: str) -> Iterator[Enumerator]:
-    """What stands behind the `{` and each `,` of an enumeration that is in no parentheses. A `,` may
-    stand in a value too, if there is a `<` ahead of it."""
+    """What stands behind the `{` and each `,` of an enumeration that is in no brackets. If it can't be told
+    which `<` are some, a `,` may stand in a value too if there is one ahead of it."""
     places = [*_TOKEN.finditer(body)]
-    parts = _parted([one[0] for one in places])
-    is_set, at = [one[1:2] == ["="] for one in parts], 0
-    value, more = (), -1
-    for one, is_apart in zip(parts, _apart(parts, is_set)):
+    parts, is_read = _enumerated([one[0] for one in places])
+    is_apart_from = [True] * len(parts) if is_read else _apart(parts, [one[1:2] == ["="] for one in parts])
+    value, more, at = (), -1, 0
+    for one, is_apart in zip(parts, is_apart_from):
         at += len(one) + 1
         if not one or not _is_name(one[0]):
             more = None if one else more
@@ -230,9 +250,20 @@ def enumerators(body: str) -> Iterator[Enumerator]:
             value, more = tuple(one[2:]), 0
         elif more is not None:
             more += 1
-        more = more if is_sure and _ANGLES.isdisjoint(value) else None
+        more = more if is_sure and (is_read or _ANGLES.isdisjoint(value)) else None
         end = places[at - 1].start() if at <= len(places) else len(body)
         yield Enumerator(one[0], is_sure, end, value if more is not None else (), more)
+
+
+def _enumerated(tokens: Tokens) -> tuple[list[Tokens], bool]:
+    """What stands between the commas of an enumeration, and whether it was told of each `<` and `>` in it
+    if it is a bracket. Its names with their values are read as those of variables are."""
+    if _ANGLES.isdisjoint(tokens):
+        return _parted(tokens), True
+    told = Angles(["int", *(tokens[:-1] if tokens[-1:] == [","] else tokens)]).reading()
+    if told is None or any(map(doubtful, told)):
+        return _parted(tokens), False
+    return split(told[1:]), True
 
 
 def tagged(tokens: Tokens) -> Iterator[str]:

@@ -5,9 +5,8 @@ readings are possible until the names are looked up. The head of the target says
 """
 from __future__ import annotations
 
-from core.overload_cases import Unit
+from core.overload_cases import OPEN as _OPEN, Unit
 
-_OPEN = "template<class T> struct Id { typedef T Q; };\ntemplate<> struct Id<char> { typedef int Q; };\n"
 _K, _BOX = "struct K { int n; };\n", "template<int N> struct Box { int n; };\n"
 # `X<Y<8 >> b, Z < W < 2> >` is an `X<Y<4, 1> >`, but not if `Z` and `W` are templates.
 _XY = (

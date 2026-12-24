@@ -43,7 +43,7 @@ _JUDGES = (
     "schema", "c_phases", "object_audit", "sealed_text", "wave_check", "worker_expansion",
     "worker_policy", "source_definitions", "windows_names", "wave_headers", "header_escape",
     "definition_scan", "declarators", "head_tokens", "head_angles", "symbol_scopes", "unit_text",
-    "unit_lock", "unit_lines", "header_opened", "overloads", "symbol_types", "written_types",
+    "unit_lock", "unit_lines", "header_opened", "overloads", "open_types", "symbol_types", "written_types",
     "written_scopes", "written_names", "written_heads", "written_numbers",
 )  # fmt: skip
 

@@ -7,7 +7,7 @@ left for it.
 """
 from __future__ import annotations
 
-from core.overload_cases import Unit
+from core.overload_cases import OPEN as _OPEN, Unit
 
 _IN_M = ("?f@M@@YAHPAUV@1@@Z", "f__1MFPQ21M1V")
 _IN_C_OF_M = ("?f@C@M@@QAEHPAUV@2@@Z", "f__Q21M1CFPQ21M1V")
@@ -16,7 +16,6 @@ _M_BOX_4 = ("?f@M@@YAHPAU?$Box@$03@@@Z", "f__1MFP6Box<4>")
 _BOX = "template<int N> struct Box { int n; };\n"
 _K = "struct K { int n; };\n"
 # What it takes is a `float`, but as another instance says something else, the text leaves that open.
-_OPEN = "template<class T> struct Id { typedef T Q; };\ntemplate<> struct Id<char> { typedef int Q; };\n"
 _SIBLING = "inline int {}f(Id<float>::Q x) {{ return (int)x$; }}\n"
 
 

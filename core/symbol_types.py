@@ -35,12 +35,13 @@ _POINTERS = dict(zip("PQRS", _QUALIFIERS.values()))
 class Signature(NamedTuple):
     """`names` are those of the scopes and the function, each with the arguments of its template or
     None. `parameters` is None where they can't be told, and `result` is that of a conversion. Only
-    a function in a text has `owners`, see `Types.owners`, and may be declared by a type alone."""
+    a function in a text has `owners`, see `Types.owners`, and may be declared by a type alone. `is_instance`
+    is of the function itself, not of its class, and None if that is not said, as MSVC 6.5 never does."""
 
     names: tuple[tuple[str, tuple | None], ...] = ()
     parameters: tuple[Type, ...] | None = None
     is_const: bool = False
-    is_instance: bool = False
+    is_instance: bool | None = False
     result: Type = None
     owners: frozenset[tuple[tuple[str | None, tuple | None, bool], ...]] = frozenset()
     is_typed: bool = False
@@ -193,7 +194,7 @@ class _Typed(_Reader):
                 self.at += 1
             is_const = self._next() in "BD"
         result, parameters = self._function()
-        return Signature(names, parameters, is_const, names[-1][1] is not None, result)
+        return Signature(names, parameters, is_const, names[-1][1] is not None or None, result)
 
 
 def _names(path: tuple[str | None, ...]) -> tuple[tuple[str, tuple | None], ...]:
@@ -292,10 +293,10 @@ def _mwcc_signature(symbol: str) -> Signature | None:
     head = reader._matches("(C?)V?F")
     if not head:
         return None
-    result = None
-    if found := re.fullmatch("__op(.+)", symbol[:at]):
-        result = _argument(found[1])
-    return Signature(names, reader.parameters(), bool(head[1]), own[1] is not None, result)
+    result, is_instance = None, own[1] is not None
+    if found := re.fullmatch("__op(.+)", symbol[:at]):  # `__op6Box<4>` is no instance, as `__opi<i>` is
+        result, is_instance = _argument(found[1]), None
+    return Signature(names, reader.parameters(), bool(head[1]), is_instance, result)
 
 
 @lru_cache(maxsize=256)

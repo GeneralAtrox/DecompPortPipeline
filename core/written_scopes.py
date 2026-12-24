@@ -32,7 +32,7 @@ Place = tuple[int, int]  # the number of the reading, and where in that
 
 
 class Declared(NamedTuple):
-    """`kind` is "class", for an enumeration too, "space", "parameter" for that of a template, "value"
+    """`kind` is "class", for an enumeration too, "space", "parameter" for that of a class template, "value"
     for what is no type, "template" for a function that is one, "loose" for what may be no type, "open" for
     what can't be told, or "other" for another name: then `base` is the type ahead of the declarator `tail`.
     A class that another is made from is one of these without a name. "using" is what a `using N::V;` says,
@@ -78,26 +78,33 @@ class Table:
 # doubt of it: `INNER` if it may be the class of another scope, `ELSEWHERE` if compilers differ.
 Tagged = tuple[str, Path, int, bool, int]
 INNER, ELSEWHERE = 1, 2
+# For which arguments a template is something else, or None if that can't be told: the number of the reading and
+# the scope that says it, the arguments, and the parameters that stand ahead of them.
+Varied = tuple[int, Path, "tuple[str, ...] | None", frozenset[str]]
 
 
 class Declarations:
     """All that the readings of a text declare. `bases` are those of each class, all of the name "", and
     `opened` what `using namespace` says in each scope and reading, with its first place. `templates` are
-    the classes that take arguments, and `varied` the names of those that are something else for some of
-    them. `takes` is what the templates of a name take in each scope, and `elaborated` each `struct V`
-    that may declare a class, with its first place. `values` are the names that are no types. `heads` tells
-    of each head of a function in a scope, with a body or without, where it first stands in each reading.
+    the classes that take arguments, `mains` where the braces of what each is for all others open, by the
+    reading, and `varied` the names of those that are something else for some arguments, with these. `takes`
+    is what the templates of a name take in each scope, and `elaborated` each `struct V` that may declare a
+    class, with its first place. `values` are the names that are no types. `heads` tells of each head of a
+    function in a scope, with a body or without, where it first stands in each reading.
     `unnamed` are the scopes that a path with None in it may mean, as a `typedef` may give the class a name,
-    and `written` is that path of each such scope."""
+    and `written` is that path of each such scope. `listed` are the parameters of the class templates, each in
+    the scope of its class and where the braces of that open, and `ends` tells where these close."""
 
     def __init__(self, codes: Iterable[str]) -> None:
-        self.named, self.values, self.bases = Table(), Table(), Table()
+        self.named, self.values, self.bases, self.listed = Table(), Table(), Table(), Table()
+        self.ends: dict[Place, int] = {}
         self.takes: defaultdict[str, defaultdict[Path, set[tuple[str, ...]]]]
         self.takes = defaultdict(lambda: defaultdict(set))
         self.elaborated: dict[Tagged, Place] = {}
         self.spaces: set[Path] = {()}
         self.templates: set[Path] = set()
-        self.varied: set[str | None] = set()
+        self.mains: defaultdict[Path, dict[int, Place]] = defaultdict(dict)
+        self.varied: defaultdict[str | None, dict[Varied, Place]] = defaultdict(dict)
         self.opened: defaultdict[Path, dict[tuple[int, tuple[str, ...]], Place]] = defaultdict(dict)
         self.late: set[str] = set()
         self.heads: defaultdict[tuple[str, Path, bool], dict[int, Place]] = defaultdict(dict)
@@ -107,8 +114,9 @@ class Declarations:
             self._walk(index, code)
 
     def _walk(self, index: int, code: str) -> None:
-        # With each, what the names behind its `}` are: a "value", or what a "typedef" gives, or neither.
-        scopes: list[tuple[Path, str]] = [((), "")]
+        # With each, what the names behind its `}` are: a "value", or what a "typedef" gives, or neither. Then
+        # where it opened.
+        scopes: list[tuple[Path, str, Place]] = [((), "", (index, -1))]
         at, start, behind = 0, 0, ""
         while stop := BRACKETS.search(code, at):
             head, place, at = code[start : stop.start()], (index, stop.start()), stop.end()
@@ -119,13 +127,14 @@ class Declarations:
                 ahead = _read(head[: found.start()])[0]
                 own = self._typedef(code, start + found.end(), scope, index, ahead, behind == "value")
             if stop[0] == "}":
-                behind = scopes.pop()[1] if len(scopes) > 1 else ""
+                _, behind, opened = scopes.pop() if len(scopes) > 1 else ((), "", place)
+                self.ends[opened] = place[1]
             elif stop[0] == ";":
                 self._statement(head, scope, (index, start), place, "typedef" if found else behind)
                 behind = ""
             elif _OPENS.search(head) and (inside := self._opened(head, scope, place, own)) is not None:
                 kind = "typedef" if found else "value"
-                scopes.append((inside, "" if inside in self.spaces or inside == scope else kind))
+                scopes.append((inside, "" if inside in self.spaces or inside == scope else kind, place))
                 behind = ""
             else:
                 depth = 1
@@ -249,7 +258,11 @@ class Declarations:
         name = _class_name(ahead) or ClassName((None,), len(ahead), len(ahead), {})
         others = (one for one in tagged(tokens[name.start :]) if one != names[-1])
         self._tag(others, scope, (place[0], place[1] - 1))
-        self.varied.update(names if _is_unclear(head) else _varied(name, head))
+        listed = parameters(head)
+        own, varied = frozenset(one for one, _ in listed), _varied(name, head)
+        for one, arguments in (dict.fromkeys(names) if _is_unclear(head) else varied).items():
+            given = None if arguments is None else tuple(arguments)
+            self.varied[one].setdefault((place[0], scope, given, own), place)
         if len(names) > 1:  # `struct N::V {`: that of an outer scope, if it is no other name
             fits = (scope[:end] for end in range(len(scope), -1, -1))
             scope = next((one for one in fits if self._is_class((*one, *names))), (*scope, None))
@@ -268,8 +281,10 @@ class Declarations:
                 self.bases.add("", Declared("other", inside, place, tuple(base) if is_whole else ()))
         if is_template:
             self._add_template(inside, name, head)
-        for one, index in parameters(head):
-            self.named.add(one, Declared("parameter", inside, (place[0], -1), index=index))
+            if not name.instances:
+                self.mains[inside].setdefault(place[0], place)
+        for one, index in listed:
+            self.listed.add(one, Declared("parameter", inside, place, index=index))
         return inside
 
     def _add_template(self, path: Path, name: ClassName, head: str) -> None:
@@ -354,11 +369,12 @@ def _alone(tokens: Tokens) -> ClassName | None:
     return found if is_alone else None
 
 
-def _varied(name: ClassName, head: str) -> set[str | None]:
-    """The templates that are something else for the arguments that they have in the name of a class.
+def _varied(name: ClassName, head: str) -> dict[str | None, Tokens | None]:
+    """The templates that are something else for the arguments that they have in the name of a class, and these.
     With the parameters of a list ahead of it, as in `template<class T> struct X<T>::Inner {`, they
     are what they always are."""
     lists = [[one[-1:] for one in split(tokens) if "=" not in one] for tokens in _template_lists(head)]
     return {
-        one for one, arguments in name.instances.items() if arguments is None or split(arguments) not in lists
+        one: arguments for one, arguments in name.instances.items()
+        if arguments is None or split(arguments) not in lists
     }  # fmt: skip
