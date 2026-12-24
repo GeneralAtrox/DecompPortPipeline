@@ -35,10 +35,15 @@ class VariableBounds:
     """The size of every variable that a unit defines, `static` or not.
 
     In an object a variable without a value seems to hold the place of an unused one behind it. `listed`
-    gives the true sizes, and is only asked where they matter: see `msvc_listing`."""
+    gives the true sizes, and `private` the instructions of a function that use a variable on the stack whose
+    address nobody has. Both are only asked where they matter: see `msvc_listing` and `msvc_locals`."""
 
-    def __init__(self, unit: ObjectUnit, listed: Callable[[], Mapping[str, int]]) -> None:
-        self._listed, empty = listed, {section.index for section in unit.sections if section.bss}
+    def __init__(
+        self, unit: ObjectUnit, listed: Callable[[], Mapping[str, int]],
+        private: Callable[[bytes, Sequence[RelocSite]], Collection[int]] = lambda code, sites: (),
+    ) -> None:  # fmt: skip
+        self._listed, self._private = listed, private
+        empty = {section.index for section in unit.sections if section.bss}
         self._empty = {symbol.name for symbol in unit.symbols if symbol.section_index in empty}
         code = {section.index for section in unit.sections if section.executable}
         self._sizes = {
@@ -68,6 +73,8 @@ class VariableBounds:
         if odd and is_code:
             sizes = {one.target_name: self._size(one.target_name) for one in odd}
             proven = Reach(Spans(code, sites), sizes).proven(odd)
+            if len(proven) < len(odd) and (private := self._private(code, sites)):
+                proven |= Reach(Spans(code, sites, private), sizes).proven(odd)
             odd = [one for one in odd if one.offset not in proven]
         return {one.offset: one.target_name for one in odd}
 

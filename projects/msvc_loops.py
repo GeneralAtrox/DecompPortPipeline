@@ -7,14 +7,13 @@ from dataclasses import dataclass
 from functools import cached_property
 
 import capstone
-from capstone.x86 import X86_OP_MEM
 
-from projects.msvc_flow import MEET, Flow, Place, State, whole
+from projects.msvc_flow import MEET, Flow
 from projects.msvc_jumps import OTHERWISE, RELATION, keeps_flags
+from projects.msvc_state import Place, State
 from projects.msvc_values import Symbol, Terms, Value, unknown
 
 _MOST_ORIGINS = 200
-_KEEPS_ELEMENT = ("mov", "movsx", "movzx", "and", "or", "cmp", "test")
 
 
 @dataclass(frozen=True)
@@ -56,6 +55,12 @@ class Loops(Flow):
             yield each, state
             self._step(each, state)
 
+    def after(self, one: capstone.CsInsn, state: State) -> State:
+        """What is held behind an instruction."""
+        found = state.copy()
+        self._step(one, found)
+        return found
+
     def block_of(self, one: capstone.CsInsn) -> int | None:
         """The start of the block that an instruction is in."""
         head = max((head for head in self.entry if head <= one.address), default=None)
@@ -83,21 +88,6 @@ class Loops(Flow):
     def is_named(self, one: capstone.CsInsn) -> bool:
         """Whether an instruction gives a variable for its address itself."""
         return bool(one.disp_offset) and one.address + one.disp_offset in self._site
-
-    def asks_of(self, head: int, value: Value) -> bool:
-        """Whether the jump at the end of a block asks for what the block has read at an address, looked up or
-        masked or not. A sum that it went into is another matter."""
-        came: set[str] = set()
-        is_asked = False
-        for one, state in self.states(head):
-            read, written = ({whole(one.reg_name(each)) for each in some} for some in one.regs_access())
-            is_read = any(op.type == X86_OP_MEM and self.address(one, op, state) == value for op in one.operands)
-            is_from = one.mnemonic in _KEEPS_ELEMENT and (is_read or bool(came & read))
-            if one.mnemonic[0] == "j":
-                return is_asked
-            is_asked = is_from if "eflags" in written else is_asked
-            came = came | written if is_from else came - written
-        return False
 
     def excluded(self, one: capstone.CsInsn) -> set[tuple[Terms, int]]:
         """(unknown part of a value, number that it is not) by the jumps that the only way here has taken."""
@@ -191,6 +181,14 @@ class Loops(Flow):
                     waiting += came - found
                     found |= came
         return found
+
+    def is_from(self, value: Value, name: str) -> bool:
+        """Whether a value is an address that was made from a variable's on some way, and no mere distance."""
+        weight = 1 if value.base == name else 0
+        for symbol, own in value.terms:
+            is_own = any(each.base == name for each in self.sources(unknown(symbol)))
+            weight += own if is_own or symbol == ("start", 0, name) else 0
+        return weight != 0
 
     def origins(self, value: Value) -> Origins | None:
         """None if they are too many to tell."""

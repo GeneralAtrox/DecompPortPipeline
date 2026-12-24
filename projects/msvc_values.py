@@ -134,6 +134,18 @@ def folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
     return value, is_any
 
 
+def parts_of(ranges: Ranges, value: Value, end: int) -> tuple[tuple[Terms, int], ...]:
+    """(some of the value's unknowns, the least or most of them together) of all that have a known one."""
+    own, found = dict(value.terms), []
+    for key, known in ranges.items():
+        factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
+        if factor and not rest and all(own.get(symbol, 0) == each * factor for symbol, each in key):
+            number = known[end if factor > 0 else 1 - end]
+            if number is not None:
+                found.append((tuple((symbol, own[symbol]) for symbol, _ in key), number * factor))
+    return tuple(sorted(found, key=repr))
+
+
 def least_of(ranges: Ranges, value: Value) -> Value | None:
     """The value with all that has a known least one at it, or None if nothing has."""
     found, is_any = folded(ranges, value, 0)

@@ -9,9 +9,10 @@ from __future__ import annotations
 from collections.abc import Collection, Iterator, Mapping, Sequence
 
 from core.schema import RelocSite
-from projects.msvc_flow import MEET, Place, State
+from projects.msvc_flow import MEET
 from projects.msvc_jumps import Test
 from projects.msvc_loops import Loops
+from projects.msvc_state import Place, State
 from projects.msvc_values import Symbol, Terms, Value, folded, narrowed, shared, unknown
 
 COUNT = "count"
@@ -28,8 +29,8 @@ def is_count(key: Terms) -> bool:
 
 
 class Counts(Loops):
-    def __init__(self, code: bytes, sites: Sequence[RelocSite]) -> None:
-        super().__init__(code, sites)
+    def __init__(self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] = ()) -> None:
+        super().__init__(code, sites, private)
         self.counted: dict[Symbol, Value] = {}  # {the unknown of a loop's first block: what it is}
         for _ in range(_MOST_ROUNDS):
             found: dict[Symbol, Value] = {}

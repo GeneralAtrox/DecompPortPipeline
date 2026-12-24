@@ -4,7 +4,7 @@ registers hold tells. See `msvc_bounds` for the two shapes that compilers write.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import combinations
@@ -14,12 +14,12 @@ from capstone.x86 import X86_OP_MEM
 
 from core.schema import RelocSite
 from projects.msvc_counts import COUNT, count_of
-from projects.msvc_flow import MEET, State
+from projects.msvc_flow import MEET
 from projects.msvc_loops import Origins
 from projects.msvc_spans import LEAST, MOST, End, Spans
+from projects.msvc_state import State
+from projects.msvc_uses import Use, uses_of
 from projects.msvc_values import Symbol, Value, folded, most_of
-
-_ENDLESS = 1 << 30  # bytes, where nobody knows how many
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,19 +31,11 @@ class _Walk:
     loop: int
     value: Value
     pointers: frozenset[Symbol]
-    step: int
 
 
-@dataclass(frozen=True, slots=True)
-class _Read:
-    """What an instruction reads or writes: `width` bytes at an address. `is_named` if its field gives the
-    variable."""
-
-    one: capstone.CsInsn
-    state: State
-    value: Value
-    width: int
-    is_named: bool
+def _may_be(end: End, ones: Collection[tuple[Symbol, int]] = ()) -> bool:
+    """Whether the unknown rest of a value may be 0, but for some that are 1."""
+    return all(most >= sum(own for symbol, own in ones if (symbol, own) in terms) for terms, most in end.others)
 
 
 class Reach:
@@ -82,10 +74,19 @@ class Reach:
         name, is_read = site.target_name, one.mnemonic not in ("lea", "add")
         if not value or not self._is_ahead(value, one, state, name):
             return False
-        return is_read or all(
-            self._is_ahead(read.value, read.one, read.state, name) for read in self._reads
-            if any(each.base == name and {*value.terms} <= {*each.terms} for each in self._flow.sources(read.value))
-        )  # fmt: skip
+        return is_read or all(self._is_well_used(use, name) for use in self._uses)
+
+    def _is_well_used(self, use: Use, name: str) -> bool:
+        """Whether an address that was made from a variable's, by whatever index, is not ahead of it. What is
+        read at a field that gives the variable itself is that field's matter."""
+        value, size = use.value, self._sizes[name]
+        if use.is_named or not self._flow.is_from(value, name):
+            return True
+        if use.width is None:
+            return False
+        if value.base and not value.terms:
+            return 0 <= value.const < size or value.const == size and not use.width
+        return self._is_ahead(value, use.one, use.state, name)
 
     def _is_ahead(self, value: Value, one: capstone.CsInsn, state: State, name: str) -> bool:
         """Whether an address with an index is not ahead of its variable."""
@@ -100,7 +101,7 @@ class Reach:
             return False
         ends = self._flow.ends(value, one, state, LEAST, name)
         if len(ends) == 1 and ends[0].is_part:
-            return self._is_column(value, state, size)
+            return _may_be(ends[0]) and self._is_column(value, state, size)
         return bool(ends) and all(self._is_first(each, size) for each in ends)
 
     @staticmethod
@@ -108,13 +109,17 @@ class Reach:
         """Whether the least that an address can be is in its variable. Of an unknown index nothing is known
         but that it may count from one: the address is then up to one element ahead, or one row and one
         element for a table of rows."""
-        const, factors = end.value.const, sorted({own for _, own in end.value.terms})
+        const, terms = end.value.const, end.value.terms
+        factors = sorted({own for _, own in terms})
         if not factors or const >= 0:
-            return 0 <= const < size and not end.is_part and all(own > 0 for own in factors)
+            return 0 <= const < size and not end.is_part and all(own > 0 for own in factors) and _may_be(end)
         if end.is_part or factors[0] < 0:
             return False
-        ones = [some for count in range(1, len(factors) + 1) for some in combinations(factors, count)]
-        return any(size >= 2 * some[-1] and 0 <= const + sum(some) < factors[0] for some in ones)
+        some = [ones for count in range(1, len(factors) + 1) for ones in combinations(terms, count)]
+        return any(
+            size >= 2 * max(own for _, own in ones) and 0 <= const + sum(own for _, own in ones) < factors[0]
+            and len({own for _, own in ones}) == len(ones) and _may_be(end, ones) for ones in some
+        )  # fmt: skip
 
     @staticmethod
     def _is_column(value: Value, state: State, size: int) -> bool:
@@ -150,7 +155,7 @@ class Reach:
             return None
         (one, state, value), flow = found, self._flow
         block, ways, is_counted = flow.block_of(one), flow.relations(one), bool(value.base)
-        for loop, step, pointers in self._loops_of(site, value):
+        for loop, step, pointers in self._loops_of(site, found):
             body = flow.loops[loop]
             on = [ways[way] for way in ways if way in body]
             if block not in body or len(ways) != 2 or len(on) != 1 or on[0] not in ("<", "!="):
@@ -159,14 +164,16 @@ class Reach:
                 if not self._is_met(site, found, step, loop):
                     continue
                 flow.capped[value.terms[0][0]] = site.addend - value.const
-            walk = _Walk(site, loop, value, pointers, step)
-            if flow.top(value, one, state, site.target_name) is not None and self._reads_within(walk):
+            walk = _Walk(site, loop, value, pointers)
+            if flow.top(value, one, state, site.target_name) is not None and self._stays_within(walk):
                 return walk
         return None
 
-    def _loops_of(self, site: RelocSite, value: Value) -> Iterator[tuple[int, int, frozenset[Symbol]]]:
+    def _loops_of(
+        self, site: RelocSite, found: tuple[capstone.CsInsn, State, Value]
+    ) -> Iterator[tuple[int, int, frozenset[Symbol]]]:
         """(loop, step, unknowns that stand for the pointer) of each that may move a pointer up to the field."""
-        flow, name = self._flow, site.target_name
+        flow, name, value = self._flow, site.target_name, found[2]
         if value.base:
             counts = {symbol[1]: own for symbol, own in value.terms if symbol[0] == COUNT}
             if value.base != name or len(counts) < len(value.terms) or min(counts.values(), default=0) <= 0:
@@ -181,7 +188,8 @@ class Reach:
                     yield loop, step, pointers
             return
         origins = flow.origins(value)
-        if origins is not None and origins.ways == (1,) and self._starts_well(site, value, origins):
+        is_up = origins is not None and origins.ways == (1,)
+        if is_up and self._starts_well(site, value, origins) and self._may_start(found, name):
             for loop in sorted({head for _, head, _ in origins.meets} & flow.loops.keys()):
                 yield loop, origins.step, origins.meets
 
@@ -198,6 +206,12 @@ class Reach:
             if beyond and (start.const < beyond or any(one % step for one in (start.const - beyond, *factors))):
                 return False
         return True
+
+    def _may_start(self, found: tuple[capstone.CsInsn, State, Value], name: str) -> bool:
+        """Whether nothing tells that a walk starts ahead of its variable, on any way that leads to it."""
+        (one, state, value), size = found, self._sizes[name]
+        ends = self._flow.ends(value, one, state, LEAST, name)
+        return bool(ends) and all(self._is_first(each.moved(-value.const), size) for each in ends)
 
     def _counts_well(self, site: RelocSite, value: Value, step: int) -> bool:
         """The same for a pointer that is told by counts, which start at 0. What is compared may be one step
@@ -226,19 +240,8 @@ class Reach:
         return all(each[0] >= 0 and not any(number % step for number in each) for each in left)
 
     @cached_property
-    def _reads(self) -> list[_Read]:
-        """All that is read or written at an address in a variable, or at one that differs from way to way."""
-        return list(self._all_reads())
-
-    def _all_reads(self) -> Iterator[_Read]:
-        for head in sorted(self._flow.entry):
-            for one, state in self._flow.states(head):
-                for op in one.operands if one.mnemonic not in ("lea", "nop") else ():
-                    value = self._flow.address(one, op, state) if op.type == X86_OP_MEM else None
-                    if value and (value.base or any(symbol[0] == MEET for symbol, _ in value.terms)):
-                        width = self._flow.width(one, op, state)
-                        width = _ENDLESS if width is None else width
-                        yield _Read(one, state.copy(), value, width, self._flow.is_named(one))
+    def _uses(self) -> list[Use]:
+        return list(uses_of(self._flow))
 
     def _is_of(self, value: Value, walk: _Walk) -> bool:
         """Whether an address is the walk's pointer, moved or not, or was made from it on some way."""
@@ -251,33 +254,30 @@ class Reach:
                 return True
         return False
 
-    def _reads_within(self, walk: _Walk) -> bool:
-        """Whether all that is read by the walk's pointer, or by one that was made from it, is in the
-        variable: in the loop and behind it."""
-        name = walk.site.target_name
-        for read in self._reads:
-            if read.is_named or not self._is_of(read.value, walk):
+    def _stays_within(self, walk: _Walk) -> bool:
+        """Whether all that is done with the walk's pointer, or with one that was made from it, is within the
+        variable: in the loop and behind it. Nothing is known of an unknown index that it starts with, but any
+        other one has to be told."""
+        name, size = walk.site.target_name, self._sizes[walk.site.target_name]
+        origins = self._flow.origins(walk.value)
+        starts = [set(root.terms) for root in origins.roots] if origins else []
+        for use in self._uses:
+            value = use.value
+            if use.is_named or not self._is_of(value, walk) or not self._flow.is_from(value, name):
                 continue
-            top = self._flow.top(read.value, read.one, read.state, name)
-            if top is None or top + read.width > self._sizes[name] and not self._is_of_next(read, walk, top):
+            top = self._flow.top(value, use.one, use.state, name) if use.width is not None else None
+            # A walk over a field that nobody reads any more is still at its end.
+            if top is None or top + use.width > (size if use.width else max(size, walk.site.addend)):
                 return False
-            ends = self._flow.ends(read.value, read.one, read.state, LEAST, name)
-            if not ends or any(each.value.const < 0 for each in ends):
+            ends = self._flow.ends(value, use.one, use.state, LEAST, name)
+            if not ends or not all(self._is_from_start(each, starts) for each in ends):
                 return False
         return True
 
-    def _is_of_next(self, read: _Read, walk: _Walk, top: int) -> bool:
-        """Whether only the last round could read one element too far, and does so only if the element that
-        the pointer is at says so. Of a table whose elements belong together, the last one never does."""
-        flow, block = self._flow, self._flow.block_of(read.one)
-        if top + read.width > walk.site.addend + walk.step or walk.site.addend != self._sizes[walk.site.target_name]:
-            return False
-        at = Value(read.value.const - walk.step, read.value.terms, read.value.base)
-        for asks in flow.loops[walk.loop] - {block}:
-            ways = [way for way in flow.next[asks] if flow.reaches(way, block, asks)]
-            if flow.is_over(asks, block) and len(ways) == 1 and len(flow.next[asks]) == 2 and flow.asks_of(asks, at):
-                return True
-        return False
+    @staticmethod
+    def _is_from_start(end: End, starts: Collection[set[tuple[Symbol, int]]]) -> bool:
+        terms = {*end.value.terms}
+        return end.value.const >= 0 and _may_be(end) and (not terms or any(terms <= each for each in starts))
 
     def _asks_for(self, site: RelocSite, walk: _Walk) -> bool:
         """Whether a comparison with the end of a walk is of its very pointer, which can be there but no
@@ -297,10 +297,9 @@ class Reach:
             return False
         if not any(value in flow.entering(loop, place) for place in places):
             return False
-        # MSVC may let the first jump of the loop use this comparison and the last one's in turn.
-        if flow.next[block] == {loop}:
-            return bool(ways)
-        into = [loop] if loop in ways else [way for way in ways if flow.reaches(way, loop, block)]
+        # Only one of the ways may start the loop, be it straight or through the loop's own first jump, which MSVC
+        # may let use this comparison and the last one's in turn. No way out of it leads back but through here.
+        into = [way for way in ways if way == loop or flow.reaches(way, loop, block)]
         return len(ways) == 2 and len(into) == 1 and ways[into[0]] in ("<", "!=")
 
     def _is_pointer(self, value: Value, walk: _Walk) -> bool:

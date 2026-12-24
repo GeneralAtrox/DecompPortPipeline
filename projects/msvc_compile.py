@@ -36,7 +36,7 @@ from matching.reloc_compare import stated_address, without_local_index
 from matching.variant_compile import FunctionBackend, MatchGoal
 from projects.base import AdapterError
 from projects.msvc_layout import HEADERS, CompileEntry, LinkedProgram, MsvcLayout, compiler_home
-from projects.msvc_listing import apart_job, listed_sizes
+from projects.msvc_listing import listing_in
 from projects.msvc_target import MsvcTarget, UnitNames, steady_name, with_steady_names
 from projects.msvc_witness import UnitTarget
 
@@ -246,18 +246,18 @@ class MsvcUnitCompiler:
 
     def _object(
         self, unit: str, source: bytes, named: bool, job: CompileJob
-    ) -> tuple[ObjectUnit, bytes, bool, dict[str, int]]:
-        """(the unit, its object file, whether that holds the path of the temp folder, the sizes that the
-        listing gives)"""
+    ) -> tuple[ObjectUnit, bytes, bool, str]:
+        """(the unit, its object file, whether that holds the path of the temp folder, the
+        listing if the job writes one)"""
         text = with_own_name(self.entry_of(unit), source) if named else source
         digest = hashlib.sha256(source).hexdigest()
         with short_temp_dir(f"{self.program.path}:{unit}:{digest}", self._temp_root) as folder:
             path = run_compiler(job, text, folder)
             made, data = load_object(path, job.build_id), path.read_bytes()
-            sizes = listed_sizes(folder)
+            listing = listing_in(folder)
         spelled = [folder.name.lower().encode(code) for code in ("ascii", "utf-16le")]
         held = [section.data.lower() for section in made.sections]
-        return with_steady_names(made), data, any(here in one for one in held for here in spelled), sizes
+        return with_steady_names(made), data, any(here in one for one in held for here in spelled), listing
 
     def _compile(self, unit: str, source: bytes, named: bool | None = None) -> CompiledUnit:
         job, started = self.job_of(unit), time.perf_counter()
@@ -270,7 +270,7 @@ class MsvcUnitCompiler:
             return CompiledUnit(None, job, str(error), bool(named), spent)
         spent = (time.perf_counter() - started) * 1000
         known = UnitTarget(
-            self.names_of(unit), made, lambda: self._object(unit, source, bool(named), apart_job(job))[::3]
+            self.names_of(unit), made, lambda change: self._object(unit, source, bool(named), change(job))[::3]
         )
         return CompiledUnit(made, job, "", bool(named), spent, data, known)
 

@@ -8,9 +8,9 @@ an unknown. What loops do to a value is told by `msvc_loops`.
 from __future__ import annotations
 
 import heapq
+import re
 from collections import defaultdict
-from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Collection, Iterator, Sequence
 
 import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
@@ -18,56 +18,26 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 from arch.base import DecoderPool
 from core.schema import RelocSite
 from projects.msvc_jumps import OTHERWISE, Test, keeps_flags, test_of, told
-from projects.msvc_values import Range, Symbol, Terms, Value, either, least_of, most_of, narrowed, unknown
+from projects.msvc_state import REGISTERS, WHOLE, Place, State, is_frame, is_stack, whole, writes
+from projects.msvc_values import Range, Symbol, Value, either, least_of, most_of, narrowed, unknown
 
 _DECODERS = DecoderPool(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
-_REGISTERS = ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp")
-_WHOLE = {part: f"e{name}x" for name in "abcd" for part in (f"{name}l", f"{name}h", f"{name}x")} | {
-    name[1:]: name for name in _REGISTERS[4:]
-}  # fmt: skip
 _LOST_IN_CALLS = ("eax", "ecx", "edx")
-_STACK: Symbol = ("in", 0, "esp")
-_NEVER_RETURN = ("__CxxThrowException@8",)
+# What throws, or is the C++ library's report of an index that is out of range, which does.
+_NEVER_RETURN = re.compile(r"__CxxThrowException@8|\?_Xran@.+@std@@[A-Z]+")
 _CDECL = ("@@YA", "@@SA")
 MEET = "meet"
 _MOST_VISITS = 60
-Place = str | int | Value
 _OUTSIDE = -1  # the block ahead of the first
 _STRINGS = ("movsb", "movsw", "movsd", "stosb", "stosw", "stosd")
-_FLOAT_STORES = ("fst", "fstp", "fist", "fistp")
-
-
-def whole(name: str) -> str:
-    """The 32-bit register that a register is part of."""
-    return _WHOLE.get(name, name)
-
-
-def _is_stack(value: Value) -> bool:
-    return not value.base and value.terms == ((_STACK, 1),)
-
-
-@dataclass
-class State:
-    """`held` is what each place holds: a register, a distance from where the stack was, or an address.
-    `ranges` is known of the unknowns. `tested` is the comparison that the flags are still of."""
-
-    held: dict[Place, Value]
-    ranges: dict[Terms, Range] = field(default_factory=dict)
-    pushed: int = 0  # bytes since the last call
-    tested: Test | None = None
-
-    def copy(self, ranges: dict[Terms, Range] | None = None) -> State:
-        return State(dict(self.held), dict(self.ranges) if ranges is None else ranges, self.pushed, self.tested)
-
-    def forget(self, symbol: Symbol) -> None:
-        for key in [key for key in self.ranges if any(one == symbol for one, _ in key)]:
-            del self.ranges[key]
 
 
 class Flow:
-    """`sites` are all of the relocated fields in the `code`, whose bytes there may be anything."""
+    """`sites` are all of the relocated fields in the `code`, whose bytes there may be anything. `private` are
+    the instructions that use a variable on the stack whose address nobody has."""
 
-    def __init__(self, code: bytes, sites: Sequence[RelocSite]) -> None:
+    def __init__(self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] = ()) -> None:
+        self._private = frozenset(private)
         self._code, self._site = code, {site.offset: site for site in sites}
         self._all = list(_DECODERS.get(detail=True).disasm(code, 0))
         self._at = {one.address: index for index, one in enumerate(self._all)}
@@ -109,7 +79,7 @@ class Flow:
     # --- the ways through the function -----------------------------------------------------------
 
     def _run(self, start: int) -> None:
-        self.edges[start][_OUTSIDE] = State({name: unknown(("in", start, name)) for name in _REGISTERS})
+        self.edges[start][_OUTSIDE] = State({name: unknown(("in", start, name)) for name in REGISTERS})
         waiting, visits = [start] if self._joined(start) else [], defaultdict(int)
         while waiting:
             head = heapq.heappop(waiting)
@@ -140,7 +110,12 @@ class Flow:
         for one in states[1:]:
             ranges = either(ranges, one.ranges)
         tested = states[0].tested if len(states) == 1 else None
-        found = State(held, ranges, min(one.pushed for one in states), tested)
+        # The frame's register may stand for an address on the stack that is no longer known as one.
+        is_taken = any(one.is_taken for one in states) or "ebp" in met and any(
+            is_frame(one.held["ebp"]) for one in states
+        )
+        private = frozenset.intersection(*(one.private for one in states))
+        found = State(held, ranges, min(one.pushed for one in states), tested, is_taken, private)
         for place in met:
             found.forget((MEET, head, place))
         if head in self.entry and found == self.entry[head]:
@@ -159,8 +134,7 @@ class Flow:
         state, last = self.entry[head].copy(), None
         for last in self.block(head):
             self._step(last, state)
-            site = self._site.get(last.address + 1) if last.mnemonic == "call" else None
-            if site and site.target_name in _NEVER_RETURN:
+            if last.mnemonic == "call" and _NEVER_RETURN.fullmatch(self.callee(last)):
                 return []
         if last is None or last.mnemonic.startswith("ret"):
             return []
@@ -224,11 +198,11 @@ class Flow:
         """The register or the place in memory that a whole operand is, if that is known."""
         if op.type == X86_OP_REG:
             name = one.reg_name(op.reg)
-            return name if name in _REGISTERS else None
+            return name if name in REGISTERS else None
         if op.type != X86_OP_MEM or op.size != 4:
             return None
         found = self.address(one, op, state)
-        return found.const if found and _is_stack(found) else found
+        return found.const if found and is_stack(found) else found
 
     def _read(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Value | None:
         if op.type == X86_OP_IMM:
@@ -237,8 +211,10 @@ class Flow:
         place = self.place(one, op, state)
         if place is None:
             return None
-        if place not in state.held:  # an argument, or what a call may have changed
-            state.held[place] = self._new(one, place, state)
+        is_private = one.address in self._private
+        # What a variable without an address held there says nothing of another one that has its place now.
+        if place not in state.held or place in state.private and not is_private:
+            state.put(place, self._new(one, place, state), is_private=is_private)
         return state.held[place]
 
     @staticmethod
@@ -280,6 +256,7 @@ class Flow:
         name, ops = one.mnemonic, one.operands
         if name[0] == "j" or name == "nop":
             return
+        state.take(one)
         if name == "call":
             self._call(one, state)
         elif name in ("push", "pop"):
@@ -300,13 +277,13 @@ class Flow:
         place = self.place(one, ops[0], state) if ops and one.operands[0].access & capstone.CS_AC_WRITE else None
         names = {one.reg_name(register) for register in written}
         size = self.width(one, ops[0], state) if one.mnemonic.split()[-1] in _STRINGS else None
-        for register in {whole(name) for name in names} & {*_REGISTERS} - {place}:
+        for register in {whole(name) for name in names} & {*REGISTERS} - {place}:
             passed = state.held[register].plus(Value(size)) if size and register in ("esi", "edi") else None
             state.held[register] = passed or self._new(one, register, state)
             if lookup:
                 self._lookups[state.held[register].terms[0][0]] = lookup
         if place is not None:
-            state.held[place] = result or self._new(one, place, state)
+            state.put(place, result or self._new(one, place, state), is_private=one.address in self._private)
             if lookup:
                 self._lookups[state.held[place].terms[0][0]] = lookup
         if "eflags" in names or not keeps_flags(one.mnemonic):
@@ -322,24 +299,16 @@ class Flow:
         return None if count.terms or count.base or count.const < 0 else op.size * count.const
 
     def _overwrite(self, one: capstone.CsInsn, state: State) -> None:
-        """Forgets the places on the stack that a number of another size, or a whole row, is written to."""
-        name, ops, size = one.mnemonic, one.operands, 0
-        start: Value | None = None
-        if "movs" in name.split()[-1] and name != "movsx" or "stos" in name:
-            start, size = state.held["edi"], 1 << 31
-        elif ops and ops[0].type == X86_OP_MEM and (ops[0].access & capstone.CS_AC_WRITE or name in _FLOAT_STORES):
-            start, size = self.address(one, ops[0], state), ops[0].size
-        if start and _is_stack(start):
-            for place in [each for each in state.held if isinstance(each, int)]:
-                if start.const - 4 < place < start.const + size and (size != 4 or place != start.const):
-                    del state.held[place]
-        elif size:  # it may be the same memory by another address
-            self._forget_memory(state)
-
-    @staticmethod
-    def _forget_memory(state: State) -> None:
-        for place in [each for each in state.held if isinstance(each, Value)]:
-            del state.held[place]
+        """Forgets all that a write to memory may change, but the place that `_assign` tells of."""
+        if one.mnemonic.split()[-1] in _STRINGS:
+            row = state.held["edi"]
+            state.overwrite(row, 1 << 31, is_frames=is_frame(row), is_told=False)
+            return
+        for number, op in writes(one):
+            used = [whole(one.reg_name(each)) for each in (op.mem.base, op.mem.index) if each]
+            is_frames = any(name == "esp" or name in REGISTERS and is_frame(state.held[name]) for name in used)
+            is_told = number == 0 and bool(op.access & capstone.CS_AC_WRITE)
+            state.overwrite(self.address(one, op, state), op.size, is_frames=is_frames, is_told=is_told)
 
     def _lookup(self, one: capstone.CsInsn, state: State) -> tuple[int, Value] | None:
         """(where a table of bytes in the code is, the index) if one is read into an empty register."""
@@ -348,7 +317,7 @@ class Flow:
         site = self._site.get(one.address + one.disp_offset) if one.disp_offset else None
         if site is None or site.target_kind != "self":
             return None
-        register = _WHOLE.get(one.reg_name(one.operands[0].reg))
+        register = WHOLE.get(one.reg_name(one.operands[0].reg))
         if one.mnemonic == "mov" and state.held.get(register) != Value():
             return None
         found = self.address(one, one.operands[1], state)
@@ -359,32 +328,39 @@ class Flow:
         value = self._read(one, op, state) if is_push else None
         top = state.held["esp"]
         moved = top.plus(Value(-4 if is_push else 4))
-        slot = (moved if is_push else top).const if _is_stack(top) else None
+        slot = (moved if is_push else top).const if is_stack(top) else None
         if is_push:
             # A register that still holds the caller's value is saved, and no argument.
             is_saved = value is not None and value.terms[:1] and value.terms[0][0][0] == "in"
             state.pushed += 0 if is_saved else 4
             if slot is not None:
-                state.held[slot] = value or self._new(one, slot, state)
+                state.put(slot, value or self._new(one, slot, state))
+            else:  # it may be a place that is held by another address
+                state.drop(stack=False)
         else:
-            place = self.place(one, op, state)
+            place = self.place(one, op, state) if op.type == X86_OP_REG else None
+            if place is None:  # one in memory
+                state.private = frozenset()
+                state.drop(stack=True)
             state.pushed = max(state.pushed - 4, 0)
             if place is not None:
                 state.held[place] = state.held.get(slot) or self._new(one, place, state)
         state.held["esp"] = moved
 
+    def callee(self, one: capstone.CsInsn) -> str:
+        """The name of the function that a call leads to, or `__imp_` and that of another file's. Empty if unknown."""
+        site = self._site.get(one.address + (one.imm_offset or one.disp_offset))
+        return site.target_name if site and (one.imm_offset or site.target_name.startswith("__imp_")) else ""
+
     def _call(self, one: capstone.CsInsn, state: State) -> None:
-        """All but a `__cdecl` function takes its arguments off the stack. What it was given the
-        address of may be changed, and so may all that is not on the stack."""
-        site = self._site.get(one.address + 1)
-        top = state.held["esp"]
-        given = {"ecx", "edx", *(range(top.const, top.const + state.pushed) if _is_stack(top) else ())}
-        for value in [value for place, value in state.held.items() if place in given and _is_stack(value)]:
-            state.held.pop(value.const, None)
-        self._forget_memory(state)
-        for name in _LOST_IN_CALLS:
-            state.held[name] = self._new(one, name, state)
-        name = site.target_name if site else ""
+        """All but a `__cdecl` function takes its arguments off the stack. It may change them,
+        all that is not on the stack, and what is on it if anybody was given an address there."""
+        name, top = self.callee(one), state.held["esp"]
+        state.drop(stack=state.is_taken)
+        if is_stack(top):
+            state.drop_below(top.const + state.pushed)
+        for lost in _LOST_IN_CALLS:
+            state.held[lost] = self._new(one, lost, state)
         after = self._all[self._at[one.address] + 1 :][:1]
         is_cleared = bool(after) and after[0].mnemonic == "add" and after[0].op_str.startswith("esp,")
         if not (is_cleared or name and "@" not in name or any(kind in name for kind in _CDECL)):

@@ -21,6 +21,7 @@ from projects.msvc_compile import MsvcUnitCompiler
 from projects.msvc_fixture import SHAPE, START, TABLE, build_project, has_tools
 from projects.msvc_layout import DATABASE, options_of, read_layout, split_command
 from projects.msvc_loop_plants import loop_cases
+from projects.msvc_slip_plants import slip_cases
 from projects.msvc_trap_plants import trap_cases
 from projects.msvc_walk_plants import walk_cases
 from symbols.plant_report import PlantReport, judge_plants
@@ -203,7 +204,7 @@ def run_msvc_plants() -> PlantReport | None:
             _adapter_cases(root, program), ({}, _permuter_case(units)),
             trap_cases(folder / "traps"), alias_cases(folder / "alias"),
             bounds_cases(folder / "bounds"), walk_cases(folder / "walks"),
-            loop_cases(folder / "loops"),
+            loop_cases(folder / "loops"), slip_cases(folder / "slips"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})

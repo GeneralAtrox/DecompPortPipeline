@@ -7,15 +7,16 @@ towards the side that is asked for, a comparison has to stop it.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import capstone
 
 from core.schema import RelocSite
 from projects.msvc_counts import COUNT, Counts, is_count
-from projects.msvc_flow import MEET, State
+from projects.msvc_flow import MEET
 from projects.msvc_jumps import counted_from
-from projects.msvc_values import Ranges, Symbol, Value, folded
+from projects.msvc_state import State
+from projects.msvc_values import Ranges, Symbol, Terms, Value, folded, parts_of
 
 LEAST, MOST = 0, 1
 _MOST_STEPS = 2000
@@ -28,10 +29,14 @@ class _EndlessError(Exception):
 @dataclass(frozen=True, slots=True)
 class End:
     """What a value is at its least or most on one way. `is_part`: comparisons only tell this of a part of
-    it, and the rest is unknown."""
+    it, and the rest is unknown. `others` are unknowns in it of which the other end is known, together."""
 
     value: Value
     is_part: bool = False
+    others: tuple[tuple[Terms, int], ...] = ()
+
+    def moved(self, by: int) -> End:
+        return replace(self, value=replace(self.value, const=self.value.const + by))
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,8 +52,8 @@ class _Asked:
 
 
 class Spans(Counts):
-    def __init__(self, code: bytes, sites: Sequence[RelocSite]) -> None:
-        super().__init__(code, sites)
+    def __init__(self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] = ()) -> None:
+        super().__init__(code, sites, private)
         # {unknown: the most that it is, counted from its variable's start}, as only a whole loop can tell
         self.capped: dict[Symbol, int] = {}
         self._steps = 0
@@ -71,10 +76,10 @@ class Spans(Counts):
         return {number + counted.const for terms, number in self.excluded(one) if terms == counted.terms}
 
     def top(self, value: Value, one: capstone.CsInsn, state: State, name: str) -> int | None:
-        """The most that a pointer into a variable is, counted from its start, if an unknown index starts at
-        0. None if nothing stops it."""
+        """The most that a pointer into a variable is, counted from its start. None if nothing stops it,
+        or if it has any part of which no most is known."""
         ends, origins = self.ends(value, one, state, MOST, name), self.origins(value)
-        if not ends or origins is None or any(own < 0 for each in ends for _, own in each.value.terms):
+        if not ends or origins is None or any(each.value.terms for each in ends):
             return None
         most, spacing = max(each.value.const for each in ends), origins.spacing
         if spacing and all(root.base == name for root in origins.roots):
@@ -94,7 +99,7 @@ class Spans(Counts):
         meets = [one for one in low.terms if one[0][0] == MEET]
         rest = Value(low.const, tuple(one for one in low.terms if one[0][0] not in (MEET, "start")))
         is_address = any(symbol[0] == "start" for symbol, _ in low.terms)
-        first = End(rest, is_told and bool(rest.terms))
+        first = End(rest, is_told and bool(rest.terms), parts_of(ranges, rest, 1 - asked.end))
         if not meets:
             if is_address:  # of who knows what
                 raise _EndlessError
@@ -156,4 +161,7 @@ def _sum(one: End, other: End, factor: int) -> End:
     total = scaled and one.value.plus(scaled)
     if total is None:
         raise _EndlessError
-    return End(total, one.is_part or other.is_part)
+    others = tuple(
+        (tuple((symbol, own * factor) for symbol, own in terms), number * factor) for terms, number in other.others
+    )
+    return End(total, one.is_part or other.is_part, one.others + others)

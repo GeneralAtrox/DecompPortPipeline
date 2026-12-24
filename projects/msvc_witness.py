@@ -24,8 +24,11 @@ from core.schema import RelocSite
 from formats import FormatError, ObjectUnit
 from formats.base import SymbolDef
 from matching.linked_target import LinkedTarget
+from matching.multi_ver import CompileJob
 from matching.reloc_compare import RelocComparer, is_real_name, without_local_index
 from projects.msvc_bounds import ADDRESS, VariableBounds, addresses_of, sharing
+from projects.msvc_listing import apart_job, code_job, listed_sizes
+from projects.msvc_locals import private_uses
 from projects.msvc_origins import Origins, is_start_up
 from projects.msvc_target import UnitNames, renamed
 
@@ -33,17 +36,17 @@ _NUMBERED = re.compile(r"_\$E\d+")  # the start-up functions of a file's own var
 _STATED = "_$E_"
 _UNPROVEN = "unproven: "
 _Place = tuple[SymbolDef, int]
-_Apart = tuple[ObjectUnit, Mapping[str, int]]
+_Compile = Callable[[Callable[[CompileJob], CompileJob]], tuple[ObjectUnit, str]]
 
 
 class UnitTarget:
     """The program as one compiled unit sees it, which knows more of its own names than the map.
 
-    `apart` gives the unit compiled with `/Ob0`, and the sizes in its listing. It is only asked if a
-    function is a witness, or refers to a place inside of a variable that has no value."""
+    `again` gives the unit and its listing as another compile job makes them. It is only asked if a function
+    is a witness, or refers to a place inside of a variable that has no value, or out of any."""
 
-    def __init__(self, names: UnitNames, unit: ObjectUnit, apart: Callable[[], _Apart]) -> None:
-        self._names, self._raw, self._compile_apart = names, unit, apart
+    def __init__(self, names: UnitNames, unit: ObjectUnit, again: _Compile) -> None:
+        self._names, self._raw, self._again = names, unit, again
         self._data = {
             section.index for section in unit.sections if not (section.executable or section.is_comdat)
         }
@@ -56,7 +59,7 @@ class UnitTarget:
         public = {one.name for one in unit.symbols if one.storage_class == "external" and one.section}
         unclaimed = {name: vas for name, vas in names.whole.own.get("", {}).items() if name in public}
         self._own = {**unclaimed, **names.own}
-        self._bounds = VariableBounds(unit, self._listed)
+        self._bounds = VariableBounds(unit, self._listed, self._private)
         self._said_by_map = list(self._by_map())
         self._lock = threading.RLock()  # what one thread asks for first, the others wait for
         self._linked: dict[frozenset, LinkedTarget] = {}
@@ -67,12 +70,24 @@ class UnitTarget:
         return Origins(self._apart[0])
 
     @cached_property
-    def _apart(self) -> _Apart:
-        return self._compile_apart()
+    def _apart(self) -> tuple[ObjectUnit, str]:
+        return self._again(apart_job)
+
+    @cached_property
+    def _listing(self) -> str:
+        return self._again(code_job)[1]
+
+    @cached_property
+    def _sizes(self) -> Mapping[str, int]:
+        return listed_sizes(self._apart[1])
 
     def _listed(self) -> Mapping[str, int]:
         with self._lock:
-            return self._apart[1]
+            return self._sizes
+
+    def _private(self, code: bytes, sites: Sequence[RelocSite]) -> Collection[int]:
+        with self._lock:
+            return private_uses(self._listing, code, sites)
 
     def _by_map(self) -> Iterator[_Place]:
         for name, symbol in self._variables.items():

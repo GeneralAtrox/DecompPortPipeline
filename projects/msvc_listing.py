@@ -1,4 +1,5 @@
-"""What a unit's assembly listing says that its object does not: how long the variables are.
+"""What a unit's assembly listings say that its object does not: how long the variables are, and which
+of a function's own each instruction uses (see `msvc_locals`).
 
 An object gives its symbols no sizes, so a variable seems to reach up to the next one. MSVC 6 keeps the
 place in `.bss` of a `static` that nothing refers to, but not its name: that place then seems to be the
@@ -22,15 +23,26 @@ _EMPTY = re.compile(rf"^({MSVC_NAME})\s+(D[BWDFQT])\s+([0-9A-Fa-f]+)H DUP \(\?\)
 
 def apart_job(job: CompileJob) -> CompileJob:
     """The same compile with every function on its own, and with a listing."""
-    more = (_APART, rf"/Fa{{tmp}}\{_LISTING}")
+    return _with_flags(job, _APART, rf"/Fa{{tmp}}\{_LISTING}")
+
+
+def code_job(job: CompileJob) -> CompileJob:
+    """The same compile with a listing that also has the bytes of the code."""
+    return _with_flags(job, "/FAc", rf"/Fa{{tmp}}\{_LISTING}")
+
+
+def _with_flags(job: CompileJob, *more: str) -> CompileJob:
     flags = tuple(one for flag in job.flags for one in ((*more, flag) if flag == "/c" else (flag,)))
     return dataclasses.replace(job, flags=flags)
 
 
-def listed_sizes(folder: Path) -> dict[str, int]:
-    """{variable without a value: its size}, by the listing in a compile's folder, if there is one."""
+def listing_in(folder: Path) -> str:
+    """The listing in a compile's folder. Empty if there is none."""
     path = folder / _LISTING
-    if not path.is_file():
-        return {}
-    rows = _EMPTY.findall(path.read_bytes().decode("latin-1"))
+    return path.read_bytes().decode("latin-1") if path.is_file() else ""
+
+
+def listed_sizes(listing: str) -> dict[str, int]:
+    """{variable without a value: its size}"""
+    rows = _EMPTY.findall(listing)
     return {steady_name(name): _UNITS[unit] * int(count, 16) for name, unit, count in rows}
