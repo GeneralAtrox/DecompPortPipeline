@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
@@ -31,6 +32,9 @@ class Steps:
         self._lookups: dict[Symbol, tuple[int, Value]] = {}  # {what a table of bytes gave: (it, the index)}
         self._masks: set[Symbol] = set()  # what is 0 or -1, as a comparison tells without a jump
         self.chosen: dict[Symbol, Value] = {}  # {what is 0 or a value, by such a mask: that value}
+        self.small: dict[Symbol, int] = {}  # {what has no more bits than a mask or a part of a register: its most}
+        self._takes: Callable[[list[int]], int] | None = min  # which of several sizes a function is taken for
+        self._unsure: set[int] = set()  # the calls of functions whose names leave that open
         self._is_framed = False
 
     def is_framed(self, state: State) -> bool:
@@ -61,10 +65,14 @@ class Steps:
         found = self.address(one, op, state)
         return found.const if found and is_stack(found) else found
 
+    def named_number(self, one: capstone.CsInsn) -> Value | None:
+        """The address of a variable that an instruction has as its number."""
+        site = self._site.get(one.address + one.imm_offset) if one.imm_offset else None
+        return Value(site.addend, (), site.target_name) if site else None
+
     def _read(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Value | None:
         if op.type == X86_OP_IMM:
-            site = self._site.get(one.address + one.imm_offset) if one.imm_offset else None
-            return Value(site.addend, (), site.target_name) if site else Value().plus(Value(op.imm))
+            return self.named_number(one) or Value().plus(Value(op.imm))
         place = self.place(one, op, state)
         if place is None:
             return None
@@ -133,9 +141,9 @@ class Steps:
 
     def _assign(self, one: capstone.CsInsn, state: State) -> None:
         ops, (_, written) = one.operands, one.regs_access()
+        chosen, most = self._chosen(one, state), self._most_bits(one, state)  # of what memory holds until now
         self._overwrite(one, state)
-        result = self._result(one, state) if ops else None
-        lookup, chosen = self._lookup(one, state), self._chosen(one, state)
+        result, lookup = self._result(one, state) if ops else None, self._lookup(one, state)
         place = self.place(one, ops[0], state) if ops and one.operands[0].access & capstone.CS_AC_WRITE else None
         names = {one.reg_name(register) for register in written}
         size = self.width(one, ops[0], state) if one.mnemonic.split()[-1] in _STRINGS else None
@@ -148,8 +156,8 @@ class Steps:
             state.put(place, result or self._new(one, place, state), is_private=one.address in self._private)
             if lookup:
                 self._lookups[state.held[place].terms[0][0]] = lookup
-            if one.mnemonic in ("and", "sbb") and result is None:
-                self._note_mask(one, state.held[place].terms[0][0], chosen)
+            if result is None:
+                self._note_mask(one, state.held[place].terms[0][0], chosen, most)
         is_sure = "eflags" in names and one.mnemonic != "imul"
         if one.mnemonic in _SHIFTS:  # by nothing leaves the flags as they were
             is_sure = ops[-1].type == X86_OP_IMM and bool(ops[-1].imm & 31)
@@ -206,13 +214,30 @@ class Steps:
                     return other
         return None
 
-    def _note_mask(self, one: capstone.CsInsn, made: Symbol, chosen: Value | None) -> None:
-        first, second = one.operands
-        if one.mnemonic == "sbb" and first.type == second.type == X86_OP_REG and first.reg == second.reg:
+    @staticmethod
+    def _most_bits(one: capstone.CsInsn, state: State) -> int | None:
+        """The most that an instruction makes, if that has fewer bits than a register. None if it may have all."""
+        name, ops = one.mnemonic, one.operands
+        if name == "and" and ops[1].type == X86_OP_IMM and ops[0].size == 4:
+            return ops[1].imm if ops[1].imm >= 0 else None
+        if name == "movzx":
+            return (1 << 8 * ops[1].size) - 1
+        if name == "shr" and ops[1].type == X86_OP_IMM and ops[0].size == 4 and ops[1].imm & 31:
+            return (1 << 32 - (ops[1].imm & 31)) - 1
+        if name[:3] == "set" and ops[0].type == X86_OP_REG:
+            return 1 if state.held.get(WHOLE.get(one.reg_name(ops[0].reg))) == Value() else None
+        return None
+
+    def _note_mask(self, one: capstone.CsInsn, made: Symbol, chosen: Value | None, most: int | None) -> None:
+        ops = one.operands
+        if one.mnemonic == "sbb" and ops[0].type == ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
             self._masks.add(made)
-        self.chosen.pop(made, None)
-        if chosen is not None:
-            self.chosen[made] = chosen
+        for known, own in (self.chosen, chosen), (self.small, most):
+            known.pop(made, None)
+            if own is not None:
+                known[made] = own
+        if chosen is not None and made in dict(chosen.terms):  # what was read there has the same name
+            del self.chosen[made]
 
     def _stack(self, one: capstone.CsInsn, state: State) -> None:
         is_push, op = one.mnemonic == "push", one.operands[0]
@@ -255,9 +280,12 @@ class Steps:
         all that is not on the stack, and what is on it if anybody was given an address there."""
         name, top, size = self.callee(one), state.held["esp"], state.held["eax"]
         pushed, sizes = state.bytes_pushed(), stack_bytes(name)
-        if len(sizes) > 1:  # what was pushed only tells which if nothing else was put there for the function
-            sizes = [each for each in sizes if each <= pushed and top.const + pushed not in state.moved()]
+        if len(sizes) > 1 and is_stack(top):  # nothing tells but that they were not on the stack ahead of all
+            sizes = [each for each in sizes if each <= -top.const]
         given = sizes[0] if len(sizes) == 1 else None
+        if len(sizes) > 1:
+            self._unsure.add(one.address)
+            given = self._takes(sizes) if self._takes else None
         state.drop(stack=state.is_taken)
         if is_stack(top):
             state.drop_below(top.const + (pushed if given is None else given))

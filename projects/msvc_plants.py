@@ -27,6 +27,8 @@ from projects.msvc_loop_plants import loop_cases
 from projects.msvc_slip_plants import slip_cases
 from projects.msvc_trap_plants import trap_cases
 from projects.msvc_walk_plants import walk_cases
+from projects.msvc_wash_plants import wash_cases
+from projects.msvc_wrap_plants import wrap_cases
 from symbols.plant_report import PlantReport, judge_plants
 
 _SHAPE, _TABLE, _START = "src/shape.cpp", "src/table.cpp", "src/start.cpp"
@@ -209,7 +211,7 @@ def run_msvc_plants() -> PlantReport | None:
             bounds_cases(folder / "bounds"), walk_cases(folder / "walks"),
             loop_cases(folder / "loops"), slip_cases(folder / "slips"),
             escape_cases(folder / "escapes"), drift_cases(folder / "drifts"),
-            hidden_cases(folder / "hidden"),
+            hidden_cases(folder / "hidden"), wash_cases(folder / "wash"), wrap_cases(folder / "wrap"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})

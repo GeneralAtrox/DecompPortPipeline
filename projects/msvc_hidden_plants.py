@@ -119,7 +119,8 @@ _WALKS = {
     ),
 }  # fmt: skip
 _END = ("&g_pub_target", "&z_local[2]")
-_RIGHT_WALK = f"{_OVER}; int m = (a & 1) ? d : 0; int q = (int)z_local + m; {_READ};".replace(*_END)
+_ONE_READ = "v += *(int*)q * 3; } return v;"
+_RIGHT_WALK = f"{_OVER}; int m = (a & 1) ? d : 0; int q = (int)z_local + m; {_ONE_READ}".replace(*_END)
 
 
 def _functions(bodies: dict[str, str]) -> str:

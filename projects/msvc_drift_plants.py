@@ -169,7 +169,7 @@ _RIGHT = {
     "right_dead": "if (v >= 1) { int a = long_one(v); volatile int k = 1; if (k == 2) a += long_one(a); "
     "if (v <= 16) return g_my_pub[v - 1] * 9 + a; } return v;",
     "right_kept": "if (v >= 16 && v < 32) { int* p = &g_my_pub[v - 16]; int a = seen(p); volatile int d = (int)p; "
-    "a = c_two(a, 1); return a + *(int*)d * 9; } return v;",
+    "a += c_two(v, 1); return a + *(int*)d * 9; } return v;",
 }  # fmt: skip
 
 

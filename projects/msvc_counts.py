@@ -13,9 +13,10 @@ from projects.msvc_flow import MEET
 from projects.msvc_jumps import Test
 from projects.msvc_loops import Loops
 from projects.msvc_state import Place, State
-from projects.msvc_values import COUNT, Range, Symbol, Terms, Value, folded, learned, shared, unknown
+from projects.msvc_values import COUNT, Range, Symbol, Terms, Value, folded, learned, shared, told_of, unknown
 
 _MOST_ROUNDS = 100
+_MOST_NUMBER = (1 << 31) - 1
 
 
 def count_of(loop: int) -> Symbol:
@@ -161,14 +162,17 @@ class Counts(Loops):
         for ways in self.edges.values():
             yield from (state for one, state in ways.items() if body is None or one in body)
 
-    def _learn(self, state: State, value: Value, known: Range) -> None:
-        found = learned(state.ranges, value, known)
+    def _learn(self, state: State, key: Terms, known: Range, value: Value | None = None) -> None:
+        """Adds what is known of unknowns, or of what now stands for them."""
+        is_same = value is None or value == Value(0, key)
+        found = told_of(state.ranges, key, known) if is_same else learned(state.ranges, value, known)
         if found is None:
             self._unreached.add(id(state))
         else:
             state.ranges = found
 
     def _settle(self) -> None:
+        self.chosen = {symbol: self.put(value) for symbol, value in self.chosen.items()}
         for state in self._states():
             numbers, ranges = _numbers(state), state.ranges
             state.held = {
@@ -177,7 +181,7 @@ class Counts(Loops):
             }
             state.ranges = {}
             for key, own in ranges.items():
-                self._learn(state, Value(0, key) if is_count(key) else self.put(Value(0, key), numbers), own)
+                self._learn(state, key, own, None if is_count(key) else self.put(Value(0, key), numbers))
             if state.tested:
                 value = self.put(state.tested.value, numbers)
                 state.tested = Test(value, state.tested.number, state.tested.kind)
@@ -189,14 +193,14 @@ class Counts(Loops):
         body, (_, back), count = self.loops[head], self._ways(head), count_of(head)
         alone: Terms = ((count, 1),)
         for state in self._states():
-            self._learn(state, unknown(count), Range(0, None))
+            self._learn(state, alone, Range(0, None))
         keys = {key for _, state in back for key in state.ranges}
         keys |= {shared(state.tested.value.terms)[0] for _, state in back if state.tested and state.tested.value.terms}
         for key in sorted({alone} | {key for key in keys if self._is_steady(key, count, body)}, key=repr):
-            value = Value(0, key).times(1 if dict(key)[count] > 0 else -1)
-            most = self._most(head, value, dict(value.terms)[count])
+            is_up = dict(key)[count] > 0
+            most = self._most(head, key, Value(0, key).times(1 if is_up else -1), abs(dict(key)[count]))
             for state in self._states(None if key == alone else body) if most is not None else ():
-                self._learn(state, value, Range(None, most))
+                self._learn(state, key, Range(None, most) if is_up else Range(-most, None))
 
     def _is_steady(self, key: Terms, count: Symbol, body: Collection[int]) -> bool:
         """Whether all in a sum but the loop's own count stays as it is in the loop."""
@@ -210,25 +214,33 @@ class Counts(Loops):
                 return False
         return True
 
-    def _most(self, head: int, value: Value, step: int) -> int | None:
+    def _most(self, head: int, key: Terms, value: Value, step: int) -> int | None:
         """The most that a value is ahead of a round, if every round moves it up by a step and each way back
-        asks how far it is, or whether it has met a number."""
+        asks how far it is, whether it has met a number, or whether it is in a row that no step leads over. The
+        value is the unknown part `key` or that less than 0."""
         ahead, back = self._ways(head)
         first = value.replaced(count_of(head), Value())
         starts = [folded(state.ranges, first, 1)[0] for _, state in ahead]
         if any(one.terms or one.base for one in starts):
             return None
-        most, met = max(one.const for one in starts), set()
+        most, met, ends = max(one.const for one in starts), set(), []
+        start = most
         is_exact = not first.terms
         for before, state in back:
             known = folded(state.ranges, value, 1)[0]
             if not known.terms:
                 most = max(most, known.const + step)
                 continue
+            if (row := _row_ahead(state.ranges.get(key, Range()), value.terms == key, start, step)) is not None:
+                most = max(most, row[0] - 1 + step)
+                ends.append(row[1])
+                continue
             number = self._number_met(before, head, state, value)
             if number is None or step != 1 and not (is_exact and (number - first.const) % step == 0):
                 return None
             met.add(number)
+        if most > _MOST_NUMBER or any(end < most for end in ends):  # it may wrap, or get behind a row
+            return None
         return most if not met else max(met) if len(met) == 1 and most <= max(met) else None
 
     def _number_met(self, before: int, head: int, state: State, value: Value) -> int | None:
@@ -245,6 +257,13 @@ class Counts(Loops):
             return None
         number, rest = divmod(test.number - test.value.const, factor)
         return None if rest else number
+
+
+def _row_ahead(known: Range, is_up: bool, start: int, step: int) -> tuple[int, int] | None:
+    """The first row of numbers that a value is none of, from `start` on, if it is as long as a step. The value
+    counts the other way than what is `known` unless `is_up`."""
+    rows = known.barred if is_up else {(-last, -first) for first, last in known.barred}
+    return min((row for row in rows if row[1] >= start and row[1] - row[0] + 1 >= step), default=None)
 
 
 def _numbers(state: State) -> dict[Symbol, int]:

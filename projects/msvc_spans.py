@@ -16,7 +16,7 @@ from projects.msvc_counts import COUNT, Counts, is_count
 from projects.msvc_flow import MEET
 from projects.msvc_jumps import counted_from
 from projects.msvc_state import State
-from projects.msvc_values import START, Ranges, Symbol, Terms, Value, folded, learned, parts_of
+from projects.msvc_values import START, Ranges, Symbol, Terms, Value, folded, learned, parts_of, told_of
 
 LEAST, MOST = 0, 1
 _MOST_STEPS = 2000
@@ -154,14 +154,12 @@ class Spans(Counts):
 
     def _of_meet(self, symbol: Symbol, here: tuple[Ranges, int], asked: _Asked) -> list[End]:
         """The same for what a place holds where ways meet. What is known `here`, in the ranges of a block, was so
-        on the way that was taken: those that it contradicts are left out. Where a way leads back to the
-        meet, the value may be of an earlier round than that, and all ways count."""
+        on the way that was taken: those that it contradicts are left out."""
         if asked.name and asked.end == MOST and symbol in self.capped:
             return [End(Value(self.capped[symbol]))]
         found: dict[End, None] = {}
         for before, state in self.edges[symbol[1]].items():
-            ranges = state.ranges if self.is_in_cycle(symbol[1]) else self._known_on(symbol[1], state, *here)
-            if ranges is None:
+            if (ranges := self._known_on(symbol, state, *here)) is None:
                 continue
             came = self.held(state, symbol[2])
             came = counted_from(came, asked.name) if came and asked.name else came
@@ -170,27 +168,30 @@ class Spans(Counts):
             found |= dict.fromkeys(self._ends(came, ranges, before, asked))
         return list(found)
 
-    def _known_on(self, head: int, state: State, ranges: Ranges, block: int) -> Ranges | None:
-        """What is known on one way into a block, and of that what is known behind it. None if that can't be."""
+    def _known_on(self, meet: Symbol, state: State, ranges: Ranges, block: int) -> Ranges | None:
+        """What is known on one way into the block of a meet, and of that what is known behind it. None if that
+        can't be. A value that was made of itself may be of an earlier round than what is known behind the
+        block: only what stays the same in all rounds then tells of it."""
         found: Ranges | None = state.ranges
+        head, is_carried = meet[1], self.is_carried(meet)
         for key, known in ranges.items() if self.is_over(head, block) else ():
+            if is_carried and not all(self.is_steady(symbol, head) for symbol, _ in key):
+                continue
             came = {symbol: self.held(state, symbol[2]) for symbol, _ in key if symbol[:2] == (MEET, head)}
             if None in came.values() or not all(symbol in came or self._stays(symbol, head) for symbol, _ in key):
                 continue
             value = Value(0, key).renamed(came)
-            if value is not None and (found := learned(found, value, known)) is None:
+            if value is not None:
+                found = learned(found, value, known) if came else told_of(found, key, known)
+            if found is None:
                 return None
         return found
 
     def _stays(self, symbol: Symbol, head: int) -> bool:
         """Whether an unknown still stands for the same behind the start of a block as ahead of it: it is only
         made again by going through that block again."""
-        if symbol[0] in ("in", START):
-            return True
-        home = symbol[1]
-        if symbol[0] == "made":
-            home = max((one for one in self.entry if one <= home), default=head)
-        return home != head and home in self.entry and self.is_over(home, head)
+        home = self.home(symbol)
+        return home is None or home != head and home in self.entry and self.is_over(home, head)
 
 
 def _sum(one: End, other: End, factor: int) -> End:

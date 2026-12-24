@@ -10,17 +10,13 @@ import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_loops import Loops
-from projects.msvc_names import (
-    CDECL, PASCAL, STDCALL, THISCALL, convention, gives_number, is_long_maths, is_long_shift,
-)  # fmt: skip
+from projects.msvc_names import convention, is_long_maths, is_long_shift, registers_given, stack_bytes
 from projects.msvc_state import REGISTERS, State, is_stack, whole, writes
-from projects.msvc_values import Symbol, Value, unknown
+from projects.msvc_values import Value, unknown
 
 _ENDLESS = 1 << 30  # bytes, where nobody knows how many
 _ASKS = ("cmp", "test", "nop")
 _FOLLOWED = ("mov", "lea", "add", "sub", "inc", "dec")
-# The registers that a function may be given anything in, by how it takes its arguments.
-_IN_REGISTERS = {CDECL: (), PASCAL: (), STDCALL: (), THISCALL: ("ecx",)}
 _CLEARS = {"xor": None, "sub": None, "sbb": None, "or": -1, "and": 0}  # {instruction: number that does it}
 
 
@@ -40,16 +36,16 @@ class Use:
 
 
 def uses_of(flow: Loops) -> Iterator[Use]:
-    """Those of all values that may be addresses of variables, and all that is read by."""
+    """Those of all values that may be addresses of variables, or be made of some, and all that is read by."""
     for head in sorted(flow.entry):
         for state in flow.edges[head].values():  # what only the stack held on one way, and nobody finds behind it
             for place, value in state.held.items():
-                if isinstance(place, int) and place not in flow.entry[head].held and value.may_be_address():
+                if isinstance(place, int) and place not in flow.entry[head].held and _is_asked(value):
                     yield Use(next(flow.block(head)), state, value, None)
         for one, state in flow.states(head):
             read = [*_at_addresses(flow, one, state)]
             found = [*_handed(flow, one, state), *_forgotten(flow, one, state), *_read_apart(flow, one, state)]
-            found = [each for each in found if each[0].may_be_address()]
+            found = [each for each in found if _is_asked(each[0])]
             kept = state.copy() if read or found else state
             for value, width, is_named in read:
                 yield Use(one, kept, value, width, is_named, is_read=True)
@@ -57,16 +53,33 @@ def uses_of(flow: Loops) -> Iterator[Use]:
                 yield Use(one, kept, value, width, is_named)
 
 
-def numbers_given(flow: Loops) -> dict[Symbol, list[Value]]:
-    """{the number that a function gave back: what it was given}. Whoever gave it an address may have got that
-    back, moved to anywhere, if it is then read by."""
-    found: dict[Symbol, list[Value]] = {}
-    for head in flow.entry:
-        for one, state in flow.states(head):
-            if one.mnemonic == "call" and gives_number(flow.callee(one)):
-                pushed = [state.held[place] for place in state.pushed if place in state.held]
-                found["made", one.address, "eax"] = [value for value, _, _ in _handed(flow, one, state)] + pushed
-    return found
+def _is_asked(value: Value) -> bool:
+    return value.may_be_address() or any(symbol[0] == "made" for symbol, _ in value.terms)
+
+
+def given_to(flow: Loops, one: capstone.CsInsn, state: State) -> list[Value]:
+    """All that a function may be given by a call: in registers, on the stack, and in what is on the stack
+    where others may read it. What another one left in `ecx` and `edx` is nothing that a function was given whose
+    name does not tell."""
+    top, sizes = state.held["esp"], stack_bytes(flow.callee(one))
+    slots = {*state.pushed}
+    if is_stack(top):
+        slots |= {*range(top.const, top.const + max(sizes, default=0), 4)}
+    if state.is_taken:
+        slots |= {place for place in state.held if isinstance(place, int) and place not in state.private}
+    name = flow.callee(one)
+    names = ("eax", "edx") if is_long_shift(name) else _in_registers(flow, one)
+    is_told = convention(name) is not None
+    found = [state.held[each] for each in names if is_told or not _is_left(state.held[each], each)]
+    return found + [state.held[place] for place in sorted(slots) if place in state.held]
+
+
+def _in_registers(flow: Loops, one: capstone.CsInsn) -> tuple[str, ...]:
+    return ("ecx", "edx")[:registers_given(flow.callee(one))]
+
+
+def _is_left(value: Value, name: str) -> bool:
+    return len(value.terms) == 1 and value == unknown(("made", value.terms[0][0][1], name))
 
 
 _Found = Iterator[tuple[Value, "int | None", bool]]
@@ -97,20 +110,19 @@ def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
     if name == "call" and is_long_shift(flow.callee(one)):
         yield from ((state.held[each], None, False) for each in ("eax", "edx"))
     elif name == "call":
-        names = _IN_REGISTERS.get(convention(flow.callee(one)), ("ecx", "edx"))
-        yield from ((state.held[each], 4, False) for each in names)
+        yield from ((state.held[each], 4, False) for each in _in_registers(flow, one))
     elif name.startswith("ret"):
         yield state.held["eax"], 0, False
     elif name == "push":
         value = state.held.get(flow.place(one, ops[0], state))
         yield from [(value, 4, False)] if value else ()
-    elif not _is_cleared(one):
+    elif not is_cleared(one):
         width = _width_behind(flow, one, state)
         if width != _ENDLESS:
-            yield from ((value, width, False) for value in _data(flow, one, state))
+            yield from ((value, width, False) for value in data_of(flow, one, state))
 
 
-def _is_cleared(one: capstone.CsInsn) -> bool:
+def is_cleared(one: capstone.CsInsn) -> bool:
     """Whether what an instruction seems to read makes no difference."""
     if one.mnemonic not in _CLEARS or len(one.operands) != 2:
         return False
@@ -121,7 +133,7 @@ def _is_cleared(one: capstone.CsInsn) -> bool:
     return is_same and _CLEARS[one.mnemonic] is None
 
 
-def _data(flow: Loops, one: capstone.CsInsn, state: State) -> list[Value]:
+def data_of(flow: Loops, one: capstone.CsInsn, state: State) -> list[Value]:
     """The values that go into what an instruction makes."""
     if one.mnemonic == "lea":
         return [state.held[name] for name in _registers(one, one.operands[1])]
@@ -129,7 +141,9 @@ def _data(flow: Loops, one: capstone.CsInsn, state: State) -> list[Value]:
     if one.mnemonic.split()[-1].startswith(("movs", "stos")):
         names = [each for each in names if each not in ("esi", "edi")]  # which are addresses there
     for op in one.operands:
-        if op.type == X86_OP_REG and op.access & capstone.CS_AC_READ:
+        if op.type == X86_OP_IMM and (value := flow.named_number(one)) is not None:
+            found.append(value)
+        elif op.type == X86_OP_REG and op.access & capstone.CS_AC_READ:
             names.append(one.reg_name(op.reg))
         elif op.type == X86_OP_MEM and op.access & capstone.CS_AC_READ:
             found.append(state.held.get(flow.place(one, op, state)))
@@ -173,7 +187,7 @@ def _forgotten(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
         kept = () if is_long_maths(flow.callee(one)) else state.pushed
     elif not (is_moved or one.mnemonic.startswith("rep") or one.mnemonic == "leave" or any(writes(one))):
         return
-    places = [each for each in state.held if isinstance(each, int) and state.held[each].may_be_address()]
+    places = [each for each in state.held if isinstance(each, int) and _is_asked(state.held[each])]
     if not places:
         return
     after = flow.after(one, state)

@@ -13,7 +13,7 @@ from collections import defaultdict
 from collections.abc import Collection, Iterator, Sequence
 
 import capstone
-from capstone.x86 import X86_OP_IMM, X86_OP_MEM
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from arch.base import DecoderPool
 from core.schema import RelocSite
@@ -27,6 +27,18 @@ _DECODERS = DecoderPool(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 _NEVER_RETURN = re.compile(r"__CxxThrowException@8|\?_Xran@.+@std@@[A-Z]+")
 _MOST_VISITS = 60
 _OUTSIDE = -1  # the block ahead of the first
+_FIRST = [("in", "esp", 1)]  # where the stack ended at first
+
+
+def _sets_end(one: capstone.CsInsn) -> bool:
+    """Whether an instruction puts the end of the stack elsewhere than so many bytes away."""
+    if not one.id or one.mnemonic == "leave":
+        return one.mnemonic == "leave"
+    is_moved = one.mnemonic in ("push", "call", "ret") or one.mnemonic in ("add", "sub") and (
+        one.operands[1].type == X86_OP_IMM
+    )
+    named = [one.reg_name(op.reg) for op in one.operands if op.type == X86_OP_REG and op.access & capstone.CS_AC_WRITE]
+    return "esp" in named and not is_moved
 
 
 class Flow(Steps):
@@ -51,10 +63,39 @@ class Flow(Steps):
         tables = [site.offset for site in sites if site.kind.endswith("DIR32") and self._is_apart(site.offset)]
         self._end = min(tables, default=len(code))
         self.never: set[tuple[int, int]] = set()  # (block, the next) of ways that are known not to be taken
+        # A function that puts the stack's end back by another register would hide a wrong guess of it.
+        self._is_counted = not any(map(_sets_end, self._all))
         self._follow()
 
     def _follow(self) -> None:
-        """Finds what is held ahead of each block that is reached."""
+        """Finds what is held ahead of each block that is reached. Where the names of functions leave open which
+        of several sizes they take off the stack, all are taken for the least, then all for the most: they are
+        if the stack ends behind them where it has to, as errors that go one way don't make up for each other."""
+        for self._takes in (min, max, None) if self._is_counted else (None,):
+            self._unsure.clear()
+            self._follow_once()
+            if not self._unsure or self._is_level():
+                return
+
+    def _is_level(self) -> bool:
+        """Whether the stack ends at every return where it was at first, and all unsure calls lead to one."""
+        leads: set[int] = set()
+        for head, entry in self.entry.items():
+            state = entry.copy()
+            for one in self.block(head):
+                if one.mnemonic.startswith("ret"):
+                    end = state.held["esp"]
+                    if end.const or end.base or [(symbol[0], symbol[2], own) for symbol, own in end.terms] != _FIRST:
+                        return False
+                    leads.add(head)
+                self._step(one, state)
+        is_new = True
+        while is_new:
+            found = {head for head in self.entry if self.next[head] & leads} - leads
+            leads, is_new = leads | found, bool(found)
+        return self._unsure <= {one.address for head in leads for one in self.block(head)}
+
+    def _follow_once(self) -> None:
         self.is_known = True
         self.entry: dict[int, State] = {}
         self.edges: dict[int, dict[int, State]] = defaultdict(dict)  # {block: {the one before: its end}}

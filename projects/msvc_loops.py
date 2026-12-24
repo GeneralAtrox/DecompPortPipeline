@@ -11,7 +11,7 @@ import capstone
 from projects.msvc_flow import MEET, Flow
 from projects.msvc_jumps import OTHERWISE, RELATION, keeps_flags
 from projects.msvc_state import Place, State
-from projects.msvc_values import Symbol, Terms, Value, unknown
+from projects.msvc_values import START, Symbol, Terms, Value, unknown
 
 _MOST_ORIGINS = 200
 _MOST_SOURCES = 2000
@@ -126,8 +126,8 @@ class Loops(Flow):
         return one in self._over[other]
 
     @cached_property
-    def _cyclic(self) -> dict[int, bool]:
-        """{block: whether it is in a cycle} of those that were asked for"""
+    def _carried(self) -> dict[Symbol, bool]:
+        """{unknown: whether it is made of itself} of those that were asked for"""
         return {}
 
     @cached_property
@@ -158,12 +158,28 @@ class Loops(Flow):
                 waiting += self.next[one]
         return False
 
-    def is_in_cycle(self, head: int) -> bool:
-        """Whether a way leads from a block back to it, be that a loop or a `goto` into the midst of one. What an
-        unknown of the block stands for may then be of an earlier round than what is known behind it."""
-        if head not in self._cyclic:
-            self._cyclic[head] = any(self.reaches(way, head) for way in self.next[head])
-        return self._cyclic[head]
+    def is_carried(self, symbol: Symbol) -> bool:
+        """Whether what a place holds where ways meet was made of what it held there before, in an earlier round of
+        a loop or of any other cycle. Where ways only meet within a loop, each round makes it anew."""
+        if symbol not in self._carried:
+            seen, waiting = set(), [symbol]
+            while waiting:
+                came = [one for value in self.came_from(waiting.pop()) for one, _ in value.terms]
+                waiting += {one for one in came if one not in seen}
+                seen |= set(came)
+            self._carried[symbol] = symbol in seen
+        return self._carried[symbol]
+
+    def home(self, symbol: Symbol) -> int | None:
+        """The block that an unknown is made in. None if it is what the function was given."""
+        if symbol[0] in ("in", START):
+            return None
+        return symbol[1] if symbol[0] != "made" else max((one for one in self.entry if one <= symbol[1]), default=-1)
+
+    def is_steady(self, symbol: Symbol, head: int) -> bool:
+        """Whether an unknown stays what it is however often a way leads back to a block."""
+        home = self.home(symbol)
+        return home is None or home != head and home in self.entry and not self.reaches(head, home)
 
     def is_made_of(self, value: Value, symbols: Collection[Symbol]) -> bool:
         """Whether a value is one of the unknowns, moved or not, on every way that leads to it."""
@@ -193,7 +209,7 @@ class Loops(Flow):
             for symbol, _ in one.terms:
                 if symbol in seen:
                     continue
-                for came in self._came_from(symbol):
+                for came in self.came_from(symbol):
                     if (whole := one.replaced(symbol, came)) is None:
                         return None
                     new = {came, whole} - found
@@ -203,7 +219,7 @@ class Loops(Flow):
                     return None
         return found
 
-    def _came_from(self, symbol: Symbol) -> set[Value]:
+    def came_from(self, symbol: Symbol) -> set[Value]:
         """What an unknown may be where ways met, or where a mask has chosen."""
         if symbol in self.chosen:
             return {Value(), self.chosen[symbol]}

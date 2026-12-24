@@ -64,6 +64,8 @@ def told(ranges: Ranges, test: Test | None, jump: str) -> dict[Terms, Range] | N
     if test is None:
         return dict(ranges)
     value, number = test.value, test.number
+    if test.kind != "place" and any(symbol[0] == START for symbol, _ in value.terms):
+        return dict(ranges)  # what is no pointer less a variable's start tells nothing
     if jump == "jne":
         return without(ranges, value, number, number)
     if jump in _SIGNS and test.kind != "place" and not number:

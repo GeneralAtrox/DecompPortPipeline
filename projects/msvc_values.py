@@ -15,6 +15,10 @@ START = "start"  # what a symbol is that stands for the address of a variable
 MEET = "meet"  # and one for what a place holds where ways meet with different values
 COUNT = "count"  # and one for how often a loop has gone round
 _MOST_TERMS = 6
+_LEAST, _MOST, _ALL = -(1 << 31), (1 << 31) - 1, 1 << 32  # numbers of 32 bits, and how many there are
+_MOST_WRAPS = 64
+# No index and no distance in a program is as far as this. What wraps to there, or from there, is out of any use.
+_FAR = _MOST - (1 << 16)
 
 
 def _signed(number: int) -> int:
@@ -73,9 +77,11 @@ class Value:
 
     def is_placed(self) -> bool:
         """Whether numbers can't tell of it, as it hangs on where a variable is: an address, or any sum of some.
-        Only how far something else is from the start of one variable is a number like any other."""
+        Only how far one pointer is from the start of a variable is a number like any other. What is no pointer
+        stands there as a multiple, or is how often a loop went round."""
         starts = [factor for symbol, factor in self.terms if symbol[0] == START]
-        return bool(self.base) or bool(starts) and (starts != [-1] or len(self.terms) == 1)
+        pointers = [symbol for symbol, factor in self.terms if factor == 1 and symbol[0] not in (START, COUNT)]
+        return bool(self.base) or bool(starts) and (starts != [-1] or len(pointers) != 1)
 
     def may_be_address(self) -> bool:
         """Or what is left of one that was subtracted, from which it can be made again."""
@@ -105,6 +111,15 @@ class Range(NamedTuple):
         is_out = self.least is not None and high < self.least or self.most is not None and low > self.most
         return is_out or any(first <= low and high <= last for first, last in self.barred)
 
+    def near(self, end: int) -> int | None:
+        """The least, or with `end` 1 the most, if it is known but for numbers that are too far to be meant: a sum
+        that is less than another number may as well have wrapped."""
+        if self[end] is not None:
+            return self[end]
+        if end:
+            return min((first - 1 for first, last in self.barred if last >= _FAR), default=None)
+        return max((last + 1 for first, last in self.barred if first <= -_FAR), default=None)
+
     def trimmed(self) -> Range | None:
         """With its ends moved over what is barred there. None if nothing is left."""
         least, most = self.least, self.most
@@ -125,20 +140,41 @@ def shared(terms: Terms) -> tuple[Terms, int]:
     return tuple((symbol, own // factor) for symbol, own in terms), factor
 
 
-def _of_unknown(value: Value, least: int | None, most: int | None) -> tuple[Terms, int | None, int | None]:
-    """(the unknown part of a value, between which numbers it is if the value is between these two)"""
-    key, factor = shared(value.terms)
-    ends = [None if end is None else end - value.const for end in (least, most)]
-    if factor < 0:
-        ends = [None if end is None else -end for end in reversed(ends)]
-    low, high = ends
-    return key, None if low is None else -(-low // abs(factor)), None if high is None else high // abs(factor)
+def _is_rounds(terms: Terms) -> bool:
+    """Whether a sum only grows with how often loops went round: it is then a whole number of any size."""
+    return all(symbol[0] == COUNT for symbol, _ in terms) and len({own > 0 for _, own in terms}) == 1
 
 
-def _undivided(value: Value) -> tuple[Terms, int]:
-    """(the unknown part of a value with its factors as they are, 1 or -1 for the way that it then counts)"""
+def _rows(value: Value, least: int, most: int) -> tuple[Terms, list[tuple[int, int]]]:
+    """(the unknown part of a value, the rows of numbers that it can be if the value is between these two). It
+    wraps at 32 bits, and so does the value: there are two rows then, one at either end of the numbers."""
     way = -1 if value.terms[0][1] < 0 else 1
-    return tuple((symbol, own * way) for symbol, own in value.terms), way
+    key = tuple((symbol, own * way) for symbol, own in value.terms)
+    least, most = max(least, _LEAST), min(most, _MOST)
+    if least > most:
+        return key, []
+    if most - least == _ALL - 1:
+        return key, [(_LEAST, _MOST)]
+    first = _signed(least - value.const if way > 0 else value.const - most)
+    last = first + most - least
+    return key, [(first, last)] if last <= _MOST else [(_LEAST, last - _ALL), (first, _MOST)]
+
+
+def _rounds(value: Value, least: int, most: int, start: int) -> tuple[Terms, int, int, int]:
+    """(the unknown part of a value that grows with the rounds of loops, the least from `start` on that it can be
+    if the value is between these two, the last one in that row, the first one of the next). The value wraps at
+    32 bits, but what is counted does not."""
+    key, factor = shared(value.terms)
+    low, high = max(least, _LEAST) - value.const, min(most, _MOST) - value.const
+    if factor < 0:
+        low, high, factor = -high, -low, -factor
+    low, high = (end + _ALL * max((start * factor - high) // _ALL, 0) for end in (low, high))
+    for _ in range(_MOST_WRAPS):
+        first, last = max(-(-low // factor), start), high // factor
+        low, high = low + _ALL, high + _ALL
+        if first <= last:
+            return key, first, last, -(-low // factor)
+    return key, max(-(-low // factor), start), _ALL, _ALL  # what is behind that is left open
 
 
 def _with(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range] | None:
@@ -150,6 +186,14 @@ def _with(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range] | None
     return {**ranges, key: left} if left != Range() else dict(ranges)
 
 
+def told_of(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range] | None:
+    """The ranges once more is known of one that they are of, or may be of. None if it can't be."""
+    was = ranges.get(key, Range())
+    low = max((one for one in (known.least, was.least) if one is not None), default=None)
+    high = min((one for one in (known.most, was.most) if one is not None), default=None)
+    return _with(ranges, key, Range(low, high, was.barred | known.barred))
+
+
 def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) -> dict[Terms, Range] | None:
     """The ranges once a value is known to lie between two numbers. None if it never does."""
     if value.is_placed():
@@ -157,16 +201,25 @@ def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) 
     if not value.terms:
         is_out = least is not None and value.const < least or most is not None and value.const > most
         return None if is_out else dict(ranges)
-    key, low, high = _of_unknown(value, least, most)
-    if any(symbol[0] != COUNT for symbol, _ in value.terms):
-        # A multiple of 32 bits may be small though the unknown is not: only the multiple is known then.
-        key, way = _undivided(value)
-        ends = [None if end is None else (end - value.const) * way for end in (least, most)]
-        low, high = ends[::way]
+    least, most = _LEAST if least is None else least, _MOST if most is None else most
+    if least > most:
+        return None
+    if _is_rounds(value.terms):
+        was = ranges.get(shared(value.terms)[0], Range())
+        key, first, last, after = _rounds(value, least, most, max(was.least or 0, 0))
+        return told_of(ranges, key, Range(first, None, _row(last + 1, after - 1)))
+    key, rows = _rows(value, least, most)
     was = ranges.get(key, Range())
-    low = max((one for one in (low, was.least) if one is not None), default=None)
-    high = min((one for one in (high, was.most) if one is not None), default=None)
-    return _with(ranges, key, Range(low, high, was.barred))
+    rows = [row for row in rows if not was.is_none_of(*row)]
+    if not rows:
+        return None
+    low, high = rows[0][0], rows[-1][1]
+    gap = _row(rows[0][1] + 1, rows[1][0] - 1) if len(rows) > 1 else frozenset()
+    return told_of(ranges, key, Range(None if low <= -_FAR else low, None if high >= _FAR else high, gap))
+
+
+def _row(first: int, last: int) -> frozenset[tuple[int, int]]:
+    return frozenset({(first, last)} if first <= last else ())
 
 
 def without(ranges: Ranges, value: Value, least: int, most: int) -> dict[Terms, Range] | None:
@@ -175,20 +228,23 @@ def without(ranges: Ranges, value: Value, least: int, most: int) -> dict[Terms, 
         return dict(ranges)
     if not value.terms:
         return None if least <= value.const <= most else dict(ranges)
+    # Whatever multiple is in the row without wrapping is none: that tells of the unknown itself.
+    key, factor = shared(value.terms)
+    low, high = sorted((least - value.const, most - value.const), reverse=factor < 0)
+    barred = {key: _row(-(-low // factor), high // factor) if least <= most else frozenset()}
+    if not _is_rounds(value.terms):
+        whole, rows = _rows(value, least, most)
+        barred[whole] = barred.get(whole, frozenset()) | frozenset(rows)
     found: dict[Terms, Range] | None = dict(ranges)
-    key, low, high = _of_unknown(value, least, most)
-    whole, way = _undivided(value)
-    row = tuple(sorted(((least - value.const) * way, (most - value.const) * way)))
-    for terms, barred in {key: (low, high), whole: row}.items():  # no such number has a multiple in the row
-        was = ranges.get(terms, Range())
-        if found is not None and barred[0] <= barred[1]:
-            found = _with(found, terms, was._replace(barred=was.barred | {barred}))
+    for terms, some in barred.items():
+        if found is not None and some:
+            found = told_of(found, terms, Range(barred=some))
     return found
 
 
 def learned(ranges: Ranges, value: Value, known: Range) -> dict[Terms, Range] | None:
     """The ranges once all of this is known of a value. None if it can't be."""
-    found = narrowed(ranges, value, known.least, known.most)
+    found = narrowed(ranges, value, known.least, known.most) if known[:2] != (None, None) else dict(ranges)
     for row in known.barred:
         found = found if found is None else without(found, value, *row)
     return found
@@ -211,6 +267,10 @@ def either(one: Ranges, other: Ranges) -> dict[Terms, Range]:
     return found
 
 
+def _end_of(key: Terms, known: Range, end: int) -> int | None:
+    return known[end] if _is_rounds(key) else known.near(end)
+
+
 def folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
     """(the value with the least, or with `end` 1 the most, of all that has a known one in its place,
     whether there was any)"""
@@ -220,7 +280,7 @@ def folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
         factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
         if not factor or rest or any(own.get(symbol, 0) != each * factor for symbol, each in key):
             continue
-        number = known[end if factor > 0 else 1 - end]
+        number = _end_of(key, known, end if factor > 0 else 1 - end)
         if number is None:
             continue
         symbols = {symbol for symbol, _ in key}
@@ -235,7 +295,7 @@ def parts_of(ranges: Ranges, value: Value, end: int) -> tuple[tuple[Terms, int],
     for key, known in ranges.items():
         factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
         if factor and not rest and all(own.get(symbol, 0) == each * factor for symbol, each in key):
-            number = known[end if factor > 0 else 1 - end]
+            number = _end_of(key, known, end if factor > 0 else 1 - end)
             if number is not None:
                 found.append((tuple((symbol, own[symbol]) for symbol, _ in key), number * factor))
     return tuple(sorted(found, key=repr))
