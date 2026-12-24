@@ -2,7 +2,7 @@
 
 Four kinds: a program that differs from the expected one in one thing, a vtable with a pointer that
 is no function, a header that puts something elsewhere, and a wrong claim put before the score. The
-programs are built by Visual C++ 6 and only read; without that compiler the suite fails.
+programs are built by Visual C++ 6 and only read; without that compiler the suite is not run.
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from core.stamp import short_temp_dir
 from symbols.cold_emit import compile_header, emit_checks, emit_cold_header, identifiers
 from symbols.cold_eval import score_program
 from symbols.cold_fixtures import (
-    CLASSES, COMPILER, SIGNATURES, VARIANTS, Probe, ProbeFailed, build_probe, with_word,
+    CLASSES, COMPILER, SIGNATURES, VARIANTS, Probe, ProbeFailed, build_probe, has_tools, with_word,
 )  # fmt: skip
 from symbols.cold_model import ColdClass, ColdProgram
 from symbols.cold_types import recover_cold_program
@@ -217,8 +217,11 @@ def _run_kind(folder: Path, with_rtti: bool, build: Callable[..., Probe]) -> tup
     return faults | more_faults, controls | more_controls
 
 
-def run_cold_plants() -> PlantReport:
-    """Every fault has to be refused, every control accepted."""
+def run_cold_plants() -> PlantReport | None:
+    """Every fault has to be refused, every control accepted. None where Visual C++ 6.5 and its
+    linker are not on this machine."""
+    if not has_tools():
+        return None
     faults: dict[str, bool] = {}
     controls: dict[str, bool] = {}
     try:

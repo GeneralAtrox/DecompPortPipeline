@@ -136,7 +136,7 @@ D:\DecompilePipeline\
 │   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
-│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`
+│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py` and `projects/msvc_plants.py`
 │   ├── audit_checks.py          # The checks of the audit
 │   ├── audit_fixture.py         # One small, sound workspace for those plants and the tests
 │   ├── audit_plants.py          # Tampered workspaces to reject
@@ -186,7 +186,22 @@ D:\DecompilePipeline\
 │   ├── cross_build.py            # Same-game patch & cross-OS aligner (strings -> RTTI/vtables -> consts -> call graph)
 │   ├── symbol_library.py         # Catalogue of a PDB library: builds, their files and names, here or on another host
 │   ├── library_probes.py         # How a library on another host is read: ssh (read-only script on stdin) or a mount
-│   └── cross_game.py             # Laptop2 242-build library matcher (blind callee >=50 pairs, >=90%, MIN_OWN=50)
+│   ├── cross_game.py             # Laptop2 242-build library matcher (blind callee >=50 pairs, >=90%, MIN_OWN=50)
+│   ├── cold_types.py             # Classes of a stripped x86-32 program: vtables, inheritance, fields and sizes
+│   ├── cold_model.py             # What the cold synthesizer gives back, and a class while its evidence is gathered
+│   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks
+│   ├── cold_facts.py             # The facts gathered of one function, the values they are made of, and x87 code
+│   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
+│   ├── cold_flow.py              # Follows `this`, arguments and results through one function
+│   ├── cold_floats.py            # Floats that code only ever moves as integers
+│   ├── cold_layout.py            # From the reads and writes of an object to its fields
+│   ├── cold_sigs.py              # Calling conventions, argument bytes and results of functions without names
+│   ├── cold_thunks.py            # Takes out the jump table of an incremental link
+│   ├── cold_emit.py              # Recovered classes as a C++ header that MSVC 6 compiles to the same layout, with checks
+│   ├── cold_truth.py             # What a program's own PDB says, as the held-out truth
+│   ├── cold_eval.py              # Scores `cold_types` against it (`python -m symbols.cold_eval game.exe game.pdb`)
+│   ├── cold_fixtures.py          # Two small programs with known classes, with and without RTTI, for the plants
+│   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
@@ -251,6 +266,12 @@ D:\DecompilePipeline\
 │   ├── dtk_layout.py            # The three shapes of dtk projects, read into one
 │   ├── dtk_files.py             # configure.py, symbols.txt, splits.txt & config.yml, read and never run
 │   ├── dtk_tools.py             # dtk, objdiff and ninja, each with a time limit
+│   ├── generic_msvc.py          # Any Win32 MSVC project whose build writes a `compile_commands.json`
+│   ├── msvc_layout.py           # Its units, flags, linked programs and linker maps, as its own build describes them
+│   ├── msvc_target.py           # The program that a unit has to match: image, names and where each function ends
+│   ├── msvc_compile.py          # Any unit compiled on its own with the project's flags, against the linked program
+│   ├── msvc_fixture.py          # A small Windows program built by MSVC 6.5 in a temp folder, for the plants
+│   ├── msvc_plants.py           # Faults that the adapter has to refuse, for `dp.py audit --plant`; needs MSVC 6.5
 │   ├── generic_splat.py         # splat + asm-differ adapter (N64/PS1/PS2/PSP/Saturn/GBA/NDS)
 │   ├── splat_yaml.py            # The part of YAML that splat's files use
 │   ├── wave_judge.py            # A proving wave before the Mode A judge in rounds, until one is accepted

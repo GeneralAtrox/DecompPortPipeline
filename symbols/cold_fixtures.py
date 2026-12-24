@@ -187,7 +187,12 @@ class Probe:
 
 
 class ProbeFailed(RuntimeError):
-    """The compiler or linker is not there, or did not take the source."""
+    """The compiler or linker did not start, or did not take the source."""
+
+
+def has_tools() -> bool:
+    names = ("cl.exe", "link.exe", "c1xx.dll", "c2.dll")
+    return all(COMPILER.with_name(name).is_file() for name in names)
 
 
 def _run(command: Sequence[str | Path], folder: Path, result: Path) -> None:

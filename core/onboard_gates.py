@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 
 from compilers.plants import run_compiler_plants
 from symbols.cold_plants import run_cold_plants
@@ -36,8 +37,12 @@ SUITES = {
 
 
 def run_gates(as_json: bool = False) -> int:
-    """0 if every fault was rejected and every sound control accepted, else 1."""
-    reports = {name: run() for name, run in SUITES.items()}
+    """0 if every fault was rejected and every sound control accepted, else 1. A suite whose
+    compiler is not on this machine is named, and not counted."""
+    found = {name: run() for name, run in SUITES.items()}
+    if missing := [name for name, report in found.items() if report is None]:
+        print(f"not run, no compiler here: {', '.join(missing)}", file=sys.stderr)
+    reports = {name: report for name, report in found.items() if report is not None}
     return print_gates(reports, "onboard --plant", as_json)
 
 
