@@ -246,7 +246,9 @@ class Reach:
     def _is_of(self, value: Value, walk: _Walk) -> bool:
         """Whether an address is the walk's pointer, moved or not, or was made from it on some way."""
         name, size = walk.site.target_name, self._sizes[walk.site.target_name]
-        for each in self._flow.sources(value):
+        if (sources := self._flow.sources(value)) is None:
+            return True
+        for each in sources:
             symbols = {symbol for symbol, _ in each.terms}
             weight = each.weight(name)
             if symbols & walk.pointers or weight and count_of(walk.loop) in symbols:

@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from projects.msvc_values import Range, Ranges, Terms, Value, narrowed, start_of, without
+from projects.msvc_values import START, Range, Ranges, Terms, Value, narrowed, start_of, without
 
 OTHERWISE = {"jl": "jge", "jge": "jl", "jle": "jg", "jg": "jle", "jne": "je", "je": "jne",
               "jb": "jae", "jae": "jb", "jbe": "ja", "ja": "jbe", "js": "jns", "jns": "js"}  # fmt: skip
@@ -41,10 +41,13 @@ class Test:
 
 
 def counted_from(value: Value, name: str) -> Value | None:
-    """An address, less that of a variable. It is a plain number for one that is known to be in it."""
-    if value.base:
-        return Value(value.const, value.terms) if value.base == name else None
-    return value.plus(start_of(name).times(-1))
+    """An address, less that of a variable. It is a plain number for one that is known to be in it. None if it
+    is known to be no address in the variable, but twice that or counted from another one's, say."""
+    found = value.minus(start_of(name))
+    if found is None or found.base:
+        return None
+    starts = [one for one in found.terms if one[0][0] == START]
+    return found if starts in ([], [((START, 0, name), -1)]) else None
 
 
 def test_of(first: Value | None, second: Value | None) -> Test | None:
@@ -56,8 +59,8 @@ def test_of(first: Value | None, second: Value | None) -> Test | None:
     return Test(found, second.const, "place") if found else None
 
 
-def told(ranges: Ranges, test: Test | None, jump: str) -> dict[Terms, Range]:
-    """What is known of the unknowns where a jump is taken."""
+def told(ranges: Ranges, test: Test | None, jump: str) -> dict[Terms, Range] | None:
+    """What is known of the unknowns where a jump is taken. None if it never is."""
     if test is None:
         return dict(ranges)
     value, number = test.value, test.number
@@ -76,7 +79,7 @@ def told(ranges: Ranges, test: Test | None, jump: str) -> dict[Terms, Range]:
     return narrowed(ranges, value, *ends)
 
 
-def _told_unsigned(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range]:
+def _told_unsigned(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | None:
     """The same where both sides are taken for numbers without a sign: those below 0 are then the greatest."""
     is_below = jump in ("jb", "jbe")
     first = test.number + (jump in ("jbe", "ja"))  # of the greater ones

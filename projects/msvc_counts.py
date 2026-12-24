@@ -13,7 +13,7 @@ from projects.msvc_flow import MEET
 from projects.msvc_jumps import Test
 from projects.msvc_loops import Loops
 from projects.msvc_state import Place, State
-from projects.msvc_values import Symbol, Terms, Value, folded, narrowed, shared, unknown, without
+from projects.msvc_values import Range, Symbol, Terms, Value, folded, learned, shared, unknown
 
 COUNT = "count"
 _MOST_ROUNDS = 100
@@ -31,6 +31,24 @@ def is_count(key: Terms) -> bool:
 class Counts(Loops):
     def __init__(self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] = ()) -> None:
         super().__init__(code, sites, private)
+        for _ in range(_MOST_ROUNDS):
+            self._count()
+            if not (never := self._never_taken()):
+                return
+            # What was put together of such a way is not known any more, so all is asked again without it.
+            self.never |= never
+            for name in ("_over", "loops"):
+                self.__dict__.pop(name, None)
+            self._follow()
+        self._give_up()
+
+    def _never_taken(self) -> set[tuple[int, int]]:
+        """(block, the next) of each way for which the counts of loops tell that it is never taken."""
+        ways = [(before, head, state) for head, ways in self.edges.items() for before, state in ways.items()]
+        return {(before, head) for before, head, state in ways if id(state) in self._unreached}
+
+    def _count(self) -> None:
+        self._unreached: set[int] = set()  # the states that contradict themselves
         self.counted: dict[Symbol, Value] = {}  # {the unknown of a loop's first block: what it is}
         for _ in range(_MOST_ROUNDS):
             found: dict[Symbol, Value] = {}
@@ -144,19 +162,23 @@ class Counts(Loops):
         for ways in self.edges.values():
             yield from (state for one, state in ways.items() if body is None or one in body)
 
+    def _learn(self, state: State, value: Value, known: Range) -> None:
+        found = learned(state.ranges, value, known)
+        if found is None:
+            self._unreached.add(id(state))
+        else:
+            state.ranges = found
+
     def _settle(self) -> None:
         for state in self._states():
-            numbers, known = _numbers(state), {}
+            numbers, ranges = _numbers(state), state.ranges
             state.held = {
                 self.put(place, numbers) if isinstance(place, Value) else place: self.put(value, numbers)
                 for place, value in state.held.items()
             }
-            for key, own in state.ranges.items():
-                value = Value(0, key) if is_count(key) else self.put(Value(0, key), numbers)
-                known = narrowed(known, value, own.least, own.most)
-                for row in own.barred:
-                    known = without(known, value, *row)
-            state.ranges = known
+            state.ranges = {}
+            for key, own in ranges.items():
+                self._learn(state, Value(0, key) if is_count(key) else self.put(Value(0, key), numbers), own)
             if state.tested:
                 value = self.put(state.tested.value, numbers)
                 state.tested = Test(value, state.tested.number, state.tested.kind)
@@ -168,14 +190,14 @@ class Counts(Loops):
         body, (_, back), count = self.loops[head], self._ways(head), count_of(head)
         alone: Terms = ((count, 1),)
         for state in self._states():
-            state.ranges = narrowed(state.ranges, unknown(count), 0, None)
+            self._learn(state, unknown(count), Range(0, None))
         keys = {key for _, state in back for key in state.ranges}
         keys |= {shared(state.tested.value.terms)[0] for _, state in back if state.tested and state.tested.value.terms}
         for key in sorted({alone} | {key for key in keys if self._is_steady(key, count, body)}, key=repr):
             value = Value(0, key).times(1 if dict(key)[count] > 0 else -1)
             most = self._most(head, value, dict(value.terms)[count])
             for state in self._states(None if key == alone else body) if most is not None else ():
-                state.ranges = narrowed(state.ranges, value, None, most)
+                self._learn(state, value, Range(None, most))
 
     def _is_steady(self, key: Terms, count: Symbol, body: Collection[int]) -> bool:
         """Whether all in a sum but the loop's own count stays as it is in the loop."""

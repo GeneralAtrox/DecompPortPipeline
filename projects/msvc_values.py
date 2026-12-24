@@ -12,6 +12,7 @@ from typing import NamedTuple
 Symbol = tuple[str, int, "str | int | Value"]
 Terms = tuple[tuple[Symbol, int], ...]  # each symbol with its factor
 START = "start"  # what a symbol is that stands for the address of a variable
+MEET = "meet"  # and one for what a place holds where ways meet with different values
 _MOST_TERMS = 6
 
 
@@ -21,57 +22,57 @@ def _signed(number: int) -> int:
 
 @dataclass(frozen=True, slots=True)
 class Value:
-    """`base` is the variable whose start is counted from, or empty. A start that was subtracted is one of
-    the unknowns, and becomes the base again once it is added."""
+    """`base` is the variable whose start is counted from, or empty. The starts of others, and one that is not
+    in it exactly once, are unknowns."""
 
     const: int = 0
     terms: Terms = ()
     base: str = ""
 
+    def _factors(self) -> dict[Symbol, int]:
+        """How often each unknown is in it, the start of its variable among them."""
+        return {**dict(self.terms), **({(START, 0, self.base): 1} if self.base else {})}
+
     def plus(self, other: Value) -> Value | None:
-        """None if the sum has no such form."""
-        if self.base and other.base:
-            return None
-        factors = dict(self.terms)
-        for symbol, factor in other.terms:
+        """None if the sum has too many unknowns."""
+        factors = self._factors()
+        for symbol, factor in other._factors().items():
             factors[symbol] = _signed(factors.get(symbol, 0) + factor)
-        base = self.base or other.base
-        if base and factors.get(start := (START, 0, base)) == -1:  # how far it is from the variable's start
-            base, factors[start] = "", 0
-        if not base and (starts := [one for one, own in factors.items() if one[0] == START and own == 1]):
-            factors[start := min(starts)] = 0
-            base = start[2]
-        terms = tuple(sorted(((s, f) for s, f in factors.items() if f), key=repr))
+        starts = [symbol for symbol, factor in factors.items() if symbol[0] == START and factor]
+        base = starts[0][2] if len(starts) == 1 and factors[starts[0]] == 1 else ""
+        terms = tuple(sorted(((s, f) for s, f in factors.items() if f and not (base and s == starts[0])), key=repr))
         if len(terms) > _MOST_TERMS:
             return None
         return Value(_signed(self.const + other.const), terms, base)
 
     def times(self, factor: int) -> Value | None:
-        if self.base and factor != 1:
-            return None
-        terms = tuple((symbol, _signed(own * factor)) for symbol, own in self.terms if _signed(own * factor))
-        found = Value(_signed(self.const * factor), terms, self.base)
-        return found if self.base else Value().plus(found)
+        scaled = tuple((symbol, _signed(own * factor)) for symbol, own in self._factors().items())
+        return Value().plus(Value(_signed(self.const * factor), scaled))
 
     def minus(self, other: Value) -> Value | None:
-        if other.base and other.base == self.base:
-            return Value(self.const, self.terms).minus(Value(other.const, other.terms))
-        if other.base:
-            less = self.minus(Value(other.const, other.terms))
-            return less and less.plus(start_of(other.base).times(-1))
         return self.plus(other.times(-1))
+
+    def renamed(self, values: Mapping[Symbol, Value]) -> Value | None:
+        """With values in the place of some symbols, all at once."""
+        found = Value(self.const, tuple(one for one in self.terms if one[0] not in values), self.base)
+        for symbol, factor in self.terms:
+            if symbol in values and found is not None:
+                scaled = values[symbol].times(factor)
+                found = scaled and found.plus(scaled)
+        return found
 
     def replaced(self, symbol: Symbol, value: Value) -> Value | None:
         """With a value in the place of a symbol."""
-        factor = dict(self.terms)[symbol]
-        rest = Value(self.const, tuple(one for one in self.terms if one[0] != symbol), self.base)
-        scaled = value.times(factor)
-        return scaled and rest.plus(scaled)
+        return self.renamed({symbol: value})
 
     def weight(self, name: str) -> int:
         """How often the address of a variable is in it: once in an address that was made from it, and never
         in a mere distance or in what has nothing to do with it."""
-        return (self.base == name) + dict(self.terms).get((START, 0, name), 0)
+        return self._factors().get((START, 0, name), 0)
+
+    def may_be_address(self) -> bool:
+        """Or what is left of one that was subtracted, from which it can be made again."""
+        return bool(self.base) or any(symbol[0] in (MEET, START) for symbol, _ in self.terms)
 
 
 def unknown(symbol: Symbol) -> Value:
@@ -127,18 +128,22 @@ def _of_unknown(value: Value, least: int | None, most: int | None) -> tuple[Term
     return key, None if low is None else -(-low // abs(factor)), None if high is None else high // abs(factor)
 
 
-def _with(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range]:
-    """The ranges with what is known of an unknown now. If nothing is left of it, the code is never reached."""
-    found, left = dict(ranges), known.trimmed()
-    if left is not None and left != Range():
-        found[key] = left
-    return found
+def _with(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range] | None:
+    """The ranges with what is known of an unknown now. None if nothing is left of it: the code is never
+    reached then, and what was known before must not stand for it."""
+    left = known.trimmed()
+    if left is None:
+        return None
+    return {**ranges, key: left} if left != Range() else dict(ranges)
 
 
-def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) -> dict[Terms, Range]:
-    """The ranges once a value is known to lie between two numbers."""
-    if value.base or not value.terms:
+def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) -> dict[Terms, Range] | None:
+    """The ranges once a value is known to lie between two numbers. None if it never does."""
+    if value.base:
         return dict(ranges)
+    if not value.terms:
+        is_out = least is not None and value.const < least or most is not None and value.const > most
+        return None if is_out else dict(ranges)
     key, low, high = _of_unknown(value, least, most)
     was = ranges.get(key, Range())
     low = max((one for one in (low, was.least) if one is not None), default=None)
@@ -146,13 +151,23 @@ def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) 
     return _with(ranges, key, Range(low, high, was.barred))
 
 
-def without(ranges: Ranges, value: Value, least: int, most: int) -> dict[Terms, Range]:
-    """The ranges once a value is known not to lie between two numbers."""
-    if value.base or not value.terms:
+def without(ranges: Ranges, value: Value, least: int, most: int) -> dict[Terms, Range] | None:
+    """The ranges once a value is known not to lie between two numbers. None if it always does."""
+    if value.base:
         return dict(ranges)
+    if not value.terms:
+        return None if least <= value.const <= most else dict(ranges)
     key, low, high = _of_unknown(value, least, most)
     was = ranges.get(key, Range())
     return _with(ranges, key, was._replace(barred=was.barred | {(low, high)})) if low <= high else dict(ranges)
+
+
+def learned(ranges: Ranges, value: Value, known: Range) -> dict[Terms, Range] | None:
+    """The ranges once all of this is known of a value. None if it can't be."""
+    found = narrowed(ranges, value, known.least, known.most)
+    for row in known.barred:
+        found = found if found is None else without(found, value, *row)
+    return found
 
 
 def either(one: Ranges, other: Ranges) -> dict[Terms, Range]:

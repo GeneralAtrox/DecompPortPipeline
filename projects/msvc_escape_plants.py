@@ -191,10 +191,11 @@ def _right_cases(root: Path) -> tuple[Cases, Cases]:
 
 _V = unknown(("in", 0, "ecx"))
 _KEY = _V.terms
-# (what is known of an unknown, how many times it is compared, with what, the jump that is taken, what is known then)
+# (what is known of an unknown, how many times it is compared, with what, the jump that is taken, what is known then,
+# or None where it never is)
 _TOLD = (
     ((None, 1), 1, 1, "jne", (None, 0)), ((0, None), 1, 0, "jne", (1, None)), ((None, 1), 4, 4, "jne", (None, 0)),
-    ((None, -1), -4, 4, "jne", (None, -2)), ((None, 1), 4, 6, "jne", (None, 1)), ((1, 1), 1, 1, "jne", (1, 1)),
+    ((None, -1), -4, 4, "jne", (None, -2)), ((None, 1), 4, 6, "jne", (None, 1)), ((1, 1), 1, 1, "jne", None),
     ((None, 1), 1, 1, "ja", (None, -1)), ((0, None), 1, 1, "ja", (2, None)), ((None, 1), 1, 2, "jae", (None, -1)),
     ((None, 1), 1, -5, "ja", (-4, -1)), ((None, -1), 1, -5, "jbe", (None, -5)), ((None, 1), 1, 0, "js", (None, -1)),
     ((None, 1), 1, 1, "js", (None, 1)), ((-3, None), 1, 0, "jns", (0, None)),
@@ -214,8 +215,8 @@ def _rule_cases() -> tuple[Cases, Cases]:
     """What a jump tells and what a name says, where no compiler here writes each of them."""
     found = {}
     for was, times, number, jump, then in _TOLD:
-        known = told({_KEY: Range(*was)}, Test(_V.times(times), number), jump)[_KEY]
-        found[f"{jump} at {times} * v with {number}, for v in {was}"] = known[:2] == then
+        known = told({_KEY: Range(*was)}, Test(_V.times(times), number), jump)
+        found[f"{jump} at {times} * v with {number}, for v in {was}"] = (known and known[_KEY][:2]) == then
     late = told(told({}, Test(_V, 1), "jne"), Test(_V, 1), "jle")[_KEY]
     found["what is told of a number ahead of the range"] = late.most == 0
     return {}, found | {f"the convention of {name}": convention(name) == how for name, how in _NAMES.items()}

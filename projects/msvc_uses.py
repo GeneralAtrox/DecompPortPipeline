@@ -3,17 +3,16 @@ to, and where nobody can tell any more what became of them.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 
 import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
-from projects.msvc_flow import MEET
 from projects.msvc_loops import Loops
-from projects.msvc_names import CDECL, PASCAL, STDCALL, THISCALL, convention
+from projects.msvc_names import CDECL, PASCAL, STDCALL, THISCALL, convention, is_long_maths, is_long_shift
 from projects.msvc_state import REGISTERS, State, is_stack, whole, writes
-from projects.msvc_values import START, Value, unknown
+from projects.msvc_values import Value, unknown
 
 _ENDLESS = 1 << 30  # bytes, where nobody knows how many
 _ASKS = ("cmp", "test", "nop")
@@ -39,17 +38,16 @@ class Use:
 def uses_of(flow: Loops) -> Iterator[Use]:
     """Those of all values that may be addresses of variables."""
     for head in sorted(flow.entry):
+        for state in flow.edges[head].values():  # what only the stack held on one way, and nobody finds behind it
+            for place, value in state.held.items():
+                if isinstance(place, int) and place not in flow.entry[head].held and value.may_be_address():
+                    yield Use(next(flow.block(head)), state, value, None)
         for one, state in flow.states(head):
             found = [*_at_addresses(flow, one, state), *_handed(flow, one, state), *_forgotten(flow, one, state)]
-            found = [each for each in found if _is_address(each[0])]
+            found = [each for each in [*found, *_read_apart(flow, one, state)] if each[0].may_be_address()]
             kept = state.copy() if found else state
             for value, width, is_named in found:
                 yield Use(one, kept, value, width, is_named)
-
-
-def _is_address(value: Value) -> bool:
-    """Or what is left of one that was subtracted, from which it can be made again."""
-    return bool(value.base) or any(symbol[0] in (MEET, START) for symbol, _ in value.terms)
 
 
 _Found = Iterator[tuple[Value, "int | None", bool]]
@@ -77,7 +75,9 @@ def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
     name, ops = one.mnemonic, one.operands
     if name in _ASKS or name[0] == "j" or name == "pop":
         return
-    if name == "call":
+    if name == "call" and is_long_shift(flow.callee(one)):
+        yield from ((state.held[each], None, False) for each in ("eax", "edx"))
+    elif name == "call":
         names = _IN_REGISTERS.get(convention(flow.callee(one)), ("ecx", "edx"))
         yield from ((state.held[each], 4, False) for each in names)
     elif name.startswith("ret"):
@@ -129,20 +129,48 @@ def _width_behind(flow: Loops, one: capstone.CsInsn, state: State) -> int | None
     return 0 if one.mnemonic == "mov" else None
 
 
+def _read_apart(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
+    """What the stack holds that is read in parts, together with others, or by an address of which nobody knows
+    what is there."""
+    name = one.mnemonic.split()[-1]
+    is_row = name in ("movsb", "movsw", "movsd") and one.operands[0].type == X86_OP_MEM
+    for op in one.operands if name not in ("lea", "nop", "call") else ():
+        if op.type != X86_OP_MEM or not op.access & capstone.CS_AC_READ or op.mem.segment and not is_row:
+            continue
+        start = state.held["esi"] if is_row else flow.address(one, op, state)
+        size = flow.width(one, op, state)
+        places = state.reached(start, _ENDLESS if size is None else size, is_frames=flow.is_frames(one, op, state))
+        is_whole = op.size == 4 and size == 4 and start is not None and is_stack(start)
+        yield from ((state.held[each], None, False) for each in places if not (is_whole and each == start.const))
+
+
 def _forgotten(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
-    """What the stack held that may be changed now, and which is only an unknown number if it is read again.
-    What a function was given is no longer the caller's."""
+    """What the stack held that may be changed now, or that nobody finds any more, and which is only an unknown
+    number if it is read again. What a function was given is no longer the caller's, unless it is only made to
+    another number."""
+    is_moved = bool(one.operands) and one.operands[0].type == X86_OP_REG and one.reg_name(one.operands[0].reg) == "esp"
+    kept: Collection[int] = ()
     if one.mnemonic == "call":
-        top = state.held["esp"]
-        end = top.const + state.pushed if is_stack(top) else None
-    elif one.mnemonic != "pop" and any(True for _ in writes(one)) or one.mnemonic.startswith("rep"):
-        starts = [flow.address(one, op, state) for _, op in writes(one)]
-        if all(start and is_stack(start) for start in starts) and starts:
-            return
-        end = None
-    else:
+        kept = () if is_long_maths(flow.callee(one)) else state.pushed
+    elif not (is_moved or one.mnemonic.startswith("rep") or one.mnemonic == "leave" or any(writes(one))):
         return
-    places = [each for each in state.held if isinstance(each, int) and (end is None or each >= end)]
-    if places:
-        held = flow.after(one, state).held
-        yield from ((state.held[place], None, False) for place in places if place not in held)
+    places = [each for each in state.held if isinstance(each, int) and state.held[each].may_be_address()]
+    if not places:
+        return
+    after = flow.after(one, state)
+    end = after.held["esp"]
+    for place in places:
+        is_behind = one.mnemonic != "call" and is_stack(end) and place < end.const
+        if place in after.held or place in kept or is_behind:
+            continue
+        if not _is_replaced(flow, one, state, place):
+            yield state.held[place], None, False
+
+
+def _is_replaced(flow: Loops, one: capstone.CsInsn, state: State, place: int) -> bool:
+    """Whether an instruction puts something else over all of a place on the stack."""
+    for _, op in writes(one):
+        start, size = flow.address(one, op, state), flow.width(one, op, state)
+        if size and start is not None and is_stack(start) and start.const <= place <= start.const + size - 4:
+            return True
+    return False

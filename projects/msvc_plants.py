@@ -18,6 +18,7 @@ from projects.base import MODE_B, AdapterError, get_adapter, sha1_of
 from projects.msvc_alias_plants import alias_cases
 from projects.msvc_bounds_plants import bounds_cases
 from projects.msvc_compile import MsvcUnitCompiler
+from projects.msvc_drift_plants import drift_cases
 from projects.msvc_escape_plants import escape_cases
 from projects.msvc_fixture import SHAPE, START, TABLE, build_project, has_tools
 from projects.msvc_layout import DATABASE, options_of, read_layout, split_command
@@ -206,7 +207,7 @@ def run_msvc_plants() -> PlantReport | None:
             trap_cases(folder / "traps"), alias_cases(folder / "alias"),
             bounds_cases(folder / "bounds"), walk_cases(folder / "walks"),
             loop_cases(folder / "loops"), slip_cases(folder / "slips"),
-            escape_cases(folder / "escapes"),
+            escape_cases(folder / "escapes"), drift_cases(folder / "drifts"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})

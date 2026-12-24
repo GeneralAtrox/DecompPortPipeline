@@ -43,13 +43,14 @@ def is_frame(value: Value) -> bool:
 @dataclass
 class State:
     """`held` is what each place holds: a register, a distance from where the stack was, or an address.
-    `ranges` is known of the unknowns. `tested` is the comparison that the flags are still of. `is_taken`
+    `ranges` is known of the unknowns. `pushed` are the places on the stack that still hold what was put there
+    for a function that is called. `tested` is the comparison that the flags are still of. `is_taken`
     says whether anything but the registers of the stack may hold the address of a place on it, and `private`
     are the places on it that are now a variable's which has no address."""
 
     held: dict[Place, Value]
     ranges: dict[Terms, Range] = field(default_factory=dict)
-    pushed: int = 0  # bytes since the last call
+    pushed: frozenset[int] = frozenset()
     tested: Test | None = None
     is_taken: bool = False
     private: frozenset[int] = frozenset()
@@ -66,6 +67,7 @@ class State:
         self.held[place] = value
         if isinstance(place, int):
             self.private = self.private | {place} if is_private else self.private - {place}
+            self.pushed -= {place}
 
     def drop(self, *, stack: bool, memory: bool = True) -> None:
         """Forgets all that is held in memory, on the stack or elsewhere, and that others may write to."""
@@ -76,6 +78,33 @@ class State:
     def drop_below(self, end: int) -> None:
         for place in [each for each in self.held if isinstance(each, int) and each < end]:
             del self.held[place]
+
+    def bytes_pushed(self) -> int:
+        """How many bytes for functions are at the end of the stack."""
+        first = end = self.held["esp"].const
+        while end in self.pushed:
+            end += 4
+        return end - first
+
+    def settle(self, *, is_framed: bool) -> None:
+        """Forgets what is behind the end of the stack, or all of it once nobody knows where that is, unless the
+        frame's register still tells where its places are."""
+        end = self.held["esp"]
+        if is_stack(end):
+            self.drop_below(end.const)
+            self.pushed = frozenset(each for each in self.pushed if each >= end.const)
+        else:
+            self.pushed = frozenset()
+            if not is_framed:
+                self.drop_below(1 << 31)
+
+    def reached(self, start: Value | None, size: int, *, is_frames: bool) -> list[int]:
+        """The places on the stack that so many bytes at an address may be of. `is_frames`: the address was made
+        from the stack's."""
+        places = [each for each in self.held if isinstance(each, int)]
+        if start is None or not is_stack(start):
+            return [each for each in places if (self.is_taken or is_frames) and each not in self.private]
+        return [each for each in places if start.const - 4 < each < start.const + size]
 
     def take(self, one: capstone.CsInsn) -> None:
         """Notes whether an instruction puts an address on the stack where anybody may use it."""
@@ -98,10 +127,10 @@ class State:
         if start is None or not is_stack(start):
             self.drop(stack=self.is_taken or is_frames)
             return
+        reached = self.reached(start, size, is_frames=is_frames)
         for place in list(self.held):
             if isinstance(place, int):
-                is_kept = is_told and size == 4 and place == start.const
-                is_other = is_kept or not start.const - 4 < place < start.const + size
+                is_other = is_told and size == 4 and place == start.const or place not in reached
             else:  # the same place by an address that nobody knows to be on the stack
                 is_other = isinstance(place, str) or bool(place.base) or not (self.is_taken or is_frame(place))
             if not is_other:

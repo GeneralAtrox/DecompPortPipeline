@@ -14,6 +14,8 @@ from projects.msvc_state import Place, State
 from projects.msvc_values import Symbol, Terms, Value, unknown
 
 _MOST_ORIGINS = 200
+_MOST_SOURCES = 2000
+_MOST_WEIGHTS = 8
 
 
 @dataclass(frozen=True)
@@ -170,27 +172,47 @@ class Loops(Flow):
         body = self.loops.get(head, frozenset())
         return [state.held[place] for one, state in self.edges[head].items() if one not in body and place in state.held]
 
-    def sources(self, value: Value) -> set[Value]:
-        """A value and all that it was made from where ways met, as far as that is known."""
-        found, waiting, seen = {value}, [value], set()
+    def sources(self, value: Value) -> set[Value] | None:
+        """A value and all that it was made from where ways met, alone and with what is added to it, as far as
+        that is known. None if they are too many."""
+        found, waiting = {value}, [(value, frozenset())]
         while waiting:
-            for symbol, _ in waiting.pop().terms:
-                if symbol[0] == MEET and symbol not in seen:
-                    seen.add(symbol)
-                    came = {self.held(state, symbol[2]) for state in self.edges[symbol[1]].values()} - {None}
-                    waiting += came - found
-                    found |= came
+            one, seen = waiting.pop()
+            for symbol, _ in one.terms:
+                if symbol[0] != MEET or symbol in seen:
+                    continue
+                for came in {self.held(state, symbol[2]) for state in self.edges[symbol[1]].values()} - {None}:
+                    new = {came, one.replaced(symbol, came)} - {None} - found
+                    waiting += [(each, seen | {symbol}) for each in new]
+                    found |= new
+                if len(found) > _MOST_SOURCES:
+                    return None
         return found
 
     def is_from(self, value: Value, name: str) -> bool:
-        """Whether a value is an address that was made from a variable's on some way, and no mere distance. What an
-        address was subtracted from is none: whoever has it can make the address again."""
-        weights = {value.weight(name)}
-        for symbol, own in value.terms:
-            if symbol[0] == MEET:
-                ways = {each.weight(name) for each in self.sources(unknown(symbol))} - {0}
-                weights = {weight + own * way for weight in weights for way in ways or {0}}
-        return weights != {0}
+        """Whether a value may hold the address of a variable on some way, and is no mere distance on all of them.
+        What an address was subtracted from is none: whoever has it can make the address again."""
+        met: dict[Symbol, set[int]] = {}  # how often the address is in an unknown, on each way
+
+        def weights(one: Value | None) -> set[int]:
+            found = {one.weight(name) if one else 0}  # nothing is lost that was not asked for: see `msvc_uses`
+            for symbol, own in one.terms if one else ():
+                if symbol[0] == MEET:
+                    ways = met.setdefault(symbol, set())
+                    found = {weight + own * way for weight in found for way in ways}
+            return found
+
+        is_new = True
+        while is_new:
+            known, found = len(met), weights(value)
+            is_new = len(met) > known
+            for symbol in list(met):
+                ways = {way for state in self.edges[symbol[1]].values() for way in weights(self.held(state, symbol[2]))}
+                if len(ways) > _MOST_WEIGHTS:
+                    return True
+                is_new = is_new or ways != met[symbol] or len(met) > known
+                met[symbol] = ways
+        return bool(found - {0})
 
     def origins(self, value: Value) -> Origins | None:
         """None if they are too many to tell."""

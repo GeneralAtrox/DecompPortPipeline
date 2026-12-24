@@ -16,7 +16,7 @@ from projects.msvc_counts import COUNT, Counts, is_count
 from projects.msvc_flow import MEET
 from projects.msvc_jumps import counted_from
 from projects.msvc_state import State
-from projects.msvc_values import START, Ranges, Symbol, Terms, Value, folded, parts_of
+from projects.msvc_values import START, Ranges, Symbol, Terms, Value, folded, learned, parts_of
 
 LEAST, MOST = 0, 1
 _MOST_STEPS = 2000
@@ -48,7 +48,6 @@ class _Asked:
     name: str
     path: Mapping[Symbol, int | None]
     at: int = 0
-    excluded: Collection[int] = ()  # what the value is not
 
 
 class Spans(Counts):
@@ -64,11 +63,8 @@ class Spans(Counts):
         self._steps, counted = 0, counted_from(value, name)
         if counted is None:
             return []
-        origins = self.origins(value)
-        is_moved = origins is None or origins.ways or origins.step
-        excluded = () if is_moved else self._not(counted, one)
         try:
-            return self._ends(counted, state.ranges, _Asked(end, name, {}, 0, excluded))
+            return self._ends(counted, state.ranges, self.block_of(one), _Asked(end, name, {}))
         except _EndlessError:
             return []
 
@@ -88,35 +84,35 @@ class Spans(Counts):
                 most -= spacing
         return most
 
-    def _ends(self, value: Value, ranges: Ranges, asked: _Asked) -> list[End]:
+    def _ends(self, value: Value, ranges: Ranges, block: int, asked: _Asked) -> list[End]:
+        """`ranges` is known at the end of a `block`, or where it is asked in it."""
         self._steps += 1
         if self._steps > _MOST_STEPS:
             raise _EndlessError
         low, is_told = folded({key: own for key, own in ranges.items() if not is_count(key)}, value, asked.end)
-        low, is_same = folded(ranges, low, asked.end)[0], not value.terms
+        low = folded(ranges, low, asked.end)[0]
         if any(symbol[0] == COUNT for symbol, _ in low.terms):
             raise _EndlessError
         meets = [one for one in low.terms if one[0][0] == MEET]
         rest = Value(low.const, tuple(one for one in low.terms if one[0][0] not in (MEET, START)))
         starts = [one for one in low.terms if one[0][0] == START]
         is_address = bool(starts)
-        if is_address and starts != [((START, 0, asked.name), -1)]:  # it is not counted from this variable alone
+        if low.base or is_address and starts != [((START, 0, asked.name), -1)]:
             raise _EndlessError
         first = End(rest, is_told and bool(rest.terms), parts_of(ranges, rest, 1 - asked.end))
         if not meets:
             if is_address:  # of who knows what
                 raise _EndlessError
-            return [] if is_same and low.const in asked.excluded else [first]
+            return [first]
         if len(meets) > 1 or meets[0][1] != 1:
-            return self._of_several(first, meets, is_address, asked)
+            return self._of_several(first, meets, is_address, (ranges, block), asked)
         ((symbol, _),) = meets
         at = asked.at + low.const
         if symbol in asked.path:
             self._check_round(symbol, at, rest, asked)
             return []
-        excluded = () if is_told or rest.terms else {number - low.const for number in asked.excluded}
         name = asked.name if is_address else ""
-        found = self._of_meet(symbol, _Asked(asked.end, name, {**asked.path, symbol: at}, at, excluded))
+        found = self._of_meet(symbol, (ranges, block), _Asked(asked.end, name, {**asked.path, symbol: at}, at))
         return [_sum(first, each, 1) for each in found]
 
     @staticmethod
@@ -126,7 +122,9 @@ class Spans(Counts):
         if was is None or (at - was) * side < 0 or any(own * side < 0 for _, own in rest.terms):
             raise _EndlessError
 
-    def _of_several(self, first: End, meets: list, is_address: bool, asked: _Asked) -> list[End]:
+    def _of_several(
+        self, first: End, meets: list, is_address: bool, here: tuple[Ranges, int], asked: _Asked
+    ) -> list[End]:
         """Of a sum of unknowns, each of which is taken for itself."""
         found, path = [first], dict.fromkeys(asked.path)
         for symbol, factor in meets:
@@ -135,7 +133,7 @@ class Spans(Counts):
             is_own = is_address and factor == 1 and self._is_in(symbol, asked.name)
             is_address = is_address and not is_own
             end = asked.end if factor > 0 else 1 - asked.end
-            own = self._of_meet(symbol, _Asked(end, asked.name if is_own else "", {**path, symbol: 0}))
+            own = self._of_meet(symbol, here, _Asked(end, asked.name if is_own else "", {**path, symbol: 0}))
             found = [_sum(one, each, factor) for one in found for each in own]
         if is_address or len(found) > _MOST_STEPS:
             raise _EndlessError
@@ -145,18 +143,43 @@ class Spans(Counts):
         origins = self.origins(Value(0, ((symbol, 1),)))
         return origins is not None and all(root.base == name for root in origins.roots)
 
-    def _of_meet(self, symbol: Symbol, asked: _Asked) -> list[End]:
-        """The same for what a place holds where ways meet."""
+    def _of_meet(self, symbol: Symbol, here: tuple[Ranges, int], asked: _Asked) -> list[End]:
+        """The same for what a place holds where ways meet. What is known `here`, in the ranges of a block, was so
+        on the way that was taken: those that it contradicts are left out."""
         if asked.name and asked.end == MOST and symbol in self.capped:
             return [End(Value(self.capped[symbol]))]
         found: dict[End, None] = {}
-        for state in self.edges[symbol[1]].values():
+        for before, state in self.edges[symbol[1]].items():
+            if (ranges := self._known_on(symbol[1], state, *here)) is None:
+                continue
             came = self.held(state, symbol[2])
             came = counted_from(came, asked.name) if came and asked.name else came
             if came is None or came.base:
                 raise _EndlessError
-            found |= dict.fromkeys(self._ends(came, state.ranges, asked))
+            found |= dict.fromkeys(self._ends(came, ranges, before, asked))
         return list(found)
+
+    def _known_on(self, head: int, state: State, ranges: Ranges, block: int) -> Ranges | None:
+        """What is known on one way into a block, and of that what is known behind it. None if that can't be."""
+        found: Ranges | None = state.ranges
+        for key, known in ranges.items() if self.is_over(head, block) else ():
+            came = {symbol: self.held(state, symbol[2]) for symbol, _ in key if symbol[:2] == (MEET, head)}
+            if None in came.values() or not all(symbol in came or self._stays(symbol, head) for symbol, _ in key):
+                continue
+            value = Value(0, key).renamed(came)
+            if value is not None and (found := learned(found, value, known)) is None:
+                return None
+        return found
+
+    def _stays(self, symbol: Symbol, head: int) -> bool:
+        """Whether an unknown still stands for the same behind the start of a block as ahead of it: it is only
+        made again by going through that block again."""
+        if symbol[0] in ("in", START):
+            return True
+        home = symbol[1]
+        if symbol[0] == "made":
+            home = max((one for one in self.entry if one <= home), default=head)
+        return home != head and home in self.entry and self.is_over(home, head)
 
 
 def _sum(one: End, other: End, factor: int) -> End:
