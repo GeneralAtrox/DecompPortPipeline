@@ -9,7 +9,8 @@ Prompts hold what a project keeps to itself, so they go to a loopback address, o
 named in `allow_hosts`, and nowhere else: no redirect is followed and no proxy is used.
 
 A server may cut a prompt that is longer than its context without saying so. Give the model a context
-of at least 12k tokens beside `max_tokens`; Ollama's own default can be less.
+of at least 12k tokens beside `max_tokens`; Ollama's own default can be less. `probe_local_server`
+warns of that where the model is loaded already.
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ from core.worker_local_http import (
     LocalServerStatus as LocalServerStatus,
     _request,
     _require_loopback as _require_loopback,
+    check_ollama_runtime as check_ollama_runtime,
     list_local_models as list_local_models,
     probe_local_server as probe_local_server,
 )

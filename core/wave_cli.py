@@ -251,6 +251,8 @@ def _local_worker(args: argparse.Namespace):
     status = probe_local_server(config)
     if not status.reachable:
         raise ValueError(f"{args.local_provider} does not answer: {status.error}")
+    for warning in status.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
     return worker
 
 

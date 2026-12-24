@@ -14,6 +14,7 @@ from typing import Mapping, Sequence
 from arch import get_adapter
 from core.broker import BrokerAnalysis
 from matching.alignment import head_and_tail, size_of as _size
+from matching.delay_slots import DELAY_SLOT_STYLE, delay_slot_family, delay_slot_warning
 from matching.dossier_inlines import (
     MAX_ACCESSORS,
     MAX_HINT_BYTES as MAX_HINT_BYTES,
@@ -80,6 +81,7 @@ class DossierInput:
     style: Sequence[str] = ()  # how the project writes; empty for what the compiler and types say
     neighbors: Sequence[str] = ()  # matched functions near this one, see `golden_neighbors`
     hints: Sequence[str] = ()  # inline functions and macros of the headers, the likeliest first
+    arch: str = ""  # empty where only the compiler is known
 
 
 @dataclass(frozen=True)
@@ -138,7 +140,8 @@ def _header(data: DossierInput) -> str:
 
 def _context_lines(data: DossierInput) -> list[str]:
     """The facts that are short come first, so that long call lists are what a cut takes."""
-    lines = [f"starter: {text}" for text in data.notes]
+    lines = delay_slot_warning(delay_slot_family(data.compiler, data.arch), data.disassembly)
+    lines += [f"starter: {text}" for text in data.notes]
     if data.vtable_slot:
         lines.append(f"vtable slot: {data.vtable_slot}")
     if data.source_file:
@@ -150,7 +153,7 @@ def _context_lines(data: DossierInput) -> list[str]:
     return lines
 
 
-def style_card(compiler: str, types: Sequence[str]) -> list[str]:
+def style_card(compiler: str, types: Sequence[str], arch: str = "") -> list[str]:
     """What a source of this compiler and these headers looks like, in a few lines."""
     seen = set(re.findall(r"\w+", " ".join(types)))
     lines = [
@@ -158,6 +161,8 @@ def style_card(compiler: str, types: Sequence[str]) -> list[str]:
         "Name things by what they are: no uVar1, param_1, FUN_…, or addresses in names.",
         "No comments, no inline assembly, no `#pragma optimize`, no dummy declarations.",
     ]
+    if delay_slot_family(compiler, arch):
+        lines.insert(0, DELAY_SLOT_STYLE)  # first, since a full card loses its last lines
     if compiler.startswith("msvc6"):
         lines.append("Visual C++ 6: a `for` variable stays in scope after its loop.")
     if compiler.startswith("mwcc"):
@@ -176,7 +181,7 @@ def _idiom_lines(data: DossierInput) -> list[str]:
     hints = [[line] for line in dict.fromkeys([*data.hints, *others])]
     neighbors = [["", *text.splitlines()] for text in data.neighbors[:MAX_NEIGHBORS]]
     lines, room = [], SHARED_STYLE_BYTES if hints or neighbors else MAX_STYLE_BYTES
-    for text in data.style or style_card(data.compiler, data.types):
+    for text in data.style or style_card(data.compiler, data.types, data.arch):
         line = f"// {text}"
         room -= len(line.encode("utf-8")) + 1
         if room >= 0:
@@ -344,7 +349,7 @@ def prepare_function(
         pretty_name(symbols[target]) if target in symbols else f"0x{target:08X}"
         for target in targets
     ]
-    fields = {"callees": callees, **(facts or {})}
+    fields = {"callees": callees, "arch": arch, **(facts or {})}
     packet = build_dossier(
         DossierInput(
             function_name=pretty_name(symbol_name),

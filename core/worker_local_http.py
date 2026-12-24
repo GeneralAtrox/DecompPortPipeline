@@ -14,7 +14,7 @@ import socket
 import threading
 from collections.abc import Sequence
 from contextlib import closing, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -30,6 +30,7 @@ LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
 PROBE_S = 3.0
 MAX_TIMEOUT_S = 3600.0
 MAX_LIST_BYTES = 1024 * 1024
+MIN_CONTEXT = 12 * 1024  # tokens; a dossier, the source and the check's answer need them
 
 
 class EndpointRefused(ValueError):
@@ -173,6 +174,7 @@ class LocalServerStatus(Record):
     base_url: str
     models: tuple[str, ...] = ()
     error: str | None = None
+    warnings: tuple[str, ...] = ()  # of a server that answers, but may work badly
 
 
 def list_local_models(config: LocalModelConfig, *, timeout_s: float = PROBE_S) -> tuple[str, ...]:
@@ -192,4 +194,54 @@ def probe_local_server(config: LocalModelConfig, *, timeout_s: float = PROBE_S) 
     except LocalServerError as error:
         reachable = error.kind not in ("offline", "timeout")
         return LocalServerStatus(reachable, config.provider, config.base_url, error=str(error))
-    return LocalServerStatus(True, config.provider, config.base_url, models)
+    warnings = check_ollama_runtime(config, timeout_s=timeout_s)
+    return LocalServerStatus(True, config.provider, config.base_url, models, warnings=warnings)
+
+
+def check_ollama_runtime(config: LocalModelConfig, *, timeout_s: float = PROBE_S) -> tuple[str, ...]:
+    """What Ollama says of the model as it is loaded now, where that costs answers or time. Asked
+    once. Empty for other servers, a model that is not loaded, and an Ollama that does not say."""
+    if config.provider != "ollama":
+        return ()
+    # Ollama's own API stands beside `/v1`. The changed address is checked like the first one.
+    server = replace(config, base_url=config.base_url.removesuffix("/v1"))
+    try:
+        data = _request(server, "/api/ps", None, MAX_LIST_BYTES, timeout_s)
+    except LocalServerError:
+        return ()
+    rows = data.get("models") if isinstance(data, dict) else None
+    wanted = _with_tag(config.model)
+    for row in rows if isinstance(rows, list) else ():
+        if isinstance(row, dict) and wanted in (_with_tag(row.get("name")), _with_tag(row.get("model"))):
+            return _runtime_warnings(config.model, row)
+    return ()
+
+
+def _with_tag(name: object) -> str | None:
+    """Ollama lists `qwen3` as `qwen3:latest`. A colon before the last slash is that of a port."""
+    if not isinstance(name, str) or not name:
+        return None
+    return (name if ":" in name.rpartition("/")[2] else f"{name}:latest").casefold()
+
+
+def _runtime_warnings(model: str, row: dict[str, Any]) -> tuple[str, ...]:
+    context, size, in_vram = (
+        value if type(value := row.get(key)) is int else None
+        for key in ("context_length", "size", "size_vram")
+    )
+    found = []
+    if context is not None and 0 < context < MIN_CONTEXT:  # 0 is an Ollama that does not know
+        found.append(
+            f"{model} is loaded with a context of {context} tokens, under {MIN_CONTEXT}: Ollama cuts "
+            "longer prompts without saying so. Raise OLLAMA_CONTEXT_LENGTH or the model's num_ctx."
+        )
+    if size is not None and in_vram is not None and 0 <= in_vram < size:
+        found.append(
+            f"{model} is only partly on the GPU: {_amount(in_vram)} of {_amount(size)} in VRAM, "
+            f"{_amount(size - in_vram)} in system memory. Its answers will be slow."
+        )
+    return tuple(found)
+
+
+def _amount(size: int) -> str:
+    return f"{size / 2**30:.2f} GiB" if size >= 2**30 else f"{size / 2**20:.1f} MiB"

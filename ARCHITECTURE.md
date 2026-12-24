@@ -214,6 +214,7 @@ D:\DecompilePipeline\
 │   ├── broker_plants.py          # Faults that the broker, dossier and RAM brake must refuse
 │   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
 │   ├── dossier.py                # Compact <12 KB unit/function packet builder for workers & reviewers
+│   ├── delay_slots.py            # Stores in the delay slots of MIPS and SuperH, which a dossier warns of
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
 │   ├── rewrites_alias.py         # Pointer casts kept in a typed local, and references that stand for a parameter

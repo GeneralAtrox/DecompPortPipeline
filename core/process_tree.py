@@ -3,11 +3,17 @@
 A script such as Ghidra's is a chain of processes, `cmd.exe` and then Java. When the first one
 dies, nothing leads from it to the others any more: they are known by what was noted while it
 ran, and by the folder of their own that their command lines name.
+
+On Windows the first process is also put in a job that ends with its last handle, so the tree does
+not outlive this process even if that is killed. The job is an extra: where Windows refuses it, and
+for what was started before the process was in it, the search above is what ends the tree.
 """
 from __future__ import annotations
 
+import ctypes
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -16,6 +22,63 @@ import psutil
 KILL_LIMIT_S = 15.0
 _CLOCK_SLACK_S = 2.0
 _GONE = (psutil.NoSuchProcess, psutil.AccessDenied, OSError)
+_KILL_ON_JOB_CLOSE = 0x2000
+_EXTENDED_LIMITS = 9  # JobObjectExtendedLimitInformation
+_JOB_ACCESS = 0x0101  # PROCESS_SET_QUOTA | PROCESS_TERMINATE
+
+
+class _BasicLimits(ctypes.Structure):
+    _fields_ = [
+        ("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+        ("flags", ctypes.c_uint32), ("min_working_set", ctypes.c_size_t),
+        ("max_working_set", ctypes.c_size_t), ("active_processes", ctypes.c_uint32),
+        ("affinity", ctypes.c_size_t), ("priority", ctypes.c_uint32),
+        ("scheduling", ctypes.c_uint32),
+    ]  # fmt: skip
+
+
+class _ExtendedLimits(ctypes.Structure):
+    _fields_ = [
+        ("basic", _BasicLimits), ("io_counters", ctypes.c_uint64 * 6),
+        ("memory", ctypes.c_size_t * 4),
+    ]  # fmt: skip
+
+
+def _kernel32() -> ctypes.CDLL:
+    dll, handle = ctypes.WinDLL("kernel32", use_last_error=True), ctypes.c_void_p
+    dll.CreateJobObjectW.argtypes, dll.CreateJobObjectW.restype = (handle, ctypes.c_wchar_p), handle
+    dll.SetInformationJobObject.argtypes = (handle, ctypes.c_int, handle, ctypes.c_uint32)
+    dll.OpenProcess.argtypes = (ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32)
+    dll.OpenProcess.restype = handle
+    dll.AssignProcessToJobObject.argtypes = (handle, handle)
+    dll.CloseHandle.argtypes = (handle,)
+    return dll
+
+
+def _job_for(pid: int) -> int | None:
+    """A job that holds the process and ends with its handle, or None: another job, that of an SSH
+    session or a build server, may forbid it."""
+    if sys.platform != "win32":
+        return None
+    try:
+        dll = _kernel32()
+        job = dll.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        limits = _ExtendedLimits()
+        limits.basic.flags = _KILL_ON_JOB_CLOSE
+        size, process = ctypes.sizeof(limits), None
+        if dll.SetInformationJobObject(job, _EXTENDED_LIMITS, ctypes.byref(limits), size):
+            process = dll.OpenProcess(_JOB_ACCESS, False, pid)
+        is_held = bool(process and dll.AssignProcessToJobObject(job, process))
+        if process:
+            dll.CloseHandle(process)
+        if is_held:
+            return job
+        dll.CloseHandle(job)
+    except (OSError, AttributeError):
+        pass
+    return None
 
 
 class ProcessTree:
@@ -26,6 +89,7 @@ class ProcessTree:
         self.process, self._mark = process, os.path.normcase(folder)
         self._since = time.time() - _CLOCK_SLACK_S
         self._known: dict[int, psutil.Process] = {}
+        self._job = _job_for(process.pid)
         self.note()
 
     def note(self) -> None:
@@ -60,8 +124,20 @@ class ProcessTree:
         self.note()
         return [p for p in self._known.values() if p.is_running() and p.pid != self.process.pid]
 
+    def close(self) -> None:
+        """Let go of the job, which ends whatever still runs in it. Without a job, nothing."""
+        job, self._job = self._job, None
+        if job is not None:
+            _kernel32().CloseHandle(job)
+
     def kill(self) -> list[int]:
         """End all of it and wait for that; returns the PIDs that are still there."""
+        try:
+            return self._end_all()
+        finally:
+            self.close()
+
+    def _end_all(self) -> list[int]:
         deadline = time.monotonic() + KILL_LIMIT_S
         while True:
             left = self.running()  # looks again: one of them may just have started another
@@ -72,6 +148,7 @@ class ProcessTree:
                     other.kill()
                 except _GONE:
                     pass
+            self.close()  # after the search, which needs the parents to find the children
             psutil.wait_procs(left, timeout=max(deadline - time.monotonic(), 0.1))
             try:
                 self.process.wait(timeout=max(deadline - time.monotonic(), 0.1))

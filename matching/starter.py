@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
+from core.broker_zword import is_placeholder_pseudocode
 from symbols.neutral_names import neutral_name
 
 _PLACE = re.compile(
@@ -282,6 +283,8 @@ def synthesize_starter(
     are lines of the project's headers, which name the parameters."""
     start = time.perf_counter()
     symbols = dict(symbols or {})
+    if zword_code and is_placeholder_pseudocode(zword_code):
+        zword_code = None  # the disassembly says more
     display = pretty_name(symbol_name)
     class_name, _, _ = display.rpartition("::")
     used: list[str] = []

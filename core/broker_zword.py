@@ -34,6 +34,8 @@ _CALL = re.compile(r"(?<![\w.>])(sub_[0-9a-f]+|_[A-Za-z?][\w$]*)\(")
 _ADDRESS = re.compile(r"\b0x([0-9a-f]{5,8})\b")
 _TEXT = re.compile(rb"[\t\n\r\x20-\x7e]{4,200}\x00")
 _NOT_CALLS = frozenset({"__opaque"})
+_STRING_OR_COMMENT = re.compile(r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*', re.DOTALL)
+_OPAQUE = re.compile(r"__opaque\([^()]*\)\s*;")
 
 
 class ToolRefusedError(PermissionError):
@@ -127,6 +129,21 @@ def callees_of(pseudocode: str, signature: str) -> tuple[str, ...]:
     return tuple(found)
 
 
+def is_placeholder_pseudocode(code: str) -> bool:
+    """Whether the text says nothing of what the function does: there is no body, or it holds only
+    comments and `__opaque(...)`, an instruction that Zword has no model of. A body with nothing in
+    it at all is no placeholder: that is what Zword answers for a function that only returns."""
+    # Strings are emptied, since a reason may hold a bracket or `//`.
+    plain = _STRING_OR_COMMENT.sub(lambda m: '""' if m[0][0] == '"' else "/**/", code)
+    _, opened, rest = plain.partition("{")
+    body, closed, _ = rest.rpartition("}")
+    if not opened or not closed:
+        return True
+    left, unmodelled = _OPAQUE.subn("", body)
+    is_empty = left.replace("/**/", "").strip() in ("", "return;", "return")
+    return is_empty and (unmodelled > 0 or "/**/" in left)
+
+
 class ZwordPool:
     """Bounded concurrent Zword calls over one content-addressed store."""
 
@@ -136,12 +153,15 @@ class ZwordPool:
         zword_path: str | os.PathLike[str] = ZWORD_DEFAULT,
         *,
         workers: int = 4,
+        rayon_threads: int | None = None,
         ram_brake: RamBrake | None = None,
         timeout_s: float = 60.0,
         tool_roots: Sequence[Path] = TOOL_ROOTS,
     ) -> None:
         if workers < 1:
             raise ValueError("a pool needs at least one worker")
+        if rayon_threads is not None and rayon_threads < 1:
+            raise ValueError("a call needs at least one thread")
         self.tool = vet_tool(zword_path, ZWORD_NAMES, tool_roots)
         # Zword wants to make `store` and `state` itself, private to this account, so nothing
         # else is put inside them. `state` is its record of the store's folder identity, which
@@ -153,6 +173,10 @@ class ZwordPool:
         self.timeout_s = timeout_s
         self.meter = SlotMeter()
         self.imports = self.cache_hits = 0
+        self._workers = workers
+        # All calls together get the cores once, not each of them all the cores. 0.2.3 does not read
+        # the variable that says so; a build of Zword with rayon in it does.
+        self._rayon_threads = rayon_threads or max(1, (os.cpu_count() or 4) // workers)
         self._slots = threading.BoundedSemaphore(workers)
         self._lock = threading.Lock()
         self._id_locks: dict[str, threading.Lock] = {}
@@ -174,6 +198,7 @@ class ZwordPool:
     def _run(self, arguments: Sequence[str]) -> dict:
         env = {k: v for k, v in os.environ.items() if k != "ZWORD_SYMBOL_PATH"}
         env["ZWORD_STATE_DIR"] = str(self.state)
+        env["RAYON_NUM_THREADS"] = str(self._rayon_threads)
         command = [str(self.tool), *arguments, "--store", str(self.store)]
         with self._slot():
             try:
@@ -254,6 +279,8 @@ class ZwordPool:
         if not code:
             why = answer.get("message") or answer.get("status") or "no answer"
             raise ZwordError(f"no pseudocode at {va:#x}: {why}")
+        if is_placeholder_pseudocode(code):
+            raise ZwordError(f"placeholder-only pseudocode at {va:#x}")
         signature = signature_of(code)
         return ZwordDecompResult(
             binary_id=artifact,
