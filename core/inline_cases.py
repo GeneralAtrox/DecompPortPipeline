@@ -51,6 +51,7 @@ _TESTED = (
 _HIDDEN = f"static inline char h(char x) {BODY}\n"  # an overload that is what the other is not
 _USE_MEMBER, _USE_INSTANCE = _USE.replace("h(a)", "W::h(a)"), _USE.replace("h(a)", "h<int>(a)")
 _TEMPLATE = f"{KNOWN}template<class T> T h(T x);\n"
+_PLUS = "inline int operator+(S a, int x)"
 _ENUM, _OF_ENUM = "enum E { Z = 5 } h(int x)", "{ return (E)(x ^ Z); }"
 STATIC_INLINE = Helper(f"static inline int h(int x) {BODY}\n{_USE}", is_local=True)
 HELPERS = {
@@ -148,6 +149,23 @@ HELPERS = {
     "a `static` instance that is declared as one first, without its arguments": Helper(
         f"template<> inline int h(int x);\nstatic inline int h(int x) {BODY}\n{_USE_INSTANCE}",
         _TEMPLATE, compilers=(MSVC,),
+    ),
+    "a `static` instance that is declared as one between the lines of an `#if`": Helper(
+        f"template<\n#if 1\n#endif\n> inline int h(int x);\nstatic inline int h(int x) {BODY}\n"
+        f"{_USE_INSTANCE}", _TEMPLATE, compilers=(MSVC,),
+    ),
+    "a `static` operator that is declared as an instance first": Helper(
+        f"template<> {_PLUS};\nstatic {_PLUS} {{ return a.n ^ x; }}\n"
+        "int f(int a) { S s; s.n = a; return (s + a) * 3 + q(a); }\n",
+        f"{KNOWN}struct S {{ int n; }};\ntemplate<class T> int operator+(T a, int x);\n",
+        compilers=(MSVC,),
+    ),
+    "a `static inline` helper with the name of a parameter of a header's instance": Helper(
+        STATIC_INLINE.own, f"{KNOWN}template<class T> void swap(T& a, T& b);\n"
+        "template<> inline void swap(int& a, int& h);\n", is_local=True,
+    ),
+    "a helper with the name of a parameter of an `extern \"C\"` function": Helper(
+        f'namespace {{ extern "C" int g(int h); inline int h(int x) {BODY} }}\n{_USE}', is_local=True
     ),
     "one with an `enum` in the parentheses of its head": Helper(
         f"inline int h(int x, int y = sizeof(enum {{ A }})) {{ return x ^ y; }}\n{_USE}", compilers=(GC,)

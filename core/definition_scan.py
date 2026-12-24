@@ -18,7 +18,8 @@ from typing import NamedTuple
 
 from core.c_phases import _BLANK
 from core.head_tokens import (
-    _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _close, _cut, _is_unclear, _open, _outside, _read,
+    _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _close, _cut, _is_instance_head, _is_unclear, _open,
+    _outside, _read,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -30,7 +31,6 @@ _MEANT = {"<%": "{", "%>": "}", "<:": "[", ":>": "]"}
 _VARIABLE = re.compile(r"\btemplate\b|\b_*(?:selectany|weak|inline|constexpr)_*\b")
 _ANY_COPY = re.compile(r"_*(?:selectany|weak|inline|constexpr)_*")
 _TEMPLATE = re.compile(r"\btemplate\b")
-_INSTANCE = re.compile(r"\btemplate\b(?!\s*<\s*[^>\s])")  # `template<> int h(int);`, `template int h(int);`
 _CONTROL = frozenset("if for while switch catch return else do try case default goto".split())
 _SPECIFIERS = frozenset(
     "inline __inline _inline __inline__ __forceinline static extern virtual explicit friend typename "
@@ -42,6 +42,7 @@ _KEYWORDS = _CONTROL | _SPECIFIERS | _WITH_GROUP | frozenset(
     "__int64 _Bool class struct union enum template using namespace typedef sizeof new delete "
     "__except __finally __try final override".split()
 )  # fmt: skip
+_DECLARATOR = _SPECIFIERS | {"*", "&"}  # may stand ahead of the name in its parentheses
 _CLASS = frozenset("class struct union".split())
 _TAGS = _CLASS | {"enum"}
 
@@ -131,11 +132,54 @@ def _functions(tokens: Tokens, is_called: bool = False) -> Iterator[Path]:
             yield from _functions(inside, is_followed or is_called and not found)
 
 
-def _variables(tokens: Tokens) -> Iterator[Path]:
-    """The names of the variables that a statement declares."""
+def _declarators(tokens: Tokens) -> Iterator[Tokens]:
+    """What a statement declares, one by one and without the values. The first has the type too."""
     commas = [at for at in _outside(tokens) if tokens[at] == ","]
     for start, end in zip([-1, *commas], [*commas, len(tokens)]):
-        yield from _variable(_cut(tokens[start + 1 : end], "="))
+        yield _cut(tokens[start + 1 : end], "=")
+
+
+def _declared(tokens: Tokens, is_inside: bool = False, is_sure: bool = True) -> Iterator[Path]:
+    """The name of the function that a declarator with its type declares, and never that of a
+    parameter. In `F (h)` a typedef may give the type, or `F` is the function and `h` the type of
+    what it takes: both are given then. `is_inside` says that the tokens stood in parentheses, and
+    `is_sure` that these were not those of parameters."""
+    start = next((at for at in _outside(tokens) if tokens[at] == "("), len(tokens))
+    found, end = _last_name(tokens[:start]), None
+    if not is_sure and not _DECLARATOR.issuperset(tokens[: found[1] if found else start]):
+        return
+    if found:
+        yield found[0]
+    if start < len(tokens):
+        end = _close(tokens, start)
+    is_sure &= not found or end is not None and tokens[end + 1 : end + 2] == ["("]  # `S (h)(int)`
+    inside = tokens[start + 1 : end]
+    if inside and len(_cut(inside, ",")) == len(inside):  # else they are parameters
+        if is_sure or not is_inside and found and _is_alone(tokens, found):
+            yield from _declared(inside, True, is_sure)
+
+
+def _seen_names(head: str, is_hidden: bool, is_c: bool) -> Iterator[str]:
+    """The last names of the functions that a declaration lets other files see: of an instance of a
+    template, and of what is `extern "C"` where it `is_hidden`, in a namespace without a name. `is_c`
+    says that it stands in an `extern "C" {`. If its `<` and `>` can't be paired, each word is one."""
+    readings = [_read(head, has_shifts)[0] for has_shifts in (False, True)]
+    is_c = is_hidden and (is_c or '"' in (readings[0][at] for at in _outside(readings[0])))
+    if not (is_c or _is_instance_head(head)):
+        return
+    clear = [tokens for tokens in readings if not _is_unclear(tokens)]
+    for tokens in clear:
+        for one in _declarators([token for token in tokens if token != '"']):
+            if is_c or "(" in one:  # `extern "C" F h;` declares a function by a typedef
+                yield from (path[-1] for path in _declared(one))
+    if not clear:
+        yield from readings[0]
+
+
+def _variables(tokens: Tokens) -> Iterator[Path]:
+    """The names of the variables that a statement declares."""
+    for one in _declarators(tokens):
+        yield from _variable(one)
 
 
 def _variable(tokens: Tokens) -> Iterator[Path]:
@@ -244,7 +288,7 @@ def definitions(code: str) -> Iterator[Definition]:
     # With the depth of the parentheses around each, and the head that goes on behind it, if one does.
     scopes: list[tuple[int, _Scope, tuple[str, int] | None]] = []
     opened: set[Path] = set()
-    seen_outside: set[str] = set()  # the words of declarations that let other files see a function
+    seen_outside: set[str] = set()  # the functions that a declaration lets other files see
     start, depth, since_brace = 0, 0, 0
     begun: tuple[str, int] | None = None  # the head so far, and where it begins
 
@@ -296,11 +340,10 @@ def definitions(code: str) -> Iterator[Definition]:
                 is_any = any(map(_ANY_COPY.fullmatch, re.findall(r"\w+", head)))
                 paths = (p for p in _variables(tokens) if is_any or is_template and len(p) > 1)
                 yield from found(paths, place, tokens, is_template, True)
-            if mark == ";" and not is_inner and (
-                _INSTANCE.search(head) or "" in around()
-                and ('"' in head or any(scope.is_c for _, scope, _ in scopes))
-            ):  # fmt: skip
-                seen_outside.update(re.findall(r"\w+", head))
+            is_hidden = "" in around()
+            if mark == ";" and not is_inner and (is_hidden or _TEMPLATE.search(head)):
+                is_c = any(scope.is_c for _, scope, _ in scopes)
+                seen_outside.update(_seen_names(head, is_hidden, is_c))
             if mark == "{":
                 tokens, is_template = _read(head)
                 scope = _scope_of(tokens, is_template)

@@ -193,9 +193,6 @@ def _new_definitions(
     """What the source defines itself that it did not before, but for the target. A target that
     `is_public` is no `static` or inline function: such a one is an overload of it."""
     added = Counter(owned) - known.names
-    overloads = [one for one in added if has_name([one], target, True)]
-    if overloads and any(has_name([one], target, True) for one in known.names):
-        return overloads
     rest, changed = _without_known(code, known.bodies)
     found = [
         one for one in definitions(blanked(rest))
@@ -203,7 +200,12 @@ def _new_definitions(
     ]  # fmt: skip
     if not is_public or not all(body.is_hidden for body in changed):
         found = _without_target(found, target, is_public)
-    return found + [one for one in added if one.is_variable]
+    # Where the target was there before, one more of its name is an overload, never the target.
+    is_known = any(has_name([one], target, True) for one in known.names)
+    return found + [
+        one for one in added
+        if one.is_variable or is_known and one not in found and has_name([one], target, True)
+    ]  # fmt: skip
 
 
 # --- the audit --------------------------------------------------------------------------------

@@ -91,6 +91,11 @@ def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
             break
         is_template |= end > 2  # `template<>` is one function
         tokens = tokens[end + 1 :]
+    return _ungrouped(tokens), is_template
+
+
+def _ungrouped(tokens: Tokens) -> Tokens:
+    """The tokens without what a compiler is told of a declaration, as by `__declspec(...)`."""
     kept, at = [], 0
     while at < len(tokens):
         if tokens[at] in _WITH_GROUP and tokens[at + 1 : at + 2] == ["("]:
@@ -98,7 +103,15 @@ def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
         else:
             kept.append(tokens[at])
             at += 1
-    return kept, is_template
+    return kept
+
+
+def _is_instance_head(head: str) -> bool:
+    """Whether some `template` in a head has no parameters, as `template<> int h(int)` and
+    `template int h(int)`. The text of a header may end and go on between `<` and `>`."""
+    tokens = _ungrouped(_TOKEN.findall(_MARKS.sub(" ", head)))
+    behind = (tokens[at + 1 : at + 3] for at, token in enumerate(tokens) if token == "template")
+    return any(signs[:1] != ["<"] or signs == ["<", ">"] for signs in behind)
 
 
 def _operator(text: str) -> str:

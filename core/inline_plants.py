@@ -20,7 +20,7 @@ from core.line_end_plants import line_end_plants
 from core.lock_plants import HEADERS, lock_check_plants, lock_plants
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText
-from core.source_definitions import _without_target
+from core.source_definitions import _without_target, own_definition
 from core.stamp import short_temp_dir
 from core.symbol_scopes import symbol_names
 from core.unit_lines import aligned_to_compile
@@ -80,6 +80,47 @@ def _is_left_out_unseen() -> bool:
     text = f"inline int f(char x) {BODY}\nstatic int f(int x) {BODY}\n"
     left = _without_target(list(definitions(OWN + text)), symbol_names("?f@@YAHH@Z"), False)
     return all(one.is_local for one in left)
+
+
+def _is_typedef_unseen() -> bool:
+    """Whether a helper passes as local that MSVC 6.5 calls `_h`, with a copy that others can see: a
+    typedef declares it as `extern "C"` first."""
+    text = f"namespace {{ typedef int F(int); extern \"\" F h; inline int h(int x) {BODY} }}\n"
+    return any(one.is_local for one in definitions(OWN + text))
+
+
+# What a source has ahead of `f(int)` before that is filled in, and after that behind a new `static`
+# overload of it, which must not hide the rest.
+_OF_FLOAT = "inline int f(float x) { return (int)x; }\n"
+_BESIDE_OVERLOAD = {
+    "a helper that others could see": ("", f"inline int evil_external(int x) {BODY}\n"),
+    "a variable of a header's template": ("", "template<class T> int X<T>::n = 3;\n"),
+    "another overload that others could see": ("", _OF_FLOAT),
+    "a changed overload that others could see": (_OF_FLOAT, _OF_FLOAT.replace("x;", "x + 1;")),
+}
+
+
+def _is_hidden_by_overload(compiler: str, before: str, after: str) -> bool:
+    """Whether what a source adds passes beside a `static` overload of the function."""
+    lean = f"{KNOWN}template<class T> struct X {{ static int n; }};\n"
+    own = f"static inline int f(char x) {BODY}\n{after}int f(int a) {{ return q(a); }}\n"
+    texts = ((False, lean.encode()), (True, own.encode())), ((False, lean.encode()), (True, before.encode()))
+    return own_definition(
+        _backends()[compiler].compile_one(lean + own), {MSVC: "?f@@YAHH@Z", GC: "f__Fi"}[compiler],
+        texts[0], allow_tu_local_inline=True, baseline_parts=texts[1],
+    ) is None  # fmt: skip
+
+
+def _overload_plants() -> tuple[Checks, Checks]:
+    faults: Checks = {}
+    controls: Checks = {}
+    for compiler in _backends():
+        for what, (before, after) in _BESIDE_OVERLOAD.items():
+            faults[f"{compiler}: {what}, beside a new local overload"] = _is_hidden_by_overload(
+                compiler, before + _HOLE, after
+            )
+        controls[f"{compiler}: a new local overload alone"] = _is_hidden_by_overload(compiler, _HOLE, "")
+    return faults, controls
 
 
 def _wave_spec(home: Path, helper: Helper, policy: SourcePolicy = STRICT):
@@ -273,7 +314,7 @@ def inline_plants(folder: Path) -> tuple[Checks, Checks]:
     for found in (
         unit_check_plants(folder / "unit"), lock_plants(unit_refusal, tuple(_backends())),
         lock_check_plants(_checked, folder / "lock", _UNIT),
-        line_end_plants(unit_refusal, tuple(_backends()), folder / "ends"),
+        line_end_plants(unit_refusal, tuple(_backends()), folder / "ends"), _overload_plants(),
     ):  # fmt: skip
         faults |= found[0]
         controls |= found[1]
@@ -305,5 +346,6 @@ def inline_plants(folder: Path) -> tuple[Checks, Checks]:
             done = run_wave(home, _wave_spec(home, helper), writes(helper.source))
             controls[f"{what}, in a wave"] = done.entry.outcome == "MATCHED_6C"
     faults["an overload that others could see, for a `static` target"] = _is_left_out_unseen()
+    faults["a helper that a typedef declares as `extern \"C\"` first"] = _is_typedef_unseen()
     more_faults, more_controls = _stamp_plants(folder / "stamp")
     return faults | more_faults, controls | more_controls
