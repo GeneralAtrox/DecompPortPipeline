@@ -15,6 +15,11 @@ Compilers do write such distances for right code. Two are taken, if what the reg
   start in the same array and to move towards the end, the loop has to go on only ahead of it, and nothing
   that is read by the pointer may lie behind it. A walk over a field of each element ends as far behind the
   array as that field stands in its element.
+
+A distance within the variable is not enough either. All bytes that are read or written there have to be the
+variable's, and an address that is made from it must not be told to leave it later on, as `msvc_led` finds: by a
+register beside the field, where two ways meet, behind a search that found nothing, or handed on. Of an index that no
+comparison tells anything of, nothing is said.
 """
 from __future__ import annotations
 
@@ -25,11 +30,13 @@ from core.schema import RelocSite
 from formats import ObjectUnit
 from formats.base import SymbolDef
 from matching.reloc_compare import without_local_index
-from projects.msvc_flow import has_index
+from projects.msvc_led import Field, fields_of
 from projects.msvc_reach import Reach
 from projects.msvc_spans import Spans
+from projects.msvc_width import bytes_used
 
 ADDRESS = "IMAGE_REL_I386_DIR32"
+_TAKEN = Field(0, True)  # what a field is taken for that is in no instruction
 
 
 class VariableBounds:
@@ -59,9 +66,12 @@ class VariableBounds:
         size = self._sizes[name]
         return min(size, self._listed().get(without_local_index(name), size)) if name in self._empty else size
 
-    def _is_inside(self, site: RelocSite) -> bool:
-        size = self._sizes[site.target_name]
-        return 0 <= site.addend < size and (not site.addend or site.addend < self._size(site.target_name))
+    def _is_inside(self, site: RelocSite, width: int = 0) -> bool:
+        """Whether so many bytes from the field's address on are the variable's, or its first one if they are none."""
+        end = site.addend + max(width, 1)
+        return 0 <= site.addend and end <= self._sizes[site.target_name] and (
+            end == 1 or end <= self._size(site.target_name)
+        )
 
     def outside(
         self, code: bytes, sites: Sequence[RelocSite], is_code: bool = True
@@ -78,22 +88,27 @@ class VariableBounds:
         return dict(self._found[key])
 
     def _outside(self, code: bytes, sites: Sequence[RelocSite], is_code: bool) -> dict[int, str]:
+        named = [one for one in sites if one.kind == ADDRESS and one.target_name in self._sizes]
+        fields = fields_of(code) if named and is_code else {}
+        widths = {one.offset: fields[one.offset].width for one in named if one.offset in fields}
         odd = [
-            one for one in sites
-            if one.kind == ADDRESS and one.target_name in self._sizes and not self._is_inside(one)
+            one for one in named if not self._is_inside(one, widths.get(one.offset, 0))
+            and not (widths.get(one.offset, 0) > 1 and self._is_inside(one, bytes_used(code, one.offset)))
         ]  # fmt: skip
-        if odd and is_code:
-            sizes = {one.target_name: self._size(one.target_name) for one in odd}
-            proven = Reach(Spans(code, sites), sizes).proven(odd)
+        if not is_code or not odd and not any(fields.get(one.offset, _TAKEN).is_pointer for one in named):
+            return {one.offset: one.target_name for one in odd}
+        sizes, reaches = {one.target_name: self._size(one.target_name) for one in named}, []
+        if odd:
+            reaches.append(Reach(Spans(code, sites), sizes))
+            proven = reaches[0].proven(odd)
             if len(proven) < len(odd) and (private := self._private(code, sites)):
-                proven |= Reach(Spans(code, sites, private), sizes).proven(odd)
+                reaches.append(Reach(Spans(code, sites, private), sizes))
+                proven |= reaches[1].proven(odd)
             odd = [one for one in odd if one.offset not in proven]
-        if is_code and not odd:
-            named = [one for one in sites if one.kind == ADDRESS and one.target_name in self._sizes]
-            if named and has_index(code, named):
-                sizes = {one.target_name: self._size(one.target_name) for one in named}
-                out = Reach(Spans(code, sites, self._private(code, sites)), sizes).led_out()
-                odd = [one for one in named if one.offset in out]
+        # Those that are in their variables are asked whatever was proven of others.
+        last = reaches[-1] if reaches else Reach(Spans(code, sites, self._private(code, sites)), sizes)
+        out = {one.offset for one in odd} | last.led_out()
+        odd = [one for one in named if one.offset in out]
         return {one.offset: one.target_name for one in odd}
 
 

@@ -66,9 +66,13 @@ class Steps:
         found = self.address(one, op, state)
         return found.const if found and is_stack(found) else found
 
+    def number_site(self, one: capstone.CsInsn) -> RelocSite | None:
+        """The field by which an instruction has an address as its number."""
+        return self._site.get(one.address + one.imm_offset) if one.imm_offset else None
+
     def named_number(self, one: capstone.CsInsn) -> Value | None:
         """The address of a variable that an instruction has as its number."""
-        site = self._site.get(one.address + one.imm_offset) if one.imm_offset else None
+        site = self.number_site(one)
         return Value(site.addend, (), site.target_name) if site else None
 
     def _read(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Value | None:

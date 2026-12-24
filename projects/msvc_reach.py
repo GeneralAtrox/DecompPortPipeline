@@ -15,6 +15,7 @@ from capstone.x86 import X86_OP_MEM
 from core.schema import RelocSite
 from projects.msvc_counts import COUNT, count_of
 from projects.msvc_flow import MEET
+from projects.msvc_led import is_within_as_told, led_out
 from projects.msvc_loops import Origins
 from projects.msvc_made import Made, Node
 from projects.msvc_spans import LEAST, MOST, End, Spans
@@ -50,33 +51,6 @@ class Reach:
             found |= {walk.site.offset for walk in walks}
             found |= {one.offset for one in sites if any(self._asks_for(one, walk) for walk in walks)}
         return found
-
-    # --- a field within its variable -------------------------------------------------------------
-
-    def led_out(self) -> set[int]:
-        """The fields that are in their variables, but with a register beside them that is known to lead out."""
-        flow, found = self._flow, set()
-        for head in sorted(flow.entry):
-            for one, state in flow.states(head):
-                site = flow.named(one) if one.mnemonic not in ("lea", "nop") else None
-                if site is None or not 0 <= site.addend < self._sizes.get(site.target_name, 0):
-                    continue
-                for op in one.operands:
-                    is_indexed = op.type == X86_OP_MEM and (op.mem.base or op.mem.index)
-                    value = flow.address(one, op, state) if is_indexed else None
-                    if value and value.base == site.target_name and not self._is_in_field(value, one, state, op.size):
-                        found.add(site.offset)
-        return found
-
-    def _is_in_field(self, value: Value, one: capstone.CsInsn, state: State, width: int) -> bool:
-        """Whether nothing tells that an address leaves the variable that its field names, on any way. Of an unknown
-        index nothing is known. That of a loop that may be left earlier is taken for one that was found."""
-        size, name = self._sizes.get(value.base), value.base
-        if size is None:
-            return True
-        most, least = (self._flow.ends(value, one, state, end, name, is_found=True) for end in (MOST, LEAST))
-        is_beyond = any(not end.value.terms and end.value.const + width > size for end in most)
-        return not is_beyond and not any(not end.value.terms and end.value.const < 0 for end in least)
 
     # --- a distance ahead of an array ------------------------------------------------------------
 
@@ -130,7 +104,7 @@ class Reach:
         if not self._flow.is_from(value, name):
             return True
         if use.is_named:
-            return self._is_in_field(value, use.one, use.state, use.width)
+            return is_within_as_told(self._flow, value, use, use.state, self._sizes)
         if use.width is None:
             return False
         if value.base and not value.terms:
@@ -139,7 +113,7 @@ class Reach:
 
     def _is_ahead(self, value: Value, one: capstone.CsInsn, state: State, name: str) -> bool:
         """Whether an address with an index is not ahead of its variable."""
-        size, most = self._sizes[name], most_of(state.ranges, value)
+        size, most = self._sizes[name], most_of(state.ranges, value, is_sure=False)
         if value.base not in (name, "") or not value.terms:
             return value.base == name and 0 <= value.const < size
         # A count only leads down from where a loop has started. Of all else that is subtracted the most is asked for.
@@ -149,8 +123,11 @@ class Reach:
         if value.base and (min(factors, default=0) < 0 if most is None else not 0 <= most < size):
             return False
         ends = self._flow.ends(value, one, state, LEAST, name)
-        if len(ends) == 1 and ends[0].is_part:
-            return ends[0].may_be() and self._is_column(value, state, size)
+        if parts := [each for each in ends if each.is_part]:  # what may wrap is no part, but an unknown index
+            whole = [each for each in ends if not each.is_part]
+            is_column = all(self._is_column(value, state, size, one) for one in ((False,) if whole else (True, False)))
+            is_told = is_column and len(ends) <= 2 and all(each.may_be() for each in parts)
+            return is_told and all(self._is_first(each, size) for each in whole)
         return bool(ends) and all(self._is_first(each, size) for each in ends)
 
     @staticmethod
@@ -171,10 +148,10 @@ class Reach:
         )  # fmt: skip
 
     @staticmethod
-    def _is_column(value: Value, state: State, size: int) -> bool:
+    def _is_column(value: Value, state: State, size: int, is_sure: bool) -> bool:
         """The same for a table of rows of which only the column is known: it has to be one of the row's.
         Where nothing tells its most, it is at least counted from another column of the same row."""
-        least, most = (folded(state.ranges, value, end)[0] for end in (LEAST, MOST))
+        least, most = (folded(state.ranges, value, end, is_sure=is_sure)[0] for end in (LEAST, MOST))
         row = min((own for _, own in least.terms), default=-1)
         columns = [own for one, own in value.terms if one not in dict(least.terms)]
         if row < 0 or min(columns, default=-1) < 0 or row < 2 * max(columns) or size < 2 * row:
@@ -214,7 +191,9 @@ class Reach:
                     continue
                 flow.capped[value.terms[0][0]] = site.addend - value.const
             walk = _Walk(site, loop, value, pointers)
-            if flow.top(value, one, state, site.target_name) is not None and self._stays_within(walk):
+            if flow.top(value, one, state, site.target_name, self._starts(walk)) is None:
+                continue
+            if self._stays_within(walk):
                 return walk
         return None
 
@@ -288,9 +267,17 @@ class Reach:
         left = [(site.addend - root.const, *(own for _, own in root.terms)) for root in roots]
         return all(each[0] >= 0 and not any(number % step for number in each) for each in left)
 
+    def _starts(self, walk: _Walk) -> list[set[tuple[Symbol, int]]]:
+        """The unknown parts of what a walk starts with."""
+        origins = self._flow.origins(walk.value)
+        return [set(root.terms) for root in origins.roots] if origins else []
+
     @cached_property
     def _made(self) -> Made:
         return Made(self._flow)
+
+    def led_out(self) -> set[int]:
+        return led_out(self._flow, self._sizes, self._uses)
 
     @cached_property
     def _uses(self) -> list[Use]:
@@ -320,8 +307,7 @@ class Reach:
         variable: in the loop and behind it. Nothing is known of an unknown index that it starts with, but any
         other one has to be told."""
         name, size = walk.site.target_name, self._sizes[walk.site.target_name]
-        origins = self._flow.origins(walk.value)
-        starts = [set(root.terms) for root in origins.roots] if origins else []
+        starts = self._starts(walk)
         unknowns, washed = {*walk.pointers, count_of(walk.loop)}, self._made.of_name(name)
         made, indexes = self._made.of_walk(unknowns), self._made.indexes_of_walk(unknowns)
 
@@ -333,7 +319,7 @@ class Reach:
         for use in self._uses:
             value, state = use.value, use.state
             if use.is_named and value.base == name:
-                if not self._is_in_field(value, use.one, state, use.width):
+                if not is_within_as_told(self._flow, value, use, state, self._sizes):
                     return False
                 if not any(symbol in indexes for symbol, _ in value.terms):
                     continue
@@ -345,7 +331,7 @@ class Reach:
                     return False
                 continue
             state = self._flow.told_bits(state)
-            top = self._flow.top(value, use.one, state, name) if use.width is not None else None
+            top = self._flow.top(value, use.one, state, name, starts) if use.width is not None else None
             # A walk over a field that nobody reads any more is still at its end.
             if top is None or top + use.width > (size if use.width else max(size, walk.site.addend)):
                 return False
@@ -370,7 +356,7 @@ class Reach:
         if {"<=", ">"} & set(ways.values()):
             return False
         if self._is_pointer(value, walk):
-            return flow.top(value, one, state, site.target_name) == site.addend
+            return flow.top(value, one, state, site.target_name, self._starts(walk)) == site.addend
         block = flow.block_of(one)
         places = [place for _, head, place in walk.pointers if head == loop]
         if value.base != site.target_name or not flow.is_over(block, loop):

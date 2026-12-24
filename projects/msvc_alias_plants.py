@@ -265,6 +265,11 @@ def verifies(units: MsvcUnitCompiler, unit: str, name: str, source: str) -> bool
         raise ValueError(f"a plant does not compile: {error}") from error
 
 
+# Even their right bodies read outside the variable that they start in, or hand on an address there: whatever is
+# linked behind it, nothing shows that they are right.
+_LEAVING = frozenset("before_first copy_over idx_ge10_in_walk start_neg_in_walk give_far sub_behind".split())
+
+
 def cases_of(
     root: Path, sources: Sources, wrong: Mapping[str, tuple[str, str, str]], how: str = ""
 ) -> tuple[Cases, Cases]:
@@ -277,7 +282,8 @@ def cases_of(
         if source == sources[unit]:
             raise ValueError(f"{what}: nothing is wrong in it")
         faults[what + how] = verifies(units, unit, name, source)
-        controls[f"`{name}` of {unit}.cpp{how}"] = verifies(units, unit, name, sources[unit])
+        found, note = (faults, ", as it was linked") if name in _LEAVING else (controls, "")
+        found[f"`{name}` of {unit}.cpp{how}{note}"] = verifies(units, unit, name, sources[unit])
     return faults, controls
 
 

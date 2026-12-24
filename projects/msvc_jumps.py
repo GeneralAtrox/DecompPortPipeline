@@ -8,8 +8,7 @@ from projects.msvc_values import START, Range, Ranges, Terms, Value, narrowed, s
 
 OTHERWISE = {"jl": "jge", "jge": "jl", "jle": "jg", "jg": "jle", "jne": "je", "je": "jne",
               "jb": "jae", "jae": "jb", "jbe": "ja", "ja": "jbe", "js": "jns", "jns": "js"}  # fmt: skip
-# How the first side stands to the second one where the jump is taken. Addresses of a program are the same
-# to signed and unsigned jumps.
+# How the first side stands to the second one where the jump is taken.
 RELATION = {"jl": "<", "jb": "<", "jle": "<=", "jbe": "<=", "jg": ">", "ja": ">", "jge": ">=", "jae": ">=",
             "je": "=", "jne": "!="}  # fmt: skip
 # {jump: the (least, most) of what is compared, less the number it is compared with, if it is taken}
@@ -18,6 +17,9 @@ _SIGNED = {
 }  # fmt: skip
 _UNSIGNED = {"jb": "jl", "jbe": "jle", "ja": "jg", "jae": "jge"}
 _SIGNS = {"js": "jl", "jns": "jge"}  # only of what is compared with 0
+# No variable of a program is in the first or the last 64 KB of the 2 GB that it has for itself.
+_KEPT_FREE = 1 << 16
+_FURTHEST = 1 << 30  # from the start of a variable: more is no distance in one
 # The only instructions that may stand between a comparison and its jump. All others change the flags, use
 # them for something else, or are not known not to.
 _KEEPS_FLAGS = frozenset("""
@@ -78,15 +80,17 @@ def _told_of_one(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | 
     value, number = test.value, test.number
     if test.is_of_start():
         return dict(ranges)
+    if test.kind == "place" and jump not in ("je", "jne"):
+        return _told_of_place(ranges, test, jump)
     if jump == "jne":
         return without(ranges, value, number, number)
-    if jump in _SIGNS and test.kind != "place" and not number:
+    if jump in _SIGNS and not number:
         jump = _SIGNS[jump]
     elif test.kind == "result" and jump != "je":
         return dict(ranges)
     if jump in _UNSIGNED and test.kind == "number":
         return _told_unsigned(ranges, test, jump)
-    known = _SIGNED.get(_UNSIGNED.get(jump, jump))
+    known = _SIGNED.get(jump)
     if known is None:
         return dict(ranges)
     ends = (None if end is None else number + end for end in (known.least, known.most))
@@ -100,3 +104,22 @@ def _told_unsigned(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] 
     if test.number >= 0:
         return (narrowed if is_below else without)(ranges, test.value, 0, first - 1)
     return (without if is_below else narrowed)(ranges, test.value, first, -1)
+
+
+def _told_of_place(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | None:
+    """The same for how far something is from the start of a variable, once it was compared with a place there. It
+    may be any number, and no pointer at all. The jumps compare whole addresses, and what is far enough on the other
+    side of them all is less to one kind of jump and more to the other: two of the four then only tell that
+    it is not close by on the wrong side. Whether it is a pointer that never gets further is told by `Spans`."""
+    value, number = test.value, test.number + (jump in ("jbe", "ja", "jle", "jg"))
+    if abs(number) >= _FURTHEST:
+        return dict(ranges)
+    if jump in ("jb", "jbe"):  # from address 0 on, which is no 2 GB ahead of any variable
+        return narrowed(ranges, value, None, number - 1)
+    if jump in ("jge", "jg"):  # up to the last address below 2 GB
+        return narrowed(ranges, value, number, None)
+    if jump in ("jae", "ja"):
+        return without(ranges, value, -_KEPT_FREE, number - 1)
+    if jump in ("jl", "jle"):
+        return without(ranges, value, number, number + _KEPT_FREE - 1)
+    return dict(ranges)

@@ -4,7 +4,7 @@ nobody knows. `arr[i * 3 - 1]` is `arr`, -4 and 12 times one unknown.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -204,7 +204,7 @@ def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) 
     if not value.terms:
         is_out = least is not None and value.const < least or most is not None and value.const > most
         return None if is_out else dict(ranges)
-    asked, least, most = (least, most), _LEAST if least is None else least, _MOST if most is None else most
+    least, most = _LEAST if least is None else least, _MOST if most is None else most
     if least > most:
         return None
     if _is_rounds(value.terms):
@@ -212,11 +212,6 @@ def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) 
         key, first, last, after = _rounds(value, least, most, max(was.least or 0, 0))
         return told_of(ranges, key, Range(first, None, _row(last + 1, after - 1)))
     key, rows = _rows(value, least, most)
-    if None in asked and any(symbol[0] == START for symbol, _ in key):
-        # How far an address is in a variable is no sum that wraps: the addresses of a program don't.
-        ends = [None if one is None else one - value.const for one in asked]
-        ends = ends if value.terms[0][1] > 0 else [None if one is None else -one for one in reversed(ends)]
-        return told_of(ranges, key, Range(*ends))
     was = ranges.get(key, Range())
     rows = [row for row in rows if not was.is_none_of(*row)]
     if not rows:
@@ -275,43 +270,125 @@ def either(one: Ranges, other: Ranges) -> dict[Terms, Range]:
     return found
 
 
-def folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
-    """(the value with the least, or with `end` 1 the most, of all that has a known one in its place,
-    whether there was any)"""
-    is_any = False
-    for key, known in sorted(ranges.items(), key=lambda one: -len(one[0])):
-        own = dict(value.terms)
-        factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
-        if not factor or rest or any(own.get(symbol, 0) != each * factor for symbol, each in key):
+def _turned(known: Range, factor: int, const: int) -> tuple[int, int] | None:
+    """The least and the most that a number of 32 bits is of which this is known, or that less than 0, with another
+    one added to it. It wraps, and so what is barred in the middle may end up at either end. None if it is none."""
+    low, high = _LEAST if known.least is None else known.least, _MOST if known.most is None else known.most
+    rows, at = [], low
+    for first, last in sorted(known.barred):
+        if at < first <= high:
+            rows.append((at, first - 1))
+        at = max(at, last + 1)
+    rows += [(at, high)] if at <= high else []
+    found: list[tuple[int, int]] = []
+    for first, last in rows:
+        start = _signed(first + const if factor > 0 else const - last)
+        end = start + last - first
+        found += [(start, end)] if end <= _MOST else [(start, _MOST), (_LEAST, end - _ALL)]
+    return (min(one[0] for one in found), max(one[1] for one in found)) if found else None
+
+
+class _Part(NamedTuple):
+    """Some of a value's unknowns, how often they are in it, and what is known of them."""
+
+    key: Terms
+    factor: int
+    known: Range
+
+    def end(self, end: int) -> int | None:
+        """What it adds to the least (0) or the most (1) of the value, if a comparison tells that."""
+        number = self.known[end if self.factor > 0 else 1 - end]
+        return None if number is None else number * self.factor
+
+    def limits(self) -> tuple[int, int] | None:
+        """The least and the most that it adds. None for what is counted without an end."""
+        low, high = self.known[:2]
+        if not _is_rounds(self.key):  # a number of 32 bits has ends, though none was told
+            low, high = _LEAST if low is None else low, _MOST if high is None else high
+        if low is None or high is None:
+            return None
+        first, last = sorted((low * self.factor, high * self.factor))
+        return first, last
+
+    def turned(self, const: int, end: int) -> int | None:
+        """The least or the most of its sum with a number, however that wraps, if it is in the value once."""
+        ends = _turned(self.known, self.factor, const) if abs(self.factor) == 1 and not _is_rounds(self.key) else None
+        if ends is None or ends[end] in (_LEAST, _MOST):
+            return None
+        own = _signed((ends[end] - const) * self.factor)  # which is no end where nothing but 32 bits makes it one
+        is_told = own != (_LEAST if self.known.least is None else None) and own != (
+            _MOST if self.known.most is None else None
+        )
+        return ends[end] if is_told else None
+
+
+def _never_wraps(const: int, parts: list[_Part]) -> bool:
+    limits = [part.limits() for part in parts]
+    if None in limits:
+        return False
+    return _LEAST <= const + sum(one[0] for one in limits) and const + sum(one[1] for one in limits) <= _MOST
+
+
+def folded(ranges: Ranges, value: Value, end: int, *, is_sure: bool = True) -> tuple[Value, bool]:
+    """(the value with the least, or with `end` 1 the most, of all that has a known one in its place, whether
+    there was any but counts). It is only sure if the exact sum can't leave the numbers of 32 bits, whatever each
+    part is: what may wrap is left as unknown. Without `is_sure` it is what the comparisons alone tell, which may
+    only speak against a value."""
+    own, found = dict(value.terms), []
+    known_ones = [part for one in ranges.items() if (part := _part(own, *one)) is not None]
+    order = (lambda one: (_is_rounds(one.key), is_sure and abs(one.factor), -len(one.key)))  # fmt: skip
+    for part in sorted(known_ones, key=order):
+        if part.end(end) is None and part.turned(value.const, end) is None or _part(own, part.key, part.known) != part:
             continue
-        number = known[end if factor > 0 else 1 - end]
-        if number is None:
-            continue
-        symbols = {symbol for symbol, _ in key}
-        terms = tuple(one for one in value.terms if one[0] not in symbols)
-        value, is_any = Value(value.const + number * factor, terms, value.base), True
-    return value, is_any
+        found.append(part)
+        for symbol, _ in part.key:
+            del own[symbol]
+    if len(found) == 1 and (number := found[0].turned(value.const, end)) is not None:
+        return _put_in(value, found, number), True
+    found = [part for part in found if part.end(end) is not None]
+    left: list[_Part] = []
+    if is_sure and not _never_wraps(value.const, found):
+        kept = [part for part in found if None not in part.known[:2]]
+        kept = kept if _never_wraps(value.const, kept) else []
+        found, left = kept, [part for part in found if part not in kept]
+    number = value.const + sum(part.end(end) for part in found)
+    return _put_in(value, found, number, left), any(not _is_rounds(part.key) for part in found)
+
+
+def _part(own: Mapping[Symbol, int], key: Terms, known: Range) -> _Part | None:
+    """What is known of some unknowns as a part of a value that has them in it so often. None if it is none."""
+    factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
+    is_in = factor and not rest and all(own.get(symbol, 0) == each * factor for symbol, each in key)
+    return _Part(key, factor, known) if is_in else None
+
+
+def _put_in(value: Value, parts: list[_Part], const: int, left: Collection[_Part] = ()) -> Value:
+    """The value without the parts that are told, and with one unknown in the place of each that may wrap and that
+    comparisons tell as a whole: it is an index that nothing is known of, whatever it was made of."""
+    left = [part for part in left if len(part.key) > 1 or _is_rounds(part.key)]
+    gone = {symbol for part in (*parts, *left) for symbol, _ in part.key}
+    terms = [one for one in value.terms if one[0] not in gone]
+    for part in left:
+        way = 1 if part.factor > 0 else -1
+        terms.append((("sum", 0, Value(0, tuple((symbol, own * way) for symbol, own in part.key))), abs(part.factor)))
+    return Value(const, tuple(sorted(terms, key=repr)), value.base)
 
 
 def parts_of(ranges: Ranges, value: Value, end: int) -> tuple[tuple[Terms, int], ...]:
-    """(some of the value's unknowns, the least or most of them together) of all that have a known one."""
-    own, found = dict(value.terms), []
-    for key, known in ranges.items():
-        factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
-        if factor and not rest and all(own.get(symbol, 0) == each * factor for symbol, each in key):
-            number = known[end if factor > 0 else 1 - end]
-            if number is not None:
-                found.append((tuple((symbol, own[symbol]) for symbol, _ in key), number * factor))
-    return tuple(sorted(found, key=repr))
+    """(some of the value's unknowns, the least or most of them together) of all that have a known one, as the
+    comparisons alone tell. They only ever speak against a value."""
+    own = dict(value.terms)
+    parts = [part for one in ranges.items() if (part := _part(own, *one)) is not None and part.end(end) is not None]
+    return tuple(sorted(((tuple((one, own[one]) for one, _ in part.key), part.end(end)) for part in parts), key=repr))
 
 
-def least_of(ranges: Ranges, value: Value) -> Value | None:
-    """The value with all that has a known least one at it, or None if nothing has."""
-    found, is_any = folded(ranges, value, 0)
-    return found if is_any else None
+def least_of(ranges: Ranges, value: Value) -> int | None:
+    """The least that the value's number is, or None if it is not known."""
+    found, _ = folded(ranges, value, 0)
+    return None if found.terms else found.const
 
 
-def most_of(ranges: Ranges, value: Value) -> int | None:
+def most_of(ranges: Ranges, value: Value, *, is_sure: bool = True) -> int | None:
     """The most that the value's number can be, or None if it is not known."""
-    found, _ = folded(ranges, value, 1)
+    found, _ = folded(ranges, value, 1, is_sure=is_sure)
     return None if found.terms else found.const

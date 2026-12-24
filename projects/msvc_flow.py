@@ -41,16 +41,6 @@ def _sets_end(one: capstone.CsInsn) -> bool:
     return "esp" in named and not is_moved
 
 
-def has_index(code: bytes, sites: Collection[RelocSite]) -> bool:
-    """Whether some of the fields are the address of an instruction that adds a register to it."""
-    fields = {site.offset for site in sites}
-    return any(
-        one.id and one.disp_offset and one.address + one.disp_offset in fields
-        and any(op.type == X86_OP_MEM and (op.mem.base or op.mem.index) for op in one.operands)
-        for one in _DECODERS.get(detail=True).disasm(code, 0)
-    )  # fmt: skip
-
-
 class Flow(Steps):
     """`sites` are all of the relocated fields in the `code`, whose bytes there may be anything. `private` are
     the instructions that use a variable on the stack whose address nobody has."""
@@ -286,5 +276,4 @@ class Flow(Steps):
 
     @staticmethod
     def _range(state: State, value: Value) -> tuple[int | None, int | None]:
-        least = least_of(state.ranges, value)
-        return (least.const if least and not least.terms else None), most_of(state.ranges, value)
+        return least_of(state.ranges, value), most_of(state.ranges, value)

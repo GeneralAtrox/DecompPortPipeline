@@ -38,6 +38,7 @@ class Made:
         self._shown: set[Value] = set()  # all that is given to functions, or put where others may read it
         self._reads: set[tuple[Value, int]] = set()  # (address, bytes) of all that is read or written by
         self._away: dict[Node, list[Node]] = {}  # {an instruction: the memory it writes that nobody follows}
+        self._shared: set[int] = set()  # the instructions that read what a function may have written
         # {where on the stack: (the instruction, what it reads or puts there)}
         self._gets: dict[int, list[tuple[int, Node]]] = defaultdict(list)
         self._puts: dict[int, list[tuple[int, Node]]] = defaultdict(list)
@@ -51,6 +52,7 @@ class Made:
         self._behind = self._ways_behind()
         self._heads = [*self._behind]
         self._link_slots()
+        self._link_calls()
         for node, values in self._values.items():
             for symbol in {symbol for value in values for symbol, _ in value.terms}:
                 self._next[symbol].add(node)
@@ -75,6 +77,7 @@ class Made:
                 self._gets[pool[1]].append((one.address, ("read", one.address)))
             else:
                 self._next[pool].add(("read", one.address))
+        self._shared |= {one.address} if any(pool[0] != "slot" for pool in pools - {_STACK, _SLOTS}) else set()
         self._next["read", one.address].add(here)
         self._next["reached", one.address].add(("read", one.address))
         self._values["reached", one.address].update(held)
@@ -180,6 +183,11 @@ class Made:
             for at, node in self._puts[number]:
                 self._next[node] |= {read for to, read in gets if self._is_behind(at, to)}
 
+    def _link_calls(self) -> None:
+        """What a function was given it may put where others find it: whatever is read there behind it."""
+        for call in self._calls:
+            self._next[call] |= {("read", at) for at in self._shared if self._is_behind(call[1], at)}
+
     def _ways_behind(self) -> dict[int, set[int]]:
         """{block: all that a way leads to from it}"""
         behind: dict[int, set[int]] = {}
@@ -278,7 +286,9 @@ class Made:
             return False
         pools = {pool for here in away for pool in self._away[here]}
         calls = {one for one in self._calls if any(self._is_behind(here[1], one[1]) for here in away)}
-        plain = self._of(pools, lambda one: one[0] in ("at", "reached", *_ANSWERS))
+        # Any function may have made another one of it by then: what is read behind one is no longer the same.
+        late = {to for call in calls for to in self._next[call] if to[0] == "read"}
+        plain = self._of(pools, lambda one: one[0] in ("at", "reached", *_ANSWERS) or one in late)
         found = self._of([*pools, *calls], lambda one: one[0] in _FLAGS)
         if self._is_seen(found - plain, is_within):
             return True

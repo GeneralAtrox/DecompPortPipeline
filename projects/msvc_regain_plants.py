@@ -141,7 +141,7 @@ _WALKS = {
 
 _BROUGHT = "if (v >= 16 && v < 32) { int* p = &g_my_pub[v - 16]; int a = long_one(v); "
 _RIGHT = {
-    "right_put_away": f"{_BROUGHT}g_keep = (int)p; a += long_one(a); int u = g_keep; return a + *(int*)u * 9; }} "
+    "right_put_away": f"{_BROUGHT}g_keep = (int)p; int u = g_keep; a += long_one(a); return a + *(int*)u * 9; }} "
                       "return v;",
     "right_put_alone": f"{_BROUGHT}g_keep = (int)p; return a + *p * 9; }} return v;",
     "right_put_beside": f"{_BROUGHT}*g_place = a * 5; int u = *g_place; a += zero_fn(u - 40); return a + *p * 9; }} "
@@ -159,7 +159,7 @@ _RIGHT_WALKS = {
     "right_index_in": "int i = 0; for (int* p = z_local; p < &z_local[2]; ++p, ++i) { int a = long_one(v + i); "
                       "int k = (a & 1) ? i : 0; v += *p + z_local[k] * 3 + a; } return v;",
     "right_search": "int i; for (i = 0; i < 2; ++i) if (z_local[i] == v) break; int a = long_one(v); "
-                    "return z_local[i] * 3 + a;",
+                    "if (i < 2) return z_local[i] * 3 + a; return a;",
 }  # fmt: skip
 
 

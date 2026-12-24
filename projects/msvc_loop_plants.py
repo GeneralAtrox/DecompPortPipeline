@@ -223,13 +223,13 @@ _RIGHT = {
     "skipping": "for (int* p = row; p < row + 4; ++p) { if (*p == v) continue; v += *p * 3; } return v;",
     "inner_count": "for (Pair* p = rows; p < rows + 4; ++p) for (int i = 0; i < 2; ++i) v = v * 3 + (&p->a)[i]; "
     "return v;",
-    "column": "int y = g_tab[2]; if (v >= 7) return g_grid[y][v - 7] * 3; return v;",
     "column_of_two": "int y = g_tab[2]; if (v >= 7 && v < 9) return g_grid[y][v - 7] * 3; return v;",
     "less_index": "if (v >= 1 && v <= 14) return g_tab[14 - v] * 3; return v;",
     "down_to_one": "int n = 0; for (int i = v; i >= 1; --i) n = n * 3 + g_tab[i - 1] + i; return n;",
 }
-# The program has these very functions, but they leave the array.
+# The program has these very functions, but they leave the array, or their row in it, if they are given such a number.
 _WRONG = {
+    "column": "int y = g_tab[2]; if (v >= 7) return g_grid[y][v - 7] * 3; return v;",
     "next_if_told": "for (int* p = row; p < row + 4; ++p) { if (*p == v) v = p[1] * 3; } return v;",
 }
 

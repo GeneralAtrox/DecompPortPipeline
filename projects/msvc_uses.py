@@ -14,7 +14,7 @@ from projects.msvc_names import convention, is_long_maths, is_long_shift, regist
 from projects.msvc_state import REGISTERS, State, is_stack, whole, writes
 from projects.msvc_values import Value, unknown
 
-_ENDLESS = 1 << 30  # bytes, where nobody knows how many
+ENDLESS = 1 << 30  # bytes, where nobody knows how many
 _ASKS = ("cmp", "test", "nop")
 _FOLLOWED = ("mov", "lea", "add", "sub", "inc", "dec")
 _CLEARS = {"xor": None, "sub": None, "sbb": None, "or": -1, "and": 0}  # {instruction: number that does it}
@@ -100,7 +100,7 @@ def _at_addresses(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
             yield from ((state.held[name], None, False) for name in _registers(one, op))
         else:
             width = flow.width(one, op, state)
-            yield value, _ENDLESS if width is None else width, flow.is_named(one, value)
+            yield value, ENDLESS if width is None else width, flow.is_named(one, value)
 
 
 def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
@@ -118,7 +118,7 @@ def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
         yield from [(value, 4, False)] if value else ()
     elif not is_cleared(flow, one):
         width = _width_behind(flow, one, state)
-        if width != _ENDLESS:
+        if width != ENDLESS:
             yield from ((value, width, False) for value in data_of(flow, one, state))
 
 
@@ -158,7 +158,7 @@ def _width_behind(flow: Loops, one: capstone.CsInsn, state: State) -> int | None
     place = flow.place(one, one.operands[0], state)
     if isinstance(place, str | int):
         held = flow.after(one, state).held.get(place)
-        return None if held is None or held == unknown(("made", one.address, place)) else _ENDLESS
+        return None if held is None or held == unknown(("made", one.address, place)) else ENDLESS
     return 0 if one.mnemonic == "mov" else None
 
 
@@ -172,7 +172,7 @@ def _read_apart(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
             continue
         start = state.held["esi"] if is_row else flow.address(one, op, state)
         size = flow.width(one, op, state)
-        places = state.reached(start, _ENDLESS if size is None else size, is_frames=flow.is_frames(one, op, state))
+        places = state.reached(start, ENDLESS if size is None else size, is_frames=flow.is_frames(one, op, state))
         is_whole = op.size == 4 and size == 4 and start is not None and is_stack(start)
         yield from ((state.held[each], None, False) for each in places if not (is_whole and each == start.const))
 

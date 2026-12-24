@@ -26,6 +26,7 @@ from projects.msvc_layout import DATABASE, options_of, read_layout, split_comman
 from projects.msvc_loop_plants import loop_cases
 from projects.msvc_regain_plants import regain_cases
 from projects.msvc_slip_plants import slip_cases
+from projects.msvc_split_plants import split_cases
 from projects.msvc_trap_plants import trap_cases
 from projects.msvc_walk_plants import walk_cases
 from projects.msvc_wash_plants import wash_cases
@@ -213,7 +214,7 @@ def run_msvc_plants() -> PlantReport | None:
             loop_cases(folder / "loops"), slip_cases(folder / "slips"),
             escape_cases(folder / "escapes"), drift_cases(folder / "drifts"),
             hidden_cases(folder / "hidden"), wash_cases(folder / "wash"), wrap_cases(folder / "wrap"),
-            regain_cases(folder / "regain"),
+            regain_cases(folder / "regain"), split_cases(folder / "split"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})
