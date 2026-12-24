@@ -22,6 +22,7 @@ from formats.base import (
     SectionView,
     address_site,
 )
+from matching.jump_tables import ENTRY, is_code_table, is_whole_table
 from matching.reloc_compare import is_real_name, stated_address, without_local_index
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
@@ -180,8 +181,36 @@ class LinkedTarget:
                 continue
             small_data = site.kind == SMALL_DATA_KIND
             register = small_data_register(code, start) if small_data else None
-            found.append(self._describe(site, address, span, symbol_id, register))
+            made = self._describe(site, address, span, symbol_id, register)
+            if made.target_const_bytes and is_code_table(site, len(span)):
+                others = {
+                    addresses[one.offset] - one.addend + size for one in sites
+                    if one.offset in addresses and one.target_name != site.target_name
+                    for size in (0, len(one.target_const_bytes or b""))
+                }  # fmt: skip
+                size = len(made.target_const_bytes)
+                if not self._is_whole_table(address - site.addend, size, span, others):
+                    made = dataclasses.replace(made, target_const_bytes_b64=None, target_relocs=())
+            found.append(made)
         return found
+
+    def _is_whole_table(self, base: int, size: int, span: range, others: Collection[int]) -> bool:
+        """`others` are where begins and ends what else the function refers to."""
+        known = self._size_of.get(self._name_at.get(base, ""), 0) or size
+        edges = {place for start, length in self._sections.values() for place in (start, start + length)}
+        edges.update(others, self._name_at)
+        return known == size and is_whole_table(base, size, span, edges, self._pointer_at)
+
+    def _pointer_at(self, va: int) -> int:
+        """The address that a word of data holds; -1 where there is none."""
+        section = self._section(va, ENTRY)
+        if section is None or section.bss:
+            return -1
+        if self.image.format_name == "rel":
+            record = self._recorded(va, ENTRY).get(0)
+            address = record and stated_address(record.target_name)
+            return -1 if address is None else address + record.addend
+        return int.from_bytes(section.read(va - section.va, ENTRY), self.image.endianness)
 
     def _addresses(
         self, code: bytes, va: int, sites: Sequence[RelocSite], recorded: Mapping[int, RelocSite]

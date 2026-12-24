@@ -13,6 +13,7 @@ from typing import Callable, Iterator, NamedTuple
 from arch import get_adapter
 from core.schema import RelocSite, SliceRecord
 from matching.fast_verify import VerifyReport, verify_slice
+from matching.jump_table_plants import compilers, sound_tables, table_faults
 
 ONE, ONE_AND_ONE_ULP = 0x3F800000, 0x3F800001
 _X86, _PPC = "x86_32", "ppc_32_be"
@@ -240,6 +241,8 @@ def planted_faults() -> Iterator[Fault]:
         yield Fault(4, _X86, name, x86, x86_sample(cases=cases), _only_reference)
     for name, cases in {"entry": (24, 24), "order": (28, 24), "length": (24, 28, 28)}.items():
         yield Fault(4, _PPC, name, ppc, ppc_sample(cases=cases), _only_reference)
+    for name, target, bad in table_faults():
+        yield Fault(4, _PPC, name, target, bad, _only_reference)
 
     for size, delta in {0x28: 4, 0x1C: -8}.items():
         name = f"sub esp, {size:#x}"
@@ -268,6 +271,7 @@ def correct_answers() -> dict[str, tuple[SliceRecord, SliceRecord]]:
         "ppc": (ppc_sample(), ppc_sample(real_name="@7", table="@8")),
         "ppc linked r2": (ppc_sample(register=2), ppc_sample()),
         "ppc linked r13": (ppc_sample(register=13), ppc_sample()),
+        **{name: (target, compiled) for name, target, compiled in sound_tables()},
     }
 
 
@@ -299,4 +303,5 @@ def run_planted_self_test() -> dict:
         "correct_answers": len(correct_answers()),
         "correct_answers_refused": refused,
         "gates": list(rows.values()),
+        "codewarriors": compilers(),
     }

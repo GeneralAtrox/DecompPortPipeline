@@ -99,7 +99,8 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
     report = judge_plants(faults, controls)
     assert report.passed, (report.survived, report.refused_controls)
     for compiler in (MSVC, GC):
-        assert {f"{compiler}: {what}" for what in HELPERS} <= faults.keys()
+        helpers = {f"{compiler}: {what}" for what, one in HELPERS.items() if compiler in one.compilers}
+        assert helpers <= faults.keys()
         wanted = {f"{compiler}: {what}" for what, one in CONTROLS.items() if compiler in one.compilers}
         assert wanted <= controls.keys()
         for told in ("", ", from the texts"):

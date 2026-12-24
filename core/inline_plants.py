@@ -62,11 +62,32 @@ _SWAP = (
 )
 _CMP = "struct Cmp { bool operator()(int x, int y) const { return x < y; } };"
 _ORDERS = "order(a, a + 1, Cmp()); return q(*a); }\n"
+_TESTED = (
+    "int f(int a) { int n = 0; if (h(a) != 0) { n = q(a) * 3; } else if (n || h(n) > 2) { n = 1; }"
+    " while (h(n) < 9) { n += q(n); } for (; n < 5; n += h(n)) { n += q(1); }"
+    " switch (h(n)) { case 1: { n = 2; } } return n; }\n"
+)
+_HIDDEN = f"static inline char h(char x) {_BODY}\n"  # an overload that is what the other is not
 STATIC_INLINE = Helper(f"static inline int h(int x) {_BODY}\n{_USE}", is_local=True)
 HELPERS = {
     "a `static inline` helper": STATIC_INLINE,
     "an inline helper in a namespace without a name": Helper(
         f"namespace {{ inline int h(int x) {_BODY} }}\n{_USE}", is_local=True
+    ),
+    "a `static inline` helper in the conditions of the function": Helper(
+        f"static inline int h(int x) {_BODY}\n{_TESTED}", is_local=True
+    ),
+    "an `inline` helper that others could see, in conditions": Helper(
+        f"{_HIDDEN}inline int h(int x) {_BODY}\n{_TESTED}"
+    ),
+    "one whose head stands between pragmas that open and close an `if`": Helper(
+        f"{_HIDDEN}#pragma region if (\ninline int h(int x)\n#pragma endregion )\n{_BODY}\n{_USE}"
+    ),
+    "one behind a pragma that says `static`": Helper(
+        f"{_HIDDEN}#pragma region static\ninline int h(int x) {_BODY}\n{_USE}"
+    ),
+    "one with digraphs for its braces": Helper(
+        f"{_HIDDEN}inline int h(int x) <% return x ^ 5; %>\n{_USE}", compilers=(GC,)
     ),
     # MSVC 6 writes out every member of a class inside a function, even where it puts it in.
     "a static member of a class inside the function": Helper(
@@ -349,6 +370,8 @@ def inline_plants(folder: Path) -> tuple[Checks, Checks]:
         controls |= found[1]
     for compiler, backend in _backends().items():
         for what, helper in HELPERS.items():
+            if compiler not in helper.compilers:
+                continue
             faults[f"{compiler}: {what}"] = _is_text_taken(compiler, backend, helper, STRICT)
             told = controls if helper.is_local else faults
             told[f"{compiler}: {what}, where local ones are allowed"] = _is_text_taken(
@@ -359,6 +382,8 @@ def inline_plants(folder: Path) -> tuple[Checks, Checks]:
                 controls[f"{compiler}: {what}"] = _is_text_taken(compiler, backend, helper, STRICT)
     # The same in whole waves of MSVC 6.5 with /Ob1, where a plain `static` helper is called.
     for number, (what, helper) in enumerate(HELPERS.items()):
+        if MSVC not in helper.compilers:
+            continue
         home = folder / f"h{number}"
         done = run_wave(home / "s", _wave_spec(home / "s", helper), writes(helper.source))
         faults[f"{what}, in a wave"] = done.is_accepted

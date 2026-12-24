@@ -10,11 +10,13 @@ import dataclasses
 import itertools
 import re
 from collections import defaultdict
+from functools import cached_property
 from typing import Callable, Iterable, Iterator
 
 from arch import ArchAdapter
-from core.schema import RelocSite
+from core.schema import RelocSite, SliceRecord
 from formats.base import SCALAR_DELETE, VECTOR_DELETE
+from matching.jump_tables import ENTRY, REFERENCES, dispatched_tables, is_code_table
 
 # Names whose number differs from one compile to the next: MSVC, GCC/Clang, MWCC, section names.
 _COMPILER_MADE = re.compile(r"\$|\.|@\d|_\$[ES]\d")
@@ -24,6 +26,8 @@ _STATES_ADDRESS = re.compile(
     r"(?:0x|(?:lbl|fn|sub|FUN|DAT|jumptable|unk|loc|_\$E|(?:pad|gap)_\d\d)_)"
     r"([0-9A-Fa-f]{8,16})(?:_\w+)?"
 )
+# What CodeWarrior calls a jump table, or how the loaders name an object that has no symbol.
+_UNNAMED = re.compile(r"@\d+|\.\w+\+0x[0-9a-f]+")
 _LOCAL_INDEX = re.compile(r"#\d+$")  # added by the loaders to local symbols that share a name
 
 # What kind of memory a target is in, where that is known. Equal content in two kinds is not the
@@ -111,10 +115,19 @@ class RelocComparer:
 
     It remembers which names stood for each other, so that a name cannot stand for one variable at
     one place and for another variable at the next, nor two names for one variable.
+
+    `functions` are the target and the compiled function. Without them no jump table in writable
+    data is told from a variable.
     """
 
-    def __init__(self, target_adapter: ArchAdapter, compiled_adapter: ArchAdapter) -> None:
+    def __init__(
+        self,
+        target_adapter: ArchAdapter,
+        compiled_adapter: ArchAdapter,
+        functions: tuple[SliceRecord, SliceRecord] | None = None,
+    ) -> None:
         self._target_adapter, self._compiled_adapter = target_adapter, compiled_adapter
+        self._functions = functions
         self._seen: set[tuple[str, str]] = set()
         self._target_of: dict[str, str] = {}
         self._compiled_of: dict[str, str] = {}
@@ -216,6 +229,8 @@ class RelocComparer:
             seen = (target.target_name, compiled.target_name) in self._seen
             bare = _is_bare_section(c_name) or _is_bare_section(t_name)
             return None if seen and not bare else "unproven"
+        if both and self._is_own_jump_table(target, compiled, t_name, c_name):
+            return None  # whether its section is writable makes no difference
         if "unclassified" in kinds:
             return "unproven, as the target's section may be writable or not"
         if both:
@@ -225,6 +240,27 @@ class RelocComparer:
             writable = "data" in kinds and not literals
             return "unproven" if writable else None
         return "unproven"
+
+    @cached_property
+    def _dispatched(self) -> frozenset[str]:
+        return dispatched_tables(self._functions[1]) if self._functions else frozenset()
+
+    def _is_own_jump_table(
+        self, target: RelocSite, compiled: RelocSite, t_name: str, c_name: str
+    ) -> bool:
+        """Whether both sites refer to the start of a jump table of the function itself. Its entries
+        are for the caller to compare. A target's real name is that of a variable."""
+        address = stated_address(t_name)
+        if address is None and not _UNNAMED.fullmatch(t_name) or (address or 0) % ENTRY:
+            return False
+        return (
+            bool(_UNNAMED.fullmatch(c_name))
+            and target.addend == compiled.addend == 0
+            and compiled.kind in REFERENCES
+            and compiled.target_name in self._dispatched
+            and is_code_table(target, self._functions[0].size)
+            and is_code_table(compiled, self._functions[1].size)
+        )
 
     def _stands_for_another(self, target: RelocSite, compiled: RelocSite) -> str | None:
         t_name, c_name = target.target_name, compiled.target_name

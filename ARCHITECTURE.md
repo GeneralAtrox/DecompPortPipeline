@@ -206,6 +206,8 @@ D:\DecompilePipeline\
 │
 ├── matching/
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
+│   ├── jump_tables.py            # Which `@N` objects of CodeWarrior are the jump tables of a function's own `switch`es
+│   ├── jump_table_plants.py      # Wrong jump tables, and arrays that look like one, from the real `mwcceppc`, to reject
 │   ├── bench_5ver.py             # Real 5-build compile + verify timing (`dp.py verify --bench-5ver`)
 │   ├── multi_ver.py              # Parallel multi-build compile_many runner & twin auto-porter
 │   ├── identical_twins.py        # Builds whose functions are the same bytes and relocations
