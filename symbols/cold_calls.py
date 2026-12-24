@@ -1,0 +1,146 @@
+"""What a call or a jump out of an x86-32 function passes on, and what the function returns.
+
+The part of `cold_flow` that ends a block, or needs a callee's facts.
+"""
+from __future__ import annotations
+
+from symbols.cold_code import Insn, Mem
+from symbols.cold_facts import LEFT, CallSite, plain
+from symbols.cold_stack import Stack, drop_below
+
+_MAX_ALLOCATION = 0x100000
+MAX_ARGUMENTS = 0x400  # bytes that are looked through for one call
+
+
+class Calls(Stack):
+    """The part of `Flow` that follows calls and returns."""
+
+    _fp_base: int  # depth of the x87 stack that the function starts with
+
+    def _call(self, insn: Insn, after: list[Insn]) -> None:
+        state, out, operand = self.state, self.out, insn.ops[0]
+        self._note_virtual(operand)
+        target = operand if isinstance(operand, int) else 0
+        if isinstance(operand, Mem):
+            place = self._address(operand)
+            target = place[1] if place and place[0] == "K" else 0  # an import, by its slot
+            self._touch(place, "p4")
+        elif isinstance(operand, str) and (value := self._read(operand)) and value[0] == "F":
+            out.pointers.add(value[1:])
+        if target in self.helpers:
+            return self._frame_helper(self.helpers[target])
+        function = target if isinstance(operand, int) else 0
+        made, cleaned = self._new_object(function), self._cleaned_behind(after, function)
+        self._gather_arguments(function, cleaned, after)
+        # What lies there before a callee without arguments is for a call around this one: `f(g(), a)`.
+        pushed, pops = 0 if function in self.takes_none else len(state.pushes), self.pops.get(function)
+        if cleaned and not pops:  # nor is the rest, behind the clean-up for this one
+            pushed = min(pushed, cleaned // 4)
+        if made is not None:
+            pushed = (made.start - state.sp) // 4
+        out.calls.append(self._site(insn.va, target, pushed, cleaned))
+        self._pass_on(target)
+        if pops is None:
+            pops = 0 if cleaned is not None else self._pops_unknown(after)
+            if state.sp is not None:
+                self._guessed.update(call for at, _, call in state.open if at < state.sp + pops)
+        top = state.stack.get(state.sp) if pushed else None
+        if top is None and not pushed and "ecx" in state.fresh:
+            top = state.regs.get("ecx")
+        if state.sp is not None:
+            size = pops or (0 if function in self.takes_none else self._size_on_stack(target, cleaned))
+            for at in range(state.sp, state.sp + min(max(size, cleaned or 0), MAX_ARGUMENTS), 4):
+                value = state.stack.get(at)
+                self._note_entry(value)
+                if target and at < state.sp + size:
+                    out.passed.add((target, at - state.sp + 4, plain(value)))
+            state.sp += pops
+            drop_below(state, state.sp)
+        if made is not None:
+            if not pops and cleaned is None:
+                self._settle_arguments(function, made.start)
+            self._made(made, after)
+        elif not pops and cleaned is None:  # one `add esp` comes later, for several calls
+            self._settle_arguments(function)
+        elif not pops and 0 < cleaned < 4 * len(state.pushes):  # the rest is for a call around this one
+            self._give_back(self._reachable())
+        given = state.regs.get("ecx")
+        state.regs["ecx"], state.regs["edx"] = LEFT, None
+        state.regs["eax"] = given if target in self.returns_this else None
+        if target not in self.returns_this and (
+            top and top[0] == "K" and 4 <= top[1] < _MAX_ALLOCATION
+        ):
+            out.allocations[insn.va] = (top[1], target)
+            state.regs["eax"] = ("P", ("N", insn.va), 0)
+        state.fresh.clear()
+        state.eax, state.fp_call = ("call", target), target
+        state.fp = max(state.fp + self.fp_change.get(target, 0), 0)
+
+    def _site(self, va: int, target: int, pushed: int = 0, cleaned: int | None = None) -> CallSite:
+        state = self.state
+        idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
+        return CallSite(va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0, self._held())
+
+    def _size_on_stack(self, target: int, cleaned: int | None) -> int:
+        """Bytes of arguments for a callee that leaves them there. One `add esp` behind the last of
+        several calls cleans up for all of them: nothing follows the first ones, too much the last."""
+        known = self.argument_bytes.get(target, 0)
+        return min(known, cleaned) if known and cleaned else known or cleaned or 0
+
+    def _frame_helper(self, kind: str) -> None:
+        state = self.state
+        size = state.regs.get("eax")
+        state.regs["eax"], state.eax = None, ("junk",)
+        if state.sp is None:
+            return
+        if kind == "prolog":  # as `push ebp; mov ebp, esp` and a handler's record would do
+            state.regs["ebp"] = ("S", state.sp - 4)
+            state.sp -= 16
+        else:
+            state.sp = state.sp - size[1] if size and size[0] == "K" else None
+
+    def _pass_on(self, target: int) -> None:
+        """Note what a callee gets in `ecx` and `edx`."""
+        held = self.state.regs.get("ecx")
+        if held and held[0] == "R" and "ecx" in self.state.fresh:
+            self._followed.add(held[3])
+        value = plain(held)
+        if value and value[0] == "A":
+            self.out.builds.add((value[1], target))
+        if value and value[0] == "P":
+            self.out.events.setdefault(("call", value[1], value[2], target))
+            if value[1:] == ("T", 0):
+                self.out.forwards["ecx"].add(target)
+        elif value and value[0] == "K" and self.is_data(value[1]):
+            self.out.events.setdefault(("call", value, 0, target))
+        elif value and value[0] == "F" and "ecx" in self.state.fresh:
+            if target:
+                self.out.receivers.add((*value[1:], target))
+            else:
+                self.out.pointers.add(value[1:])
+        if self.state.regs.get("edx") == ("P", "D", 0):
+            self.out.forwards["edx"].add(target)
+
+    def _jump(self, insn: Insn) -> None:
+        operand = insn.ops[0] if insn.ops else None
+        if operand in self.code.tails:
+            self.out.jumps.append(self._site(insn.va, operand))
+            self._pass_on(operand)
+            self.out.returns_of.add(operand)
+        elif isinstance(operand, Mem):
+            self._address(operand)
+
+    def _return(self) -> None:
+        state, out = self.state, self.out
+        out.fp_change = state.fp - self._fp_base
+        # Not optimised, `eax` often still has the address that the last store went to.
+        is_result = not self.is_unoptimised or state.eax == ("w", 4)
+        out.returns_this |= is_result and state.regs.get("eax") == ("P", "T", 0)
+        if state.fp > self._fp_base:
+            out.returns.add("fp")
+        elif state.eax[0] == "call":
+            out.returns_of.add(state.eax[1])
+        elif state.eax[0] == "w":
+            out.returns.add({4: "eax", 2: "ax", 1: "al"}[state.eax[1]])
+        else:
+            out.returns.add("junk")

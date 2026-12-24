@@ -71,30 +71,36 @@ def _given(calls: Collection[CallSite]) -> set[str]:
     return {name for name, n in written.items() if n > _MIN_SITES_SHARE * telling}
 
 
-def settle_entries(summaries: Mapping[int, Summary]) -> None:
+def unsure_entries(summaries: Mapping[int, Summary]) -> set[int]:
+    return {va for va, one in summaries.items() if one.may_read and "ecx" not in one.reads}
+
+
+def settle_entries(summaries: Mapping[int, Summary], called: Collection[int] = ()) -> None:
     """A `push ecx` can pass an object on or make room for one, by the same code. The callers tell: they
-    write `ecx` for a method, or are one and leave their own object there. An object that they use as well
-    tells it too, unless there is a call for which `ecx` has only what another callee left."""
+    write `ecx` for a method, or all of them are methods and leave their own object there. An object that
+    they have there tells it too, unless there is a call for which `ecx` has only what another callee left.
+    `called` are virtual functions that get an object in `ecx`."""
     sites: dict[int, list[CallSite]] = defaultdict(list)
     callers: dict[int, set[int]] = defaultdict(set)
-    unsure = {va for va, one in summaries.items() if one.may_read and "ecx" not in one.reads}
+    unsure = unsure_entries(summaries)
+    if not unsure:
+        return
     for va, summary in summaries.items():
-        for site in summary.calls:
-            if site.target in unsure:
+        for site in (*summary.calls, *summary.jumps):
+            if site.target in summaries:
                 sites[site.target].append(site)
                 callers[site.target].add(va)
-    sure = {va for va in unsure if "ecx" in _given(sites[va]) or (
-        {"object"} <= {site.held for site in sites[va]} <= {"object", ""}
-    )}  # fmt: skip
-    quiet = {va for va in unsure if sites[va] and all(site.idle for site in sites[va])}
-    while sure or quiet:
-        for va in sure:
+    getting = {va for va, calls in sites.items() if "ecx" in _given(calls)}.union(called)
+    getting |= {va for va in unsure if {"object"} <= {site.held for site in sites[va]} <= {"object", ""}}
+    quiet = {va: callers[va] - {va} for va, calls in sites.items() if all(site.idle for site in calls)}
+    while True:
+        for va in unsure & getting:
             summaries[va].reads.add("ecx")
-        quiet -= sure
-        live = live_registers(summaries)["ecx"]
-        sure = {va for va in quiet if not live.isdisjoint(callers[va])}
-        if not sure:
-            break
+        getting |= live_registers(summaries)["ecx"]
+        more = {va for va, those in quiet.items() if va not in getting and those and those <= getting}
+        if not more:
+            return
+        getting |= more  # who only passes its object on is no less a method
 
 
 def _dereferenced(summaries: Mapping[int, Summary]) -> set[int]:

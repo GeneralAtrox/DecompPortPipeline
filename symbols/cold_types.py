@@ -24,6 +24,7 @@ from symbols.cold_model import ColdClass, ColdProgram, Draft, classes_by
 from symbols.cold_receivers import Receivers
 from symbols.cold_sigs import (
     is_unoptimised, live_registers, recover_signatures, resolve_pops, settle_entries,
+    unsure_entries,
 )  # fmt: skip
 from symbols.cold_stack import takes_none
 from symbols.cold_thunks import without_link_thunks
@@ -41,6 +42,7 @@ class _Recovery(Lineage):
         self._data = [(s.va, s.va + s.size, s.readonly) for s in image.sections if not s.executable]
         self.summaries = self._summarise()
         self.live = live_registers(self.summaries)["ecx"]
+        self.unsure = unsure_entries(self.summaries)
         self.site_class: dict[int, str] = {}  # what the call there allocates
         self.allocated = 0
         self.cells: dict[object, set[str]] = defaultdict(set)  # global or field: classes it can hold
@@ -83,6 +85,41 @@ class _Recovery(Lineage):
         spread_floats(found)
         return found
 
+    # --- classes ------------------------------------------------------------------------------
+
+    def find_classes(self, image: BinaryImage) -> None:
+        """Once more where virtual functions can use `ecx` or not: how they are called tells that only
+        when it is known what class each object is."""
+        self._find_classes(image)
+        slots = {va for draft in self.drafts.values() for table in draft.tables for va in table.slots}
+        if slots & self.unsure:
+            settle_entries(self.summaries, self._called_virtually())
+            self.live, self.unsure = live_registers(self.summaries)["ecx"], set()
+            for found in (self.drafts, self.table_of, self.makers, self.site_class, self.cells):
+                found.clear()
+            self.allocated = 0
+            self._find_classes(image)
+
+    def _find_classes(self, image: BinaryImage) -> None:
+        self.find_tables(image)
+        self.find_makers()
+        self.find_objects()
+        for draft in self.drafts.values():
+            self.gather(draft)
+        for _ in range(_FIELD_ROUNDS):
+            for name in self.follow_fields():
+                self.gather(self.drafts[name])
+
+    def receivers(self) -> Receivers:
+        return Receivers(self.summaries, self.drafts, self.cells, self.site_class, self.memory.word)
+
+    def _called_virtually(self) -> set[int]:
+        """The virtual functions that get their object in `ecx`. With nothing on the stack there is no
+        other place for it, if a constructor shows that there is one."""
+        seen, built = self.receivers().seen(), set(self.makers.values())
+        slots = {va for name in built for table in self.drafts[name].tables for va in table.slots}
+        return (seen.in_register | {va for va in slots if self.pops.get(va) == 0}) - seen.on_stack
+
     # --- vtables ------------------------------------------------------------------------------
 
     def find_tables(self, image: BinaryImage) -> None:
@@ -106,16 +143,20 @@ class _Recovery(Lineage):
         for va in sorted(stores):
             slots = self._slots(va, stops - {va})
             if len(slots) >= 2 or slots and stores[va] and self._is_read_only(va) and (
-                slots[0] in self.live or self._is_like_com(slots[0])
+                slots[0] in self.live or slots[0] in self.unsure or self._is_like_com(slots[0])
             ):
                 name = f"VClass_0x{va:08X}"
                 self.drafts[name] = Draft(name, [VTable(name, "", va, 0, slots)])
                 self.table_of[va] = (name, 0)
 
     def _is_like_com(self, va: int) -> bool:
-        """Whether a function gets an object as the first argument on the stack. A method that has it in
-        `ecx` would store that in a program that is not optimised, also if it does not need it."""
-        return self.is_unoptimised and bool(self.pops.get(va)) and 4 in self.summaries[va].addressed
+        """Whether a function gets an object as the first argument on the stack, to use it or to call a
+        method for it. One that has it in `ecx` would store that in a program that is not optimised, also
+        if it does not need it."""
+        if not self.is_unoptimised or not self.pops.get(va):
+            return False
+        summary = self.summaries[va]
+        return 4 in summary.addressed or any(at == 4 and to in self.live for at, to in summary.builds)
 
     def _is_read_only(self, va: int) -> bool:
         return any(low <= va < high and fixed for low, high, fixed in self._data)
@@ -278,15 +319,8 @@ def recover_cold_program(image: BinaryImage) -> ColdProgram:
     started = time.perf_counter()
     image = without_link_thunks(image)
     recovery = _Recovery(image)
-    recovery.find_tables(image)
-    recovery.find_makers()
-    recovery.find_objects()
+    recovery.find_classes(image)
     drafts = recovery.drafts
-    for draft in drafts.values():
-        recovery.gather(draft)
-    for _ in range(_FIELD_ROUNDS):
-        for name in recovery.follow_fields():
-            recovery.gather(drafts[name])
     sizes = {name: _best_size(draft) for name, draft in drafts.items()}
     lineage = {name: list(recovery._ancestors(name))[1:] for name in drafts}
     known = {name: _layout(draft, sizes[name]).size for name, draft in drafts.items()}
@@ -301,8 +335,8 @@ def recover_cold_program(image: BinaryImage) -> ColdProgram:
     classes = [_layout(draft, sizes[name]) for name, draft in drafts.items()]
     tables = {table.slots for one in classes for table in one.tables}
     methods = {va for one in classes for va in one.methods}
-    receivers = Receivers(recovery.summaries, drafts, recovery.cells, recovery.site_class, recovery.memory.word)
-    signatures = recover_signatures(recovery.functions, recovery.summaries, tables, methods, receivers.seen())
+    seen = recovery.receivers().seen()
+    signatures = recover_signatures(recovery.functions, recovery.summaries, tables, methods, seen)
     classes = [replace(one, size=max(one.size, _of_bases(one, classes_by(classes)))) if (
         one.size_source == "access") else one for one in classes]  # fmt: skip
     return ColdProgram(

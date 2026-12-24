@@ -48,32 +48,40 @@ class Stack(Ahead):
     """The part of `Flow` that knows the arguments of a call."""
 
     takes_none: frozenset[int] | set[int] = frozenset()  # from an earlier run
+    _guessed: set[int]  # calls before one that took off what lay on top for them, as far as that is known
 
-    def _gather_arguments(self, target: int, cleaned: int | None) -> None:
+    def _gather_arguments(self, target: int, cleaned: int | None, after: Sequence[Insn]) -> None:
         """Take back what was left open before a callee, if it lies where this one has its arguments.
         It was on top of the stack for the earlier callee too, so that one took nothing."""
         state = self.state
-        if cleaned and not self.pops.get(target):
-            self._gather_rest(cleaned)
+        self._gather_rest(target, cleaned, after)
         if state.sp is None or not state.open:
             return
         end = state.sp + max(self.argument_bytes.get(target, 0), self.pops.get(target) or 0)
         self._give_back([one for one in self._reachable() if one[0] < end])
 
-    def _gather_rest(self, cleaned: int) -> None:
-        """Where only a part of what an earlier call seems to have left was taken off, and new arguments
-        were pushed next to the rest, that rest is for this call: `f(b, g(a), c)`."""
-        state = self.state
-        left = sorted(state.open + state.spent)
-        if state.sp is None or not left or not left[0][1] or left[0][0] != state.sp + 4 * len(state.pushes):
+    def _left_over(self) -> list[tuple[int, int, int]]:
+        """Where only a part of what an earlier call seems to have left was taken off, the rest next to what
+        was pushed since then."""
+        state, found = self.state, []
+        at = None if state.sp is None else state.sp + 4 * len(state.pushes)
+        for one in sorted(state.open + state.spent):
+            if one[0] != at or not one[1]:
+                break
+            found.append(one)
+            at += 4
+        return found
+
+    def _gather_rest(self, target: int, cleaned: int | None, after: Sequence[Insn]) -> None:
+        """What is left over is for this call: `f(b, g(a), c)`. How much of it, its callee tells or the
+        clean-up. If that comes later it is all, as an inner call has its own one before the outer call."""
+        state, left, size = self.state, self._left_over(), self.pops.get(target) or cleaned
+        if not left or not size and not state.pushes:
             return
-        rest = [one for one in left if one[0] < state.sp + cleaned]
-        for _, below, call in rest:
-            self.out.calls[call].pushed = min(self.out.calls[call].pushed, below)
-        state.pushes += [at for at, _, _ in rest]
-        state.pushes.sort(reverse=True)
-        state.open = [one for one in state.open if one not in rest]
-        state.spent = [one for one in state.spent if one not in rest]
+        if not size:
+            is_known = self.pops.get(target) == 0
+            size = 4 * (len(state.pushes) + len(left)) if is_known else self._pops_unknown(after)
+        self._give_back([one for one in left if one[0] < state.sp + size])
 
     def _reachable(self) -> list[tuple[int, int, int]]:
         """What is open and next to `esp`: behind what a callee did take, nothing is for a later call."""
@@ -82,15 +90,17 @@ class Stack(Ahead):
         return [one for one in state.open if end is None or one[0] < end]
 
     def _give_back(self, needed: Sequence[tuple[int, int, int]]) -> None:
-        """These are arguments of the next call, so the earlier ones that they were open for took none."""
+        """These are arguments of the next call, so the earlier ones that they were open for took none, or
+        only what was below."""
         state = self.state
         for at, below, call in needed:
             site = self.out.calls[call]
             site.pushed = min(site.pushed, below)
-            if site.target in self.pops:
+            if (not below or call in self._guessed) and site.target in self.pops:
                 self.out.nested.add(site.target)
         state.pushes = sorted({*state.pushes, *(at for at, _, _ in needed)}, reverse=True)
         state.open = [one for one in state.open if one not in needed]
+        state.spent = [one for one in state.spent if one not in needed]
 
     def _settle_arguments(self, target: int, end: int | None = None) -> None:
         """Behind a call that took nothing off the stack: what was pushed is not for the next one, up to
@@ -222,10 +232,7 @@ class Stack(Ahead):
                 if (self._object_end(uses, places.start, True) or 0) > size:
                     return
                 break
-        self.out.nested.add(self.out.calls[last].target)
-        inner = [at for at, _, call in state.open if call == last]
-        state.pushes = sorted({*state.pushes, *inner}, reverse=True)
-        state.open = [one for one in state.open if one[2] != last]
+        self._give_back([one for one in state.open if one[2] == last])
 
     def _is_left(self, place: object) -> bool:
         """Whether an operand is a place that was pushed for a call."""
@@ -242,7 +249,7 @@ class Stack(Ahead):
         state, made = self.state, self._new_object(0)
         if made is not None:
             return made.start - state.sp  # what a constructor gets lies below its object
-        likely = 4 * (len(state.pushes) + len(self._reachable()))
+        likely = 4 * (len(state.pushes) + len({*self._reachable(), *self._left_over()}))
         if state.sp is None:
             return likely
         there = 4 * (len(state.pushes) + len(state.open) + len(state.spent))

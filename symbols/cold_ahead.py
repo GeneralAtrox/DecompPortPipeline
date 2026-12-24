@@ -268,21 +268,25 @@ class Ahead(Places):
     def _is_touched(self, size: int, is_stored: bool = False) -> bool:
         """Whether the function can use the room that is made now itself, from then on, or its address. What
         nobody reads is no local of optimised code, also not one that `is_stored`. It is told only where one
-        way leads to the `ret`."""
+        way leads to where the room is gone, at the `ret` or before."""
         later, sp, frame = self._later(), self.state.sp, self._frame()
-        if self.is_unoptimised or sp is None or not later or later[-1].name != "ret":
+        if self.is_unoptimised or sp is None:
             return True
         at, unknown, places, seen = -size, 0, [], []  # `at` is from where `esp` is before that
         most = 0  # that callees which are not known can have taken off, if none took the room
+        popped, is_gone = None, False  # by all of them, and whether the room is, whatever they took
         for insn in later:
             name, ops = insn.name, insn.ops
+            is_gone |= at >= 0
+            if is_gone and not unknown:
+                break
             if name == "call":
                 pops = self.pops.get(ops[0]) if isinstance(ops[0], int) else None
                 if pops is None:
                     unknown, most = unknown + 1, max(-size - at, 0)
                 at += pops or 0
                 continue
-            for index, op in enumerate(ops):
+            for index, op in enumerate(() if is_gone else ops):
                 if is_stored and index == 0 and (name == "mov" or name in _FLOAT_STORES):
                     continue
                 if op == "esp" and (index or name == "push"):
@@ -293,18 +297,24 @@ class Ahead(Places):
                     seen.append(range(frame + op.disp, frame + op.disp + max(op.size, 1)))
             if name in ("push", "pop"):
                 at += 4 if name == "pop" else -4
-            elif name == "leave" and not unknown:
-                at = -sp  # nothing is left open for a callee that is not known
+            elif name == "ret":
+                popped = -sp - at  # as it finds its address
                 break
-            elif ops and ops[0] == "esp" and name not in _READERS or name == "leave":
+            elif name == "leave":
+                break  # nothing tells what is left open for a callee that is not known
+            elif ops and ops[0] == "esp" and name not in _READERS:
                 if name not in ("add", "sub") or not isinstance(ops[1], int):
                     return True
                 at += (ops[1] - (ops[1] >> 31 << 32)) * (1 if name == "add" else -1)
-        popped = -sp - at  # by all callees that are not known, as the `ret` finds its address
+        else:
+            if at < 0 and not is_gone:
+                return True
         for start, width, calls, most in places:  # before the last one of them, a part of it
-            low, high = (popped, popped) if calls == unknown else (0, min(most, popped))
+            low, high = 0, most if popped is None else min(most, popped)
+            if calls == unknown and popped is not None:
+                low = high = popped
             seen.append(range(start + low, start + high + width))
-        return popped < 0 or any(one.start < 0 and one.stop > -size for one in seen)
+        return (popped or 0) < 0 or any(one.start < 0 and one.stop > -size for one in seen)
 
     def _is_taken_off(self, size: int) -> bool:
         """Whether a callee that is not known, a pointer or an import, took off the room that is made now:

@@ -196,6 +196,7 @@ D:\DecompilePipeline\
 │   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
 │   ├── cold_ahead.py             # What the rest of a function does with its stack: arguments, a local, or an object made in place
 │   ├── cold_stack.py             # Which pushed or stored dwords belong to which call, and what an unknown callee takes off
+│   ├── cold_calls.py             # What a call or a jump out of a function passes on, and what the function returns
 │   ├── cold_flow.py              # Follows `this`, arguments and results through one function
 │   ├── cold_floats.py            # Floats that code only ever moves as integers, as most callers have it
 │   ├── cold_layout.py            # From the reads and writes of an object to its fields
@@ -217,6 +218,8 @@ D:\DecompilePipeline\
 │   ├── cold_object_plants.py     # Wrong answers about such objects, asked of these programs
 │   ├── cold_entry_shapes.py      # Two more: `push ecx` as room for a local or an object, callees behind a pointer inside arguments, and a lone COM method
 │   ├── cold_entry_plants.py      # Wrong answers about these, asked of these programs
+│   ├── cold_local_shapes.py      # Two more: inner calls cleaned up before the outer one, locals filled on some ways only, `ecx` with an object by chance, and a COM method that calls another
+│   ├── cold_local_plants.py      # Wrong answers about these, asked of these programs
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

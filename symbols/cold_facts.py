@@ -13,8 +13,8 @@ one path only is still followed there. Values are small tuples:
     ("L",)               what a callee left in `ecx`, that is of no use to anybody
     ("W", value, offset) the dword that was read from where another value points to
     ("B", argument, offset)  that far behind where an argument points to
-    ("R", value, is_beside)  what a `push ecx` stored that can be there for the room alone; `is_beside`
-                         says that an object of unknown size is made right below it
+    ("R", value, is_beside, va)  what the `push ecx` at `va` stored, that can be there for the room alone;
+                         `is_beside` says that an object of unknown size is made right below it
 """
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ class CallSite:
     """How one place calls `target`. `fresh` are the registers written for this call only, `idle`
     says that `ecx` still has what the caller got in it, by chance or not. `has_x87` says that a
     value is on the x87 stack, where only functions such as `_ftol` expect one. `held` tells of an `ecx`
-    that was not written for this call: "object" that it has one, "left" that it is of no use."""
+    that was not written for this call: "object" that it has one, not used through it, "left" that it is of no use."""
 
     va: int
     target: int
@@ -85,6 +85,7 @@ class Summary:
     returns: set[str] = field(default_factory=set)  # "eax", "ax", "al", "fp", "junk"
     returns_of: set[int] = field(default_factory=set)  # callees whose result it returns
     calls: list[CallSite] = field(default_factory=list)
+    jumps: list[CallSite] = field(default_factory=list)  # to another function, that returns for this one
     nested: set[int] = field(default_factory=set)  # callees that left what lay on top to an outer call
     results: set = field(default_factory=set)  # (callee, "eax" | "al" | "fp") as they are used
     fp_change: int = 0
@@ -110,7 +111,8 @@ class Seen:
 
 
 class State:
-    __slots__ = ("regs", "sp", "stack", "fresh", "eax", "fp", "fp_call", "pushes", "open", "spent")
+    __slots__ = ("regs", "sp", "stack", "fresh", "eax", "fp", "fp_call", "pushes", "open", "spent",
+                 "is_followed")  # fmt: skip
 
     def __init__(self) -> None:
         self.regs = {"ecx": ("P", "T", 0), "edx": ("P", "D", 0)}
@@ -118,6 +120,7 @@ class State:
         self.sp: int | None = 0
         self.stack: dict[int, tuple | None] = {}
         self.fresh: set[str] = set()
+        self.is_followed = False  # `ecx` was used as an address since it got its value
         self.eax: tuple = ("none",)
         self.fp, self.fp_call = 0, None
         self.pushes: list[int] = []  # where arguments of a coming call lie
@@ -132,6 +135,7 @@ class State:
         other.fresh, other.pushes = set(self.fresh), list(self.pushes)
         other.open, other.spent = list(self.open), list(self.spent)
         other.sp, other.eax, other.fp, other.fp_call = self.sp, self.eax, self.fp, self.fp_call
+        other.is_followed = self.is_followed
         return other
 
     def key(self) -> frozenset:

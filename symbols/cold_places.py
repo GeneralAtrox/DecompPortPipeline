@@ -26,6 +26,9 @@ class Places:
         self.argument_bytes: Mapping[int, int] = {}  # of functions, also from an earlier run
         self.is_unoptimised = False  # `cold_sigs.is_unoptimised`, from an earlier run as well
         self.state, self.out = State(), Summary(0)
+        self._locals: frozenset[int] = frozenset()  # each `push ecx` that makes room for a local
+        self._addressed: dict[int, bool] = {}  # those that `lea` tells it of: whether of that very place
+        self._followed: set[int] = set()  # those of which what they stored is used as an object
 
     def _read(self, register: str, address: bool = False) -> tuple | None:
         whole, width = REGISTERS.get(register, (register, 4))
@@ -34,12 +37,14 @@ class Places:
         if whole == "esp":
             return None if state.sp is None else ("S", state.sp)
         if value and value[0] == "R" and address:
+            self._followed.add(value[3])
             value = state.regs[whole] = value[1]  # nobody follows a pointer that is not there
         if value and value[0] == "R":
             self.out.may_read = True
         else:
             self._note_entry(value, address)
         state.fresh.discard(whole)
+        state.is_followed |= whole == "ecx" and address
         if whole == "eax" and state.eax[0] != "junk":
             if state.eax[0] == "call":
                 self.out.results.add((state.eax[1], "al" if width == 1 else "eax"))
@@ -65,6 +70,8 @@ class Places:
             state.sp = value[1] if value and value[0] == "S" else None
             return
         state.regs[whole] = value if width == 4 else None
+        if whole == "ecx":
+            state.is_followed = False
         if whole in ("ecx", "edx"):
             (state.fresh.add if on_purpose else state.fresh.discard)(whole)
         elif whole == "eax" and not (width < 4 and state.eax == ("w", 4)):
@@ -171,9 +178,10 @@ class Places:
         self._touch(at, kind)
 
     def _held(self) -> str:
-        """What `ecx` has at a call: see `CallSite`."""
+        """What `ecx` has at a call: see `CallSite`. An object that was used through `ecx` can be there for
+        that alone."""
         value = self.state.regs.get("ecx")
-        if value and (value[0] == "P" and value[1] not in ("T", "D") or (
+        if value and not self.state.is_followed and (value[0] == "P" and value[1] not in ("T", "D") or (
             value[0] == "F" and value[1:] in self.out.pointers
         )):
             return "object"
@@ -186,7 +194,8 @@ class Places:
         own, passed = at - at % 4, {*state.pushes, *(one[0] for one in state.open + state.spent)}
         for place in [one for one, value in state.stack.items() if value and value[0] == "R"]:
             if place == own or is_local and place > own and passed.isdisjoint((own, place)):
-                del state.stack[place]
+                push = state.stack.pop(place)[3]
+                self._addressed[push] = place == own or self._addressed.get(push, False)
 
     def _note_virtual(self, operand: object) -> None:
         """How a call through a vtable passes the object that the vtable was read from. One that has it
