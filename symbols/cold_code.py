@@ -150,11 +150,11 @@ class ColdImage:
             if 0 <= at < len(section.data):
                 if at == 0 or section.data[at : at + 2] == _IMPORT_JUMP:
                     return True
-                before = section.data[max(at - 5, 0) : at]
+                before = section.data[max(at - 6, 0) : at]
                 return section.data[at] not in (0xCC, 0x00) and (
                     before[-1] in (0x90, 0xCC, 0xC3)
                     or before[-3:-2] == b"\xc2" and before[-1] == 0
-                    or before[-5:-4] == b"\xe9"
+                    or before[-5:-4] == b"\xe9" or before[:2] == _IMPORT_JUMP
                     or before[-2:-1] == b"\xeb"
                 )
         return False

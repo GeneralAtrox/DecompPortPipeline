@@ -12,6 +12,11 @@ _MAX_ALLOCATION = 0x100000
 MAX_ARGUMENTS = 0x400  # bytes that are looked through for one call
 
 
+def _static(operand: object) -> Mem | None:
+    """A pointer that lies at a fixed place, as an import does."""
+    return operand if isinstance(operand, Mem) and operand.base is None and operand.index is None else None
+
+
 class Calls(Stack):
     """The part of `Flow` that follows calls and returns."""
 
@@ -41,7 +46,7 @@ class Calls(Stack):
         out.calls.append(self._site(insn.va, target, pushed, cleaned))
         self._pass_on(target)
         if pops is None:
-            pops = 0 if cleaned is not None else self._pops_unknown(after)
+            pops = 0 if cleaned is not None else self._pops_unknown(after, _static(operand))
             if state.sp is not None:
                 self._guessed.update(call for at, _, call in state.open if at < state.sp + pops)
         top = state.stack.get(state.sp) if pushed else None
@@ -54,6 +59,8 @@ class Calls(Stack):
                 self._note_entry(value)
                 if target and at < state.sp + size:
                     out.passed.add((target, at - state.sp + 4, plain(value)))
+            if not pops and cleaned is None:  # nothing tells yet which of these are for this callee
+                out.may_read |= any(one and one[0] == "R" for one in map(state.stack.get, state.pushes))
             state.sp += pops
             drop_below(state, state.sp)
         if made is not None:
@@ -66,7 +73,7 @@ class Calls(Stack):
             self._give_back(self._reachable())
         given = state.regs.get("ecx")
         state.regs["ecx"], state.regs["edx"] = LEFT, None
-        state.regs["eax"] = given if target in self.returns_this else None
+        state.regs["eax"] = given if target in self.returns_this else ("C", function) if function else None
         if target not in self.returns_this and (
             top and top[0] == "K" and 4 <= top[1] < _MAX_ALLOCATION
         ):
@@ -107,6 +114,8 @@ class Calls(Stack):
         value = plain(held)
         if value and value[0] == "A":
             self.out.builds.add((value[1], target))
+        if value and value[0] == "S":
+            self.out.locals.add((value[1], target))
         if value and value[0] == "P":
             self.out.events.setdefault(("call", value[1], value[2], target))
             if value[1:] == ("T", 0):
@@ -127,6 +136,8 @@ class Calls(Stack):
             self.out.jumps.append(self._site(insn.va, operand))
             self._pass_on(operand)
             self.out.returns_of.add(operand)
+            this = self.state.regs.get("ecx")
+            self.out.gives_back.add(this if operand in self.returns_this and this else ("C", operand))
         elif isinstance(operand, Mem):
             self._address(operand)
 
@@ -135,7 +146,10 @@ class Calls(Stack):
         out.fp_change = state.fp - self._fp_base
         # Not optimised, `eax` often still has the address that the last store went to.
         is_result = not self.is_unoptimised or state.eax == ("w", 4)
-        out.returns_this |= is_result and state.regs.get("eax") == ("P", "T", 0)
+        result = state.regs.get("eax")
+        out.returns_this |= is_result and result == ("P", "T", 0)
+        if result and result[0] in "PKFC":
+            out.gives_back.add(result)
         if state.fp > self._fp_base:
             out.returns.add("fp")
         elif state.eax[0] == "call":

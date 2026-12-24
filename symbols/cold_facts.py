@@ -13,6 +13,7 @@ one path only is still followed there. Values are small tuples:
     ("L",)               what a callee left in `ecx`, that is of no use to anybody
     ("W", value, offset) the dword that was read from where another value points to
     ("B", argument, offset)  that far behind where an argument points to
+    ("C", callee)        what that function returned, no object of an allocation that is seen
     ("R", value, is_beside, va)  what the `push ecx` at `va` stored, that can be there for the room alone;
                          `is_beside` says that an object of unknown size is made right below it
 """
@@ -53,7 +54,8 @@ class CallSite:
     """How one place calls `target`. `fresh` are the registers written for this call only, `idle`
     says that `ecx` still has what the caller got in it, by chance or not. `has_x87` says that a
     value is on the x87 stack, where only functions such as `_ftol` expect one. `held` tells of an `ecx`
-    that was not written for this call: "object" that it has one, not used through it, "left" that it is of no use."""
+    that was not written for this call: "object" that it has one, not used before, "left" that it is of no use,
+    a tuple is where a global lies from which it was read."""
 
     va: int
     target: int
@@ -62,7 +64,7 @@ class CallSite:
     cleaned: int | None
     idle: bool = False
     has_x87: bool = False
-    held: str = ""
+    held: str | tuple = ""
 
 
 @dataclass
@@ -83,6 +85,9 @@ class Summary:
     forwards: dict = field(default_factory=lambda: defaultdict(set))  # register: callees
     argument_bytes: int = 0
     returns: set[str] = field(default_factory=set)  # "eax", "ax", "al", "fp", "junk"
+    gives_back: set = field(default_factory=set)  # values that it returns, objects or what points to one
+    locals: set = field(default_factory=set)  # (offset, constructor or vtable) of objects in the frame
+    keeps: set = field(default_factory=set)  # (global, callee): puts what that one returned there
     returns_of: set[int] = field(default_factory=set)  # callees whose result it returns
     calls: list[CallSite] = field(default_factory=list)
     jumps: list[CallSite] = field(default_factory=list)  # to another function, that returns for this one
@@ -120,7 +125,7 @@ class State:
         self.sp: int | None = 0
         self.stack: dict[int, tuple | None] = {}
         self.fresh: set[str] = set()
-        self.is_followed = False  # `ecx` was used as an address since it got its value
+        self.is_followed = False  # `ecx` was used since it got its value, for more than a check for NULL
         self.eax: tuple = ("none",)
         self.fp, self.fp_call = 0, None
         self.pushes: list[int] = []  # where arguments of a coming call lie

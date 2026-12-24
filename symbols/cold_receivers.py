@@ -15,20 +15,23 @@ from symbols.cold_lineage import ancestors_of
 from symbols.cold_model import Draft
 
 _MAX_ROUNDS = 8  # of passing an object on as an argument
+_MAX_CALLEES = 4  # that hand on what another one returned
 Object = tuple[str, int]  # class, offset in it
 Slot = tuple[str, int, int]  # class, offset of the vtable, index
 
 
 class Receivers:
     """`cells` has the classes of static objects, by root, and of what globals point to, by ("*", root).
-    `made` has the class of what the call at each site allocates, `word` reads the program's data."""
+    `made` has the class of what the call at each site allocates, `word` reads the program's data.
+    `kinds` has the class that each constructor or vtable is of."""
 
     def __init__(
         self, summaries: Mapping[int, Summary], drafts: Mapping[str, Draft],
         cells: Mapping[object, set[str]], made: Mapping[int, str], word: Callable[[int], int | None],
+        kinds: Mapping[int, str],
     ) -> None:  # fmt: skip
         self._summaries, self._drafts, self._cells, self._made = summaries, drafts, cells, made
-        self._word = word
+        self._word, self._kinds = word, kinds
         self._owners: dict[int, set[Object]] = defaultdict(set)  # method: what it gets in `ecx`
         self._holds: dict[Object, set[str]] = defaultdict(set)  # field: classes it points to
         for name, draft in drafts.items():
@@ -37,12 +40,16 @@ class Receivers:
             for base, shift in ancestors_of(name, drafts):  # it has their fields
                 for at, kept in drafts[base].holds if base in drafts else ():
                     self._holds[name, at + shift].add(kept)
+        self._returned: dict[object, set[int]] = defaultdict(set)  # global: callees whose result it gets
+        for summary in summaries.values():
+            for cell, callee in summary.keeps:
+                self._returned[cell].add(callee)
         self._arguments: dict[tuple[int, int], set[Object]] = defaultdict(set)
         self._follow_arguments()
 
-    def _classes(self, va: int, value: tuple | None) -> set[Object]:
+    def _classes(self, va: int, value: tuple | None, depth: int = 0) -> set[Object]:
         """What a value points to in the function at `va`, as far as that is an object."""
-        if value is None:
+        if value is None or depth > _MAX_CALLEES:
             return set()
         kind, *rest = value
         if kind == "P":
@@ -53,16 +60,22 @@ class Receivers:
                 return {(self._made[root[1]], offset)}
         elif kind == "K":
             return {(name, 0) for name in self._cells.get(value, ())}
+        elif kind == "S":
+            return {(self._kinds[one], 0) for at, one in self._summaries[va].locals if at == rest[0] and one in self._kinds}
         elif kind == "A":
             return self._arguments.get((va, rest[0]), set())
         elif kind == "F":
             root, offset = rest
             if isinstance(root, tuple) and root[0] == "K":
                 start = ("K", self._word(root[1]))  # what a global points to before anything runs
-                return {(name, 0) for name in self._cells.get(("*", root)) or self._cells.get(start, ())}
-            return self._kept_in(self._classes(va, ("P", root, 0)), offset)
+                known = {(name, 0) for name in self._cells.get(("*", root)) or self._cells.get(start, ())}
+                return known.union(*(self._classes(va, ("C", one), depth) for one in self._returned.get(root, ())))
+            return self._kept_in(self._classes(va, ("P", root, 0), depth), offset)
         elif kind == "W":
-            return self._kept_in(self._classes(va, rest[0]), rest[1])
+            return self._kept_in(self._classes(va, rest[0], depth), rest[1])
+        elif kind == "C" and rest[0] in self._summaries:  # `Make()->Run()`
+            results = self._summaries[rest[0]].gives_back
+            return set().union(*(self._classes(rest[0], one, depth + 1) for one in results))
         return set()
 
     def _kept_in(self, objects: set[Object], offset: int) -> set[Object]:
@@ -70,7 +83,7 @@ class Receivers:
 
     def _follow_arguments(self) -> None:
         passed = [(va, target, at, value) for va, summary in self._summaries.items()
-                  for target, at, value in summary.passed if value and value[0] in "PKAFW"]  # fmt: skip
+                  for target, at, value in summary.passed if value and value[0] in "PKAFWCS"]  # fmt: skip
         for _ in range(_MAX_ROUNDS):
             grown = False
             for va, target, at, value in passed:

@@ -11,7 +11,6 @@ from symbols.cold_facts import X87, State, Summary
 from symbols.cold_stack import drop_below
 
 _MAX_VISITS = 4  # of one block, each with other registers holding objects
-_MAX_LATER = 64  # instructions, from which on no further block is looked at
 _MAX_ROOM = 0x400  # bytes that one `sub esp` makes for arguments
 _READ_ONLY = frozenset({"cmp", "test", "bt", "push"})
 _WRITE_ONLY = frozenset({"mov", "movzx", "movsx", "lea", "pop", "bsf", "bsr"})
@@ -25,9 +24,9 @@ class Flow(Calls):
         them, so with a new one the function is looked at again."""
         self._locals = frozenset()
         while True:
-            self._addressed, self._followed = {}, set()
+            self._used, self._addressed, self._followed = set(), set(), set()
             found = self._run_once(code, fp)
-            new = {va for va, is_own in self._addressed.items() if is_own or va not in self._followed}
+            new = self._used | {va for va in self._addressed if va not in self._followed}
             if not new:
                 return found
             self._locals |= new
@@ -74,18 +73,6 @@ class Flow(Calls):
             else:
                 getattr(self, f"_do_{name}", self._other)(insn)
 
-    def _later(self) -> list[Insn]:
-        """What runs next, for sure: the rest of the block, and of those that nothing else can follow."""
-        block, index = self._after
-        found, seen = block.insns[index:], {block.va}
-        while len(block.after) == 1 and block.after[0] not in seen and len(found) < _MAX_LATER:
-            if block.insns[-1].name == "jmp":
-                del found[-1:]
-            block = self.code.blocks[block.after[0]]
-            seen.add(block.va)
-            found += block.insns
-        return found
-
     # --- instructions -------------------------------------------------------------------------
 
     def _other(self, insn: Insn) -> None:
@@ -115,7 +102,10 @@ class Flow(Calls):
 
     def _do_mov(self, insn: Insn) -> None:
         target, source = insn.ops
-        value, state = self._value(source), self.state
+        state, is_followed = self.state, self.state.is_followed
+        value = self._value(source)
+        if source == "ecx" and isinstance(target, Mem) and value and value[0] == "P" and value[1] != "T":
+            state.is_followed = is_followed  # `(one = new One)->Run()`: to be stored only it was in `eax`
         if source == "esp" and target != "ebp" and (
             state.sp in state.pushes or any(state.sp == one[0] for one in state.open + state.spent)
         ):
@@ -191,6 +181,17 @@ class Flow(Calls):
             self._other(insn)
 
     _do_xor = _do_and = _do_or = _constant
+
+    def _do_test(self, insn: Insn) -> None:
+        """Whether there is an object in `ecx` is asked before it is used, and is no use of it."""
+        is_followed = self.state.is_followed
+        self._other(insn)
+        if insn.ops in (("ecx", "ecx"), ("ecx", 0)) or insn.name == "cmp" and "ecx" in insn.ops and any(
+            isinstance(one, str) and self.state.regs.get(one) == ("K", 0) for one in insn.ops
+        ):
+            self.state.is_followed = is_followed
+
+    _do_cmp = _do_test
 
     def _do_push(self, insn: Insn) -> None:
         state, source, later = self.state, insn.ops[0], self._later()

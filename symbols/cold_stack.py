@@ -120,7 +120,7 @@ class Stack(Ahead):
     def _cleaned_behind(self, after: Sequence[Insn], function: int) -> int | None:
         """Bytes that the caller takes off right behind a call, None if it does so later. A result can go
         where the last argument was: `pop ecx; fstp [esp]` is the end of 8 bytes, not of 4."""
-        state, cleaned = self.state, None
+        state, cleaned, is_apart = self.state, None, False
         for index, later in enumerate(after):
             if index > 2 and not (cleaned and later.name == "pop" and cleaned < 4 * len(state.pushes)):
                 break
@@ -131,11 +131,14 @@ class Stack(Ahead):
             elif later.name == "pop" and later.ops[0] == "ecx":
                 cleaned = (cleaned or 0) + 4
                 continue
-            elif later.name in ("mov", "test", "fstp") and not (
+            elif self._step(later) == 0 and later.name[0] != "j" and not (
                 later.name == "fstp" and self._is_left(later.ops[0])  # the next argument, no clean-up
             ):
+                is_apart |= later.name not in ("mov", "test", "fstp")
                 continue
             break
+        if is_apart and (cleaned or 0) > 4 * len(state.pushes):
+            return None  # it is for several calls, and says nothing of the last one
         if not cleaned or state.sp is None or self.pops.get(function):
             return cleaned
         end, uses, there = cleaned, self._uses(after), {at - state.sp for at in state.pushes}
@@ -242,10 +245,11 @@ class Stack(Ahead):
         at = state.sp + place.disp
         return at in state.pushes or any(at == one[0] for one in state.open + state.spent)
 
-    def _pops_unknown(self, later: Sequence[Insn]) -> int:
+    def _pops_unknown(self, later: Sequence[Insn], pointer: object = None) -> int:
         """Bytes that a callee takes off which is not known, a pointer or an import. It is taken to have
         what was pushed, unless the rest of the block tells: where the function ends, `esp` is back at
-        the return address, and a clean-up in between shows what was still there."""
+        the return address, and a clean-up in between shows what was still there. What is called through
+        the same `pointer` takes the same."""
         state, made = self.state, self._new_object(0)
         if made is not None:
             return made.start - state.sp  # what a constructor gets lies below its object
@@ -254,25 +258,30 @@ class Stack(Ahead):
             return likely
         there = 4 * (len(state.pushes) + len(state.open) + len(state.spent))
         more, guess = 0, likely  # bytes on top of that, as if this callee and others took nothing
-        is_seen = False
+        is_seen, others, kept, before = False, [], self._kept(), ""
         for insn in later:
             name, target = insn.name, insn.ops[0] if insn.ops else None
-            if name == "ret":
-                return min(max(more - state.sp, 0), likely)
-            if name == "push":
-                more += 4
-            elif name == "call":
-                if target in self.helpers:
-                    break
-                more -= isinstance(target, int) and self.pops.get(target) or 0
-            elif name == "pop" or target == "esp" and name in ("add", "sub") and isinstance(insn.ops[1], int):
-                size = 4 if name == "pop" else insn.ops[1]
-                more -= (size - (size >> 31 << 32)) * (-1 if name == "sub" else 1)
-                if more < 0 and not is_seen and target in ("esp", "ecx"):
-                    is_seen, guess = True, there + more if 0 < there + more <= likely else 0
-            elif target == "esp" and name not in ("cmp", "test") or name == "leave":
+            if name == "ret" or name == "pop" and target in kept and before != "push":
+                level = kept[target] if name == "pop" else 0
                 break
-        return guess
+            before = name
+            step = self._step(insn)
+            if name == "call" and target not in self.helpers and step is None:
+                others.append(target)
+                continue
+            if step is None:
+                return guess
+            more -= step
+            if more < 0 and not is_seen and step and (name == "call" or target in ("esp", "ecx")):
+                is_seen, guess = True, there + more if 0 < there + more <= likely else 0
+        else:
+            level = self._level_behind()
+            if level is None or any(one != pointer for one in others):
+                return guess
+        size, count = max(more - state.sp + level, 0), len(others) + 1
+        if isinstance(pointer, Mem) and others.count(pointer) == len(others) and size % (4 * count) == 0:
+            size //= count
+        return min(size, likely)
 
 
 def drop_below(state: State, sp: int) -> None:

@@ -27,7 +27,8 @@ class Places:
         self.is_unoptimised = False  # `cold_sigs.is_unoptimised`, from an earlier run as well
         self.state, self.out = State(), Summary(0)
         self._locals: frozenset[int] = frozenset()  # each `push ecx` that makes room for a local
-        self._addressed: dict[int, bool] = {}  # those that `lea` tells it of: whether of that very place
+        self._used: set[int] = set()  # those that are read or written where they lie
+        self._addressed: set[int] = set()  # those above a place that `lea` has the address of
         self._followed: set[int] = set()  # those of which what they stored is used as an object
 
     def _read(self, register: str, address: bool = False) -> tuple | None:
@@ -44,7 +45,7 @@ class Places:
         else:
             self._note_entry(value, address)
         state.fresh.discard(whole)
-        state.is_followed |= whole == "ecx" and address
+        state.is_followed |= whole == "ecx"
         if whole == "eax" and state.eax[0] != "junk":
             if state.eax[0] == "call":
                 self.out.results.add((state.eax[1], "al" if width == 1 else "eax"))
@@ -120,6 +121,7 @@ class Places:
         slot = self.state.stack.get(at[1]) if at and at[0] == "S" else None
         if slot is not None and slot[0] == "R":  # or of a local that has no value on this path
             self.out.may_read = True
+            self._note_local(at[1])
             return slot if place.size == 4 else None
         if slot is not None:
             self._note_entry(slot)
@@ -150,6 +152,10 @@ class Places:
             if isinstance(value[1], tuple) and value[2] == 0:
                 self.out.gives.add((pointer[1], value[1][1]))
         if at and at[0] == "S":
+            for place_of_4 in range(at[1] - at[1] % 4, at[1] + place.size, 4):
+                self._note_local(place_of_4)
+            if value and value[0] == "K" and self.is_table(value[1]):
+                self.out.locals.add((at[1], value[1]))
             is_float = value is None and kind == "f4"
             self.state.stack[at[1]] = ("X",) if is_float else value if place.size == 4 else None
             if place.size == 8:
@@ -173,29 +179,45 @@ class Places:
             if at and value[0] == "P" and value[1] not in ("T", "D") and value[2] == 0:
                 cell = at[1:] if at[0] == "P" else (at, 0)
                 self.out.holds.add((*cell, value[1][1]))
+        elif at and at[0] == "K" and value and value[0] == "C":
+            self.out.keeps.add((at, value[1]))
         elif at and at[0] == "K" and value and value[0] == "E":
             self.out.is_dump = True
         self._touch(at, kind)
 
-    def _held(self) -> str:
-        """What `ecx` has at a call: see `CallSite`. An object that was used through `ecx` can be there for
-        that alone."""
+    def _held(self) -> str | tuple:
+        """What `ecx` has at a call: see `CallSite`. An object that `ecx` was used for before can be there for
+        that alone, as in `if (one != other) f()`."""
         value = self.state.regs.get("ecx")
         if value and not self.state.is_followed and (value[0] == "P" and value[1] not in ("T", "D") or (
             value[0] == "F" and value[1:] in self.out.pointers
         )):
             return "object"
+        if value and not self.state.is_followed and value[0] == "F" and value[1][0] == "K":
+            return value[1:]
         return "left" if value == LEFT else ""
+
+    def _note_local(self, at: int) -> None:
+        """The code reads or writes a place itself. Visual C++ never keeps `this` with the `push ecx` alone,
+        it stores it with a `mov` too. So if one made that place it is a local, also where a way that is
+        never taken seems to read what the `push` left. An argument is only used by the callee."""
+        value, state = self.state.stack.get(at), self.state
+        if value and value[0] == "R" and not value[2] and at not in self._passed():
+            self._used.add(value[3])
+
+    def _passed(self) -> set[int]:
+        state = self.state
+        return {*state.pushes, *(one[0] for one in state.open + state.spent)}
 
     def _take_address(self, at: int, is_local: bool) -> None:
         """What has an address is no register that was kept: a `push ecx` made room there. A local can be
         larger than that, up to the return address."""
         state = self.state
-        own, passed = at - at % 4, {*state.pushes, *(one[0] for one in state.open + state.spent)}
+        own, passed = at - at % 4, self._passed()
         for place in [one for one, value in state.stack.items() if value and value[0] == "R"]:
             if place == own or is_local and place > own and passed.isdisjoint((own, place)):
                 push = state.stack.pop(place)[3]
-                self._addressed[push] = place == own or self._addressed.get(push, False)
+                (self._used if place == own else self._addressed).add(push)
 
     def _note_virtual(self, operand: object) -> None:
         """How a call through a vtable passes the object that the vtable was read from. One that has it
@@ -237,7 +259,7 @@ def _read_from(pointer: tuple | None, offset: int) -> tuple | None:
     depth, inner = 1, pointer
     while inner and inner[0] == "W":
         depth, inner = depth + 1, inner[1]
-    is_known = inner and inner[0] in "FA" and depth <= _MAX_READS and 0 <= offset < MAX_OFFSET
+    is_known = inner and inner[0] in "FAC" and depth <= _MAX_READS and 0 <= offset < MAX_OFFSET
     return ("W", pointer, offset) if is_known else None
 
 

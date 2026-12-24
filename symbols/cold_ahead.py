@@ -10,22 +10,20 @@ from __future__ import annotations
 from collections.abc import Container, Iterator, Mapping, Sequence
 from types import MappingProxyType
 
-from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem
+from symbols.cold_code import REGISTERS, Insn, Mem
 from symbols.cold_facts import LEFT, SAVED
-from symbols.cold_places import Places
+from symbols.cold_ways import Ways
 
 _FLOAT_STORES = frozenset({"fst", "fstp", "fist", "fistp"})
 _READERS = frozenset({"cmp", "test", "push"})  # their first operand stays what it is
 _SCRATCH = ("eax", "ecx", "edx")  # what a callee may change
 
 
-class Ahead(Places):
+class Ahead(Ways):
     """The part of `Flow` that looks ahead."""
 
     object_bytes: Mapping[int, int] = MappingProxyType({})  # `cold_facts.object_bytes`, of an earlier run
     result_bytes: Mapping[int, int] = MappingProxyType({})  # `cold_facts.result_bytes`, of the same
-    code: ColdCode
-    _after: tuple[Block, int]  # where the next instruction is
 
     def _uses(
         self, later: Sequence[Insn], copies: Mapping[str, int] = MappingProxyType({}), room: int = 0
@@ -249,34 +247,19 @@ class Ahead(Places):
                 empty -= {at for at in empty if at in places}
         return is_called and (is_copied or self._is_taken_off(size))
 
-    def _to_the_end(self) -> Iterator[Insn]:
-        """The rest of the block, and one way from there to where the function returns, if there is one."""
-        block, index = self._after
-        yield from block.insns[index:]
-        ways, seen = [(block, ())], set()
-        while ways:
-            block, way = ways.pop()
-            if block.insns and block.insns[-1].name == "ret":
-                for one in way:
-                    yield from one.insns
-                return
-            if block.va not in seen:
-                seen.add(block.va)
-                after = [self.code.blocks[at] for at in block.after if at not in seen]
-                ways += [(one, (*way, one)) for one in reversed(after)]
-
     def _is_touched(self, size: int, is_stored: bool = False) -> bool:
         """Whether the function can use the room that is made now itself, from then on, or its address. What
         nobody reads is no local of optimised code, also not one that `is_stored`. It is told only where one
-        way leads to where the room is gone, at the `ret` or before."""
+        way leads to where the room is gone, at the `ret` or before. Behind a branch it has to be."""
         later, sp, frame = self._later(), self.state.sp, self._frame()
         if self.is_unoptimised or sp is None:
             return True
         at, unknown, places, seen = -size, 0, [], []  # `at` is from where `esp` is before that
         most = 0  # that callees which are not known can have taken off, if none took the room
         popped, is_gone = None, False  # by all of them, and whether the room is, whatever they took
+        kept, before = self._kept(), ""
         for insn in later:
-            name, ops = insn.name, insn.ops
+            name, ops, last, before = insn.name, insn.ops, before, insn.name
             is_gone |= at >= 0
             if is_gone and not unknown:
                 break
@@ -295,11 +278,11 @@ class Ahead(Places):
                     places.append((at + op.disp, max(op.size, 1), unknown, most))
                 elif isinstance(op, Mem) and op.base == "ebp" and frame is not None:
                     seen.append(range(frame + op.disp, frame + op.disp + max(op.size, 1)))
+            if name == "ret" or name == "pop" and ops[0] in kept and last != "push":
+                popped = kept.get(ops[0] if ops else None, 0) - sp - at  # as it finds what it needs there
+                break
             if name in ("push", "pop"):
                 at += 4 if name == "pop" else -4
-            elif name == "ret":
-                popped = -sp - at  # as it finds its address
-                break
             elif name == "leave":
                 break  # nothing tells what is left open for a callee that is not known
             elif ops and ops[0] == "esp" and name not in _READERS:
@@ -307,7 +290,9 @@ class Ahead(Places):
                     return True
                 at += (ops[1] - (ops[1] >> 31 << 32)) * (1 if name == "add" else -1)
         else:
-            if at < 0 and not is_gone:
+            level = self._level_behind()
+            popped = None if level is None else level - sp - at
+            if at + (popped or 0) < 0 and not is_gone:
                 return True
         for start, width, calls, most in places:  # before the last one of them, a part of it
             low, high = 0, most if popped is None else min(most, popped)

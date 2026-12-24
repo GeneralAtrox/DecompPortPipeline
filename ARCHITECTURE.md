@@ -194,6 +194,7 @@ D:\DecompilePipeline\
 │   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks
 │   ├── cold_facts.py             # The facts gathered of one function, the values they are made of, and x87 code
 │   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
+│   ├── cold_ways.py              # The ways from an instruction to the end of a function, and where the stack has to be there
 │   ├── cold_ahead.py             # What the rest of a function does with its stack: arguments, a local, or an object made in place
 │   ├── cold_stack.py             # Which pushed or stored dwords belong to which call, and what an unknown callee takes off
 │   ├── cold_calls.py             # What a call or a jump out of a function passes on, and what the function returns
@@ -220,6 +221,8 @@ D:\DecompilePipeline\
 │   ├── cold_entry_plants.py      # Wrong answers about these, asked of these programs
 │   ├── cold_local_shapes.py      # Two more: inner calls cleaned up before the outer one, locals filled on some ways only, `ecx` with an object by chance, and a COM method that calls another
 │   ├── cold_local_plants.py      # Wrong answers about these, asked of these programs
+│   ├── cold_branch_shapes.py     # One more: what a branch hides from a look ahead, pointers compared in `ecx`, and lone methods that a factory's result or a local shows
+│   ├── cold_branch_plants.py     # Wrong answers about these, asked of this program
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

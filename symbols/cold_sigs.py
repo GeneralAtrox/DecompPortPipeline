@@ -16,7 +16,7 @@ THISCALL, FASTCALL, STDCALL, CDECL = "__thiscall", "__fastcall", "__stdcall", "_
 _RESULTS = {"fp": "float", "eax": "uint32_t", "ax": "uint16_t", "al": "uint8_t"}  # strongest first
 _FASTCALL_SHARE = 0.03  # of a program's functions, from which on /Gr was likely its default
 _MIN_SITES_SHARE = 0.5
-_SPILL_SHARE = 0.5  # of framed functions that get something in `ecx`; optimised programs have under 0.2
+_SPILL_SHARE = 0.5  # of functions that get something in `ecx`; optimised programs have under 0.1
 _FRAME = (("push", ("ebp",)), ("mov", ("ebp", "esp")))
 _IUNKNOWN = (12, 4, 4)  # what QueryInterface, AddRef and Release take off the stack
 
@@ -75,14 +75,17 @@ def unsure_entries(summaries: Mapping[int, Summary]) -> set[int]:
     return {va for va, one in summaries.items() if one.may_read and "ecx" not in one.reads}
 
 
-def settle_entries(summaries: Mapping[int, Summary], called: Collection[int] = ()) -> None:
+def settle_entries(
+    summaries: Mapping[int, Summary], called: Collection[int] = (), pops: Mapping[int, int | None] = {},
+) -> None:  # fmt: skip
     """A `push ecx` can pass an object on or make room for one, by the same code. The callers tell: they
     write `ecx` for a method, or all of them are methods and leave their own object there. An object that
     they have there tells it too, unless there is a call for which `ecx` has only what another callee left.
-    `called` are virtual functions that get an object in `ecx`."""
+    `called` are virtual functions that get an object in `ecx`. A method takes its arguments off the stack,
+    so what has some and leaves them there, as `pops` tells, is none."""
     sites: dict[int, list[CallSite]] = defaultdict(list)
     callers: dict[int, set[int]] = defaultdict(set)
-    unsure = unsure_entries(summaries)
+    unsure = {va for va in unsure_entries(summaries) if not summaries[va].argument_bytes or pops.get(va) != 0}
     if not unsure:
         return
     for va, summary in summaries.items():
@@ -91,7 +94,11 @@ def settle_entries(summaries: Mapping[int, Summary], called: Collection[int] = (
                 sites[site.target].append(site)
                 callers[site.target].add(va)
     getting = {va for va, calls in sites.items() if "ecx" in _given(calls)}.union(called)
-    getting |= {va for va in unsure if {"object"} <= {site.held for site in sites[va]} <= {"object", ""}}
+    known = {root for one in summaries.values() for root in (*one.pointers, *((*h[:2],) for h in one.holds))}
+    for va in unsure:
+        held = {"object" if site.held in known else site.held for site in sites[va]}
+        if "object" in held and "left" not in held:
+            getting.add(va)
     quiet = {va: callers[va] - {va} for va, calls in sites.items() if all(site.idle for site in calls)}
     while True:
         for va in unsure & getting:
@@ -131,9 +138,10 @@ def _spills(code: ColdCode) -> bool:
 
 
 def is_unoptimised(functions: Mapping[int, ColdCode], live: Collection[int]) -> bool:
-    """Whether methods store the `ecx` they get before anything else, needed or not."""
-    framed = [va for va in live if va in functions and _opening(functions[va])]
-    return sum(_spills(functions[va]) for va in framed) > _SPILL_SHARE * max(len(framed), 1)
+    """Whether methods store the `ecx` they get before anything else, needed or not. Those without a frame
+    count too: in a small optimised program few have one, and those can need it for that."""
+    known = [va for va in live if va in functions]
+    return sum(_spills(functions[va]) for va in known) > _SPILL_SHARE * max(len(known), 1)
 
 
 def stack_methods(

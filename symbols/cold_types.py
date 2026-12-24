@@ -43,6 +43,7 @@ class _Recovery(Lineage):
         self.summaries = self._summarise()
         self.live = live_registers(self.summaries)["ecx"]
         self.unsure = unsure_entries(self.summaries)
+        self.proven: set[int] | None = None  # functions that are called virtually, as a first round found
         self.site_class: dict[int, str] = {}  # what the call there allocates
         self.allocated = 0
         self.cells: dict[object, set[str]] = defaultdict(set)  # global or field: classes it can hold
@@ -66,7 +67,7 @@ class _Recovery(Lineage):
             if takes_x87_arguments(code):
                 special[va] = flow.run(code, FP_RESERVE).fp_change
         early = {va: flow.run(code) for va, code in self.functions.items()}
-        settle_entries(early)
+        settle_entries(early, pops=self.pops)
         special |= dict.fromkeys(x87_imports(self.functions, early), -1)
         flow.argument_bytes = {va: summary.argument_bytes for va, summary in early.items()}
         flow.object_bytes = object_bytes(early)
@@ -76,12 +77,12 @@ class _Recovery(Lineage):
         flow.takes_none = takes_none(early, self.pops)
         flow.returns_this = {va for va, summary in early.items() if summary.returns_this}
         found = {va: flow.run(code) for va, code in self.functions.items()}
-        settle_entries(found)
+        settle_entries(found, pops=self.pops)
         while more := takes_none(found, self.pops) - flow.takes_none:  # nested calls show more of them
             flow.takes_none |= more
             again = [va for va, one in found.items() if any(site.target in more for site in one.calls)]
             found |= {va: flow.run(self.functions[va]) for va in again}
-            settle_entries(found)
+            settle_entries(found, pops=self.pops)
         spread_floats(found)
         return found
 
@@ -89,11 +90,12 @@ class _Recovery(Lineage):
 
     def find_classes(self, image: BinaryImage) -> None:
         """Once more where virtual functions can use `ecx` or not: how they are called tells that only
-        when it is known what class each object is."""
+        when it is known what class each object is. The same goes for tables of one function."""
         self._find_classes(image)
-        slots = {va for draft in self.drafts.values() for table in draft.tables for va in table.slots}
-        if slots & self.unsure:
-            settle_entries(self.summaries, self._called_virtually())
+        tables = [table.slots for draft in self.drafts.values() for table in draft.tables]
+        if any(len(slots) == 1 and slots[0] not in self.live or not self.unsure.isdisjoint(slots) for slots in tables):
+            called, self.proven = self._called_virtually()
+            settle_entries(self.summaries, called, self.pops)
             self.live, self.unsure = live_registers(self.summaries)["ecx"], set()
             for found in (self.drafts, self.table_of, self.makers, self.site_class, self.cells):
                 found.clear()
@@ -111,14 +113,22 @@ class _Recovery(Lineage):
                 self.gather(self.drafts[name])
 
     def receivers(self) -> Receivers:
-        return Receivers(self.summaries, self.drafts, self.cells, self.site_class, self.memory.word)
+        kinds = self.makers | {va: name for va, (name, offset) in self.table_of.items() if not offset}
+        return Receivers(
+            self.summaries, self.drafts, self.cells, self.site_class, self.memory.word, kinds
+        )
 
-    def _called_virtually(self) -> set[int]:
-        """The virtual functions that get their object in `ecx`. With nothing on the stack there is no
-        other place for it, if a constructor shows that there is one."""
+    def _called_virtually(self) -> tuple[set[int], set[int]]:
+        """The virtual functions that get their object in `ecx`, and all that are called so that they get
+        one, or can. With nothing on the stack `ecx` is the only place for it, if a constructor shows that
+        there is one. A method that takes arguments off has it there too, unless it uses the first as one."""
         seen, built = self.receivers().seen(), set(self.makers.values())
         slots = {va for name in built for table in self.drafts[name].tables for va in table.slots}
-        return (seen.in_register | {va for va in slots if self.pops.get(va) == 0}) - seen.on_stack
+        unsure = {va for va in slots & self.unsure if self.pops.get(va)} - seen.in_register - seen.on_stack
+        either = {va for va in unsure if self._uses_first(va)}
+        called = seen.in_register | {va for va in slots if self.pops.get(va) == 0} | unsure - either
+        popping = {va for va in seen.on_stack if self.pops.get(va)}  # else a `struct` of pointers
+        return called - seen.on_stack, seen.in_register | popping | either
 
     # --- vtables ------------------------------------------------------------------------------
 
@@ -143,7 +153,8 @@ class _Recovery(Lineage):
         for va in sorted(stores):
             slots = self._slots(va, stops - {va})
             if len(slots) >= 2 or slots and stores[va] and self._is_read_only(va) and (
-                slots[0] in self.live or slots[0] in self.unsure or self._is_like_com(slots[0])
+                self.proven is None or slots[0] in self.live or slots[0] in self.proven
+                or self._is_like_com(slots[0])
             ):
                 name = f"VClass_0x{va:08X}"
                 self.drafts[name] = Draft(name, [VTable(name, "", va, 0, slots)])
@@ -153,8 +164,9 @@ class _Recovery(Lineage):
         """Whether a function gets an object as the first argument on the stack, to use it or to call a
         method for it. One that has it in `ecx` would store that in a program that is not optimised, also
         if it does not need it."""
-        if not self.is_unoptimised or not self.pops.get(va):
-            return False
+        return self.is_unoptimised and bool(self.pops.get(va)) and self._uses_first(va)
+
+    def _uses_first(self, va: int) -> bool:
         summary = self.summaries[va]
         return 4 in summary.addressed or any(at == 4 and to in self.live for at, to in summary.builds)
 
