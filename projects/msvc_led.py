@@ -3,6 +3,7 @@ once the address was loaded, moved, kept where ways meet, handed on or read by. 
 """
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from typing import NamedTuple
 
@@ -11,7 +12,7 @@ from capstone.x86 import X86_OP_MEM
 
 from arch.base import DecoderPool
 from core.schema import RelocSite
-from projects.msvc_spans import LEAST, MOST, Spans
+from projects.msvc_spans import LEAST, MOST, End, Spans
 from projects.msvc_state import State
 from projects.msvc_uses import ENDLESS, Use
 from projects.msvc_values import MEET, START, Value
@@ -54,7 +55,7 @@ def is_within_as_told(
     name = name or value.base
     if (size := sizes.get(name)) is None:
         return True
-    state, width = flow.told_bits(state), use.width if use.width is not None else 0
+    width = use.width if use.width is not None else 0
     width = 1 if width == ENDLESS or width and not use.is_read else width
     for end in (MOST, LEAST):
         for each in flow.ends(value, use.one, state, end, name, is_sure=False):
@@ -66,6 +67,16 @@ def is_within_as_told(
                 if on_step is None or not 0 <= on_step <= size - width:
                     return False
     return True
+
+
+def is_in_row(value: Value, end: End, size: int) -> bool | None:
+    """Whether the column of an address in a table of rows is one of the row's, where `end` tells it and only the row is
+    unknown. None if what is unknown there is no row of what is told, but a part of it, say."""
+    rows = Counter(own for _, own in end.value.terms)
+    columns, row = Counter(own for _, own in value.terms) - rows, min(rows, default=0)
+    if row <= 0 or min(columns, default=0) <= 0 or row < 2 * max(columns) or size < 2 * row:
+        return None
+    return 0 <= end.value.const < row
 
 
 def led_out(flow: Spans, sizes: Mapping[str, int], uses: Collection[Use]) -> set[int]:

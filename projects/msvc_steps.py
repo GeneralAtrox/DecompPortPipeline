@@ -34,9 +34,15 @@ class Steps:
         self._masks: set[Symbol] = set()  # what is 0 or -1, as a comparison tells without a jump
         self.chosen: dict[Symbol, Value] = {}  # {what is 0 or a value, by such a mask: that value}
         self.small: dict[Symbol, int] = {}  # {what has no more bits than a mask or a part of a register: its most}
+        self._wide: set[Symbol] = set()  # what had more bits than that whenever its instruction was gone through
         self._takes: Callable[[list[int]], int] | None = min  # which of several sizes a function is taken for
         self._unsure: set[int] = set()  # the calls of functions whose names leave that open
         self._is_framed = False
+
+    def _forget_all(self) -> None:
+        """Before the function is gone through anew: what was told of a value then does not hold for it now."""
+        for known in (self._lookups, self._masks, self.chosen, self.small, self._wide):
+            known.clear()
 
     def is_framed(self, state: State) -> bool:
         """Whether a register tells where the variables on the stack are, wherever that ends."""
@@ -161,16 +167,17 @@ class Steps:
         for register in {whole(name) for name in names} & {*REGISTERS} - {place}:
             passed = state.held[register].plus(Value(size)) if size and register in ("esi", "edi") else None
             state.held[register] = passed or self._new(one, register, state)
-            if one.mnemonic[:3] == "set" or one.mnemonic == "mov" and most is not None:  # of a part of the register
-                self._note_mask(one, state.held[register].terms[0][0], None, most)
-            if lookup:
-                self._lookups[state.held[register].terms[0][0]] = lookup
+            if passed is None:
+                is_part = one.mnemonic[:3] == "set" or one.mnemonic == "mov"  # of the register
+                self._note(state.held[register].terms[0][0], lookup, None, most if is_part else None)
         if place is not None:
             state.put(place, result or self._new(one, place, state), is_private=one.address in self._private)
-            if lookup:
-                self._lookups[state.held[place].terms[0][0]] = lookup
             if result is None:
-                self._note_mask(one, state.held[place].terms[0][0], chosen, most)
+                made = state.held[place].terms[0][0]
+                is_same = ops[0].type == ops[-1].type == X86_OP_REG and ops[0].reg == ops[-1].reg
+                if one.mnemonic == "sbb" and is_same:
+                    self._masks.add(made)
+                self._note(made, lookup, chosen, most)
         is_sure = "eflags" in names and one.mnemonic != "imul"
         if one.mnemonic in _SHIFTS:  # by nothing leaves the flags as they were
             is_sure = ops[-1].type == X86_OP_IMM and bool(ops[-1].imm & 31)
@@ -246,14 +253,18 @@ class Steps:
             return (1 if name[:3] == "set" else (1 << 8 * ops[0].size) - 1) if is_empty else None
         return None
 
-    def _note_mask(self, one: capstone.CsInsn, made: Symbol, chosen: Value | None, most: int | None) -> None:
-        ops = one.operands
-        if one.mnemonic == "sbb" and ops[0].type == ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg:
-            self._masks.add(made)
-        for known, own in (self.chosen, chosen), (self.small, most):
+    def _note(self, made: Symbol, lookup: tuple[int, Value] | None, chosen: Value | None, most: int | None) -> None:
+        """Keeps what is told of a value that an instruction makes. The same one is gone through again once more
+        ways lead to it: what it no longer tells is not known of it, and its most is that of all times."""
+        for known, own in (self._lookups, lookup), (self.chosen, chosen):
             known.pop(made, None)
             if own is not None:
                 known[made] = own
+        if most is None:
+            self._wide.add(made)
+            self.small.pop(made, None)
+        elif made not in self._wide:
+            self.small[made] = max(most, self.small.get(made, 0))
 
     def _stack(self, one: capstone.CsInsn, state: State) -> None:
         is_push, op = one.mnemonic == "push", one.operands[0]

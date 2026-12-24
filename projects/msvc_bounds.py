@@ -98,15 +98,11 @@ class VariableBounds:
         if not is_code or not odd and not any(fields.get(one.offset, _TAKEN).is_pointer for one in named):
             return {one.offset: one.target_name for one in odd}
         sizes = {one.target_name: self._size(one.target_name) for one in named}
-        # Whatever was proven of others, those that are in their variables are asked with all that the stack is
-        # known to hold: what is forgotten there proves nothing, but does not speak against a value either.
-        private = self._private(code, sites)
-        most = Reach(Spans(code, sites, private), sizes)
-        if odd:
-            proven = (Reach(Spans(code, sites), sizes) if private else most).proven(odd)
-            proven |= most.proven(odd) if private and len(proven) < len(odd) else set()
-            odd = [one for one in odd if one.offset not in proven]
-        out = {one.offset for one in odd} | most.led_out()
+        # All is asked with everything that the stack is known to hold. What is forgotten there makes an index an
+        # unknown one, which is taken where a known one is not: it proves nothing.
+        reach = Reach(Spans(code, sites, self._private(code, sites)), sizes)
+        proven = reach.proven(odd) if odd else set()
+        out = {one.offset for one in odd if one.offset not in proven} | reach.led_out()
         odd = [one for one in named if one.offset in out]
         return {one.offset: one.target_name for one in odd}
 

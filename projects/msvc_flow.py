@@ -96,6 +96,7 @@ class Flow(Steps):
         return self._unsure <= {one.address for head in leads for one in self.block(head)}
 
     def _follow_once(self) -> None:
+        self._forget_all()
         self.is_known = True
         self.entry: dict[int, State] = {}
         self.edges: dict[int, dict[int, State]] = defaultdict(dict)  # {block: {the one before: its end}}

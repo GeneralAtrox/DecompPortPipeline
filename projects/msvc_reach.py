@@ -15,13 +15,13 @@ from capstone.x86 import X86_OP_MEM
 from core.schema import RelocSite
 from projects.msvc_counts import COUNT, count_of
 from projects.msvc_flow import MEET
-from projects.msvc_led import is_within_as_told, led_out
+from projects.msvc_led import is_in_row, is_within_as_told, led_out
 from projects.msvc_loops import Origins
 from projects.msvc_made import Made, Node
 from projects.msvc_spans import LEAST, MOST, End, Spans
 from projects.msvc_state import State
-from projects.msvc_uses import Use, uses_of
-from projects.msvc_values import Symbol, Value, folded, most_of
+from projects.msvc_uses import ENDLESS, Use, uses_of
+from projects.msvc_values import Symbol, Value, most_of
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,9 +70,9 @@ class Reach:
         else:
             return False
         name, is_read = site.target_name, one.mnemonic not in ("lea", "add")
-        if not value or not self._is_ahead(value, one, state, name):
-            return False
-        return is_read or self._is_kept(name)
+        width = self._flow.width(one, op, state) if is_read else 0
+        use = Use(one, state, value, ENDLESS if width is None else width, is_named=True, is_read=is_read)
+        return bool(value) and self._is_ahead(use, name) and (is_read or self._is_kept(name))
 
     def _is_kept(self, name: str) -> bool:
         """Whether nothing leads ahead of a variable by its address, wherever that was made."""
@@ -109,11 +109,12 @@ class Reach:
             return False
         if value.base and not value.terms:
             return 0 <= value.const < size or value.const == size and not use.width
-        return self._is_ahead(value, use.one, use.state, name)
+        return self._is_ahead(use, name)
 
-    def _is_ahead(self, value: Value, one: capstone.CsInsn, state: State, name: str) -> bool:
-        """Whether an address with an index is not ahead of its variable."""
-        size, most = self._sizes[name], most_of(state.ranges, value, is_sure=False)
+    def _is_ahead(self, use: Use, name: str) -> bool:
+        """Whether an address with an index is not ahead of its variable, and nothing tells that it leaves it."""
+        value, one, size, state = use.value, use.one, self._sizes[name], self._flow.told_bits(use.state)
+        most = most_of(state.ranges, value, is_sure=False)
         if value.base not in (name, "") or not value.terms:
             return value.base == name and 0 <= value.const < size
         # A count only leads down from where a loop has started. Of all else that is subtracted the most is asked for.
@@ -122,13 +123,12 @@ class Reach:
             return False
         if value.base and (min(factors, default=0) < 0 if most is None else not 0 <= most < size):
             return False
-        ends = self._flow.ends(value, one, state, LEAST, name)
-        if parts := [each for each in ends if each.is_part]:  # what may wrap is no part, but an unknown index
-            whole = [each for each in ends if not each.is_part]
-            is_column = all(self._is_column(value, state, size, one) for one in ((False,) if whole else (True, False)))
-            is_told = is_column and len(ends) <= 2 and all(each.may_be() for each in parts)
-            return is_told and all(self._is_first(each, size) for each in whole)
-        return bool(ends) and all(self._is_first(each, size) for each in ends)
+        if not is_within_as_told(self._flow, value, use, state, self._sizes, name):
+            return False
+        ends = self._flow.ends(value, one, state, LEAST, name, is_by_way=True)
+        # What may wrap is no part, but an unknown index.
+        is_told = all(self._is_first(each, size) for each in ends if not each.is_part)
+        return bool(ends) and is_told and self._are_columns(use, state, name, ends)
 
     @staticmethod
     def _is_first(end: End, size: int) -> bool:
@@ -147,16 +147,25 @@ class Reach:
             and len({own for _, own in ones}) == len(ones) and end.may_be(ones) for ones in some
         )  # fmt: skip
 
-    @staticmethod
-    def _is_column(value: Value, state: State, size: int, is_sure: bool) -> bool:
-        """The same for a table of rows of which only the column is known: it has to be one of the row's, at its
-        most as well."""
-        least, most = (folded(state.ranges, value, end, is_sure=is_sure)[0] for end in (LEAST, MOST))
-        row = min((own for _, own in least.terms), default=-1)
-        columns = [own for one, own in value.terms if one not in dict(least.terms)]
-        if row < 0 or min(columns, default=-1) < 0 or row < 2 * max(columns) or size < 2 * row:
+    def _are_columns(self, use: Use, state: State, name: str, ends: list[End]) -> bool:
+        """The same for a table of rows of which only the column is known, on some of the ways: it has to be one of the
+        row's there, at its most as well. That has to be told on each way that tells the least of it, but of a column
+        that only a loop moves on from where it starts."""
+        value, flow, size = use.value, self._flow, self._sizes[name]
+        most = flow.ends(value, use.one, state, MOST, name, is_sure=False)
+        if not all(is_in_row(value, each, size) is not False for each in (*ends, *most) if each.is_rest):
             return False
-        return most.terms == least.terms and 0 <= least.const <= most.const < row
+        parts = [each for each in ends if each.is_part]
+        if not all(each.may_be() and is_in_row(value, each, size) for each in parts):
+            return False
+        if not parts:
+            return True
+        most = flow.ends(value, use.one, state, MOST, name, is_by_way=True)
+        least_told, most_told, least_open, most_open = (
+            {(each.way, each.value.terms) for each in some if each.is_part == is_part}
+            for is_part in (True, False) for some in (ends, most)
+        )  # fmt: skip
+        return least_told <= most_told and most_open <= least_open
 
     # --- the end of an array ---------------------------------------------------------------------
 
@@ -328,7 +337,6 @@ class Reach:
                 if is_washed and self._is_of(value, walk, made):
                     return False
                 continue
-            state = self._flow.told_bits(state)
             top = self._flow.top(value, use.one, state, name, starts) if use.width is not None else None
             # A walk over a field that nobody reads any more is still at its end.
             if top is None or top + use.width > (size if use.width else max(size, walk.site.addend)):
