@@ -137,7 +137,7 @@ D:\DecompilePipeline\
 │   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
-│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py` and `projects/msvc_plants.py`
+│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1_mac_null_plants.py` and `projects/msvc_plants.py`
 │   ├── audit_checks.py          # The checks of the audit
 │   ├── audit_fixture.py         # One small, sound workspace for those plants and the tests
 │   ├── audit_plants.py          # Tampered workspaces to reject
@@ -259,6 +259,8 @@ D:\DecompilePipeline\
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
 │   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage
 │   ├── bw1_comments.py          # The comments that it writes itself, by their whole form
+│   ├── bw1_mac_null.py          # Fail-closed BW1 Mac `null`-vs-`inlined` gate (inline/unguarded `null` and dead `inlined` checks)
+│   ├── bw1_mac_null_plants.py   # Planted faults and positive controls for `bw1_mac_null.py`, wired into `dp.py audit --plant`
 │   ├── bw1_relink.py            # Its five Windows builds linked again in a temp folder, against 25 SHA-1s
 │   ├── bw1_judges.py            # Ground A before the real Mode A and Mode B judges
 │   ├── ninja_graph.py           # The build edges of a `build.ninja`
@@ -338,6 +340,7 @@ D:\DecompilePipeline\
     ├── conftest.py
     ├── test_apple_xbox_formats.py
     ├── test_broker_and_starter.py
+    ├── test_bw1_mac_null.py
     ├── test_cleanroom_plants.py
     ├── test_compilers_and_polish.py
     ├── test_debug_and_rtc.py

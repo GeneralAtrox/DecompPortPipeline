@@ -97,7 +97,7 @@ def wave_hooks(base: str, paths: Sequence[str]) -> tuple[LinterHook, ...]:
         LinterHook("minmax-scan", ("tools/minmax-scan.py", "--verify")),
         LinterHook("mac-crosscheck", (
             ".work/tools/mac-crosscheck.py", "--repo", ".", "--base", base,
-        )),
+        ), required=True),
         LinterHook("clang-format", ("clang-format.exe", "--dry-run", "--Werror", *paths)),
     )  # fmt: skip
 

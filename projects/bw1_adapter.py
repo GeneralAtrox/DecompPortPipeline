@@ -25,6 +25,7 @@ from projects.base import (
 )
 from projects.bw1_comments import COMMENTS
 from projects.bw1_gates import Relink, expected_hashes, game_binaries, link_gate, wave_hooks
+from projects.bw1_mac_null import check_wave_mac_annotations, lint_bw1_mac_null
 from projects.bw1_layout import (
     MAC_BUILDS,
     PRIMARY,
@@ -59,7 +60,12 @@ _STYLE = StyleCard((
     "No `extern`: include the header that declares it.",
     "No // comments but the header's address comments. No casts of `this`, no invented files.",
 ))  # fmt: skip
-_LINT = LintPolicy(strict_no_quirk_comments=True, comments=COMMENTS)
+_LINT = LintPolicy(
+    strict_no_quirk_comments=True,
+    comments=COMMENTS,
+    extra_checks=(lint_bw1_mac_null,),
+    wave_checks=(check_wave_mac_annotations,),
+)
 _RTTI_NAME = re.compile(rb"\.\?A[VU](\w+)@@\x00")
 _HEADER_FOLDER = "src/Black"
 

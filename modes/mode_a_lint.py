@@ -7,8 +7,10 @@ must pass: a rule that only sometimes means a fault gives a note for review, not
 """
 from __future__ import annotations
 
+import difflib
 import re
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Iterable, Iterator, Mapping
@@ -41,6 +43,10 @@ _SPLIT_UNIT = re.compile(r"^([^\s:][^:\n]*\.(?:c|cc|cpp|cxx)):", re.MULTILINE)
 _CONFIGURED = re.compile(r"[\"']([\w./+ -]+\.(?:c|cc|cpp|cxx))[\"']")
 
 
+ExtraCheck = Callable[[str, str], Iterable[Finding]]
+WaveCheck = Callable[[Mapping[str, str], Mapping[str, set[int]]], Mapping[str, Iterable[Finding]]]
+
+
 @dataclass(frozen=True)
 class LintPolicy:
     """`allow_asm_opcodes` are instructions seen in the target's own slice. `allow_tuning` is for a
@@ -54,6 +60,8 @@ class LintPolicy:
     allow_tuning: bool = False
     members: Mapping[str, str] = field(default_factory=dict)
     comments: tuple[str, ...] = ()
+    extra_checks: tuple[ExtraCheck, ...] = ()
+    wave_checks: tuple[WaveCheck, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -148,6 +156,8 @@ def lint_source(
             found += jumps(view, function)
     if policy.strict_no_quirk_comments:
         found += _comment_findings(whole, policy.comments)
+    for extra in policy.extra_checks:
+        found += extra(text, path)
     order = dict.fromkeys(sorted(found, key=lambda one: (one.line, one.rule, one.text)))
     return LintReport(tuple(order))
 
@@ -214,6 +224,18 @@ def _only_added(
     return tuple(result)
 
 
+def _added_lines(old: str, text: str) -> set[int]:
+    new_lines = text.replace("\r\n", "\n").split("\n")
+    if not old:
+        return set(range(1, len(new_lines) + 1))
+    old_lines = old.replace("\r\n", "\n").split("\n")
+    added: set[int] = set()
+    for tag, _, _, j1, j2 in difflib.SequenceMatcher(None, old_lines, new_lines).get_opcodes():
+        if tag in ("insert", "replace"):
+            added.update(range(j1 + 1, j2 + 1))
+    return added
+
+
 def lint_change(
     files: Mapping[str, str], manifest: UnitManifest, policy: LintPolicy = LintPolicy(),
     before: Mapping[str, str] | None = None,
@@ -233,4 +255,15 @@ def lint_change(
         elif why := manifest.refusal(path):
             found = (Finding("invented-file", 1, f"{path}: {why}"), *found)
         reports[path] = LintReport(found)
+    if policy.wave_checks:
+        sources = {p: t for p, t in files.items() if PurePosixPath(p.replace("\\", "/")).suffix.lower() in SOURCES}
+        added = {p: _added_lines((before or {}).get(p, ""), t) for p, t in sources.items()}
+        for wave_check in policy.wave_checks:
+            for path, extra_found in wave_check(sources, added).items():
+                if path not in reports or not extra_found:
+                    continue
+                existing = reports[path].findings
+                seen = {(one.rule, one.line, one.text) for one in existing}
+                merged = (*existing, *(one for one in extra_found if (one.rule, one.line, one.text) not in seen))
+                reports[path] = LintReport(tuple(sorted(merged, key=lambda one: (one.line, one.rule, one.text))))
     return reports

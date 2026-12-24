@@ -1,0 +1,160 @@
+"""Planted faults and positive controls for the BW1 Mac `null`-vs-`inlined` gate.
+
+Every fault must be rejected by the exact rule it violates (`inline_marked_null`,
+`inlined_without_use`, or `unjustified_null`), and every positive control must pass cleanly.
+"""
+from __future__ import annotations
+
+from modes.mode_a_lint import UnitManifest, lint_change
+from projects.bw1_adapter import Bw1Adapter
+from projects.bw1_mac_null import check_wave_mac_annotations, lint_bw1_mac_null
+from symbols.plant_report import PlantReport, judge_plants
+
+_HDR = "src/Black/Point.h"
+_CPP = "src/Black/Point.cpp"
+_MANIFEST = UnitManifest(frozenset({"black/point.h", "black/point.cpp"}))
+
+
+def _single_rules(text: str, path: str = _HDR) -> frozenset[str]:
+    return frozenset(f.rule for f in lint_bw1_mac_null(text, path))
+
+
+def _wave_rules(files: dict[str, str], added: dict[str, set[int]] | None = None) -> frozenset[str]:
+    found = check_wave_mac_annotations(files, added)
+    return frozenset(f.rule for fs in found.values() for f in fs)
+
+
+def _lint_wave_bans(files: dict[str, str], before: dict[str, str] | None = None) -> frozenset[str]:
+    policy = Bw1Adapter().lint_policy()
+    reports = lint_change(files, _MANIFEST, policy, before)
+    return frozenset(b.rule for r in reports.values() for b in r.bans)
+
+
+def run_bw1_mac_null_plants() -> PlantReport:
+    """At least 10 planted faults across Rules 1, 2, and 3, plus valid positive controls."""
+    # --- Planted faults (accepted == True means the fault SURVIVED, which fails the gate) ---
+    faults: dict[str, bool] = {
+        "inline getter marked BW1M119 null": "inline_marked_null" not in _single_rules(
+            "// BW1W120 00401000 BW1M119 null\ninline float X() { return x; }\n", _CPP
+        ),
+        "BW1W120 inlined paired with BW1M119 null": "inline_marked_null" not in _single_rules(
+            "// BW1W120 inlined BW1M119 null\nfloat GetX();\n", _HDR
+        ),
+        "BW1WCI inlined paired with BW1MCI119 null under VERSION_BW1WCI": "inline_marked_null" not in _single_rules(
+            "#ifdef VERSION_BW1WCI\n// BW1WCI inlined BW1MCI119 null\nstatic inline void Record() {}\n#endif\n", _CPP
+        ),
+        "in-class header method body marked null": "inline_marked_null" not in _single_rules(
+            "class Point {\npublic:\n    float x;\n    // BW1W120 00401000 BW1M119 null\n    float X() { return x; }\n};\n",
+            _HDR,
+        ),
+        "in-class virtual method body marked null": "inline_marked_null" not in _single_rules(
+            "class Cam {\npublic:\n    // BW1W120 0044a370 BW1M119 null\n    virtual ~Cam() {}\n};\n",
+            _HDR,
+        ),
+        "__forceinline helper marked null": "inline_marked_null" not in _single_rules(
+            "// BW1W120 00401000 BW1M119 null\n__forceinline int Clamp(int v) { return v; }\n", _HDR
+        ),
+        "unguarded non-Win32 function marked null": "unjustified_null" not in _single_rules(
+            "// BW1W120 004046b0 BW1M119 null\nuint32_t GetMaxVillagers();\n", _HDR
+        ),
+        "unguarded global data marked null": "unjustified_null" not in _single_rules(
+            "// BW1W120 00c59968 BW1M119 null\nextern int g_Flag;\n", _HDR
+        ),
+        "ifdef _WIN32 closed before null annotation": "unjustified_null" not in _single_rules(
+            "#ifdef _WIN32\nvoid WinOnly();\n#endif\n// BW1W120 004046b0 BW1M119 null\nvoid CrossPlatform();\n",
+            _HDR,
+        ),
+        "else branch of ifdef _WIN32 is not Windows-only": "unjustified_null" not in _single_rules(
+            "#ifdef _WIN32\nvoid WinImpl();\n#else\n// BW1W120 004046b0 BW1M119 null\nvoid OtherImpl();\n#endif\n",
+            _HDR,
+        ),
+        "_WIN32 OR __APPLE__ guard still compiles on Mac": "unjustified_null" not in _single_rules(
+            "#if defined(_WIN32) || defined(__APPLE__)\n// BW1W120 004046b0 BW1M119 null\nvoid Both();\n#endif\n",
+            _HDR,
+        ),
+        "non-Win32 path Windmill.h does not excuse null": "unjustified_null" not in _single_rules(
+            "// BW1W120 004046b0 BW1M119 null\nvoid Spin();\n", "src/Black/Windmill.h"
+        ),
+        "purecall comment on inline body still refused as inline_marked_null": "inline_marked_null" not in _single_rules(
+            "class A {\n    // BW1W120 purecall BW1M119 null\n    virtual void F() {}\n};\n", _HDR
+        ),
+        "dead uncalled BW1M119 inlined helper in wave": "inlined_without_use" not in _wave_rules(
+            {
+                _HDR: "class Point {\npublic:\n    float x;\n    // BW1W120 inlined BW1M119 inlined\n    inline float X() { return x; }\n};\n",
+                _CPP: "float Zero() { return 0.0f; }\n",
+            }
+        ),
+        "BW1M119 inlined mentioned only in a comment is still dead": "inlined_without_use" not in _wave_rules(
+            {
+                _HDR: "class Point {\npublic:\n    // BW1W120 00401000 BW1M119 inlined\n    void Helper();\n};\n",
+                _CPP: "void Point::Helper() {}\nvoid Use() { /* Helper() */ }\n",
+            }
+        ),
+        "dead BW1M119 inlined refused through Mode A lint_change": "inlined_without_use" not in _lint_wave_bans(
+            {
+                _HDR: "class Point {\npublic:\n    float x;\n    // BW1W120 inlined BW1M119 inlined\n    float X() { return x; }\n};\n",
+                _CPP: "float Use(Point* p) { return p->x; }\n",
+            }
+        ),
+    }
+
+    # --- Valid positive controls (accepted == True means the control PASSED) ---
+    old_hdr = "class Point {\npublic:\n    // BW1W120 00401000 BW1M119 null\n    void Legacy();\n};\n"
+    new_hdr = old_hdr.replace("};", "    // BW1W120 00402000 BW1M119 01031900\n    void Fresh();\n};")
+    controls: dict[str, bool] = {
+        "standalone Mac hex address": not _single_rules(
+            "// BW1W120 0083a140 BW1M119 0111ca90 (LHCombined Release)\nvoid Draw();\n", _HDR
+        ),
+        "used inline helper marked BW1M119 inlined": not _wave_rules(
+            {
+                _HDR: "class Point {\npublic:\n    float x;\n    // BW1W120 inlined BW1M119 inlined\n    inline float X() { return x; }\n};\n",
+                _CPP: "float ReadX(Point* p) { return p->X(); }\n",
+            }
+        ),
+        "used out-of-line BW1M119 inlined method": not _wave_rules(
+            {
+                _HDR: "class Point {\npublic:\n    // BW1W120 00401000 BW1M119 inlined\n    void SetZero();\n};\n",
+                _CPP: "void Point::SetZero() {}\nvoid Reset(Point* p) { p->SetZero(); }\n",
+            }
+        ),
+        "null under ifdef _WIN32": not _single_rules(
+            "#ifdef _WIN32\n// BW1W120 00401000 BW1M119 null\ninline int WinTick() { return 1; }\n#endif\n", _HDR
+        ),
+        "null under ifdef VERSION_BW1W130": not _single_rules(
+            "#ifdef VERSION_BW1W130\n// BW1W120 null BW1M119 null\nstatic int GloveCue;\n#endif\n", _HDR
+        ),
+        "null under BUILD_VERSION >= 3": not _single_rules(
+            "#if BUILD_VERSION >= 3\n// BW1W130 00401000 BW1M119 null\nvoid Patch130Only();\n#endif\n", _HDR
+        ),
+        "null under !defined(__APPLE__)": not _single_rules(
+            "#if !defined(__APPLE__)\n// BW1W120 00401000 BW1M119 null\nvoid NonApple();\n#endif\n", _HDR
+        ),
+        "null under else branch of ifdef __APPLE__": not _single_rules(
+            "#ifdef __APPLE__\nvoid MacImpl();\n#else\n// BW1W120 00401000 BW1M119 null\nvoid WinImpl();\n#endif\n",
+            _HDR,
+        ),
+        "null under VERSION_BW1W120 || VERSION_BW1W130": not _single_rules(
+            "#if defined(VERSION_BW1W120) || defined(VERSION_BW1W130)\n"
+            "// BW1W120 00404960 BW1M119 null\nvoid CheckForCompleteNewTown();\n#endif\n",
+            _HDR,
+        ),
+        "null in Windows-only path Win32/DirectX/D3D/LHDLL": all(
+            not _single_rules("// BW1W120 00401000 BW1M119 null\ninline void Init() {}\n", p)
+            for p in (
+                "src/Win32/Main.cpp",
+                "src/DirectX/Audio.h",
+                "src/Black/D3DDevice.cpp",
+                "src/Lionhead/LHDLL/ver1.0/LHDLL.h",
+            )
+        ),
+        "purecall virtual with BW1M119 purecall": not _single_rules(
+            "class Base {\n    // BW1W120 purecall BW1M119 purecall\n    virtual void Process() = 0;\n};\n", _HDR
+        ),
+        "purecall virtual with BW1W120 purecall BW1M119 null": not _single_rules(
+            "class Base {\n    // BW1W120 purecall BW1M119 null\n    virtual void Process() = 0;\n};\n", _HDR
+        ),
+        "untouched pre-existing null in wave diff is not a ban": not _lint_wave_bans(
+            {_HDR: new_hdr}, before={_HDR: old_hdr}
+        ),
+    }
+    return judge_plants(faults, controls)

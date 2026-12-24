@@ -1,0 +1,130 @@
+"""Unit and planted-fault tests for the BW1 Mac `null`-vs-`inlined` enforcement gate."""
+from __future__ import annotations
+
+import pytest
+
+from modes.mode_a_lint import UnitManifest, lint_change, lint_source
+from projects.base import get_adapter
+from projects.bw1_gates import wave_hooks
+from projects.bw1_layout import BW1_ROOT
+from projects.bw1_mac_null import (
+    check_wave_mac_annotations,
+    is_windows_only_path,
+    lint_bw1_mac_null,
+)
+from projects.bw1_mac_null_plants import run_bw1_mac_null_plants
+
+
+@pytest.mark.plant
+def test_bw1_mac_null_plant_suite():
+    report = run_bw1_mac_null_plants()
+    assert report.planted >= 10
+    assert report.survived == (), f"faults survived: {report.survived}"
+    assert report.refused_controls == (), f"controls refused: {report.refused_controls}"
+    assert report.passed
+
+
+def test_mac_crosscheck_hook_is_required():
+    hooks = {hook.name: hook for hook in wave_hooks("deadbeef", ("src/Black/Abode.cpp",))}
+    assert "mac-crosscheck" in hooks
+    assert hooks["mac-crosscheck"].required is True
+
+
+@pytest.mark.parametrize("path, expected", [
+    ("src/Win32/Main.cpp", True),
+    ("src/Black/Win32Window.h", True),
+    ("src/DirectX/Audio.cpp", True),
+    ("src/Black/D3DDevice.h", True),
+    ("src/Black/d3d9_wrap.cpp", True),
+    ("src/Lionhead/LHDLL/ver1.0/LHDLL.cpp", True),
+    ("src/Lionhead/LHLib/ver5.0/LHWin.h", True),
+    ("src/Black/Windmill.h", False),
+    ("src/Black/WinCondition.h", False),
+    ("src/jpeg/jdinput.c", False),
+    ("src/Black/Abode.h", False),
+])
+def test_windows_only_path_classification(path, expected):
+    assert is_windows_only_path(path) is expected
+
+
+def test_bw1_adapter_lint_source_enforces_mac_null_rules():
+    policy = get_adapter("bw1_adapter").lint_policy()
+    bad = "// BW1W120 00401000 BW1M119 null\ninline float X() { return x; }\n"
+    report = lint_source(bad, "src/Black/Point.h", policy)
+    assert not report.passed
+    assert any(b.rule == "inline_marked_null" for b in report.bans)
+
+    good = "#ifdef VERSION_BW1W130\n// BW1W120 null BW1M119 null\nstatic int GloveCue;\n#endif\n"
+    assert lint_source(good, "src/Black/Point.h", policy).passed
+
+
+def test_bw1_adapter_lint_change_enforces_rule2_and_diff_scoping():
+    policy = get_adapter("bw1_adapter").lint_policy()
+    manifest = UnitManifest(frozenset({"black/point.h", "black/point.cpp"}))
+    hdr_dead = (
+        "class Point {\npublic:\n    float x;\n"
+        "    // BW1W120 inlined BW1M119 inlined\n    float X() { return x; }\n};\n"
+    )
+    cpp_unused = "float Zero() { return 0.0f; }\n"
+    cpp_used = "float Read(Point* p) { return p->X(); }\n"
+
+    bad_reports = lint_change({"src/Black/Point.h": hdr_dead, "src/Black/Point.cpp": cpp_unused}, manifest, policy)
+    assert any(b.rule == "inlined_without_use" for b in bad_reports["src/Black/Point.h"].bans)
+
+    ok_reports = lint_change({"src/Black/Point.h": hdr_dead, "src/Black/Point.cpp": cpp_used}, manifest, policy)
+    assert ok_reports["src/Black/Point.h"].passed and ok_reports["src/Black/Point.cpp"].passed
+
+    # Pre-existing untouched dead inlined annotation in `before` is not charged to a new edit elsewhere.
+    hdr_edited = hdr_dead + "// BW1W120 00402000 BW1M119 01031900\nvoid Other();\n"
+    diff_reports = lint_change(
+        {"src/Black/Point.h": hdr_edited}, manifest, policy, before={"src/Black/Point.h": hdr_dead}
+    )
+    assert diff_reports["src/Black/Point.h"].passed
+
+
+def test_preprocessor_guard_semantics():
+    # #if 0 must NOT bypass (fail-closed)
+    assert [f.rule for f in lint_bw1_mac_null("#if 0\n// BW1W120 00401000 BW1M119 null\nvoid F();\n#endif\n", "src/Black/A.h")] == ["unjustified_null"]
+    # VERSION_BW1WCI justifies BW1M119 null (base Mac 1.19), NOT BW1MCI119 null (Creature Isle Mac)
+    ci_base = "#ifdef VERSION_BW1WCI\n// BW1WCI 00401000 BW1M119 null\nvoid CiOnly();\n#endif\n"
+    ci_mac = "#ifdef VERSION_BW1WCI\n// BW1WCI 00401000 BW1MCI119 null\nvoid CiBoth();\n#endif\n"
+    assert lint_bw1_mac_null(ci_base, "src/Black/A.h") == ()
+    assert [f.rule for f in lint_bw1_mac_null(ci_mac, "src/Black/A.h")] == ["unjustified_null"]
+    # String literal containing comment-like text must be ignored
+    lit = 'const char* s = "// BW1W120 inlined BW1M119 null";\n'
+    assert lint_bw1_mac_null(lit, "src/Black/A.cpp") == ()
+
+
+def test_rule2_handles_out_of_line_definition_and_function_pointer_reference():
+    hdr = "class A {\npublic:\n    // BW1W120 00401000 BW1M119 inlined\n    static int Cmp(int a, int b);\n};\n"
+    cpp_dead = "int A::Cmp(int a, int b) { return a - b; }\n"
+    cpp_ref = cpp_dead + "void Run() { Register(A::Cmp); }\n"
+    dead = check_wave_mac_annotations({"src/Black/A.h": hdr, "src/Black/A.cpp": cpp_dead})
+    assert [f.rule for f in dead["src/Black/A.h"]] == ["inlined_without_use"]
+    used = check_wave_mac_annotations({"src/Black/A.h": hdr, "src/Black/A.cpp": cpp_ref})
+    assert used["src/Black/A.h"] == () and used["src/Black/A.cpp"] == ()
+
+
+@pytest.mark.parametrize("rel", [
+    "src/Black/Living.h",
+    "src/Black/BaseInfo.h",
+    "src/Black/InterfaceImmersion.cpp",
+    "src/Lionhead/LH3DLib/development/LH3DAnimation.cpp",
+    "src/Lionhead/LHDLL/ver1.0/LHDLL.h",
+    "src/Lionhead/LHLib/ver5.0/LHWin.h",
+])
+def test_real_bw1_legitimate_files_pass_mac_null_gate(rel):
+    path = BW1_ROOT / rel
+    if not path.is_file():
+        pytest.skip(f"{path} is not on this machine")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    assert lint_bw1_mac_null(text, rel) == ()
+
+
+def test_real_bw1_version_130_guards_pass():
+    path = BW1_ROOT / "src/Black/ControlHand.h"
+    if not path.is_file():
+        pytest.skip(f"{path} is not on this machine")
+    findings = lint_bw1_mac_null(path.read_text(encoding="utf-8", errors="replace"), "src/Black/ControlHand.h")
+    # Line 91 is inside #ifdef VERSION_BW1W130 and must NOT be flagged.
+    assert all(f.line != 91 for f in findings)
