@@ -248,10 +248,11 @@ class Flow(Places):
         if top is None and not state.pushes and "ecx" in state.fresh:
             top = state.regs.get("ecx")
         if state.sp is not None:
-            for at in range(state.sp, state.sp + min(pops or cleaned or 0, _MAX_ARGUMENTS), 4):
+            size = pops or self._size_on_stack(target, cleaned)
+            for at in range(state.sp, state.sp + min(max(size, cleaned or 0), _MAX_ARGUMENTS), 4):
                 value = state.stack.get(at)
                 self._note_entry(value)
-                if target:
+                if target and at < state.sp + size:
                     out.passed.add((target, at - state.sp + 4, value))
             state.sp += pops
             state.pushes = [at for at in state.pushes if at >= state.sp]
@@ -268,6 +269,12 @@ class Flow(Places):
         state.fresh.clear()
         state.eax, state.fp_call = ("call", target), target
         state.fp = max(state.fp + self.fp_change.get(target, 0), 0)
+
+    def _size_on_stack(self, target: int, cleaned: int | None) -> int:
+        """Bytes of arguments for a callee that leaves them there. One `add esp` behind the last of
+        several calls cleans up for all of them: nothing follows the first ones, too much the last."""
+        known = self.argument_bytes.get(target, 0)
+        return min(known, cleaned) if known and cleaned else known or cleaned or 0
 
     def _frame_helper(self, kind: str) -> None:
         state = self.state
@@ -309,7 +316,9 @@ class Flow(Places):
     def _return(self) -> None:
         state, out = self.state, self.out
         out.fp_change = state.fp - self._fp_base
-        out.returns_this |= state.regs.get("eax") == ("P", "T", 0)
+        # Not optimised, `eax` often still has the address that the last store went to.
+        is_result = not self.is_unoptimised or state.eax == ("w", 4)
+        out.returns_this |= is_result and state.regs.get("eax") == ("P", "T", 0)
         if state.fp > self._fp_base:
             out.returns.add("fp")
         elif state.eax[0] == "call":

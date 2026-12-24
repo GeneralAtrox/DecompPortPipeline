@@ -19,6 +19,7 @@ from symbols.cold_facts import (
 from symbols.cold_floats import spread_floats
 from symbols.cold_flow import Flow
 from symbols.cold_layout import extent, resolve_fields
+from symbols.cold_lineage import Lineage
 from symbols.cold_model import ColdClass, ColdProgram, Draft, classes_by
 from symbols.cold_sigs import (
     is_unoptimised, live_registers, recover_signatures, resolve_pops,
@@ -30,18 +31,17 @@ _FIELD_ROUNDS = 3
 _MAX_METHODS = 20_000  # of one class, with all that they pass the object on to
 
 
-class _Recovery:
+class _Recovery(Lineage):
     def __init__(self, image: BinaryImage) -> None:
+        super().__init__()
         self.cold = ColdImage(image)
         self.functions, self.memory = self.cold.functions, self.cold.memory
         self._data = [(s.va, s.va + s.size, s.readonly) for s in image.sections if not s.executable]
         self.summaries = self._summarise()
         self.live = live_registers(self.summaries)["ecx"]
-        self.drafts: dict[str, Draft] = {}
-        self.table_of: dict[int, tuple[str, int]] = {}  # vtable: class, offset in it
-        self.makers: dict[int, str] = {}  # constructor: class
         self.site_class: dict[int, str] = {}  # what the call there allocates
         self.allocated = 0
+        self.in_register: set[str] = set()  # classes whose virtual functions get the object in `ecx`
 
     # --- functions ----------------------------------------------------------------------------
 
@@ -55,8 +55,8 @@ class _Recovery:
         return first is not None and first in self.functions
 
     def _summarise(self) -> dict[int, Summary]:
-        pops, special = resolve_pops(self.functions), {}
-        flow = Flow(pops, self._is_table, self._is_data, special)
+        self.pops, special = resolve_pops(self.functions), {}
+        flow = Flow(self.pops, self._is_table, self._is_data, special)
         flow.helpers = frame_helpers(self.functions)
         for va, code in self.functions.items():
             if takes_x87_arguments(code):
@@ -81,6 +81,8 @@ class _Recovery:
             if slots := self._functions_in(table.slots):
                 self.drafts[table.class_name].tables.append(replace(table, slots=slots))
                 self.table_of[table.va] = (table.class_name, table.offset)
+        for draft in self.drafts.values():  # the class's own first, wherever the linker put it
+            draft.tables.sort(key=lambda table: (table.offset, table.va))
         stores: dict[int, bool] = {}  # table: whether an object is seen to get it at its start
         for summary in self.summaries.values():
             for what, root, offset, value in summary.events:
@@ -109,111 +111,6 @@ class _Recovery:
         stray = (at for at, slot in enumerate(slots) if slot not in self.functions)
         return slots[: next(stray, len(slots))]
 
-    # --- constructors and inheritance ---------------------------------------------------------
-
-    def _ancestors(self, name: str) -> dict[tuple[str, int], None]:
-        """Every base with its offset, the class itself first."""
-        found = {(name, 0): None}
-        for base, offset in found_list(found, self.drafts):
-            found.setdefault((base, offset))
-        return found
-
-    def find_makers(self) -> None:
-        """Constructors store their own class's table last, destructors first."""
-        stored: dict[int, list[str]] = {}
-        for va, summary in self.summaries.items():
-            names = [self.table_of[value][0] for what, root, offset, value in summary.events
-                     if what == "store" and root == "T" and offset == 0
-                     and self.table_of.get(value, ("", 1))[1] == 0]  # fmt: skip
-            if names:
-                stored[va] = names
-        callers = self._destroyed_by(stored)
-        for va, names in stored.items():
-            users = callers.get(va, {})
-            is_destructor = bool(users)
-            own = names[0] if is_destructor else names[-1]
-            for name in names:  # RTTI knows better
-                if {base for base, _ in self._ancestors(name)} >= set(names):
-                    own = name
-            if is_destructor and names[0] not in users:
-                # Of a class derived from that one: the store of its own table was dropped, as this
-                # one follows at once. What it does to the object says nothing of the base.
-                owners = [name for name, is_base in users.items() if not is_base]
-                for name in owners:
-                    self._chain([name, *names])
-                for name, is_base in users.items():
-                    if is_base and len(owners) == 1:
-                        self._chain([name, *owners])
-                continue
-            self.drafts[own].seeds.add((va, 0))
-            if not is_destructor:
-                self.makers[va] = own
-            chain = names if is_destructor else names[::-1]
-            self._chain(chain[chain.index(own) :])
-        self._bases_from_calls(stored)
-
-    def _destroyed_by(self, stored: Mapping[int, list[str]]) -> dict[int, dict[str, bool]]:
-        """What the virtual functions of each class call for the object itself, and the destructors
-        among that in turn: its own destructor, or (True) that of a base."""
-        found: dict[int, dict[str, bool]] = defaultdict(dict)
-        for name, draft in self.drafts.items():
-            slots = draft.tables[0].slots if draft.tables else ()
-            work = [(slot, False) for slot in slots]
-            for slot in slots:
-                found[slot][name] = False
-            while work:
-                va, is_inside = work.pop()
-                has_stored = is_inside  # then only a base's table can follow
-                for what, root, offset, value in self.summaries[va].events:
-                    if root != "T" or offset:
-                        continue
-                    has_stored |= what == "store"
-                    if what != "call" or value not in stored or self._makes(value, name, stored):
-                        continue
-                    if found[value].get(name, 2) > has_stored:
-                        found[value][name] = has_stored
-                        work.append((value, True))
-        return found
-
-    def _makes(self, va: int, name: str, stored: Mapping[int, list[str]]) -> bool:
-        """Whether a function stores the class's table behind what a base does: a constructor, which a
-        virtual function can call as well. A destructor stores it first, or not at all."""
-        for what, root, offset, value in self.summaries[va].events:
-            if root == "T" and offset == 0:
-                if what == "store":
-                    return name in stored[va] and stored[va][0] != name
-                if value in stored:
-                    return name in stored[va]
-        return False
-
-    def _chain(self, names: list[str]) -> None:
-        """Each class in turn derives from the next one, unless RTTI has said so already."""
-        for name, base in zip(names, names[1:]):
-            if name != base and not self.drafts[name].has_rtti:
-                self.drafts[name].bases.setdefault((base, 0))
-
-    def _bases_from_calls(self, stored: Mapping[int, list[str]]) -> None:
-        """A constructor that calls another one for the same address has its class as a base."""
-        direct: dict[str, set[str]] = defaultdict(set)
-        for va, names in stored.items():
-            own = self.makers.get(va)
-            if own is None or self.drafts[own].has_rtti:
-                continue
-            for what, root, offset, value in self.summaries[va].events:
-                base = self.makers.get(value) if what == "call" and root == "T" else None
-                if what == "store" and root == "T" and offset == 0:
-                    break  # what follows its own table are members
-                if base and base != own and offset == 0:
-                    direct[own].add(base)
-        for own, bases in direct.items():
-            if not any((own, 0) in self._ancestors(base) for base in bases):
-                self.drafts[own].bases.update({(base, 0): None for base in bases})
-        for draft in self.drafts.values():  # keep the nearest of several at one offset
-            if not draft.has_rtti and len(draft.bases) > 1:
-                further = {(n, at) for base, by in draft.bases for n, at in self._ancestors(base)
-                           if n != base}  # fmt: skip
-                draft.bases = {pair: None for pair in draft.bases if pair not in further}
-
     # --- objects ------------------------------------------------------------------------------
 
     def find_objects(self) -> None:
@@ -229,6 +126,8 @@ class _Recovery:
                 if name:
                     made[root] = name
             for root, name in made.items():
+                if ("call", root, 0, 0) in summary.events:  # through its vtable
+                    self.in_register.add(name)
                 if root[0] == "K":
                     cells[root].add(name)
                     continue
@@ -258,7 +157,10 @@ class _Recovery:
         for (its_root, offset, kind), count in summary.accesses.items():
             if its_root == root:
                 draft.evidence[offset + shift, kind] += count
-        draft.pointers |= {at + shift for its_root, at in summary.pointers if its_root == root}
+        pointers = {at + shift for its_root, at in summary.pointers if its_root == root}
+        draft.pointers |= pointers
+        if not shift:  # for a part of the object the offsets are less certain
+            draft.addressed |= pointers
         draft.pointers |= {
             at + shift for its_root, at, target in summary.receivers
             if its_root == root and target in self.live
@@ -319,17 +221,6 @@ class _Recovery:
         return grown
 
 
-def found_list(found: dict[tuple[str, int], None], drafts: Mapping[str, Draft]):
-    """Bases of everything in `found`, which may grow while this runs."""
-    work = list(found)
-    while work:
-        name, at = work.pop()
-        for base, offset in drafts[name].bases if name in drafts else ():
-            if (base, at + offset) not in found and len(found) < 256:
-                work.append((base, at + offset))
-                yield base, at + offset
-
-
 def _best_size(draft: Draft) -> int | None:
     """The size that most `new`s agree on, if the vtables fit into it."""
     least = max((table.offset + 4 for table in draft.tables), default=0)
@@ -339,7 +230,9 @@ def _best_size(draft: Draft) -> int | None:
 
 def _layout(draft: Draft, limit: int | None) -> ColdClass:
     vptrs = {at for at in draft.vptrs if at >= 0 and (limit is None or at < limit)}
-    fields = resolve_fields(draft.evidence, draft.pointers, draft.indexed, vptrs, limit)
+    fields = resolve_fields(
+        draft.evidence, draft.pointers, draft.indexed, vptrs, limit, draft.addressed
+    )
     return ColdClass(
         draft.name, tuple(sorted(draft.tables, key=lambda t: (t.offset, t.va))),
         tuple(draft.bases), fields, limit or extent(fields, vptrs),
@@ -374,9 +267,13 @@ def recover_cold_program(image: BinaryImage) -> ColdProgram:
             if base in drafts and offset >= 0:
                 drafts[name].absorb(drafts[base], offset)
     classes = [_layout(draft, sizes[name]) for name, draft in drafts.items()]
-    tables = {table.slots for one in classes for table in one.tables}
+    rooms: dict[tuple[int, ...], int] = {}  # vtable: size of the object that starts with it
+    for one in classes:
+        for table in one.tables:
+            room = 0 if one.name in recovery.in_register else one.size - table.offset
+            rooms[table.slots] = min(room, rooms.get(table.slots, room))
     methods = {va for one in classes for va in one.methods}
-    signatures = recover_signatures(recovery.functions, recovery.summaries, tables, methods)
+    signatures = recover_signatures(recovery.functions, recovery.summaries, rooms, methods)
     classes = [replace(one, size=max(one.size, _of_bases(one, classes_by(classes)))) if (
         one.size_source == "access") else one for one in classes]  # fmt: skip
     return ColdProgram(

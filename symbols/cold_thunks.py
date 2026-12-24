@@ -34,7 +34,8 @@ def link_thunks(image: BinaryImage) -> dict[int, int]:
         own = range(section.va + first, section.va + at)
         if len(table) >= _MIN_JUMPS and not any(target in own for target in table.values()):
             found |= table
-    return {va: _end_of(va, found) for va in found}
+    ends = {va: _end_of(va, found) for va in found}
+    return {va: end for va, end in ends.items() if end not in found}  # others go round in a circle
 
 
 def _end_of(va: int, thunks: Mapping[int, int]) -> int:

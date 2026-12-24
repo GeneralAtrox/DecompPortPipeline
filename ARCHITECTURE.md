@@ -189,6 +189,7 @@ D:\DecompilePipeline\
 │   ├── library_probes.py         # How a library on another host is read: ssh (read-only script on stdin) or a mount
 │   ├── cross_game.py             # Laptop2 242-build library matcher (blind callee >=50 pairs, >=90%, MIN_OWN=50)
 │   ├── cold_types.py             # Classes of a stripped x86-32 program: vtables, inheritance, fields and sizes
+│   ├── cold_lineage.py           # Constructors, destructors and what they say of inheritance
 │   ├── cold_model.py             # What the cold synthesizer gives back, and a class while its evidence is gathered
 │   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks
 │   ├── cold_facts.py             # The facts gathered of one function, the values they are made of, and x87 code
@@ -203,7 +204,8 @@ D:\DecompilePipeline\
 │   ├── cold_eval.py              # Scores `cold_types` against it (`python -m symbols.cold_eval game.exe game.pdb`)
 │   ├── cold_fixtures.py          # Two small programs with known classes, with and without RTTI, for the plants
 │   ├── cold_shapes.py            # Two more programs: a debug build with a jump table and COM, and an optimised one
-│   ├── cold_shape_plants.py      # Wrong answers for real games that must not come back, asked of `cold_shapes`
+│   ├── cold_inline_shapes.py     # Two more: inlined constructors, shared stack clean-ups, and a class with two vtables
+│   ├── cold_shape_plants.py      # Wrong answers for real games that must not come back, asked of these programs
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

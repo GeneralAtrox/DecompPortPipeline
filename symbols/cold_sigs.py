@@ -18,7 +18,8 @@ _FASTCALL_SHARE = 0.03  # of a program's functions, from which on /Gr was likely
 _MIN_SITES_SHARE = 0.5
 _SPILL_SHARE = 0.5  # of framed functions that get something in `ecx`; optimised programs have under 0.2
 _FRAME = (("push", ("ebp",)), ("mov", ("ebp", "esp")))
-_TELLING_SLOTS = 5  # a class where no method uses the object, and all have arguments, is no accident
+_TELLING_SLOTS = 5  # of a class where every method takes arguments and none has a use for `ecx`
+_TELLING_FIELDS = 3  # that such methods use of their first argument, if that is the object
 _IUNKNOWN = (12, 4, 4)  # what QueryInterface, AddRef and Release take off the stack
 
 
@@ -100,21 +101,29 @@ def is_unoptimised(functions: Mapping[int, ColdCode], live: Collection[int]) -> 
 
 def stack_methods(
     functions: Mapping[int, ColdCode], live: Collection[int], pops: Mapping[int, int | None],
-    tables: Collection[tuple[int, ...]],
+    tables: Mapping[tuple[int, ...], int], summaries: Mapping[int, Summary],
 ) -> set[int]:  # fmt: skip
     """Functions in vtables that get the object on the stack, as COM has it. Not to use `ecx` proves
-    little by itself, as a method need not use its object. It does in a program that is not
-    optimised, where every other method stores `ecx` first, and in a table that opens as IUnknown's
-    or has no function without arguments."""
+    nothing by itself, as a method need not use its object, and there are classes where none does. It
+    does in a program that is not optimised, where every other method stores `ecx` first, in a table
+    that opens as IUnknown's, and where the object is seen to be the first argument instead."""
     must_spill, found = is_unoptimised(functions, live), set()
-    for slots in tables:
+    for slots, room in tables.items():
         silent = [va for va in slots if pops.get(va) and va not in live]
         is_com = len(silent) >= 3 and (
             tuple(pops.get(va) for va in slots[:3]) == _IUNKNOWN and silent[:3] == list(slots[:3])
-            or len(silent) == len(slots) >= _TELLING_SLOTS
+            or len(silent) == len(slots) >= _TELLING_SLOTS and _is_first_argument(slots, room, summaries)
         )
         found.update(va for va in silent if is_com or must_spill and _opening(functions[va]))
     return found
+
+
+def _is_first_argument(slots: Collection[int], room: int, summaries: Mapping[int, Summary]) -> bool:
+    """Whether what the first argument of these methods points to is an object of their own class, of
+    `room` bytes: they use several fields of it, and all of them lie in the object. A class without
+    fields has no room for any, and there is none where a caller passes the object in `ecx`."""
+    used = {at for va in slots for argument, at in summaries[va].through if argument == 4 and at}
+    return len(used) >= _TELLING_FIELDS and min(used) > 0 and max(used) < room
 
 
 def argument_votes(sites: Collection[CallSite], least: int) -> int:
@@ -155,9 +164,11 @@ class _Results:
 
 def recover_signatures(
     functions: Mapping[int, ColdCode], summaries: Mapping[int, Summary],
-    tables: Collection[tuple[int, ...]] = (), methods: Collection[int] = (),
+    tables: Mapping[tuple[int, ...], int] | None = None, methods: Collection[int] = (),
 ) -> dict[int, ColdSignature]:  # fmt: skip
-    """`tables` are the functions of each vtable, `methods` those that get an object in `ecx` for sure."""
+    """`tables` has the functions of each vtable with the size of the object that starts with it, 0
+    where they get that in `ecx` for sure. So do `methods`."""
+    tables = tables or {}
     live, pops = live_registers(summaries), resolve_pops(functions)
     sites: dict[int, list[CallSite]] = defaultdict(list)
     for summary in summaries.values():
@@ -167,7 +178,7 @@ def recover_signatures(
     is_fastcall_program = len(both) > _FASTCALL_SHARE * max(len(functions), 1)
     addressed = _dereferenced(summaries) if is_fastcall_program else set()
     slots = {va for table in tables for va in table}
-    on_stack = stack_methods(functions, live["ecx"], pops, tables)
+    on_stack = stack_methods(functions, live["ecx"], pops, tables, summaries)
     results, found = _Results(summaries), {}
     for va, code in functions.items():
         taken, calls = pops[va] or 0, sites.get(va, [])

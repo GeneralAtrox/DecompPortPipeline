@@ -10,7 +10,7 @@ from pathlib import Path
 
 from symbols.cold_fixtures import Probe, build_probe
 
-_START = """
+START = """
 typedef unsigned char uint8_t;
 typedef unsigned int uint32_t;
 
@@ -28,7 +28,7 @@ inline void* __cdecl operator new(uint32_t, void* place) { return place; }
 void __cdecl operator delete(void* place) { if (place) ticks++; }
 """
 
-DEBUG_SOURCE = _START + """
+DEBUG_SOURCE = START + """
 class Door {
 public:
     Door();
@@ -58,7 +58,7 @@ extern "C" void __cdecl Start() {
 }
 """
 
-RELEASE_SOURCE = _START + """
+RELEASE_SOURCE = START + """
 struct IPart {
     virtual uint32_t __stdcall QueryInterface(uint32_t id, void** out) = 0;
     virtual uint32_t __stdcall AddRef() = 0;

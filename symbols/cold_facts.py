@@ -81,6 +81,7 @@ class Summary:
     float_arguments: set[int] = field(default_factory=set)  # offsets that x87 code reads
     stored_arguments: set = field(default_factory=set)  # (root, offset, argument)
     passed: set = field(default_factory=set)  # (callee, its argument, value)
+    through: set = field(default_factory=set)  # (argument, offset) of what lies where it points to
 
 
 class State:

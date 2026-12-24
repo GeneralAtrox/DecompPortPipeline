@@ -1,23 +1,28 @@
-"""Wrong answers that the cold synthesizer once gave for real games, asked of `cold_shapes` again.
+"""Wrong answers that the cold synthesizer once gave, asked of `cold_shapes` and `cold_inline_shapes`.
 
 Each fault is a claim that must not be made, next to a control that is close to it and has to hold:
 a COM method and one that merely ignores its object, a float moved as an integer and an integer that
-is passed where a float once was. The programs are only read.
+is passed where a float once was, a constructor inside a virtual function and a destructor in one.
+The programs are only read.
 """
 from __future__ import annotations
 
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
+from formats.base import BinaryImage, SectionView
 from symbols.cold_code import ColdImage
-from symbols.cold_fixtures import Probe, with_word
+from symbols.cold_emit import check_program, compile_header, emit_cold_header, identifiers
+from symbols.cold_fixtures import COMPILER, Probe, with_word
 from symbols.cold_flow import Flow
+from symbols.cold_inline_shapes import build_family, build_inline
 from symbols.cold_model import ColdClass, ColdProgram
 from symbols.cold_shapes import build_debug, build_release
-from symbols.cold_sigs import STDCALL, THISCALL, resolve_pops
+from symbols.cold_sigs import CDECL, STDCALL, THISCALL, resolve_pops
 from symbols.cold_thunks import link_thunks, without_link_thunks
-from symbols.cold_types import recover_cold_program
+from symbols.cold_types import _Recovery, recover_cold_program
 
 _ROOT = Path(__file__).resolve().parent.parent
 _TIMEOUT_S = 60.0
@@ -149,9 +154,118 @@ def _plant_release(folder: Path) -> Results:
     return faults, controls
 
 
+def _circle_of_jumps() -> tuple[BinaryImage, BinaryImage]:
+    """Two tables of jumps, the first jump of each leads to the other's; before and after."""
+    def section(index: int, va: int, targets: list[int]) -> SectionView:
+        jumps = [b"\xe9" + struct.pack("<i", to - (va + 5 * n + 5)) for n, to in enumerate(targets)]
+        data = b"".join(jumps).ljust(0x80, b"\xcc") + b"\xc3" * 0x80
+        return SectionView(index, f".code{index}", va, len(data), 0, data, executable=True)
+
+    near, far = 0x401000, 0x402000
+    image = BinaryImage("pe", "x86", "little", (
+        section(1, near, [far, *range(near + 0x80, near + 0x84)]),
+        section(2, far, [near, *range(far + 0x80, far + 0x84)]),
+    ))  # fmt: skip
+    return image, without_link_thunks(image)
+
+
+def _plant_circle() -> Results:
+    before, after = _circle_of_jumps()
+    pairs = [(one.data, other.data) for one, other in zip(before.sections, after.sections)]
+    return (
+        {"jump table: jumps that go round in a circle are taken out": any(
+            old[:5] != new[:5] for old, new in pairs)},
+        {"jump table: the others are taken out": all(
+            new[5:25] == b"\xcc" * 20 and new[0x80:] == old[0x80:] for old, new in pairs)},
+    )  # fmt: skip
+
+
+def _takes_stack_objects(folder: Path, program: ColdProgram, disk: ColdClass) -> bool:
+    """Whether the header declares the methods so that each is called as the program does it."""
+    name = identifiers(program.classes).get(disk.name, "missing")
+    wanted = ("(uint32_t)", "()", "()", "(uint32_t, uint32_t)", "()")
+    uses = "\n".join(
+        f"uint32_t (__stdcall {name}::*use_{n}){arguments} = &{name}::vf_{4 * n:02X};"
+        for n, arguments in enumerate(wanted)
+    )
+    folder.mkdir()
+    header = emit_cold_header(program.classes, program.signatures)
+    return compile_header(COMPILER, header, uses, folder)[0] == 0
+
+
+def _plant_inline(folder: Path) -> Results:
+    probe = build_inline(folder)
+    program = recover_cold_program(probe.image)
+    names = ("Node", "List", "Deep", "Widget", "Shape", "Disc", "Disk", "Meter")
+    node, items, deep, widget, shape, disc, disk, meter = (_class(program, probe, n) for n in names)
+    (folder / "inline_header").mkdir()
+    errors, _, parts = check_program(program, COMPILER, folder / "inline_header")
+    stateless = {f"{name}@Rules5": 8 for name in ("Sum", "Diff", "Mul", "Xor")} | {"Twice@Rules5": 4}
+    stateless |= {f"{n}@Visitor": 4 for n in ("First", "Second", "Third", "Both", "Triple")}
+    on_stack = {"Open@Disk": 8, "Close@Disk": 4, "Name@Disk": 4, "Push@Disk": 12, "Flags@Disk": 4}
+    kinds = _fields(meter)
+    faults = {
+        "inline program: a base derives from its own derived class": (
+            node.bases != () or node.size != 8 or items.bases != ((node.name, 0),)
+        ),
+        "inline program: the header does not compile": errors != 0,
+        "inline program: a constructor of a class without a base is a destructor": (
+            (widget.size, widget.size_source) != (20, "alloc")
+        ),
+        "inline program: a destructor behind a class without a table shows no base": (
+            disc.bases != ((shape.name, 0),) or shape.size != 8
+        ),
+        "inline program: a class that has its base's destructor has no base": (
+            deep.bases != ((items.name, 0),)
+        ),
+        "inline program: methods of a class without a use for its object are __stdcall": any(
+            _signature(program, probe, name) != (THISCALL, size) for name, size in stateless.items()
+        ),
+        "inline program: the header has methods with the object on the stack as others": (
+            not _takes_stack_objects(folder / "stack_objects", program, disk)
+        ),
+        "inline program: a float passed before the clean-up is an integer": (
+            (kinds.get(16), kinds.get(20)) != ("float", "float")
+        ),
+        "inline program: an integer is a float, as only the last call before a clean-up counts": (
+            "float" in (kinds.get(4), kinds.get(8), kinds.get(12))
+        ),
+    }
+    controls = {
+        "inline program: methods with the object on the stack are __stdcall": all(
+            _signature(program, probe, name) == (STDCALL, size) for name, size in on_stack.items()
+        ),
+        "inline program: arguments of calls that share a clean-up": all(
+            _signature(program, probe, name) == (CDECL, size)
+            for name, size in {"Keep": 4, "Sink": 4, "Mix": 8, "Note": 4}.items()
+        ),
+        "inline program: the header has every class": parts["classes"] == len(names) + 2,
+    }
+    return faults, controls
+
+
+def _plant_family(folder: Path) -> Results:
+    probe = build_family(folder)
+    recovery = _Recovery(probe.image)
+    recovery.find_tables(probe.image)
+    recovery.find_makers()
+    both = next(d for d in recovery.drafts.values() if len(d.tables) == 2)
+    faults = {
+        "family program: the vtable of a second base is taken for the class's own": (
+            both.tables[0].offset != 0 or probe.names["?1Both"] in recovery.makers
+        ),
+    }
+    controls = {
+        "family program: the class has two vtables": {t.offset for t in both.tables} == {0, 8},
+        "family program: the constructor is one": probe.names["?0Both"] in recovery.makers,
+    }
+    return faults, controls
+
+
 def plant_shapes(folder: Path) -> Results:
     folder = folder / "shapes"
     folder.mkdir()
     faults, controls = _plant_debug(folder)
-    more_faults, more_controls = _plant_release(folder)
-    return faults | more_faults, controls | more_controls
+    for more in (_plant_release(folder), _plant_inline(folder), _plant_family(folder), _plant_circle()):
+        faults, controls = faults | more[0], controls | more[1]
+    return faults, controls

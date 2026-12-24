@@ -74,6 +74,8 @@ class Places:
         if is_access and base[0] == "F" and -0x100 < place.disp < MAX_OFFSET:
             if place.index is None or place.scale > 1:
                 self.out.pointers.add(base[1:])
+        if is_access and base[0] == "A" and place.index is None:
+            self.out.through.add((base[1], place.disp))
         if base[0] == "P":
             at = base[2] + place.disp
             if abs(at) >= MAX_OFFSET:
