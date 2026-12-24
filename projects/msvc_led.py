@@ -12,7 +12,7 @@ from capstone.x86 import X86_OP_MEM
 
 from arch.base import DecoderPool
 from core.schema import RelocSite
-from projects.msvc_spans import LEAST, MOST, End, Spans
+from projects.msvc_spans import LEAST, MOST, ROUNDS, End, Spans, has_rounds
 from projects.msvc_state import State
 from projects.msvc_uses import ENDLESS, Use
 from projects.msvc_values import MEET, START, Value
@@ -50,13 +50,13 @@ def is_within_as_told(
     flow: Spans, value: Value, use: Use, state: State, sizes: Mapping[str, int], name: str = ""
 ) -> bool:
     """Whether nothing tells that an address leaves its variable, or the one of that name, on any way: no comparison,
-    and no instruction that leaves only some bits. Of an unknown index nothing is known. What is only handed on is read
-    by at least a byte, and what is only kept may be the end."""
+    and no instruction that leaves only some bits. Of an unknown index nothing is known, but what loops add to it
+    has to fit into the variable. What is only handed on is read by at least a byte, and what is
+    only kept may be the end."""
     name = name or value.base
     if (size := sizes.get(name)) is None:
         return True
-    width = use.width if use.width is not None else 0
-    width = 1 if width == ENDLESS or width and not use.is_read else width
+    width = _width(use)
     for end in (MOST, LEAST):
         for each in flow.ends(value, use.one, state, end, name, is_sure=False):
             number = each.value.const
@@ -66,17 +66,69 @@ def is_within_as_told(
                 on_step = flow.on_step(number, value, name, end)
                 if on_step is None or not 0 <= on_step <= size - width:
                     return False
-    return True
+    span = _span(flow, value, use, state, name)
+    return span <= size - width or not use.is_read and span >= _FURTHEST
 
 
-def is_in_row(value: Value, end: End, size: int) -> bool | None:
-    """Whether the column of an address in a table of rows is one of the row's, where `end` tells it and only the row is
-    unknown. None if what is unknown there is no row of what is told, but a part of it, say."""
+def _span(flow: Spans, value: Value, use: Use, state: State, name: str) -> int:
+    """How far the rounds of loops move an address at most that starts at an unknown index: wherever that is, the first
+    round uses the one end, and the last round the other one."""
+    value = flow.in_rounds(value) or value
+    ends = [flow.ends(value, use.one, state, end, name, is_sure=False) for end in (LEAST, MOST)]
+    least, most = ([(each.value.terms, each.value.const) for each in some if each.told == ROUNDS] for some in ends)
+    return max((high - low for rest, low in least for other, high in most if rest == other and rest), default=0)
+
+
+def _width(use: Use) -> int:
+    """How many bytes are surely used at an address."""
+    width = use.width if use.width is not None else 0
+    return 1 if width == ENDLESS or width and not use.is_read else width
+
+
+def _is_in_row(value: Value, end: End, size: int, width: int) -> bool | None:
+    """Whether the column of an address in a table of rows is one of the row's, with all bytes that are used there,
+    where `end` tells it and only the row is unknown. None if what is unknown there is no row of what is told, but a
+    part of it, say."""
     rows = Counter(own for _, own in end.value.terms)
     columns, row = Counter(own for _, own in value.terms) - rows, min(rows, default=0)
     if row <= 0 or min(columns, default=0) <= 0 or row < 2 * max(columns) or size < 2 * row:
         return None
-    return 0 <= end.value.const < row
+    return 0 <= end.value.const <= row - max(width, 1)
+
+
+def are_columns(flow: Spans, use: Use, state: State, name: str, size: int, ends: list[End], *, is_field: bool) -> bool:
+    """Whether an address in a table of rows of which only the column is known, on some of the ways, is in its row
+    there, at its most as well. `ends` are the least of it. The most has to be told on each way that tells the least, be it
+    by the rounds of a loop. What is told of no column still has to fit into the variable. `is_field`: the address is
+    that of a field ahead of its variable, which only what is told brings back, whatever is unknown beside it."""
+    value, width = use.value, _width(use)
+    in_row = {end: _is_in_row(value, end, size, width) for end in ends if end.is_rest}
+    parts = [end for end in in_row if end.is_part or end.value.const >= 0 and (is_field or in_row[end] is not None)]
+    for end in (*in_row, *flow.ends(value, use.one, state, MOST, name, is_sure=False)):
+        is_in = _is_in_row(value, end, size, width) if end.is_rest else True
+        if is_in is False or is_in is None and end.value.const > size - max(width, 1):
+            return False
+    if not all(end.may_be() and (in_row[end] or not end.is_part) for end in parts):
+        return False
+    if not parts:
+        return True
+    most = flow.ends(value, use.one, state, MOST, name, is_by_way=True)
+    least_told, most_told, least_open, most_open = (
+        {(each.way, each.value.terms) for each in some if each.is_rest == is_rest}
+        for is_rest in (True, False) for some in (ends, most)
+    )  # fmt: skip
+    return least_told <= most_told and most_open <= least_open
+
+
+def is_lifted(value: Value, end: End, addend: int) -> bool:
+    """Whether a field ahead of its variable is only brought back by a number that was added to an index of which
+    nothing is known: that may be any other variable's. What is no further ahead than one element is an index that may
+    count from one, whatever it was made of, unless a way added that number to it where others meet it. The number that a
+    loop starts from is told, but not apart from what is added to its row: there one element, or one row, is enough."""
+    if not end.value.terms or end.own <= addend:
+        return False
+    is_far = -addend > min(abs(own) for _, own in end.value.terms)
+    return is_far or bool(end.way) and not has_rounds(value)
 
 
 def led_out(flow: Spans, sizes: Mapping[str, int], uses: Collection[Use]) -> set[int]:

@@ -94,7 +94,7 @@ class LinkedTarget:
 
     `inferred` are the names whose address is only concluded from that of others, with the size of
     each: see `_strays`. `outside` gives the offsets of the sites that lead out of the variable that they
-    name. It is told the linked bytes, the sites in them, and whether the bytes are a function's.
+    name. It is told the linked bytes, the sites in them, and the function's name, or None of data.
     """
 
     def __init__(
@@ -103,12 +103,12 @@ class LinkedTarget:
         symbols: Mapping[str, int | Collection[int]] | None = None,
         sections: Mapping[str, tuple[int, int]] | None = None,
         inferred: Mapping[str, int] | None = None,
-        outside: Callable[[bytes, Sequence[RelocSite], bool], Collection[int]] | None = None,
+        outside: Callable[[bytes, Sequence[RelocSite], str | None], Collection[int]] | None = None,
     ) -> None:
         self.image = image
         self._adapter = get_adapter(image.arch)
         self._sections, self._inferred = dict(sections or {}), dict(inferred or {})
-        self._outside = outside or (lambda code, sites, is_code: ())
+        self._outside = outside or (lambda code, sites, name: ())
         if unknown := self._sections.keys() - READ_ONLY_NAMES - WRITABLE_NAMES:
             raise FormatError(f"not known whether {sorted(unknown)} are read-only")
         defined = [symbol for symbol in image.symbols if symbol.section_index is not None]
@@ -169,7 +169,7 @@ class LinkedTarget:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
         addresses = self._addresses(code, va, sites, recorded)
-        found, outside = [], self._outside(code, sites, va == span.start)
+        found, outside = [], self._outside(code, sites, symbol_id if va == span.start else None)
         strays = self._strays(sites, addresses, outside) if self._inferred or outside else {}
         for site in sites:
             start, mask = self._adapter.reloc_field(site.kind, site.offset)

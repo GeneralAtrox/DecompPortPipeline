@@ -50,6 +50,7 @@ class Counts(Loops):
     def _count(self) -> None:
         self._unreached: set[int] = set()  # the states that contradict themselves
         self.counted: dict[Symbol, Value] = {}  # {the unknown of a loop's first block: what it is}
+        self.risen: dict[Symbol, Value] = {}  # the same of pointers that start at an unknown index, which stay unknowns
         for _ in range(_MOST_ROUNDS):
             found: dict[Symbol, Value] = {}
             for head in self.entry:
@@ -83,11 +84,13 @@ class Counts(Loops):
             (start,), (move,) = starts, moves
             if move.terms or move.base or symbol in dict(start.terms):
                 continue
+            if (found := start.plus(unknown(count_of(head)).times(move.const))) is None:
+                continue
             # Where in a variable a pointer starts that goes up from an unknown index is told by `Reach`.
             if start.base and move.const > 0 and any(one[0] != COUNT for one, _ in start.terms):
+                self.risen[symbol] = found
                 continue
-            if (found := start.plus(unknown(count_of(head)).times(move.const))) is not None:
-                yield symbol, found
+            yield symbol, found
 
     def _same(self, head: int) -> Iterator[tuple[Symbol, Value]]:
         """Each place that turns out to hold the same on all ways into a block."""
@@ -150,6 +153,13 @@ class Counts(Loops):
                 break
             value = other
         return value
+
+    def in_rounds(self, value: Value) -> Value | None:
+        """An address by a pointer that starts at an unknown index, told by how often its loop went round. None if it is
+        by no such one."""
+        symbol = next((one for one, _ in value.terms if one in self.risen), None)
+        found = value.replaced(symbol, self.risen[symbol]) if symbol else None
+        return self.put(found) if found else None
 
     def held(self, state: State, place: Place) -> Value | None:
         if isinstance(place, Value) and place not in state.held:

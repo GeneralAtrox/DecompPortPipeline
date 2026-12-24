@@ -18,9 +18,11 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 from arch.base import DecoderPool
 from core.schema import RelocSite
 from projects.msvc_jumps import OTHERWISE, Test, told
+from projects.msvc_names import CDECL, convention, is_long_shift, registers_given, stack_bytes
 from projects.msvc_state import REGISTERS, Place, State, is_frame
-from projects.msvc_steps import Steps
+from projects.msvc_steps import Steps, is_room
 from projects.msvc_values import MEET, Value, either, least_of, most_of, narrowed, unknown
+from projects.msvc_width import is_rest_used
 
 _DECODERS = DecoderPool(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 # What throws, or is the C++ library's report of an index that is out of range, which does.
@@ -45,6 +47,8 @@ class Flow(Steps):
     """`sites` are all of the relocated fields in the `code`, whose bytes there may be anything. `private` are
     the instructions that use a variable on the stack whose address nobody has."""
 
+    _returned = 4  # how many bytes of `eax` are what the function gives back
+
     def __init__(self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] = ()) -> None:
         super().__init__(code, {site.offset: site for site in sites}, frozenset(private))
         self._all = list(_DECODERS.get(detail=True).disasm(code, 0))
@@ -65,7 +69,67 @@ class Flow(Steps):
         self.never: set[tuple[int, int]] = set()  # (block, the next) of ways that are known not to be taken
         # A function that puts the stack's end back by another register would hide a wrong guess of it.
         self._is_counted = not any(map(_sets_end, self._all))
+        self._rests: dict[tuple[int, str], bool] = {}
         self._follow()
+
+    def is_rest_used(self, one: capstone.CsInsn, part: str) -> bool:
+        """Whether what a register held is still used behind an instruction that only writes a part of it."""
+        key = one.address, part
+        if key not in self._rests:
+            self._rests[key] = is_rest_used(self._all, self._at[one.address], part, self._given_by)
+        return self._rests[key]
+
+    def _given_by(self, one: capstone.CsInsn) -> dict[str, int]:
+        """{register: low bytes of it that are used elsewhere} behind a call or a return. Only a function that is not
+        C++ or C may be given anything in `eax`."""
+        if one.mnemonic != "call":
+            return {"eax": self._returned, "edx": self._returned if self._returned == 4 else 0}
+        name = self.callee(one)
+        is_other = name and convention(name) is None or is_long_shift(name)
+        names = ("eax", "ecx", "edx") if is_other else ("ecx", "edx")[: registers_given(name)]
+        return dict.fromkeys(names, 4)
+
+    def _taken_off(self, call: capstone.CsInsn, depth: int) -> int | None:
+        """How many bytes a function takes off the stack whose name does not tell, as a `struct` is among them: at a
+        return the stack ends where it was at first, whatever way leads there. None if that leaves it open."""
+        name, seen = self.callee(call), set()
+        # (an instruction, how deep the stack is there but for what the function has taken, how often it did)
+        waiting = [(call.address + call.size, depth, 1)] if self._is_counted else []
+        while waiting:
+            at, deep, count = waiting.pop()
+            if at in seen or at not in self._at:
+                continue
+            seen.add(at)
+            one = self._all[self._at[at]]
+            if one.mnemonic.startswith("ret"):
+                return deep // count if deep >= 0 and not deep % (4 * count) else None
+            if one.mnemonic == "call" and _NEVER_RETURN.fullmatch(self.callee(one)):
+                continue
+            if one.mnemonic == "call" and name and self.callee(one) == name:
+                count += 1
+            elif (moved := self._deeper(one)) is None:
+                continue
+            else:
+                deep += moved
+            is_way = one.mnemonic[0] == "j" and one.operands[0].type == X86_OP_IMM
+            waiting += [(one.operands[0].imm, deep, count)] if is_way else []
+            waiting += [(at + one.size, deep, count)] if one.mnemonic != "jmp" else []
+        return None
+
+    def _deeper(self, one: capstone.CsInsn) -> int | None:
+        """How many bytes the stack is deeper behind an instruction. None if nobody knows."""
+        name, ops = one.mnemonic, one.operands
+        if not one.id or name in ("push", "pop") and ops[0].size != 4:
+            return None
+        if name == "call":
+            callee = self.callee(one)
+            sizes = (0,) if convention(callee) == CDECL else stack_bytes(callee)
+            return -sizes[0] if len(sizes) == 1 and not is_room(callee) else None
+        if name in ("push", "pop"):
+            return 4 if name == "push" else -4
+        if name in ("add", "sub") and ops[0].type == X86_OP_REG and one.reg_name(ops[0].reg) == "esp":
+            return ops[1].imm if name == "sub" else -ops[1].imm
+        return 0
 
     def _follow(self) -> None:
         """Finds what is held ahead of each block that is reached. Where the names of functions leave open which

@@ -85,7 +85,7 @@ class UnitTarget:
         with self._lock:
             return self._sizes
 
-    def _private(self, code: bytes, sites: Sequence[RelocSite]) -> Collection[int]:
+    def _private(self, code: bytes, sites: Sequence[RelocSite]) -> Collection[int] | None:
         with self._lock:
             return private_uses(self._listing, code, sites)
 
@@ -130,7 +130,7 @@ class UnitTarget:
     def _outside(self, name: str) -> list[str]:
         """The variables that a function's references lead out of."""
         cut = self._raw.slice_symbol(name)
-        return list(self._bounds.outside(cut.raw_bytes, cut.relocs).values())
+        return list(self._bounds.outside(cut.raw_bytes, cut.relocs, name).values())
 
     def _is_stray(self, variable: SymbolDef, field: int, addend: int) -> bool:
         whole, start = self._names.whole, field - addend

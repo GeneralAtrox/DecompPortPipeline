@@ -19,7 +19,7 @@ from projects.msvc_state import State
 from projects.msvc_values import START, Range, Ranges, Symbol, Terms, Value, folded, learned, parts_of, told_of, unknown
 
 LEAST, MOST = 0, 1
-_NOTHING, _ROUNDS, _TOLD = 0, 1, 2  # what tells some of a value: nothing, only how often loops went round, or more
+_NOTHING, ROUNDS, _TOLD = 0, 1, 2  # what tells some of a value: nothing, only how often loops went round, or more
 _MOST_STEPS = 2000
 
 
@@ -32,13 +32,15 @@ class End:
     """What a value is at its least or most on one way. `told` says by what some of it is a number now, though the
     rest may be unknown. `is_scaled`: comparisons tell more, but only of an index that does not wrap once it is
     multiplied. `others` are unknowns in it of which the other end is known, together. `way` are the blocks that this
-    way came from where others meet it."""
+    way came from where others meet it. `own` is what was added to the unknown rest wherever that was put together, but
+    for what is a number itself on this way: that much more than its field's distance is no proof of anything."""
 
     value: Value
     told: int = _NOTHING
     others: tuple[tuple[Terms, int], ...] = ()
     is_scaled: bool = False
     way: tuple[tuple[int, int], ...] = ()
+    own: int = 0
 
     @property
     def is_part(self) -> bool:
@@ -74,8 +76,12 @@ class _Asked:
 
 
 class Spans(Counts):
-    def __init__(self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] = ()) -> None:
-        super().__init__(code, sites, private)
+    def __init__(
+        self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] | None = (), returned: int = 4
+    ) -> None:
+        super().__init__(code, sites, private or ())
+        self._returned = returned
+        self._is_understood = private is not None  # else what the stack held may be forgotten
         # {unknown: the most that it is, counted from its variable's start}, as only a whole loop can tell
         self.capped: dict[Symbol, int] = {}
         self._steps = 0
@@ -100,12 +106,20 @@ class Spans(Counts):
             return []
 
     def told_bits(self, state: State) -> State:
-        """What is held, with the most of each unknown that has fewer bits than a register."""
+        """What is held, with the ends of each unknown that has fewer bits than a register, or is a mask."""
         ranges = dict(state.ranges)
         for symbol, most in self.small.items():
             key = ((symbol, 1),)
             ranges |= told_of({key: ranges.get(key, Range())}, key, Range(0, most)) or {}
+        for symbol in self._masks:
+            key = ((symbol, 1),)
+            ranges |= told_of({key: ranges.get(key, Range())}, key, Range(-1, 0)) or {}
         return state.copy(ranges)
+
+    def is_forgotten(self, end: End) -> bool:
+        """Whether an unknown was read from the stack where it is not understood what that holds, or where nobody knew
+        any more where it ends: it is only unknown here, and may well be told by the code."""
+        return any(_is_forgotten(symbol, self._is_understood) for symbol, _ in end.value.terms)
 
     def _told_on(self, head: int, before: int) -> State:
         """The same for what is held on a way into a block."""
@@ -155,7 +169,7 @@ class Spans(Counts):
         readings = (True,) if asked.is_other else (True, False) if asked.is_sure else (False,)
         lows = {folded(ranges, value, asked.end, is_sure=is_sure): is_sure for is_sure in reversed(readings)}
         for (low, is_told), is_sure in lows.items():
-            told = _TOLD if is_told else _ROUNDS if _has_rounds(value) and not _has_rounds(low) else _NOTHING
+            told = _TOLD if is_told else ROUNDS if has_rounds(value) and not has_rounds(low) else _NOTHING
             first = End(low, told, is_scaled=is_sure and len(lows) > 1)
             found |= dict.fromkeys(self._ends_from(value, first, is_sure, (ranges, block), asked))
         return list(found)
@@ -175,7 +189,7 @@ class Spans(Counts):
         is_address = bool(starts)
         if low.base or is_address and starts != [((START, 0, asked.name), -1)]:
             raise _EndlessError
-        first = End(rest, told.told, parts_of(here[0], rest, 1 - asked.end), told.is_scaled)
+        first = End(rest, told.told, parts_of(here[0], rest, 1 - asked.end), told.is_scaled, own=value.const)
         if not meets:
             if is_address:  # of who knows what
                 raise _EndlessError
@@ -332,7 +346,16 @@ class Spans(Counts):
         return home is None or home != head and home in self.entry and self.is_over(home, head)
 
 
-def _has_rounds(value: Value) -> bool:
+def _is_forgotten(symbol: Symbol, is_understood: bool) -> bool:
+    if symbol[0] == "sum":
+        return any(_is_forgotten(part, is_understood) for part, _ in symbol[2].terms)
+    place = symbol[2][1] if isinstance(symbol[2], tuple) else symbol[2]
+    if isinstance(place, Value):
+        return [(each[2], own) for each, own in place.terms] == [("esp", 1)]
+    return isinstance(place, int) and not is_understood
+
+
+def has_rounds(value: Value) -> bool:
     inner = [part for symbol, _ in value.terms if symbol[0] == "sum" for part, _ in symbol[2].terms]
     return any(symbol[0] == COUNT for symbol in (*inner, *(symbol for symbol, _ in value.terms)))
 
@@ -347,4 +370,5 @@ def _sum(one: End, other: End, factor: int) -> End:
         (tuple((symbol, own * factor) for symbol, own in terms), number * factor) for terms, number in other.others
     )
     told, is_scaled = max(one.told, other.told if other.value.terms else _TOLD), one.is_scaled or other.is_scaled
-    return End(total, told, one.others + others, is_scaled, one.way + other.way)
+    own = one.own + (other.own * factor if other.value.terms else 0)
+    return End(total, told, one.others + others, is_scaled, one.way + other.way, own)

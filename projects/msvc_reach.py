@@ -15,10 +15,10 @@ from capstone.x86 import X86_OP_MEM
 from core.schema import RelocSite
 from projects.msvc_counts import COUNT, count_of
 from projects.msvc_flow import MEET
-from projects.msvc_led import is_in_row, is_within_as_told, led_out
+from projects.msvc_led import are_columns, is_lifted, is_within_as_told, led_out
 from projects.msvc_loops import Origins
 from projects.msvc_made import Made, Node
-from projects.msvc_spans import LEAST, MOST, End, Spans
+from projects.msvc_spans import LEAST, End, Spans
 from projects.msvc_state import State
 from projects.msvc_uses import ENDLESS, Use, uses_of
 from projects.msvc_values import Symbol, Value, most_of
@@ -72,7 +72,7 @@ class Reach:
         name, is_read = site.target_name, one.mnemonic not in ("lea", "add")
         width = self._flow.width(one, op, state) if is_read else 0
         use = Use(one, state, value, ENDLESS if width is None else width, is_named=True, is_read=is_read)
-        return bool(value) and self._is_ahead(use, name) and (is_read or self._is_kept(name))
+        return bool(value) and self._is_ahead(use, name, site.addend) and (is_read or self._is_kept(name))
 
     def _is_kept(self, name: str) -> bool:
         """Whether nothing leads ahead of a variable by its address, wherever that was made."""
@@ -111,8 +111,9 @@ class Reach:
             return 0 <= value.const < size or value.const == size and not use.width
         return self._is_ahead(use, name)
 
-    def _is_ahead(self, use: Use, name: str) -> bool:
-        """Whether an address with an index is not ahead of its variable, and nothing tells that it leaves it."""
+    def _is_ahead(self, use: Use, name: str, addend: int | None = None) -> bool:
+        """Whether an address with an index is not ahead of its variable, and nothing tells that it leaves it. If it is
+        that of a field so far from its variable, all that brings it back has to be told, but for one element."""
         value, one, size, state = use.value, use.one, self._sizes[name], self._flow.told_bits(use.state)
         most = most_of(state.ranges, value, is_sure=False)
         if value.base not in (name, "") or not value.terms:
@@ -126,9 +127,13 @@ class Reach:
         if not is_within_as_told(self._flow, value, use, state, self._sizes, name):
             return False
         ends = self._flow.ends(value, one, state, LEAST, name, is_by_way=True)
+        if any(self._flow.is_forgotten(each) or addend is not None and is_lifted(value, each, addend) for each in ends):
+            return False
         # What may wrap is no part, but an unknown index.
         is_told = all(self._is_first(each, size) for each in ends if not each.is_part)
-        return bool(ends) and is_told and self._are_columns(use, state, name, ends)
+        return bool(ends) and is_told and are_columns(
+            self._flow, use, state, name, size, ends, is_field=addend is not None
+        )
 
     @staticmethod
     def _is_first(end: End, size: int) -> bool:
@@ -146,26 +151,6 @@ class Reach:
             size >= 2 * max(own for _, own in ones) and 0 <= const + sum(own for _, own in ones) < factors[0]
             and len({own for _, own in ones}) == len(ones) and end.may_be(ones) for ones in some
         )  # fmt: skip
-
-    def _are_columns(self, use: Use, state: State, name: str, ends: list[End]) -> bool:
-        """The same for a table of rows of which only the column is known, on some of the ways: it has to be one of the
-        row's there, at its most as well. That has to be told on each way that tells the least of it, but of a column
-        that only a loop moves on from where it starts."""
-        value, flow, size = use.value, self._flow, self._sizes[name]
-        most = flow.ends(value, use.one, state, MOST, name, is_sure=False)
-        if not all(is_in_row(value, each, size) is not False for each in (*ends, *most) if each.is_rest):
-            return False
-        parts = [each for each in ends if each.is_part]
-        if not all(each.may_be() and is_in_row(value, each, size) for each in parts):
-            return False
-        if not parts:
-            return True
-        most = flow.ends(value, use.one, state, MOST, name, is_by_way=True)
-        least_told, most_told, least_open, most_open = (
-            {(each.way, each.value.terms) for each in some if each.is_part == is_part}
-            for is_part in (True, False) for some in (ends, most)
-        )  # fmt: skip
-        return least_told <= most_told and most_open <= least_open
 
     # --- the end of an array ---------------------------------------------------------------------
 

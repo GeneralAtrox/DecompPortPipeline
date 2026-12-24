@@ -11,7 +11,7 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_loops import Loops
 from projects.msvc_names import convention, is_long_maths, is_long_shift, registers_given, stack_bytes
-from projects.msvc_state import REGISTERS, State, is_stack, whole, writes
+from projects.msvc_state import REGISTERS, WHOLE, State, is_stack, whole, writes
 from projects.msvc_values import Value, unknown
 
 ENDLESS = 1 << 30  # bytes, where nobody knows how many
@@ -124,7 +124,7 @@ def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
 
 def is_cleared(flow: Loops, one: capstone.CsInsn) -> bool:
     """Whether what an instruction seems to read makes no difference."""
-    if one.mnemonic not in _CLEARS or len(one.operands) != 2:
+    if one.mnemonic not in _CLEARS or len(one.operands) != 2 or one.operands[0].size != 4:  # the rest of it is left
         return False
     first, second = one.operands
     if flow.is_number(one, second):
@@ -134,10 +134,12 @@ def is_cleared(flow: Loops, one: capstone.CsInsn) -> bool:
 
 
 def data_of(flow: Loops, one: capstone.CsInsn, state: State) -> list[Value]:
-    """The values that go into what an instruction makes."""
+    """The values that go into what an instruction makes. A part of a register is only written into what it held."""
     if one.mnemonic == "lea":
         return [state.held[name] for name in _registers(one, one.operands[1])]
     names, found = [one.reg_name(each) for each in one.regs_read], []
+    written = map(one.reg_name, one.regs_access()[1])
+    names += [name for name in written if name in WHOLE and flow.is_rest_used(one, name)]
     if one.mnemonic.split()[-1].startswith(("movs", "stos")):
         names = [each for each in names if each not in ("esi", "edi")]  # which are addresses there
     for op in one.operands:

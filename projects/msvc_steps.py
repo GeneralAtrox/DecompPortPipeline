@@ -24,6 +24,10 @@ BEFORE = "before"  # what a place held that the same instruction then writes to
 _STRINGS = ("movsb", "movsw", "movsd", "stosb", "stosw", "stosd")
 
 
+def is_room(name: str) -> bool:
+    return _MAKES_ROOM.fullmatch(name) is not None
+
+
 class Steps:
     """`sites` are the relocated fields in the `code`, by where they are. `private` are the instructions that use
     a variable on the stack whose address nobody has."""
@@ -170,12 +174,15 @@ class Steps:
             if passed is None:
                 is_part = one.mnemonic[:3] == "set" or one.mnemonic == "mov"  # of the register
                 self._note(state.held[register].terms[0][0], lookup, None, most if is_part else None)
+                if one.mnemonic == "cdq":
+                    self._masks.add(state.held[register].terms[0][0])
         if place is not None:
             state.put(place, result or self._new(one, place, state), is_private=one.address in self._private)
             if result is None:
                 made = state.held[place].terms[0][0]
                 is_same = ops[0].type == ops[-1].type == X86_OP_REG and ops[0].reg == ops[-1].reg
-                if one.mnemonic == "sbb" and is_same:
+                is_sign = one.mnemonic == "sar" and ops[0].size == 4 and ops[1].type == X86_OP_IMM
+                if one.mnemonic == "sbb" and is_same or is_sign and ops[1].imm & 31 == 31:
                     self._masks.add(made)
                 self._note(made, lookup, chosen, most)
         is_sure = "eflags" in names and one.mnemonic != "imul"
@@ -302,6 +309,10 @@ class Steps:
         site = self._site.get(one.address + (one.imm_offset or one.disp_offset))
         return site.target_name if site and (one.imm_offset or site.target_name.startswith("__imp_")) else ""
 
+    def _taken_off(self, call: capstone.CsInsn, depth: int) -> int | None:
+        """What a function takes off the stack whose name does not tell. Only the ways behind it may."""
+        return None
+
     def _call(self, one: capstone.CsInsn, state: State) -> None:
         """All but a `__cdecl` function takes its arguments off the stack. It may change them,
         all that is not on the stack, and what is on it if anybody was given an address there."""
@@ -313,6 +324,8 @@ class Steps:
         if len(sizes) > 1:
             self._unsure.add(one.address)
             given = self._takes(sizes) if self._takes else None
+        elif not sizes and is_stack(top) and convention(name) != CDECL and not is_room(name):
+            given = self._taken_off(one, -top.const)
         state.drop(stack=state.is_taken)
         if is_stack(top):
             state.drop_below(top.const + (pushed if given is None else given))

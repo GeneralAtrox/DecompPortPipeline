@@ -30,16 +30,20 @@ class _UnreadableError(Exception):
 
 class _Type(NamedTuple):
     """`size` is what one takes on the stack, or None if its name does not tell. A small whole number `fits` into
-    a register, as addresses do. An `is_object` is a class or a union itself."""
+    a register, as addresses do. An `is_object` is a class or a union itself. `width` are the low bytes of a register
+    that it has there."""
 
     size: int | None = None
     fits: bool = False
     is_object: bool = False
+    width: int = 4
 
 
 _WORD, _UNKNOWN = _Type(4, True), _Type()
 _PLAIN = {**dict.fromkeys("CDEFGHIJK", _WORD), "M": _Type(4), "N": _Type(8), "O": _Type(8), "X": _Type(0)}
 _PLAIN |= {**dict.fromkeys(("_N", "_W", "_S", "_U", "_Q", "$$T"), _WORD), "_J": _Type(8), "_K": _Type(8)}
+_WIDTHS = {"X": 0, **dict.fromkeys(("C", "D", "E", "_N"), 1), **dict.fromkeys(("F", "G", "_W"), 2)}
+_PLAIN |= {name: _PLAIN[name]._replace(width=width) for name, width in _WIDTHS.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +294,12 @@ def registers_given(name: str) -> int:
     if not name.startswith("?"):
         return min(int(name.rpartition("@")[2]) // 4, _IN_REGISTERS)
     return max(used for _, used in _read(name).given_in(how, is_constructor=name.startswith("??0")))
+
+
+def bytes_returned(name: str) -> int:
+    """How many low bytes of `eax` a function gives back, at most."""
+    found = _read(name) if name.startswith("?") else None
+    return found.result.width if found else 4
 
 
 def is_long_shift(name: str) -> bool:

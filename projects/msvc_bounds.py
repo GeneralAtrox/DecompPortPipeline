@@ -31,6 +31,7 @@ from formats import ObjectUnit
 from formats.base import SymbolDef
 from matching.reloc_compare import without_local_index
 from projects.msvc_led import Field, fields_of
+from projects.msvc_names import bytes_returned
 from projects.msvc_reach import Reach
 from projects.msvc_spans import Spans
 from projects.msvc_width import bytes_used
@@ -44,14 +45,15 @@ class VariableBounds:
 
     In an object a variable without a value seems to hold the place of an unused one behind it. `listed`
     gives the true sizes, and `private` the instructions of a function that use a variable on the stack whose
-    address nobody has. Both are only asked where they matter: see `msvc_listing` and `msvc_locals`."""
+    address nobody has, or None if that is not understood. Both are only asked where they matter: see `msvc_listing`
+    and `msvc_locals`."""
 
     def __init__(
         self, unit: ObjectUnit, listed: Callable[[], Mapping[str, int]],
-        private: Callable[[bytes, Sequence[RelocSite]], Collection[int]] = lambda code, sites: (),
+        private: Callable[[bytes, Sequence[RelocSite]], Collection[int] | None] = lambda code, sites: (),
     ) -> None:  # fmt: skip
         self._listed, self._private = listed, private
-        self._found: dict[tuple[bytes, tuple[RelocSite, ...], bool], dict[int, str]] = {}
+        self._found: dict[tuple[bytes, tuple[RelocSite, ...], bool, int], dict[int, str]] = {}
         empty = {section.index for section in unit.sections if section.bss}
         self._empty = {symbol.name for symbol in unit.symbols if symbol.section_index in empty}
         code = {section.index for section in unit.sections if section.executable}
@@ -74,33 +76,35 @@ class VariableBounds:
         )
 
     def outside(
-        self, code: bytes, sites: Sequence[RelocSite], is_code: bool = True
+        self, code: bytes, sites: Sequence[RelocSite], function: str | None = ""
     ) -> dict[int, str]:
         """{offset of a site: its variable} of each that leads out of its variable, unless the code shows
-        that it is one of the two, or that is in it but has a register beside it that leads out. The `code` starts
-        with an instruction, or is data. The same code is asked for again and again: as a witness, and as itself."""
+        that it is one of the two, or that is in it but has a register beside it that leads out. The `code` is
+        that of the `function`, whose name tells what it gives back, or data if that is None. The same code is
+        asked for again and again: as a witness, and as itself."""
         plain = bytearray(code)  # what the linker writes tells nothing that the sites don't
         for site in sites:
             plain[site.offset : site.offset + 4] = bytes(len(plain[site.offset : site.offset + 4]))
-        key = bytes(plain), tuple(sites), is_code
+        returned = None if function is None else bytes_returned(function)
+        key = bytes(plain), tuple(sites), returned
         if key not in self._found:
             self._found[key] = self._outside(*key)
         return dict(self._found[key])
 
-    def _outside(self, code: bytes, sites: Sequence[RelocSite], is_code: bool) -> dict[int, str]:
+    def _outside(self, code: bytes, sites: Sequence[RelocSite], returned: int | None) -> dict[int, str]:
         named = [one for one in sites if one.kind == ADDRESS and one.target_name in self._sizes]
-        fields = fields_of(code) if named and is_code else {}
+        fields = fields_of(code) if named and returned is not None else {}
         widths = {one.offset: fields[one.offset].width for one in named if one.offset in fields}
         odd = [
             one for one in named if not self._is_inside(one, widths.get(one.offset, 0))
             and not (widths.get(one.offset, 0) > 1 and self._is_inside(one, bytes_used(code, one.offset)))
         ]  # fmt: skip
-        if not is_code or not odd and not any(fields.get(one.offset, _TAKEN).is_pointer for one in named):
+        if returned is None or not odd and not any(fields.get(one.offset, _TAKEN).is_pointer for one in named):
             return {one.offset: one.target_name for one in odd}
         sizes = {one.target_name: self._size(one.target_name) for one in named}
         # All is asked with everything that the stack is known to hold. What is forgotten there makes an index an
         # unknown one, which is taken where a known one is not: it proves nothing.
-        reach = Reach(Spans(code, sites, self._private(code, sites)), sizes)
+        reach = Reach(Spans(code, sites, self._private(code, sites), returned), sizes)
         proven = reach.proven(odd) if odd else set()
         out = {one.offset for one in odd if one.offset not in proven} | reach.led_out()
         odd = [one for one in named if one.offset in out]
