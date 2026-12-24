@@ -12,7 +12,7 @@ from capstone.x86 import X86_OP_MEM
 
 from arch.base import DecoderPool
 from core.schema import RelocSite
-from projects.msvc_spans import LEAST, MOST, ROUNDS, End, Spans, has_rounds
+from projects.msvc_spans import LEAST, MOST, End, Spans, has_rounds
 from projects.msvc_state import State
 from projects.msvc_uses import ENDLESS, Use
 from projects.msvc_values import MEET, START, Value
@@ -52,13 +52,17 @@ def is_within_as_told(
     """Whether nothing tells that an address leaves its variable, or the one of that name, on any way: no comparison,
     and no instruction that leaves only some bits. Of an unknown index nothing is known, but what loops add to it
     has to fit into the variable. What is only handed on is read by at least a byte, and what is
-    only kept may be the end."""
+    only kept may be the end. What the stack was known to hold and nobody knows any more is no unknown index: what the code
+    tells of it is lost."""
     name = name or value.base
     if (size := sizes.get(name)) is None:
         return True
     width = _width(use)
     for end in (MOST, LEAST):
-        for each in flow.ends(value, use.one, state, end, name, is_sure=False):
+        ends = flow.ends(value, use.one, state, end, name, is_sure=False)
+        if any(map(flow.is_forgotten, [each.value for each in ends] or flow.sources(value) or [value])):
+            return False
+        for each in ends:
             number = each.value.const
             if each.value.terms or not use.is_read and abs(number) >= _FURTHEST:
                 continue
@@ -72,11 +76,13 @@ def is_within_as_told(
 
 def _span(flow: Spans, value: Value, use: Use, state: State, name: str) -> int:
     """How far the rounds of loops move an address at most that starts at an unknown index: wherever that is, the first
-    round uses the one end, and the last round the other one."""
+    round uses the one end, and the last round the other one. Whatever else is told of the address, the rounds move it."""
     value = flow.in_rounds(value) or value
     ends = [flow.ends(value, use.one, state, end, name, is_sure=False) for end in (LEAST, MOST)]
-    least, most = ([(each.value.terms, each.value.const) for each in some if each.told == ROUNDS] for some in ends)
-    return max((high - low for rest, low in least for other, high in most if rest == other and rest), default=0)
+    return max((
+        high.value.const - low.value.const if low.is_by_rounds and high.is_by_rounds else high.rounds - low.rounds
+        for low in ends[0] for high in ends[1] if low.value.terms == high.value.terms and low.value.terms
+    ), default=0)  # fmt: skip
 
 
 def _width(use: Use) -> int:

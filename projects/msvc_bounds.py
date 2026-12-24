@@ -31,7 +31,8 @@ from formats import ObjectUnit
 from formats.base import SymbolDef
 from matching.reloc_compare import without_local_index
 from projects.msvc_led import Field, fields_of
-from projects.msvc_names import bytes_returned
+from projects.msvc_locals import Locals
+from projects.msvc_names import Returned, returned_by
 from projects.msvc_reach import Reach
 from projects.msvc_spans import Spans
 from projects.msvc_width import bytes_used
@@ -44,16 +45,16 @@ class VariableBounds:
     """The size of every variable that a unit defines, `static` or not.
 
     In an object a variable without a value seems to hold the place of an unused one behind it. `listed`
-    gives the true sizes, and `private` the instructions of a function that use a variable on the stack whose
-    address nobody has, or None if that is not understood. Both are only asked where they matter: see `msvc_listing`
+    gives the true sizes, and `own` which variables on the stack the instructions of a function use, or None if
+    that is not understood. Both are only asked where they matter: see `msvc_listing`
     and `msvc_locals`."""
 
     def __init__(
         self, unit: ObjectUnit, listed: Callable[[], Mapping[str, int]],
-        private: Callable[[bytes, Sequence[RelocSite]], Collection[int] | None] = lambda code, sites: (),
+        own: Callable[[bytes, Sequence[RelocSite]], Locals | None] = lambda code, sites: Locals(),
     ) -> None:  # fmt: skip
-        self._listed, self._private = listed, private
-        self._found: dict[tuple[bytes, tuple[RelocSite, ...], bool, int], dict[int, str]] = {}
+        self._listed, self._own = listed, own
+        self._found: dict[tuple[bytes, tuple[RelocSite, ...], Returned | None], dict[int, str]] = {}
         empty = {section.index for section in unit.sections if section.bss}
         self._empty = {symbol.name for symbol in unit.symbols if symbol.section_index in empty}
         code = {section.index for section in unit.sections if section.executable}
@@ -85,13 +86,13 @@ class VariableBounds:
         plain = bytearray(code)  # what the linker writes tells nothing that the sites don't
         for site in sites:
             plain[site.offset : site.offset + 4] = bytes(len(plain[site.offset : site.offset + 4]))
-        returned = None if function is None else bytes_returned(function)
+        returned = None if function is None else returned_by(function)
         key = bytes(plain), tuple(sites), returned
         if key not in self._found:
             self._found[key] = self._outside(*key)
         return dict(self._found[key])
 
-    def _outside(self, code: bytes, sites: Sequence[RelocSite], returned: int | None) -> dict[int, str]:
+    def _outside(self, code: bytes, sites: Sequence[RelocSite], returned: Returned | None) -> dict[int, str]:
         named = [one for one in sites if one.kind == ADDRESS and one.target_name in self._sizes]
         fields = fields_of(code) if named and returned is not None else {}
         widths = {one.offset: fields[one.offset].width for one in named if one.offset in fields}
@@ -104,7 +105,7 @@ class VariableBounds:
         sizes = {one.target_name: self._size(one.target_name) for one in named}
         # All is asked with everything that the stack is known to hold. What is forgotten there makes an index an
         # unknown one, which is taken where a known one is not: it proves nothing.
-        reach = Reach(Spans(code, sites, self._private(code, sites), returned), sizes)
+        reach = Reach(Spans(code, sites, self._own(code, sites), returned), sizes)
         proven = reach.proven(odd) if odd else set()
         out = {one.offset for one in odd if one.offset not in proven} | reach.led_out()
         odd = [one for one in named if one.offset in out]

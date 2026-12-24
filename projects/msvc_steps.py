@@ -11,16 +11,22 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from core.schema import RelocSite
 from projects.msvc_jumps import Test, keeps_flags, test_of
+from projects.msvc_locals import Locals
 from projects.msvc_names import CDECL, convention, stack_bytes
-from projects.msvc_state import REGISTERS, WHOLE, Place, State, is_frame, is_stack, whole, writes
-from projects.msvc_values import Symbol, Value, unknown
+from projects.msvc_operands import Operands
+from projects.msvc_parts import mixed, signed_range
+from projects.msvc_state import ENDLESS, REGISTERS, WHOLE, State, is_frame, is_stack, whole, writes
+from projects.msvc_values import Range, Value, unknown
 
 _LOST_IN_CALLS = ("eax", "ecx", "edx")
 # What makes room on the stack for as many bytes as `eax` says. Those with a number align its end as well.
 _MAKES_ROOM = re.compile(r"_*(?:chkstk|alloca_probe)(_\w+)?")
 _SHIFTS = ("shl", "shr", "sar", "shld", "shrd")
 _SAVED = ("ebx", "esi", "edi", "ebp")  # what a function has to give back as it was
-BEFORE = "before"  # what a place held that the same instruction then writes to
+# What is moved down by no more bits may still be further from any variable than a program is long, on both sides: that
+# tells no more of an index than nothing does.
+_FEWEST = 4
+_MIXES = ("and", "or", "xor")
 _STRINGS = ("movsb", "movsw", "movsd", "stosb", "stosw", "stosd")
 
 
@@ -28,86 +34,17 @@ def is_room(name: str) -> bool:
     return _MAKES_ROOM.fullmatch(name) is not None
 
 
-class Steps:
-    """`sites` are the relocated fields in the `code`, by where they are. `private` are the instructions that use
-    a variable on the stack whose address nobody has."""
+def is_prolog(name: str) -> bool:
+    """Whether a function makes the frame of who calls it, with a handler of exceptions, for `ebp` to tell of it."""
+    return name == "__EH_prolog"
 
-    def __init__(self, code: bytes, sites: dict[int, RelocSite], private: frozenset[int]) -> None:
-        self._private, self._code, self._site = private, code, sites
-        self._lookups: dict[Symbol, tuple[int, Value]] = {}  # {what a table of bytes gave: (it, the index)}
-        self._masks: set[Symbol] = set()  # what is 0 or -1, as a comparison tells without a jump
-        self.chosen: dict[Symbol, Value] = {}  # {what is 0 or a value, by such a mask: that value}
-        self.small: dict[Symbol, int] = {}  # {what has no more bits than a mask or a part of a register: its most}
-        self._wide: set[Symbol] = set()  # what had more bits than that whenever its instruction was gone through
+
+class Steps(Operands):
+    def __init__(self, code: bytes, sites: dict[int, RelocSite], own: Locals) -> None:
+        super().__init__(sites, own)
+        self._code = code
         self._takes: Callable[[list[int]], int] | None = min  # which of several sizes a function is taken for
         self._unsure: set[int] = set()  # the calls of functions whose names leave that open
-        self._is_framed = False
-
-    def _forget_all(self) -> None:
-        """Before the function is gone through anew: what was told of a value then does not hold for it now."""
-        for known in (self._lookups, self._masks, self.chosen, self.small, self._wide):
-            known.clear()
-
-    def is_framed(self, state: State) -> bool:
-        """Whether a register tells where the variables on the stack are, wherever that ends."""
-        frame = state.held["ebp"]
-        return self._is_framed and is_stack(frame) and frame.const == -4
-
-    def is_private(self, one: capstone.CsInsn) -> bool:
-        """Whether an instruction uses a variable on the stack that nobody has the address of."""
-        return one.address in self._private
-
-    def address(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Value | None:
-        """What an operand in memory has as its address."""
-        if op.mem.segment:
-            return None
-        site = self._site.get(one.address + one.disp_offset) if one.disp_offset else None
-        found: Value | None = Value(site.addend, (), site.target_name) if site else Value(op.mem.disp)
-        for register, scale in ((op.mem.base, 1), (op.mem.index, op.mem.scale)):
-            if register and found:
-                part = state.held.get(one.reg_name(register))
-                scaled = part and part.times(scale)
-                found = found.plus(scaled) if scaled else None
-        return found
-
-    def place(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Place | None:
-        """The register or the place in memory that a whole operand is, if that is known."""
-        if op.type == X86_OP_REG:
-            name = one.reg_name(op.reg)
-            return name if name in REGISTERS else None
-        if op.type != X86_OP_MEM or op.size != 4:
-            return None
-        found = self.address(one, op, state)
-        return found.const if found and is_stack(found) else found
-
-    def number_site(self, one: capstone.CsInsn) -> RelocSite | None:
-        """The field by which an instruction has an address as its number."""
-        return self._site.get(one.address + one.imm_offset) if one.imm_offset else None
-
-    def named_number(self, one: capstone.CsInsn) -> Value | None:
-        """The address of a variable that an instruction has as its number."""
-        site = self.number_site(one)
-        return Value(site.addend, (), site.target_name) if site else None
-
-    def _read(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Value | None:
-        if op.type == X86_OP_IMM:
-            return self.named_number(one) or Value().plus(Value(op.imm))
-        place = self.place(one, op, state)
-        if place is None:
-            return None
-        is_private = one.address in self._private
-        # What a variable without an address held there says nothing of another one that has its place now.
-        if place not in state.held or place in state.private and not is_private:
-            is_written = bool(op.access & capstone.CS_AC_WRITE)  # it then holds something else behind this
-            made = self._new(one, (BEFORE, place) if is_written else place, state)
-            state.put(place, made, is_private=is_private)
-        return state.held[place]
-
-    @staticmethod
-    def _new(one: capstone.CsInsn, place: Place | tuple[str, Place], state: State) -> Value:
-        symbol = ("made", one.address, place)
-        state.forget(symbol)
-        return unknown(symbol)
 
     def _result(self, one: capstone.CsInsn, state: State) -> Value | None:
         """What the first operand holds behind an instruction, if that is known."""
@@ -116,6 +53,9 @@ class Steps:
             return self.address(one, ops[1], state)
         if name == "mov":
             return self._read(one, ops[1], state) if ops[0].size == 4 else None
+        if name in ("movsx", "movzx") and ops[0].size == 4:
+            found = self._narrow(one, ops[1], state)
+            return found if found and (name == "movsx" or self._ends_of(found, state)[0] >= 0) else None
         if name == "xor":
             is_same = ops[0].type == ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg
             return Value() if is_same and ops[0].size == 4 else None
@@ -143,6 +83,8 @@ class Steps:
         if name[0] == "j" or name == "nop":
             return
         state.take(one)
+        if name == "lea" and one.address in self._names:
+            state.shared |= {self._names[one.address]}
         if name == "call":
             self._call(one, state)
         elif name == "leave":
@@ -152,7 +94,8 @@ class Steps:
         elif name in ("push", "pop"):
             self._stack(one, state)
         elif name in ("cmp", "test"):
-            first, second = (self._read(one, op, state) for op in ops)
+            read = self._read if ops[0].size == 4 else self._narrow
+            first, second = (read(one, op, state) for op in ops)
             if name == "test":
                 second = Value() if first and first == second else None
             state.tested = test_of(first, second)
@@ -162,7 +105,11 @@ class Steps:
 
     def _assign(self, one: capstone.CsInsn, state: State) -> None:
         ops, (_, written) = one.operands, one.regs_access()
-        chosen, most = self._chosen(one, state), self._most_bits(one, state)  # of what memory holds until now
+        name, is_lost = self._names.get(one.address, ""), self._is_lost(one, state)
+        chosen, bits, low = self._chosen(one, state), self._left(one, state), self._low(one, state)  # until now
+        is_empty = low is not None and bool(ops) and ops[0].type == X86_OP_REG and self._was_empty(one, state)
+        whole_one = low[1] if low and (not ops or is_empty and self._ends_of(low[1], state)[0] >= 0) else None
+        divided = self._divided(one, state)
         self._overwrite(one, state)
         result, lookup = self._result(one, state) if ops else None, self._lookup(one, state)
         place = self.place(one, ops[0], state) if ops and one.operands[0].access & capstone.CS_AC_WRITE else None
@@ -170,52 +117,49 @@ class Steps:
         size = self.width(one, ops[0], state) if one.mnemonic.split()[-1] in _STRINGS else None
         for register in {whole(name) for name in names} & {*REGISTERS} - {place}:
             passed = state.held[register].plus(Value(size)) if size and register in ("esi", "edi") else None
+            if register == "eax" and one.mnemonic in ("cwde", "cbw") or low and ops:
+                passed = whole_one if one.mnemonic != "cbw" else None
             state.held[register] = passed or self._new(one, register, state)
             if passed is None:
-                is_part = one.mnemonic[:3] == "set" or one.mnemonic == "mov"  # of the register
-                self._note(state.held[register].terms[0][0], lookup, None, most if is_part else None)
-                if one.mnemonic == "cdq":
-                    self._masks.add(state.held[register].terms[0][0])
+                made = state.held[register].terms[0][0]
+                is_part = one.mnemonic[:3] == "set" or one.mnemonic in ("mov", "cwde", *_MIXES)  # of the register
+                self._note(made, lookup, None, divided.get(register, bits if is_part else None), low)
+                self.forgotten |= {made} if is_lost else set()
+                if one.mnemonic == "cdq" and register == "edx":
+                    self._masks.add(made)
+                    self._signs[made] = state.held["eax"]
         if place is not None:
-            state.put(place, result or self._new(one, place, state), is_private=one.address in self._private)
+            state.put(place, result or self._new(one, place, state), is_private=self.is_private(one), name=name)
             if result is None:
                 made = state.held[place].terms[0][0]
                 is_same = ops[0].type == ops[-1].type == X86_OP_REG and ops[0].reg == ops[-1].reg
                 is_sign = one.mnemonic == "sar" and ops[0].size == 4 and ops[1].type == X86_OP_IMM
                 if one.mnemonic == "sbb" and is_same or is_sign and ops[1].imm & 31 == 31:
                     self._masks.add(made)
-                self._note(made, lookup, chosen, most)
+                self._note(made, lookup, chosen, bits)
+                self.forgotten |= {made} if is_lost else set()
+        elif low and ops and (at := self._part_of_stack(one, state)) is not None:
+            state.put(at, self._new(one, at, state), is_private=self.is_private(one), name=name)
+            self._note(state.held[at].terms[0][0], None, None, None, low)
         is_sure = "eflags" in names and one.mnemonic != "imul"
         if one.mnemonic in _SHIFTS:  # by nothing leaves the flags as they were
             is_sure = ops[-1].type == X86_OP_IMM and bool(ops[-1].imm & 31)
             if ops[-1].type == X86_OP_IMM and not is_sure:
                 return
+        is_followed = place is not None and (result is not None or one.mnemonic in (*_MIXES, "sar", "shr"))
         if "eflags" in names or not keeps_flags(one.mnemonic):
-            state.tested = Test(state.held[place], 0, "result") if is_sure and place is not None and result else None
-
-    @staticmethod
-    def width(one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> int | None:
-        """How many bytes an operand in memory has, or a whole row of them. None if nobody knows."""
-        if not one.mnemonic.startswith("rep"):
-            return op.size
-        count = state.held["ecx"]
-        return None if count.terms or count.base or count.const < 0 else op.size * count.const
+            state.tested = Test(state.held[place], 0, "result") if is_sure and is_followed else None
 
     def _overwrite(self, one: capstone.CsInsn, state: State) -> None:
         """Forgets all that a write to memory may change, but the place that `_assign` tells of."""
         if one.mnemonic.split()[-1] in _STRINGS:
-            row = state.held["edi"]
-            state.overwrite(row, 1 << 31, is_frames=is_frame(row), is_told=False)
+            row, size = state.held["edi"], self.width(one, one.operands[0], state)
+            state.overwrite(row, ENDLESS if size is None else size, is_frames=is_frame(row), is_told=False)
             return
         for number, op in writes(one):
             is_frames, is_told = self.is_frames(one, op, state), number == 0 and bool(op.access & capstone.CS_AC_WRITE)
-            state.overwrite(self.address(one, op, state), op.size, is_frames=is_frames, is_told=is_told)
-
-    @staticmethod
-    def is_frames(one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> bool:
-        """Whether the address of an operand in memory was made from the stack's."""
-        used = [whole(one.reg_name(each)) for each in (op.mem.base, op.mem.index) if each]
-        return any(name == "esp" or name in REGISTERS and is_frame(state.held[name]) for name in used)
+            name = self._names.get(one.address, "")
+            state.overwrite(self.address(one, op, state), op.size, is_frames=is_frames, is_told=is_told, name=name)
 
     def _lookup(self, one: capstone.CsInsn, state: State) -> tuple[int, Value] | None:
         """(where a table of bytes in the code is, the index) if one is read into an empty register."""
@@ -241,37 +185,94 @@ class Steps:
                     return other
         return None
 
-    def is_number(self, one: capstone.CsInsn, op: capstone.x86.X86Op) -> bool:
-        """Whether an operand is a number that the instruction itself gives, and no address that the linker writes."""
-        return op.type == X86_OP_IMM and one.address + one.imm_offset not in self._site
-
-    def _most_bits(self, one: capstone.CsInsn, state: State) -> int | None:
-        """The most that an instruction makes, if that has fewer bits than a register. None if it may have all."""
+    def _left(self, one: capstone.CsInsn, state: State) -> Range | None:
+        """The least and the most that an instruction makes, if that has fewer bits than a register. None if it may have
+        all."""
         name, ops = one.mnemonic, one.operands
-        if name == "and" and self.is_number(one, ops[1]) and ops[0].size == 4:
-            return ops[1].imm if ops[1].imm >= 0 else None
-        if name == "movzx":
-            return (1 << 8 * ops[1].size) - 1
-        if name == "shr" and ops[1].type == X86_OP_IMM and ops[0].size == 4 and ops[1].imm & 31:
-            return (1 << 32 - (ops[1].imm & 31)) - 1
+        if name == "cwde":
+            return signed_range(2)
+        is_told = bool(ops) and ops[0].size == 4 and ops[-1].type == X86_OP_IMM and self.is_number(one, ops[-1])
+        if name in _MIXES:
+            return self._mixed(one, state)
+        if name in ("movzx", "movsx"):
+            return Range(0, (1 << 8 * ops[1].size) - 1) if name == "movzx" else signed_range(ops[1].size)
+        if name in ("shr", "sar") and is_told and (by := ops[1].imm & 31):
+            least, most = self._ends_of(self._read(one, ops[0], state), state)
+            if name == "shr" and least < 0:
+                return Range(0, (1 << 32 - by) - 1)
+            whole_ends = signed_range(4)
+            if by <= _FEWEST:  # an end that is only a register's own tells nothing
+                least, most = (None if one == end else one for one, end in zip((least, most), whole_ends))
+            return Range(*(None if one is None else one >> by for one in (least, most)))
         if (name[:3] == "set" or name == "mov" and ops[0].size < 4) and ops[0].type == X86_OP_REG:
-            part = one.reg_name(ops[0].reg)  # MSVC 6 loads a byte like that, into a register that it has cleared
-            is_empty = state.held.get(WHOLE.get(part)) == Value() and part[-1] != "h"
-            return (1 if name[:3] == "set" else (1 << 8 * ops[0].size) - 1) if is_empty else None
+            # MSVC 6 loads a byte like that, into a register that it has cleared.
+            is_all = self._was_empty(one, state)
+            return Range(0, 1 if name[:3] == "set" else (1 << 8 * ops[0].size) - 1) if is_all else None
         return None
 
-    def _note(self, made: Symbol, lookup: tuple[int, Value] | None, chosen: Value | None, most: int | None) -> None:
-        """Keeps what is told of a value that an instruction makes. The same one is gone through again once more
-        ways lead to it: what it no longer tells is not known of it, and its most is that of all times."""
-        for known, own in (self._lookups, lookup), (self.chosen, chosen):
-            known.pop(made, None)
-            if own is not None:
-                known[made] = own
-        if most is None:
-            self._wide.add(made)
-            self.small.pop(made, None)
-        elif made not in self._wide:
-            self.small[made] = max(most, self.small.get(made, 0))
+    def _mixed(self, one: capstone.CsInsn, state: State) -> Range | None:
+        """The same of a mask or the like. One over the low bytes of a register leaves the others as they are."""
+        name, (first, second) = one.mnemonic, one.operands
+        if first.size == 4:
+            return mixed(name, *(self._ends_of(self._read(one, op, state), state) for op in (first, second)))
+        if first.type != X86_OP_REG or (part := one.reg_name(first.reg)) not in WHOLE or part[-1] == "h":
+            return None
+        above = -(1 << 8 * first.size) if name == "and" else 0  # what stands there for the bytes that are left alone
+        ends = above, above + (1 << 8 * first.size) - 1
+        if second.type == X86_OP_IMM:
+            ends = (above + second.imm % (1 << 8 * first.size),) * 2
+        return mixed(name, self._ends_of(state.held[WHOLE[part]], state), ends)
+
+    def _divided(self, one: capstone.CsInsn, state: State) -> dict[str, Range]:
+        """{register: the ends of what a division by a number leaves there}. The rest has the sign of what is divided."""
+        if one.mnemonic not in ("div", "idiv") or one.operands[0].size != 4:
+            return {}
+        by, high, low = self._read(one, one.operands[0], state), state.held["edx"], state.held["eax"]
+        if by is None or by.terms or by.base or by.const <= 0:
+            return {}
+        if one.mnemonic == "div":
+            return {"edx": Range(0, by.const - 1)}
+        (least, most), whole_ends = self._ends_of(low, state), signed_range(4)
+        if len(high.terms) != 1 or self._signs.get(high.terms[0][0]) != low:
+            least, most = whole_ends[:2]
+        found = {"edx": Range(-min(by.const - 1, max(-least, 0)), min(by.const - 1, max(most, 0)))}
+        if (least, most) != whole_ends[:2]:
+            found["eax"] = Range(*(abs(end) // by.const * (1 if end >= 0 else -1) for end in (least, most)))
+        return found
+
+    @staticmethod
+    def _was_empty(one: capstone.CsInsn, state: State) -> bool:
+        """Whether a register of which an instruction only writes the low bytes held nothing else."""
+        part = one.reg_name(one.operands[0].reg)
+        return state.held.get(WHOLE.get(part)) == Value() and part[-1] != "h"
+
+    def _low(self, one: capstone.CsInsn, state: State) -> tuple[int, Value] | None:
+        """(how many low bytes an instruction writes, what they are) if it is known to leave all others alone, or makes
+        them of the sign."""
+        name, ops = one.mnemonic, one.operands
+        if name in ("cwde", "cbw"):
+            found = self.low(state.held["eax"], 2 if name == "cwde" else 1, state)
+            return (2, found) if found else None
+        if not ops or ops[0].size not in (1, 2) or name[:3] == "set" or name.split()[-1] in _STRINGS:
+            return None
+        is_high = ops[0].type == X86_OP_REG and one.reg_name(ops[0].reg)[-1] == "h"
+        if is_high or not ops[0].access & capstone.CS_AC_WRITE:
+            return None
+        size, by = ops[0].size, ops[-1].imm & 31 if name == "sar" and ops[-1].type == X86_OP_IMM else 0
+        found = self._narrow(one, ops[1], state) if name == "mov" else None
+        if found is None:
+            was = self._narrow(one, ops[0], state) if by else None
+            least, most = self._ends_of(was, state) if was else signed_range(size)[:2]
+            made = "made", one.address, "low"
+            state.forget(made)
+            self._note(made, None, None, Range(least >> by, most >> by))
+            found = unknown(made)
+        return size, found
+
+    def _part_of_stack(self, one: capstone.CsInsn, state: State) -> int | None:
+        """The place on the stack of which an instruction writes the low bytes."""
+        at = self.address(one, one.operands[0], state) if one.operands[0].type == X86_OP_MEM else None
+        return at.const if at is not None and is_stack(at) and not at.const % 4 else None
 
     def _stack(self, one: capstone.CsInsn, state: State) -> None:
         is_push, op = one.mnemonic == "push", one.operands[0]
@@ -304,11 +305,6 @@ class Steps:
         is_kept = any(own == value for place, own in state.held.items() if isinstance(place, int))
         return register in _SAVED and is_own and not is_kept
 
-    def callee(self, one: capstone.CsInsn) -> str:
-        """The name of the function that a call leads to, or `__imp_` and that of another file's. Empty if unknown."""
-        site = self._site.get(one.address + (one.imm_offset or one.disp_offset))
-        return site.target_name if site and (one.imm_offset or site.target_name.startswith("__imp_")) else ""
-
     def _taken_off(self, call: capstone.CsInsn, depth: int) -> int | None:
         """What a function takes off the stack whose name does not tell. Only the ways behind it may."""
         return None
@@ -340,3 +336,6 @@ class Steps:
         # Nobody knows where the stack ends behind a function that has no name, or one that does not tell.
         state.held["esp"] = self._new(one, "esp", state) if taken is None else top.plus(Value(taken))
         state.tested = None
+        if is_prolog(name) and is_stack(top):  # `ebp` is where the call's return address was, and is kept there
+            state.put(top.const - 4, state.held["ebp"])
+            state.held["ebp"], state.held["esp"] = top.plus(Value(-4)), top.plus(Value(-16))

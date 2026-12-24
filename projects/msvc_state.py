@@ -7,7 +7,7 @@ variable that has no address, as `msvc_locals` tells, stays.
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass, field
 
 import capstone
@@ -22,6 +22,8 @@ WHOLE = {part: f"e{name}x" for name in "abcd" for part in (f"{name}l", f"{name}h
 }  # fmt: skip
 Place = str | int | Value
 _STACK: Symbol = ("in", 0, "esp")
+_UNSURE = "?"  # whose a place was, where ways meet that do not agree
+ENDLESS = 1 << 31  # bytes, where nobody knows how many
 _FLOAT_STORES = ("fst", "fist", "fbst", "fnst", "fnsave", "fsave")
 
 
@@ -46,7 +48,9 @@ class State:
     `ranges` is known of the unknowns. `pushed` are the places on the stack that still hold what was put there
     for a function that is called. `tested` is the comparison that the flags are still of. `is_taken`
     says whether anything but the registers of the stack may hold the address of a place on it, and `private`
-    are the places on it that are now a variable's which has no address."""
+    are the places on it that are now a variable's which has no address. `seen` are the places on the stack of which
+    anything was known on some way, held or not, each with the variable that has an address and is there, if any.
+    `shared` are the variables whose address was taken on some way: who has it may write to them."""
 
     held: dict[Place, Value]
     ranges: dict[Terms, Range] = field(default_factory=dict)
@@ -54,25 +58,48 @@ class State:
     tested: Test | None = None
     is_taken: bool = False
     private: frozenset[int] = frozenset()
+    seen: dict[Place, str] = field(default_factory=dict)
+    shared: frozenset[str] = frozenset()
 
     def copy(self, ranges: dict[Terms, Range] | None = None) -> State:
         ranges = dict(self.ranges) if ranges is None else ranges
-        return State(dict(self.held), ranges, self.pushed, self.tested, self.is_taken, self.private)
+        return State(
+            dict(self.held), ranges, self.pushed, self.tested, self.is_taken, self.private, dict(self.seen), self.shared
+        )
 
     def forget(self, symbol: Symbol) -> None:
-        for key in [key for key in self.ranges if any(one == symbol for one, _ in key)]:
+        """The low bytes of what is forgotten are as well."""
+        for key in [key for key in self.ranges if any(symbol in (one, *_inner(one)) for one, _ in key)]:
             del self.ranges[key]
 
-    def put(self, place: Place, value: Value, *, is_private: bool = False) -> None:
+    def put(self, place: Place, value: Value, *, is_private: bool = False, name: str = "") -> None:
         self.held[place] = value
+        if isinstance(place, int) or isinstance(place, Value) and is_frame(place):
+            self.seen[place] = name
         if isinstance(place, int):
             self.private = self.private | {place} if is_private else self.private - {place}
             self.pushed -= {place}
 
-    def drop(self, *, stack: bool, memory: bool = True) -> None:
-        """Forgets all that is held in memory, on the stack or elsewhere, and that others may write to."""
+    def is_lost(self, place: Place, name: str) -> bool:
+        """Whether a place on the stack that is not held was known to hold something, which nobody has changed as far as
+        the code tells. Not if another variable is there now that was written by its address."""
+        was = self.seen.get(place)
+        return was is not None and (was in (name, _UNSURE) or name not in self.shared)
+
+    def change(self, names: Collection[str]) -> None:
+        """Whatever these variables were known to hold, they may well hold something else now."""
+        self.seen = {place: name for place, name in self.seen.items() if name not in names}
+
+    def drop(self, *, stack: bool, memory: bool = True, names: Collection[str] | None = None) -> None:
+        """Forgets all that is held in memory, on the stack or elsewhere, and that others may write to. On the stack only
+        those variables are really written to that these are the `names` of, or whose address was taken: what others hold
+        is kept, if it is known whose it is."""
+        written = self.shared if names is None else self.shared | {*names}
+        kept = self.private | {place for place, name in self.seen.items() if name not in ("", _UNSURE, *written)}
+        if stack:
+            self.change(self.shared if names is None else names)
         for place in list(self.held):
-            if stack and isinstance(place, int) and place not in self.private or memory and isinstance(place, Value):
+            if stack and isinstance(place, int) and place not in kept or memory and isinstance(place, Value):
                 del self.held[place]
 
     def drop_below(self, end: int) -> None:
@@ -88,9 +115,9 @@ class State:
 
     def moved(self) -> list[int]:
         """The places on the stack that hold what was not pushed and is no variable's as far as that is known:
-        it may be there for a function that is called."""
+        it may be there for a function that is called. What the function was given itself is not, as it is above that."""
         known = self.pushed | self.private
-        return [each for each in self.held if isinstance(each, int) and each not in known]
+        return [each for each in self.held if isinstance(each, int) and each < 0 and each not in known]
 
     def settle(self, *, is_framed: bool) -> None:
         """Forgets what is behind the end of the stack, or all of it once nobody knows where that is, unless the
@@ -98,6 +125,7 @@ class State:
         end = self.held["esp"]
         if is_stack(end):
             self.drop_below(end.const)
+            self.seen = {each: own for each, own in self.seen.items() if not isinstance(each, int) or each >= end.const}
             self.pushed = frozenset(each for each in self.pushed if each >= end.const)
         else:
             self.pushed = frozenset()
@@ -110,7 +138,11 @@ class State:
         places = [each for each in self.held if isinstance(each, int)]
         if start is None or not is_stack(start):
             return [each for each in places if (self.is_taken or is_frames) and each not in self.private]
-        return [each for each in places if start.const - 4 < each < start.const + size]
+        is_open = size < ENDLESS  # else it only ends where its variable does
+        return [
+            each for each in places
+            if start.const - 4 < each < start.const + size and (is_open or each not in self.private)
+        ]  # fmt: skip
 
     def take(self, one: capstone.CsInsn) -> None:
         """Notes whether an instruction puts an address on the stack where anybody may use it."""
@@ -127,12 +159,21 @@ class State:
             used -= {"esp"}  # the frame of a function
         self.is_taken = "esp" in used or "ebp" in used and is_frame(self.held["ebp"])
 
-    def overwrite(self, start: Value | None, size: int, *, is_frames: bool, is_told: bool) -> None:
+    def overwrite(self, start: Value | None, size: int, *, is_frames: bool, is_told: bool, name: str = "") -> None:
         """Forgets what a write of so many bytes may change. `is_frames`: the address was made from the
-        stack's. `is_told`: what the place then holds is told by who asks for this."""
+        stack's. `is_told`: what the place then holds is told by who asks for this. `name` is the variable that is
+        written to, if it is one on the stack that has an address and the instruction itself names it."""
         if start is None or not is_stack(start):
-            self.drop(stack=self.is_taken or is_frames)
+            self.drop(stack=self.is_taken or is_frames, names={name} if name else None)
             return
+        if size >= ENDLESS:
+            self.change(self.shared)
+        else:  # what is written over as a whole is new, and what is left of the others was known
+            first, end = start.const, start.const + size
+            self.seen = {
+                each: own for each, own in self.seen.items() if not isinstance(each, int) or not first <= each <= end - 4
+            }
+            self.seen |= {each - each % 4: name for each in (first, end - 1) if not first <= each - each % 4 <= end - 4}
         reached = self.reached(start, size, is_frames=is_frames)
         for place in list(self.held):
             if isinstance(place, int):
@@ -141,6 +182,22 @@ class State:
                 is_other = isinstance(place, str) or bool(place.base) or not (self.is_taken or is_frame(place))
             if not is_other:
                 del self.held[place]
+
+
+def seen_on(states: Sequence[State]) -> dict[Place, str]:
+    """What was known of the stack on any of some ways."""
+    found: dict[Place, str] = {}
+    for one in states:
+        for place, name in one.seen.items():
+            found[place] = name if found.get(place, name) == name else _UNSURE
+    return found
+
+
+def _inner(symbol: Symbol) -> Iterator[Symbol]:
+    """What an unknown is the low bytes of, if it is that."""
+    if isinstance(symbol[2], tuple) and isinstance(symbol[2][1], tuple):
+        yield symbol[2][1]
+        yield from _inner(symbol[2][1])
 
 
 def _is_thread(op: capstone.x86.X86Op) -> bool:

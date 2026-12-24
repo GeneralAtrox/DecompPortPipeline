@@ -127,7 +127,9 @@ class Reach:
         if not is_within_as_told(self._flow, value, use, state, self._sizes, name):
             return False
         ends = self._flow.ends(value, one, state, LEAST, name, is_by_way=True)
-        if any(self._flow.is_forgotten(each) or addend is not None and is_lifted(value, each, addend) for each in ends):
+        if any(self._flow.is_forgotten(each.value) for each in ends):
+            return False
+        if addend is not None and any(is_lifted(value, each, addend) for each in ends):
             return False
         # What may wrap is no part, but an unknown index.
         is_told = all(self._is_first(each, size) for each in ends if not each.is_part)

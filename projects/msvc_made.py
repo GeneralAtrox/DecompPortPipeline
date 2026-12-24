@@ -6,15 +6,17 @@ from __future__ import annotations
 
 from bisect import bisect
 from collections import defaultdict
-from collections.abc import Callable, Collection, Hashable, Iterable, Iterator
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Sequence
 
 import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_loops import Loops
+from projects.msvc_names import returned_by
+from projects.msvc_parts import whole_of
 from projects.msvc_state import REGISTERS, WHOLE, State, is_stack, writes
 from projects.msvc_uses import data_of, given_to, is_cleared
-from projects.msvc_values import MEET, Symbol, Value
+from projects.msvc_values import MEET, Symbol, Value, unknown
 
 Node = Hashable  # an unknown, or a tuple of what kind it is and where: an instruction, or some of the memory
 _READS_FLAGS = ("set", "cmov", "sbb", "adc", "rcl", "rcr")
@@ -37,13 +39,15 @@ class Made:
         self._reads: set[tuple[Value, int]] = set()  # (address, bytes) of all that is read or written by
         self._away: dict[Node, list[Node]] = {}  # {an instruction: the memory it writes that nobody follows}
         self._shared: set[int] = set()  # the instructions that read what a function may have written
+        self._returned: list[Value] = []  # what the function gives back
+        self._numbers: set[Symbol] = set()  # what functions give back whose names say that it is a number
         # {where on the stack: (the instruction, what it reads or puts there)}
         self._gets: dict[int, list[tuple[int, Node]]] = defaultdict(list)
         self._puts: dict[int, list[tuple[int, Node]]] = defaultdict(list)
         for head in sorted(flow.entry):
             flags: Node = ("flags ahead", head)
             for one, state in flow.states(head):
-                if one.mnemonic[0] != "j" and one.mnemonic != "nop":
+                if one.mnemonic != "nop" and (one.mnemonic[0] != "j" or flow.is_tail(one)):
                     flags = self._note(one, state, flags)
             for after in flow.next[head]:
                 self._next[flags].add(("flags ahead", after))
@@ -51,6 +55,7 @@ class Made:
         self._heads = [*self._behind]
         self._link_slots()
         self._link_calls()
+        self._shown |= self._given_back()
         for node, values in self._values.items():
             for symbol in {symbol for value in values for symbol, _ in value.terms}:
                 self._next[symbol].add(node)
@@ -63,7 +68,8 @@ class Made:
     def _note(self, one: capstone.CsInsn, state: State, flags: Node) -> Node:
         """Adds what an instruction makes. Gives what the flags behind it were made of."""
         name, here = one.mnemonic, ("at", one.address)
-        is_call, is_float = name == "call", self._is_float(one)
+        is_tail = self._flow.is_tail(one)
+        is_call, is_float = name == "call" or is_tail, self._is_float(one)
         for op in one.operands if name != "lea" else ():
             if op.type == X86_OP_MEM:
                 width = self._flow.width(one, op, state)
@@ -96,11 +102,34 @@ class Made:
             self._calls.add(here)
         if is_call or name == "push":
             self._shown.update(values)
+        if is_call:
+            back = [("made", one.address, each) for each in ("eax", "edx")]
+            self._numbers |= set() if returned_by(self._flow.callee(one)).is_address else {*back}
+            self._returned += self._of_result([unknown(each) for each in back]) if is_tail else []
+        elif name.startswith("ret"):
+            self._returned += self._of_result([state.held[each] for each in ("eax", "edx")])
         self._write(one, state, values)
         if any(one.reg_name(each) == "eflags" for each in one.regs_access()[1]):
             self._next[here].add(("flags", one.address))
             return "flags", one.address
         return flags
+
+    def _of_result(self, held: Sequence[Value]) -> list[Value]:
+        """Those of `eax` and `edx` that the function's result is in."""
+        return [value for value, end in zip(held, (4, 8)) if self._flow.returned.size >= end]
+
+    def _given_back(self) -> set[Value]:
+        """What the function gives back that may be an address: who has called it may do anything with that. If its name
+        says that it is a number, it has to be one as it is on some way, not put together with others, and none that
+        another function gave as a number."""
+        if self._flow.returned.is_address:
+            return {*self._returned}
+        found = {one for value in self._returned for one in self._flow.sources(value) or {value}}
+        return {one for one in found if [own for _, own in one.terms] == [1] and not self._is_number(one.terms[0][0])}
+
+    def _is_number(self, symbol: Symbol) -> bool:
+        is_told = symbol[0] == MEET and bool(self._flow.came_from(symbol))  # by what it was on each way
+        return is_told or symbol in self._numbers or symbol in self._flow.small and self.is_small(symbol)
 
     def _seen(self) -> Iterator[Value]:
         yield from self._shown
@@ -137,7 +166,7 @@ class Made:
         if one.mnemonic == "pop":
             top = state.held["esp"]
             found |= {("slot", top.const // 4)} if is_stack(top) else {_STACK, _SLOTS}
-        for number, op in enumerate(one.operands) if one.mnemonic not in ("lea", "call") else ():
+        for number, op in enumerate(one.operands) if one.mnemonic not in ("lea", "call") and one.mnemonic[0] != "j" else ():
             is_read = is_float or is_row or bool(op.access & capstone.CS_AC_READ)
             if op.type != X86_OP_MEM or op.mem.segment and not is_row or number in stored or not is_read:
                 continue
@@ -165,6 +194,8 @@ class Made:
             is_frames = state.is_taken or self._flow.is_frames(one, op, state)
             pools += self._pools(self._flow.address(one, op, state), op.size, state, is_frames=is_frames)
             self._written.add((one.address, self._flow.place(one, op, state)))
+            at = self._flow.address(one, op, state)
+            self._written |= {(one.address, at.const)} if at is not None and is_stack(at) else set()
         for pool in pools:
             if pool[0] == "slot":
                 self._puts[pool[1]].append((one.address, here))
@@ -210,6 +241,10 @@ class Made:
             if one in self._known:
                 continue
             self._known.add(one)
+            if (inner := whole_of(one)) is not None:
+                self._next[inner].add(one)
+                waiting.append(inner)
+                continue
             is_left = one[2] in ("ecx", "esp") and ("at", one[1]) in self._calls  # which no function gives back
             if one[0] == "made" and not is_left:
                 is_read = not isinstance(one[2], str) and one[1:] not in self._written

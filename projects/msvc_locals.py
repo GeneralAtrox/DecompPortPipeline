@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from core.schema import RelocSite
 
@@ -43,6 +43,15 @@ _BUILT = re.compile(r"mov\t [^,]+, esp")
 _IN_BUILT = re.compile(r"\b(BYTE|WORD|DWORD|QWORD|TBYTE) PTR \[esp(?:\+(\d+))?\]")
 _BYTES = {"BYTE": 1, "WORD": 2, "DWORD": 4, "QWORD": 8, "TBYTE": 10}
 _MOVES = re.compile(r"(add|sub)\t esp, (-?\d+)")
+
+
+@dataclass(frozen=True, slots=True)
+class Locals:
+    """The offsets of the instructions that use a variable on the stack: `private` those of one whose address nobody
+    has, `names` {instruction: variable} those of all others."""
+
+    private: frozenset[int] = frozenset()
+    names: Mapping[int, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,8 +126,8 @@ def _is_framed(lines: Sequence[_Line], places: Mapping[str, int]) -> bool:
     )
 
 
-def _private(lines: Sequence[_Line], handlers: Sequence[_Line], places: Mapping[str, int]) -> set[int] | None:
-    """The instructions of variables without an address. None if anything is not understood. What a handler
+def _private(lines: Sequence[_Line], handlers: Sequence[_Line], places: Mapping[str, int]) -> Locals | None:
+    """The instructions of variables with an address and without one. None if anything is not understood. What a handler
     uses may change wherever an exception is thrown. It finds the variables by `ebp`, though the function may not."""
     named: dict[int, str] = {}
     taken: set[str] = set()
@@ -146,21 +155,27 @@ def _private(lines: Sequence[_Line], handlers: Sequence[_Line], places: Mapping[
             taken.add(name)
         else:
             named[line.at] = name
-    return {at for at, name in named.items() if name not in taken}
+    return Locals(
+        frozenset(at for at, name in named.items() if name not in taken),
+        {at: name for at, name in named.items() if name in taken},
+    )  # fmt: skip
 
 
-def private_uses(listing: str, code: bytes, sites: Sequence[RelocSite]) -> frozenset[int] | None:
-    """The offsets in the `code` of a function of all instructions that use a variable on the stack whose
-    address nobody has. Only those that hold for every function of this code in the listing. None if there is none, or
-    if one is not understood."""
+def locals_in(listing: str, code: bytes, sites: Sequence[RelocSite]) -> Locals | None:
+    """What the instructions in the `code` of a function use on the stack. Only what holds for every function of this
+    code in the listing. None if there is none, or if one is not understood."""
     fields = {site.offset + number for site in sites for number in range(4)}
-    found: list[set[int] | None] = []
+    found: list[Locals | None] = []
     for places, body in _FUNCTION.findall(listing):
         lines, *handlers = _parts(body)
         if lines and _is_same(lines, code, fields):
             known = {name: int(place) for name, place in _PLACE.findall(places)}
             found.append(_private(lines, [line for part in handlers for line in part], known))
-    return frozenset(set.intersection(*found)) if found and None not in found else None
+    if not found or None in found:
+        return None
+    first, *others = found
+    names = {at: name for at, name in first.names.items() if all(one.names.get(at) == name for one in others)}
+    return Locals(first.private.intersection(*(one.private for one in others)), names)
 
 
 def _is_same(lines: Sequence[_Line], code: bytes, fields: set[int]) -> bool:

@@ -11,6 +11,7 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from core.schema import RelocSite
 from projects.msvc_flow import MEET
 from projects.msvc_jumps import Test
+from projects.msvc_locals import Locals
 from projects.msvc_loops import Loops
 from projects.msvc_state import Place, State
 from projects.msvc_values import COUNT, Range, Symbol, Terms, Value, fitted, folded, learned, shared, told_of, unknown
@@ -29,8 +30,8 @@ def is_count(key: Terms) -> bool:
 
 
 class Counts(Loops):
-    def __init__(self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] = ()) -> None:
-        super().__init__(code, sites, private)
+    def __init__(self, code: bytes, sites: Sequence[RelocSite], own: Locals | None = None) -> None:
+        super().__init__(code, sites, own)
         for _ in range(_MOST_ROUNDS):
             self._count()
             if not (never := self._never_taken()):

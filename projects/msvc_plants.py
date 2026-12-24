@@ -24,10 +24,12 @@ from projects.msvc_fixture import SHAPE, START, TABLE, build_project, has_tools
 from projects.msvc_hidden_plants import hidden_cases
 from projects.msvc_layout import DATABASE, options_of, read_layout, split_command
 from projects.msvc_loop_plants import loop_cases
+from projects.msvc_lost_plants import lost_cases
 from projects.msvc_open_plants import open_cases
 from projects.msvc_regain_plants import regain_cases
 from projects.msvc_rest_plants import rest_cases
 from projects.msvc_side_plants import side_cases
+from projects.msvc_sign_plants import sign_cases
 from projects.msvc_slip_plants import slip_cases
 from projects.msvc_split_plants import split_cases
 from projects.msvc_trap_plants import trap_cases
@@ -219,6 +221,7 @@ def run_msvc_plants() -> PlantReport | None:
             hidden_cases(folder / "hidden"), wash_cases(folder / "wash"), wrap_cases(folder / "wrap"),
             regain_cases(folder / "regain"), split_cases(folder / "split"), side_cases(folder / "side"),
             rest_cases(folder / "rest"), open_cases(folder / "open"),
+            lost_cases(folder / "lost"), sign_cases(folder / "sign"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})

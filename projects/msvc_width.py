@@ -73,11 +73,12 @@ def _most_asked(
 
 
 def _behind(one: capstone.CsInsn) -> Iterator[int | None]:
-    is_jump = one.mnemonic[0] == "j"
-    if is_jump:
-        yield one.operands[0].imm if one.operands[0].type == X86_OP_IMM else None
+    is_jump, after = one.mnemonic[0] == "j", one.address + one.size
+    if is_jump:  # one to right behind it leads to another function, whose address the linker writes
+        is_told = one.operands[0].type == X86_OP_IMM and one.operands[0].imm != after
+        yield one.operands[0].imm if is_told else None
     if one.mnemonic != "jmp":
-        yield one.address + one.size
+        yield after
 
 
 def _addressing(one: capstone.CsInsn) -> set[str]:

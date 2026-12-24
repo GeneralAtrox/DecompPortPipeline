@@ -10,7 +10,7 @@ from __future__ import annotations
 import heapq
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
@@ -18,9 +18,10 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 from arch.base import DecoderPool
 from core.schema import RelocSite
 from projects.msvc_jumps import OTHERWISE, Test, told
-from projects.msvc_names import CDECL, convention, is_long_shift, registers_given, stack_bytes
-from projects.msvc_state import REGISTERS, Place, State, is_frame
-from projects.msvc_steps import Steps, is_room
+from projects.msvc_locals import Locals
+from projects.msvc_names import CDECL, Returned, convention, is_long_shift, registers_given, stack_bytes
+from projects.msvc_state import REGISTERS, Place, State, is_frame, seen_on
+from projects.msvc_steps import Steps, is_prolog, is_room
 from projects.msvc_values import MEET, Value, either, least_of, most_of, narrowed, unknown
 from projects.msvc_width import is_rest_used
 
@@ -44,13 +45,13 @@ def _sets_end(one: capstone.CsInsn) -> bool:
 
 
 class Flow(Steps):
-    """`sites` are all of the relocated fields in the `code`, whose bytes there may be anything. `private` are
-    the instructions that use a variable on the stack whose address nobody has."""
+    """`sites` are all of the relocated fields in the `code`, whose bytes there may be anything. `own` is what its
+    instructions use on the stack."""
 
-    _returned = 4  # how many bytes of `eax` are what the function gives back
+    returned = Returned()
 
-    def __init__(self, code: bytes, sites: Sequence[RelocSite], private: Collection[int] = ()) -> None:
-        super().__init__(code, {site.offset: site for site in sites}, frozenset(private))
+    def __init__(self, code: bytes, sites: Sequence[RelocSite], own: Locals | None = None) -> None:
+        super().__init__(code, {site.offset: site for site in sites}, own or Locals())
         self._all = list(_DECODERS.get(detail=True).disasm(code, 0))
         self._at = {one.address: index for index, one in enumerate(self._all)}
         self._heads = {0} | {
@@ -58,10 +59,13 @@ class Flow(Steps):
         }  # fmt: skip
         self._heads |= {
             one.operands[0].imm for one in self._all
-            if one.id and one.mnemonic[0] == "j" and one.operands and one.operands[0].type == X86_OP_IMM
+            if one.id and one.mnemonic[0] == "j" and not self.is_tail(one) and one.operands[0].type == X86_OP_IMM
         }  # fmt: skip
         self._heads |= {site.addend for site in sites if site.target_kind == "self"}
-        self._is_framed = any((one.mnemonic, one.op_str) == ("mov", "ebp, esp") for one in self._all[:4])
+        self._is_framed = any(
+            (one.mnemonic, one.op_str) == ("mov", "ebp, esp") or one.mnemonic == "call" and is_prolog(self.callee(one))
+            for one in self._all[:4]
+        )
         self.next = defaultdict(set, {head: self._nexts(head) for head in self._heads if head in self._at})
         # The handlers of exceptions are only reached through tables that stand elsewhere.
         tables = [site.offset for site in sites if site.kind.endswith("DIR32") and self._is_apart(site.offset)]
@@ -83,7 +87,7 @@ class Flow(Steps):
         """{register: low bytes of it that are used elsewhere} behind a call or a return. Only a function that is not
         C++ or C may be given anything in `eax`."""
         if one.mnemonic != "call":
-            return {"eax": self._returned, "edx": self._returned if self._returned == 4 else 0}
+            return {"eax": min(self.returned.size, 4), "edx": 4 if self.returned.size >= 4 else 0}
         name = self.callee(one)
         is_other = name and convention(name) is None or is_long_shift(name)
         names = ("eax", "ecx", "edx") if is_other else ("ecx", "edx")[: registers_given(name)]
@@ -101,7 +105,7 @@ class Flow(Steps):
                 continue
             seen.add(at)
             one = self._all[self._at[at]]
-            if one.mnemonic.startswith("ret"):
+            if self._is_end(one):
                 return deep // count if deep >= 0 and not deep % (4 * count) else None
             if one.mnemonic == "call" and _NEVER_RETURN.fullmatch(self.callee(one)):
                 continue
@@ -111,7 +115,7 @@ class Flow(Steps):
                 continue
             else:
                 deep += moved
-            is_way = one.mnemonic[0] == "j" and one.operands[0].type == X86_OP_IMM
+            is_way = one.mnemonic[0] == "j" and one.operands[0].type == X86_OP_IMM and not self.is_tail(one)
             waiting += [(one.operands[0].imm, deep, count)] if is_way else []
             waiting += [(at + one.size, deep, count)] if one.mnemonic != "jmp" else []
         return None
@@ -147,7 +151,7 @@ class Flow(Steps):
         for head, entry in self.entry.items():
             state = entry.copy()
             for one in self.block(head):
-                if one.mnemonic.startswith("ret"):
+                if self._is_end(one):
                     end = state.held["esp"]
                     if end.const or end.base or [(symbol[0], symbol[2], own) for symbol, own in end.terms] != _FIRST:
                         return False
@@ -240,10 +244,11 @@ class Flow(Steps):
         is_taken = any(one.is_taken for one in states) or "ebp" in met and any(
             is_frame(one.held["ebp"]) for one in states
         )
-        shared = {place for one in states for place in one.held.keys() - one.private}
-        private = frozenset.union(*(one.private for one in states)) - shared
+        others = {place for one in states for place in one.held.keys() - one.private}
+        private = frozenset.union(*(one.private for one in states)) - others
         pushed = frozenset.intersection(*(one.pushed for one in states))
-        found = State(held, ranges, pushed, tested, is_taken, private)
+        shared = frozenset.union(*(one.shared for one in states))
+        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared)
         for place in met:
             found.forget((MEET, head, place))
         found.settle(is_framed=self.is_framed(found))
@@ -277,10 +282,10 @@ class Flow(Steps):
         for last in self.block(head):
             if last.mnemonic == "call" and _NEVER_RETURN.fullmatch(self.callee(last)):
                 return set()
-        if last is None or last.mnemonic.startswith("ret"):
+        if last is None or self._is_end(last):
             return set()
         after = {last.address + last.size}
-        if last.mnemonic[0] != "j":
+        if last.mnemonic[0] != "j" or self.is_tail(last):
             found = after
         elif last.operands[0].type != X86_OP_IMM:
             found = {*self._targets(last)}
@@ -295,10 +300,10 @@ class Flow(Steps):
             self._step(last, state)
             if last.mnemonic == "call" and _NEVER_RETURN.fullmatch(self.callee(last)):
                 return []
-        if last is None or last.mnemonic.startswith("ret"):
+        if last is None or self._is_end(last):
             return []
         after = last.address + last.size
-        if last.mnemonic[0] != "j":
+        if last.mnemonic[0] != "j" or self.is_tail(last):
             return [(after, state)]
         if last.operands[0].type != X86_OP_IMM:
             return self._cases(last, state)
@@ -310,6 +315,18 @@ class Flow(Steps):
         ways = (target, last.mnemonic), (after, OTHERWISE.get(last.mnemonic, ""))
         known = [(to, told(state.ranges, state.tested, jump)) for to, jump in ways]
         return [(to, state.copy(ranges)) for to, ranges in known if ranges is not None]
+
+    def is_tail(self, one: capstone.CsInsn) -> bool:
+        """Whether a jump leads to another function, which then gives back to who has called this one."""
+        if one.mnemonic[0] != "j":
+            return False
+        if one.operands[0].type != X86_OP_IMM:
+            return not self._targets(one)
+        return (site := self.number_site(one)) is not None and site.target_kind != "self"
+
+    def _is_end(self, one: capstone.CsInsn) -> bool:
+        """Whether an instruction is the last one of a function on every way."""
+        return one.mnemonic.startswith("ret") or one.mnemonic == "jmp" and self.is_tail(one)
 
     def _targets(self, jump: capstone.CsInsn) -> list[int]:
         """Where a jump through a table leads to, or nothing if it is none."""

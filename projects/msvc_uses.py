@@ -63,8 +63,11 @@ def given_to(flow: Loops, one: capstone.CsInsn, state: State) -> list[Value]:
     name does not tell."""
     top, sizes = state.held["esp"], stack_bytes(flow.callee(one))
     slots = {*state.pushed}
-    if is_stack(top):
-        slots |= {*range(top.const, top.const + max(sizes, default=0), 4)}
+    if is_stack(top):  # ahead of them is where a function returns to, once it is jumped to
+        first = top.const + 4 * (one.mnemonic != "call")
+        slots |= {*range(first, first + max(sizes, default=0), 4)}
+        if one.mnemonic != "call" and not sizes:
+            slots |= {place for place in state.held if isinstance(place, int)}
     if state.is_taken:
         slots |= {place for place in state.held if isinstance(place, int) and place not in state.private}
     name = flow.callee(one)
@@ -105,6 +108,8 @@ def _at_addresses(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
 
 def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
     name, ops = one.mnemonic, one.operands
+    if flow.is_tail(one):
+        yield from ((value, 4, False) for value in given_to(flow, one, state))
     if name in _ASKS or name[0] == "j" or name == "pop":
         return
     if name == "call" and is_long_shift(flow.callee(one)):
@@ -112,7 +117,7 @@ def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
     elif name == "call":
         yield from ((state.held[each], 4, False) for each in _in_registers(flow, one))
     elif name.startswith("ret"):
-        yield state.held["eax"], 0, False
+        yield from ((state.held[each], 0, False) for each in ("eax", "edx")[: 1 + (flow.returned.size > 4)])
     elif name == "push":
         value = state.held.get(flow.place(one, ops[0], state))
         yield from [(value, 4, False)] if value else ()
@@ -196,7 +201,9 @@ def _forgotten(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
     end = after.held["esp"]
     for place in places:
         is_behind = one.mnemonic != "call" and is_stack(end) and place < end.const
-        if place in after.held or place in kept or is_behind:
+        if place in kept or is_behind or after.held.get(place) == state.held[place]:
+            continue
+        if place in after.held and not any(op.size < 4 for _, op in writes(one)):
             continue
         if not _is_replaced(flow, one, state, place):
             yield state.held[place], None, False
