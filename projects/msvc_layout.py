@@ -212,6 +212,11 @@ class LinkedProgram:
     def build_id(self) -> str:
         return re.sub(r"\W+", "_", self.path.stem)
 
+    @property
+    def is_mapped(self) -> bool:
+        """Whether a linker's map names the addresses."""
+        return self.symbols is not None and self.symbols.suffix.lower() == ".map"
+
     def extraction(self) -> DebugExtraction:
         if self.symbols is None:
             raise AdapterError(f"{self.path} has no map and no {SYMBOLS} beside it")

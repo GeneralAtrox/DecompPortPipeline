@@ -108,7 +108,7 @@ class MsvcTarget:
         self.unnamed: dict[PureWindowsPath | None, dict[str, set[int]]] = defaultdict(
             lambda: defaultdict(set)
         )
-        variables: dict[int, str] = {}
+        variables: dict[int, tuple[str, int]] = {}
         for symbol in program.extraction().symbols:
             if not (name := steady_name(symbol.name)):
                 continue
@@ -121,8 +121,10 @@ class MsvcTarget:
                 self.functions[name].append(symbol)
                 self.function_at.setdefault(symbol.va, symbol)
             else:
-                variables[symbol.va] = _object_of(symbol)
-        self._variables = sorted(variables.items())
+                # A map gives no sizes: what stands there is the distance to the next name.
+                size = 1 if program.is_mapped else max(symbol.size, 1)
+                variables[symbol.va] = _object_of(symbol), size
+        self._variables = [(va, *variables[va]) for va in sorted(variables)]
         # By name they are constants, even where a protector has made the section writable.
         sections = self.image.sections
         self.constants = {s.name: (s.va, len(s.data)) for s in sections if s.name == ".rdata"}
@@ -135,20 +137,33 @@ class MsvcTarget:
         best = [source for source, parts in close.items() if parts == most]
         return best[0] if most and len(best) == 1 else None
 
-    def is_taken(self, va: int, object_name: str) -> bool:
-        """Whether an address holds a variable that the map names, or lies between two of another
-        object. The linker puts what an object has of a section in one piece."""
-        at = bisect.bisect_left(self._variables, (va, ""))
+    def is_taken(self, va: int, size: int, object_name: str) -> bool:
+        """Whether any of the `size` bytes from an address on is of a variable that the map names, or
+        they lie between two of another object. The linker puts what an object has of a section in one
+        piece."""
+        at = bisect.bisect_left(self._variables, (va,))
         after = self._variables[at] if at < len(self._variables) else None
-        if after and after[0] == va:
+        if after and after[0] < va + max(size, 1):
             return True
         before = self._variables[at - 1] if at else None
+        if before and before[0] + before[2] > va:
+            return True
         if not (before and after and before[1] == after[1] != object_name.casefold()):
             return False
         try:
             return self.image.section_at(before[0], 1) == self.image.section_at(after[0], 1)
         except FormatError:
             return False
+
+    def is_named(self, va: int) -> bool:
+        """Whether a variable that the map names starts at an address."""
+        at = bisect.bisect_left(self._variables, (va,))
+        return at < len(self._variables) and self._variables[at][0] == va
+
+    def is_one_piece(self, first: int, last: int, object_name: str) -> bool:
+        """Whether the map names no variable of another object from one address to another."""
+        start, end = (bisect.bisect_left(self._variables, (va,)) for va in (first, last + 1))
+        return {row[1] for row in self._variables[start:end]} <= {object_name.casefold()}
 
     def unit(self, object_name: str, source: PureWindowsPath | str) -> UnitNames:
         return UnitNames(self, object_name, PureWindowsPath(source))
@@ -183,9 +198,7 @@ class UnitNames:
     def lacks(self, name: str) -> bool:
         """Whether the linker left a function out, as nothing calls it. A map names every function
         that is there, other lists of symbols need not."""
-        listed = self.whole.program.symbols
-        is_map = listed is not None and listed.suffix.lower() == ".map"
-        return is_map and steady_name(without_local_index(name)) not in self.symbols
+        return self.whole.program.is_mapped and steady_name(without_local_index(name)) not in self.symbols
 
     def place(self, name: str, is_static: bool = False) -> tuple[int, int]:
         """(address, size) of a function. Where several files have one of that name, it is this

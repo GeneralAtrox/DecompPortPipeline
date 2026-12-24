@@ -90,6 +90,8 @@ class LinkedTarget:
     gives (address, size) of sections by their original names, such as `.rodata`. A .dol or .rel
     does not say which of its data is read-only, so without them a constant there is unproven,
     unless it is reached through r2 or its name has a known address.
+
+    `inferred` are the names whose address is only concluded from that of others: see `_strays`.
     """
 
     def __init__(
@@ -97,10 +99,11 @@ class LinkedTarget:
         image: BinaryImage,
         symbols: Mapping[str, int | Collection[int]] | None = None,
         sections: Mapping[str, tuple[int, int]] | None = None,
+        inferred: Collection[str] = (),
     ) -> None:
         self.image = image
         self._adapter = get_adapter(image.arch)
-        self._sections = dict(sections or {})
+        self._sections, self._inferred = dict(sections or {}), frozenset(inferred)
         if unknown := self._sections.keys() - READ_ONLY_NAMES - WRITABLE_NAMES:
             raise FormatError(f"not known whether {sorted(unknown)} are read-only")
         defined = [symbol for symbol in image.symbols if symbol.section_index is not None]
@@ -160,7 +163,7 @@ class LinkedTarget:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
         addresses = self._addresses(code, va, sites, recorded)
-        found = []
+        found, strays = [], self._strays(sites, addresses) if self._inferred else {}
         for site in sites:
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
             if start + len(mask) > len(code):
@@ -171,6 +174,10 @@ class LinkedTarget:
                 continue
             if record:  # its kind is the target's, whatever the compiled one is
                 site = dataclasses.replace(site, offset=record.offset, kind=record.kind)
+            if site.offset in strays:
+                name = strays[site.offset]
+                found.append(RelocSite(site.offset, site.kind, "address", name))
+                continue
             small_data = site.kind == SMALL_DATA_KIND
             register = small_data_register(code, start) if small_data else None
             found.append(self._describe(site, address, span, symbol_id, register))
@@ -284,6 +291,22 @@ class LinkedTarget:
         if register in SMALL_DATA_REGISTERS:
             return "const" if register == 2 else "data"
         return "unclassified"
+
+    def _strays(self, sites: Sequence[RelocSite], addresses: Mapping[int, int]) -> dict[int, str]:
+        """{offset of a site: the name that is known where it leads}, if it starts at an inferred name
+        that nothing else in the code leads to. Loops end at the address behind a variable, so for one
+        that is known to be there that is no fault. Of any other the reference proves nothing."""
+        found, shown = {}, set()
+        for site in sites:
+            name, address = without_local_index(site.target_name), addresses.get(site.offset)
+            if name not in self._inferred or address is None:
+                continue
+            if address in self._name_at and address not in self._vas_of.get(name, ()):
+                found[site.offset] = self._name_at[address]
+            else:
+                shown.add(site.target_name)
+        return {site.offset: found[site.offset] for site in sites
+                if site.offset in found and site.target_name not in shown}  # fmt: skip
 
     def _is_elsewhere(self, wanted: str, address: int) -> bool:
         """Whether the image is known to have `wanted` at other addresses only."""

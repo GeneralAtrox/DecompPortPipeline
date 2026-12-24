@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from core.escape_plants import _codewarriors
+from core.line_end_plants import line_end_plants
 from core.lock_plants import HEADERS, lock_check_plants, lock_plants
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText
@@ -342,6 +343,7 @@ def inline_plants(folder: Path) -> tuple[Checks, Checks]:
     for found in (
         unit_check_plants(folder / "unit"), lock_plants(unit_refusal, tuple(_backends())),
         lock_check_plants(_checked, folder / "lock", _UNIT),
+        line_end_plants(unit_refusal, tuple(_backends()), folder / "ends"),
     ):  # fmt: skip
         faults |= found[0]
         controls |= found[1]

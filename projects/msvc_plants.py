@@ -15,6 +15,7 @@ from formats import FormatError
 from matching.multi_ver import CompileError
 from matching.permuter import permute_near_miss
 from projects.base import MODE_B, AdapterError, get_adapter, sha1_of
+from projects.msvc_alias_plants import alias_cases
 from projects.msvc_compile import MsvcUnitCompiler
 from projects.msvc_fixture import SHAPE, START, TABLE, build_project, has_tools
 from projects.msvc_layout import DATABASE, options_of, read_layout, split_command
@@ -197,7 +198,7 @@ def run_msvc_plants() -> PlantReport | None:
         found = [
             _command_cases(), _compile_cases(units, scale), _refusal_cases(units, scale),
             _adapter_cases(root, program), ({}, _permuter_case(units)),
-            trap_cases(folder / "traps"),
+            trap_cases(folder / "traps"), alias_cases(folder / "alias"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})

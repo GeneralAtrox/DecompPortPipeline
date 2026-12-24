@@ -237,7 +237,7 @@ SPOOFS = {
 _PLACE_MACROS = (
     "#define __LINE__ 9", "#undef __LINE__", '#define __FILE__ "a"', "#undef __FILE__",
     "\f#\vundef\t__LINE__", "%:undef __LINE__", "??=define __LINE__ 9", "/**/#/**/undef/**/__LINE__",
-    "#undef __LI\\\nNE__", "#und??/\nef __LINE__", "#define __LINE__(x) 9",
+    "#undef __LI\\\nNE__", "#und??/\nef __LINE__", "#define __LINE__(x) 9", "// a\r#undef __LINE__",
 )  # fmt: skip
 _ASKED = _read(b"int a;\nint b;\n#if 0\nint c;\n#else\nint d;\n#endif\n")
 _WANTED = tuple(at for at, key in enumerate(_ASKED.keys) if key == b"int")

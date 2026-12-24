@@ -13,7 +13,7 @@ _MEANT = dict(zip("=/'()!<>-", "#\\^[]|{}~"))
 _JOINED = re.compile(r"\\\n")
 _JOINED_LOOSELY = re.compile(r"\\[ \t\v\f]*\n")  # GCC allows blanks behind the backslash
 _QUOTED = r'"(?:\\.|[^"\\\n])*"' + r"|'(?:\\.|[^'\\\n])*'"
-_COMMENT = r"//[^\n]*|/\*.*?\*/"
+_COMMENT = r"//[^\r\n]*|/\*.*?\*/"
 _RAW_STRING = r'R"([^()\\\s]{0,16})\(.*?\)\1"'
 _OPEN_QUOTE = r"[\"'][^\n]*"  # one that nothing closes, to the end of its line
 _LEXERS = tuple(
@@ -133,6 +133,13 @@ def control_byte(data: bytes) -> str | None:
     return found and f"a control byte {found[0][0]:#04x}, which compilers read in different ways"
 
 
+def lone_return(data: bytes) -> str | None:
+    """What is said of a source with a carriage return that no line feed follows, or None. It ends a
+    line for CodeWarrior, a `//` too, and MSVC reads it in ways of its own."""
+    is_there = _LONE_RETURN.search(data)
+    return "there is a carriage return without a line feed in it" if is_there else None
+
+
 def pragma_words(code: str) -> Iterator[str]:
     """The first word of every pragma; empty where the text does not say it."""
     for match in _PRAGMA.finditer(code):
@@ -148,7 +155,7 @@ def _decoded(data: bytes) -> str:
 def _joined_readings(text: str) -> set[str]:
     """With and without trigraphs, and with the lines joined in either way."""
     text = text.replace("\r\n", "\n")
-    texts = {text}
+    texts = {text, text.replace("\r", "\n")}  # one alone ends a line for CodeWarrior
     if "??" in text:
         texts |= set(map(replace_trigraphs, texts))
     if "\\" not in text and "??/" not in text:
@@ -182,8 +189,8 @@ def risky_readings(data: bytes) -> tuple[Reading, ...]:
     project needs either, UTF-16 aside, which the compilers of these games can't read."""
     if b"\0" in data:
         return (Reading("there is a zero byte in it", None),)
-    if _LONE_RETURN.search(data):
-        return (Reading("there is a carriage return without a line feed in it", None),)
+    if why := lone_return(data):
+        return (Reading(why, None),)
     if _TAKEN.search(data):
         return (Reading("a `\\` in it may be half of a double-byte character", None),)
     found: dict[Reading, None] = {}

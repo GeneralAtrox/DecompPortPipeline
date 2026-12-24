@@ -20,6 +20,7 @@ from core.c_phases import (
     code_readings,
     control_byte,
     included_names,
+    lone_return,
     pragma_words,
     unshifted,
 )
@@ -133,17 +134,19 @@ def _place_marks(data: bytes) -> Counter[tuple[str, str]]:
 def place_refusal(data: bytes, before: bytes | None = None) -> str | None:
     """Why it can't be told where the text of a source comes from, or None. What the unit had
     `before` may stay, if it plainly names a line."""
+    if why := lone_return(data):
+        return why
     old = Counter() if before is None else _place_marks(before)
     for what, text in _place_marks(data) - old:
         return f"{what}, which hides where text comes from: {text[:80]}"
-    if any(what == "a `#line`" and not _PLAIN_LINE.match(text) for what, text in old):
+    if any(what == "a `#line`" and not _PLAIN_LINE.fullmatch(text) for what, text in old):
         return "a `#line` whose file only a macro tells"
     return None
 
 
 def named_places(data: bytes) -> set[str]:
     """The files that the `#line`s of a source name."""
-    found = (_PLAIN_LINE.match(text) for what, text in _place_marks(data) if what == "a `#line`")
+    found = (_PLAIN_LINE.fullmatch(text) for what, text in _place_marks(data) if what == "a `#line`")
     return {one[1] for one in found if one and one[1]}
 
 

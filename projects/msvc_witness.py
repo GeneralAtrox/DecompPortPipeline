@@ -1,8 +1,9 @@
 """Where the variables of a unit are that no map lists, and who says so.
 
 A map leaves out the `static` variables. The linker places a section of an object in one piece
-though, so one address in it gives all of them. That address comes from a public variable beside
-them, or from other functions of the unit that have the program's code. If they disagree, as MSVC 6
+though, so one address in it also gives those of the variables behind it, up to the next name of
+another object. That address comes from a public variable beside them, or from other functions of the
+unit that have the program's code. If they disagree, as MSVC 6
 orders the variables of some units anew in every compile, a variable is only known where they refer
 to it.
 
@@ -128,16 +129,19 @@ class UnitTarget:
         linked = target.slice_for(compiled, va=va, size=size)
         yield from RelocComparer(adapter, adapter).compare(linked.relocs, compiled.relocs)
 
-    def _places_in(self, name: str) -> list[_Place]:
-        """Where a function that has the program's code refers to the unit's variables."""
+    def _places_in(self, name: str, *, is_witness: bool = False) -> list[_Place]:
+        """Where a function that has the program's code refers to the unit's variables. A witness tells
+        nothing of one that it only refers to where the program has a variable of another name."""
         symbol, (va, size) = self._functions[name], self._code_of(name)
-        found = []
+        found, shown = [], set()
         for site in self._raw.relocs_by_section.get(symbol.section_index, ()):
             offset, variable = site.offset - symbol.offset, self._variables.get(site.target_name)
             if variable and site.kind == _ADDRESS and 0 <= offset <= min(size, symbol.size) - 4:
-                field = self._names.whole.image.read_va(va + offset, 4)
-                found.append((variable, int.from_bytes(field, "little") - site.addend))
-        return found
+                field = int.from_bytes(self._names.whole.image.read_va(va + offset, 4), "little")
+                found.append((variable, field - site.addend))
+                if not (site.addend and self._names.whole.is_named(field)):
+                    shown.add(variable.name)
+        return [one for one in found if one[0].name in shown] if is_witness else found
 
     @cached_property
     def _said(self) -> dict[str, list[_Place]]:
@@ -149,7 +153,7 @@ class UnitTarget:
             if self._code_of(name) is None or not (places := self._places_in(name)):
                 continue
             unlisted = {variable.name for variable, _ in places if variable.name not in listed}
-            if any(v.name in unlisted and taken(va, self._names.object_name) for v, va in places):
+            if any(v.name in unlisted and taken(va, v.size, self._names.object_name) for v, va in places):
                 continue
             try:
                 differences = list(self._differences(name, by_map, self._raw))
@@ -160,7 +164,7 @@ class UnitTarget:
                 and (other.target_name in unlisted or self._is_same_start_up(one, other))
                 for one, other, reason in differences
             ):  # fmt: skip
-                found[name] = places
+                found[name] = self._places_in(name, is_witness=True)
         return found
 
     def _is_same_start_up(self, one: RelocSite, other: RelocSite) -> bool:
@@ -181,20 +185,33 @@ class UnitTarget:
 
     def _known(self, name: str) -> dict[int | str, int]:
         """{section, or name of a variable: its address}, by those who don't owe it to `name` or to
-        a function that `name` owes its own reference to."""
+        a function that `name` owes its own reference to. Where two variables would share a byte,
+        nobody is believed but the map, and nothing is told of their sections."""
         is_start_up = _is_start_up(name)
-        seen: dict[int | str, set[int]] = defaultdict(set)
-
-        def tell(places: list[_Place]) -> None:
-            for variable, address in places:
-                seen[variable.section_index].add(address - variable.offset)
-                seen[variable.name].add(address)
-
-        tell(self._said_by_map)
+        said = list(self._said_by_map)
         for witness, places in self._said.items():
             if witness != name and not (is_start_up and witness in self._alike):
-                tell([one for one in places if self._is_apart(witness, name, one[0].name)])
-        return {what: next(iter(said)) for what, said in seen.items() if len(said) == 1}
+                said += [one for one in places if self._is_apart(witness, name, one[0].name)]
+        seen: dict[int | str, set[int]] = defaultdict(set)
+        for variable, address in said:
+            seen[variable.section_index].add(address - variable.offset)
+            seen[variable.name].add(address)
+        known = {what: next(iter(told)) for what, told in seen.items() if len(told) == 1}
+        clashing = self._clashing({what: va for what, va in known.items() if isinstance(what, str)})
+        doubtful = {self._variables[one].section_index for one in clashing}
+        public = {variable.name for variable, _ in self._said_by_map}
+        return {what: va for what, va in known.items() if what not in doubtful | (clashing - public)}
+
+    def _clashing(self, places: Mapping[str, int]) -> set[str]:
+        """The variables that share a byte with another one, if they are at these addresses."""
+        found: set[str] = set()
+        open_: list[tuple[int, str]] = []  # (end, name) of those that reach the address
+        for name, start in sorted(places.items(), key=lambda one: one[1]):
+            open_ = [one for one in open_ if one[0] > start]
+            if open_:
+                found |= {name, *(other for _, other in open_)}
+            open_.append((start + max(self._variables[name].size, 1), name))
+        return found
 
     def _is_apart(self, witness: str, name: str, variable: str) -> bool:
         texts = self._origins.of(witness, variable)
@@ -266,51 +283,78 @@ class UnitTarget:
                 raise
 
     @cached_property
-    def _by_name(self) -> LinkedTarget:
-        return LinkedTarget(self._names.whole.image, self._names.symbols, self._names.whole.constants)
-
-    @cached_property
     def _folded(self) -> dict[str, int]:
-        """{`static` function: its address}, of those that the map only gives to another file."""
-        found = {}
-        for name, symbol in self._functions.items():
-            plain = without_local_index(name)
-            if symbol.storage_class != "static" or not is_real_name(plain) or plain in self._names.own:
-                continue
-            if (place := self._code_of(name)) and not any(self._differences(name, self._by_name, self._raw)):
-                found[plain] = place[0]
+        """{`static` function: its address}, of those that the map only gives to another file. Those
+        that call others come after them: the name of one that is not known proves nothing."""
+        left = {
+            name: without_local_index(name) for name, symbol in self._functions.items()
+            if symbol.storage_class == "static" and without_local_index(name) not in self._names.own
+        }  # fmt: skip
+        left = {name: plain for name, plain in left.items() if is_real_name(plain) and self._code_of(name)}
+        found: dict[str, int] = {}
+        while left:
+            target = self._target({}, found)
+            fits = [name for name in left if not any(self._differences(name, target, self._raw))]
+            if not fits:
+                break
+            found |= {left.pop(name): self._code_of(name)[0] for name in fits}
         return found
 
     def _with(self, known: Mapping[int | str, int]) -> LinkedTarget:
         key = frozenset(known.items())
         if key not in self._linked:
-            self._linked[key] = LinkedTarget(
-                self._names.whole.image, {**self._names.symbols, **self._local(known)},
-                self._names.whole.constants,
-            )  # fmt: skip
+            self._linked[key] = self._target(known, self._folded)
         return self._linked[key]
 
-    def _local(self, known: Mapping[int | str, int]) -> dict[str, set[int]]:
+    def _target(self, known: Mapping[int | str, int], folded: Mapping[str, int]) -> LinkedTarget:
+        whole, placed = self._names.whole, self._placed(known)
+        symbols = {**self._names.symbols, **self._local(placed, folded)}
+        inferred = {without_local_index(name) for name in placed if name not in known}
+        return LinkedTarget(whole.image, symbols, whole.constants, inferred)
+
+    def _placed(self, known: Mapping[int | str, int]) -> dict[str, int]:
+        """{variable that the map does not list: its address}. One that nobody refers to is only known
+        behind another one of its section, with nothing between them that the map gives to another
+        object. What a function refers to is then no public variable, as the map lists them all, and
+        so one of its own object. Ahead of the first that is known may be the end of a public one,
+        whose size no map tells."""
+        whole, unit = self._names.whole, self._names.object_name
+        first: dict[int, int] = {}
+        for name, variable in self._variables.items():
+            section = variable.section_index
+            if name in known and section in known:
+                first[section] = min(first.get(section, variable.offset), variable.offset)
+        found = {}
+        for name, variable in self._variables.items():
+            address, section = known.get(name), variable.section_index
+            if address is None and variable.offset > first.get(section, variable.offset):
+                address = known[section] + variable.offset
+                if not whole.is_one_piece(known[section] + first[section], address, unit):
+                    continue
+            if address is not None:
+                found[name] = address
+        clashing = self._clashing(found)
+        return {
+            name: va for name, va in found.items() if name not in clashing
+            and without_local_index(name) not in self._names.own
+            and not whole.is_taken(va, self._variables[name].size, unit)
+        }  # fmt: skip
+
+    def _local(self, placed: Mapping[str, int], folded: Mapping[str, int]) -> dict[str, set[int]]:
         """The addresses of the names that only this unit has. One that is not known is nowhere, as
         another file's variable or function of that name is not meant."""
-        local: dict[str, set[int]] = defaultdict(set)
-        for symbol in self._raw.symbols:
-            name = without_local_index(symbol.name)
-            if symbol.storage_class != "static" or symbol.section_index is None:
-                continue
-            if not is_real_name(name):
-                if name in self._names.own:
-                    local[name] = self._names.own[name]
-                continue
-            if len(own := self._names.own.get(name, ())) == 1:  # else of two objects of one name
-                local[name] |= own
-            if name in self._folded:
-                local[name].add(self._folded[name])
-            if name in self._names.own or symbol.name not in self._variables:
-                continue
-            address = known.get(symbol.name)
-            if symbol.section_index in known:
-                address = known[symbol.section_index] + symbol.offset
-            if address is not None and not self._names.whole.is_taken(address, self._names.object_name):
-                local[name].add(address)
+        statics = [
+            symbol.name for symbol in self._raw.symbols
+            if symbol.storage_class == "static" and symbol.section_index is not None
+        ]  # fmt: skip
+        local: dict[str, set[int]] = {without_local_index(name): set() for name in statics}
+        for symbol_name in statics:
+            name = without_local_index(symbol_name)
+            own = self._names.own.get(name, ())
+            if len(own) == 1 or not is_real_name(name):  # else of two objects of one name
+                local[name] |= set(own)
+            if name in folded:
+                local[name].add(folded[name])
+            if symbol_name in placed and is_real_name(name):
+                local[name].add(placed[symbol_name])
         return local

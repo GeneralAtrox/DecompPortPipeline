@@ -58,10 +58,13 @@ def _codewarriors() -> dict[str, CompilerBackend]:
 
 def _is_expansion_taken(
     backend: CompilerBackend, source: str, files: dict[str, str] | None = None,
-    flags: tuple[str, ...] = (), home: Path | None = None,
+    flags: tuple[str, ...] = (), home: Path | None = None, before: str | None = None,
 ) -> bool:  # fmt: skip
     """Whether the source compiles to the wanted function and its expansion is not refused.
-    `files` are written below `home`, where the compiler then runs."""
+    `files` are written below `home`, where the compiler then runs. `before` is the whole unit from
+    before the function was filled in."""
+    if home is not None:
+        home.mkdir(parents=True, exist_ok=True)
     for name, text in (files or {}).items():
         (home / name).parent.mkdir(parents=True, exist_ok=True)
         (home / name).write_text(text, encoding="utf-8")
@@ -74,7 +77,8 @@ def _is_expansion_taken(
         made = backend_unit(job, source.encode(), folder).slice_symbol(target.symbol_id)
         if made.raw_bytes != target.raw_bytes:
             raise ValueError(f"this source does not make the function:\n{source}")
-        return expansion_refusal(job, source.encode(), folder) is None
+        old = None if before is None else before.encode()
+        return expansion_refusal(job, source.encode(), folder, baseline_source=old) is None
 
 
 def backend_unit(job: CompileJob, source: bytes, folder: Path):
