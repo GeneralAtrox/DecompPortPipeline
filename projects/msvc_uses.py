@@ -24,7 +24,7 @@ _CLEARS = {"xor": None, "sub": None, "sbb": None, "or": -1, "and": 0}  # {instru
 class Use:
     """`width` bytes are read or written at an address, or may be by who is given it. It is 0 for one that is
     only put somewhere or given back, and None for one that is lost: it may become any other address.
-    `is_named` if the instruction's own field gives the variable, `is_read` if that is an address in memory
+    `is_named` if the instruction's own field gives the address's variable, `is_read` if that is an address in memory
     which the instruction itself uses."""
 
     one: capstone.CsInsn
@@ -100,7 +100,7 @@ def _at_addresses(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
             yield from ((state.held[name], None, False) for name in _registers(one, op))
         else:
             width = flow.width(one, op, state)
-            yield value, _ENDLESS if width is None else width, flow.is_named(one)
+            yield value, _ENDLESS if width is None else width, flow.is_named(one, value)
 
 
 def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
@@ -116,18 +116,18 @@ def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
     elif name == "push":
         value = state.held.get(flow.place(one, ops[0], state))
         yield from [(value, 4, False)] if value else ()
-    elif not is_cleared(one):
+    elif not is_cleared(flow, one):
         width = _width_behind(flow, one, state)
         if width != _ENDLESS:
             yield from ((value, width, False) for value in data_of(flow, one, state))
 
 
-def is_cleared(one: capstone.CsInsn) -> bool:
+def is_cleared(flow: Loops, one: capstone.CsInsn) -> bool:
     """Whether what an instruction seems to read makes no difference."""
     if one.mnemonic not in _CLEARS or len(one.operands) != 2:
         return False
     first, second = one.operands
-    if second.type == X86_OP_IMM:
+    if flow.is_number(one, second):
         return _CLEARS[one.mnemonic] is not None and second.imm == _CLEARS[one.mnemonic]
     is_same = first.type == second.type == X86_OP_REG and first.reg == second.reg
     return is_same and _CLEARS[one.mnemonic] is None

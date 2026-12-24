@@ -25,6 +25,7 @@ from core.schema import RelocSite
 from formats import ObjectUnit
 from formats.base import SymbolDef
 from matching.reloc_compare import without_local_index
+from projects.msvc_flow import has_index
 from projects.msvc_reach import Reach
 from projects.msvc_spans import Spans
 
@@ -43,6 +44,7 @@ class VariableBounds:
         private: Callable[[bytes, Sequence[RelocSite]], Collection[int]] = lambda code, sites: (),
     ) -> None:  # fmt: skip
         self._listed, self._private = listed, private
+        self._found: dict[tuple[bytes, tuple[RelocSite, ...], bool], dict[int, str]] = {}
         empty = {section.index for section in unit.sections if section.bss}
         self._empty = {symbol.name for symbol in unit.symbols if symbol.section_index in empty}
         code = {section.index for section in unit.sections if section.executable}
@@ -65,7 +67,17 @@ class VariableBounds:
         self, code: bytes, sites: Sequence[RelocSite], is_code: bool = True
     ) -> dict[int, str]:
         """{offset of a site: its variable} of each that leads out of its variable, unless the code shows
-        that it is one of the two. The `code` starts with an instruction, or is data."""
+        that it is one of the two, or that is in it but has a register beside it that leads out. The `code` starts
+        with an instruction, or is data. The same code is asked for again and again: as a witness, and as itself."""
+        plain = bytearray(code)  # what the linker writes tells nothing that the sites don't
+        for site in sites:
+            plain[site.offset : site.offset + 4] = bytes(len(plain[site.offset : site.offset + 4]))
+        key = bytes(plain), tuple(sites), is_code
+        if key not in self._found:
+            self._found[key] = self._outside(*key)
+        return dict(self._found[key])
+
+    def _outside(self, code: bytes, sites: Sequence[RelocSite], is_code: bool) -> dict[int, str]:
         odd = [
             one for one in sites
             if one.kind == ADDRESS and one.target_name in self._sizes and not self._is_inside(one)
@@ -76,6 +88,12 @@ class VariableBounds:
             if len(proven) < len(odd) and (private := self._private(code, sites)):
                 proven |= Reach(Spans(code, sites, private), sizes).proven(odd)
             odd = [one for one in odd if one.offset not in proven]
+        if is_code and not odd:
+            named = [one for one in sites if one.kind == ADDRESS and one.target_name in self._sizes]
+            if named and has_index(code, named):
+                sizes = {one.target_name: self._size(one.target_name) for one in named}
+                out = Reach(Spans(code, sites, self._private(code, sites)), sizes).led_out()
+                odd = [one for one in named if one.offset in out]
         return {one.offset: one.target_name for one in odd}
 
 

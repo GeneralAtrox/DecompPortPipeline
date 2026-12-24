@@ -8,6 +8,7 @@ from functools import cached_property
 
 import capstone
 
+from core.schema import RelocSite
 from projects.msvc_flow import MEET, Flow
 from projects.msvc_jumps import OTHERWISE, RELATION, keeps_flags
 from projects.msvc_state import Place, State
@@ -87,9 +88,15 @@ class Loops(Flow):
             head = next(iter(self.next[head])) if len(self.next[head]) == 1 else None
         return {}
 
-    def is_named(self, one: capstone.CsInsn) -> bool:
-        """Whether an instruction gives a variable for its address itself."""
-        return bool(one.disp_offset) and one.address + one.disp_offset in self._site
+    def named(self, one: capstone.CsInsn) -> RelocSite | None:
+        """The field by which an instruction gives a variable for its address itself."""
+        return self._site.get(one.address + one.disp_offset) if one.disp_offset else None
+
+    def is_named(self, one: capstone.CsInsn, value: Value) -> bool:
+        """Whether that is the variable that the address is counted from. What stands in the registers may as well
+        make it one in another variable."""
+        site = self.named(one)
+        return site is not None and site.target_name == value.base
 
     def excluded(self, one: capstone.CsInsn) -> set[tuple[Terms, int]]:
         """(unknown part of a value, number that it is not) by the jumps that the only way here has taken."""

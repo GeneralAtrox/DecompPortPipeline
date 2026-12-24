@@ -310,8 +310,9 @@ class LinkedTarget:
         for site in sites:
             name, address = without_local_index(site.target_name), addresses.get(site.offset)
             if address is not None and site.offset in outside:
-                there = address_site(0, "", address).target_name
-                found[site.offset] = self._name_at.get(address, there)
+                there, known = address_site(0, "", address).target_name, self._name_at.get(address)
+                # A register may lead out of the variable that is known to be right here.
+                found[site.offset] = there if known in (None, name) else known
                 continue
             if address is None or (size := self._inferred.get(name)) is None:
                 continue

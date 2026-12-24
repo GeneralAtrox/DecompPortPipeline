@@ -13,7 +13,7 @@ from projects.msvc_flow import MEET
 from projects.msvc_jumps import Test
 from projects.msvc_loops import Loops
 from projects.msvc_state import Place, State
-from projects.msvc_values import COUNT, Range, Symbol, Terms, Value, folded, learned, shared, told_of, unknown
+from projects.msvc_values import COUNT, Range, Symbol, Terms, Value, fitted, folded, learned, shared, told_of, unknown
 
 _MOST_ROUNDS = 100
 _MOST_NUMBER = (1 << 31) - 1
@@ -153,7 +153,7 @@ class Counts(Loops):
 
     def held(self, state: State, place: Place) -> Value | None:
         if isinstance(place, Value) and place not in state.held:
-            place = self.put(place, _numbers(state))
+            place = self.put(place, numbers_of(state))
         return state.held.get(place)
 
     def _states(self, body: Collection[int] | None = None) -> Iterator[State]:
@@ -174,14 +174,18 @@ class Counts(Loops):
     def _settle(self) -> None:
         self.chosen = {symbol: self.put(value) for symbol, value in self.chosen.items()}
         for state in self._states():
-            numbers, ranges = _numbers(state), state.ranges
+            numbers, ranges = numbers_of(state), state.ranges
             state.held = {
                 self.put(place, numbers) if isinstance(place, Value) else place: self.put(value, numbers)
                 for place, value in state.held.items()
             }
             state.ranges = {}
             for key, own in ranges.items():
-                self._learn(state, key, own, None if is_count(key) else self.put(Value(0, key), numbers))
+                value = Value(0, key) if is_count(key) else self.put(Value(0, key), numbers)
+                if key in state.ranges or value != Value(0, key) or (left := fitted(key, own)) is None:
+                    self._learn(state, key, own, value)
+                elif left != Range():
+                    state.ranges[key] = left
             if state.tested:
                 value = self.put(state.tested.value, numbers)
                 state.tested = Test(value, state.tested.number, state.tested.kind)
@@ -239,14 +243,16 @@ class Counts(Loops):
             if number is None or step != 1 and not (is_exact and (number - first.const) % step == 0):
                 return None
             met.add(number)
-        if most > _MOST_NUMBER or any(end < most for end in ends):  # it may wrap, or get behind a row
+        if len(met) > 1 or met and most > max(met):
             return None
-        return most if not met else max(met) if len(met) == 1 and most <= max(met) else None
+        most = max(met, default=most)
+        # It may wrap, or another way back may lead it behind a row, where that no longer stops it.
+        return None if most > _MOST_NUMBER or any(end < most for end in ends) else most
 
     def _number_met(self, before: int, head: int, state: State, value: Value) -> int | None:
         """The number that a value is not where a way leads back to the first block."""
         last, test = list(self.block(before))[-1], state.tested
-        if test is None or not test.value.terms or last.mnemonic not in ("je", "jne"):
+        if test is None or not test.value.terms or test.is_of_start() or last.mnemonic not in ("je", "jne"):
             return None
         target, after = last.operands[0].imm, last.address + last.size
         if target == after or head != (target if last.mnemonic == "jne" else after):
@@ -266,7 +272,7 @@ def _row_ahead(known: Range, is_up: bool, start: int, step: int) -> tuple[int, i
     return min((row for row in rows if row[1] >= start and row[1] - row[0] + 1 >= step), default=None)
 
 
-def _numbers(state: State) -> dict[Symbol, int]:
+def numbers_of(state: State) -> dict[Symbol, int]:
     """The counts that are known exactly."""
     return {
         key[0][0]: own.least for key, own in state.ranges.items()

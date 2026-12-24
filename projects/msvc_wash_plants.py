@@ -6,6 +6,7 @@ The programs are linked as those of `msvc_alias_plants`. Nothing runs them.
 """
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 
 from projects.msvc_alias_plants import LONG, PUBLIC_BEHIND, Cases, cases_of, joined, started, swapped, verifies
@@ -90,8 +91,8 @@ _BACK = {
 _RIGHT_BACK = {
     "right_scalar": "if (v >= 16 && v < 32) { int* p = &g_my_pub[v - 16]; int a = seen(p); "
     "if (a > 3) return a * 5 + *p; return (a ^ v) + p[0] * 3; } return v;",
-    "right_small": "if (v >= 16 && v < 32) { int* p = &g_my_pub[v - 16]; int a = seen(p); g_keep = a & 7; "
-    "return zero_fn(a & 3) + g_my_pub[a & 15] * 3 + *p; } return v;",
+    "right_small": "if (v >= 16 && v < 32) { int* p = &g_my_pub[v - 16]; int a = seen(p); g_keep = a > 7; "
+    "return zero_fn(a > 3) + g_my_pub[a & 15] * 3 + *p; } return v;",
     "right_other": "if (v >= 16 && v < 32) { int* p = &g_my_pub[v - 16]; int a = seen(p); int b = long_one(v); "
     "return a + zero_fn(b) + *p * 3; } return v;",
 }
@@ -151,7 +152,7 @@ _RIGHT_WALKS = {
 }
 _MASKED = {
     "right_mask_there": "int a = long_one(v); g_my_pub[0] &= (a & 1) ? -1 : 0; "
-    "return g_my_pub[g_my_pub[0] - 1] * 3 + a;",
+    "if (g_my_pub[0] >= 1) return g_my_pub[g_my_pub[0] - 1] * 3 + a; return a;",
 }  # a mask over what memory holds, as one instruction: it was once taken for itself
 
 
@@ -177,20 +178,24 @@ _WALKER = f"{_DECLARED}extern int g_pub_target;\nstatic int z_local[2];\n{_USERS
 _AHEAD = f"{_HELPERS}int g_ahead[16];\nint of_ahead(int v) {{ g_ahead[v & 7] = v; return g_ahead[1]; }}\n"
 
 
-def _cases(root: Path, texts: dict[str, str], names: str, wrong: dict, right: dict, made: tuple[str, str]) -> tuple:
+def cases_in(root: Path, texts: dict[str, str], names: str, wrong: dict, right: Iterable[str], how: str) -> tuple:
+    """Those of the functions in `unit`, beside others of these names in all of the `texts`. `wrong` are {function:
+    (what is wrong, its right body, (what stands in it, what is wrong instead))}."""
     text, sources = texts["unit"], started(texts, f"put get long_one {names} {' '.join([*wrong, *right])}")
     build_project(root, sources)
-    faults = {f"{what}, `{name}`": ("unit", name, swapped(text, name, *made)) for name, (what, _) in wrong.items()}
+    faults = {f"{what}, `{name}`": ("unit", name, swapped(text, name, *made))
+              for name, (what, _, made) in wrong.items()}  # fmt: skip
     units = MsvcUnitCompiler(read_layout(root))
-    found = {f"`{name}` of unit.cpp, washed": verifies(units, "unit", name, text) for name in right}
-    return joined([cases_of(root, sources, faults, ", washed"), ({}, found)])
+    found = {f"`{name}` of unit.cpp{how}": verifies(units, "unit", name, text) for name in right}
+    return joined([cases_of(root, sources, faults, how), ({}, found)])
 
 
 def wash_cases(root: Path) -> tuple[Cases, Cases]:
     """(faults that were taken, right answers that were taken)"""
     walks = {"unit": _WALKER, "back": PUBLIC_BEHIND, "long": _HELPERS}
+    back, over = ({name: (*one, made) for name, one in some.items()} for some, made in ((_BACK, _MADE), (_WALKS, _END)))
     return joined([
-        _cases(root / "back", {"ahead": _AHEAD, "unit": _UNIT}, "of_ahead", _BACK, _RIGHT_BACK, _MADE),
-        _cases(root / "masks", {"ahead": _AHEAD, "unit": _MASKS}, "of_ahead", {}, _MASKED, _MADE),
-        _cases(root / "walks", walks, "of_back", _WALKS, _RIGHT_WALKS, _END),
+        cases_in(root / "back", {"ahead": _AHEAD, "unit": _UNIT}, "of_ahead", back, _RIGHT_BACK, ", washed"),
+        cases_in(root / "masks", {"ahead": _AHEAD, "unit": _MASKS}, "of_ahead", {}, _MASKED, ", washed"),
+        cases_in(root / "walks", walks, "of_back", over, _RIGHT_WALKS, ", washed"),
     ])  # fmt: skip

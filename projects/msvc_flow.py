@@ -10,14 +10,14 @@ from __future__ import annotations
 import heapq
 import re
 from collections import defaultdict
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 
 import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from arch.base import DecoderPool
 from core.schema import RelocSite
-from projects.msvc_jumps import OTHERWISE, told
+from projects.msvc_jumps import OTHERWISE, Test, told
 from projects.msvc_state import REGISTERS, Place, State, is_frame
 from projects.msvc_steps import Steps
 from projects.msvc_values import MEET, Value, either, least_of, most_of, narrowed, unknown
@@ -39,6 +39,16 @@ def _sets_end(one: capstone.CsInsn) -> bool:
     )
     named = [one.reg_name(op.reg) for op in one.operands if op.type == X86_OP_REG and op.access & capstone.CS_AC_WRITE]
     return "esp" in named and not is_moved
+
+
+def has_index(code: bytes, sites: Collection[RelocSite]) -> bool:
+    """Whether some of the fields are the address of an instruction that adds a register to it."""
+    fields = {site.offset for site in sites}
+    return any(
+        one.id and one.disp_offset and one.address + one.disp_offset in fields
+        and any(op.type == X86_OP_MEM and (op.mem.base or op.mem.index) for op in one.operands)
+        for one in _DECODERS.get(detail=True).disasm(code, 0)
+    )  # fmt: skip
 
 
 class Flow(Steps):
@@ -168,7 +178,9 @@ class Flow(Steps):
         ranges = dict(states[0].ranges)
         for one in states[1:]:
             ranges = either(ranges, one.ranges)
-        tested = states[0].tested if len(states) == 1 else None
+        tested = states[0].tested
+        if len(states) > 1:
+            tested = self._tested(states, {place: held[place] for place in met & held.keys()})
         # The frame's register may stand for an address on the stack that is no longer known as one.
         is_taken = any(one.is_taken for one in states) or "ebp" in met and any(
             is_frame(one.held["ebp"]) for one in states
@@ -184,6 +196,19 @@ class Flow(Steps):
             return False
         self.entry[head] = found
         return True
+
+    @staticmethod
+    def _tested(states: Sequence[State], met: Mapping[Place, Value]) -> Test | None:
+        """The comparison that the flags are of where ways meet: each of them has compared what then is in the same
+        place with the same number."""
+        tests = [one.tested for one in states]
+        if None in tests or len({(one.number, one.kind) for one in tests}) > 1 or tests[0].kind == "place":
+            return None
+        same = [
+            met[place] for place in sorted(met, key=repr)
+            if all(one.held.get(place) == test.value for one, test in zip(states, tests))
+        ]  # fmt: skip
+        return Test(same[0], tests[0].number, tests[0].kind, tuple(same[1:])) if same else None
 
     def block(self, head: int) -> Iterator[capstone.CsInsn]:
         for one in self._all[self._at[head] :]:

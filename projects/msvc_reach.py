@@ -4,7 +4,7 @@ registers hold tells. See `msvc_bounds` for the two shapes that compilers write.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 from itertools import combinations
@@ -20,7 +20,7 @@ from projects.msvc_made import Made, Node
 from projects.msvc_spans import LEAST, MOST, End, Spans
 from projects.msvc_state import State
 from projects.msvc_uses import Use, uses_of
-from projects.msvc_values import Range, Symbol, Value, folded, most_of, told_of
+from projects.msvc_values import Symbol, Value, folded, most_of
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,11 +32,6 @@ class _Walk:
     loop: int
     value: Value
     pointers: frozenset[Symbol]
-
-
-def _may_be(end: End, ones: Collection[tuple[Symbol, int]] = ()) -> bool:
-    """Whether the unknown rest of a value may be 0, but for some that are 1."""
-    return all(most >= sum(own for symbol, own in ones if (symbol, own) in terms) for terms, most in end.others)
 
 
 class Reach:
@@ -55,6 +50,33 @@ class Reach:
             found |= {walk.site.offset for walk in walks}
             found |= {one.offset for one in sites if any(self._asks_for(one, walk) for walk in walks)}
         return found
+
+    # --- a field within its variable -------------------------------------------------------------
+
+    def led_out(self) -> set[int]:
+        """The fields that are in their variables, but with a register beside them that is known to lead out."""
+        flow, found = self._flow, set()
+        for head in sorted(flow.entry):
+            for one, state in flow.states(head):
+                site = flow.named(one) if one.mnemonic not in ("lea", "nop") else None
+                if site is None or not 0 <= site.addend < self._sizes.get(site.target_name, 0):
+                    continue
+                for op in one.operands:
+                    is_indexed = op.type == X86_OP_MEM and (op.mem.base or op.mem.index)
+                    value = flow.address(one, op, state) if is_indexed else None
+                    if value and value.base == site.target_name and not self._is_in_field(value, one, state, op.size):
+                        found.add(site.offset)
+        return found
+
+    def _is_in_field(self, value: Value, one: capstone.CsInsn, state: State, width: int) -> bool:
+        """Whether nothing tells that an address leaves the variable that its field names, on any way. Of an unknown
+        index nothing is known. That of a loop that may be left earlier is taken for one that was found."""
+        size, name = self._sizes.get(value.base), value.base
+        if size is None:
+            return True
+        most, least = (self._flow.ends(value, one, state, end, name, is_found=True) for end in (MOST, LEAST))
+        is_beyond = any(not end.value.terms and end.value.const + width > size for end in most)
+        return not is_beyond and not any(not end.value.terms and end.value.const < 0 for end in least)
 
     # --- a distance ahead of an array ------------------------------------------------------------
 
@@ -81,16 +103,34 @@ class Reach:
     def _is_kept(self, name: str) -> bool:
         """Whether nothing leads ahead of a variable by its address, wherever that was made."""
         if name not in self._kept:
-            is_back = self._made.is_given_back(lambda value: self._flow.is_from(value, name))
-            self._kept[name] = not is_back and all(self._is_well_used(use, name) for use in self._uses)
+            is_lost = self._is_lost(lambda value: self._flow.is_from(value, name), lambda value: value.const >= 0)
+            self._kept[name] = not is_lost and all(self._is_well_used(use, name) for use in self._uses)
         return self._kept[name]
 
-    def _is_well_used(self, use: Use, name: str) -> bool:
-        """Whether an address that was made from a variable's, by whatever index, is not ahead of it. What is
-        read at a field that gives the variable itself is that field's matter."""
-        value, size = use.value, self._sizes[name]
-        if use.is_named or not self._flow.is_from(value, name):
+    def _is_lost(self, is_asked: Callable[[Value], bool], is_well: Callable[[Value], bool]) -> bool:
+        """Whether an address that is asked for may come back from a function or from memory as another one. What was
+        put into memory as it is may be used from there if it `is_well` with a number added."""
+        if self._made.is_given_back(is_asked, self._is_within):
             return True
+        return self._made.is_found_again(
+            is_asked, self._is_within,
+            lambda value: not value.base and [own for _, own in value.terms] == [1] and is_well(value),
+        )  # fmt: skip
+
+    def _is_within(self, value: Value, width: int) -> bool:
+        """Whether an index with few bits stays in its variable, whatever it is."""
+        most, size = self._flow.small, self._sizes.get(value.base, 0)
+        if value.const < 0 or any(own < 0 or symbol not in most for symbol, own in value.terms):
+            return False
+        return value.const + sum(most[symbol] * own for symbol, own in value.terms) + width <= size
+
+    def _is_well_used(self, use: Use, name: str) -> bool:
+        """Whether an address that was made from a variable's, by whatever index, is not ahead of it."""
+        value, size = use.value, self._sizes[name]
+        if not self._flow.is_from(value, name):
+            return True
+        if use.is_named:
+            return self._is_in_field(value, use.one, use.state, use.width)
         if use.width is None:
             return False
         if value.base and not value.terms:
@@ -101,7 +141,7 @@ class Reach:
         """Whether an address with an index is not ahead of its variable."""
         size, most = self._sizes[name], most_of(state.ranges, value)
         if value.base not in (name, "") or not value.terms:
-            return False
+            return value.base == name and 0 <= value.const < size
         # A count only leads down from where a loop has started. Of all else that is subtracted the most is asked for.
         factors = [own for symbol, own in value.terms if symbol[0] != COUNT or own > 0]
         if size < 2 * min(map(abs, factors), default=size):  # an index only makes sense for two elements or more
@@ -110,7 +150,7 @@ class Reach:
             return False
         ends = self._flow.ends(value, one, state, LEAST, name)
         if len(ends) == 1 and ends[0].is_part:
-            return _may_be(ends[0]) and self._is_column(value, state, size)
+            return ends[0].may_be() and self._is_column(value, state, size)
         return bool(ends) and all(self._is_first(each, size) for each in ends)
 
     @staticmethod
@@ -121,13 +161,13 @@ class Reach:
         const, terms = end.value.const, end.value.terms
         factors = sorted({own for _, own in terms})
         if not factors or const >= 0:
-            return 0 <= const < size and not end.is_part and all(own > 0 for own in factors) and _may_be(end)
+            return 0 <= const < size and not end.is_part and all(own > 0 for own in factors) and end.may_be()
         if end.is_part or factors[0] < 0:
             return False
         some = [ones for count in range(1, len(factors) + 1) for ones in combinations(terms, count)]
         return any(
             size >= 2 * max(own for _, own in ones) and 0 <= const + sum(own for _, own in ones) < factors[0]
-            and len({own for _, own in ones}) == len(ones) and _may_be(end, ones) for ones in some
+            and len({own for _, own in ones}) == len(ones) and end.may_be(ones) for ones in some
         )  # fmt: skip
 
     @staticmethod
@@ -284,12 +324,19 @@ class Reach:
         starts = [set(root.terms) for root in origins.roots] if origins else []
         unknowns, washed = {*walk.pointers, count_of(walk.loop)}, self._made.of_name(name)
         made, indexes = self._made.of_walk(unknowns), self._made.indexes_of_walk(unknowns)
-        if self._made.is_given_back(lambda each: self._is_of(each, walk, made) and self._flow.is_from(each, name)):
+
+        def is_walks(each: Value) -> bool:
+            return self._is_of(each, walk, made) and self._flow.is_from(each, name)
+
+        if self._is_lost(is_walks, lambda _: False):
             return False
         for use in self._uses:
             value, state = use.value, use.state
-            if use.is_named and not any(symbol in indexes for symbol, _ in value.terms):
-                continue
+            if use.is_named and value.base == name:
+                if not self._is_in_field(value, use.one, state, use.width):
+                    return False
+                if not any(symbol in indexes for symbol, _ in value.terms):
+                    continue
             if not self._is_of(value, walk, made) or not self._flow.is_from(value, name):
                 is_washed = use.width is not None and any(
                     symbol in washed and not self._made.is_small(symbol, own) for symbol, own in value.terms
@@ -297,7 +344,7 @@ class Reach:
                 if is_washed and self._is_of(value, walk, made):
                     return False
                 continue
-            state = self._told(value, state)
+            state = self._flow.told_bits(state)
             top = self._flow.top(value, use.one, state, name) if use.width is not None else None
             # A walk over a field that nobody reads any more is still at its end.
             if top is None or top + use.width > (size if use.width else max(size, walk.site.addend)):
@@ -307,17 +354,10 @@ class Reach:
                 return False
         return True
 
-    def _told(self, value: Value, state: State) -> State:
-        """What is held, with the most of each unknown that has fewer bits than a register."""
-        ranges = state.ranges
-        for symbol, most in self._flow.small.items():
-            ranges = told_of(ranges, ((symbol, 1),), Range(0, most)) or ranges
-        return state.copy(ranges)
-
     @staticmethod
     def _is_from_start(end: End, starts: Collection[set[tuple[Symbol, int]]]) -> bool:
         terms = {*end.value.terms}
-        return end.value.const >= 0 and _may_be(end) and (not terms or any(terms <= each for each in starts))
+        return end.value.const >= 0 and end.may_be() and (not terms or any(terms <= each for each in starts))
 
     def _asks_for(self, site: RelocSite, walk: _Walk) -> bool:
         """Whether a comparison with the end of a walk is of its very pointer, which can be there but no

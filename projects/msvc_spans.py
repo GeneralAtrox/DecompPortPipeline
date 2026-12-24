@@ -12,11 +12,11 @@ from dataclasses import dataclass, replace
 import capstone
 
 from core.schema import RelocSite
-from projects.msvc_counts import COUNT, Counts, is_count
+from projects.msvc_counts import COUNT, Counts, is_count, numbers_of
 from projects.msvc_flow import MEET
 from projects.msvc_jumps import counted_from
 from projects.msvc_state import State
-from projects.msvc_values import START, Ranges, Symbol, Terms, Value, folded, learned, parts_of, told_of
+from projects.msvc_values import START, Range, Ranges, Symbol, Terms, Value, folded, learned, parts_of, told_of
 
 LEAST, MOST = 0, 1
 _MOST_STEPS = 2000
@@ -38,16 +38,22 @@ class End:
     def moved(self, by: int) -> End:
         return replace(self, value=replace(self.value, const=self.value.const + by))
 
+    def may_be(self, ones: Collection[tuple[Symbol, int]] = ()) -> bool:
+        """Whether the unknown rest of the value may be 0, but for some that are 1."""
+        return all(most >= sum(own for symbol, own in ones if (symbol, own) in terms) for terms, most in self.others)
+
 
 @dataclass(frozen=True, slots=True)
 class _Asked:
     """`name` is the variable that an address is counted from, or empty for a number. `path` are the unknowns
-    that led here, each with its distance from the first, or None if they are no plain distance apart."""
+    that led here, each with its distance from the first, or None if they are no plain distance apart. `is_found`:
+    a loop that others leave earlier has not come to its end."""
 
     end: int
     name: str
     path: Mapping[Symbol, int | None]
     at: int = 0
+    is_found: bool = False
 
 
 class Spans(Counts):
@@ -57,16 +63,25 @@ class Spans(Counts):
         self.capped: dict[Symbol, int] = {}
         self._steps = 0
 
-    def ends(self, value: Value, one: capstone.CsInsn, state: State, end: int, name: str) -> list[End]:
+    def ends(
+        self, value: Value, one: capstone.CsInsn, state: State, end: int, name: str, *, is_found: bool = False
+    ) -> list[End]:
         """What an address ahead of an instruction is at its least or most on each way that leads there,
-        counted from the start of a variable. Nothing if it has no such end."""
+        counted from the start of a variable. Nothing if it has no such end. `is_found` as in `_Asked`."""
         self._steps, counted = 0, counted_from(value, name)
         if counted is None:
             return []
         try:
-            return self._ends(counted, state.ranges, self.block_of(one), _Asked(end, name, {}))
+            return self._ends(counted, state.ranges, self.block_of(one), _Asked(end, name, {}, is_found=is_found))
         except _EndlessError:
             return []
+
+    def told_bits(self, state: State) -> State:
+        """What is held, with the most of each unknown that has fewer bits than a register."""
+        ranges = state.ranges
+        for symbol, most in self.small.items():
+            ranges = told_of(ranges, ((symbol, 1),), Range(0, most)) or ranges
+        return state.copy(ranges)
 
     def _not(self, counted: Value, one: capstone.CsInsn) -> set[int]:
         return {number + counted.const for terms, number in self.excluded(one) if terms == counted.terms}
@@ -114,7 +129,8 @@ class Spans(Counts):
             self._check_round(symbol, at, rest, asked)
             return []
         name = asked.name if is_address else ""
-        found = self._of_meet(symbol, (ranges, block), _Asked(asked.end, name, {**asked.path, symbol: at}, at))
+        after = replace(asked, name=name, path={**asked.path, symbol: at}, at=at)
+        found = self._of_meet(symbol, (ranges, block), after)
         return [_sum(first, each, 1) for each in found]
 
     def _of_chosen(self, symbol: Symbol, value: Value, here: tuple[Ranges, int], asked: _Asked) -> list[End]:
@@ -142,7 +158,8 @@ class Spans(Counts):
             is_own = is_address and factor == 1 and self._is_in(symbol, asked.name)
             is_address = is_address and not is_own
             end = asked.end if factor > 0 else 1 - asked.end
-            own = self._of_meet(symbol, here, _Asked(end, asked.name if is_own else "", {**path, symbol: 0}))
+            after = _Asked(end, asked.name if is_own else "", {**path, symbol: 0}, is_found=asked.is_found)
+            own = self._of_meet(symbol, here, after)
             found = [_sum(one, each, factor) for one in found for each in own]
         if is_address or len(found) > _MOST_STEPS:
             raise _EndlessError
@@ -162,11 +179,24 @@ class Spans(Counts):
             if (ranges := self._known_on(symbol, state, *here)) is None:
                 continue
             came = self.held(state, symbol[2])
+            if asked.is_found and came and self._is_run_out(symbol, came, state):
+                continue
             came = counted_from(came, asked.name) if came and asked.name else came
             if came is None or came.base:
                 raise _EndlessError
             found |= dict.fromkeys(self._ends(came, ranges, before, asked))
         return list(found)
+
+    def _is_run_out(self, meet: Symbol, came: Value, state: State) -> bool:
+        """Whether a value is what is left of an index once a loop came to its end, where another way leaves the
+        same loop with it earlier: a search that has found nothing. The last round may have moved it once more."""
+        numbers = numbers_of(state)
+        for other in self.edges[meet[1]].values() if not came.terms else ():
+            found = self.held(other, meet[2])
+            steps = [own for symbol, own in found.terms if symbol[0] == COUNT and symbol in numbers] if found else []
+            if len(steps) == 1 and self.put(found, numbers) in (came, came.plus(Value(-steps[0]))):
+                return True
+        return False
 
     def _known_on(self, meet: Symbol, state: State, ranges: Ranges, block: int) -> Ranges | None:
         """What is known on one way into the block of a meet, and of that what is known behind it. None if that

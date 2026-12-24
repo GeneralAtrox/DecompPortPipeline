@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 # (what it is, the instruction or block that made it, where it was put)
-Symbol = tuple[str, int, "str | int | Value"]
+Symbol = tuple[str, int, "str | int | Value | tuple[str, str | int | Value]"]
 Terms = tuple[tuple[Symbol, int], ...]  # each symbol with its factor
 START = "start"  # what a symbol is that stands for the address of a variable
 MEET = "meet"  # and one for what a place holds where ways meet with different values
@@ -17,8 +17,6 @@ COUNT = "count"  # and one for how often a loop has gone round
 _MOST_TERMS = 6
 _LEAST, _MOST, _ALL = -(1 << 31), (1 << 31) - 1, 1 << 32  # numbers of 32 bits, and how many there are
 _MOST_WRAPS = 64
-# No index and no distance in a program is as far as this. What wraps to there, or from there, is out of any use.
-_FAR = _MOST - (1 << 16)
 
 
 def _signed(number: int) -> int:
@@ -101,7 +99,8 @@ def start_of(name: str) -> Value:
 
 
 class Range(NamedTuple):
-    """The least and the most, where they are known, and rows of numbers that it is none of."""
+    """The least and the most, where they are known, and rows of numbers that it is none of. What is known of a sum
+    that wraps may leave numbers at both ends, with a row between them: it then has no least and no most."""
 
     least: int | None = None
     most: int | None = None
@@ -110,15 +109,6 @@ class Range(NamedTuple):
     def is_none_of(self, low: int, high: int) -> bool:
         is_out = self.least is not None and high < self.least or self.most is not None and low > self.most
         return is_out or any(first <= low and high <= last for first, last in self.barred)
-
-    def near(self, end: int) -> int | None:
-        """The least, or with `end` 1 the most, if it is known but for numbers that are too far to be meant: a sum
-        that is less than another number may as well have wrapped."""
-        if self[end] is not None:
-            return self[end]
-        if end:
-            return min((first - 1 for first, last in self.barred if last >= _FAR), default=None)
-        return max((last + 1 for first, last in self.barred if first <= -_FAR), default=None)
 
     def trimmed(self) -> Range | None:
         """With its ends moved over what is barred there. None if nothing is left."""
@@ -180,10 +170,23 @@ def _rounds(value: Value, least: int, most: int, start: int) -> tuple[Terms, int
 def _with(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range] | None:
     """The ranges with what is known of an unknown now. None if nothing is left of it: the code is never
     reached then, and what was known before must not stand for it."""
-    left = known.trimmed()
+    left = fitted(key, known)
     if left is None:
         return None
     return {**ranges, key: left} if left != Range() else dict(ranges)
+
+
+def fitted(key: Terms, known: Range) -> Range | None:
+    """What is known of an unknown, with its ends moved over what is barred there. None if nothing is left."""
+    if _is_rounds(key):
+        return known.trimmed()
+    # A number of 32 bits, whose ends may be barred as any others.
+    least, most = _LEAST if known.least is None else known.least, _MOST if known.most is None else known.most
+    left = Range(least, most, known.barred).trimmed()
+    if left is None:
+        return None
+    low, high = None if left.least == _LEAST else left.least, None if left.most == _MOST else left.most
+    return Range(low, high, left.barred)
 
 
 def told_of(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range] | None:
@@ -201,7 +204,7 @@ def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) 
     if not value.terms:
         is_out = least is not None and value.const < least or most is not None and value.const > most
         return None if is_out else dict(ranges)
-    least, most = _LEAST if least is None else least, _MOST if most is None else most
+    asked, least, most = (least, most), _LEAST if least is None else least, _MOST if most is None else most
     if least > most:
         return None
     if _is_rounds(value.terms):
@@ -209,13 +212,18 @@ def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) 
         key, first, last, after = _rounds(value, least, most, max(was.least or 0, 0))
         return told_of(ranges, key, Range(first, None, _row(last + 1, after - 1)))
     key, rows = _rows(value, least, most)
+    if None in asked and any(symbol[0] == START for symbol, _ in key):
+        # How far an address is in a variable is no sum that wraps: the addresses of a program don't.
+        ends = [None if one is None else one - value.const for one in asked]
+        ends = ends if value.terms[0][1] > 0 else [None if one is None else -one for one in reversed(ends)]
+        return told_of(ranges, key, Range(*ends))
     was = ranges.get(key, Range())
     rows = [row for row in rows if not was.is_none_of(*row)]
     if not rows:
         return None
-    low, high = rows[0][0], rows[-1][1]
-    gap = _row(rows[0][1] + 1, rows[1][0] - 1) if len(rows) > 1 else frozenset()
-    return told_of(ranges, key, Range(None if low <= -_FAR else low, None if high >= _FAR else high, gap))
+    if len(rows) > 1:
+        return told_of(ranges, key, Range(rows[0][0], rows[1][1], _row(rows[0][1] + 1, rows[1][0] - 1)))
+    return told_of(ranges, key, Range(*rows[0]))
 
 
 def _row(first: int, last: int) -> frozenset[tuple[int, int]]:
@@ -267,10 +275,6 @@ def either(one: Ranges, other: Ranges) -> dict[Terms, Range]:
     return found
 
 
-def _end_of(key: Terms, known: Range, end: int) -> int | None:
-    return known[end] if _is_rounds(key) else known.near(end)
-
-
 def folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
     """(the value with the least, or with `end` 1 the most, of all that has a known one in its place,
     whether there was any)"""
@@ -280,7 +284,7 @@ def folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
         factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
         if not factor or rest or any(own.get(symbol, 0) != each * factor for symbol, each in key):
             continue
-        number = _end_of(key, known, end if factor > 0 else 1 - end)
+        number = known[end if factor > 0 else 1 - end]
         if number is None:
             continue
         symbols = {symbol for symbol, _ in key}
@@ -295,7 +299,7 @@ def parts_of(ranges: Ranges, value: Value, end: int) -> tuple[tuple[Terms, int],
     for key, known in ranges.items():
         factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
         if factor and not rest and all(own.get(symbol, 0) == each * factor for symbol, each in key):
-            number = _end_of(key, known, end if factor > 0 else 1 - end)
+            number = known[end if factor > 0 else 1 - end]
             if number is not None:
                 found.append((tuple((symbol, own[symbol]) for symbol, _ in key), number * factor))
     return tuple(sorted(found, key=repr))

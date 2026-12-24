@@ -1,7 +1,7 @@
 """What a comparison and the jump behind it tell of the two sides."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 from projects.msvc_values import START, Range, Ranges, Terms, Value, narrowed, start_of, without
@@ -33,11 +33,17 @@ def keeps_flags(mnemonic: str) -> bool:
 @dataclass(frozen=True, slots=True)
 class Test:
     """The last comparison: of a value with a number, of a `place` with one in the same variable, where both
-    are counted from its start, or whether a `result` was 0."""
+    are counted from its start, or whether a `result` was 0. `also` are values that are the same number."""
 
     value: Value
     number: int
     kind: Literal["number", "place", "result"] = "number"
+    also: tuple[Value, ...] = ()
+
+    def is_of_start(self) -> bool:
+        """Whether it hangs on where a variable is, so that numbers tell nothing of it: what is no pointer less a
+        variable's start."""
+        return self.kind != "place" and any(symbol[0] == START for symbol, _ in self.value.terms)
 
 
 def counted_from(value: Value, name: str) -> Value | None:
@@ -61,11 +67,17 @@ def test_of(first: Value | None, second: Value | None) -> Test | None:
 
 def told(ranges: Ranges, test: Test | None, jump: str) -> dict[Terms, Range] | None:
     """What is known of the unknowns where a jump is taken. None if it never is."""
-    if test is None:
-        return dict(ranges)
+    known: dict[Terms, Range] | None = dict(ranges)
+    for value in (test.value, *test.also) if test else ():
+        if known is not None:
+            known = _told_of_one(known, replace(test, value=value), jump)
+    return known
+
+
+def _told_of_one(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | None:
     value, number = test.value, test.number
-    if test.kind != "place" and any(symbol[0] == START for symbol, _ in value.terms):
-        return dict(ranges)  # what is no pointer less a variable's start tells nothing
+    if test.is_of_start():
+        return dict(ranges)
     if jump == "jne":
         return without(ranges, value, number, number)
     if jump in _SIGNS and test.kind != "place" and not number:

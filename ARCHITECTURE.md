@@ -286,7 +286,7 @@ D:\DecompilePipeline\
 │   ├── msvc_names.py            # How a function takes its arguments, and how many bytes of them are on the stack, read from its Visual C++ name
 │   ├── msvc_uses.py             # What a function does with the addresses it holds: reads, writes, hands on, gives back, stores or loses them
 │   ├── msvc_made.py             # What was made of an address or of how far a walk is, by any instruction, in memory, on the stack, as a float or by a function that was given it
-│   ├── msvc_reach.py            # Which distances out of a variable the code proves right: `array[i - 1]`, and a walk that ends there and does nothing behind it
+│   ├── msvc_reach.py            # Which distances out of a variable the code proves right: `array[i - 1]`, and a walk that ends there and does nothing behind it; and which fields in one have a register beside them that leads out
 │   ├── msvc_listing.py          # The compiles that write a listing: the true sizes of variables without a value, and the code with its variables' names
 │   ├── msvc_locals.py           # Which instructions use a variable on the stack that nobody has the address of, by the listing of the code
 │   ├── msvc_trap_plants.py      # Wrong functions that their own unit or a folded one seems to vouch for, and forged `#line`s, for `msvc_plants.py`
@@ -299,6 +299,7 @@ D:\DecompilePipeline\
 │   ├── msvc_drift_plants.py     # Wrong functions whose pointer or index gets past a proof where ways meet or behind a call, and right ones that come close, for `msvc_plants.py`
 │   ├── msvc_hidden_plants.py    # Wrong functions that hide an address or an index from a proof, by an earlier round, a long sum, a mask, a callee or a wrapped multiple, and right ones that come close, for `msvc_plants.py`
 │   ├── msvc_wash_plants.py      # Wrong functions that wash an address or a walk's distance through masks, products, floats, memory or functions that give it back, and right ones that come close, for `msvc_plants.py`
+│   ├── msvc_regain_plants.py    # Wrong functions that get back an address or a number that a proof had given up: from memory, from a callee, in parts, by a field of another variable, at the far end of 32 bits or behind a mask, and right ones that come close, for `msvc_plants.py`
 │   ├── msvc_wrap_plants.py      # Wrong functions with a number that wraps at 32 bits or a stack that ends elsewhere behind a call, right ones where ways meet in a loop, and what comparisons tell, for `msvc_plants.py`
 │   ├── msvc_plants.py           # Faults that the adapter has to refuse, for `dp.py audit --plant`; needs MSVC 6.5
 │   ├── generic_splat.py         # splat + asm-differ adapter (N64/PS1/PS2/PSP/Saturn/GBA/NDS)

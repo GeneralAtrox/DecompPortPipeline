@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from bisect import bisect
 from collections import defaultdict
-from collections.abc import Callable, Collection, Hashable, Iterable
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator
 
 import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG
@@ -35,12 +35,12 @@ class Made:
         self._calls: set[Node] = set()
         self._known: set[Symbol] = set()
         self._written: set[tuple[int, object]] = set()  # (instruction, place in memory that it writes)
-        # The unknowns in all that is read by, given to functions, or put where others may read it.
-        self._shown: set[Symbol] = set()
+        self._shown: set[Value] = set()  # all that is given to functions, or put where others may read it
+        self._reads: set[tuple[Value, int]] = set()  # (address, bytes) of all that is read or written by
+        self._away: dict[Node, list[Node]] = {}  # {an instruction: the memory it writes that nobody follows}
         # {where on the stack: (the instruction, what it reads or puts there)}
         self._gets: dict[int, list[tuple[int, Node]]] = defaultdict(list)
         self._puts: dict[int, list[tuple[int, Node]]] = defaultdict(list)
-        self._read_by: set[Symbol] = set()  # those that are read by as they are, and are no index
         for head in sorted(flow.entry):
             flags: Node = ("flags ahead", head)
             for one, state in flow.states(head):
@@ -48,12 +48,14 @@ class Made:
                     flags = self._note(one, state, flags)
             for after in flow.next[head]:
                 self._next[flags].add(("flags ahead", after))
+        self._behind = self._ways_behind()
+        self._heads = [*self._behind]
         self._link_slots()
         for node, values in self._values.items():
             for symbol in {symbol for value in values for symbol, _ in value.terms}:
                 self._next[symbol].add(node)
                 self._link(symbol)
-        for symbol in self._shown:
+        for symbol in {symbol for value in self._seen() for symbol, _ in value.terms}:
             self._link(symbol)
 
     # --- what each instruction does --------------------------------------------------------------
@@ -64,10 +66,9 @@ class Made:
         is_call, is_float = name == "call", self._is_float(one)
         for op in one.operands if name != "lea" else ():
             if op.type == X86_OP_MEM:
-                values = self._address(one, op, state)
-                self._show(values)
-                plain = [value for value in values if not value.base]
-                self._read_by |= {symbol for value in plain for symbol, own in value.terms if own == 1}
+                width = self._flow.width(one, op, state)
+                width = _ENDLESS if width is None else width
+                self._reads |= {(value, width) for value in self._address(one, op, state)}
         pools, held = self._read(one, state, is_float=is_float)
         for pool in pools:
             if pool[0] == "slot":
@@ -78,7 +79,7 @@ class Made:
         self._next["reached", one.address].add(("read", one.address))
         self._values["reached", one.address].update(held)
         values = given_to(self._flow, one, state) if is_call else data_of(self._flow, one, state)
-        values = [] if is_cleared(one) else values
+        values = [] if is_cleared(self._flow, one) else values
         self._values[here].update(values)
         if name.startswith(_READS_FLAGS):
             self._next[flags].add(here)
@@ -94,15 +95,16 @@ class Made:
                     self._puts[each].append((one.address, ("out", one.address)))
             self._next[here].add(("out", one.address))
         if is_call or name == "push":
-            self._show(values)
+            self._shown.update(values)
         self._write(one, state, values)
         if any(one.reg_name(each) == "eflags" for each in one.regs_access()[1]):
             self._next[here].add(("flags", one.address))
             return "flags", one.address
         return flags
 
-    def _show(self, values: Iterable[Value]) -> None:
-        self._shown |= {symbol for value in values for symbol, own in value.terms if not self.is_small(symbol, own)}
+    def _seen(self) -> Iterator[Value]:
+        yield from self._shown
+        yield from (value for value, _ in self._reads)
 
     @staticmethod
     def _is_float(one: capstone.CsInsn) -> bool:
@@ -160,7 +162,7 @@ class Made:
             pools = self._pools(state.held["edi"], self._flow.width(one, one.operands[0], state), state,
                                 is_frames=True)  # fmt: skip
         for _, op in writes(one):
-            is_frames = self._flow.is_frames(one, op, state)
+            is_frames = state.is_taken or self._flow.is_frames(one, op, state)
             pools += self._pools(self._flow.address(one, op, state), op.size, state, is_frames=is_frames)
             self._written.add((one.address, self._flow.place(one, op, state)))
         for pool in pools:
@@ -168,26 +170,31 @@ class Made:
                 self._puts[pool[1]].append((one.address, here))
             self._next[here].add(pool)
             self._next[pool].add(_SLOTS if pool == _STACK or pool[0] == "slot" else _ANYWHERE)
-            if pool[0] in ("variable", "unnamed"):
-                self._show(values)
+            if pool[0] != "slot":
+                self._shown.update(values)
+                self._away.setdefault(here, []).append(pool)
 
     def _link_slots(self) -> None:
         """What is put on the stack is what is read there later on."""
-        behind: dict[int, set[int]] = {}  # {block: all that a way leads to from it}
-        for head in self._flow.entry:
+        for number, gets in self._gets.items():
+            for at, node in self._puts[number]:
+                self._next[node] |= {read for to, read in gets if self._is_behind(at, to)}
+
+    def _ways_behind(self) -> dict[int, set[int]]:
+        """{block: all that a way leads to from it}"""
+        behind: dict[int, set[int]] = {}
+        for head in sorted(self._flow.entry):
             waiting, behind[head] = [*self._flow.next[head]], set()
             while waiting:
                 if (one := waiting.pop()) not in behind[head]:
                     behind[head].add(one)
                     waiting += self._flow.next[one]
-        heads = sorted(behind)
-        for number, gets in self._gets.items():
-            for at, node in self._puts[number]:
-                head = heads[bisect(heads, at) - 1]
-                for to, read in gets:
-                    other = heads[bisect(heads, to) - 1]
-                    if other in behind[head] or other == head and at < to:
-                        self._next[node].add(read)
+        return behind
+
+    def _is_behind(self, at: int, to: int) -> bool:
+        """Whether a way leads from one instruction to another."""
+        head, other = (self._heads[bisect(self._heads, one) - 1] for one in (at, to))
+        return other in self._behind[head] or other == head and at < to
 
     # --- what the unknowns are -------------------------------------------------------------------
 
@@ -249,14 +256,33 @@ class Made:
         found = self._of(made, self._is_far)
         return {one for one in found if one[0] == "made" or one[0] == MEET and not self._moves_on(one)}
 
-    def is_given_back(self, is_asked: Callable[[Value], bool]) -> bool:
+    def is_given_back(self, is_asked: Callable[[Value], bool], is_within: Callable[[Value, int], bool]) -> bool:
         """Whether anything that a function made, which was given an address that is asked for, may be an address
         again: it is read by, given to another function, or put where others may read it. That may be any other
-        address, whatever type the function gives back. What it only put on the stack has to be read by as it is."""
+        address, whatever type the function gives back, or a part of one, however few bits that has. Only what is
+        known to read `is_within` a variable is none."""
         given = self._calls & self._of(self._given(is_asked), lambda one: one[0] in _ANSWERS)
-        put = {each for one in given for each in self._next[one] if each[0] == "out"}
-        back, by_put = self._of(given, lambda one: one[0] in _ANSWERS), self._of(put, lambda one: one[0] in _FLAGS)
-        return not self._shown.isdisjoint(back) or not self._read_by.isdisjoint(by_put)
+        return self._is_seen(self._of(given, lambda one: one[0] in _FLAGS), is_within)
+
+    def _is_seen(self, some: Collection[Node], is_within: Callable[[Value, int], bool]) -> bool:
+        seen = [*self._shown, *(value for value, width in self._reads if not is_within(value, width))]
+        return any(symbol in some for value in seen for symbol, _ in value.terms)
+
+    def is_found_again(self, is_asked: Callable[[Value], bool], is_within: Callable[[Value, int], bool],
+                       is_well: Callable[[Value], bool]) -> bool:  # fmt: skip
+        """The same for an address that is asked for and was put where nobody follows it: in a variable, or by an
+        address that is not known. All that is read there may be it, and any function behind that may read it. What
+        was only read is still the address, and may be used in ways that go `is_well` with it."""
+        away = [here for here in self._away if any(map(is_asked, self._values[here]))]
+        if not away:
+            return False
+        pools = {pool for here in away for pool in self._away[here]}
+        calls = {one for one in self._calls if any(self._is_behind(here[1], one[1]) for here in away)}
+        plain = self._of(pools, lambda one: one[0] in ("at", "reached", *_ANSWERS))
+        found = self._of([*pools, *calls], lambda one: one[0] in _FLAGS)
+        if self._is_seen(found - plain, is_within):
+            return True
+        return any(symbol in plain for value in self._seen() for symbol, _ in value.terms if not is_well(value))
 
     def _given(self, is_asked: Callable[[Value], bool]) -> list[Node]:
         return [node for node, values in self._values.items() if any(map(is_asked, values))]

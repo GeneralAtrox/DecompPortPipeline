@@ -20,6 +20,7 @@ _LOST_IN_CALLS = ("eax", "ecx", "edx")
 _MAKES_ROOM = re.compile(r"_*(?:chkstk|alloca_probe)(_\w+)?")
 _SHIFTS = ("shl", "shr", "sar", "shld", "shrd")
 _SAVED = ("ebx", "esi", "edi", "ebp")  # what a function has to give back as it was
+BEFORE = "before"  # what a place held that the same instruction then writes to
 _STRINGS = ("movsb", "movsw", "movsd", "stosb", "stosw", "stosd")
 
 
@@ -79,11 +80,13 @@ class Steps:
         is_private = one.address in self._private
         # What a variable without an address held there says nothing of another one that has its place now.
         if place not in state.held or place in state.private and not is_private:
-            state.put(place, self._new(one, place, state), is_private=is_private)
+            is_written = bool(op.access & capstone.CS_AC_WRITE)  # it then holds something else behind this
+            made = self._new(one, (BEFORE, place) if is_written else place, state)
+            state.put(place, made, is_private=is_private)
         return state.held[place]
 
     @staticmethod
-    def _new(one: capstone.CsInsn, place: Place, state: State) -> Value:
+    def _new(one: capstone.CsInsn, place: Place | tuple[str, Place], state: State) -> Value:
         symbol = ("made", one.address, place)
         state.forget(symbol)
         return unknown(symbol)
@@ -214,11 +217,14 @@ class Steps:
                     return other
         return None
 
-    @staticmethod
-    def _most_bits(one: capstone.CsInsn, state: State) -> int | None:
+    def is_number(self, one: capstone.CsInsn, op: capstone.x86.X86Op) -> bool:
+        """Whether an operand is a number that the instruction itself gives, and no address that the linker writes."""
+        return op.type == X86_OP_IMM and one.address + one.imm_offset not in self._site
+
+    def _most_bits(self, one: capstone.CsInsn, state: State) -> int | None:
         """The most that an instruction makes, if that has fewer bits than a register. None if it may have all."""
         name, ops = one.mnemonic, one.operands
-        if name == "and" and ops[1].type == X86_OP_IMM and ops[0].size == 4:
+        if name == "and" and self.is_number(one, ops[1]) and ops[0].size == 4:
             return ops[1].imm if ops[1].imm >= 0 else None
         if name == "movzx":
             return (1 << 8 * ops[1].size) - 1
@@ -236,8 +242,6 @@ class Steps:
             known.pop(made, None)
             if own is not None:
                 known[made] = own
-        if chosen is not None and made in dict(chosen.terms):  # what was read there has the same name
-            del self.chosen[made]
 
     def _stack(self, one: capstone.CsInsn, state: State) -> None:
         is_push, op = one.mnemonic == "push", one.operands[0]

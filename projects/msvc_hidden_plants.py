@@ -189,7 +189,8 @@ _COMPARED = {
     ),
     "four times an index, taken away": (
         lambda: (narrowed({}, Value(8, ((_V, -4),)), -56, None), without({}, unknown(_V), 64, 64)),
-        ({((_V, 4),): Range(None, 64)}, {((_V, 1),): _BARRED}),
+        # What it is at least is only where the sum would wrap.
+        ({((_V, 4),): Range(9 - (1 << 31), 64)}, {((_V, 1),): _BARRED}),
     ),
 }  # fmt: skip
 # Functions that take any number of arguments, of which their names do not tell how many bytes there are.
