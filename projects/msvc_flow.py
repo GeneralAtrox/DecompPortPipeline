@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import heapq
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 import capstone
@@ -17,6 +17,7 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from arch.base import DecoderPool
 from core.schema import RelocSite
+from projects.msvc_jumps import OTHERWISE, Test, keeps_flags, test_of, told
 from projects.msvc_values import Range, Symbol, Terms, Value, either, least_of, most_of, narrowed, unknown
 
 _DECODERS = DecoderPool(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
@@ -26,20 +27,19 @@ _WHOLE = {part: f"e{name}x" for name in "abcd" for part in (f"{name}l", f"{name}
 }  # fmt: skip
 _LOST_IN_CALLS = ("eax", "ecx", "edx")
 _STACK: Symbol = ("in", 0, "esp")
+_NEVER_RETURN = ("__CxxThrowException@8",)
 _CDECL = ("@@YA", "@@SA")
 MEET = "meet"
 _MOST_VISITS = 60
-# {jump: the (least, most) of what is compared, less the number it is compared with, if it is taken}. Of an
-# unsigned comparison the least is 0 itself.
-_TAKEN: dict[str, tuple[int | None, int | None]] = {
-    "jl": (None, -1), "jle": (None, 0), "jg": (1, None), "jge": (0, None), "je": (0, 0),
-}  # fmt: skip
-OTHERWISE = {"jl": "jge", "jge": "jl", "jle": "jg", "jg": "jle", "jne": "je", "je": "jne",
-              "jb": "jae", "jae": "jb", "jbe": "ja", "ja": "jbe"}  # fmt: skip
-_UNSIGNED = {"jb": -1, "jbe": 0}
 Place = str | int | Value
 _OUTSIDE = -1  # the block ahead of the first
+_STRINGS = ("movsb", "movsw", "movsd", "stosb", "stosw", "stosd")
 _FLOAT_STORES = ("fst", "fstp", "fist", "fistp")
+
+
+def whole(name: str) -> str:
+    """The 32-bit register that a register is part of."""
+    return _WHOLE.get(name, name)
 
 
 def _is_stack(value: Value) -> bool:
@@ -49,13 +49,12 @@ def _is_stack(value: Value) -> bool:
 @dataclass
 class State:
     """`held` is what each place holds: a register, a distance from where the stack was, or an address.
-    `ranges` is known of the unknowns. `tested` is the last comparison: the value, the number, and whether
-    it only tells if the two are the same."""
+    `ranges` is known of the unknowns. `tested` is the comparison that the flags are still of."""
 
     held: dict[Place, Value]
     ranges: dict[Terms, Range] = field(default_factory=dict)
     pushed: int = 0  # bytes since the last call
-    tested: tuple[Value, int, bool] | None = None
+    tested: Test | None = None
 
     def copy(self, ranges: dict[Terms, Range] | None = None) -> State:
         return State(dict(self.held), dict(self.ranges) if ranges is None else ranges, self.pushed, self.tested)
@@ -160,6 +159,9 @@ class Flow:
         state, last = self.entry[head].copy(), None
         for last in self.block(head):
             self._step(last, state)
+            site = self._site.get(last.address + 1) if last.mnemonic == "call" else None
+            if site and site.target_name in _NEVER_RETURN:
+                return []
         if last is None or last.mnemonic.startswith("ret"):
             return []
         after = last.address + last.size
@@ -170,22 +172,8 @@ class Flow:
         target = last.operands[0].imm
         if last.mnemonic == "jmp":
             return [(target, state)]
-        taken = self._told(state, last.mnemonic)
-        return [(target, taken), (after, self._told(state, OTHERWISE.get(last.mnemonic, "")))]
-
-    @staticmethod
-    def _told(state: State, jump: str) -> State:
-        if state.tested is None:
-            return state.copy()
-        value, number, is_same_only = state.tested
-        if is_same_only and jump != "je":
-            return state.copy()
-        if jump in _UNSIGNED and number >= 0:
-            return state.copy(narrowed(state.ranges, value, 0, number + _UNSIGNED[jump]))
-        if jump not in _TAKEN:
-            return state.copy()
-        ends = (None if end is None else number + end for end in _TAKEN[jump])
-        return state.copy(narrowed(state.ranges, value, *ends))
+        ways = (target, last.mnemonic), (after, OTHERWISE.get(last.mnemonic, ""))
+        return [(to, state.copy(told(state.ranges, state.tested, jump))) for to, jump in ways]
 
     def _cases(self, jump: capstone.CsInsn, state: State) -> list[tuple[int, State]]:
         """The ways of a jump through a table, each with the range that the index then has."""
@@ -297,12 +285,10 @@ class Flow:
         elif name in ("push", "pop"):
             self._stack(one, state)
         elif name in ("cmp", "test"):
-            state.tested = None
             first, second = (self._read(one, op, state) for op in ops)
             if name == "test":
                 second = Value() if first and first == second else None
-            if first and second and not (second.terms or second.base):
-                state.tested = first, second.const, False
+            state.tested = test_of(first, second)
         else:
             self._assign(one, state)
 
@@ -313,16 +299,27 @@ class Flow:
         lookup = self._lookup(one, state)
         place = self.place(one, ops[0], state) if ops and one.operands[0].access & capstone.CS_AC_WRITE else None
         names = {one.reg_name(register) for register in written}
-        for whole in {_WHOLE.get(name, name) for name in names} & {*_REGISTERS} - {place}:
-            state.held[whole] = self._new(one, whole, state)
+        size = self.width(one, ops[0], state) if one.mnemonic.split()[-1] in _STRINGS else None
+        for register in {whole(name) for name in names} & {*_REGISTERS} - {place}:
+            passed = state.held[register].plus(Value(size)) if size and register in ("esi", "edi") else None
+            state.held[register] = passed or self._new(one, register, state)
             if lookup:
-                self._lookups[state.held[whole].terms[0][0]] = lookup
+                self._lookups[state.held[register].terms[0][0]] = lookup
         if place is not None:
             state.held[place] = result or self._new(one, place, state)
             if lookup:
                 self._lookups[state.held[place].terms[0][0]] = lookup
-        if "eflags" in names:
-            state.tested = (state.held[place], 0, True) if place is not None and result else None
+        if "eflags" in names or not keeps_flags(one.mnemonic):
+            is_told = "eflags" in names and one.mnemonic != "imul" and place is not None and result
+            state.tested = Test(state.held[place], 0, "result") if is_told else None
+
+    @staticmethod
+    def width(one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> int | None:
+        """How many bytes an operand in memory has, or a whole row of them. None if nobody knows."""
+        if not one.mnemonic.startswith("rep"):
+            return op.size
+        count = state.held["ecx"]
+        return None if count.terms or count.base or count.const < 0 else op.size * count.const
 
     def _overwrite(self, one: capstone.CsInsn, state: State) -> None:
         """Forgets the places on the stack that a number of another size, or a whole row, is written to."""
@@ -351,8 +348,8 @@ class Flow:
         site = self._site.get(one.address + one.disp_offset) if one.disp_offset else None
         if site is None or site.target_kind != "self":
             return None
-        whole = _WHOLE.get(one.reg_name(one.operands[0].reg))
-        if one.mnemonic == "mov" and state.held.get(whole) != Value():
+        register = _WHOLE.get(one.reg_name(one.operands[0].reg))
+        if one.mnemonic == "mov" and state.held.get(register) != Value():
             return None
         found = self.address(one, one.operands[1], state)
         return (site.addend, Value(0, found.terms).plus(Value(found.const - site.addend))) if found else None

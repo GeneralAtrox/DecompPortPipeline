@@ -33,10 +33,13 @@ class Value:
         factors = dict(self.terms)
         for symbol, factor in other.terms:
             factors[symbol] = _signed(factors.get(symbol, 0) + factor)
+        base = self.base or other.base
+        if base and factors.get(start := ("start", 0, base)) == -1:  # how far it is from the variable's start
+            base, factors[start] = "", 0
         terms = tuple(sorted(((s, f) for s, f in factors.items() if f), key=repr))
         if len(terms) > _MOST_TERMS:
             return None
-        return Value(_signed(self.const + other.const), terms, self.base or other.base)
+        return Value(_signed(self.const + other.const), terms, base)
 
     def times(self, factor: int) -> Value | None:
         if self.base and factor != 1:
@@ -45,10 +48,11 @@ class Value:
         return Value(_signed(self.const * factor), terms, self.base)
 
     def minus(self, other: Value) -> Value | None:
-        if other.base:
-            if other.base != self.base:
-                return None
+        if other.base and other.base == self.base:
             return Value(self.const, self.terms).minus(Value(other.const, other.terms))
+        if other.base:
+            less = self.minus(Value(other.const, other.terms))
+            return less and less.plus(start_of(other.base).times(-1))
         return self.plus(other.times(-1))
 
     def replaced(self, symbol: Symbol, value: Value) -> Value | None:
@@ -63,12 +67,17 @@ def unknown(symbol: Symbol) -> Value:
     return Value(0, ((symbol, 1),))
 
 
+def start_of(name: str) -> Value:
+    """The address of a variable as an unknown."""
+    return unknown(("start", 0, name))
+
+
 # --- what comparisons tell of the unknown part ---------------------------------------------------
 
 Ranges = Mapping[Terms, Range]
 
 
-def _shared(terms: Terms) -> tuple[Terms, int]:
+def shared(terms: Terms) -> tuple[Terms, int]:
     """(the terms without the factor that all of them share, that factor)"""
     factor = math.gcd(*(own for _, own in terms))
     factor = -factor if terms[0][1] < 0 else factor
@@ -80,7 +89,7 @@ def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) 
     found = dict(ranges)
     if value.base or not value.terms:
         return found
-    key, factor = _shared(value.terms)
+    key, factor = shared(value.terms)
     ends = [None if end is None else end - value.const for end in (least, most)]
     if factor < 0:
         ends = [None if end is None else -end for end in reversed(ends)]
@@ -107,7 +116,7 @@ def either(one: Ranges, other: Ranges) -> dict[Terms, Range]:
     return found
 
 
-def _folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
+def folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
     """(the value with the least, or with `end` 1 the most, of all that has a known one in its place,
     whether there was any)"""
     is_any = False
@@ -127,11 +136,11 @@ def _folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
 
 def least_of(ranges: Ranges, value: Value) -> Value | None:
     """The value with all that has a known least one at it, or None if nothing has."""
-    found, is_any = _folded(ranges, value, 0)
+    found, is_any = folded(ranges, value, 0)
     return found if is_any else None
 
 
 def most_of(ranges: Ranges, value: Value) -> int | None:
     """The most that the value's number can be, or None if it is not known."""
-    found, _ = _folded(ranges, value, 1)
+    found, _ = folded(ranges, value, 1)
     return None if found.terms else found.const

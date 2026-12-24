@@ -133,8 +133,9 @@ _RIGHT = {
     "fields": "for (int* p = &cells[0].b; p < &cells[4].b; p += 2) v = v * 3 + *p; return v;",
     "fields_from": "for (int i = v; i < 4; ++i) v += bigs[i].c * 3; return v;",
     "found": "int* p; for (p = row; p < row + 4; ++p) if (*p == v) break; return p == row + 4 ? 7 : *p;",
-    "two_steps": "for (int* p = row; p < row + 4; ++p) { if (*p == v) ++p; v += *p; } return v;",
-    "nested": "int* p = row; while (p < row + 4) { while (p < row + 4 && *p) ++p; v += *p++; } return v;",
+    "two_steps": "for (int* p = row; p < row + 4; ++p) { if (*p == v && p < row + 3) ++p; v += *p; } return v;",
+    "nested": "int* p = row; while (p < row + 4) { while (p < row + 4 && *p) ++p; "
+    "if (p < row + 4) v += *p++; } return v;",
     "kept_on_stack": f"{_FIVE}for (int* p = row; p < row + 4; ++p) {{ a += leaf(b + *p); b += leaf(c); "
     "c += leaf(d); d += leaf(e); e += leaf(a); } return a + b * 3 + c * 5 + d * 7 + e * 9;",
 }

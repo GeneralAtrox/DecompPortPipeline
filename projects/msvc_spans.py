@@ -1,0 +1,159 @@
+"""How far a value can get, on every way that leads to it and through the loops that move it.
+
+Where ways meet, a value is at its least or most what it was on one of them, and there the comparisons
+hold that this way went through. A loop only moves a value away from what it started with: if it moves it
+towards the side that is asked for, a comparison has to stop it.
+"""
+from __future__ import annotations
+
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
+
+import capstone
+
+from core.schema import RelocSite
+from projects.msvc_counts import COUNT, Counts, is_count
+from projects.msvc_flow import MEET, State
+from projects.msvc_jumps import counted_from
+from projects.msvc_values import Ranges, Symbol, Value, folded
+
+LEAST, MOST = 0, 1
+_MOST_STEPS = 2000
+
+
+class _EndlessError(Exception):
+    """Nothing stops a loop from moving the value on, or nobody knows what it was."""
+
+
+@dataclass(frozen=True, slots=True)
+class End:
+    """What a value is at its least or most on one way. `is_part`: comparisons only tell this of a part of
+    it, and the rest is unknown."""
+
+    value: Value
+    is_part: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Asked:
+    """`name` is the variable that an address is counted from, or empty for a number. `path` are the unknowns
+    that led here, each with its distance from the first, or None if they are no plain distance apart."""
+
+    end: int
+    name: str
+    path: Mapping[Symbol, int | None]
+    at: int = 0
+    excluded: Collection[int] = ()  # what the value is not
+
+
+class Spans(Counts):
+    def __init__(self, code: bytes, sites: Sequence[RelocSite]) -> None:
+        super().__init__(code, sites)
+        # {unknown: the most that it is, counted from its variable's start}, as only a whole loop can tell
+        self.capped: dict[Symbol, int] = {}
+        self._steps = 0
+
+    def ends(self, value: Value, one: capstone.CsInsn, state: State, end: int, name: str) -> list[End]:
+        """What an address ahead of an instruction is at its least or most on each way that leads there,
+        counted from the start of a variable. Nothing if it has no such end."""
+        self._steps, counted = 0, counted_from(value, name)
+        if counted is None:
+            return []
+        origins = self.origins(value)
+        is_moved = origins is None or origins.ways or origins.step
+        excluded = () if is_moved else self._not(counted, one)
+        try:
+            return self._ends(counted, state.ranges, _Asked(end, name, {}, 0, excluded))
+        except _EndlessError:
+            return []
+
+    def _not(self, counted: Value, one: capstone.CsInsn) -> set[int]:
+        return {number + counted.const for terms, number in self.excluded(one) if terms == counted.terms}
+
+    def top(self, value: Value, one: capstone.CsInsn, state: State, name: str) -> int | None:
+        """The most that a pointer into a variable is, counted from its start, if an unknown index starts at
+        0. None if nothing stops it."""
+        ends, origins = self.ends(value, one, state, MOST, name), self.origins(value)
+        if not ends or origins is None or any(own < 0 for each in ends for _, own in each.value.terms):
+            return None
+        most, spacing = max(each.value.const for each in ends), origins.spacing
+        if spacing and all(root.base == name for root in origins.roots):
+            most -= (most - origins.roots[0].const) % spacing
+            if most in self._not(counted_from(value, name), one):
+                most -= spacing
+        return most
+
+    def _ends(self, value: Value, ranges: Ranges, asked: _Asked) -> list[End]:
+        self._steps += 1
+        if self._steps > _MOST_STEPS:
+            raise _EndlessError
+        low, is_told = folded({key: own for key, own in ranges.items() if not is_count(key)}, value, asked.end)
+        low, is_same = folded(ranges, low, asked.end)[0], not value.terms
+        if any(symbol[0] == COUNT for symbol, _ in low.terms):
+            raise _EndlessError
+        meets = [one for one in low.terms if one[0][0] == MEET]
+        rest = Value(low.const, tuple(one for one in low.terms if one[0][0] not in (MEET, "start")))
+        is_address = any(symbol[0] == "start" for symbol, _ in low.terms)
+        first = End(rest, is_told and bool(rest.terms))
+        if not meets:
+            if is_address:  # of who knows what
+                raise _EndlessError
+            return [] if is_same and low.const in asked.excluded else [first]
+        if len(meets) > 1 or meets[0][1] != 1:
+            return self._of_several(first, meets, is_address, asked)
+        ((symbol, _),) = meets
+        at = asked.at + low.const
+        if symbol in asked.path:
+            self._check_round(symbol, at, rest, asked)
+            return []
+        excluded = () if is_told or rest.terms else {number - low.const for number in asked.excluded}
+        name = asked.name if is_address else ""
+        found = self._of_meet(symbol, _Asked(asked.end, name, {**asked.path, symbol: at}, at, excluded))
+        return [_sum(first, each, 1) for each in found]
+
+    @staticmethod
+    def _check_round(symbol: Symbol, at: int, rest: Value, asked: _Asked) -> None:
+        """Whether a round of a loop leads away from the end that is asked for, or leaves the value alone."""
+        was, side = asked.path[symbol], 1 if asked.end == LEAST else -1
+        if was is None or (at - was) * side < 0 or any(own * side < 0 for _, own in rest.terms):
+            raise _EndlessError
+
+    def _of_several(self, first: End, meets: list, is_address: bool, asked: _Asked) -> list[End]:
+        """Of a sum of unknowns, each of which is taken for itself."""
+        found, path = [first], dict.fromkeys(asked.path)
+        for symbol, factor in meets:
+            if symbol in path:
+                raise _EndlessError
+            is_own = is_address and factor == 1 and self._is_in(symbol, asked.name)
+            is_address = is_address and not is_own
+            end = asked.end if factor > 0 else 1 - asked.end
+            own = self._of_meet(symbol, _Asked(end, asked.name if is_own else "", {**path, symbol: 0}))
+            found = [_sum(one, each, factor) for one in found for each in own]
+        if is_address or len(found) > _MOST_STEPS:
+            raise _EndlessError
+        return found
+
+    def _is_in(self, symbol: Symbol, name: str) -> bool:
+        origins = self.origins(Value(0, ((symbol, 1),)))
+        return origins is not None and all(root.base == name for root in origins.roots)
+
+    def _of_meet(self, symbol: Symbol, asked: _Asked) -> list[End]:
+        """The same for what a place holds where ways meet."""
+        if asked.name and asked.end == MOST and symbol in self.capped:
+            return [End(Value(self.capped[symbol]))]
+        found: dict[End, None] = {}
+        for state in self.edges[symbol[1]].values():
+            came = self.held(state, symbol[2])
+            came = counted_from(came, asked.name) if came and asked.name else came
+            if came is None or came.base:
+                raise _EndlessError
+            found |= dict.fromkeys(self._ends(came, state.ranges, asked))
+        return list(found)
+
+
+def _sum(one: End, other: End, factor: int) -> End:
+    scaled = other.value.times(factor)
+    total = scaled and one.value.plus(scaled)
+    if total is None:
+        raise _EndlessError
+    return End(total, one.is_part or other.is_part)

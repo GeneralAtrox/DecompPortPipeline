@@ -1,0 +1,228 @@
+"""What the places of a function hold, told by how often its loops went round.
+
+A place that every round of a loop moves by the same step is `start + step * rounds`. Two places that one
+loop moves are then told by the same unknown, so that a counter which ends the loop also tells how far a
+pointer gets, and a loop within a loop moves the outer one's places by a plain number.
+"""
+from __future__ import annotations
+
+from collections.abc import Collection, Iterator, Mapping, Sequence
+
+from core.schema import RelocSite
+from projects.msvc_flow import MEET, Place, State
+from projects.msvc_jumps import Test
+from projects.msvc_loops import Loops
+from projects.msvc_values import Symbol, Terms, Value, folded, narrowed, shared, unknown
+
+COUNT = "count"
+_MOST_ROUNDS = 100
+
+
+def count_of(loop: int) -> Symbol:
+    """How often a loop has gone back to its first block."""
+    return COUNT, loop, ""
+
+
+def is_count(key: Terms) -> bool:
+    return len(key) == 1 and key[0][0][0] == COUNT
+
+
+class Counts(Loops):
+    def __init__(self, code: bytes, sites: Sequence[RelocSite]) -> None:
+        super().__init__(code, sites)
+        self.counted: dict[Symbol, Value] = {}  # {the unknown of a loop's first block: what it is}
+        for _ in range(_MOST_ROUNDS):
+            found: dict[Symbol, Value] = {}
+            for head in self.entry:
+                found |= self._steady(head) if head in self.loops else self._same(head)
+            if not found:
+                found = {symbol: value for head in self.loops for symbol, value in self._alike(head)}
+            if not found:
+                break
+            self.counted |= found
+            self._settle()
+            for head in self.loops:
+                self._bound(head)
+            self._settle()
+
+    def _ways(self, head: int) -> tuple[list[tuple[int, State]], list[tuple[int, State]]]:
+        """(the ways into a loop, the ways back to its first block)"""
+        ways, body = self.edges[head].items(), self.loops[head]
+        return [one for one in ways if one[0] not in body], [one for one in ways if one[0] in body]
+
+    def _steady(self, head: int) -> Iterator[tuple[Symbol, Value]]:
+        """Each place that starts with one value and that all rounds move by the same step."""
+        ahead, back = self._ways(head)
+        for place, value in self.entry[head].held.items():
+            symbol = MEET, head, place
+            if value != unknown(symbol):
+                continue
+            starts = {self.held(state, place) for _, state in ahead}
+            moves = {(came := self.held(state, place)) and came.minus(value) for _, state in back}
+            if len(starts) != 1 or len(moves) != 1 or None in starts | moves:
+                continue
+            (start,), (move,) = starts, moves
+            if move.terms or move.base or symbol in dict(start.terms):
+                continue
+            # Where in a variable a pointer starts that goes up from an unknown index is told by `Reach`.
+            if start.base and move.const > 0 and any(one[0] != COUNT for one, _ in start.terms):
+                continue
+            if (found := start.plus(unknown(count_of(head)).times(move.const))) is not None:
+                yield symbol, found
+
+    def _same(self, head: int) -> Iterator[tuple[Symbol, Value]]:
+        """Each place that turns out to hold the same on all ways into a block."""
+        for place, value in self.entry[head].held.items():
+            symbol = MEET, head, place
+            if value == unknown(symbol):
+                came = {self.held(state, place) for state in self.edges[head].values()}
+                if len(came) == 1 and None not in came and symbol not in dict(next(iter(came)).terms):
+                    yield symbol, came.pop()
+
+    def _alike(self, head: int) -> Iterator[tuple[Symbol, Value]]:
+        """Each place that always holds the same as another one, though a loop moves both."""
+        firsts: list[Value] = []
+        for place, value in self.entry[head].held.items():
+            if value == unknown((MEET, head, place)):
+                first = next((one for one in firsts if self._are_same(one, value, set())), None)
+                if first is None:
+                    firsts.append(value)
+                else:
+                    yield (MEET, head, place), first
+
+    def _are_same(self, one: Value, other: Value, seen: set[tuple[Value, Value]]) -> bool:
+        """Whether two values are the same on every way that leads to them, if they were so a round before."""
+        less = Value(-one.const)
+        one, other = one.plus(less), other.plus(less)
+        if one == other or (one, other) in seen:
+            return True
+        if len(seen) > _MOST_ROUNDS:
+            return False
+        seen.add((one, other))
+        heads = {symbol[1] for value in (one, other) for symbol, _ in value.terms if symbol[0] == MEET}
+        last = next((head for head in heads if all(self.is_over(each, head) for each in heads)), None)
+        if last is None:
+            return False
+        for state in self.edges[last].values():
+            came = [self._came(value, last, state) for value in (one, other)]
+            if None in came or not self._are_same(*came, seen):
+                return False
+        return True
+
+    def _came(self, value: Value, head: int, state: State) -> Value | None:
+        """What a value was on one of the ways into a block."""
+        symbols = [symbol for symbol, _ in value.terms if symbol[:2] == (MEET, head)]
+        held = {symbol: self.held(state, symbol[2]) for symbol in symbols}
+        if len(symbols) > 1 or None in held.values():
+            return None
+        return value.replaced(symbols[0], held[symbols[0]]) if symbols else value
+
+    # --- the same values, told by the counts -----------------------------------------------------
+
+    def put(self, value: Value, numbers: Mapping[Symbol, int] | None = None) -> Value:
+        """A value with counts, and the numbers that are known of them, in the place of unknowns."""
+        for _ in range(_MOST_ROUNDS):
+            symbol = next((one for one, _ in value.terms if one in self.counted or numbers and one in numbers), None)
+            if symbol is None:
+                break
+            is_number = symbol not in self.counted
+            other = value.replaced(symbol, Value(numbers[symbol]) if is_number else self.counted[symbol])
+            if other is None:
+                break
+            value = other
+        return value
+
+    def held(self, state: State, place: Place) -> Value | None:
+        if isinstance(place, Value) and place not in state.held:
+            place = self.put(place, _numbers(state))
+        return state.held.get(place)
+
+    def _states(self, body: Collection[int] | None = None) -> Iterator[State]:
+        """What is held ahead of each block and on each way, or only of a loop and the ways out of it."""
+        yield from (state for head, state in self.entry.items() if body is None or head in body)
+        for ways in self.edges.values():
+            yield from (state for one, state in ways.items() if body is None or one in body)
+
+    def _settle(self) -> None:
+        for state in self._states():
+            numbers, known = _numbers(state), {}
+            state.held = {
+                self.put(place, numbers) if isinstance(place, Value) else place: self.put(value, numbers)
+                for place, value in state.held.items()
+            }
+            for key, (least, most) in state.ranges.items():
+                value = Value(0, key) if is_count(key) else self.put(Value(0, key), numbers)
+                known = narrowed(known, value, least, most)
+            state.ranges = known
+            if state.tested:
+                value = self.put(state.tested.value, numbers)
+                state.tested = Test(value, state.tested.number, state.tested.kind)
+
+    # --- how often a loop goes round -------------------------------------------------------------
+
+    def _bound(self, head: int) -> None:
+        """Adds what the comparisons of a loop tell of its count, alone or with what the loop leaves alone."""
+        body, (_, back), count = self.loops[head], self._ways(head), count_of(head)
+        alone: Terms = ((count, 1),)
+        for state in self._states():
+            state.ranges = narrowed(state.ranges, unknown(count), 0, None)
+        keys = {key for _, state in back for key in state.ranges}
+        keys |= {shared(state.tested.value.terms)[0] for _, state in back if state.tested and state.tested.value.terms}
+        for key in sorted({alone} | {key for key in keys if self._is_steady(key, count, body)}, key=repr):
+            value = Value(0, key).times(1 if dict(key)[count] > 0 else -1)
+            most = self._most(head, value, dict(value.terms)[count])
+            for state in self._states(None if key == alone else body) if most is not None else ():
+                state.ranges = narrowed(state.ranges, value, None, most)
+
+    def _is_steady(self, key: Terms, count: Symbol, body: Collection[int]) -> bool:
+        """Whether all in a sum but the loop's own count stays as it is in the loop."""
+        if count not in dict(key):
+            return False
+        for symbol, _ in key:
+            head = symbol[1]
+            if symbol[0] == "made":
+                head = max(one for one in self.entry if one <= symbol[1])
+            if symbol != count and symbol[0] in (MEET, COUNT, "made") and head in body:
+                return False
+        return True
+
+    def _most(self, head: int, value: Value, step: int) -> int | None:
+        """The most that a value is ahead of a round, if every round moves it up by a step and each way back
+        asks how far it is, or whether it has met a number."""
+        ahead, back = self._ways(head)
+        first = value.replaced(count_of(head), Value())
+        starts = [folded(state.ranges, first, 1)[0] for _, state in ahead]
+        if any(one.terms or one.base for one in starts):
+            return None
+        most, met = max(one.const for one in starts), set()
+        is_exact = not first.terms
+        for before, state in back:
+            known = folded(state.ranges, value, 1)[0]
+            if not known.terms:
+                most = max(most, known.const + step)
+                continue
+            number = self._number_met(before, head, state, value)
+            if number is None or step != 1 and not (is_exact and (number - first.const) % step == 0):
+                return None
+            met.add(number)
+        return most if not met else max(met) if len(met) == 1 and most <= max(met) else None
+
+    def _number_met(self, before: int, head: int, state: State, value: Value) -> int | None:
+        """The number that a value is not where a way leads back to the first block."""
+        last, test = list(self.block(before))[-1], state.tested
+        if test is None or not test.value.terms or last.mnemonic not in ("je", "jne"):
+            return None
+        target, after = last.operands[0].imm, last.address + last.size
+        if target == after or head != (target if last.mnemonic == "jne" else after):
+            return None
+        factor, rest = divmod(test.value.terms[0][1], value.terms[0][1])
+        scaled = None if rest or not factor else value.times(factor)
+        if scaled is None or scaled.terms != test.value.terms:
+            return None
+        number, rest = divmod(test.number - test.value.const, factor)
+        return None if rest else number
+
+
+def _numbers(state: State) -> dict[Symbol, int]:
+    """The counts that are known exactly."""
+    return {key[0][0]: least for key, (least, most) in state.ranges.items() if is_count(key) and least == most}

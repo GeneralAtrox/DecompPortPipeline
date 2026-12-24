@@ -2,42 +2,59 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from functools import cached_property
 
 import capstone
+from capstone.x86 import X86_OP_MEM
 
-from projects.msvc_flow import MEET, OTHERWISE, Flow, Place, State
-from projects.msvc_values import Value, unknown
+from projects.msvc_flow import MEET, Flow, Place, State, whole
+from projects.msvc_jumps import OTHERWISE, RELATION, keeps_flags
+from projects.msvc_values import Symbol, Terms, Value, unknown
 
 _MOST_ORIGINS = 200
+_KEEPS_ELEMENT = ("mov", "movsx", "movzx", "and", "or", "cmp", "test")
 
 
 @dataclass(frozen=True)
 class Origins:
     """What a value was at first, how far apart those are that it becomes (0 if no loop moves it), whether
-    loops move it up (1), down (-1) or both, and the blocks where its ways meet."""
+    loops move it up (1), down (-1) or both, and the unknowns that stand for it where its ways meet."""
 
     roots: tuple[Value, ...]
     step: int
     ways: tuple[int, ...]
-    meets: frozenset[int]
+    meets: frozenset[Symbol]
+
+    @property
+    def spacing(self) -> int:
+        """All that it becomes lies whole steps of this size apart, or it is one number if this is 0."""
+        first = self.roots[0].const if self.roots else 0
+        factors = [own for root in self.roots for _, own in root.terms]
+        return math.gcd(self.step, *factors, *(root.const - first for root in self.roots))
 
 
 class Loops(Flow):
     """What a function does, with the questions that are asked of it."""
+
+    def held(self, state: State, place: Place) -> Value | None:
+        """What a place holds that the name of an unknown tells of."""
+        return state.held.get(place)
 
     def before(self, one: capstone.CsInsn) -> State | None:
         """What is held ahead of an instruction, or None if no way leads to it."""
         head = self.block_of(one)
         if head is None:
             return None
+        return next((state for each, state in self.states(head) if each.address == one.address), None)
+
+    def states(self, head: int) -> Iterator[tuple[capstone.CsInsn, State]]:
+        """(instruction, what is held ahead of it) of each in a block. The state is only good until the next."""
         state = self.entry[head].copy()
         for each in self.block(head):
-            if each.address == one.address:
-                return state
+            yield each, state
             self._step(each, state)
-        return None
 
     def block_of(self, one: capstone.CsInsn) -> int | None:
         """The start of the block that an instruction is in."""
@@ -45,13 +62,58 @@ class Loops(Flow):
         is_in = head is not None and any(each.address == one.address for each in self.block(head))
         return head if is_in else None
 
-    def ways_out(self, one: capstone.CsInsn) -> frozenset[int]:
-        """The blocks that the jump behind a comparison chooses from: none if something else uses it."""
-        head = self.block_of(one)
-        behind = [each for each in self.block(head) if each.address > one.address] if head is not None else []
-        user = next((each for each in behind if each.mnemonic[0] == "j" or each.mnemonic[:3] == "set"), None)
-        is_jump = user is not None and user.mnemonic in OTHERWISE
-        return frozenset(self.next[head]) if is_jump else frozenset()
+    def relations(self, one: capstone.CsInsn) -> dict[int, str]:
+        """{each block that the jump behind a comparison chooses from: how the two sides stand to each other
+        there}. Nothing if anything else may have used or changed the flags in between."""
+        head, seen = self.block_of(one), set()
+        while head is not None and head not in seen:
+            seen.add(head)
+            for last in self.block(head):
+                if len(seen) == 1 and last.address <= one.address or last.mnemonic == "jmp":
+                    continue
+                if last.mnemonic in OTHERWISE:
+                    target, after = last.operands[0].imm, last.address + last.size
+                    ways = {target: RELATION[last.mnemonic], after: RELATION[OTHERWISE[last.mnemonic]]}
+                    return ways if target != after and ways.keys() == self.next[head] else {}
+                if not keeps_flags(last.mnemonic):
+                    return {}
+            head = next(iter(self.next[head])) if len(self.next[head]) == 1 else None
+        return {}
+
+    def is_named(self, one: capstone.CsInsn) -> bool:
+        """Whether an instruction gives a variable for its address itself."""
+        return bool(one.disp_offset) and one.address + one.disp_offset in self._site
+
+    def asks_of(self, head: int, value: Value) -> bool:
+        """Whether the jump at the end of a block asks for what the block has read at an address, looked up or
+        masked or not. A sum that it went into is another matter."""
+        came: set[str] = set()
+        is_asked = False
+        for one, state in self.states(head):
+            read, written = ({whole(one.reg_name(each)) for each in some} for some in one.regs_access())
+            is_read = any(op.type == X86_OP_MEM and self.address(one, op, state) == value for op in one.operands)
+            is_from = one.mnemonic in _KEEPS_ELEMENT and (is_read or bool(came & read))
+            if one.mnemonic[0] == "j":
+                return is_asked
+            is_asked = is_from if "eflags" in written else is_asked
+            came = came | written if is_from else came - written
+        return False
+
+    def excluded(self, one: capstone.CsInsn) -> set[tuple[Terms, int]]:
+        """(unknown part of a value, number that it is not) by the jumps that the only way here has taken."""
+        found, head = set(), self.block_of(one)
+        while head is not None and len(self.edges[head]) == 1:
+            ((before, state),) = self.edges[head].items()
+            last = list(self.block(before))[-1] if before in self.entry else None
+            if last is None:
+                break
+            other = {last.address + last.size: OTHERWISE.get(last.mnemonic, "")}
+            target = last.operands[0].imm if last.mnemonic in OTHERWISE else None
+            jump = last.mnemonic if head == target else other.get(head, "")
+            if state.tested and jump == "jne" and target not in other:
+                found.add((state.tested.value.terms, state.tested.number - state.tested.value.const))
+            head = before
+        return found
 
     @cached_property
     def _over(self) -> dict[int, set[int]]:
@@ -99,14 +161,36 @@ class Loops(Flow):
                 waiting += self.next[one]
         return False
 
-    def met_at(self, head: int) -> set[Place]:
-        """The places that hold something else in each round of a loop."""
-        return self._met[head]
+    def is_made_of(self, value: Value, symbols: Collection[Symbol]) -> bool:
+        """Whether a value is one of the unknowns, moved or not, on every way that leads to it."""
+        seen, waiting = set(), [value]
+        while waiting:
+            meets = [symbol for symbol, _ in waiting.pop().terms if symbol[0] == MEET]
+            if any(symbol in symbols for symbol in meets):
+                continue
+            if not meets:
+                return False
+            if meets[0] not in seen:
+                seen.add(meets[0])
+                waiting += [self.held(state, meets[0][2]) or Value() for state in self.edges[meets[0][1]].values()]
+        return True
 
     def entering(self, head: int, place: Place) -> list[Value]:
         """What a place holds on each way into a loop from outside of it."""
         body = self.loops.get(head, frozenset())
         return [state.held[place] for one, state in self.edges[head].items() if one not in body and place in state.held]
+
+    def sources(self, value: Value) -> set[Value]:
+        """A value and all that it was made from where ways met, as far as that is known."""
+        found, waiting, seen = {value}, [value], set()
+        while waiting:
+            for symbol, _ in waiting.pop().terms:
+                if symbol[0] == MEET and symbol not in seen:
+                    seen.add(symbol)
+                    came = {self.held(state, symbol[2]) for state in self.edges[symbol[1]].values()} - {None}
+                    waiting += came - found
+                    found |= came
+        return found
 
     def origins(self, value: Value) -> Origins | None:
         """None if they are too many to tell."""
@@ -123,7 +207,7 @@ class Loops(Flow):
                     return None
                 factor = dict(one.terms)[meet]
                 for state in self.edges[meet[1]].values():
-                    came = state.held.get(meet[2])
+                    came = self.held(state, meet[2])
                     if came is None:
                         return None
                     if dict(came.terms).get(meet) == 1:  # it is moved from where it was
@@ -137,7 +221,7 @@ class Loops(Flow):
         moves = [one for one in moves if one[1] in seen]
         steps = [seen[start] + by - seen[end] for start, end, by in moves]
         ways = tuple(way for way in (1, -1) if _is_turning(moves, way))
-        meets = frozenset(one[1] for _, terms in seen for one, _ in terms if one[0] == MEET)
+        meets = frozenset(one for _, terms in seen for one, _ in terms if one[0] == MEET)
         return Origins(tuple(roots), math.gcd(*steps), ways, meets)
 
 
