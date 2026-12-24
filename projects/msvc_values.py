@@ -13,6 +13,7 @@ Symbol = tuple[str, int, "str | int | Value"]
 Terms = tuple[tuple[Symbol, int], ...]  # each symbol with its factor
 START = "start"  # what a symbol is that stands for the address of a variable
 MEET = "meet"  # and one for what a place holds where ways meet with different values
+COUNT = "count"  # and one for how often a loop has gone round
 _MOST_TERMS = 6
 
 
@@ -69,6 +70,12 @@ class Value:
         """How often the address of a variable is in it: once in an address that was made from it, and never
         in a mere distance or in what has nothing to do with it."""
         return self._factors().get((START, 0, name), 0)
+
+    def is_placed(self) -> bool:
+        """Whether numbers can't tell of it, as it hangs on where a variable is: an address, or any sum of some.
+        Only how far something else is from the start of one variable is a number like any other."""
+        starts = [factor for symbol, factor in self.terms if symbol[0] == START]
+        return bool(self.base) or bool(starts) and (starts != [-1] or len(self.terms) == 1)
 
     def may_be_address(self) -> bool:
         """Or what is left of one that was subtracted, from which it can be made again."""
@@ -128,6 +135,12 @@ def _of_unknown(value: Value, least: int | None, most: int | None) -> tuple[Term
     return key, None if low is None else -(-low // abs(factor)), None if high is None else high // abs(factor)
 
 
+def _undivided(value: Value) -> tuple[Terms, int]:
+    """(the unknown part of a value with its factors as they are, 1 or -1 for the way that it then counts)"""
+    way = -1 if value.terms[0][1] < 0 else 1
+    return tuple((symbol, own * way) for symbol, own in value.terms), way
+
+
 def _with(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range] | None:
     """The ranges with what is known of an unknown now. None if nothing is left of it: the code is never
     reached then, and what was known before must not stand for it."""
@@ -139,12 +152,17 @@ def _with(ranges: Ranges, key: Terms, known: Range) -> dict[Terms, Range] | None
 
 def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) -> dict[Terms, Range] | None:
     """The ranges once a value is known to lie between two numbers. None if it never does."""
-    if value.base:
+    if value.is_placed():
         return dict(ranges)
     if not value.terms:
         is_out = least is not None and value.const < least or most is not None and value.const > most
         return None if is_out else dict(ranges)
     key, low, high = _of_unknown(value, least, most)
+    if any(symbol[0] != COUNT for symbol, _ in value.terms):
+        # A multiple of 32 bits may be small though the unknown is not: only the multiple is known then.
+        key, way = _undivided(value)
+        ends = [None if end is None else (end - value.const) * way for end in (least, most)]
+        low, high = ends[::way]
     was = ranges.get(key, Range())
     low = max((one for one in (low, was.least) if one is not None), default=None)
     high = min((one for one in (high, was.most) if one is not None), default=None)
@@ -153,13 +171,19 @@ def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) 
 
 def without(ranges: Ranges, value: Value, least: int, most: int) -> dict[Terms, Range] | None:
     """The ranges once a value is known not to lie between two numbers. None if it always does."""
-    if value.base:
+    if value.is_placed():
         return dict(ranges)
     if not value.terms:
         return None if least <= value.const <= most else dict(ranges)
+    found: dict[Terms, Range] | None = dict(ranges)
     key, low, high = _of_unknown(value, least, most)
-    was = ranges.get(key, Range())
-    return _with(ranges, key, was._replace(barred=was.barred | {(low, high)})) if low <= high else dict(ranges)
+    whole, way = _undivided(value)
+    row = tuple(sorted(((least - value.const) * way, (most - value.const) * way)))
+    for terms, barred in {key: (low, high), whole: row}.items():  # no such number has a multiple in the row
+        was = ranges.get(terms, Range())
+        if found is not None and barred[0] <= barred[1]:
+            found = _with(found, terms, was._replace(barred=was.barred | {barred}))
+    return found
 
 
 def learned(ranges: Ranges, value: Value, known: Range) -> dict[Terms, Range] | None:

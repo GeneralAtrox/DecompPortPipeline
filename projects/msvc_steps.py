@@ -29,6 +29,8 @@ class Steps:
     def __init__(self, code: bytes, sites: dict[int, RelocSite], private: frozenset[int]) -> None:
         self._private, self._code, self._site = private, code, sites
         self._lookups: dict[Symbol, tuple[int, Value]] = {}  # {what a table of bytes gave: (it, the index)}
+        self._masks: set[Symbol] = set()  # what is 0 or -1, as a comparison tells without a jump
+        self.chosen: dict[Symbol, Value] = {}  # {what is 0 or a value, by such a mask: that value}
         self._is_framed = False
 
     def is_framed(self, state: State) -> bool:
@@ -133,7 +135,7 @@ class Steps:
         ops, (_, written) = one.operands, one.regs_access()
         self._overwrite(one, state)
         result = self._result(one, state) if ops else None
-        lookup = self._lookup(one, state)
+        lookup, chosen = self._lookup(one, state), self._chosen(one, state)
         place = self.place(one, ops[0], state) if ops and one.operands[0].access & capstone.CS_AC_WRITE else None
         names = {one.reg_name(register) for register in written}
         size = self.width(one, ops[0], state) if one.mnemonic.split()[-1] in _STRINGS else None
@@ -146,6 +148,8 @@ class Steps:
             state.put(place, result or self._new(one, place, state), is_private=one.address in self._private)
             if lookup:
                 self._lookups[state.held[place].terms[0][0]] = lookup
+            if one.mnemonic in ("and", "sbb") and result is None:
+                self._note_mask(one, state.held[place].terms[0][0], chosen)
         is_sure = "eflags" in names and one.mnemonic != "imul"
         if one.mnemonic in _SHIFTS:  # by nothing leaves the flags as they were
             is_sure = ops[-1].type == X86_OP_IMM and bool(ops[-1].imm & 31)
@@ -191,6 +195,25 @@ class Steps:
         found = self.address(one, one.operands[1], state)
         return (site.addend, Value(0, found.terms).plus(Value(found.const - site.addend))) if found else None
 
+    def _chosen(self, one: capstone.CsInsn, state: State) -> Value | None:
+        """What an `and` with a mask leaves as it is or makes 0. This is how `a ? b : 0` is done without a jump."""
+        if one.mnemonic != "and" or one.operands[0].size != 4:
+            return None
+        first, second = (self._read(one, op, state) for op in one.operands)
+        for mask, other in ((first, second), (second, first)):
+            if mask and other and len(mask.terms) == 1 and mask == unknown(mask.terms[0][0]):
+                if mask.terms[0][0] in self._masks:
+                    return other
+        return None
+
+    def _note_mask(self, one: capstone.CsInsn, made: Symbol, chosen: Value | None) -> None:
+        first, second = one.operands
+        if one.mnemonic == "sbb" and first.type == second.type == X86_OP_REG and first.reg == second.reg:
+            self._masks.add(made)
+        self.chosen.pop(made, None)
+        if chosen is not None:
+            self.chosen[made] = chosen
+
     def _stack(self, one: capstone.CsInsn, state: State) -> None:
         is_push, op = one.mnemonic == "push", one.operands[0]
         value = self._read(one, op, state) if is_push else None
@@ -232,11 +255,14 @@ class Steps:
         all that is not on the stack, and what is on it if anybody was given an address there."""
         name, top, size = self.callee(one), state.held["esp"], state.held["eax"]
         pushed, sizes = state.bytes_pushed(), stack_bytes(name)
-        sizes = sizes if len(sizes) == 1 else [each for each in sizes if each <= pushed]
+        if len(sizes) > 1:  # what was pushed only tells which if nothing else was put there for the function
+            sizes = [each for each in sizes if each <= pushed and top.const + pushed not in state.moved()]
         given = sizes[0] if len(sizes) == 1 else None
         state.drop(stack=state.is_taken)
         if is_stack(top):
             state.drop_below(top.const + (pushed if given is None else given))
+            for place in state.moved() if given is None else ():
+                del state.held[place]
         for lost in _LOST_IN_CALLS:
             state.held[lost] = self._new(one, lost, state)
         room, taken = _MAKES_ROOM.fullmatch(name), 0 if convention(name) == CDECL else given

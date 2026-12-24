@@ -86,6 +86,12 @@ class State:
             end += 4
         return end - first
 
+    def moved(self) -> list[int]:
+        """The places on the stack that hold what was not pushed and is no variable's as far as that is known:
+        it may be there for a function that is called."""
+        known = self.pushed | self.private
+        return [each for each in self.held if isinstance(each, int) and each not in known]
+
     def settle(self, *, is_framed: bool) -> None:
         """Forgets what is behind the end of the stack, or all of it once nobody knows where that is, unless the
         frame's register still tells where its places are."""

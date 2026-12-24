@@ -10,9 +10,11 @@ import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_loops import Loops
-from projects.msvc_names import CDECL, PASCAL, STDCALL, THISCALL, convention, is_long_maths, is_long_shift
+from projects.msvc_names import (
+    CDECL, PASCAL, STDCALL, THISCALL, convention, gives_number, is_long_maths, is_long_shift,
+)  # fmt: skip
 from projects.msvc_state import REGISTERS, State, is_stack, whole, writes
-from projects.msvc_values import Value, unknown
+from projects.msvc_values import Symbol, Value, unknown
 
 _ENDLESS = 1 << 30  # bytes, where nobody knows how many
 _ASKS = ("cmp", "test", "nop")
@@ -26,28 +28,45 @@ _CLEARS = {"xor": None, "sub": None, "sbb": None, "or": -1, "and": 0}  # {instru
 class Use:
     """`width` bytes are read or written at an address, or may be by who is given it. It is 0 for one that is
     only put somewhere or given back, and None for one that is lost: it may become any other address.
-    `is_named` if the instruction's own field gives the variable."""
+    `is_named` if the instruction's own field gives the variable, `is_read` if that is an address in memory
+    which the instruction itself uses."""
 
     one: capstone.CsInsn
     state: State
     value: Value
     width: int | None
     is_named: bool = False
+    is_read: bool = False
 
 
 def uses_of(flow: Loops) -> Iterator[Use]:
-    """Those of all values that may be addresses of variables."""
+    """Those of all values that may be addresses of variables, and all that is read by."""
     for head in sorted(flow.entry):
         for state in flow.edges[head].values():  # what only the stack held on one way, and nobody finds behind it
             for place, value in state.held.items():
                 if isinstance(place, int) and place not in flow.entry[head].held and value.may_be_address():
                     yield Use(next(flow.block(head)), state, value, None)
         for one, state in flow.states(head):
-            found = [*_at_addresses(flow, one, state), *_handed(flow, one, state), *_forgotten(flow, one, state)]
-            found = [each for each in [*found, *_read_apart(flow, one, state)] if each[0].may_be_address()]
-            kept = state.copy() if found else state
+            read = [*_at_addresses(flow, one, state)]
+            found = [*_handed(flow, one, state), *_forgotten(flow, one, state), *_read_apart(flow, one, state)]
+            found = [each for each in found if each[0].may_be_address()]
+            kept = state.copy() if read or found else state
+            for value, width, is_named in read:
+                yield Use(one, kept, value, width, is_named, is_read=True)
             for value, width, is_named in found:
                 yield Use(one, kept, value, width, is_named)
+
+
+def numbers_given(flow: Loops) -> dict[Symbol, list[Value]]:
+    """{the number that a function gave back: what it was given}. Whoever gave it an address may have got that
+    back, moved to anywhere, if it is then read by."""
+    found: dict[Symbol, list[Value]] = {}
+    for head in flow.entry:
+        for one, state in flow.states(head):
+            if one.mnemonic == "call" and gives_number(flow.callee(one)):
+                pushed = [state.held[place] for place in state.pushed if place in state.held]
+                found["made", one.address, "eax"] = [value for value, _, _ in _handed(flow, one, state)] + pushed
+    return found
 
 
 _Found = Iterator[tuple[Value, "int | None", bool]]

@@ -30,15 +30,16 @@ class _UnreadableError(Exception):
 
 class _Type(NamedTuple):
     """`size` is what one takes on the stack, or None if its name does not tell. A small whole number `fits` into
-    a register, as addresses do. An `is_object` is a class or a union itself."""
+    a register, as addresses do, which are no `is_number`. An `is_object` is a class or a union itself."""
 
     size: int | None = None
     fits: bool = False
     is_object: bool = False
+    is_number: bool = False
 
 
-_WORD, _UNKNOWN = _Type(4, True), _Type()
-_PLAIN = {**dict.fromkeys("CDEFGHIJK", _WORD), "M": _Type(4), "N": _Type(8), "O": _Type(8), "X": _Type(0)}
+_WORD, _UNKNOWN, _NUMBER_OF_4 = _Type(4, True), _Type(), _Type(4, True, is_number=True)
+_PLAIN = {**dict.fromkeys("CDEFGHIJK", _NUMBER_OF_4), "M": _Type(4), "N": _Type(8), "O": _Type(8), "X": _Type(0)}
 _PLAIN |= {**dict.fromkeys(("_N", "_W", "_S", "_U", "_Q", "$$T"), _WORD), "_J": _Type(8), "_K": _Type(8)}
 
 
@@ -55,15 +56,18 @@ class _Function:
         """How many bytes of arguments may be on the stack. A constructor is told whether it has to make the
         bases that are `virtual`, if there are any. Where an object goes that is given back is told by a hidden
         address, but for small ones of functions that are no members."""
+        if self.given is None:
+            yield None
+            return
         hidden = [()] if not self.result.is_object else [(_WORD,)] if self.is_member else [(), (_WORD,)]
         for flags, places in product([(), (_WORD,)] if is_constructor else [()], hidden):
             left = (_IN_REGISTERS if how == FASTCALL else 1 if how == THISCALL else 0)
             found = 0
             this = (_WORD,) if self.is_member else ()
-            for number, one in enumerate((*this, *places, *(self.given or ()), *flags)):
+            for number, one in enumerate((*this, *places, *self.given, *flags)):
                 if one.fits and left and (how == FASTCALL or this and not number):
                     left -= 1
-                elif one.size is None or self.given is None:
+                elif one.size is None:
                     yield None
                     return
                 else:
@@ -275,6 +279,12 @@ def stack_bytes(name: str) -> tuple[int, ...]:
     # That of a `__fastcall` function counts those in registers too, and does not tell which are.
     sized = re.fullmatch(r"_[^@]+@(\d+)|@[^@]+@(0)", name)
     return (int(sized[1] or 0),) if sized else ()
+
+
+def gives_number(name: str) -> bool:
+    """Whether a function gives back a whole number of 32 bits or less, by its name, and no address."""
+    found = _read(name) if name.removeprefix("__imp_").startswith("?") else None
+    return found is not None and found.result.is_number
 
 
 def is_long_shift(name: str) -> bool:

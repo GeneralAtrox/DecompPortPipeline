@@ -93,6 +93,8 @@ class Spans(Counts):
         low = folded(ranges, low, asked.end)[0]
         if any(symbol[0] == COUNT for symbol, _ in low.terms):
             raise _EndlessError
+        if (symbol := next((symbol for symbol, _ in low.terms if symbol in self.chosen), None)) is not None:
+            return self._of_chosen(symbol, value, (ranges, block), asked)
         meets = [one for one in low.terms if one[0][0] == MEET]
         rest = Value(low.const, tuple(one for one in low.terms if one[0][0] not in (MEET, START)))
         starts = [one for one in low.terms if one[0][0] == START]
@@ -114,6 +116,13 @@ class Spans(Counts):
         name = asked.name if is_address else ""
         found = self._of_meet(symbol, (ranges, block), _Asked(asked.end, name, {**asked.path, symbol: at}, at))
         return [_sum(first, each, 1) for each in found]
+
+    def _of_chosen(self, symbol: Symbol, value: Value, here: tuple[Ranges, int], asked: _Asked) -> list[End]:
+        """Of a value with an unknown that is 0 or another one, as a mask has chosen."""
+        ways = [value.replaced(symbol, one) for one in (Value(), self.chosen[symbol])]
+        if None in ways:
+            raise _EndlessError
+        return list(dict.fromkeys(end for way in ways for end in self._ends(way, *here, asked)))
 
     @staticmethod
     def _check_round(symbol: Symbol, at: int, rest: Value, asked: _Asked) -> None:
@@ -145,12 +154,14 @@ class Spans(Counts):
 
     def _of_meet(self, symbol: Symbol, here: tuple[Ranges, int], asked: _Asked) -> list[End]:
         """The same for what a place holds where ways meet. What is known `here`, in the ranges of a block, was so
-        on the way that was taken: those that it contradicts are left out."""
+        on the way that was taken: those that it contradicts are left out. Where a way leads back to the
+        meet, the value may be of an earlier round than that, and all ways count."""
         if asked.name and asked.end == MOST and symbol in self.capped:
             return [End(Value(self.capped[symbol]))]
         found: dict[End, None] = {}
         for before, state in self.edges[symbol[1]].items():
-            if (ranges := self._known_on(symbol[1], state, *here)) is None:
+            ranges = state.ranges if self.is_in_cycle(symbol[1]) else self._known_on(symbol[1], state, *here)
+            if ranges is None:
                 continue
             came = self.held(state, symbol[2])
             came = counted_from(came, asked.name) if came and asked.name else came

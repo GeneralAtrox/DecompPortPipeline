@@ -13,9 +13,8 @@ from projects.msvc_flow import MEET
 from projects.msvc_jumps import Test
 from projects.msvc_loops import Loops
 from projects.msvc_state import Place, State
-from projects.msvc_values import Range, Symbol, Terms, Value, folded, learned, shared, unknown
+from projects.msvc_values import COUNT, Range, Symbol, Terms, Value, folded, learned, shared, unknown
 
-COUNT = "count"
 _MOST_ROUNDS = 100
 
 

@@ -18,7 +18,7 @@ from projects.msvc_flow import MEET
 from projects.msvc_loops import Origins
 from projects.msvc_spans import LEAST, MOST, End, Spans
 from projects.msvc_state import State
-from projects.msvc_uses import Use, uses_of
+from projects.msvc_uses import Use, numbers_given, uses_of
 from projects.msvc_values import Symbol, Value, folded, most_of
 
 
@@ -81,12 +81,20 @@ class Reach:
         read at a field that gives the variable itself is that field's matter."""
         value, size = use.value, self._sizes[name]
         if use.is_named or not self._flow.is_from(value, name):
-            return True
+            return use.is_named or not self._is_given_back(use, name)
         if use.width is None:
             return False
         if value.base and not value.terms:
             return 0 <= value.const < size or value.const == size and not use.width
         return self._is_ahead(value, use.one, use.state, name)
+
+    def _is_given_back(self, use: Use, name: str) -> bool:
+        """Whether what is read by is a mere number on some way, which a function gave back that was given the
+        address of a variable. A right one only does so for an address, and has a type that says so."""
+        if not use.is_read or (sources := self._flow.sources(use.value)) is None:
+            return use.is_read
+        given = [self._numbers.get(one.terms[0][0], ()) for one in sources if len(one.terms) == 1 and not one.base]
+        return any(self._flow.is_from(value, name) for values in given for value in values)
 
     def _is_ahead(self, value: Value, one: capstone.CsInsn, state: State, name: str) -> bool:
         """Whether an address with an index is not ahead of its variable."""
@@ -240,6 +248,10 @@ class Reach:
         return all(each[0] >= 0 and not any(number % step for number in each) for each in left)
 
     @cached_property
+    def _numbers(self) -> dict[Symbol, list[Value]]:
+        return numbers_given(self._flow)
+
+    @cached_property
     def _uses(self) -> list[Use]:
         return list(uses_of(self._flow))
 
@@ -269,6 +281,8 @@ class Reach:
         for use in self._uses:
             value = use.value
             if use.is_named or not self._is_of(value, walk) or not self._flow.is_from(value, name):
+                if not use.is_named and self._is_given_back(use, name):
+                    return False
                 continue
             top = self._flow.top(value, use.one, use.state, name) if use.width is not None else None
             # A walk over a field that nobody reads any more is still at its end.

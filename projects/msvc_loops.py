@@ -126,6 +126,11 @@ class Loops(Flow):
         return one in self._over[other]
 
     @cached_property
+    def _cyclic(self) -> dict[int, bool]:
+        """{block: whether it is in a cycle} of those that were asked for"""
+        return {}
+
+    @cached_property
     def loops(self) -> dict[int, frozenset[int]]:
         """{first block of a loop: all of its blocks}"""
         found: dict[int, frozenset[int]] = {}
@@ -141,8 +146,8 @@ class Loops(Flow):
                 found[head] = frozenset(body)
         return found
 
-    def reaches(self, start: int, end: int, without: int) -> bool:
-        """Whether a way leads from one block to another that does not go through a third one."""
+    def reaches(self, start: int, end: int, without: int | None = None) -> bool:
+        """Whether a way leads from one block to another, and does not go through a third one if that is given."""
         seen, waiting = {without}, [start]
         while waiting:
             one = waiting.pop()
@@ -152,6 +157,13 @@ class Loops(Flow):
                 seen.add(one)
                 waiting += self.next[one]
         return False
+
+    def is_in_cycle(self, head: int) -> bool:
+        """Whether a way leads from a block back to it, be that a loop or a `goto` into the midst of one. What an
+        unknown of the block stands for may then be of an earlier round than what is known behind it."""
+        if head not in self._cyclic:
+            self._cyclic[head] = any(self.reaches(way, head) for way in self.next[head])
+        return self._cyclic[head]
 
     def is_made_of(self, value: Value, symbols: Collection[Symbol]) -> bool:
         """Whether a value is one of the unknowns, moved or not, on every way that leads to it."""
@@ -174,20 +186,29 @@ class Loops(Flow):
 
     def sources(self, value: Value) -> set[Value] | None:
         """A value and all that it was made from where ways met, alone and with what is added to it, as far as
-        that is known. None if they are too many."""
+        that is known. None if they are too many, or if one of them has too many unknowns to tell."""
         found, waiting = {value}, [(value, frozenset())]
         while waiting:
             one, seen = waiting.pop()
             for symbol, _ in one.terms:
-                if symbol[0] != MEET or symbol in seen:
+                if symbol in seen:
                     continue
-                for came in {self.held(state, symbol[2]) for state in self.edges[symbol[1]].values()} - {None}:
-                    new = {came, one.replaced(symbol, came)} - {None} - found
+                for came in self._came_from(symbol):
+                    if (whole := one.replaced(symbol, came)) is None:
+                        return None
+                    new = {came, whole} - found
                     waiting += [(each, seen | {symbol}) for each in new]
                     found |= new
                 if len(found) > _MOST_SOURCES:
                     return None
         return found
+
+    def _came_from(self, symbol: Symbol) -> set[Value]:
+        """What an unknown may be where ways met, or where a mask has chosen."""
+        if symbol in self.chosen:
+            return {Value(), self.chosen[symbol]}
+        ways = self.edges[symbol[1]].values() if symbol[0] == MEET else ()
+        return {self.held(state, symbol[2]) for state in ways} - {None}
 
     def is_from(self, value: Value, name: str) -> bool:
         """Whether a value may hold the address of a variable on some way, and is no mere distance on all of them.

@@ -296,6 +296,7 @@ D:\DecompilePipeline\
 │   ├── msvc_slip_plants.py      # Wrong functions with an index, a pointer or a local on the stack that a proof can't know, and right ones that come close, for `msvc_plants.py`
 │   ├── msvc_escape_plants.py    # Wrong functions with a pointer that was subtracted and made again, an index that two comparisons leave nothing of, or a moved stack, for `msvc_plants.py`
 │   ├── msvc_drift_plants.py     # Wrong functions whose pointer or index gets past a proof where ways meet or behind a call, and right ones that come close, for `msvc_plants.py`
+│   ├── msvc_hidden_plants.py    # Wrong functions that hide an address or an index from a proof, by an earlier round, a long sum, a mask, a callee or a wrapped multiple, and right ones that come close, for `msvc_plants.py`
 │   ├── msvc_plants.py           # Faults that the adapter has to refuse, for `dp.py audit --plant`; needs MSVC 6.5
 │   ├── generic_splat.py         # splat + asm-differ adapter (N64/PS1/PS2/PSP/Saturn/GBA/NDS)
 │   ├── splat_yaml.py            # The part of YAML that splat's files use

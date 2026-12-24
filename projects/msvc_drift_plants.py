@@ -209,7 +209,7 @@ _SUMS = {
     "an address less another one": (lambda: _ONE.minus(start_of("two")).plus(start_of("two")), _ONE),
     "three times an address": (lambda: _ONE.times(3).minus(_ONE.times(2)), _ONE),
 }  # fmt: skip
-# {what stands ahead of a `je`: (its code, what the jump tells of `edi` where it is taken)}
+# {what stands ahead of a `je`: (its code, what the jump tells of `edi`, or of twice that, where it is taken)}
 _FLAGS = {
     "a shift by no bits": ("85ff 8bc2 c1e000", (0, 0)), "one by 32": ("85ff 8bc2 c1e020", (0, 0)),
     "one by a register that is 0": ("b900000000 8bc7 d3e0", None), "one by a register": ("8bc7 d3e0", None),
@@ -229,7 +229,7 @@ def _told_by(code: str) -> tuple[int | None, int | None] | None:
     """What is known of `edi` where the jump is taken. None if that is nothing."""
     flow = Flow(bytes.fromhex(f"{code} 7401 90 c3"), [])
     ranges = flow.edges[len(bytes.fromhex(code)) + 3][0].ranges
-    if any(key != unknown(("in", 0, "edi")).terms for key in ranges):
+    if any(symbol != ("in", 0, "edi") for key in ranges for symbol, _ in key):
         raise ValueError(f"{code} tells of another register")
     return next((known[:2] for known in ranges.values()), None)
 
