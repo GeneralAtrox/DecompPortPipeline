@@ -1,0 +1,166 @@
+"""Helpers of a source that its compiler puts into the function, for `inline_plants`: those that no
+other file can see, which a policy may allow, and those that others could, however they are written.
+What each is was asked of MSVC 6.5 and CodeWarrior GC 2.6: the class of its symbol where it is not
+put in.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import NamedTuple
+
+MSVC, GC = "MSVC 6.5", "GC 2.6"
+MORE = {MSVC: ("/Ob2",), GC: ("-inline", "auto")}  # what puts a helper in that does not ask for it
+INCLUDE = '#include "lean_context.h"\n'
+KNOWN = "extern int q(int);\n"
+_USE = "int f(int a) { return h(a) * 3 + q(a); }\n"
+BODY = "{ return x ^ 5; }"
+_F = MappingProxyType({MSVC: "f", GC: "f"})
+_CONSTRUCTOR = MappingProxyType({MSVC: r"\?0Foo", GC: "__ct"})
+
+
+class Helper(NamedTuple):
+    """`own` is the source behind a header `lean`. `leaves` names the compilers that keep a copy in
+    the object, which `object_audit` then refuses too, whatever the text says."""
+
+    own: str
+    lean: str = KNOWN
+    is_local: bool = False  # no other file can see it, so it may be allowed
+    leaves: tuple[str, ...] = ()
+    compilers: tuple[str, ...] = (MSVC, GC)
+    needs_more: bool = False
+    function: Mapping[str, str] = _F  # as `symbol_of` finds it
+
+    @property
+    def source(self) -> str:
+        return INCLUDE + self.own
+
+
+_CLASS = f"{KNOWN}struct V {{ int n; int m(int x); }};\n"
+_SWAP = (
+    f"{KNOWN}template<class T, class C> inline void order(T* a, T* b, C c)"
+    " { if (c(*b, *a)) { T t = *a; *a = *b; *b = t; } }\n"
+)
+_CMP = "struct Cmp { bool operator()(int x, int y) const { return x < y; } };"
+_ORDERS = "order(a, a + 1, Cmp()); return q(*a); }\n"
+_TESTED = (
+    "int f(int a) { int n = 0; if (h(a) != 0) { n = q(a) * 3; } else if (n || h(n) > 2) { n = 1; }"
+    " while (h(n) < 9) { n += q(n); } for (; n < 5; n += h(n)) { n += q(1); }"
+    " switch (h(n)) { case 1: { n = 2; } } return n; }\n"
+)
+_HIDDEN = f"static inline char h(char x) {BODY}\n"  # an overload that is what the other is not
+_USE_MEMBER, _USE_INSTANCE = _USE.replace("h(a)", "W::h(a)"), _USE.replace("h(a)", "h<int>(a)")
+_TEMPLATE = f"{KNOWN}template<class T> T h(T x);\n"
+STATIC_INLINE = Helper(f"static inline int h(int x) {BODY}\n{_USE}", is_local=True)
+HELPERS = {
+    "a `static inline` helper": STATIC_INLINE,
+    "an inline helper in a namespace without a name": Helper(
+        f"namespace {{ inline int h(int x) {BODY} }}\n{_USE}", is_local=True
+    ),
+    "a `static inline` helper in the conditions of the function": Helper(
+        f"static inline int h(int x) {BODY}\n{_TESTED}", is_local=True
+    ),
+    "an `inline` helper that others could see, in conditions": Helper(
+        f"{_HIDDEN}inline int h(int x) {BODY}\n{_TESTED}"
+    ),
+    "one whose head stands between pragmas that open and close an `if`": Helper(
+        f"{_HIDDEN}#pragma region if (\ninline int h(int x)\n#pragma endregion )\n{BODY}\n{_USE}"
+    ),
+    "one behind a pragma that says `static`": Helper(
+        f"{_HIDDEN}#pragma region static\ninline int h(int x) {BODY}\n{_USE}"
+    ),
+    "one with digraphs for its braces": Helper(
+        f"{_HIDDEN}inline int h(int x) <% return x ^ 5; %>\n{_USE}", compilers=(GC,)
+    ),
+    # MSVC 6 writes out every member of a class inside a function, even where it puts it in.
+    "a static member of a class inside the function": Helper(
+        f"int f(int a) {{ struct H {{ static int h(int x) {BODY} }};"
+        " return H::h(a) * 3 + q(a); }\n",
+        is_local=True, leaves=(MSVC,), needs_more=True,
+    ),
+    # CodeWarrior keeps a dead copy of it, where MSVC 6 keeps none.
+    "a plain `static` helper that is put in unasked": Helper(
+        f"static int h(int x) {BODY}\n{_USE}", is_local=True, leaves=(GC,), needs_more=True
+    ),
+    "an `inline` helper that others could see": Helper(f"inline int h(int x) {BODY}\n{_USE}"),
+    "a template of the source": Helper(f"template<class T> inline T h(T x) {BODY}\n{_USE}"),
+    "a member of a header's class": Helper(
+        "inline int V::m(int x) { return x ^ n; }\n"
+        "int f(V* v, int a) { return v->m(a) * 3 + q(a); }\n", _CLASS,
+    ),
+    "a member of a class of the source": Helper(
+        f"struct W {{ static int h(int x) {BODY} }};\n{_USE.replace('h(a)', 'W::h(a)')}"
+    ),
+    "an `operator()` that the source calls itself": Helper(
+        f"struct Cmp {{ int operator()(int x) const {BODY} }};\n{_USE.replace('h(a)', 'Cmp()(a)')}",
+        _SWAP,
+    ),
+    "an `inline` helper with its name in parentheses": Helper(
+        f"{_HIDDEN}inline int (h)(int x) {BODY}\n{_USE}"
+    ),
+    "an instance of a header's template that is written out": Helper(
+        f"{_HIDDEN}template<> inline int h<int>(int x) {BODY}\n{_USE_INSTANCE}", _TEMPLATE
+    ),
+    "a `static` instance of a header's template": Helper(
+        f"template<> static inline int h<int>(int x) {BODY}\n{_USE_INSTANCE}", _TEMPLATE,
+        compilers=(GC,),
+    ),
+    "a `static` template of the source": Helper(
+        f"template<class T> static inline T h(T x) {BODY}\n{_USE}", compilers=(MSVC,)
+    ),
+    "a member of a class with `novtable`": Helper(
+        f"struct __declspec(novtable) W {{ static int h(int x) {BODY} }};\n{_USE_MEMBER}",
+        compilers=(MSVC,),
+    ),
+    "a member of a class with `dllexport`": Helper(
+        f"struct __declspec(dllexport) W {{ static inline int h(int x) {BODY} }};\n{_USE_MEMBER}",
+        compilers=(GC,),
+    ),
+    "a `static` friend, defined in a class": Helper(
+        f"struct W {{ friend static int h(int x) {BODY} }};\n{_USE}", compilers=(MSVC,)
+    ),
+    "a friend, defined in a namespace without a name": Helper(
+        f"namespace {{ struct W {{ friend inline int h(int x) {BODY} }}; int h(int x); }}\n{_USE}"
+    ),
+    "one that is `extern \"C\"` in a namespace without a name": Helper(
+        f'namespace {{ extern "C" inline int h(int x) {BODY} }}\n{_USE}'
+    ),
+    "one in a namespace without a name in `extern \"C\"`": Helper(
+        f'extern "C" {{ namespace {{ inline int h(int x) {BODY} }} }}\n{_USE}'
+    ),
+    "one of the global scope, defined in a namespace without a name": Helper(
+        f"namespace {{ inline int ::h(int x) {BODY} }}\n{_USE}", f"{KNOWN}int h(int x);\n",
+        compilers=(GC,),
+    ),
+    "a `static inline` helper that a constructor's list calls": Helper(
+        f"static inline int h(int x) {BODY}\nFoo::Foo(int a) : n(h(a) * 3) {{ n += q(a * 3) * 3; }}\n",
+        f"{KNOWN}struct Foo {{ int n; Foo(int a); }};\n", is_local=True, function=_CONSTRUCTOR,
+    ),
+    "a `static inline` helper with its name in parentheses": Helper(
+        f"static inline int (h)(int x) {BODY}\n{_USE}", is_local=True
+    ),
+    "a member of a class in a namespace without a name": Helper(
+        f"namespace {{ struct W {{ static int h(int x) {BODY} }}; }}\n{_USE_MEMBER}", is_local=True
+    ),
+    "a comparator that is called besides": Helper(
+        f"{_CMP}\nint f(int* a) {{ a[2] = Cmp()(a[3], a[4]); {_ORDERS}", _SWAP
+    ),
+}  # fmt: skip
+CONTROLS = {
+    "a helper of the header": Helper(_USE, f"{KNOWN}static inline int h(int x) {BODY}\n"),
+    "a header's class with its member": Helper(
+        "int f(V* v, int a) { return v->m(a) * 3 + q(a); }\n",
+        f"{_CLASS}inline int V::m(int x) {{ return x ^ n; }}\n",
+    ),
+    "a comparator for a header's template": Helper(f"{_CMP}\nint f(int* a) {{ {_ORDERS}", _SWAP),
+    "a comparator inside the function": Helper(  # MSVC 6 takes no such class for a template
+        f"int f(int* a) {{ {_CMP} {_ORDERS}", _SWAP, compilers=(GC,)
+    ),
+    "a static variable of the function": Helper(  # the game of a wave holds only zeros
+        "int f(int a) { static int n; n += a; return q(n); }\n"
+    ),
+    "a parameter that points to a function, and values that are calls": Helper(
+        "int f(int (*done)(int)) { int t[2][2] = { { q(1), 2 }, { done(3), 4 } };"
+        " return t[0][0] + q(t[1][0]); }\n"
+    ),
+}

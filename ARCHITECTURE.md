@@ -117,6 +117,7 @@ D:\DecompilePipeline\
 │   ├── definition_plants.py      # Definitions in unusual forms to reject, and headers' functions of the same name to accept
 │   ├── live_header_plants.py     # Headers edited during or after a match, and compilers without an answer
 │   ├── inline_plants.py          # Helpers that the compiler inlines away, in the source's own text, to reject
+│   ├── inline_cases.py           # Those helpers, and which of them no other file can see, as the compilers' symbols say
 │   ├── line_end_plants.py        # Text behind a lone carriage return, and `#line`s whose file a macro tells, to reject
 │   ├── lock_plants.py            # Changes to a whole unit beside its one function that no object shows, to reject
 │   ├── baseline_plants.py        # What is remembered of a unit from before: raced for, failed or mixed up, to reject
@@ -207,6 +208,8 @@ D:\DecompilePipeline\
 ├── matching/
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
 │   ├── jump_tables.py            # Which `@N` objects of CodeWarrior are the jump tables of a function's own `switch`es
+│   ├── ppc_flow.py               # What each PowerPC instruction writes, and which values reach a place along the branches
+│   ├── jump_flow_plants.py       # Arrays that a function loads but does not jump through, and tables in reused registers
 │   ├── jump_table_plants.py      # Wrong jump tables, and arrays that look like one, from the real `mwcceppc`, to reject
 │   ├── bench_5ver.py             # Real 5-build compile + verify timing (`dp.py verify --bench-5ver`)
 │   ├── multi_ver.py              # Parallel multi-build compile_many runner & twin auto-porter

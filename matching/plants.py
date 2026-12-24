@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import itertools
 import struct
 from typing import Callable, Iterator, NamedTuple
 
 from arch import get_adapter
 from core.schema import RelocSite, SliceRecord
 from matching.fast_verify import VerifyReport, verify_slice
+from matching.jump_flow_plants import flow_faults, sound_flows
 from matching.jump_table_plants import compilers, sound_tables, table_faults
 
 ONE, ONE_AND_ONE_ULP = 0x3F800000, 0x3F800001
@@ -241,7 +243,7 @@ def planted_faults() -> Iterator[Fault]:
         yield Fault(4, _X86, name, x86, x86_sample(cases=cases), _only_reference)
     for name, cases in {"entry": (24, 24), "order": (28, 24), "length": (24, 28, 28)}.items():
         yield Fault(4, _PPC, name, ppc, ppc_sample(cases=cases), _only_reference)
-    for name, target, bad in table_faults():
+    for name, target, bad in itertools.chain(table_faults(), flow_faults()):
         yield Fault(4, _PPC, name, target, bad, _only_reference)
 
     for size, delta in {0x28: 4, 0x1C: -8}.items():
@@ -271,7 +273,9 @@ def correct_answers() -> dict[str, tuple[SliceRecord, SliceRecord]]:
         "ppc": (ppc_sample(), ppc_sample(real_name="@7", table="@8")),
         "ppc linked r2": (ppc_sample(register=2), ppc_sample()),
         "ppc linked r13": (ppc_sample(register=13), ppc_sample()),
-        **{name: (target, compiled) for name, target, compiled in sound_tables()},
+        **{name: (target, compiled) for name, target, compiled in itertools.chain(
+            sound_tables(), sound_flows()
+        )},
     }
 
 

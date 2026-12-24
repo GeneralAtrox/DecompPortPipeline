@@ -25,7 +25,7 @@ from operator import and_
 from typing import NamedTuple
 
 from core.c_phases import code_readings
-from core.definition_scan import _DIGRAPH, _DIRECTIVE, _MEANT, HEADER, OWN, Definition, definitions
+from core.definition_scan import _DIRECTIVE, HEADER, OWN, Definition, definitions
 from core.symbol_scopes import Path, SymbolName, operator_name, symbol_names
 from core.unit_text import Body, blanked, bodies, marked, words
 from formats import ObjectUnit
@@ -35,8 +35,6 @@ _INSTANCE = re.compile(r"\btemplate\b(?!\s*<)")
 _CLASS_TABLE = re.compile(r"\b(?:__vt|__RTTI)(?:__\w*)?\b")  # as CodeWarrior names them
 _WEAK = re.compile(r"\b_*weak_*\b")
 _CALLED = operator_name("()")
-_CONDITION = re.compile(r"\b(?:if|while|for|switch)\s*(?=\()")
-_NO_CONDITION = re.compile(f"[{{}}{OWN}{HEADER}]")
 _NO_MARKS = bytes.maketrans(b"\x01\x02", b"  ")
 
 
@@ -67,11 +65,13 @@ def has_name(found: Iterable[Definition], names: Iterable[SymbolName], is_functi
 
 def _without_target(own: list[Definition], target: tuple[SymbolName, ...]) -> list[Definition]:
     """The source's definitions but for the one of the function that was asked for. A second one of
-    that name is another overload, and a template may have more instances than one."""
-    for index, one in enumerate(own):
-        if not one.is_template and has_name([one], target, True):
-            return own[:index] + own[index + 1 :]
-    return own
+    that name is another overload, and a template may have more instances than one. Which of them is
+    the target can't be told, so one that other files can see is never left out for a local one."""
+    fits = [one for one in own if not one.is_template and has_name([one], target, True)]
+    if not fits:
+        return own
+    index = own.index(next((one for one in fits if one.is_local), fits[0]))
+    return own[:index] + own[index + 1 :]
 
 
 def _is_from_no_text(symbol: SymbolDef, names: tuple[SymbolName, ...]) -> bool:
@@ -119,40 +119,6 @@ def _is_comparator(one: Definition, code: str, shared: list[Definition]) -> bool
         and _callee(code, use.start()) in templates
         for use in uses
     )
-
-
-def _without_conditions(code: str) -> str:
-    """The text without directives, and without what stands in the parentheses of an `if` or a loop:
-    `if (Helper()) {` looks like the head of a function that is not `static`. A condition with a
-    brace or another file's text in it stays, as a definition might hide there."""
-    code = _DIGRAPH.sub(lambda match: _MEANT[match[0]], _DIRECTIVE.sub("", code))
-    kept, last = [], 0
-    for match in _CONDITION.finditer(code):
-        depth, end = 0, match.end()
-        for end in range(match.end(), len(code)):
-            depth += (code[end] == "(") - (code[end] == ")")
-            if not depth:
-                break
-        if match.start() >= last and not depth and not _NO_CONDITION.search(code, match.end(), end):
-            kept += [code[last : match.end()], "()"]
-            last = end + 1
-    return "".join(kept) + code[last:]
-
-
-def _is_local(one: Definition, code: str) -> bool:
-    """Whether no other file can see the function: it is in a namespace without a name, in a class
-    inside a function, or `static` and in no class. In doubt it is not. `code` is the source's own
-    text `_without_conditions`."""
-    *scopes, name = one.path
-    if "" in scopes or len(scopes) > 1 and scopes[0] is None:
-        return True
-    is_in_class = any(
-        scope is None or re.search(rf"\b(?:struct|class|union)\s+{scope}\b", code)
-        for scope in scopes
-    )
-    spelled = re.sub(r"^operator(?=\W)", r"operator\\s*", re.escape(_shown((name,))))
-    heads = re.findall(rf"[^;{{}}]*\b{spelled}\s*\([^;{{}}]*\{{", code)
-    return not is_in_class and bool(heads) and all(re.search(r"\bstatic\b", h) for h in heads)
 
 
 def _shown(path: Path) -> str:
@@ -292,13 +258,12 @@ def own_definition(
             others = _without_target(others, target)
         else:
             others = _new_definitions(code, others, known, target, _is_public(unit, name))
-        plain = _own_text(_without_conditions(blanked(code))) if allow_tu_local_inline else ""
         code = _own_text(blanked(code))
         passed = [one for one in others if _is_comparator(one, code, shared)]
         comparators += passed
         owns.append([one for one in others if one not in passed])
         for one in owns[-1]:
-            if not one.is_variable and not (allow_tu_local_inline and _is_local(one, plain)):
+            if not one.is_variable and not (allow_tu_local_inline and one.is_local):
                 return f"another function, inlined or not: {_shown(one.path)}"
             if one.is_variable and baseline_parts is not None:
                 return f"a variable of which the linker takes any copy: {_shown(one.path)}"

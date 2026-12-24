@@ -32,6 +32,7 @@ _TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|>>|[<>=!]=|\S")
 _LABEL = re.compile(r"\s*(?!case\b|default\b)\w+\s*:(?!:)")  # `public:` too
 _VARIABLE = re.compile(r"\btemplate\b|\b_*(?:selectany|weak|inline|constexpr)_*\b")
 _ANY_COPY = re.compile(r"_*(?:selectany|weak|inline|constexpr)_*")
+_TEMPLATE = re.compile(r"\btemplate\b")
 _CONTROL = frozenset("if for while switch catch return else do try case default goto".split())
 _WITH_GROUP = frozenset(
     "__declspec _declspec __attribute__ __attribute throw noexcept alignas decltype __pragma".split()
@@ -52,13 +53,15 @@ Tokens = list[str]
 
 class Definition(NamedTuple):
     """`path` is the full name. None in it is a class without a name; at its start, any scopes.
-    It is empty if `is_unclear`: then no name could be told for certain."""
+    It is empty if `is_unclear`: then no name could be told for certain. `is_local` says of a
+    function that no other file can see it."""
 
     path: Path
     is_own: bool  # any part of its head is the source's
     is_template: bool
     is_variable: bool = False
     is_unclear: bool = False
+    is_local: bool = False
 
 
 @dataclass(frozen=True)
@@ -67,6 +70,7 @@ class _Scope:
     is_class: bool = False
     is_block: bool = False  # of a function
     is_template: bool = False
+    is_c: bool = False  # `extern "C" {`
 
 
 # --- tokens -----------------------------------------------------------------------------------
@@ -264,7 +268,7 @@ def _scope_of(tokens: Tokens, is_template: bool) -> _Scope | None:
         found = _last_name(head)
         return _Scope(found[0] if found else ("",))
     if head[:1] == ["extern"] and set(head[1:]) == {'"'}:
-        return _Scope()
+        return _Scope(is_c=True)
     if _CLASS.isdisjoint(head) or any(head[at] in ("(", "=") for at in _outside(head)):
         return None
     while head and head[-1] in ("final", "sealed", "abstract"):
@@ -285,6 +289,25 @@ def _is_body(head: str, depth: int) -> bool:
     return True
 
 
+def _is_local(scopes: list[_Scope], tokens: Tokens, path: Path, full: Path, is_template: bool,
+              is_special: bool) -> bool:  # fmt: skip
+    """Whether no other file can see the function with this head, of which `path` is the name as it
+    stands there. In doubt one can. What MSVC 6.5 and CodeWarrior GC 2.6 write into an object says
+    where: both let others see a friend, and `::h` wherever it stands; MSVC a `static` template,
+    `static int N::h()` and what is `extern "C"` in a namespace without a name; CodeWarrior a
+    `static` instance that is written out (`is_special`)."""
+    words = set(_cut(tokens, "("))
+    is_global = any(pair == ("::", path[0]) for pair in zip(tokens, tokens[1:]))
+    if not tokens or is_special or is_global or "friend" in words:
+        return False
+    if "static" in words and not any(scope.is_class or scope.is_block for scope in scopes):
+        return len(path) == 1 and not is_template
+    if "" in full:
+        return "extern" not in words and not any(scope.is_c for scope in scopes)
+    outermost = next((at for at, scope in enumerate(scopes) if scope.is_block), len(scopes))
+    return len(path) == 1 and any(scope.is_class for scope in scopes[outermost:])
+
+
 def definitions(code: str) -> Iterator[Definition]:
     """Every definition in the text. `OWN` and `HEADER` in it say whose the text behind them is."""
     code = _DIGRAPH.sub(lambda match: _MEANT[match[0]], _DIRECTIVE.sub("", code))
@@ -301,7 +324,7 @@ def definitions(code: str) -> Iterator[Definition]:
         return names
 
     def found(paths: Iterator[Path], place: tuple[int, int], tokens: Tokens, is_template: bool,
-              is_variable: bool) -> Iterator[Definition]:  # fmt: skip
+              is_variable: bool, is_special: bool = False) -> Iterator[Definition]:  # fmt: skip
         names = around("friend" in tokens)
         is_template |= any(scope.is_template for _, scope in scopes)
         for path in dict.fromkeys(paths):
@@ -309,7 +332,12 @@ def definitions(code: str) -> Iterator[Definition]:
             if len(path) > 1 and full[:-1] not in opened:  # a typedef, or what `using` leaves out
                 is_class_name = path[-1].lstrip("~") == path[-2]
                 full = (None, None if is_class_name else path[-1])
-            yield Definition(full, origins.is_own(*place), is_template, is_variable)
+            is_local = not is_variable and _is_local(
+                [scope for _, scope in scopes], tokens, path, full, is_template, is_special
+            )
+            yield Definition(
+                full, origins.is_own(*place), is_template, is_variable, is_local=is_local
+            )
 
     for match in _BRACKET.finditer(code):
         mark, at = match[0], match.start()
@@ -342,7 +370,8 @@ def definitions(code: str) -> Iterator[Definition]:
                         yield from found(_functions(_read(one)[0]), place, [], False, False)
                 elif scope is None and tokens and tokens[0] not in _CONTROL and tokens[-1] != "=":
                     names = chain(_functions(tokens), _functions(_read(head, True)[0]))
-                    yield from found(names, place, tokens, is_template, False)
+                    is_special = not is_template and _TEMPLATE.search(head) is not None
+                    yield from found(names, place, tokens, is_template, False, is_special)
                 scopes.append((depth, scope or _Scope(is_block=True)))
                 if scope:
                     opened.add(around())
