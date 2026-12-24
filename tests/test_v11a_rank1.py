@@ -21,6 +21,7 @@ from core.lock_plants import CONTROLS as LOCK_CONTROLS
 from core.lock_plants import FAULTS as LOCK_FAULTS
 from core.lock_plants import LOCAL_CONTROLS, LOCAL_FAULTS
 from core.orch_types import FunctionTask
+from core.overload_plants import UNITS as OVERLOADED
 from core.worker_policy import STRICT, SourcePolicy
 from matching import rewrites_data, rewrites_flow
 from matching.cxx_types import TypedFunction
@@ -106,6 +107,8 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
         for told in ("", ", from the texts"):
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_FAULTS} <= faults.keys()
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_CONTROLS} <= controls.keys()
+            wanted = {f"an overload changed: {compiler}: {what}{told}" for what in OVERLOADED}
+            assert wanted <= faults.keys()
         for whats, checks in ((LOCAL_FAULTS, faults), (LOCAL_CONTROLS, controls)):
             told = {f"{compiler}: a unit with {what}, where local ones are allowed" for what in whats}
             assert told <= checks.keys()

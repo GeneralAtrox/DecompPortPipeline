@@ -19,6 +19,7 @@ from core.inline_cases import (
 from core.line_end_plants import line_end_plants
 from core.lock_plants import HEADERS, lock_check_plants, lock_plants
 from core.object_audit import extra_definition
+from core.overload_plants import overload_check_plants, overload_plants
 from core.sealed_text import SealedText
 from core.source_definitions import _without_target, own_definition
 from core.stamp import short_temp_dir
@@ -224,21 +225,24 @@ UNIT_CONTROLS = {
 
 def unit_refusal(
     compiler: str, unit: str, before: str = _UNIT, *, has_object: bool = True,
-    policy: SourcePolicy = STRICT,
+    policy: SourcePolicy = STRICT, lean: str = KNOWN, symbol: str = "",
 ) -> str | None:  # fmt: skip
     """Why a compiler's whole unit is refused, that was `before` until its function `f(int)` was
-    filled in. Without `has_object` only the texts are compared."""
+    filled in, or the one with the `symbol` that it then has. Without `has_object` only the texts
+    are compared. `lean` is the header that the unit may include or, with a `symbol`, always does."""
     backend = _backends()[compiler]
-    sealed = tuple(SealedText.of(*one) for one in {"lean_context.h": KNOWN, **HEADERS}.items())
-    names = {MSVC: "?f@@YAHH@Z", GC: "f__Fi"}
-    with short_temp_dir(f"unit {compiler} {has_object} {policy} {unit} {before}") as folder:
-        target = backend.compile_one(KNOWN + _HOLE).slice_symbol(names[compiler])
+    sealed = tuple(SealedText.of(*one) for one in {"lean_context.h": lean, **HEADERS}.items())
+    name, whole = symbol or {MSVC: "?f@@YAHH@Z", GC: "f__Fi"}[compiler], KNOWN + _HOLE
+    if symbol:
+        whole, unit, before = lean + unit, INCLUDE + unit, INCLUDE + before
+    with short_temp_dir(f"unit {compiler} {has_object} {policy} {lean} {unit} {before}") as folder:
+        target = backend.compile_one(whole).slice_symbol(name)
         job = CompileJob(backend.toolchain, backend.flags, "no headers", target, sealed_files=sealed)
         was = aligned_to_compile(before.encode(), unit.encode(), job, folder)
         old = load_object(run_compiler(job, was, folder), "plant")
         new = load_object(run_compiler(job, unit.encode(), folder), "plant")
         return expansion_refusal(
-            job, unit.encode(), folder, policy, unit=new, symbol=names[compiler],
+            job, unit.encode(), folder, policy, unit=new, symbol=name,
             baseline_source=before.encode(), baseline_unit=old if has_object else None,
         )  # fmt: skip
 
@@ -315,6 +319,8 @@ def inline_plants(folder: Path) -> tuple[Checks, Checks]:
         unit_check_plants(folder / "unit"), lock_plants(unit_refusal, tuple(_backends())),
         lock_check_plants(_checked, folder / "lock", _UNIT),
         line_end_plants(unit_refusal, tuple(_backends()), folder / "ends"), _overload_plants(),
+        overload_plants(unit_refusal, tuple(_backends())),
+        overload_check_plants(_checked, folder / "overload"),
     ):  # fmt: skip
         faults |= found[0]
         controls |= found[1]

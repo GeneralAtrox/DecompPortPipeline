@@ -18,8 +18,8 @@ from typing import NamedTuple
 
 from core.c_phases import _BLANK
 from core.head_tokens import (
-    _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _close, _cut, _is_instance_head, _is_unclear, _open,
-    _outside, _read,
+    _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _behind_templates, _close, _cut, _is_instance_head,
+    _is_unclear, _open, _outside, _read,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -142,8 +142,8 @@ def _declarators(tokens: Tokens) -> Iterator[Tokens]:
 def _declared(tokens: Tokens, is_inside: bool = False, is_sure: bool = True) -> Iterator[Path]:
     """The name of the function that a declarator with its type declares, and never that of a
     parameter. In `F (h)` a typedef may give the type, or `F` is the function and `h` the type of
-    what it takes: both are given then. `is_inside` says that the tokens stood in parentheses, and
-    `is_sure` that these were not those of parameters."""
+    what it takes: both are given then, however many more parentheses `h` stands in. `is_inside` says
+    that the tokens stood in parentheses, and `is_sure` that these were not those of parameters."""
     start = next((at for at in _outside(tokens) if tokens[at] == "("), len(tokens))
     found, end = _last_name(tokens[:start]), None
     if not is_sure and not _DECLARATOR.issuperset(tokens[: found[1] if found else start]):
@@ -155,7 +155,7 @@ def _declared(tokens: Tokens, is_inside: bool = False, is_sure: bool = True) -> 
     is_sure &= not found or end is not None and tokens[end + 1 : end + 2] == ["("]  # `S (h)(int)`
     inside = tokens[start + 1 : end]
     if inside and len(_cut(inside, ",")) == len(inside):  # else they are parameters
-        if is_sure or not is_inside and found and _is_alone(tokens, found):
+        if is_sure or not found or not is_inside and _is_alone(tokens, found):
             yield from _declared(inside, True, is_sure)
 
 
@@ -353,7 +353,7 @@ def definitions(code: str) -> Iterator[Definition]:
                         yield from found(_functions(_read(one)[0]), place, [], False, False)
                 elif scope is None and tokens and tokens[0] not in _CONTROL and tokens[-1] != "=":
                     names = chain(_functions(tokens), _functions(_read(head, True)[0]))
-                    is_special = not is_template and _TEMPLATE.search(head) is not None
+                    is_special = not is_template and any(True for _ in _behind_templates(head))
                     yield from found(names, place, tokens, is_template, False, is_special)
                 ahead = None if is_inner else head if depth else _behind_type(head)
                 scopes.append((

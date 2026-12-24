@@ -106,12 +106,19 @@ def _ungrouped(tokens: Tokens) -> Tokens:
     return kept
 
 
+def _behind_templates(head: str) -> Iterator[Tokens]:
+    """The two signs behind each `template` in a head, but for one that only says that a member is a
+    template, as in `A::template B<T>`. The text of a header may end and go on between them."""
+    tokens = _ungrouped(_TOKEN.findall(_MARKS.sub(" ", head)))
+    for at, token in enumerate(tokens):
+        if token == "template" and tokens[max(at - 1, 0)] not in ("::", ".", "->"):
+            yield tokens[at + 1 : at + 3]
+
+
 def _is_instance_head(head: str) -> bool:
     """Whether some `template` in a head has no parameters, as `template<> int h(int)` and
-    `template int h(int)`. The text of a header may end and go on between `<` and `>`."""
-    tokens = _ungrouped(_TOKEN.findall(_MARKS.sub(" ", head)))
-    behind = (tokens[at + 1 : at + 3] for at, token in enumerate(tokens) if token == "template")
-    return any(signs[:1] != ["<"] or signs == ["<", ">"] for signs in behind)
+    `template int h(int)`."""
+    return any(signs[:1] != ["<"] or signs == ["<", ">"] for signs in _behind_templates(head))
 
 
 def _operator(text: str) -> str:

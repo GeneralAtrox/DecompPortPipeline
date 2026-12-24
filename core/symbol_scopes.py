@@ -267,23 +267,30 @@ def _mwcc_scopes(text: str) -> tuple[Path, str] | None:
     return tuple(found), text[at:]
 
 
-def _mwcc_name(symbol: str) -> SymbolName | None:
-    if local := _MWCC_LOCAL.fullmatch(symbol):
-        inside = _mwcc_name(local[2]) or SymbolName((local[2],))
-        return SymbolName((*inside.path, local[1]), inside.path)
+def _mwcc_split(symbol: str) -> tuple[int, Path, str] | None:
+    """Where the `__` behind the function's own name is, its scopes, and what is behind them."""
     at = 2 if symbol.startswith("__") else 1
     while at < len(symbol):
         if symbol[at] == "<":
             at = _over_arguments(symbol, at)
             continue
         if symbol.startswith("__", at) and (found := _mwcc_scopes(symbol[at + 2 :])):
-            scopes, rest = found
-            if (scopes or rest) and _MWCC_REST.fullmatch(rest):
-                written = symbol[at + 2 : len(symbol) - len(rest)]
-                is_same = rest in (f"FRC{written}", f"FR{written}")  # it takes its own class
-                return _mwcc_own(symbol[:at], scopes, is_same)
+            if any(found) and _MWCC_REST.fullmatch(found[1]):
+                return at, *found
         at += 1
     return None
+
+
+def _mwcc_name(symbol: str) -> SymbolName | None:
+    if local := _MWCC_LOCAL.fullmatch(symbol):
+        inside = _mwcc_name(local[2]) or SymbolName((local[2],))
+        return SymbolName((*inside.path, local[1]), inside.path)
+    if not (found := _mwcc_split(symbol)):
+        return None
+    at, scopes, rest = found
+    written = symbol[at + 2 : len(symbol) - len(rest)]
+    is_same = rest in (f"FRC{written}", f"FR{written}")  # it takes its own class
+    return _mwcc_own(symbol[:at], scopes, is_same)
 
 
 def _mwcc_own(text: str, scopes: Path, takes_itself: bool) -> SymbolName:

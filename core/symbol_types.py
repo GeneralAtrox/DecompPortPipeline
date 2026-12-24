@@ -1,0 +1,290 @@
+"""What a decorated symbol of MSVC or CodeWarrior says of its function beside the qualified name: the
+parameters, a `const` behind them, and the arguments of its templates. By that `overloads` tells which
+of several functions of one name in a source is the symbol's own.
+
+A type is a word such as `int`, or a tuple: ("P", type) a pointer, ("R", type) a reference, ("Q",
+"const", type) with its qualifiers, ("A", length, type) an array, ("F", result, parameters) a
+function, ("N", 5) a number, ("M",) a pointer to a member of a class, ("C", names) a class or an
+enumeration, each name with the arguments of its template or None. None is a type that can't be
+read. ("?", word) is one that a text names and does not declare.
+"""
+from __future__ import annotations
+
+import re
+from functools import lru_cache
+from typing import NamedTuple
+
+from core.symbol_scopes import _mwcc_split, _over_arguments, _Reader, _Unreadable
+
+Type = str | tuple | None
+MEMBER = ("M",)
+_MSVC_BASIC = dict(zip(
+    "C D E F G H I J K M N O X _N _J _K _W".split(),
+    "signed char,char,unsigned char,short,unsigned short,int,unsigned int,long,unsigned long,float,"
+    "double,long double,void,bool,long long,unsigned long long,wchar_t".split(","),
+))  # fmt: skip
+_MWCC_BASIC = dict(zip(
+    "Sc c Uc s Us i Ui l Ul f d r v b x Ux w e".split(),
+    "signed char,char,unsigned char,short,unsigned short,int,unsigned int,long,unsigned long,float,"
+    "double,long double,void,bool,long long,unsigned long long,wchar_t,...".split(","),
+))  # fmt: skip
+_QUALIFIERS = {"A": (), "B": ("const",), "C": ("volatile",), "D": ("const", "volatile")}
+
+
+class Signature(NamedTuple):
+    """`names` are those of the scopes and the function, each with the arguments of its template or
+    None. `parameters` is None where they can't be told, and `result` is that of a conversion."""
+
+    names: tuple[tuple[str, tuple | None], ...] = ()
+    parameters: tuple[Type, ...] | None = None
+    is_const: bool = False
+    is_instance: bool = False
+    result: Type = None
+
+
+def qualified(words: tuple[str, ...], inner: Type) -> Type:
+    """The type with more qualifiers. Those of an array and of what it holds are the same."""
+    if inner is None or not words:
+        return inner
+    if inner[0] == "Q":
+        words, inner = (*words, *inner[1].split()), inner[2]
+    return "Q", " ".join(sorted(set(words))), inner
+
+
+def array(length: int | None, inner: Type) -> Type:
+    if inner is not None and inner[0] == "Q":
+        return "Q", inner[1], ("A", length, inner[2])
+    return "A", length, inner
+
+
+def as_parameter(one: Type) -> Type:
+    """What a function takes where it is written so: no qualifiers of its own, and no array."""
+    if one is not None and one[0] == "Q" and one[2] is not None:
+        if one[2][0] == "A":
+            return "P", qualified(tuple(one[1].split()), one[2][2])
+        one = one[2]
+    if one is not None and one[0] == "A":
+        return "P", one[2]
+    return ("P", one) if one is not None and one[0] == "F" else one
+
+
+# --- MSVC -------------------------------------------------------------------------------------
+
+
+class _Named(str):
+    """A name with the arguments of its template."""
+
+    arguments: tuple | None = None
+
+
+class _Typed(_Reader):
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self.types: list[Type] = []  # a type that was there before is only a digit
+
+    def _template(self) -> str:
+        outer, self.known, self.types = (self.known, self.types), [], []
+        name, found = _Named(self._own_name()), []
+        while not self._takes("@"):
+            found.append(self._kept())
+        name.arguments = tuple(found)
+        self.known, self.types = [*outer[0], name], outer[1]
+        return name
+
+    def _kept(self) -> Type:
+        start, found = self.at, self._type()
+        if self.at - start > 1:
+            self.types.append(found)
+        return found
+
+    def _type(self) -> Type:
+        start, code = self.at, self._next()
+        if code.isdigit():
+            if int(code) >= len(self.types):
+                raise _Unreadable(self.text)
+            return self.types[int(code)]
+        code += self._next() if code == "_" else ""
+        if code in _MSVC_BASIC:
+            return _MSVC_BASIC[code]
+        if code in tuple("TUV") or code == "W" and self._next():
+            return "C", _names(self._scopes())
+        if code in tuple("ABPQRS"):
+            inner = self._pointed()
+            return inner if inner == MEMBER else ("R" if code in "AB" else "P", inner)
+        if code == "?":
+            return qualified(_QUALIFIERS.get(self._next(), ()), self._type())
+        if code == "Y":
+            lengths = [self._value() for _ in range(self._value() or 0)]
+            inner = self._type()
+            for length in reversed(lengths):
+                inner = array(length, inner)
+            return inner
+        if code == "$" and self._takes("0"):
+            return "N", self._value()
+        raise _Unreadable(self.text[start:])
+
+    def _value(self) -> int:
+        sign, code, value = -1 if self._takes("?") else 1, self._next(), 0
+        if code.isdigit():
+            return sign * (int(code) + 1)
+        while code != "@":
+            if not "A" <= code <= "P":
+                raise _Unreadable(self.text)
+            value, code = value * 16 + ord(code) - ord("A"), self._next()
+        return sign * value
+
+    def _pointed(self) -> Type:
+        while self.text[self.at : self.at + 1] in ("E", "F", "I"):  # of 64-bit pointers
+            self.at += 1
+        if self._takes("6"):
+            return "F", *self._function()
+        if self._takes("8"):
+            self._scopes()
+            self._next()
+            self._function()
+            return MEMBER
+        code = self._next()
+        if code in "QRST":  # to a member
+            self._scopes()
+            self._type()
+            return MEMBER
+        if code not in _QUALIFIERS:
+            raise _Unreadable(self.text)
+        return qualified(_QUALIFIERS[code], self._type())
+
+    def _function(self) -> tuple[Type, tuple[Type, ...]]:
+        self._next()  # how it is called
+        result, found = None if self._takes("@") else self._type(), []
+        if not self._takes("X"):
+            while not self._takes("@"):
+                if self._takes("Z"):
+                    found.append("...")
+                    break
+                found.append(self._kept())
+        self._takes("Z")
+        return result, tuple(found)
+
+    def signature(self) -> Signature:
+        names = _names(self.name().path)
+        kind = self._next()
+        if not "A" <= kind <= "Y" or kind < "Y" and (ord(kind) - ord("A")) % 8 > 5:
+            raise _Unreadable(self.text)
+        is_const = False
+        if kind < "Y" and (ord(kind) - ord("A")) % 8 not in (2, 3):  # neither free nor `static`
+            while self.text[self.at : self.at + 1] in ("E", "F", "I"):
+                self.at += 1
+            is_const = self._next() in "BD"
+        result, parameters = self._function()
+        return Signature(names, parameters, is_const, names[-1][1] is not None, result)
+
+
+def _names(path: tuple[str | None, ...]) -> tuple[tuple[str, tuple | None], ...]:
+    return tuple((str(one or ""), getattr(one, "arguments", None)) for one in path)
+
+
+# --- CodeWarrior ------------------------------------------------------------------------------
+
+
+class _Short:
+    """Reads the types behind the name of a function: `PCci` is `const char*, int`."""
+
+    def __init__(self, text: str) -> None:
+        self.text, self.at = text, 0
+
+    def _matches(self, pattern: str) -> re.Match[str] | None:
+        found = re.compile(pattern).match(self.text, self.at)
+        self.at = found.end() if found else self.at
+        return found
+
+    def type(self) -> Type:
+        if found := self._matches(r"[SU]?[a-z]"):
+            if found[0] not in _MWCC_BASIC:
+                raise _Unreadable(self.text)
+            return _MWCC_BASIC[found[0]]
+        if found := self._matches("[CV]"):
+            return qualified(("const" if found[0] == "C" else "volatile",), self.type())
+        if found := self._matches("[PR]"):
+            return found[0], self.type()
+        if found := self._matches(r"A(\d+)_"):
+            return array(int(found[1]), self.type())
+        if self._matches("F"):
+            parameters = self.parameters()
+            return "F", self.type() if self._matches("_") else None, parameters
+        if self._matches("M"):  # to a member
+            self.names()
+            self.type()
+            return MEMBER
+        return "C", self.names()
+
+    def parameters(self) -> tuple[Type, ...]:
+        found: list[Type] = []
+        while self.at < len(self.text) and self.text[self.at] != "_":
+            found.append(as_parameter(self.type()))
+        return () if found == ["void"] else tuple(found)
+
+    def names(self) -> tuple[tuple[str, tuple | None], ...]:
+        many = self._matches(r"Q(\d)")
+        found = []
+        for _ in range(int(many[1]) if many else 1):
+            size = self._matches(r"\d+")
+            if not size or self.at + int(size[0]) > len(self.text):
+                raise _Unreadable(self.text)
+            word = self.text[self.at : self.at + int(size[0])]
+            self.at += int(size[0])
+            found.append(_with_arguments("" if word.startswith("@unnamed@") else word))
+        return tuple(found)
+
+
+def _with_arguments(word: str) -> tuple[str, tuple | None]:
+    """`X<i,5>` as its name and its arguments."""
+    name, sign, rest = word.partition("<")
+    if not sign or not rest.endswith(">"):
+        return name.partition("$")[0], None
+    found, start, at = [], 0, 0
+    rest = f"{rest[:-1]},"
+    while at < len(rest):
+        if rest[at] == "<":
+            at = _over_arguments(rest, at)
+            continue
+        if rest[at] == ",":
+            found.append(_argument(rest[start:at]))
+            start = at + 1
+        at += 1
+    return name, tuple(found)
+
+
+def _argument(text: str) -> Type:
+    if re.fullmatch(r"-?\d+", text):
+        return "N", int(text)
+    try:
+        reader = _Short(text)
+        found = reader.type()
+        return found if reader.at == len(text) else None
+    except _Unreadable:
+        return None
+
+
+def _mwcc_signature(symbol: str) -> Signature | None:
+    if not (split := _mwcc_split(symbol)):
+        return None
+    at, scopes, rest = split
+    own = _with_arguments(symbol[:at])
+    reader = _Short(symbol[at + 2 :])
+    names = (*(reader.names() if scopes else ()), own)
+    head = reader._matches("(C?)V?F")
+    if not head:
+        return None
+    result = None
+    if found := re.fullmatch("__op(.+)", symbol[:at]):
+        result = _argument(found[1])
+    return Signature(names, reader.parameters(), bool(head[1]), own[1] is not None, result)
+
+
+@lru_cache(maxsize=256)
+def symbol_signature(symbol: str) -> Signature | None:
+    """What the symbol says of its function, or None if it says nothing, as that of one in C."""
+    symbol = re.sub(r"#\d+$", "", symbol)
+    try:
+        return _Typed(symbol).signature() if symbol.startswith("?") else _mwcc_signature(symbol)
+    except (_Unreadable, RecursionError):
+        return None

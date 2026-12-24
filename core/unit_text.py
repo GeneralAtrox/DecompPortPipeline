@@ -19,7 +19,7 @@ _VALUES = re.compile(r"=\s*(\{)")
 _POINTER = re.compile(r"(\(\s*(?:\w+\s+|\w+\s*::\s*)*[*&]\s*(?:const\b\s*)?)(\w+)(\s*\)\s*\()")
 _STOP = re.compile(f"[;{{}}{HEADER}]")
 _BRACE = re.compile(r"[{}]")
-_NOT_PUBLIC = re.compile(r"\b(?:static|_*(?:force)?inline_*)\b")
+_NOT_PUBLIC = re.compile(r"\b(?:static|constexpr|_*(?:force)?inline_*)\b")
 _IN_CLASS = re.compile(r"\b(?:class|struct|union)\b")
 # Blanks between a word and a sign mean nothing. Those before a literal are left, as in `L "a"`.
 _IDLE = re.compile(r"(?<=\w) (?=[^\w\s\"])|(?<=[^\w\s\"]) (?=\w)")

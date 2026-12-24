@@ -52,6 +52,8 @@ _HIDDEN = f"static inline char h(char x) {BODY}\n"  # an overload that is what t
 _USE_MEMBER, _USE_INSTANCE = _USE.replace("h(a)", "W::h(a)"), _USE.replace("h(a)", "h<int>(a)")
 _TEMPLATE = f"{KNOWN}template<class T> T h(T x);\n"
 _PLUS = "inline int operator+(S a, int x)"
+_GIVES_S = f"{KNOWN}struct S {{ int n; }};\n"
+_S_BODY = "{ S s; s.n = x ^ 5; return s; }"
 _ENUM, _OF_ENUM = "enum E { Z = 5 } h(int x)", "{ return (E)(x ^ Z); }"
 STATIC_INLINE = Helper(f"static inline int h(int x) {BODY}\n{_USE}", is_local=True)
 HELPERS = {
@@ -159,6 +161,33 @@ HELPERS = {
         "int f(int a) { S s; s.n = a; return (s + a) * 3 + q(a); }\n",
         f"{KNOWN}struct S {{ int n; }};\ntemplate<class T> int operator+(T a, int x);\n",
         compilers=(MSVC,),
+    ),
+    "one that a typedef declares as `extern \"C\"`, in many parentheses": Helper(
+        f'namespace {{ typedef int F(int); extern "C" {{ F ((h)); }} inline int h(int x) {BODY} }}\n{_USE}',
+        compilers=(MSVC,),
+    ),
+    "one that is declared as `extern \"C\"` in many parentheses": Helper(
+        f'namespace {{ extern "C" {{ S ((h(int x))); }} inline S h(int x) {_S_BODY} }}\n'
+        f"{_USE.replace('h(a)', 'h(a).n')}", _GIVES_S, compilers=(MSVC,),
+    ),
+    "a `static` instance that is declared as one in many parentheses": Helper(
+        f"template<> inline S ((h<int>(int x)));\nstatic inline S h(int x) {_S_BODY}\n"
+        f"{_USE_INSTANCE.replace('(a) *', '(a).n *')}", f"{_GIVES_S}template<class T> S h(T x);\n",
+        compilers=(MSVC,),
+    ),
+    "a `static` instance that is declared as one behind a `*` in parentheses": Helper(
+        "template<> inline S (*(h(int x)));\nstatic inline S* h(int x) { return (S*)(x ^ 5); }\n"
+        f"{_USE_INSTANCE.replace('h<int>', '(int)h<int>')}", f"{_GIVES_S}template<class T> S* h(T x);\n",
+        compilers=(MSVC,),
+    ),
+    "a `static inline` helper beside a header's template that takes a member template": Helper(
+        STATIC_INLINE.own, f"{KNOWN}struct A {{ template<class U> struct B {{}}; }};\n"
+        "template<class T> int h(typename A::template B<T>* p);\n", is_local=True,
+    ),
+    "a `static inline` helper that takes a member template": Helper(
+        "static inline int h(A::template B<int>* x) { return x->n ^ 5; }\n"
+        "int f(A::B<int>* a) { return h(a) * 3 + q(1); }\n",
+        f"{KNOWN}struct A {{ template<class U> struct B {{ int n; }}; }};\n", is_local=True,
     ),
     "a `static inline` helper with the name of a parameter of a header's instance": Helper(
         STATIC_INLINE.own, f"{KNOWN}template<class T> void swap(T& a, T& b);\n"
