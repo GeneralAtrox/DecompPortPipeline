@@ -31,7 +31,7 @@ _BASIC = frozenset(
 )
 _KEYWORDS = _CONTROL | _SPECIFIERS | _WITH_GROUP | _BASIC | frozenset(
     "class struct union enum template using namespace typedef sizeof new delete "
-    "__except __finally __try final override".split()
+    "__except __finally __try final override public private protected".split()
 )  # fmt: skip
 Tokens = list[str]
 LESS, MORE = "<?", ">?"  # a `<` and a `>` that compare: no text has one of these as a token

@@ -9,15 +9,14 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from core.definition_scan import (
-    _is_ahead_of_name, _is_alone, _is_name, _last_name, _scope_of, _to_member,
-)  # fmt: skip
+from core.declarators import _is_ahead_of_name, _is_alone, _last_name, _to_member
+from core.definition_scan import _scope_of
 from core.head_tokens import (
-    _SPECIFIERS, _TAGS, Angles, Tokens, _class_name, _close, _cut, _outside, _read, doubtful,
+    _SPECIFIERS, _TAGS, Angles, Tokens, _class_name, _close, _cut, _is_name, _outside, _read, doubtful,
 )  # fmt: skip
 from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
 from core.written_heads import BASIC, CV, SKIPPED, basic, head_key, split
-from core.written_names import VALUE, Lookup, Names, _are_values, size
+from core.written_names import VALUE, Lookup, Names, _are_values, one_of, size
 from core.written_numbers import KEEPS, keeps
 from core.written_scopes import Place
 
@@ -155,11 +154,9 @@ class Types(Lookup):
             names, is_global, end = self._names(tokens[start:at], 0)
             if end < at - start or tokens[max(start - 1, 0)] == ">":  # a scope that has arguments itself
                 continue
-            found = self._named(names, is_global, has_values=True)
-            if all(one[0] == "C" for one in found):
-                known[at] = True
-            elif _are_values(found):
-                known[at] = False
+            told = {self._is_template(one) for one in self._named(names, is_global, has_values=True)}
+            if len(told) == 1 and None not in told:  # else one of them may be a template, and another none
+                known[at] = told.pop()
         told = Angles(tokens, given=True, known=known).reading()
         return None if told and any(map(doubtful, told[:1])) else told
 
@@ -172,7 +169,7 @@ class Types(Lookup):
         if names:
             found = self._named(names, is_global, has_values=True)
             if end == len(tokens):
-                told = self._instance(next(iter(found))) if len(found) == 1 else ("?", names)
+                told = self._instance(one_of(found, names))
                 return told if not is_value or told is not None and told[0] == "N" else value
             sign, *behind = tokens[end : end + 2]
             if sign in ("*", "&") and behind and _is_name(behind[0]) and behind[0][0] != "_":
@@ -306,7 +303,7 @@ class Types(Lookup):
                 continue
             inside, behind = tokens[at + 1 : end], tokens[end + 1 :]
             found = _last_name(ahead)
-            if not found or behind[:1] == ["("]:  # what stands ahead is only the type
+            if not found or behind[:1] in (["("], ["["]):  # what stands ahead is only the type
                 yield from _inner_heads(inside, _called(behind))
                 continue
             name, others = found[0][-1], []

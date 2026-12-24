@@ -19,7 +19,8 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from core.c_phases import _BLANK, _SHARP, code_readings, shifted
-from core.definition_scan import _DIRECTIVE, _functions, _is_body, _variables, HEADER, OWN
+from core.declarators import _functions, _variables
+from core.definition_scan import _DIRECTIVE, _is_body, HEADER, OWN
 from core.head_tokens import _is_unclear, _read
 from core.overloads import Target, is_same
 from core.symbol_scopes import Path, symbol_names

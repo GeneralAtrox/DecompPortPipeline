@@ -8,12 +8,11 @@ import re
 from collections.abc import Iterator
 from typing import NamedTuple
 
-from core.definition_scan import _is_instance_head, _is_name, _to_member
+from core.declarators import _to_member
 from core.head_tokens import (
-    _SPECIFIERS, _TAGS, _TOKEN, _TYPE_OF, _WITH_GROUP, Tokens, _close, _cut, _is_unclear, _outside,
-    _template_lists, _tokens,
+    _SPECIFIERS, _TAGS, _TOKEN, _TYPE_OF, _WITH_GROUP, Tokens, _close, _cut, _is_instance_head, _is_name,
+    _is_unclear, _outside, _template_lists, _tokens,
 )  # fmt: skip
-from core.unit_text import POINTER
 
 BASIC = frozenset(
     "void bool char short int long float double signed unsigned wchar_t __int8 __int16 __int32 "
@@ -34,10 +33,7 @@ _TAG = re.compile(r"\b(?:class|struct|union|enum)\b")
 
 
 def head_key(head: str) -> str:
-    """A head without its blanks, and without the names of parameters that point to functions: `unit_text`
-    leaves these out of the text that it gives."""
-    while (plain := POINTER.sub(r"\1 \3", head)) != head:
-        head = plain
+    """A head without its blanks, of which `unit_text` leaves some out of the text that it gives."""
     return " ".join(_SIGN.findall(head))
 
 

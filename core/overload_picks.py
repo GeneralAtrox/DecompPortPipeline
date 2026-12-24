@@ -257,6 +257,7 @@ REPEATED = (
     "struct B { int n; }; struct D : B { struct T#* a; };", "using V = X<1 < 2>; int p#(struct V* a);",
     "typedef struct tagV V; typedef V* PV; int p(struct V* a);",
     "namespace N { struct V; } using N::V; int p#(struct V* a);",
+    "template<int A, int B> int h#(int x); int p#(Outer<sizeof h#<8 >> b, K < 2>(0)>* a);",
 )
 # Heads ahead of a `{`, and whether they may be that of a function whose name can't be told.
 NAMELESS = {

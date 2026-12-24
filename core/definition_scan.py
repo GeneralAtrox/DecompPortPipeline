@@ -1,9 +1,8 @@
 """Where a text of C++ defines functions, and variables of which a linker takes any copy, with the
 full name of each. The text is one that a preprocessor wrote, without comments, its literals empty.
 
-This reads heads, not bodies: what stands before each `{` or `;` that is in no parentheses. A
-declarator may stand in as many parentheses as its author likes. Where a head can be read in two
-ways, both names are given. Where it can't be told what its `<` and `>` are, it is unclear. A head
+This reads heads, not bodies: what stands before each `{` or `;` that is in no parentheses. Where a
+head can be read in two ways, both names are given (`declarators`). Where it can't be told what its `<` and `>` are, it is unclear. A head
 goes on behind the braces of a class or an enumeration that it names its type by, and behind any that
 stand in its parentheses: `extern "C" enum E { Z } h(int x) {` is one head.
 """
@@ -16,10 +15,10 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from core.c_phases import _BLANK
+from core.declarators import _functions, _is_instance, _last_name, _seen_names, _variables
 from core.head_tokens import (
-    _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, HEADER, OWN, Tokens, _MARKS, _as_text,
-    _behind_templates, _class_name, _close, _cut, _is_instance_head, _is_name, _is_nameless, _is_unclear,
-    _open, _outside, _read, _scope_sign, _tokens,
+    _CLASS, _CONTROL, _TAGS, HEADER, OWN, Tokens, _MARKS, _as_text, _behind_templates, _class_name, _close,
+    _cut, _is_nameless, _is_unclear, _outside, _read, _tokens,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -31,7 +30,6 @@ _MEANT = {"<%": "{", "%>": "}", "<:": "[", ":>": "]"}
 _VARIABLE = re.compile(r"\btemplate\b|\b_*(?:selectany|weak|inline|constexpr)_*\b")
 _ANY_COPY = re.compile(r"_*(?:selectany|weak|inline|constexpr)_*")
 _TEMPLATE = re.compile(r"\btemplate\b")
-_DECLARATOR = _SPECIFIERS | {"*", "&"}
 
 
 class Definition(NamedTuple):
@@ -54,154 +52,6 @@ class _Scope:
     is_block: bool = False  # of a function
     is_template: bool = False
     is_c: bool = False  # `extern "C" {`
-
-
-# --- declarators ------------------------------------------------------------------------------
-
-
-def _to_member(tokens: Tokens, at: int) -> int | None:
-    """Where the `*` of a pointer to a member is, `::N::C<T>::*`, if one begins at a place."""
-    at += tokens[at : at + 1] == ["::"]
-    while at < len(tokens) and _is_name(tokens[at]):
-        at += 1
-        if tokens[at : at + 1] == ["<"]:
-            at = (_close(tokens, at) or len(tokens)) + 1
-        if tokens[at : at + 1] != ["::"]:
-            return None
-        at += 1
-        if tokens[at : at + 1] == ["*"]:
-            return at
-        at += tokens[at : at + 1] == ["template"]
-    return None
-
-
-def _is_ahead_of_name(tokens: Tokens) -> bool:
-    """Whether the tokens may stand ahead of a name in the parentheses of its declarator, as `*` and
-    `C::*` do. A type may not: what it is ahead of is a parameter."""
-    at: int | None = 0
-    while at is not None and at < len(tokens):
-        at = at if tokens[at] in _DECLARATOR else _to_member(tokens, at)
-        at = at if at is None else at + 1
-    return at is not None
-
-
-def _last_name(tokens: Tokens) -> tuple[Path, int] | None:
-    """The qualified name at the end of the tokens, and where it begins."""
-    at = len(tokens) - 1
-    if at >= 0 and tokens[at] == ">":
-        at = (_open(tokens, at) or 0) - 1
-    if at < 0 or not _is_name(tokens[at]):
-        return None
-    path: list[str | None] = [tokens[at]]
-    if at and tokens[at - 1] == "~":
-        path, at = ["~" + tokens[at]], at - 1
-    while (sign := _scope_sign(tokens, at)) is not None:
-        at, before = sign, sign - 1
-        if before >= 0 and tokens[before] == ">":
-            before = (_open(tokens, before) or 0) - 1
-            if before < 0 or not _is_name(tokens[before]):  # `X<1<2>::m`
-                return (None, *path), 0
-        if before >= 0 and tokens[before] in _TYPE_OF:  # `decltype(v)::f`
-            return (None, *path), 0
-        if before < 0 or not _is_name(tokens[before]):  # `int ::f(int)`
-            break
-        path.insert(0, tokens[before])
-        at = before
-    return tuple(path), at
-
-
-def _is_alone(tokens: Tokens, found: tuple[Path, int]) -> bool:
-    """Whether nothing before a name could be the type of it. It may then be the type itself, as
-    `Foo` in `struct Foo (X<int>::v)`."""
-    return all(token in _SPECIFIERS | _CLASS | {"enum"} for token in tokens[: found[1]])
-
-
-def _is_instance(tokens: Tokens, path: Path) -> bool:
-    """Whether some part of the name has the arguments of a template behind it, as `h<int>` has. A
-    `static` one is no more local than a declaration ahead of it, `template<> int h<int>(int);`, says."""
-    return None in path or any(pair[0] in path and pair[1] == "<" for pair in zip(tokens, tokens[1:]))
-
-
-def _functions(tokens: Tokens, is_called: bool = False) -> Iterator[Path]:
-    """The names of functions that a head without its body may declare. `is_called` says that the
-    parameters stand behind the tokens. A name before parentheses may be that of the function or its
-    type, as in `V::T (V::m(int a))`, so what is inside is always looked at."""
-    tokens = _cut(tokens, ":", "=")
-    if is_called and "(" not in tokens and (name := _last_name(tokens)):
-        yield name[0]
-    for at in _outside(tokens):
-        if tokens[at] not in ("(", "<"):
-            continue
-        found, end = _last_name(tokens[:at]), _close(tokens, at)
-        if found and (end or tokens[at] == "<"):  # the `<` never closes: `Get<1<8>>A<2>(int)`
-            yield found[0]
-        if end is None or tokens[at] == "<":
-            continue
-        inside, is_followed = tokens[at + 1 : end], tokens[end + 1 : end + 2] == ["("]
-        if len(_cut(inside, ",")) == len(inside):  # else they are parameters
-            yield from _functions(inside, is_followed or is_called and not found)
-
-
-def _declarators(tokens: Tokens) -> Iterator[Tokens]:
-    """What a statement declares, one by one and without the values. The first has the type too."""
-    commas = [at for at in _outside(tokens) if tokens[at] == ","]
-    for start, end in zip([-1, *commas], [*commas, len(tokens)]):
-        yield _cut(tokens[start + 1 : end], "=")
-
-
-def _declared(tokens: Tokens, is_inside: bool = False, is_sure: bool = True) -> Iterator[Path]:
-    """The name of the function that a declarator with its type declares, and never that of a
-    parameter. In `F (h)` a typedef may give the type, or `F` is the function and `h` the type of
-    what it takes: both are given then, however many more parentheses `h` stands in. `is_inside` says
-    that the tokens stood in parentheses, and `is_sure` that these were not those of parameters."""
-    start = next((at for at in _outside(tokens) if tokens[at] == "("), len(tokens))
-    found, end = _last_name(tokens[:start]), None
-    if not is_sure and not _is_ahead_of_name(tokens[: found[1] if found else start]):
-        return
-    if found:
-        yield found[0]
-    if start < len(tokens):
-        end = _close(tokens, start)
-    is_sure &= not found or end is not None and tokens[end + 1 : end + 2] == ["("]  # `S (h)(int)`
-    inside = tokens[start + 1 : end]
-    if inside and len(_cut(inside, ",")) == len(inside):  # else they are parameters
-        if is_sure or not found or not is_inside and _is_alone(tokens, found):
-            yield from _declared(inside, True, is_sure)
-
-
-def _seen_names(head: str, is_hidden: bool, is_c: bool) -> Iterator[str]:
-    """The last names of the functions that a declaration lets other files see: of an instance of a
-    template, and of what is `extern "C"` where it `is_hidden`, in a namespace without a name. `is_c`
-    says that it stands in an `extern "C" {`. If the head `_is_unclear`, each word is one."""
-    tokens = _read(head)[0]
-    is_c = is_hidden and (is_c or '"' in (tokens[at] for at in _outside(tokens)))
-    if not (is_c or _is_instance_head(head)):
-        return
-    if _is_unclear(head):
-        yield from tokens
-        return
-    for one in _declarators([token for token in tokens if token != '"']):
-        if is_c or "(" in one:  # `extern "C" F h;` declares a function by a typedef
-            yield from (path[-1] for path in _declared(one))
-
-
-def _variables(tokens: Tokens) -> Iterator[Path]:
-    """The names of the variables that a statement declares."""
-    for one in _declarators(tokens):
-        yield from _variable(one)
-
-
-def _variable(tokens: Tokens) -> Iterator[Path]:
-    while tokens and tokens[-1] == "]" and "[" in tokens:
-        tokens = tokens[: len(tokens) - 1 - tokens[::-1].index("[")]
-    start = next((at for at in _outside(tokens) if tokens[at] == "("), None)
-    found = _last_name(tokens[:start])
-    if found:
-        yield found[0]
-    if start is not None:
-        is_type = not found or len(found[0]) > 1 or _is_alone(tokens, found)
-        inside = _variable(tokens[start + 1 : _close(tokens, start)])
-        yield from (path for path in inside if is_type or len(path) > 1)
 
 
 # --- the text ---------------------------------------------------------------------------------

@@ -9,7 +9,7 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from core.head_angles import (
-    _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, _WITH_GROUP, LESS, MORE, Angles, Tokens,
+    _BASIC, _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, _WITH_GROUP, LESS, MORE, Angles, Tokens,
     _is_name, doubtful,
 )  # fmt: skip
 from core.symbol_scopes import Path, operator_name
@@ -21,7 +21,9 @@ _OPERATOR = re.compile(
     r"|\+\+|--|[-+*/%^&|=!<>]=|[-+*/%^&|~!=<>,]|\"\s*\"\s*\w*)"
 )
 _TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|>>|<<|[<>=!]=|\S")
-_LABEL = re.compile(r"\s*(?!case\b|default\b)\w+\s*:(?!:)")  # `public:` too
+# `public:` too. In `struct : V {` and `int : 3;` the word is that of a type without a name.
+_LABEL = re.compile(rf"\s*(?!(?:{'|'.join(sorted(_TAGS | _BASIC))}|case|default|try)\b)\w+\s*:(?!:)")
+_AHEAD = _SPECIFIERS | _WITH_GROUP | {"(", "template", "export"}  # what is no name and no type
 _BEHIND = frozenset("const volatile throw noexcept".split())  # what stands behind the parameters
 
 
@@ -119,9 +121,10 @@ def _class_name(tokens: Tokens) -> ClassName | None:
 
 def _plain(head: str) -> str:
     """The text without its marks and labels, each operator that has a sign as one word."""
+    head = _MARKS.sub(" ", head)
     while label := _LABEL.match(head):
         head = head[label.end() :]
-    return _OPERATOR.sub(lambda m: f" {operator_name(''.join(m[1].split()))} ", _MARKS.sub(" ", head))
+    return _OPERATOR.sub(lambda m: f" {operator_name(''.join(m[1].split()))} ", head)
 
 
 def _signs(text: str, has_shifts: bool) -> Tokens:
@@ -197,10 +200,20 @@ def _without_conversions(tokens: Tokens) -> Iterator[str]:
 
 
 def _conversion(head: str) -> Tokens | None:
-    """The type that the conversion in a head gives, if one is."""
-    tokens = [*_head_once(head).tokens]
-    at = tokens.index("operator") + 1 if "operator" in tokens else None
-    return None if at is None else tokens[at : _conversion_end(tokens, at)]
+    """The type that the conversion gives which a head is that of, if it is. One that is called in brackets, as
+    in `S<sizeof(g.operator char())>::operator int()`, is another. The name may stand in parentheses."""
+    tokens = _cut([*_head_once(head).tokens], ":", "=")
+    while tokens:
+        outside = [*_outside(tokens)]
+        if (at := next((at + 1 for at in outside if tokens[at] == "operator"), None)) is not None:
+            return _ungrouped(tokens[at : _conversion_end(tokens, at)])
+        groups = (at for at in outside if tokens[at] == "(" and tokens[max(at - 1, 0)] not in _WITH_GROUP)
+        if (start := next(groups, None)) is None:
+            break
+        if not {tokens[at] for at in outside if at < start} <= _AHEAD:  # what is inside are parameters
+            break
+        tokens = tokens[start + 1 : _close(tokens, start)]  # `(S::operator int)()`
+    return None
 
 
 @lru_cache(maxsize=4096)

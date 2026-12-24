@@ -16,6 +16,7 @@ _XY = (
 )
 _TWICE = "X<Y<8 >> b, Z < W < 2> >* a"
 _F_XY = ("?f@@YAHPAU?$X@U?$Y@$03$00@@@@@Z", "f__FP10X<6Y<4,1>>")
+_F_OUTER = ("?f@@YAHPAU?$Outer@$03D@@@Z", "f__FP10Outer<4,c>")
 _FOO = f"{_XY}struct Foo {{ int m_a, m_b; inline Foo(float x); Foo(X<Y<4, 1> >* a); }};\n"
 
 
@@ -48,6 +49,20 @@ def _of_conversion(written: str, value: str, header: str, *symbols: str) -> Unit
     lean = f"{_BOX}{header}struct S {{ int n; inline operator float(); operator {written}(); }};\n"
     own = f"S::operator {written}() {{ {value} }}\n"
     return Unit("S::operator float() { return (float)(n$); }\n", own, symbols, lean)
+
+
+_H = "template<int A, int B> inline int h(int x) { return x + A + B; }\n"
+
+
+def _of_template(function: str, header: str, *symbols: str) -> Unit:
+    """A function whose type has a list behind the name of a function that is a template. Both types stay
+    open, so that the other has to say itself that it is `inline`."""
+    lean = (
+        f"{_OPEN}enum {{ b = 1 }};\ntemplate<class T> struct Var {{ enum {{ K = 1 }}; }};\n{header}"
+        "template<int A, class U = char> struct Outer { int n; };\ninline int f(float x);\nint f(Outer<4>* a);\n"
+    )
+    own = f"int f(Outer<sizeof {function}<8 >> b, Var<int>::K < 2>(0)>* a) {{ return f(1.5f) + q(a->n)$; }}\n"
+    return Unit("inline int f(Id<float>::Q x) { return (int)x$; }\n", own, symbols, lean)
 
 
 HEADED = {
@@ -114,6 +129,23 @@ HEADED = {
         "namespace N { template<int N> struct Box { int n; }; }\n",
         "??BS@@QAEPAU?$Box@$03@N@@XZ", "__opPQ21N6Box<4>__1SFv",
     ),
+    "one of a function that is a template": _of_template("h", _H, *_F_OUTER),
+    "one of a function that is a template, beside one that is none": _of_template(
+        "h", f"{_H}int h(float x);\n", *_F_OUTER
+    ),
+    "one of a member that is a template": _of_template(
+        "M::h", f"struct M {{ {_H.replace('inline', 'static')} }};\n", "", _F_OUTER[1]
+    ),
+    "one of a function of another namespace that is a template": _of_template(
+        "h", f"namespace M {{ {_H} }}\nusing M::h;\n", "", _F_OUTER[1]
+    ),
+    "a conversion of an instance that another conversion counts": Unit(
+        "template<> inline S<1>::operator Id<float>::Q() { return (float)(n$); }\n",
+        "template<> S<sizeof(g_h.operator char())>::operator int() { return (int)((float)(*this)) + q(n)$; }\n",
+        ("", "__opi__4S<1>Fv"),
+        f"{_OPEN}struct Helper {{ operator char(); }};\nextern Helper g_h;\n"
+        "template<int N> struct S { int n; inline operator float(); operator int(); };\n",
+    ),
 }  # fmt: skip
 # Heads that have a `>>`, or a `<` that compares, and how they are read: `<?` and `>?` compare, and `<>` is ahead of
 # arguments that stand as they are, since they can be read in two ways. Of one of a template this is what
@@ -163,11 +195,28 @@ HEADS = {
 UNCLEAR = {
     "Box<4>* f(1 < 2)": True, "int f(X<int a)": True, "Q<3 - K < K, b < c>& Y<A, int>::f()": True,
     "int f(int a = K < 3, Box<3>* b = 0)": False, "Box<4>* f(int a = 1 < 2)": False,
+    "\x01public: int f(X<1 < 2>* a)": False,
 }  # fmt: skip
 # What a function that a source adds is called, whatever else has a `(` behind it.
 ADDED = {
     "Box<8 >> MyInt(1)> f(int a)": "f", "X<Box<8 >> g(1)> > f(int a)": "f", "Box<1 < 2> f(int a)": "f",
-    "int f(int a = b < c, int (*g)(int) = h<int>)": "f",
+    "int f(int a = b < c, int (*g)(int) = h<int>)": "f", "int f(int (**cb)(int))": "f",
+    "int f(int (* volatile cb)(int))": "f", "int f(int (S<int>::*cb)(int))": "f", "int f(S (int))": "f",
+    "T (f)(int (**cb)(int))": "f", "S f(int a, S (*cb)(int)) throw(int)": "f", "f::f(S (**cb)(int))": "f",
+    "f::f(S (&cb)[4])": "f", "f::f(S cb(int))": "f",
+    "S (*f(int a))(int)": "f", "Box<8 >> MyInt(1)> (*f(int a))(int)": "f", "S (*f(int a))[3]": "f",
+    "S (*f(int a))": "f", "S (&f(int a))": "f", "T ((f(int a)))": "f", "S (V::*f(int a))(int)": "f",
+    'extern "C" S (*(*f(S (*cb)(int)))(int))(int)': "f",
+}  # fmt: skip
+# Heads that can be read in two ways: then both names count.
+ADDED_TWICE = {"inline V::T (V::m(int a))": {"T", "m"}, "inline h(const x(int y))": {"h", "x"}}
+# What the conversion gives that a head is that of, if it is.
+CONVERSIONS = {
+    "template<> S<sizeof(g.operator char())>::operator int()": "int", "S::operator const char*() const": "const char *",
+    "(S::operator int)()": "int", "inline ((S::operator int()))": "int",
+    "S::operator int __declspec(align(4))*()": "int *",
+    "S::operator Box<sizeof(g.operator char())>*()": "Box < sizeof ( g . operator char ( ) ) > *",
+    "S::S(int a) : n(g.operator int())": "", "int f(int a = g.operator int())": "", "int S::operator+(int a)": "",
 }  # fmt: skip
 # Long heads. The second is said many times, with a number for its `#` and the third between, and so is what
 # stands between two `@` of the last.
@@ -177,5 +226,7 @@ LONG = (
     ("A::A() : ", "m#(1 < 2 && a > b)", ", ", " {}"), ("int f(int a = ", "b#", " < ", ");"),
     ("int f(X<", "b#", " < ", ">* a);"), ("template<", "int A# = 1 < 2", ", ", ", class T> struct X;"),
     ("int ", "a# = b < c", ", ", ";"), ("typedef ", "X<", "", "int@ >@ T;"),
+    ("int f(", "int (**cb#)(Outer<sizeof h<8 >> b, K < 2>(0)>* a)", ", ", ");"),
+    ("int f(Outer<", "sizeof h<8 >> b, Var<int>::K < 2>(0)", ", ", ">* a);"),
     ("int f(int a = ", "g<", "", "1@ >@(3));"), ("int f(int a = ", "(", "", "1 < 2@)@);"),
 )  # fmt: skip

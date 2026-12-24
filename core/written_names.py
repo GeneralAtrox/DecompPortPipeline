@@ -16,6 +16,8 @@ from core.written_scopes import ELSEWHERE, INNER, Declarations, Declared, Place
 
 Names = tuple[tuple[str | None, tuple | None], ...]
 VALUE = "N", None  # what is surely a number, but it is not told which
+# The same of a function that is a template, so that a `<` behind its name opens a list, and of what may be one.
+TEMPLATE, OVERLOADED = (*VALUE, "template"), (*VALUE, "overloaded")
 _WEAK = ("friend", "maybe")  # see `Declared`
 _MOST = 64  # of the scopes that one name may stand for, and of the names, bases or spaces that lead to one
 _MOST_INSTANCES = 4096  # of what is read for arguments of templates: each may lead to more
@@ -29,10 +31,17 @@ def _are_values(found: set[Type]) -> bool:
     return bool(found) and all(one is not None and one[0] == "N" for one in found)
 
 
+def one_of(found: set[Type], names: Names) -> Type:
+    """What a name stands for that may be any of these."""
+    if len(found) == 1:
+        return next(iter(found))
+    return OVERLOADED if _are_values(found) else ("?", names)
+
+
 def _is_dependent(names: Names) -> bool:
     """Whether some argument of a template is open."""
     def is_open(one: Type) -> bool:
-        return isinstance(one, tuple) and (one[:1] == ("?",) or one == VALUE or any(map(is_open, one)))
+        return isinstance(one, tuple) and (one[:1] == ("?",) or one[:2] == VALUE or any(map(is_open, one)))
 
     return any(one is None or is_open(one) for _, arguments in names for one in arguments or ())
 
@@ -87,6 +96,8 @@ class Lookup(Declarations):
             if one.kind == "parameter" and one.index is not None and one.index < len(arguments):
                 return arguments[one.index]
             return "?", ((name, None),)
+        if one.kind == "template":
+            return TEMPLATE
         if (key := (one, owner, has_values and one.kind == "using")) not in self.known:
             self.known[key] = VALUE if one.kind == "value" else ("?", ((name, None),))
             self.instances += any(arguments is not None for _, arguments in owner)
@@ -97,8 +108,8 @@ class Lookup(Declarations):
                         self.known[key] = self._reckoned(one)
                     elif one.kind == "using":
                         names, is_global, _ = self._names([*one.base], 0)
-                        found = self._named(names, is_global, has_values=has_values) if names else ()
-                        self.known[key] = next(iter(found)) if len(found) == 1 else ("?", ((name, None),))
+                        found = self._named(names, is_global, has_values=has_values) if names else set()
+                        self.known[key] = one_of(found, ((name, None),))
                     else:
                         self.known[key] = self.declared(self._base([*one.base])[0], [*one.tail])
             self.depth -= 1
@@ -235,7 +246,7 @@ class Lookup(Declarations):
         """Whether a name surely is that of a value in a scope from ahead of the function that is read."""
         found = self.values.of(name, _path(scope))
         return bool(self.head) and all(
-            any(one.kind == "value" and one.place[0] == head[0] and one.place < head for one in found)
+            any(one.kind != "loose" and one.place[0] == head[0] and one.place < head for one in found)
             for head in self.head
         )
 
@@ -272,6 +283,14 @@ class Lookup(Declarations):
                 }  # fmt: skip
         found = {("?", names) if one is None else one for one in found}
         return found if 0 < len(found) <= _MOST else {("?", names)}
+
+    def _is_template(self, one: Type) -> bool | None:
+        """Whether a `<` behind a name that stands for this opens a list; None if that is not told, as of a
+        class that no `template` was seen ahead of: a friend may have declared it."""
+        if one[0] == "N":
+            return None if one == OVERLOADED else one == TEMPLATE
+        is_known = one[0] == "C" and one[1][-1][1] is None and _path(one[1]) in self.templates
+        return True if is_known else None
 
     def _taken(self, names: Names, is_global: bool) -> tuple[set[tuple[str, ...]], bool]:
         """What the parameters take of the template that the last of the names is that of, and whether this

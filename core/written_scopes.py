@@ -15,8 +15,8 @@ from typing import NamedTuple
 
 from core.definition_scan import _is_type, _scope_of
 from core.head_tokens import (
-    _CLASS, _TAGS, ClassName, Tokens, _class_name, _cut, _is_name, _is_unclear, _outside, _read,
-    _template_lists,
+    _CLASS, _TAGS, ClassName, Tokens, _class_name, _cut, _is_instance_head, _is_name, _is_unclear, _outside,
+    _read, _template_lists,
 )  # fmt: skip
 from core.symbol_scopes import Path
 from core.written_heads import (
@@ -33,12 +33,11 @@ Place = tuple[int, int]  # the number of the reading, and where in that
 
 class Declared(NamedTuple):
     """`kind` is "class", for an enumeration too, "space", "parameter" for that of a template, "value"
-    for what is no type, "loose" for what may be none, "open" for what can't be told, or "other" for
-    another name: then `base` is the type ahead of the declarator `tail`. A class that another is made
-    from is one of these without a name. "using" is what a `using N::V;` says, whose `base` may be a
-    value as well as a type. `index` is
-    which argument of a template a parameter stands for, or how much more a "value" is than its `base`,
-    if that can be told.
+    for what is no type, "template" for a function that is one, "loose" for what may be no type, "open" for
+    what can't be told, or "other" for another name: then `base` is the type ahead of the declarator `tail`.
+    A class that another is made from is one of these without a name. "using" is what a `using N::V;` says,
+    whose `base` may be a value as well as a type. `index` is which argument of a template a parameter
+    stands for, or how much more a "value" is than its `base`, if that can be told.
 
     "friend" is a class that only a friend declares: some compilers see it in the namespace around, and
     some don't. "maybe" is one that a `struct V*` declares there if no other is seen, where this can't be
@@ -220,7 +219,9 @@ class Declarations:
         names = found or dict(value_names(tokens, is_behind))
         if is_friend:  # not each compiler sees it in the namespace around
             names, scope = dict.fromkeys(names, False), self._space_of(scope)
-        self._add_values(names.items(), scope, place)
+        is_maker = is_template or "template" in head and _is_instance_head(head)
+        told = Declared("template", scope, place) if is_maker else None
+        self._add_values(names.items(), scope, place, told)
         if is_template and (kinds := taken(head)):
             for name in names:
                 self.takes[name][scope].add(kinds)

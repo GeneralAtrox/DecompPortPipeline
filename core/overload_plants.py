@@ -15,9 +15,9 @@ from itertools import product
 from pathlib import Path
 
 from core.definition_scan import definitions
-from core.head_tokens import _head_once, _is_unclear, _read, _read_once, _template_lists
+from core.head_tokens import _conversion, _head_once, _is_unclear, _read, _read_once, _template_lists
 from core.overload_cases import KNOWN, UNITS
-from core.overload_heads import ADDED, HEADED, HEADS, LONG, UNCLEAR
+from core.overload_heads import ADDED, ADDED_TWICE, CONVERSIONS, HEADED, HEADS, LONG, UNCLEAR
 from core.overload_hidden import HIDDEN
 from core.overload_picks import NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
 from core.overloads import Target
@@ -129,6 +129,10 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     controls |= {f"what `{text}` tags": _tagged(text) == wanted for text, wanted in TAGGED.items()}
     controls |= {f"how `{head}` is read": _head(head) == wanted for head, wanted in HEADS.items()}
     controls |= {f"what `{head}` adds": _added(head) == {name} for head, name in ADDED.items()}
+    faults |= {f"`{head}` has one name": _added(head) != names for head, names in ADDED_TWICE.items()}
+    controls |= {
+        f"what `{head}` gives": " ".join(_conversion(head) or ()) == wanted for head, wanted in CONVERSIONS.items()
+    }  # fmt: skip
     for head, wanted in UNCLEAR.items():
         (faults if wanted else controls)[f"`{head}` is read as that of a function"] = not _is_unclear(head, True)
     faults |= {f"a long `{long[0]}{long[1]}` is read slowly": _is_long_slow(*long) for long in LONG}

@@ -282,6 +282,12 @@ HELPERS |= {
     )
     for word in ("decltype", "typeof", "alignas", "noexcept", "final")
 }
+HELPERS |= {
+    f"one that is called `final`, a friend of a `{tag}` that has a base and no name": Helper(
+        f"struct V {{}};\n{tag} : V {{ friend inline int final(int x) {BODY} }};\n{_USE.replace('h(a)', 'final(a)')}"
+    )
+    for tag in ("struct", "class")
+}
 HELPERS["one that is called `alignas`, behind the `struct` that it gives"] = Helper(
     f"inline struct S alignas(int x) {_S_BODY}\n{_USE.replace('h(a)', 'alignas(a).n')}", _GIVES_S
 )
@@ -309,6 +315,19 @@ CONTROLS = {
     "a parameter that points to a function, and values that are calls": Helper(
         "int f(int (*done)(int)) { int t[2][2] = { { q(1), 2 }, { done(3), 4 } };"
         " return t[0][0] + q(t[1][0]); }\n"
+    ),
+    "a parameter that points to a pointer to a function": Helper(
+        "int f(int (**done)(int)) { return (**done)(3) * 3 + q(1); }\n"
+    ),
+    "a constructor that takes a function which gives a class": Helper(
+        "Foo::Foo(S (*done)(int)) : n(0) { n += q(done(n).n * 3) * 3; }\n",
+        f"{_GIVES_S}struct Foo {{ int n; Foo(S (*done)(int)); }};\n", function=_CONSTRUCTOR,
+    ),
+    "a function that gives a pointer to one which gives a class": Helper(
+        "S (*f(int a))(int) { q(a * 3); return 0; }\n", _GIVES_S
+    ),
+    "a function that gives a pointer to an array of a class": Helper(
+        "S (*f(int a))[3] { q(a * 3); return 0; }\n", _GIVES_S
     ),
     "a result with a number that is shifted, a `MyInt(1)` that is no function": Helper(
         "Box<8 >> MyInt(1)> f(int a) { Box<4> b; b.n = q(a) * 3; return b; }\n",
