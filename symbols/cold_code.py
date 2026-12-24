@@ -97,6 +97,11 @@ def parse_operands(text: str) -> tuple:
     return tuple(found)
 
 
+def is_string(insn: Insn) -> bool:
+    """`movsd`, `stosb` and the like, also with `rep`, that move `esi` and `edi` on."""
+    return insn.name != "movsx" and insn.name.split()[-1][:4] in ("movs", "stos", "scas", "cmps", "lods")
+
+
 class ColdImage:
     """The functions of a program, found from calls, tables and padding, and decoded when asked."""
 

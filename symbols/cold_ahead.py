@@ -12,7 +12,7 @@ from types import MappingProxyType
 
 from symbols.cold_code import REGISTERS, Insn, Mem
 from symbols.cold_facts import LEFT, SAVED
-from symbols.cold_ways import Ways
+from symbols.cold_ways import Ways, follow_loads
 
 _FLOAT_STORES = frozenset({"fst", "fstp", "fist", "fistp"})
 _READERS = frozenset({"cmp", "test", "push"})  # their first operand stays what it is
@@ -257,9 +257,10 @@ class Ahead(Ways):
         at, unknown, places, seen = -size, 0, [], []  # `at` is from where `esp` is before that
         most = 0  # that callees which are not known can have taken off, if none took the room
         popped, is_gone = None, False  # by all of them, and whether the room is, whatever they took
-        kept, before = self._kept(), ""
+        kept, before, loaded = self._kept(), "", self._loaded()
         for insn in later:
             name, ops, last, before = insn.name, insn.ops, before, insn.name
+            follow_loads(insn, loaded)
             is_gone |= at >= 0
             if is_gone and not unknown:
                 break
@@ -290,7 +291,7 @@ class Ahead(Ways):
                     return True
                 at += (ops[1] - (ops[1] >> 31 << 32)) * (1 if name == "add" else -1)
         else:
-            level = self._level_behind()
+            level = self._level_behind(loaded)
             popped = None if level is None else level - sp - at
             if at + (popped or 0) < 0 and not is_gone:
                 return True

@@ -98,7 +98,8 @@ class Calls(Guess):
         if cleaned and cleaned < 4 * (pushed + len(left)):
             is_theirs = cleaned == 4 * len(left) != 4 * pushed  # and this callee took its own
             for call in waiting:
-                self.out.calls[call].left = {at for at, _, one in left if one == call} if is_theirs else None
+                if self.out.calls[call].left is not None:  # else a callee that was guessed took it
+                    self.out.calls[call].left = {at for at, _, one in left if one == call} if is_theirs else None
         return CallSite(
             va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0, self._held(),
             waiting, 4 * len(left),

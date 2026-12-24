@@ -7,12 +7,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterator
 
-from symbols.cold_code import Block, ColdCode, Insn, Mem
+from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem, is_string
 from symbols.cold_facts import SAVED
 from symbols.cold_places import Places
 
 _MAX_LATER = 64  # instructions, from which on no further block is looked at
 _MAX_BLOCKS = 64  # that a way out is looked for in
+_READ_ONLY = frozenset({"push", "cmp", "test", "bt", "call"})
+Loaded = dict[str, object]  # each of `SAVED`, with the function or the global pointer that it has, else None
 
 
 class Ways(Places):
@@ -57,25 +59,24 @@ class Ways(Places):
         """Where registers of the caller were pushed. A `pop` of one finds `esp` there."""
         return {value[1]: at for at, value in self.state.stack.items() if value and value[0] == "E"}
 
-    def _level_behind(self) -> int | None:
+    def _level_behind(self, loaded: Loaded) -> int | None:
         """Where `esp` is behind what `_later` gave, from where the return address lies. None if every way
-        from there has a callee that is not known, or ends with a frame."""
+        from there has a callee that is not known, or ends with a frame. `loaded` is as it is behind that."""
         kept = self._kept()
-        ways, seen = [(at, 0, "", {}) for at in reversed(self._last.after)], set()
+        ways, seen = [(at, 0, "", loaded) for at in reversed(self._last.after)], set()
         while ways and len(seen) < _MAX_BLOCKS:
             at, moved, before, loaded = ways.pop()
             if at in seen or at not in self.code.blocks:
                 continue
             seen.add(at)
-            block, loaded = self.code.blocks[at], dict(loaded)
+            block, loaded = self.code.blocks[at], dict(loaded)  # each way has its own
             for insn in block.insns:
                 name, target = insn.name, insn.ops[0] if insn.ops else None
                 if name == "ret":
                     return -moved
                 if name == "pop" and target in kept and moved >= 0 and before != "push":
                     return kept[target] - moved
-                before, callee = name, follow_loads(insn, loaded)
-                step = self._taken_by(callee) if name == "call" else self._step(insn)
+                before, step = name, self._step(insn, loaded)
                 if step is None:
                     break
                 moved += step
@@ -90,6 +91,12 @@ class Ways(Places):
         is_flat = value and value[0] == "F" and value[1][0] == "K" and not value[2]
         return Mem(4, None, None, 1, value[1][1]) if is_flat else callee
 
+    def _loaded(self) -> Loaded:
+        """What a look ahead begins with, see `follow_loads`. From there on only that tells what a register
+        has: `state` is as it was at the instruction that is looked ahead from."""
+        slots = {name: self._at_slot(name) for name in SAVED}
+        return {name: slot if isinstance(slot, Mem) else None for name, slot in slots.items()}
+
     def _function(self, callee: object) -> int:
         """The function that an operand calls, 0 if that is not known. All that one pointer can point to is
         called alike, so the one that it has before anything runs speaks for all of them."""
@@ -99,9 +106,8 @@ class Ways(Places):
         return callee if isinstance(callee, int) else 0
 
     def _taken_by(self, callee: object) -> int | None:
-        """Bytes that a callee takes off, None if that is not known. A register that callees do not change
-        can have one for several calls."""
-        callee = self._at_slot(callee) if callee in SAVED else callee
+        """Bytes that a callee takes off, None if that is not known. One in a register is not: that has to be
+        given as what the register has there, by `_at_slot` or `called_by`."""
         slot = callee if isinstance(callee, int) else None
         if isinstance(callee, Mem) and callee.base is None and callee.index is None:
             slot = callee.disp
@@ -110,13 +116,15 @@ class Ways(Places):
         function = self._function(callee)
         return self.pops.get(function) if function not in self.helpers else None
 
-    def _step(self, insn: Insn) -> int | None:
-        """By how much an instruction moves `esp`, None if that is not known."""
+    def _step(self, insn: Insn, loaded: Loaded) -> int | None:
+        """By how much an instruction that lies ahead moves `esp`, None if that is not known. `loaded` is
+        kept up to date."""
         name, target = insn.name, insn.ops[0] if insn.ops else None
+        follow_loads(insn, loaded)
         if name in ("push", "pop"):
             return -4 if name == "push" else 4
         if name == "call":
-            return self._taken_by(target)
+            return self._taken_by(called_by(insn, loaded))
         if name == "leave" or name == "ret":
             return None
         if target != "esp" or name in ("cmp", "test"):
@@ -126,11 +134,31 @@ class Ways(Places):
         return (insn.ops[1] - (insn.ops[1] >> 31 << 32)) * (1 if name == "add" else -1)
 
 
-def follow_loads(insn: Insn, loaded: dict[str, object]) -> object:
-    """What a `call` that lies ahead has as its operand, a register as what was loaded into it on the way."""
-    target = insn.ops[0] if insn.ops else None
-    if insn.name == "call":
-        return loaded.get(target, target) if isinstance(target, str) else target
-    if target in SAVED and insn.name not in ("push", "cmp", "test"):
-        loaded[target] = insn.ops[1] if insn.name == "mov" else None
-    return target
+def called_by(insn: Insn, loaded: Loaded) -> object:
+    """What a `call` that lies ahead has as its operand, one of `SAVED` as what was loaded into it."""
+    return loaded.get(insn.ops[0], insn.ops[0])
+
+
+def follow_loads(insn: Insn, loaded: Loaded) -> None:
+    """Note what an instruction leaves in the registers that callees do not change. Whatever writes to one,
+    or to a part of it, takes back what it had; only a copy of a register that is followed keeps it."""
+    name, ops = insn.name, insn.ops
+    if not ops or name in _READ_ONLY:
+        return
+    if is_string(insn):
+        written = [op.base for op in ops if isinstance(op, Mem)]
+    else:
+        written = [REGISTERS.get(op, ("",))[0] for op in ops[:2 if name == "xchg" else 1] if isinstance(op, str)]
+    values = [None] * len(written)
+    if name == "mov" and ops[0] in loaded:
+        values = [_slot_of(ops[1], loaded)]
+    elif name == "xchg" and ops[0] in loaded and ops[1] in loaded:
+        values = [loaded[ops[1]], loaded[ops[0]]]
+    loaded.update((one, value) for one, value in zip(written, values) if one in loaded)
+
+
+def _slot_of(source: object, loaded: Loaded) -> object:
+    """A source of `mov` as a callee: a function, a pointer at one place, or what another register has."""
+    if isinstance(source, Mem):
+        return source if source.base is None and source.index is None else None
+    return source if isinstance(source, int) else loaded.get(source)

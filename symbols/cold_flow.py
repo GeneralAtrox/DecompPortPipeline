@@ -6,7 +6,7 @@ from collections import defaultdict
 
 from symbols.cold_ahead import copied_bytes, is_copying
 from symbols.cold_calls import MAX_ARGUMENTS, Calls
-from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem
+from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem, is_string
 from symbols.cold_facts import X87, State, Summary
 from symbols.cold_stack import drop_below
 
@@ -82,9 +82,7 @@ class Flow(Calls):
                 self._jump(insn)
             elif name[0] == "f" or name == "wait":
                 self._float(insn)
-            elif "s" in name and name.split()[-1][:4] in ("movs", "stos", "scas", "cmps", "lods") and (
-                name != "movsx"
-            ):
+            elif is_string(insn):
                 self._string(insn)
             else:
                 getattr(self, f"_do_{name}", self._other)(insn)
@@ -132,6 +130,14 @@ class Flow(Calls):
             self._store(target, value, self._kind("mov", target.size))
         else:
             self._write(target, value)
+
+    def _do_xchg(self, insn: Insn) -> None:
+        """Both operands are changed, each gets what the other one had."""
+        for target, value in zip(insn.ops, [self._value(one) for one in reversed(insn.ops)]):
+            if isinstance(target, Mem):
+                self._store(target, value, self._kind("mov", target.size))
+            else:
+                self._write(target, value)
 
     def _do_lea(self, insn: Insn) -> None:
         target, place = insn.ops

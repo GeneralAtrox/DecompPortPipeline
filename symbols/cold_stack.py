@@ -160,7 +160,7 @@ class Stack(Ahead):
     def _cleaned_behind(self, after: Sequence[Insn], callee: object) -> int | None:
         """Bytes that the caller takes off right behind a call, None if it does so later. A result can go
         where the last argument was: `pop ecx; fstp [esp]` is the end of 8 bytes, not of 4."""
-        state, cleaned, is_apart = self.state, None, False
+        state, cleaned, is_apart, loaded = self.state, None, False, self._loaded()
         for index, later in enumerate(after):
             if index > 2 and not (cleaned and later.name == "pop" and cleaned < 4 * len(state.pushes)):
                 break
@@ -171,7 +171,7 @@ class Stack(Ahead):
             elif later.name == "pop" and later.ops[0] == "ecx":
                 cleaned = (cleaned or 0) + 4
                 continue
-            elif self._step(later) == 0 and later.name[0] != "j" and not (
+            elif self._step(later, loaded) == 0 and later.name[0] != "j" and not (
                 later.name == "fstp" and self._is_left(later.ops[0])  # the next argument, no clean-up
             ):
                 is_apart |= later.name not in ("mov", "test", "fstp")

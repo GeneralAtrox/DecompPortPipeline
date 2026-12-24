@@ -11,9 +11,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from symbols.cold_code import Insn, Mem
-from symbols.cold_facts import SAVED
 from symbols.cold_stack import Stack
-from symbols.cold_ways import follow_loads
+from symbols.cold_ways import called_by
 
 
 class Guess(Stack):
@@ -32,7 +31,7 @@ class Guess(Stack):
         more, guess, is_seen, count = 0, likely, False, 1  # `more` bytes, as if this callee took nothing
         own = outer = 0  # pushed for the next callee, and up to the result of the last one
         others: list[tuple[int, int]] = []  # the same of each other callee that is not known
-        loaded = {name: self._at_slot(name) for name in SAVED}  # registers that callees do not change
+        loaded = self._loaded()  # `mov esi, [slot]; call esi`
         kept, before, is_result = self._kept(), "", True  # `eax` has what the last callee returned
         saved = {name for name, value in state.regs.items() if value and value[0] == "E"}
         for insn in later:
@@ -40,9 +39,9 @@ class Guess(Stack):
             if name == "ret" or name == "pop" and target in kept and before != "push":
                 level = kept[target] if name == "pop" else 0
                 break
-            called, is_constant = follow_loads(insn, loaded), name == "pop" and before == "push"
-            target = called if name == "call" else target  # `mov esi, [slot]; call esi`
-            before, step = name, self._taken_by(target) if name == "call" else self._step(insn)
+            is_constant = name == "pop" and before == "push"
+            target = called_by(insn, loaded) if name == "call" else target
+            before, step = name, self._step(insn, loaded)
             if name == "call" and target not in self.helpers:
                 if step is None and target == callee and is_fixed(callee):
                     count += 1
@@ -71,7 +70,7 @@ class Guess(Stack):
                 is_seen, guess = True, _share(there + more, count)
                 guess = guess if 0 < guess <= likely else 0
         else:
-            level = self._level_behind()
+            level = self._level_behind(loaded)
             if level is None:
                 return guess
         if is_seen and others:

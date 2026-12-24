@@ -4,8 +4,8 @@ Five kinds: a program that differs from the expected one in one thing, a vtable 
 is no function, a header that puts something elsewhere, a wrong claim put before the score, and the
 wrong answers of earlier versions (`cold_shape_plants`, `cold_call_plants`, `cold_slot_plants`,
 `cold_object_plants`, `cold_entry_plants`, `cold_local_plants`, `cold_branch_plants`, `cold_check_plants`,
-`cold_batch_plants`). The programs are built by Visual C++ 6 and only read; without that compiler the suite
-is not run.
+`cold_batch_plants`, `cold_reuse_plants`). The programs are built by Visual C++ 6 and only read; without
+that compiler the suite is not run.
 """
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ from symbols.cold_fixtures import (
 from symbols.cold_local_plants import plant_locals
 from symbols.cold_model import ColdClass, ColdProgram
 from symbols.cold_object_plants import plant_objects
+from symbols.cold_reuse_plants import plant_reuses
 from symbols.cold_shape_plants import plant_shapes
 from symbols.cold_slot_plants import plant_slots
 from symbols.cold_types import recover_cold_program
@@ -241,7 +242,7 @@ def run_cold_plants() -> PlantReport | None:
             runs = [pool.submit(_run_kind, folder, with_rtti, build_probe) for with_rtti in _KINDS]
             runs += [pool.submit(plant, folder) for plant in (
                 plant_shapes, plant_calls, plant_slots, plant_objects, plant_entries, plant_locals,
-                plant_branches, plant_checks, plant_batches,
+                plant_branches, plant_checks, plant_batches, plant_reuses,
             )]  # fmt: skip
             for run in runs:
                 some_faults, some_controls = run.result()
