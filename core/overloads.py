@@ -72,6 +72,8 @@ def _open_types(written: Type, meant: Type) -> int | None:
         return 1
     if _is_open(written) or _is_open(meant):
         return 1
+    if (written[0] == "N") != (meant[0] == "N"):  # both are arguments, so one of them is misread
+        return 1
     if isinstance(written, str) or isinstance(meant, str) or written[0] != meant[0]:
         return 0 if written == meant else None
     if written == MEMBER:  # of which class, and which type it has, is not read

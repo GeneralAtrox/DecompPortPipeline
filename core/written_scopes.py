@@ -2,6 +2,9 @@
 `written_types`: classes, namespaces, and every other name of a type or a namespace, by a `typedef`,
 a `using` or a `namespace A = B;`. One name may be another thing in each scope, and ahead of a place
 only what was declared before it counts. What a function has inside is no other's, and left out.
+
+An enumerator, a function or a variable hides a type of its name where a number may stand as well. So
+these are kept too, but apart: ahead of a `::`, and where only a type can stand, they hide nothing.
 """
 from __future__ import annotations
 
@@ -10,34 +13,33 @@ from collections import defaultdict
 from collections.abc import Iterable
 from typing import NamedTuple
 
-from core.definition_scan import _SPECIFIERS, _TAGS, _is_name, _is_type, _last_name, _scope_of, _to_member
-from core.head_tokens import Tokens, _close, _cut, _outside, _read_clear, _template_lists
+from core.definition_scan import _is_type, _scope_of
+from core.head_tokens import (
+    _CLASS, _TAGS, ClassName, Tokens, _class_name, _cut, _is_name, _is_unclear, _outside, _read_clear,
+    _template_lists,
+)  # fmt: skip
 from core.symbol_scopes import Path
+from core.written_heads import (
+    BRACKETS, CV, LATE, base_end, enumerators, loose_names, own_name, parameters, split, tagged,
+    taken, typedef_text, value_names,
+)  # fmt: skip
 
-BASIC = frozenset(
-    "void bool char short int long float double signed unsigned wchar_t __int8 __int16 __int32 "
-    "__int64".split()
-)
-CV = ("const", "volatile")
-SKIPPED = (_SPECIFIERS - {*CV}) | {"template", '"', "typedef"}
-_WIDTHS = {"__int8": "char", "__int16": "short", "__int32": "int", "__int64": "long long"}
-_LATE = ("bool", "wchar_t")  # these were no words of the language yet
 _TYPEDEF = re.compile(r"\btypedef\b")
-_BRACKETS = re.compile(r"[;{}]")
 _BRACE = re.compile(r"[{}]")
 _OPENS = re.compile(r'\b(?:namespace|class|struct|union|enum)\b|\bextern\s*"')
-_SAYS = re.compile(r"\b(?:using|namespace|class|struct|union|enum)\b")
-_NUMBER = re.compile(r"(0[xX][\da-fA-F]+|0[0-7]*|[1-9][0-9]*)[uUlL]*", re.ASCII)
-_MOST_INT = 0x7FFFFFFF
 _ACCESS = frozenset("public private protected virtual".split())
 Place = tuple[int, int]  # the number of the reading, and where in that
 
 
 class Declared(NamedTuple):
-    """`kind` is "class", for an enumeration too, "space", "open" for a parameter of a template, or
-    "other" for another name: then `base` is the type ahead of the declarator `tail`. A class that
-    another is made from is one of these without a name. `index` is which argument of a template a
-    parameter stands for, if that can be told."""
+    """`kind` is "class", for an enumeration too, "space", "parameter" for that of a template, "value"
+    for what is no type, "open" for what can't be told, or "other" for another name: then `base` is the
+    type ahead of the declarator `tail`. A class that another is made from is one of these without a
+    name. `index` is which argument of a template a parameter stands for, if that can be told.
+
+    "friend" is a class that only a friend declares: some compilers see it in the namespace around, and
+    some don't. "maybe" is one that a `struct V*` declares there if no other is seen, where this can't be
+    told. Neither counts beside another declaration in the same scope, nor hides one further out."""
 
     kind: str
     scope: Path
@@ -47,79 +49,18 @@ class Declared(NamedTuple):
     index: int | None = None
 
 
-def split(tokens: Tokens) -> list[Tokens]:
-    """What stands between the commas."""
-    commas = [at for at in _outside(tokens) if tokens[at] == ","]
-    return [tokens[start + 1 : end] for start, end in zip([-1, *commas], [*commas, len(tokens)])]
-
-
-def basic(words: list[str]) -> str:
-    """`unsigned short int` as `unsigned short`."""
-    kept = [_WIDTHS.get(word, word) for word in words]
-    longs = " ".join(kept).split().count("long")
-    base = next((one for one in ("void", "bool", "wchar_t", "float", "char", "short") if one in kept), "")
-    if "double" in kept:
-        return "long double" if longs else "double"
-    base = base or " ".join(["long"] * longs) or "int"
-    if "unsigned" in kept or base == "char" and "signed" in kept:
-        return f"{'unsigned' if 'unsigned' in kept else 'signed'} {base}"
-    return base
-
-
-def number(tokens: Tokens) -> int | None:
-    """The value of a whole number, or of one that is shifted; None for all else, and for what is no
-    `int` any more, or was none."""
-    while tokens[:1] == ["("] and _close(tokens, 0) == len(tokens) - 1:
-        tokens = tokens[1:-1]
-    if shifts := [at for at in _outside(tokens) if tokens[at] in ("<<", ">>")]:
-        value, places = number(tokens[: shifts[-1]]), number(tokens[shifts[-1] + 1 :])
-        if value is None or places is None or not (0 <= value <= _MOST_INT and 0 <= places < 32):
-            return None
-        value = value << places if tokens[shifts[-1]] == "<<" else value >> places
-        return value if value <= _MOST_INT else None
-    sign = -1 if tokens[:1] == ["-"] else 1
-    found = _NUMBER.fullmatch("".join(tokens[sign < 0 :]))
-    if not found:
-        return None
-    value = int(found[1], 16 if "x" in found[1].lower() else 8 if found[1][0] == "0" else 10)
-    return sign * value if value <= _MOST_INT else None
-
-
-def name_end(tokens: Tokens, at: int) -> int:
-    """What stands behind the name with its scopes that begins at a place."""
-    while at < len(tokens) and _is_name(tokens[at]):
-        at += 1
-        if tokens[at : at + 1] == ["<"] and (end := _close(tokens, at)):
-            at = end + 1
-        if tokens[at : at + 1] != ["::"] or tokens[at + 1 : at + 2] == ["*"]:
-            break
-        at += 1 + (tokens[at + 1 : at + 2] == ["template"])
-    return at
-
-
-def base_end(tokens: Tokens) -> int:
-    """Where the declarator behind a type begins."""
-    at, has_type, has_words = 0, False, False
-    while at < len(tokens):
-        token = tokens[at]
-        if token in BASIC and not has_type:
-            has_words = True
-        elif _is_name(token) and not has_type and not has_words:
-            at, has_type = name_end(tokens, at), True
-            continue
-        elif token not in CV and token not in _TAGS and token not in SKIPPED and token != "::":
-            break
-        at += 1
-    return at
-
-
 class Declarations:
     """All that the readings of a text declare. `bases` are those of each class, and `opened` what
     `using namespace` says in each scope, with the place. `templates` are the classes that take
-    arguments, and `varied` the names of those that are something else for some of them."""
+    arguments, and `varied` the names of those that are something else for some of them. `takes` is
+    what the templates of a name take, and `elaborated` each `struct V` that may declare a class, with
+    whether a friend does. `values` are the names that are no types."""
 
     def __init__(self, codes: Iterable[str]) -> None:
         self.named: defaultdict[str, dict[Declared, None]] = defaultdict(dict)
+        self.values: defaultdict[str, dict[Declared, None]] = defaultdict(dict)
+        self.takes: defaultdict[str, set[tuple[str, ...]]] = defaultdict(set)
+        self.elaborated: list[tuple[str, Path, Place, bool]] = []
         self.spaces: set[Path] = {()}
         self.bases: defaultdict[Path, list[Declared]] = defaultdict(list)
         self.templates: set[Path] = set()
@@ -130,30 +71,83 @@ class Declarations:
             self._walk(index, code)
 
     def _walk(self, index: int, code: str) -> None:
-        scopes: list[Path] = [()]
-        at = start = 0
-        while stop := _BRACKETS.search(code, at):
+        # With each, what the names behind its `}` are: a "value", or what a "typedef" gives, or neither.
+        scopes: list[tuple[Path, str]] = [((), "")]
+        at, start, behind = 0, 0, ""
+        while stop := BRACKETS.search(code, at):
             head, place, at = code[start : stop.start()], (index, stop.start()), stop.end()
-            scope, own = scopes[-1], None
+            scope, own = scopes[-1][0], None
             if found := _TYPEDEF.search(head):
-                own = self._typedef(code, start + found.end(), scope, index)
+                ahead = _read_clear(head[: found.start()])[0]
+                own = self._typedef(code, start + found.end(), scope, index, ahead, behind == "value")
             if stop[0] == "}":
-                del scopes[max(len(scopes) - 1, 1) :]
+                behind = scopes.pop()[1] if len(scopes) > 1 else ""
             elif stop[0] == ";":
-                if not found and _SAYS.search(head):
-                    self._statement(head, scope, place)
+                self._statement(head, scope, (index, start), place, "typedef" if found else behind)
+                behind = ""
             elif _OPENS.search(head) and (inside := self._opened(head, scope, place, own)) is not None:
-                scopes.append(inside)
+                kind = "typedef" if found else "value"
+                scopes.append((inside, "" if inside in self.spaces or inside == scope else kind))
+                behind = ""
             else:
                 depth = 1
                 while depth and (brace := _BRACE.search(code, at)):
                     depth, at = depth + (1 if brace[0] == "{" else -1), brace.end()
                 if depth:
                     return
+                inside = code[stop.end() : at - 1]
+                goes_on = self._skipped(head, inside, scope, (index, start), place, behind == "value")
+                behind = ("typedef" if found else "value") if goes_on else ""
             start = at
 
     def _add(self, name: str, one: Declared) -> None:
+        """What stands in a class without a name may be seen from around it."""
         self.named[name][one] = None
+        while one.scope[-1:] == (None,):
+            one = Declared("open", one.scope[:-1], one.place)
+            self.named[name][one] = None
+
+    def _add_values(self, names: Iterable[str], scope: Path, place: Place) -> None:
+        for name in names:
+            self.values[name][Declared("value", scope, place)] = None
+            around = scope
+            while around[-1:] == (None,):
+                around = around[:-1]
+                self.values[name][Declared("value", around, place)] = None
+
+    def _add_class(self, name: str, scope: Path, place: Place) -> None:
+        self._add(name, Declared("class", scope, place))
+
+    def _space_of(self, scope: Path) -> Path:
+        """The namespace around."""
+        while scope not in self.spaces:
+            scope = scope[:-1]
+        return scope
+
+    def _skipped(self, head: str, inside: str, scope: Path, start: Place, place: Place,
+                 is_behind: bool) -> bool:  # fmt: skip
+        """What the head of a function declares, of an enumeration or of a variable with its values in
+        braces, and whether the statement goes on behind these."""
+        tokens, is_template = _read_clear(head)
+        ahead = _cut(tokens, ":")
+        if _is_type(ahead, _TAGS):
+            if _CLASS.isdisjoint(ahead):  # the names of an `enum class` are its own
+                self._add_values(enumerators(inside), scope, place)
+            return True
+        has_values = any(tokens[at] == "=" for at in _outside(tokens))
+        self._declare(tokens if has_values else ahead, head, scope, start, place, is_behind, is_template)
+        return has_values
+
+    def _declare(self, tokens: Tokens, head: str, scope: Path, start: Place, place: Place,
+                 is_behind: bool, is_template: bool) -> None:  # fmt: skip
+        """The functions and variables of a statement, and the classes that it names by a `struct V`."""
+        is_friend = "friend" in tokens
+        self.elaborated += ((name, scope, start, is_friend) for name in tagged(tokens))
+        names = [*(loose_names(tokens) if _is_unclear(tokens) else value_names(tokens, is_behind))]
+        self._add_values(names, self._space_of(scope) if is_friend else scope, place)
+        if is_template and (kinds := taken(head)):
+            for name in names:
+                self.takes[name].add(kinds)
 
     def _opened(self, head: str, scope: Path, place: Place, own: str | None) -> Path | None:
         """The scope that a `{` opens, or None if that is no namespace and no class. `own` is what a
@@ -161,8 +155,8 @@ class Declarations:
         tokens, is_template = _read_clear(head)
         found, ahead = _scope_of(tokens, is_template), _cut(tokens, ":")
         if found is None:
-            if _is_type(ahead, _TAGS) and (name := _last_name(ahead)) and len(name[0]) == 1:
-                self._add(name[0][0], Declared("class", scope, place))
+            if _is_type(ahead, _TAGS) and (name := _class_name(ahead)) and len(name.path) == 1:
+                self._add_class(name.path[0], scope, place)
             return None
         if found.is_c:
             return scope
@@ -175,31 +169,41 @@ class Declarations:
                 self.spaces.add(scope)
             return scope
         names = (own,) if found.names == (None,) else found.names
-        if "<" in ahead:  # `struct X<int> {`
-            self.varied.add(names[-1])
+        name = _class_name(ahead) or ClassName((None,), len(ahead), len(ahead), {})
+        others = (one for one in tagged(tokens[name.start :]) if one != names[-1])
+        self.elaborated += ((one, scope, (place[0], place[1] - 1), False) for one in others)
+        self.varied.update(_varied(name, head))
         if len(names) > 1:  # `struct N::V {`: that of an outer scope, if it is no other name
             fits = (scope[:end] for end in range(len(scope), -1, -1))
             scope = next((one for one in fits if self._is_class((*one, *names))), (*scope, None))
             names = names if None not in scope else (None,)
         elif names != (None,):
-            self._add(names[0], Declared("class", scope, place))
+            self._add_class(names[0], scope, place)
         inside = (*scope, *names)
         for one in split(tokens[len(ahead) + 1 :]):
-            if base := tuple(token for token in one if token not in _ACCESS):
-                self.bases[inside].append(Declared("other", inside, place, base))
+            if base := [token for token in one if token not in _ACCESS]:
+                is_whole = base_end(base) == len(base)  # else it is any class, as is `X<K < 2>::Q`
+                self.bases[inside].append(Declared("other", inside, place, tuple(base) if is_whole else ()))
         if is_template:
-            self.templates.add(inside)
-        for name, index in _parameters(head):
-            self._add(name, Declared("open", inside, (place[0], -1), index=index))
+            self._add_template(inside, name, head)
+        for one, index in parameters(head):
+            self.named[one][Declared("parameter", inside, (place[0], -1), index=index)] = None
         return inside
+
+    def _add_template(self, path: Path, name: ClassName, head: str) -> None:
+        self.templates.add(path)
+        if path[-1] is not None and not name.instances and (kinds := taken(head)):
+            self.takes[path[-1]].add(kinds)
 
     def _is_class(self, path: Path) -> bool:
         return any(one[:2] == ("class", path[:-1]) for one in self.named.get(path[-1], ()))
 
-    def _statement(self, head: str, scope: Path, place: Place) -> None:
-        """What a statement without braces declares, if it is no function or variable."""
+    def _statement(self, head: str, scope: Path, start: Place, place: Place, behind: str) -> None:
+        """What a statement without braces declares. What a `typedef` does is told elsewhere."""
         tokens, is_template = _read_clear(head)
-        if tokens[:2] == ["using", "namespace"]:
+        if behind == "typedef":
+            self.elaborated += ((name, scope, start, False) for name in tagged(tokens))
+        elif tokens[:2] == ["using", "namespace"]:
             self.opened[scope].append((place, tuple(tokens[2:])))
         elif len(tokens) > 3 and tokens[0] in ("using", "namespace") and tokens[2] == "=":
             base, tail = tokens[3 : 3 + base_end(tokens[3:])], tokens[3 + base_end(tokens[3:]) :]
@@ -207,77 +211,66 @@ class Declarations:
             self._add(tokens[1], Declared("open", scope, place) if is_template else one)
         elif tokens[:1] == ["using"] and len(tokens) > 1:
             self._add(tokens[-1], Declared("other", scope, place, tuple(tokens[1:])))
-        elif tokens and tokens[0] in _TAGS and (found := _last_name(_cut(tokens, ":"))):
-            if len(found[0]) == 1 and all(one in _TAGS for one in tokens[: found[1]]):
-                self._add(found[0][0], Declared("class", scope, place))
+        elif found := _alone(tokens):
+            if len(found.path) == 1 and found.path != (None,):
+                self._add_class(found.path[0], scope, place)
                 if is_template:
-                    self.templates.add((*scope, *found[0]))
+                    self._add_template((*scope, *found.path), found, head)
+        elif tokens:
+            self._declare(tokens, head, scope, start, place, behind == "value", is_template)
 
-    def _typedef(self, code: str, start: int, scope: Path, index: int) -> str | None:
+    def _typedef(self, code: str, start: int, scope: Path, index: int, ahead: Tokens,
+                 is_behind: bool) -> str | None:  # fmt: skip
         """What the `typedef` that ends at a place declares, and the name that it gives a class
-        without one, which is the first."""
-        text = _typedef(code, start)
+        without one, which is the first. It need not be the first word: what is `ahead` of it says
+        something of the type too, or the class with its braces does, if that `is_behind`."""
+        text = typedef_text(code, start)
         if text is None:
             return None
-        head, tail, place = _read_clear(text[0])[0], text[1], (index, text[2])
+        head, tail, place = [*ahead, *_read_clear(text[0])[0]], text[1], (index, text[2])
         own = None
+        if is_behind or _is_unclear(head):  # what it is can't be told
+            for name in loose_names([*head, *_read_clear(tail or "")[0]]):
+                self._add(name, Declared("open", scope, place))
+            return None
         if tail is None:
             at = base_end(head)
             base, tokens = head[:at], head[at:]
-            if not tokens and base[-1:] and base[-1] in _LATE:
+            if not tokens and base[-1:] and base[-1] in LATE:
                 self.late.add(base[-1])
         else:
-            tokens, ahead = _read_clear(tail)[0], _cut(head, ":")
-            if found := _last_name(ahead):
-                base = ["struct", *ahead[found[1] :]]
+            tokens, head = _read_clear(tail)[0], _cut(head, ":")
+            if found := _class_name(head):
+                base = ["struct", *head[found.start :]]
             else:
                 own = next((one[0] for one in split(tokens) if len(one) == 1 and _is_name(one[0])), None)
                 base = ["struct", own] if own else []
                 if own:
-                    self._add(own, Declared("class", scope, (index, start)))
+                    self._add_class(own, scope, (index, start))
+            if words := [token for token in head if token in CV]:
+                base = [*words, *base] if base else base
+                if own:  # that is the class and more
+                    self._add(own, Declared("open", scope, place))
         for one in split(tokens):
-            if (name := _own_name(one)) and one != [own]:
+            if (name := own_name(one)) and one != [own]:
                 self._add(name, Declared("other", scope, place, tuple(base), tuple(one)))
         return own
 
 
-def _own_name(tokens: Tokens) -> str | None:
-    """The name that a declarator gives, which `Box<char>` is not in `(Box<char>::*PM)(int)`."""
-    at = 0
-    while at < len(tokens):
-        if (member := _to_member(tokens, at)) is not None:
-            at = member
-        elif _is_name(tokens[at]) and tokens[at + 1 : at + 2] != ["::"]:
-            return tokens[at]
-        at += 1
-    return None
+def _alone(tokens: Tokens) -> ClassName | None:
+    """The class of `struct V;`, a statement that does nothing but declare it."""
+    if not tokens or tokens[0] not in _TAGS:
+        return None
+    found = _class_name(tokens := _cut(tokens, ":"))
+    is_alone = found and found.end == len(tokens) and _TAGS.issuperset(tokens[: found.start])
+    return found if is_alone else None
 
 
-def _parameters(head: str) -> set[tuple[str, int | None]]:
-    """The parameters that a head names behind a `template`, each with the number of its argument. Of
-    two such lists, or of a number that is no `int`, it is not told which value a name has. What
-    stands behind a `=` is no parameter."""
-    lists, found = list(_template_lists(head)), set()
-    for index, one in ((at, _cut(one, "=")) for tokens in lists for at, one in enumerate(split(tokens))):
-        names = [token for token in one if _is_name(token)]
-        is_told = len(lists) == 1 and one[:1] in (["class"], ["typename"], ["int"]) and len(one) == 2
-        # `int (*F)(X x)`: which of the names it is, is not told.
-        found |= {(name, index if is_told else None) for name in (names if "(" in one else names[-1:])}
-    return found
-
-
-def _typedef(code: str, start: int) -> tuple[str, str | None, int] | None:
-    """The text of the `typedef` that ends at a place: up to its `;`, or to the braces of the type
-    in it and from behind them. Then where it ends."""
-    depth, opened, closed = 0, None, start
-    for found in _BRACKETS.finditer(code, start):
-        if found[0] == ";" and not depth:
-            head = code[start : found.start()] if opened is None else code[start:opened]
-            return head, None if opened is None else code[closed : found.start()], found.start()
-        depth += (found[0] == "{") - (found[0] == "}")
-        if depth < 0:
-            return None
-        if found[0] == "{" and opened is None:
-            opened = found.start()
-        closed = found.end()
-    return None
+def _varied(name: ClassName, head: str) -> set[str | None]:
+    """The templates that are something else for the arguments that they have in the name of a class.
+    With the parameters of a list ahead of it, as in `template<class T> struct X<T>::Inner {`, they
+    are what they always are."""
+    lists = [[one[-1:] for one in split(tokens) if "=" not in one] for tokens in _template_lists(head)]
+    return {
+        one for one, arguments in name.instances.items() if arguments is None or split(arguments) not in lists
+    }  # fmt: skip

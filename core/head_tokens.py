@@ -5,8 +5,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from typing import NamedTuple
 
-from core.symbol_scopes import operator_name
+from core.symbol_scopes import Path, operator_name
 
 OWN, HEADER = "\x01", "\x02"  # stand before the text of the source and before that of a header
 _MARKS = re.compile(f"[{OWN}{HEADER}]")
@@ -23,6 +24,17 @@ _WITH_GROUP = frozenset(
 _CLASS = frozenset("class struct union".split())
 _TAGS = _CLASS | {"enum"}
 _BEHIND = frozenset("const volatile throw noexcept".split())  # what stands behind the parameters
+_CONTROL = frozenset("if for while switch catch return else do try case default goto".split())
+_SPECIFIERS = frozenset(
+    "inline __inline _inline __inline__ __forceinline static extern virtual explicit friend typename "
+    "const volatile mutable register constexpr auto __cdecl _cdecl __stdcall _stdcall __fastcall "
+    "_fastcall __thiscall asm __asm".split()
+)
+_KEYWORDS = _CONTROL | _SPECIFIERS | _WITH_GROUP | frozenset(
+    "void bool char short int long float double signed unsigned wchar_t __int8 __int16 __int32 "
+    "__int64 _Bool class struct union enum template using namespace typedef sizeof new delete "
+    "__except __finally __try final override".split()
+)  # fmt: skip
 Tokens = list[str]
 
 
@@ -74,6 +86,50 @@ def _scope_sign(tokens: Tokens, at: int) -> int | None:
     them, as in `A::template B<int>`."""
     before = at - 1 - (tokens[at - 1 : at] == ["template"])
     return before if before >= 0 and tokens[before] == "::" else None
+
+
+def _is_name(token: str) -> bool:
+    return token not in _KEYWORDS and re.match(r"[^\W\d]", token) is not None
+
+
+class ClassName(NamedTuple):
+    """The name that a class has in its head, and where it begins and ends. `instances` are the names in
+    it with arguments behind them, and these, or None if it can't be told where they end."""
+
+    path: Path
+    start: int
+    end: int
+    instances: dict[str, Tokens | None]
+
+
+def _class_name(tokens: Tokens) -> ClassName | None:
+    """That behind the `struct` in a head without its bases, read from there on: from the end, the last
+    `>` of `struct X<K < 2>` is that of `K`. A name with another behind it is an attribute."""
+    start = next((at + 1 for at in _outside(tokens) if tokens[at] in _TAGS), len(tokens))
+    while start < len(tokens):
+        path: list[str | None] = []
+        instances: dict[str, Tokens | None] = {}
+        at = start
+        while at < len(tokens) and _is_name(tokens[at]):
+            path.append(tokens[at])
+            at += 1
+            if tokens[at : at + 1] == ["<"]:
+                if (end := _close(tokens, at)) is None:  # some `<` or `>` compares
+                    rest = tokens[at:]
+                    if any(pair == (">", "::") for pair in zip(rest, rest[1:])):  # `X<K < 2>::Inner`
+                        others = (a for a, b in zip(rest, rest[1:]) if b == "<" and _is_name(a))
+                        return ClassName((None,), start, len(tokens), {**instances, **dict.fromkeys(others)}
+                                         | {path[-1]: None})  # fmt: skip
+                    return ClassName(tuple(path), start, len(tokens), {**instances, path[-1]: None})
+                instances[path[-1]], at = tokens[at + 1 : end], end + 1
+            if tokens[at : at + 1] != ["::"]:
+                break
+            at += 1 + (tokens[at + 1 : at + 2] == ["template"])
+        is_last = not any(map(_is_name, tokens[at:])) or tokens[at] in ("sealed", "abstract")
+        if path and is_last:
+            return ClassName(tuple(path), start, at, instances)
+        start = max(at, start + 1)
+    return None
 
 
 def _is_unclear(tokens: Tokens) -> bool:

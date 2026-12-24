@@ -17,8 +17,9 @@ from typing import NamedTuple
 
 from core.c_phases import _BLANK
 from core.head_tokens import (
-    _CLASS, _TAGS, _TYPE_OF, _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _behind_templates, _close, _cut,
-    _is_instance_head, _is_nameless, _is_unclear, _open, _outside, _read, _scope_sign,
+    _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN,
+    _behind_templates, _class_name, _close, _cut, _is_instance_head, _is_name, _is_nameless, _is_unclear, _open,
+    _outside, _read, _scope_sign,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -30,17 +31,6 @@ _MEANT = {"<%": "{", "%>": "}", "<:": "[", ":>": "]"}
 _VARIABLE = re.compile(r"\btemplate\b|\b_*(?:selectany|weak|inline|constexpr)_*\b")
 _ANY_COPY = re.compile(r"_*(?:selectany|weak|inline|constexpr)_*")
 _TEMPLATE = re.compile(r"\btemplate\b")
-_CONTROL = frozenset("if for while switch catch return else do try case default goto".split())
-_SPECIFIERS = frozenset(
-    "inline __inline _inline __inline__ __forceinline static extern virtual explicit friend typename "
-    "const volatile mutable register constexpr auto __cdecl _cdecl __stdcall _stdcall __fastcall "
-    "_fastcall __thiscall asm __asm".split()
-)
-_KEYWORDS = _CONTROL | _SPECIFIERS | _WITH_GROUP | frozenset(
-    "void bool char short int long float double signed unsigned wchar_t __int8 __int16 __int32 "
-    "__int64 _Bool class struct union enum template using namespace typedef sizeof new delete "
-    "__except __finally __try final override".split()
-)  # fmt: skip
 _DECLARATOR = _SPECIFIERS | {"*", "&"}
 
 
@@ -67,10 +57,6 @@ class _Scope:
 
 
 # --- declarators ------------------------------------------------------------------------------
-
-
-def _is_name(token: str) -> bool:
-    return token not in _KEYWORDS and re.match(r"[^\W\d]", token) is not None
 
 
 def _to_member(tokens: Tokens, at: int) -> int | None:
@@ -242,8 +228,14 @@ class _Origins:
 
 
 def _is_type(head: Tokens, tags: frozenset[str]) -> bool:
-    """Whether a `{` behind these tokens, without what follows a `:`, opens a type of these tags."""
-    return not tags.isdisjoint(head) and not any(head[at] in ("(", "=") for at in _outside(head))
+    """Whether a `{` behind these tokens, without what follows a `:`, opens a type of these tags. Those
+    of `struct X<(K) < 2>` have a `(` as well, but a `>` behind it, as no head of a function has."""
+    if tags.isdisjoint(head):
+        return False
+    signs = {head[at] for at in _outside(head)}
+    behind = head[len(head) - head[::-1].index(")") :] if ")" in head else []
+    is_compared = ">" in behind and tags.isdisjoint(behind) and "->" not in head and _is_unclear(head)
+    return "=" not in signs and ("(" not in signs or is_compared)
 
 
 def _behind_type(head: str) -> str | None:
@@ -267,10 +259,8 @@ def _scope_of(tokens: Tokens, is_template: bool) -> _Scope | None:
         return _Scope(is_c=True)
     if not _is_type(head, _CLASS):
         return None
-    while head and head[-1] in ("final", "sealed", "abstract"):
-        head = head[:-1]
-    found = _last_name(head)
-    return _Scope(found[0] if found else (None,), True, is_template=is_template)
+    found = _class_name(head)
+    return _Scope(found.path if found else (None,), True, is_template=is_template)
 
 
 def _is_body(head: str, depth: int) -> bool:

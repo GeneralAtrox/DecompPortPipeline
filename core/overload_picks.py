@@ -172,6 +172,26 @@ PICKS: tuple[tuple[str, dict[str, int]], ...] = (
         "?f@@YAHPAU?$I@$03@@@Z": 1, "?f@@YAHPAU?$I@$0BA@@@@Z": 2, "?f@@YAHPAU?$I@$0?IAAAAAAA@@@@Z": 3,
         "?f@@YAHPAU?$I@$0?0@@H@Z": 4,
     }),
+    # A name for a template is open, in no scope at all and in a class whose base has another of it.
+    ("template<class T> using Id = T; int f(Id<int> a) {1;} int f(char* a) {2;}", {"?f@@YAHH@Z": 1, "?f@@YAHPAD@Z": 2}),
+    ("struct B { struct Id {}; }; template<class T> struct I : B { template<class U> using Id = U; };"
+     " int f(I<char>::Id<int> a) {1;} int f(char* a) {2;}", {"?f@@YAHH@Z": 1, "?f@@YAHPAD@Z": 2}),
+    # A `struct V` where the only `V` is a type that can't be read.
+    ("template<int N> struct I {}; using V = I<1 < 2>; struct C { struct V* p; }; int f(V* a) {1;}"
+     " int f(char* a) {2;}", {"?f@@YAHPAD@Z": 2, "?f@@YAHPAUV@@@Z": 1}),
+    # What an instance says itself may be a class in one and none in another.
+    ("template<class T> struct I { struct P {}; }; template<> struct I<char> { typedef int P; };"
+     " int f(I<char>::P* a) {1;} int f(char* a) {2;}", {"?f@@YAHPAH@Z": 1, "?f@@YAHPAUP@?$I@H@@@Z": 1}),
+    # `struct V` is one that is seen from there, and else one of the namespace around, not of the class.
+    ("struct V; namespace M { int g(struct V* a); int f(V* a) {1;} int f(char* a) {2;} }", {
+        "?f@M@@YAHPAUV@@@Z": 1, "?f@M@@YAHPAUV@1@@Z": 1, "?f@M@@YAHPAD@Z": 2,
+    }),
+    ("namespace M { struct C { friend struct V; int g(struct W* a); }; int f(V* a) {1;} int f(W* a) {2;} }", {"?f@M@@YAHPAUV@1@@Z": 1, "?f@M@@YAHPAUW@1@@Z": 2}),
+    # An enumerator hides a type only where a number may stand, and a parameter only takes one of both.
+    ("template<class T, int N> struct I {}; struct K {}; namespace M { enum { K = 4 }; int f(I<K, K>* a) {1;}"
+     " int f(I<int, K>* a) {2;} int f(char* a) {3;} }", {
+        "?f@M@@YAHPAU?$I@UK@@$03@@@Z": 1, "?f@M@@YAHPAU?$I@H$03@@@Z": 2, "?f@M@@YAHPAD@Z": 3,
+    }),
     # One whose name can't be read may be the function: then it is not told, unless another surely is.
     ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(Lost a) {2;}", {"?f@S@@QAEHH@Z": 0}),
     ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(int a) {2;}", {
@@ -192,6 +212,8 @@ TAGGED = {
     "enum class Color { A }; enum struct Tint { B }; enum Old { C };": {"Color", "Tint", "Old"},
     "template<template<class> class T, template<class> class U = V> struct X { T<int> t; };": {"X"},
     "template<class T> class Y; template<class T> struct Z : Y<T> {};": {"Y", "Z"},
+    "template<> struct X<K < 2> {}; template<> struct N::Y<1 < 2 && 3 < 4>; struct Z<(K) < 2> {};": {"X", "Z"},
+    "struct A; int f(struct A* a, class B b, struct N::C* c); template<class T> int g(union D* d);": {"A", "B", "D"},
 }
 # Heads ahead of a `{`, and whether they may be that of a function whose name can't be told.
 NAMELESS = {

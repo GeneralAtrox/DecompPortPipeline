@@ -3,8 +3,8 @@ target `f(int)`, whatever hides the difference. The object shows nothing of a fu
 into its callers, and that it is `inline` may only be said by a declaration of it, far away.
 
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
-texts alone, with symbols that these compilers gave. The cases are in `overload_cases`
-and `overload_picks`.
+texts alone, with symbols that these compilers gave. The cases are in `overload_cases`,
+`overload_hidden` and `overload_picks`.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 
 from core.definition_scan import definitions
 from core.overload_cases import KNOWN, UNITS
+from core.overload_hidden import HIDDEN
 from core.overload_picks import NAMELESS, PICKS, READ, TAGGED, TYPES
 from core.overloads import Target
 from core.symbol_scopes import symbol_names
@@ -29,7 +30,7 @@ def _unit_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, 
     faults: Checks = {}
     controls: Checks = {}
     for (what, unit), (index, compiler), has_object in product(
-        UNITS.items(), enumerate(compilers), (True, False)
+        (UNITS | HIDDEN).items(), enumerate(compilers), (True, False)
     ):
         if not unit.symbols[index]:
             continue

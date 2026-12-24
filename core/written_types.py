@@ -10,12 +10,14 @@ from __future__ import annotations
 from collections.abc import Iterator
 
 from core.definition_scan import (
-    _SPECIFIERS, _TAGS, _is_ahead_of_name, _is_alone, _is_name, _last_name, _scope_of, _to_member,
+    _is_ahead_of_name, _is_alone, _is_name, _last_name, _scope_of, _to_member,
 )  # fmt: skip
-from core.head_tokens import Tokens, _close, _cut, _outside, _read_clear
+from core.head_tokens import (
+    _SPECIFIERS, _TAGS, Tokens, _class_name, _close, _cut, _outside, _read_clear,
+)  # fmt: skip
 from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
+from core.written_heads import BASIC, CV, SKIPPED, basic, name_end, number, split
 from core.written_names import Lookup, Names, size
-from core.written_scopes import BASIC, CV, SKIPPED, basic, number, split
 
 # A name ahead of a `::`, the arguments of its template, and whether it is known to be this one.
 Owner = tuple[str | None, tuple | None, bool]
@@ -54,13 +56,11 @@ class Types(Lookup):
             if scope is None or scope.is_c:
                 continue
             tokens = _cut(tokens, ":")
-            while tokens[-1] in ("final", "sealed", "abstract"):
-                tokens = tokens[:-1]
-            if not scope.is_class or None in scope.names or not (last := _last_name(tokens)):
+            if not scope.is_class or None in scope.names or not (last := _class_name(tokens)):
                 found += ((name, None, scope.is_class) for name in scope.names)
                 continue
             with self._at(tuple(one[:2] for one in found)):
-                names, is_global, _ = self._names(tokens, last[1])
+                names, is_global, _ = self._names(tokens, last.start)
                 if len(names) > 1:  # `struct N::V {`
                     told = self._named(names, is_global)
                     one = told.pop() if len(told) == 1 else ("?", ())
@@ -111,20 +111,35 @@ class Types(Lookup):
         while at < len(tokens) and _is_name(tokens[at]):
             name, arguments, at = tokens[at], None, at + 1
             if tokens[at : at + 1] == ["<"] and (end := _close(tokens, at)):
-                arguments, at = self.arguments(tokens[at + 1 : end]), end + 1
+                arguments, at = self.arguments(name, tokens[at + 1 : end]), end + 1
             found.append((name, arguments))
             if tokens[at : at + 1] != ["::"] or tokens[at + 1 : at + 2] == ["*"]:
                 break
             at += 1 + (tokens[at + 1 : at + 2] == ["template"])
         return tuple(found), is_global, at
 
-    def arguments(self, tokens: Tokens) -> tuple[Type, ...]:
+    def arguments(self, name: str, tokens: Tokens) -> tuple[Type, ...]:
         """Those of a template. If they are too large, each may be any."""
-        found = tuple(
-            self.type(one) if (value := number(one)) is None else ("N", value)
-            for one in split(tokens) if one
-        )  # fmt: skip
-        return found if size(found) <= _LARGEST else (None,) * len(found)
+        takes = self.takes.get(name, ())
+        found = []
+        for at, one in enumerate(filter(None, split(tokens))):
+            kinds = {kinds[at] if at < len(kinds) else "" for kinds in takes}
+            value = number(one)
+            is_type = kinds in ({"type"}, {"template"})
+            found.append(self._argument(one, is_type, kinds == {"value"}) if value is None else ("N", value))
+        return tuple(found) if size(tuple(found)) <= _LARGEST else (None,) * len(found)
+
+    def _argument(self, tokens: Tokens, is_type: bool, is_value: bool) -> Type:
+        """One that is written without a number: a type, or a value that has a name or is reckoned. Then
+        it is open, but for a parameter of the template around that stands for a number. If it is not
+        known what the template takes, a name may still be hidden by that of a value."""
+        if not is_type and name_end(tokens, tokens[0] == "::") == len(tokens):
+            names, is_global, _ = self._names(tokens, 0)
+            found = self._named(names, is_global, has_values=True) if names else set()
+            told = self._instance(found.pop()) if len(found) == 1 else ("?", names)
+        else:
+            told = None if is_value else self.type(tokens)
+        return told if not is_value or told is not None and told[0] in ("N", "?") else None
 
     def type(self, tokens: Tokens) -> Type:
         base, at = self._base(tokens)
