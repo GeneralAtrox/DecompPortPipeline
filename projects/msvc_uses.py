@@ -3,7 +3,6 @@ to, and where nobody can tell any more what became of them.
 """
 from __future__ import annotations
 
-import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 
@@ -12,14 +11,15 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_flow import MEET
 from projects.msvc_loops import Loops
+from projects.msvc_names import CDECL, PASCAL, STDCALL, THISCALL, convention
 from projects.msvc_state import REGISTERS, State, is_stack, whole, writes
-from projects.msvc_values import Value, unknown
+from projects.msvc_values import START, Value, unknown
 
 _ENDLESS = 1 << 30  # bytes, where nobody knows how many
 _ASKS = ("cmp", "test", "nop")
 _FOLLOWED = ("mov", "lea", "add", "sub", "inc", "dec")
-# How a function takes its arguments, by its name: `A` `__cdecl`, `E` as a member, `G` `__stdcall`, `I` `__fastcall`.
-_KINDS = re.compile(r"(?=@(?:[YCKS]|[A-X][A-D])([A-J]))")
+# The registers that a function may be given anything in, by how it takes its arguments.
+_IN_REGISTERS = {CDECL: (), PASCAL: (), STDCALL: (), THISCALL: ("ecx",)}
 _CLEARS = {"xor": None, "sub": None, "sbb": None, "or": -1, "and": 0}  # {instruction: number that does it}
 
 
@@ -48,7 +48,8 @@ def uses_of(flow: Loops) -> Iterator[Use]:
 
 
 def _is_address(value: Value) -> bool:
-    return bool(value.base) or any(symbol[0] == MEET for symbol, _ in value.terms)
+    """Or what is left of one that was subtracted, from which it can be made again."""
+    return bool(value.base) or any(symbol[0] in (MEET, START) for symbol, _ in value.terms)
 
 
 _Found = Iterator[tuple[Value, "int | None", bool]]
@@ -77,7 +78,8 @@ def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
     if name in _ASKS or name[0] == "j" or name == "pop":
         return
     if name == "call":
-        yield from ((state.held[each], 4, False) for each in _arguments(flow.callee(one)))
+        names = _IN_REGISTERS.get(convention(flow.callee(one)), ("ecx", "edx"))
+        yield from ((state.held[each], 4, False) for each in names)
     elif name.startswith("ret"):
         yield state.held["eax"], 0, False
     elif name == "push":
@@ -87,17 +89,6 @@ def _handed(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
         width = _width_behind(flow, one, state)
         if width != _ENDLESS:
             yield from ((value, width, False) for value in _data(flow, one, state))
-
-
-def _arguments(callee: str) -> tuple[str, ...]:
-    """The registers that a function may be given anything in."""
-    name = callee.removeprefix("__imp_")
-    if name.startswith("_"):  # C, with or without the size of its arguments
-        return ()
-    kinds = set(_KINDS.findall(name)) if name.startswith("?") else set()
-    if not kinds or kinds - set("ABEFGH"):
-        return "ecx", "edx"
-    return ("ecx",) if kinds & set("EF") else ()
 
 
 def _is_cleared(one: capstone.CsInsn) -> bool:
@@ -143,7 +134,7 @@ def _forgotten(flow: Loops, one: capstone.CsInsn, state: State) -> _Found:
     What a function was given is no longer the caller's."""
     if one.mnemonic == "call":
         top = state.held["esp"]
-        end = top.const + state.pushed if is_stack(top) else 0
+        end = top.const + state.pushed if is_stack(top) else None
     elif one.mnemonic != "pop" and any(True for _ in writes(one)) or one.mnemonic.startswith("rep"):
         starts = [flow.address(one, op, state) for _, op in writes(one)]
         if all(start and is_stack(start) for start in starts) and starts:

@@ -76,7 +76,7 @@ class Loops(Flow):
             for last in self.block(head):
                 if len(seen) == 1 and last.address <= one.address or last.mnemonic == "jmp":
                     continue
-                if last.mnemonic in OTHERWISE:
+                if last.mnemonic in RELATION:
                     target, after = last.operands[0].imm, last.address + last.size
                     ways = {target: RELATION[last.mnemonic], after: RELATION[OTHERWISE[last.mnemonic]]}
                     return ways if target != after and ways.keys() == self.next[head] else {}
@@ -183,12 +183,14 @@ class Loops(Flow):
         return found
 
     def is_from(self, value: Value, name: str) -> bool:
-        """Whether a value is an address that was made from a variable's on some way, and no mere distance."""
-        weight = 1 if value.base == name else 0
+        """Whether a value is an address that was made from a variable's on some way, and no mere distance. What an
+        address was subtracted from is none: whoever has it can make the address again."""
+        weights = {value.weight(name)}
         for symbol, own in value.terms:
-            is_own = any(each.base == name for each in self.sources(unknown(symbol)))
-            weight += own if is_own or symbol == ("start", 0, name) else 0
-        return weight != 0
+            if symbol[0] == MEET:
+                ways = {each.weight(name) for each in self.sources(unknown(symbol))} - {0}
+                weights = {weight + own * way for weight in weights for way in ways or {0}}
+        return weights != {0}
 
     def origins(self, value: Value) -> Origins | None:
         """None if they are too many to tell."""

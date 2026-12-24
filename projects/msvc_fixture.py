@@ -137,7 +137,7 @@ def build_project(root: Path, sources: Mapping[str, str] = SOURCES, more: str = 
         name = name.replace("/", "_")
         source.write_text(text, encoding="ascii")
         flags = f"{_FLAGS.format(root=root, build=build)} {more}".strip()
-        command = rf'"{TOOLS}\cl.exe" {flags} /Fo{name}.obj /c "{source}"'
+        command = rf'"{TOOLS}\cl.exe" {flags} "/Fo{name}.obj" /c "{source}"'
         rows.append({"directory": str(build), "file": str(source), "command": command, "output": f"{name}.obj"})
         _run(str(TOOLS / "cl.exe"), *split_command(flags), f"/Fo{name}.obj", "/c", str(source), folder=build)
     (build / "compile_commands.json").write_text(json.dumps(rows), encoding="utf-8")

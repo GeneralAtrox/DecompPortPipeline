@@ -4,19 +4,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from projects.msvc_values import Range, Ranges, Terms, Value, narrowed, start_of
+from projects.msvc_values import Range, Ranges, Terms, Value, narrowed, start_of, without
 
 OTHERWISE = {"jl": "jge", "jge": "jl", "jle": "jg", "jg": "jle", "jne": "je", "je": "jne",
-              "jb": "jae", "jae": "jb", "jbe": "ja", "ja": "jbe"}  # fmt: skip
+              "jb": "jae", "jae": "jb", "jbe": "ja", "ja": "jbe", "js": "jns", "jns": "js"}  # fmt: skip
 # How the first side stands to the second one where the jump is taken. Addresses of a program are the same
 # to signed and unsigned jumps.
 RELATION = {"jl": "<", "jb": "<", "jle": "<=", "jbe": "<=", "jg": ">", "ja": ">", "jge": ">=", "jae": ">=",
             "je": "=", "jne": "!="}  # fmt: skip
 # {jump: the (least, most) of what is compared, less the number it is compared with, if it is taken}
-_SIGNED: dict[str, Range] = {
-    "jl": (None, -1), "jle": (None, 0), "jg": (1, None), "jge": (0, None), "je": (0, 0),
+_SIGNED = {
+    "jl": Range(None, -1), "jle": Range(None, 0), "jg": Range(1, None), "jge": Range(0, None), "je": Range(0, 0),
 }  # fmt: skip
 _UNSIGNED = {"jb": "jl", "jbe": "jle", "ja": "jg", "jae": "jge"}
+_SIGNS = {"js": "jl", "jns": "jge"}  # only of what is compared with 0
 # The only instructions that may stand between a comparison and its jump. All others change the flags, use
 # them for something else, or are not known not to.
 _KEEPS_FLAGS = frozenset("""
@@ -57,13 +58,28 @@ def test_of(first: Value | None, second: Value | None) -> Test | None:
 
 def told(ranges: Ranges, test: Test | None, jump: str) -> dict[Terms, Range]:
     """What is known of the unknowns where a jump is taken."""
-    signed = _UNSIGNED.get(jump, jump)
-    if test is None or signed not in _SIGNED or test.kind == "result" and jump != "je":
+    if test is None:
         return dict(ranges)
-    least, most = _SIGNED[signed]
+    value, number = test.value, test.number
+    if jump == "jne":
+        return without(ranges, value, number, number)
+    if jump in _SIGNS and test.kind != "place" and not number:
+        jump = _SIGNS[jump]
+    elif test.kind == "result" and jump != "je":
+        return dict(ranges)
     if jump in _UNSIGNED and test.kind == "number":
-        if jump not in ("jb", "jbe") or test.number < 0:
-            return dict(ranges)
-        return narrowed(ranges, test.value, 0, test.number + most)
-    ends = (None if end is None else test.number + end for end in (least, most))
-    return narrowed(ranges, test.value, *ends)
+        return _told_unsigned(ranges, test, jump)
+    known = _SIGNED.get(_UNSIGNED.get(jump, jump))
+    if known is None:
+        return dict(ranges)
+    ends = (None if end is None else number + end for end in (known.least, known.most))
+    return narrowed(ranges, value, *ends)
+
+
+def _told_unsigned(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range]:
+    """The same where both sides are taken for numbers without a sign: those below 0 are then the greatest."""
+    is_below = jump in ("jb", "jbe")
+    first = test.number + (jump in ("jbe", "ja"))  # of the greater ones
+    if test.number >= 0:
+        return (narrowed if is_below else without)(ranges, test.value, 0, first - 1)
+    return (without if is_below else narrowed)(ranges, test.value, first, -1)

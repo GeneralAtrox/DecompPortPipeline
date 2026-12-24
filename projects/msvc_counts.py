@@ -13,7 +13,7 @@ from projects.msvc_flow import MEET
 from projects.msvc_jumps import Test
 from projects.msvc_loops import Loops
 from projects.msvc_state import Place, State
-from projects.msvc_values import Symbol, Terms, Value, folded, narrowed, shared, unknown
+from projects.msvc_values import Symbol, Terms, Value, folded, narrowed, shared, unknown, without
 
 COUNT = "count"
 _MOST_ROUNDS = 100
@@ -151,9 +151,11 @@ class Counts(Loops):
                 self.put(place, numbers) if isinstance(place, Value) else place: self.put(value, numbers)
                 for place, value in state.held.items()
             }
-            for key, (least, most) in state.ranges.items():
+            for key, own in state.ranges.items():
                 value = Value(0, key) if is_count(key) else self.put(Value(0, key), numbers)
-                known = narrowed(known, value, least, most)
+                known = narrowed(known, value, own.least, own.most)
+                for row in own.barred:
+                    known = without(known, value, *row)
             state.ranges = known
             if state.tested:
                 value = self.put(state.tested.value, numbers)
@@ -226,4 +228,7 @@ class Counts(Loops):
 
 def _numbers(state: State) -> dict[Symbol, int]:
     """The counts that are known exactly."""
-    return {key[0][0]: least for key, (least, most) in state.ranges.items() if is_count(key) and least == most}
+    return {
+        key[0][0]: own.least for key, own in state.ranges.items()
+        if is_count(key) and own.least is not None and own.least == own.most
+    }  # fmt: skip

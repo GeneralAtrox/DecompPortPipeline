@@ -248,7 +248,10 @@ class Reach:
         name, size = walk.site.target_name, self._sizes[walk.site.target_name]
         for each in self._flow.sources(value):
             symbols = {symbol for symbol, _ in each.terms}
-            if symbols & walk.pointers or each.base == name and count_of(walk.loop) in symbols:
+            weight = each.weight(name)
+            if symbols & walk.pointers or weight and count_of(walk.loop) in symbols:
+                return True
+            if weight and (each.base != name or weight != 1):  # what is left of one tells not where it was
                 return True
             if each.base == name and not symbols and each.const >= size:  # behind the last round
                 return True

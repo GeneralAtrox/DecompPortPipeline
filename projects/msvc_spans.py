@@ -16,7 +16,7 @@ from projects.msvc_counts import COUNT, Counts, is_count
 from projects.msvc_flow import MEET
 from projects.msvc_jumps import counted_from
 from projects.msvc_state import State
-from projects.msvc_values import Ranges, Symbol, Terms, Value, folded, parts_of
+from projects.msvc_values import START, Ranges, Symbol, Terms, Value, folded, parts_of
 
 LEAST, MOST = 0, 1
 _MOST_STEPS = 2000
@@ -97,8 +97,11 @@ class Spans(Counts):
         if any(symbol[0] == COUNT for symbol, _ in low.terms):
             raise _EndlessError
         meets = [one for one in low.terms if one[0][0] == MEET]
-        rest = Value(low.const, tuple(one for one in low.terms if one[0][0] not in (MEET, "start")))
-        is_address = any(symbol[0] == "start" for symbol, _ in low.terms)
+        rest = Value(low.const, tuple(one for one in low.terms if one[0][0] not in (MEET, START)))
+        starts = [one for one in low.terms if one[0][0] == START]
+        is_address = bool(starts)
+        if is_address and starts != [((START, 0, asked.name), -1)]:  # it is not counted from this variable alone
+            raise _EndlessError
         first = End(rest, is_told and bool(rest.terms), parts_of(ranges, rest, 1 - asked.end))
         if not meets:
             if is_address:  # of who knows what

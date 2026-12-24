@@ -12,7 +12,12 @@ from dataclasses import dataclass
 
 from core.schema import RelocSite
 
-_FUNCTION = re.compile(r"^\S+[ \t]+PROC NEAR[^\n]*\n(.*?)^\S+[ \t]+ENDP", re.MULTILINE | re.DOTALL)
+# The name of a function in an unnamed namespace holds the path of its file, which may have spaces. MSVC 6
+# writes it through `printf` here, so that `?%C:\` becomes `?:\`. Later compilers leave out the `NEAR`.
+_FUNCTION = re.compile(
+    r"^[^\s;][^\r\n]*?[ \t]PROC(?:[ \t]+NEAR)?[ \t]*(?:;[^\n]*)?\r?\n(.*?)^[^\s;][^\r\n]*?[ \t]ENDP\b",
+    re.MULTILINE | re.DOTALL,
+)
 _LINE = re.compile(r"^  ([0-9a-f]{5})\t((?:[0-9a-f]{2} ?)+)(?:\t+ ?(.*))?$")
 _MORE = re.compile(r"^\t((?:[0-9a-f]{2} ?)+)(?:\t+ ?(.*))?$")  # of an instruction that needs two lines
 _TOP, _FRAME = re.compile(r"\besp\b"), re.compile(r"\b(?:ebp|esp)\b")

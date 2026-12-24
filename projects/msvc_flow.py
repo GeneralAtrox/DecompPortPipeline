@@ -18,14 +18,16 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 from arch.base import DecoderPool
 from core.schema import RelocSite
 from projects.msvc_jumps import OTHERWISE, Test, keeps_flags, test_of, told
+from projects.msvc_names import CDECL, convention
 from projects.msvc_state import REGISTERS, WHOLE, Place, State, is_frame, is_stack, whole, writes
-from projects.msvc_values import Range, Symbol, Value, either, least_of, most_of, narrowed, unknown
+from projects.msvc_values import Symbol, Value, either, least_of, most_of, narrowed, unknown
 
 _DECODERS = DecoderPool(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 _LOST_IN_CALLS = ("eax", "ecx", "edx")
 # What throws, or is the C++ library's report of an index that is out of range, which does.
 _NEVER_RETURN = re.compile(r"__CxxThrowException@8|\?_Xran@.+@std@@[A-Z]+")
-_CDECL = ("@@YA", "@@SA")
+# What makes room on the stack for as many bytes as `eax` says. Those with a number align its end as well.
+_MAKES_ROOM = re.compile(r"_*(?:chkstk|alloca_probe)(_\w+)?")
 MEET = "meet"
 _MOST_VISITS = 60
 _OUTSIDE = -1  # the block ahead of the first
@@ -175,7 +177,7 @@ class Flow:
         ]
 
     @staticmethod
-    def _range(state: State, value: Value) -> Range:
+    def _range(state: State, value: Value) -> tuple[int | None, int | None]:
         least = least_of(state.ranges, value)
         return (least.const if least and not least.terms else None), most_of(state.ranges, value)
 
@@ -355,7 +357,7 @@ class Flow:
     def _call(self, one: capstone.CsInsn, state: State) -> None:
         """All but a `__cdecl` function takes its arguments off the stack. It may change them,
         all that is not on the stack, and what is on it if anybody was given an address there."""
-        name, top = self.callee(one), state.held["esp"]
+        name, top, size = self.callee(one), state.held["esp"], state.held["eax"]
         state.drop(stack=state.is_taken)
         if is_stack(top):
             state.drop_below(top.const + state.pushed)
@@ -363,6 +365,11 @@ class Flow:
             state.held[lost] = self._new(one, lost, state)
         after = self._all[self._at[one.address] + 1 :][:1]
         is_cleared = bool(after) and after[0].mnemonic == "add" and after[0].op_str.startswith("esp,")
-        if not (is_cleared or name and "@" not in name or any(kind in name for kind in _CDECL)):
-            state.held["esp"] = state.held["esp"].plus(Value(state.pushed))
+        room, how = _MAKES_ROOM.fullmatch(name), convention(name)
+        if room and not (room[1] or size.terms or size.base) and size.const > 0:
+            state.held["esp"] = top.plus(Value(-size.const))
+        elif room or name and how is None:  # nobody knows where the stack ends now
+            state.held["esp"] = self._new(one, "esp", state)
+        elif not is_cleared and how != CDECL:
+            state.held["esp"] = top.plus(Value(state.pushed))
         state.pushed, state.tested = 0, None
