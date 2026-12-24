@@ -17,8 +17,8 @@ from typing import NamedTuple
 
 from core.c_phases import _BLANK
 from core.head_tokens import (
-    _TYPE_OF, _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _behind_templates, _close, _cut, _is_instance_head,
-    _is_nameless, _is_unclear, _open, _outside, _read, _scope_sign,
+    _CLASS, _TAGS, _TYPE_OF, _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _behind_templates, _close, _cut,
+    _is_instance_head, _is_nameless, _is_unclear, _open, _outside, _read, _scope_sign,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -42,8 +42,6 @@ _KEYWORDS = _CONTROL | _SPECIFIERS | _WITH_GROUP | frozenset(
     "__except __finally __try final override".split()
 )  # fmt: skip
 _DECLARATOR = _SPECIFIERS | {"*", "&"}
-_CLASS = frozenset("class struct union".split())
-_TAGS = _CLASS | {"enum"}
 
 
 class Definition(NamedTuple):
@@ -321,7 +319,9 @@ def definitions(code: str) -> Iterator[Definition]:
     def around(is_friend: bool = False) -> Path:
         names: Path = ()
         for _, scope, _ in scopes:
-            if not (is_friend and scope.is_class):
+            if is_friend and scope.is_class:  # `struct N::V {` may stand in another namespace
+                names = names if len(scope.names) == 1 else (None,)
+            else:
                 names = (None,) if scope.is_block else (*names, *scope.names)
         return names
 

@@ -7,146 +7,26 @@ nothing of it. What may be meant there `Types.owners` tells.
 """
 from __future__ import annotations
 
-import threading
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Iterator
 
 from core.definition_scan import (
     _SPECIFIERS, _TAGS, _is_ahead_of_name, _is_alone, _is_name, _last_name, _scope_of, _to_member,
 )  # fmt: skip
 from core.head_tokens import Tokens, _close, _cut, _outside, _read_clear
-from core.symbol_scopes import Path
 from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
-from core.written_scopes import BASIC, CV, SKIPPED, Declarations, Declared, Place, basic, number, split
+from core.written_names import Lookup, Names, size
+from core.written_scopes import BASIC, CV, SKIPPED, basic, number, split
 
 # A name ahead of a `::`, the arguments of its template, and whether it is known to be this one.
 Owner = tuple[str | None, tuple | None, bool]
-Names = tuple[tuple[str | None, tuple | None], ...]
 # That of a function up to its name, what it takes, or None if this is in doubt, and what is behind.
 Head = tuple[Tokens, Tokens | None, Tokens]
 _ANY: tuple[Owner, ...] = ((None, None, False),)  # any scopes
-_MOST = 64  # of the scopes that one name may stand for, and of the names that lead to one
+_LARGEST = 256  # of the parts of the arguments of a template: a type may double in each of many steps
 
 
-class Types(Declarations):
-    """The types that a text declares, and reads. A name is looked up from `scope`, where it stands,
-    outwards. Of what stands at no known `place`, such as the head of a function, it is not known
-    what was declared ahead of it, so there each scope around may be meant."""
-
-    def __init__(self, codes: Iterable[str]) -> None:
-        """`codes` are the readings of the text, without comments, its literals empty."""
-        super().__init__(codes)
-        self.known: dict[Declared, Type] = {}
-        self.lock, self.depth = threading.RLock(), 0
-        self.scope: Names | None = ()  # None if it can't be told
-        self.place: Place | None = None
-
-    @contextmanager
-    def _at(self, scope: Names | None, place: Place | None = None) -> Iterator[None]:
-        with self.lock:
-            before = self.scope, self.place
-            self.scope, self.place = scope, place
-            try:
-                yield
-            finally:
-                self.scope, self.place = before
-
-    # --- names --------------------------------------------------------------------------------
-
-    def _told(self, name: str, one: Declared) -> Type:
-        """What a declaration says of a name. One that leads to itself, or too far, tells nothing."""
-        if one.kind == "open":
-            return "?", ((name, None),)
-        if one.kind != "other":
-            return "C", (*((scope, None) for scope in one.scope), (name, None))
-        if one not in self.known:
-            self.known[one] = "?", ((name, None),)
-            self.depth += 1
-            if self.depth <= _MOST:
-                with self._at(tuple((scope, None) for scope in one.scope), one.place):
-                    self.known[one] = self.declared(self._base(list(one.base))[0], list(one.tail))
-            self.depth -= 1
-        return self.known[one]
-
-    def _is_before(self, place: Place) -> bool:
-        return self.place is None or place[0] == self.place[0] and place < self.place
-
-    def _members(self, owner: Names, name: str, seen: frozenset[Path] = frozenset()) -> tuple[set[Type], bool]:
-        """What a name is in a scope, and whether that says it itself, or a class that it is made
-        from, and no `using namespace` in it."""
-        path, found = tuple(one for one, _ in owner), set()
-        for one in self.named.get(name, ()):
-            if one.scope == path and self._is_before(one.place):
-                is_own = one.kind in ("class", "space")
-                found.add(("C", (*owner, (name, None))) if is_own else self._told(name, one))
-        if found or path in seen:
-            return found, bool(found)
-        seen |= {path}
-        for scope, place, base in self.bases.get(path, ()):
-            with self._at(tuple((one, None) for one in scope), place):
-                told = self._base(list(base))[0]
-            is_known = told is not None and told[0] == "C"
-            found |= self._members(told[1], name, seen)[0] if is_known else {("?", ((name, None),))}
-        if found:
-            return found, True
-        for place, space in self.opened.get(path, ()):
-            if not self._is_before(place):
-                continue
-            told = {("C", (*owner, ("", None)))}
-            if space != ("",):
-                with self._at(owner, place):
-                    told = self._named(*self._names(list(space), 0)[:2])
-            for one in told:
-                found |= self._members(one[1], name, seen)[0] if one[0] == "C" else {("?", ((name, None),))}
-        return found, False
-
-    def _lookup(self, name: str) -> set[Type]:
-        """What a name without its scopes may be."""
-        found: set[Type] = set()
-        for end in range(len(self.scope), -1, -1) if self.scope is not None else ():
-            here, is_own = self._members(self.scope[:end], name)
-            found |= here
-            if is_own and self.place is not None:
-                break
-        return found
-
-    def _named(self, names: Names, is_global: bool = False, is_tagged: bool = False) -> set[Type]:
-        """What a name with its scopes may be. Ahead of a `::` it can only be a class or a namespace."""
-        found: set[Type] = set()
-        for index, (name, arguments) in enumerate(names):
-            if index:
-                owners = {one[2] if one is not None and one[0] == "Q" else one for one in found}
-                found = set()
-                for one in owners:
-                    if one is None or one[0] == "?":
-                        found.add(("?", names))
-                    elif one[0] == "C":
-                        found |= self._members(one[1], name)[0]
-            else:
-                found = self._members((), name)[0] if is_global else self._lookup(name)
-                if is_tagged and len(names) == 1:  # `struct V` is no typedef, and may declare it
-                    found = {one for one in found if one is not None and one[0] == "C" and one[1][-1][0] == name}
-                    found = found or {("C", (*self._space(), (name, None)))}
-            if arguments is not None:
-                found = {
-                    ("C", (*one[1][:-1], (name, arguments)))
-                    if one is not None and one[0] == "C" and one[1][-1] == (name, None) else ("?", names)
-                    for one in found
-                }  # fmt: skip
-        found = {("?", names) if one is None else one for one in found}
-        return found if 0 < len(found) <= _MOST else {("?", names)}
-
-    def _space(self) -> Names:
-        """The namespace around."""
-        scope = self.scope or ()
-        while tuple(one for one, _ in scope) not in self.spaces:
-            scope = scope[:-1]
-        return scope
-
-    def is_class(self, name: str | None) -> bool:
-        """Whether a name ahead of a `::` is that of a class, and of no namespace."""
-        kinds = {one.kind for one in self.named.get(name, ())}
-        return "class" in kinds and "space" not in kinds
+class Types(Lookup):
+    """The types that a text declares, and reads."""
 
     def owners(self, around: Names, names: Names, is_global: bool) -> frozenset[tuple[Owner, ...]]:
         """What stands around a function whose head says `names` ahead of its own, in the scopes
@@ -184,8 +64,13 @@ class Types(Declarations):
                 if len(names) > 1:  # `struct N::V {`
                     told = self._named(names, is_global)
                     one = told.pop() if len(told) == 1 else ("?", ())
-                    names = one[1] if one[0] == "C" else ((None, None),)
-                    found = [(*name, False) for name in names[:-1]]
+                    if one is None or one[0] != "C":  # nor is it known which namespace that is in
+                        found = [(None, None, False)]
+                        continue
+                    names, path = one[1], tuple(name for name, _ in one[1])
+                    found = [
+                        (*name, path[:end] not in self.spaces) for end, name in enumerate(names[:-1], 1)
+                    ]  # fmt: skip
             found.append((*names[-1], True))
         return tuple(found)
 
@@ -206,7 +91,7 @@ class Types(Declarations):
                 names, is_global, at = self._names(tokens, at)
                 if names:
                     found = self._named(names, is_global, is_tagged)
-                    base = found.pop() if len(found) == 1 else ("?", names)
+                    base = self._instance(found.pop()) if len(found) == 1 else ("?", names)
                 continue
             elif token not in SKIPPED and token != "::":
                 break
@@ -234,11 +119,12 @@ class Types(Declarations):
         return tuple(found), is_global, at
 
     def arguments(self, tokens: Tokens) -> tuple[Type, ...]:
-        """Those of a template."""
-        return tuple(
+        """Those of a template. If they are too large, each may be any."""
+        found = tuple(
             self.type(one) if (value := number(one)) is None else ("N", value)
             for one in split(tokens) if one
         )  # fmt: skip
+        return found if size(found) <= _LARGEST else (None,) * len(found)
 
     def type(self, tokens: Tokens) -> Type:
         base, at = self._base(tokens)

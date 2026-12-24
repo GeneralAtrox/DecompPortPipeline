@@ -32,7 +32,9 @@ _NO_MARKS = bytes.maketrans(b"\x01\x02", b"  ")
 
 def is_same(written: Path, symbol: Path) -> bool:
     """Whether the name in a text is that of a symbol. None fits any one name, and any number of
-    scopes at the start."""
+    scopes at the start. An empty one, of a head that is unclear, fits none."""
+    if not written or not symbol:
+        return False
     if written[0] is None:
         written = written[1:]
         symbol = symbol[-len(written) :]
@@ -63,11 +65,13 @@ def _is_open(one: Type) -> bool:
 
 
 def _open_types(written: Type, meant: Type) -> int | None:
-    """How much is left open of whether two types are the same; None if they are not."""
+    """How much is left open of whether two types are the same; None if they are not. Two that a text
+    leaves open are never known to be the same, though it calls them so: a `Num` may be another
+    elsewhere, and the `T` of a template is what each instance has."""
     if written is None or meant is None:
         return 1
     if _is_open(written) or _is_open(meant):
-        return int(written != meant)
+        return 1
     if isinstance(written, str) or isinstance(meant, str) or written[0] != meant[0]:
         return 0 if written == meant else None
     if written == MEMBER:  # of which class, and which type it has, is not read
@@ -97,10 +101,11 @@ def _open_lists(written: tuple[Type, ...] | None, meant: tuple[Type, ...] | None
 
 def _open_names(written: tuple, meant: tuple) -> int | None:
     """Of two classes. The scopes may be left out, or go by another name; a default argument of a
-    template is only in the symbol."""
+    template is only in the symbol. None is a scope that can't be told."""
     if written[-1][0] != meant[-1][0]:
         return None
-    is_other = [one[0] for one in written] != [one[0] for one in meant]
+    names = [one[0] for one in written]
+    is_other = None in names or names != [one[0] for one in meant]
     return _sum([int(is_other), *(_open_arguments(a[1], b[1]) for a, b in zip(written[::-1], meant[::-1]))])
 
 
@@ -189,13 +194,21 @@ class Target:
                 if not (_IN_CLASS.search(body.scopes) or self._is_said(body, _is_hidden))
             ]  # fmt: skip
         fits = [body for body in fits if not counts[body]] or fits
-        return fits[0] if len(fits) == 1 else None
+        return fits[0] if len(fits) == 1 and not _is_unread(fits[0]) else None
 
     def _is_named(self, body: Body) -> bool:
+        """Whether a function has the name, or has one that can't be read and may be it."""
         found = [one for one in _defined(body) if not (one.is_variable or one.is_template)]
-        return has_name(found, self.names, True)
+        return has_name(found, self.names, True) or _is_unread(body) and self._is_in(body)
+
+    def _is_in(self, body: Body) -> bool:
+        """Whether the last name, or a word for it, is somewhere in the text."""
+        words = [name.strip("~") for name in self._last_names()]
+        return not words or "operator" in body.text or any(word in body.text for word in words)
 
     def _open(self, body: Body) -> int | None:
+        if _is_unread(body):
+            return 1
         written = self._signature(body)
         if written is None:  # that of another name, if the symbol's can be read
             return None if any(self._last_names()) else 1
@@ -242,21 +255,20 @@ class Target:
         says stands for all, wherever it is."""
         if says(body):
             return True
-        written, words = self._signature(body), [name.strip("~") for name in self._last_names()]
+        written = self._signature(body)
         return written is not None and any(
             says(one) and (other := self._signature(one)) is not None
             and (other.is_typed or self._is_named(one))
             and open_signature(other, written) == 0 and _is_beside(written, other)
-            for one in self.text.declarations
-            if "operator" in one.text or any(word in one.text for word in words)
+            for one in self.text.declarations if self._is_in(one)
         )  # fmt: skip
 
 
 def _is_beside(written: Signature, declared: Signature) -> bool:
-    """Whether a function surely stands in the scope of a declaration. That says all of its scopes, so
-    the function has none that it lacks, and none is not one of them: `N::f` is not the global `f`."""
+    """Whether a function surely stands in the scope of a declaration. If any name ahead of either is
+    not known, or may be left out, it may be another: `AliasA::f` is not known to be `Unrelated::f`."""
     return all(
-        len(a) >= len(b) and bool(a) == bool(b) and _open_owners(a, b) is not None
+        all(one[2] for one in (*a, *b)) and _open_owners(a, b) == 0
         for a, b in product(written.owners, declared.owners)
     )
 
@@ -270,6 +282,11 @@ def _defined(body: Body) -> tuple[Definition, ...]:
     """What `definition_scan` finds in the function alone, or in a declaration of it."""
     scopes = f"{blanked(body.scopes)} {{ " if body.scopes else ""
     return tuple(definitions(f"{scopes}{_head(body)}{{}}{'}' * scopes.count('{')}"))
+
+
+def _is_unread(body: Body) -> bool:
+    """Whether the name in its head can't be told, as that of `X<1<2>::f`."""
+    return any(one.is_unclear for one in _defined(body))
 
 
 def _is_in_c(body: Body) -> bool:

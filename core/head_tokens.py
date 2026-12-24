@@ -14,12 +14,14 @@ _OPERATOR = re.compile(
     r"\boperator\b\s*(\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|->\*?|<<=|>>=|<<|>>|&&|\|\|"
     r"|\+\+|--|[-+*/%^&|=!<>]=|[-+*/%^&|~!=<>,]|[^()]*)"
 )
-_TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|>>|[<>=!]=|\S")
+_TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|>>|<<|[<>=!]=|\S")
 _LABEL = re.compile(r"\s*(?!case\b|default\b)\w+\s*:(?!:)")  # `public:` too
 _TYPE_OF = frozenset("decltype typeof __typeof __typeof__".split())  # these give a type
 _WITH_GROUP = frozenset(
     "__declspec _declspec __attribute__ __attribute throw noexcept alignas __pragma".split()
 ) | _TYPE_OF
+_CLASS = frozenset("class struct union".split())
+_TAGS = _CLASS | {"enum"}
 _BEHIND = frozenset("const volatile throw noexcept".split())  # what stands behind the parameters
 Tokens = list[str]
 
@@ -85,15 +87,20 @@ def _is_unclear(tokens: Tokens) -> bool:
     return False
 
 
+def _signs(text: str, has_shifts: bool) -> Tokens:
+    tokens = _TOKEN.findall(text)
+    if has_shifts:
+        return tokens
+    return [sign for one in tokens for sign in ([">", ">"] if one == ">>" else [one])]
+
+
 def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
     """The tokens of a head, and whether it is a template's. `>>` closes two templates, or it is a
     shift, as every `>>` was before C++11."""
     while label := _LABEL.match(head):
         head = head[label.end() :]
     text = _OPERATOR.sub(lambda m: f" {_operator(m[1])} ", _MARKS.sub(" ", head))
-    tokens, is_template = _TOKEN.findall(text), False
-    if not has_shifts:
-        tokens = [sign for one in tokens for sign in ([">", ">"] if one == ">>" else [one])]
+    tokens, is_template = _signs(text, has_shifts), False
     while tokens and tokens[0] in ("template", "export"):
         end = _close(tokens, 1) if tokens[1:2] == ["<"] else 0
         if end is None:
@@ -105,10 +112,20 @@ def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
 
 def _read_clear(head: str) -> tuple[Tokens, bool]:
     """`_read` with a `>>` as a shift if some `<` or `>` has no partner else: `X<8 >> 1>::f`."""
-    found = _read(head)
-    if _is_unclear(found[0]) and not _is_unclear((shifted := _read(head, True))[0]):
-        return shifted
-    return found
+    return _read(head, _has_shifts(head))
+
+
+def _has_shifts(head: str) -> bool:
+    return _is_unclear(_read(head)[0]) and not _is_unclear(_read(head, True)[0])
+
+
+def _template_lists(head: str) -> Iterator[Tokens]:
+    """What stands between the `<` and `>` behind each `template` in a head, or all that is behind
+    the `<` if it never closes. One in another, of a parameter that is a template, comes too."""
+    tokens = _signs(_MARKS.sub(" ", head), _has_shifts(head))
+    for at, token in enumerate(tokens):
+        if token == "template" and tokens[at + 1 : at + 2] == ["<"]:
+            yield tokens[at + 2 : _close(tokens, at + 1)]
 
 
 def _ungrouped(tokens: Tokens) -> Tokens:
@@ -138,13 +155,21 @@ def _is_nameless(head: str, is_scope: bool) -> bool:
     """Whether a head in which no name was found may still be that of a function, whose name another
     compiler knows as a word of its language: `int final(int x)`, and `int typeof(int x)`, which is
     not the type that `typeof(x) y` has, as nothing is behind it. `is_scope` says that it reads as
-    that of a class or a namespace, as `struct S alignas(int x)` does."""
+    that of a class or a namespace, as `struct S alignas(int x)` does. What is right behind a `struct`
+    or another such group is no name of a function: `struct __declspec(align(16)) {` has none."""
     if not is_scope and "(" in _cut(_read(head)[0], ":"):
         return True
     tokens = _cut(_TOKEN.findall(_MARKS.sub(" ", head)), ":")
+    of_tag = 0  # where the groups behind a `struct` end
     for at in _outside(tokens) if is_scope else range(len(tokens)):
+        if tokens[at] in _TAGS:
+            of_tag = at + 1
         if tokens[at] in _WITH_GROUP and tokens[at + 1 : at + 2] == ["("]:
-            behind = "".join(tokens[(_close(tokens, at + 1) or len(tokens)) + 1 :][:1])
+            end = (_close(tokens, at + 1) or len(tokens)) + 1
+            if of_tag == at:
+                of_tag = end
+                continue
+            behind = "".join(tokens[end:][:1])
             if not re.match(r"\w|[*&:(]", behind) or behind in _BEHIND:
                 return True
     return False

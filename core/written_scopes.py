@@ -10,8 +10,8 @@ from collections import defaultdict
 from collections.abc import Iterable
 from typing import NamedTuple
 
-from core.definition_scan import _SPECIFIERS, _TAGS, _is_name, _is_type, _last_name, _scope_of
-from core.head_tokens import _TOKEN, Tokens, _close, _cut, _outside, _read_clear
+from core.definition_scan import _SPECIFIERS, _TAGS, _is_name, _is_type, _last_name, _scope_of, _to_member
+from core.head_tokens import Tokens, _close, _cut, _outside, _read_clear, _template_lists
 from core.symbol_scopes import Path
 
 BASIC = frozenset(
@@ -28,19 +28,23 @@ _BRACE = re.compile(r"[{}]")
 _OPENS = re.compile(r'\b(?:namespace|class|struct|union|enum)\b|\bextern\s*"')
 _SAYS = re.compile(r"\b(?:using|namespace|class|struct|union|enum)\b")
 _NUMBER = re.compile(r"(0[xX][\da-fA-F]+|0[0-7]*|[1-9][0-9]*)[uUlL]*", re.ASCII)
+_MOST_INT = 0x7FFFFFFF
 _ACCESS = frozenset("public private protected virtual".split())
 Place = tuple[int, int]  # the number of the reading, and where in that
 
 
 class Declared(NamedTuple):
     """`kind` is "class", for an enumeration too, "space", "open" for a parameter of a template, or
-    "other" for another name: then `base` is the type ahead of the declarator `tail`."""
+    "other" for another name: then `base` is the type ahead of the declarator `tail`. A class that
+    another is made from is one of these without a name. `index` is which argument of a template a
+    parameter stands for, if that can be told."""
 
     kind: str
     scope: Path
     place: Place
     base: tuple[str, ...] = ()
     tail: tuple[str, ...] = ()
+    index: int | None = None
 
 
 def split(tokens: Tokens) -> list[Tokens]:
@@ -63,15 +67,22 @@ def basic(words: list[str]) -> str:
 
 
 def number(tokens: Tokens) -> int | None:
-    """The value of a whole number, or of one that is shifted; None for all else."""
-    if len(tokens) == 3 and tokens[1] == ">>":
-        value, places = number(tokens[:1]), number(tokens[2:])
-        return None if value is None or places is None else value >> places
+    """The value of a whole number, or of one that is shifted; None for all else, and for what is no
+    `int` any more, or was none."""
+    while tokens[:1] == ["("] and _close(tokens, 0) == len(tokens) - 1:
+        tokens = tokens[1:-1]
+    if shifts := [at for at in _outside(tokens) if tokens[at] in ("<<", ">>")]:
+        value, places = number(tokens[: shifts[-1]]), number(tokens[shifts[-1] + 1 :])
+        if value is None or places is None or not (0 <= value <= _MOST_INT and 0 <= places < 32):
+            return None
+        value = value << places if tokens[shifts[-1]] == "<<" else value >> places
+        return value if value <= _MOST_INT else None
     sign = -1 if tokens[:1] == ["-"] else 1
     found = _NUMBER.fullmatch("".join(tokens[sign < 0 :]))
     if not found:
         return None
-    return sign * int(found[1], 16 if "x" in found[1].lower() else 8 if found[1][0] == "0" else 10)
+    value = int(found[1], 16 if "x" in found[1].lower() else 8 if found[1][0] == "0" else 10)
+    return sign * value if value <= _MOST_INT else None
 
 
 def name_end(tokens: Tokens, at: int) -> int:
@@ -104,12 +115,15 @@ def base_end(tokens: Tokens) -> int:
 
 class Declarations:
     """All that the readings of a text declare. `bases` are those of each class, and `opened` what
-    `using namespace` says in each scope, with the place."""
+    `using namespace` says in each scope, with the place. `templates` are the classes that take
+    arguments, and `varied` the names of those that are something else for some of them."""
 
     def __init__(self, codes: Iterable[str]) -> None:
         self.named: defaultdict[str, dict[Declared, None]] = defaultdict(dict)
         self.spaces: set[Path] = {()}
-        self.bases: defaultdict[Path, list[tuple[Path, Place, tuple[str, ...]]]] = defaultdict(list)
+        self.bases: defaultdict[Path, list[Declared]] = defaultdict(list)
+        self.templates: set[Path] = set()
+        self.varied: set[str | None] = set()
         self.opened: defaultdict[Path, list[tuple[Place, tuple[str, ...]]]] = defaultdict(list)
         self.late: set[str] = set()
         for index, code in enumerate(sorted(codes)):
@@ -161,6 +175,8 @@ class Declarations:
                 self.spaces.add(scope)
             return scope
         names = (own,) if found.names == (None,) else found.names
+        if "<" in ahead:  # `struct X<int> {`
+            self.varied.add(names[-1])
         if len(names) > 1:  # `struct N::V {`: that of an outer scope, if it is no other name
             fits = (scope[:end] for end in range(len(scope), -1, -1))
             scope = next((one for one in fits if self._is_class((*one, *names))), (*scope, None))
@@ -170,9 +186,11 @@ class Declarations:
         inside = (*scope, *names)
         for one in split(tokens[len(ahead) + 1 :]):
             if base := tuple(token for token in one if token not in _ACCESS):
-                self.bases[inside].append((scope, place, base))
-        for name in _parameters(head):
-            self._add(name, Declared("open", inside, (place[0], -1)))
+                self.bases[inside].append(Declared("other", inside, place, base))
+        if is_template:
+            self.templates.add(inside)
+        for name, index in _parameters(head):
+            self._add(name, Declared("open", inside, (place[0], -1), index=index))
         return inside
 
     def _is_class(self, path: Path) -> bool:
@@ -192,6 +210,8 @@ class Declarations:
         elif tokens and tokens[0] in _TAGS and (found := _last_name(_cut(tokens, ":"))):
             if len(found[0]) == 1 and all(one in _TAGS for one in tokens[: found[1]]):
                 self._add(found[0][0], Declared("class", scope, place))
+                if is_template:
+                    self.templates.add((*scope, *found[0]))
 
     def _typedef(self, code: str, start: int, scope: Path, index: int) -> str | None:
         """What the `typedef` that ends at a place declares, and the name that it gives a class
@@ -216,18 +236,33 @@ class Declarations:
                 if own:
                     self._add(own, Declared("class", scope, (index, start)))
         for one in split(tokens):
-            names = (a for a, b in zip(one, [*one[1:], ""]) if _is_name(a) and b != "::")
-            if (name := next(names, None)) and one != [own]:
+            if (name := _own_name(one)) and one != [own]:
                 self._add(name, Declared("other", scope, place, tuple(base), tuple(one)))
         return own
 
 
-def _parameters(head: str) -> set[str]:
-    """The names between the `<` and `>` behind a `template`, and maybe some more."""
-    tokens, found = _TOKEN.findall(head), set()
-    for at, token in enumerate(tokens):
-        if token == "template" and tokens[at + 1 : at + 2] == ["<"]:
-            found.update(filter(_is_name, tokens[at + 2 : _close(tokens, at + 1)]))
+def _own_name(tokens: Tokens) -> str | None:
+    """The name that a declarator gives, which `Box<char>` is not in `(Box<char>::*PM)(int)`."""
+    at = 0
+    while at < len(tokens):
+        if (member := _to_member(tokens, at)) is not None:
+            at = member
+        elif _is_name(tokens[at]) and tokens[at + 1 : at + 2] != ["::"]:
+            return tokens[at]
+        at += 1
+    return None
+
+
+def _parameters(head: str) -> set[tuple[str, int | None]]:
+    """The parameters that a head names behind a `template`, each with the number of its argument. Of
+    two such lists, or of a number that is no `int`, it is not told which value a name has. What
+    stands behind a `=` is no parameter."""
+    lists, found = list(_template_lists(head)), set()
+    for index, one in ((at, _cut(one, "=")) for tokens in lists for at, one in enumerate(split(tokens))):
+        names = [token for token in one if _is_name(token)]
+        is_told = len(lists) == 1 and one[:1] in (["class"], ["typename"], ["int"]) and len(one) == 2
+        # `int (*F)(X x)`: which of the names it is, is not told.
+        found |= {(name, index if is_told else None) for name in (names if "(" in one else names[-1:])}
     return found
 
 

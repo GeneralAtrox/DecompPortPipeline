@@ -42,6 +42,26 @@ _BOX = "template<int N> struct Box { int n; int f(int a); };\n"
 _BOX_8 = ("?f@?$Box@$07@@QAEHH@Z", "f__6Box<8>Fi")
 
 
+_ID = "template<class T> struct Id { typedef T P; };\ntemplate<class U> struct Id2 { typedef U Q; };\n"
+_V_BOTH = _CLASS.format("inline int f(float x); int f(int a);")
+_V_FLOAT_2, _V_INT_2 = _V_FLOAT.replace("float x", "Id2<float>::Q x"), _V_INT.replace("int a", "Id2<int>::Q a")
+_TWO_BASES = (
+    "struct Real {{ typedef {} P; }};\nstruct Other {{ typedef {} P; }};\ntypedef Other T;\n"
+    f"template<class T> struct X : T {{{{}}}};\n{_ID.replace('{', '{{').replace('}', '}}')}"
+)
+_FRIEND = (
+    "struct {}::Inner {{ int n; friend int f(int a) {{ return f(1.5f) + q(a)$; }} }};\n"
+    "typedef int (*Pf)(int);\nPf g() {{ return &{}f; }}\n"
+)
+_F_FLOAT_2 = _F_FLOAT.replace("float x", "Id2<float>::Q x")
+_BOXED = Unit(
+    "int f(Box<char>* x) { return x->n$; }\n",
+    "int f(Box<int>* a) { Box<char> b; b.n = 1; return f(&b) + q(a->n)$; }\n",
+    ("?f@@YAHPAU?$Box@H@@@Z", "f__FP6Box<i>"),
+    "template<class T> struct Box { T n; int m(int); };\n$int f(Box<char>* x);\nint f(Box<int>* a);\n",
+)
+
+
 def _of_type(parameter: str, value: str, *symbols: str) -> Unit:
     own = f"int f({parameter}) {{ return f(1.5f) + q({value})$; }}\n"
     return Unit(_F_FLOAT, own, symbols, f"{_X}int f(float x);\n")
@@ -244,6 +264,71 @@ UNITS = {
         "__typeof__(f(0)) V::f(float x) { return (int)x$; }\n",
         "__typeof__(f(0)) V::f(int a) { return f(1.5f) + q(a)$; }\n", ("", _MEMBER[1]),
         "int f(int a);\n" + _CLASS.format("int f(float x); int f(int a);"),
+    ),
+    # What the text leaves open is never known to be the same, and what an instance has is told.
+    "a member of two instances for numbers that are shifted to the left": Unit(
+        "int Box<1 << 2>::f(int a) { return a$; }\n",
+        "int Box<1 << 3>::f(int a) { Box<4> o; return o.f(a) + q(a)$; }\n", _BOX_8,
+        _BOX + "template<> struct Box<4> { int n; inline int f(int a); };\n",
+    ),
+    "a member of an instance whose `<` can't be paired": Unit(
+        "int OtherBox<1<2>::f(int a) { return a$; }\n",
+        "int Box<8>::f(int a) { OtherBox<1> o; return o.f(a) + q(a)$; }\n", _BOX_8,
+        f"{_BOX.replace('Box', 'OtherBox')}{_BOX}",
+    ),
+    "one beside a member of what an instance calls its class, and another class's is `inline`": Unit(
+        "int Real::f(Id<float>::P x) { return (int)x$; }\n",
+        "int Alias::f(int a) { return f(1.5f) + q(a)$; }\n", ("?f@Real@@QAEHH@Z", "f__4RealFi"),
+        f"{_ID}struct Unrelated {{ int f(int a); }};\ninline int Unrelated::f(int a) {{ return a; }}\n"
+        "struct Real { int n; inline int f(float x); int f(int a); };\ntypedef Id<Real>::P Alias;\n",
+    ),
+    "a member beside a target of a type for which another instance has an `inline` one": Unit(
+        _V_FLOAT_2, _V_INT.replace("int a", "Id<int>::P a"), _MEMBER,
+        _ID + _CLASS.format("inline int f(Id<short>::P s); inline int f(float x); int f(int a);"),
+    ),
+    "one of a namespace beside a target of a type whose name was another ahead of it": Unit(
+        "int M::f(Id2<float>::Q x) { return (int)x$; }\n",
+        "namespace M { int f(Num a) { return f(1.5f) + q(a)$; } }\n", ("?f@M@@YAHH@Z", "f__1MFi"),
+        f"{_ID}typedef short Num;\nnamespace M {{ inline int f(Num s); inline int f(float x);"
+        " typedef int Num; int f(Num a); }\n",
+    ),
+    "a member of a type from the base that a parameter stands for": Unit(
+        _V_FLOAT.replace("float x", "X<Real>::P x"), _V_INT_2, _MEMBER,
+        _TWO_BASES.format("float", "int") + _V_BOTH,
+    ),
+    "a member beside a target of a type from the base that a parameter stands for": Unit(
+        _V_FLOAT_2, _V_INT.replace("int a", "X<Real>::P a"), _MEMBER,
+        _TWO_BASES.format("int", "float") + _V_BOTH,
+    ),
+    "a member of a type that another instance of its template says itself": Unit(
+        _V_FLOAT.replace("float x", "X<float>::P x"), _V_INT_2, _MEMBER,
+        f"{_ID}template<class T> struct X : Id<T> {{}};\ntemplate<> struct X<char> {{ typedef int P; }};\n"
+        + _V_BOTH,
+    ),
+    "one of an instance by its own short name": Unit(
+        "int f(X<char>::Self* x) { return x->n$; }\n",
+        "int f(X<int>::Self* a) { X<char> x; x.n = 1; return f(&x) + q(a->n)$; }\n",
+        ("?f@@YAHPAU?$X@H@@@Z", "f__FP4X<i>"),
+        "template<class T> struct X { T n; typedef X Self; };\ninline int f(X<char>::Self* x);\n"
+        "int f(X<int>* a);\n",
+    ),
+    "one beside a friend in a class of a class": Unit(
+        _F_FLOAT_2, _FRIEND.format("Outer", ""),
+        lean=f"{_ID}inline int f(float x);\nint f(int a);\nstruct Outer {{ struct Inner; }};\n",
+    ),
+    "one of a namespace beside a friend in a class of it": Unit(
+        _F_FLOAT_2.replace(" f(", " N::f("), _FRIEND.format("N", "N::"), ("?f@N@@YAHH@Z", "f__1NFi"),
+        f"{_ID}namespace N {{ inline int f(float x); int f(int a); struct Inner; }}\n",
+    ),
+    "one of an instance beside a typedef for a pointer to its member": _BOXED._replace(
+        lean=_BOXED.lean.replace("$", "typedef int Box<char>::*PM;\n")
+    ),
+    "one of an instance beside a typedef for a pointer to its function": _BOXED._replace(
+        lean=_BOXED.lean.replace("$", "typedef int (Box<char>::*PMF)(int);\n")
+    ),
+    "a member of a type that is also what a template takes if nothing is said": Unit(
+        _V_FLOAT.replace("float x", "X<int>::M x"), _V_INT_2, _MEMBER,
+        f"typedef float Real;\n{_ID}template<class T = Real> struct X {{ typedef Real M; }};\n{_V_BOTH}",
     ),
     # These two were never wrong. A name that is only looked up in the scopes around would make them so.
     "one of a namespace beside that of another name for the outer, from ahead of it": Unit(

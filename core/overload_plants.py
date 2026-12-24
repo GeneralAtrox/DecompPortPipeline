@@ -12,8 +12,9 @@ from collections.abc import Callable
 from itertools import product
 from pathlib import Path
 
+from core.definition_scan import definitions
 from core.overload_cases import KNOWN, UNITS
-from core.overload_picks import PICKS, READ, TAGGED, TYPES
+from core.overload_picks import NAMELESS, PICKS, READ, TAGGED, TYPES
 from core.overloads import Target
 from core.symbol_scopes import symbol_names
 from core.symbol_types import symbol_signature
@@ -76,6 +77,9 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
         for own, wanted in PICKS for symbol, number in wanted.items()
     }  # fmt: skip
     controls |= {f"what `{text}` tags": _tagged(text) == wanted for text, wanted in TAGGED.items()}
+    for head, wanted in NAMELESS.items():
+        is_unclear = any(one.is_unclear for one in definitions(f"{head} {{ int n; }} g;"))
+        (faults if wanted else controls)[f"`{head}` is that of a function without a name"] = not is_unclear
     return faults, controls
 
 

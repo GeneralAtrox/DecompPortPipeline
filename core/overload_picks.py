@@ -58,9 +58,11 @@ PICKS: tuple[tuple[str, dict[str, int]], ...] = (
     }),
     ('extern "C" int f(int a); int f(int a) {1;} int f(float a) {2;}', {"_f": 1, "?f@@YAHM@Z": 2}),
     ("int f(Lost a) {1;} int f(int a) {2;}", {"?f@@YAHH@Z": 2, "?f@@YAHM@Z": 1}),
-    # Neither type is declared, so it can't be told. A public function is no `inline` one.
+    # Neither type is declared, so it can't be told. A public function is no `inline` one, but which
+    # one another declaration means is not known either.
     ("int f(Lost a) {1;} int f(Gone a) {2;}", {"?f@@YAHH@Z": 0}),
-    ("constexpr int f(Lost a); int f(Lost a) {1;} int f(Gone a) {2;}", {"?f@@YAHH@Z": 2}),
+    ("constexpr int f(Lost a) {1;} int f(Gone a) {2;}", {"?f@@YAHH@Z": 2}),
+    ("constexpr int f(Lost a); int f(Lost a) {1;} int f(Gone a) {2;}", {"?f@@YAHH@Z": 0}),
     ("int f(const int (&a)[4]) {1;} int f(const int a[][3]) {2;} int f(int (&a)[4]) {3;}"
      " int f(int a[][3]) {4;} int f(int a, const int (*b)[4], const int (*c)[4]) {5;}", {
         "?f@@YAHAAY03$$CBH@Z": 1, "?f@@YAHQAY02$$CBH@Z": 2, "?f@@YAHAAY03H@Z": 3, "?f@@YAHQAY02H@Z": 4,
@@ -134,12 +136,47 @@ PICKS: tuple[tuple[str, dict[str, int]], ...] = (
     # A `static` keeps only a function from the other files that is of no class, and one alone.
     ("struct V { static int f(Lost a); }; int V::f(Lost a) {1;} int V::f(Gone a) {2;}", {"?f@V@@SAHH@Z": 0}),
     ("static int S::m(Lost a) {1;} int S::m(Gone a) {2;}", {"?m@S@@QAEHH@Z": 0}),
-    ("static int f(Lost a); int f(Lost a) {1;} int f(Gone a) {2;}", {"?f@@YAHH@Z": 2}),
+    ("static int f(Lost a) {1;} int f(Gone a) {2;}", {"?f@@YAHH@Z": 2}),
+    ("static int f(Lost a); int f(Lost a) {1;} int f(Gone a) {2;}", {"?f@@YAHH@Z": 0}),
     # From ahead of the inner `Num` the outer is meant. From an unknown place it may be either.
     ("typedef int Num; namespace M { typedef Num P; typedef float Num; int f(P a) {1;} int f(char* a) {2;} }", {
         "?f@M@@YAHH@Z": 1, "?f@M@@YAHM@Z": 0,
     }),
     ("typedef int Num; namespace M { typedef float Num; int f(Num a) {1;} int f(Lost a) {2;} }", {"?f@M@@YAHH@Z": 0}),
+    # What an instance has for the parameters of its template.
+    ("template<class T, class U> struct P2 { typedef U B; typedef const T* A; }; template<class T> struct I"
+     " { typedef typename P2<char, T>::B R; typedef Y<T, X<T> > S; }; int f(I<int>::R a) {1;}"
+     " int f(P2<float, int>::A a) {2;} int f(I<char>::S* a) {3;} int f(P2<int>::B* a) {4;}", {
+        "?f@@YAHH@Z": 1, "?f@@YAHPBM@Z": 2, "?f@@YAHPAU?$Y@DU?$X@D@@@@@Z": 3, "?f@@YAHPAM@Z": 4,
+    }),
+    ("template<class T> struct I { typedef int P; }; template<> struct I<char> final { typedef float Q; };"
+     " int f(I<char>::P a) {1;} int f(I<int>::P a, int b) {2;} int f(Lost a) {3;}", {"?f@@YAHH@Z": 0, "?f@@YAHHH@Z": 2}),
+    # Of a number that is no `int`, or in a list behind another, it is not told what it stands for.
+    ("template<int N> struct I { typedef Y<int[N], X<int> > R; }; template<bool N> struct J { typedef"
+     " Y<int[N], X<int> > R; }; int f(I<3>::R* a) {1;} int f(J<3>::R* a, int b) {2;}"
+     " int f(J<3>::R* a, char b) {3;}", {
+        "?f@@YAHPAU?$Y@$$BY02HU?$X@H@@@@@Z": 1, "?f@@YAHPAU?$Y@$$BY00HU?$X@H@@@@H@Z": 2,
+        "?f@@YAHPAU?$Y@$$BY00HU?$X@H@@@@D@Z": 3,
+    }),
+    # A member of the class, or a base of the same name, does not lead to itself.
+    ("struct B { typedef int P; }; struct C : B { typedef B Q; typedef P B; }; int f(C::P a) {1;}"
+     " int f(C::Q* a) {2;} int f(float a) {3;}", {"?f@@YAHH@Z": 1, "?f@@YAHPAUB@@@Z": 2, "?f@@YAHM@Z": 3}),
+    ("template<class T> struct I : I<T*>::Q {}; template<class T> struct J { typedef typename J<Y<T, T> >::P P;"
+     " }; int f(I<int>::P a) {1;} int f(J<int>::P a, int b) {2;}", {"?f@@YAHH@Z": 1, "?f@@YAHHH@Z": 2}),
+    # Within a template compilers differ in whether a base that depends on it says what a name is.
+    ("typedef float P; struct B { typedef int P; }; template<class T> struct I : T { typedef P Q; };"
+     " int f(I<B>::Q a) {1;} int f(Lost a) {2;}", {"?f@@YAHH@Z": 0, "?f@@YAHM@Z": 0}),
+    # A number may be shifted twice, or to where it is no `int`.
+    ("template<int N> struct I {}; int f(I<(1 << 2)>* a) {1;} int f(I<64 >> 1 >> 1>* a) {2;}"
+     " int f(I<1 << 31>* a) {3;} int f(I<0xffffffff>* a, int b) {4;}", {
+        "?f@@YAHPAU?$I@$03@@@Z": 1, "?f@@YAHPAU?$I@$0BA@@@@Z": 2, "?f@@YAHPAU?$I@$0?IAAAAAAA@@@@Z": 3,
+        "?f@@YAHPAU?$I@$0?0@@H@Z": 4,
+    }),
+    # One whose name can't be read may be the function: then it is not told, unless another surely is.
+    ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(Lost a) {2;}", {"?f@S@@QAEHH@Z": 0}),
+    ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(int a) {2;}", {
+        "?f@S@@QAEHH@Z": 2, "?f@?$I@$00@@QAEHH@Z": 0,
+    }),
     ("int ::template f<int>(int a) {1;} int S::template f<int>(int a) {2;}", {"f<i>__Fi": 1, "f<i>__1SFi": 2}),
 )  # fmt: skip
 # Of MSVC 6.5, but for the last: only a later one names a function type with a `const` behind it.
@@ -155,4 +192,10 @@ TAGGED = {
     "enum class Color { A }; enum struct Tint { B }; enum Old { C };": {"Color", "Tint", "Old"},
     "template<template<class> class T, template<class> class U = V> struct X { T<int> t; };": {"X"},
     "template<class T> class Y; template<class T> struct Z : Y<T> {};": {"Y", "Z"},
+}
+# Heads ahead of a `{`, and whether they may be that of a function whose name can't be told.
+NAMELESS = {
+    "struct __declspec(align(16))": False, "typedef struct __declspec(align(16)) __declspec(novtable)": False,
+    "enum __declspec(uuid(\"\"))": False, "struct S __declspec(align(16))": True, "struct S alignas(int x)": True,
+    "int typeof(int x)": True,
 }
