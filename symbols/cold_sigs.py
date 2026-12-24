@@ -64,6 +64,39 @@ def live_registers(summaries: Mapping[int, Summary]) -> dict[str, set[int]]:
     return found
 
 
+def _given(calls: Collection[CallSite]) -> set[str]:
+    """The registers that most callers write for a function. One that is `idle` tells nothing."""
+    written = Counter(register for site in calls for register in site.fresh)
+    telling = sum(not site.idle for site in calls)
+    return {name for name, n in written.items() if n > _MIN_SITES_SHARE * telling}
+
+
+def settle_entries(summaries: Mapping[int, Summary]) -> None:
+    """A `push ecx` can pass an object on or make room for one, by the same code. The callers tell: they
+    write `ecx` for a method, or are one and leave their own object there. An object that they use as well
+    tells it too, unless there is a call for which `ecx` has only what another callee left."""
+    sites: dict[int, list[CallSite]] = defaultdict(list)
+    callers: dict[int, set[int]] = defaultdict(set)
+    unsure = {va for va, one in summaries.items() if one.may_read and "ecx" not in one.reads}
+    for va, summary in summaries.items():
+        for site in summary.calls:
+            if site.target in unsure:
+                sites[site.target].append(site)
+                callers[site.target].add(va)
+    sure = {va for va in unsure if "ecx" in _given(sites[va]) or (
+        {"object"} <= {site.held for site in sites[va]} <= {"object", ""}
+    )}  # fmt: skip
+    quiet = {va for va in unsure if sites[va] and all(site.idle for site in sites[va])}
+    while sure or quiet:
+        for va in sure:
+            summaries[va].reads.add("ecx")
+        quiet -= sure
+        live = live_registers(summaries)["ecx"]
+        sure = {va for va in quiet if not live.isdisjoint(callers[va])}
+        if not sure:
+            break
+
+
 def _dereferenced(summaries: Mapping[int, Summary]) -> set[int]:
     """The functions that use `ecx` as an address, themselves or through a callee."""
     using = {va for va, summary in summaries.items() if "ecx" in summary.derefs}
@@ -173,9 +206,7 @@ def recover_signatures(
     results, found = _Results(summaries), {}
     for va, code in functions.items():
         taken, calls = pops[va] or 0, sites.get(va, [])
-        written = Counter(register for site in calls for register in site.fresh)
-        telling = sum(not site.idle for site in calls)
-        given = {name for name, n in written.items() if n > _MIN_SITES_SHARE * telling}
+        given = _given(calls)
         if va in on_stack:
             convention = STDCALL
         elif va in slots:

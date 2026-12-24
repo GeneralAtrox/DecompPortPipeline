@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 from symbols.cold_code import REGISTERS, Mem
-from symbols.cold_facts import State, Summary, is_float_like
+from symbols.cold_facts import LEFT, State, Summary, is_float_like, plain
 
 MAX_OFFSET = 0x10000
 _MAX_READS = 3  # one after the other from where a value points to: object, vtable, slot
@@ -33,7 +33,12 @@ class Places:
         value = state.regs.get(whole)
         if whole == "esp":
             return None if state.sp is None else ("S", state.sp)
-        self._note_entry(value, address)
+        if value and value[0] == "R" and address:
+            value = state.regs[whole] = value[1]  # nobody follows a pointer that is not there
+        if value and value[0] == "R":
+            self.out.may_read = True
+        else:
+            self._note_entry(value, address)
         state.fresh.discard(whole)
         if whole == "eax" and state.eax[0] != "junk":
             if state.eax[0] == "call":
@@ -42,6 +47,11 @@ class Places:
         return value if width == 4 else None
 
     def _note_entry(self, value: tuple | None, address: bool = False) -> None:
+        if value and value[0] == "R":
+            if value[2]:
+                self.out.may_read = True
+                return
+            value = value[1]
         if value and value[0] == "P" and value[1] in ("T", "D"):
             name = "ecx" if value[1] == "T" else "edx"
             self.out.reads.add(name)
@@ -75,6 +85,8 @@ class Places:
         if is_access and base[0] == "F" and -0x100 < place.disp < MAX_OFFSET:
             if place.index is None or place.scale > 1:
                 self.out.pointers.add(base[1:])
+        if is_access and base[0] == "A":
+            self.out.addressed.add(base[1])
         if base[0] == "P":
             at = base[2] + place.disp
             if abs(at) >= MAX_OFFSET:
@@ -99,6 +111,9 @@ class Places:
         pointer = self.state.regs.get(place.base) if place.base and place.index is None else None
         at = self._address(place)
         slot = self.state.stack.get(at[1]) if at and at[0] == "S" else None
+        if slot is not None and slot[0] == "R":  # or of a local that has no value on this path
+            self.out.may_read = True
+            return slot if place.size == 4 else None
         if slot is not None:
             self._note_entry(slot)
             if kind == "f4" and slot[0] == "F":  # a float that was moved as an integer
@@ -154,6 +169,42 @@ class Places:
         elif at and at[0] == "K" and value and value[0] == "E":
             self.out.is_dump = True
         self._touch(at, kind)
+
+    def _held(self) -> str:
+        """What `ecx` has at a call: see `CallSite`."""
+        value = self.state.regs.get("ecx")
+        if value and (value[0] == "P" and value[1] not in ("T", "D") or (
+            value[0] == "F" and value[1:] in self.out.pointers
+        )):
+            return "object"
+        return "left" if value == LEFT else ""
+
+    def _take_address(self, at: int, is_local: bool) -> None:
+        """What has an address is no register that was kept: a `push ecx` made room there. A local can be
+        larger than that, up to the return address."""
+        state = self.state
+        own, passed = at - at % 4, {*state.pushes, *(one[0] for one in state.open + state.spent)}
+        for place in [one for one, value in state.stack.items() if value and value[0] == "R"]:
+            if place == own or is_local and place > own and passed.isdisjoint((own, place)):
+                del state.stack[place]
+
+    def _note_virtual(self, operand: object) -> None:
+        """How a call through a vtable passes the object that the vtable was read from. One that has it
+        in `ecx` and as the first argument says nothing: either can be what the callee takes."""
+        state, slot = self.state, None
+        if isinstance(operand, Mem) and operand.base and operand.index is None:
+            slot = state.regs.get(operand.base), operand.disp
+        elif isinstance(operand, str) and (value := state.regs.get(operand)) and value[0] == "W":
+            slot = value[1:]
+        one = object_of(slot[0]) if slot else None
+        if one is None:
+            return
+        in_register = state.regs.get("ecx") == one
+        on_stack = bool(state.pushes) and state.pushes[-1] == state.sp and (
+            plain(state.stack.get(state.sp)) == one
+        )
+        if in_register != on_stack:
+            self.out.virtual_calls.add((one, slot[1], "ecx" if in_register else "stack"))
 
     def _written(self, places: range) -> None:
         """These dwords of the stack got a new value: `cold_stack` knows whether they are arguments."""

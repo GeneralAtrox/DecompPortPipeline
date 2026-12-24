@@ -49,14 +49,31 @@ class Stack(Ahead):
 
     takes_none: frozenset[int] | set[int] = frozenset()  # from an earlier run
 
-    def _gather_arguments(self, target: int) -> None:
+    def _gather_arguments(self, target: int, cleaned: int | None) -> None:
         """Take back what was left open before a callee, if it lies where this one has its arguments.
         It was on top of the stack for the earlier callee too, so that one took nothing."""
         state = self.state
+        if cleaned and not self.pops.get(target):
+            self._gather_rest(cleaned)
         if state.sp is None or not state.open:
             return
         end = state.sp + max(self.argument_bytes.get(target, 0), self.pops.get(target) or 0)
         self._give_back([one for one in self._reachable() if one[0] < end])
+
+    def _gather_rest(self, cleaned: int) -> None:
+        """Where only a part of what an earlier call seems to have left was taken off, and new arguments
+        were pushed next to the rest, that rest is for this call: `f(b, g(a), c)`."""
+        state = self.state
+        left = sorted(state.open + state.spent)
+        if state.sp is None or not left or not left[0][1] or left[0][0] != state.sp + 4 * len(state.pushes):
+            return
+        rest = [one for one in left if one[0] < state.sp + cleaned]
+        for _, below, call in rest:
+            self.out.calls[call].pushed = min(self.out.calls[call].pushed, below)
+        state.pushes += [at for at, _, _ in rest]
+        state.pushes.sort(reverse=True)
+        state.open = [one for one in state.open if one not in rest]
+        state.spent = [one for one in state.spent if one not in rest]
 
     def _reachable(self) -> list[tuple[int, int, int]]:
         """What is open and next to `esp`: behind what a callee did take, nothing is for a later call."""
@@ -241,9 +258,9 @@ class Stack(Ahead):
                 if target in self.helpers:
                     break
                 more -= isinstance(target, int) and self.pops.get(target) or 0
-            elif name == "pop" or target == "esp" and name == "add" and isinstance(insn.ops[1], int):
+            elif name == "pop" or target == "esp" and name in ("add", "sub") and isinstance(insn.ops[1], int):
                 size = 4 if name == "pop" else insn.ops[1]
-                more -= size - (size >> 31 << 32)
+                more -= (size - (size >> 31 << 32)) * (-1 if name == "sub" else 1)
                 if more < 0 and not is_seen and target in ("esp", "ecx"):
                     is_seen, guess = True, there + more if 0 < there + more <= likely else 0
             elif target == "esp" and name not in ("cmp", "test") or name == "leave":

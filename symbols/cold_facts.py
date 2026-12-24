@@ -12,6 +12,9 @@ one path only is still followed there. Values are small tuples:
     ("X",)               a `float` that was put where an argument goes
     ("L",)               what a callee left in `ecx`, that is of no use to anybody
     ("W", value, offset) the dword that was read from where another value points to
+    ("B", argument, offset)  that far behind where an argument points to
+    ("R", value, is_beside)  what a `push ecx` stored that can be there for the room alone; `is_beside`
+                         says that an object of unknown size is made right below it
 """
 from __future__ import annotations
 
@@ -49,7 +52,8 @@ def is_float_like(bits: int) -> bool:
 class CallSite:
     """How one place calls `target`. `fresh` are the registers written for this call only, `idle`
     says that `ecx` still has what the caller got in it, by chance or not. `has_x87` says that a
-    value is on the x87 stack, where only functions such as `_ftol` expect one."""
+    value is on the x87 stack, where only functions such as `_ftol` expect one. `held` tells of an `ecx`
+    that was not written for this call: "object" that it has one, "left" that it is of no use."""
 
     va: int
     target: int
@@ -58,6 +62,7 @@ class CallSite:
     cleaned: int | None
     idle: bool = False
     has_x87: bool = False
+    held: str = ""
 
 
 @dataclass
@@ -73,6 +78,7 @@ class Summary:
     events: dict = field(default_factory=dict)  # ("call" | "store", root, offset, value)
     allocations: dict[int, tuple[int, int]] = field(default_factory=dict)  # site: (size, callee)
     reads: set[str] = field(default_factory=set)  # registers whose value on entry is used
+    may_read: bool = False  # `ecx` too, or it was pushed for the room: `cold_sigs.settle_entries`
     derefs: set[str] = field(default_factory=set)  # those that are used as an address
     forwards: dict = field(default_factory=lambda: defaultdict(set))  # register: callees
     argument_bytes: int = 0
@@ -92,6 +98,7 @@ class Summary:
     gives: set = field(default_factory=set)  # (argument, site): puts what a call returned where it says
     fills: set = field(default_factory=set)  # (argument, end): writes up to there where it points to
     builds: set = field(default_factory=set)  # (argument, callee): passes it on in `ecx`
+    addressed: set[int] = field(default_factory=set)  # arguments that it reads or writes through
 
 
 @dataclass(frozen=True)
@@ -129,7 +136,12 @@ class State:
 
     def key(self) -> frozenset:
         found = {(name, v[1]) for name, v in self.regs.items() if v and v[0] == "P"}
-        return frozenset(found | {(at, v[1]) for at, v in self.stack.items() if v and v[0] == "P"})
+        return frozenset(found | {(at, v[1]) for at, v in self.stack.items() if v and v[0] in "PR"})
+
+
+def plain(value: tuple | None) -> tuple | None:
+    """A value without the doubt whether it was pushed for the room alone."""
+    return value[1] if value and value[0] == "R" else value
 
 
 def takes_x87_arguments(code: ColdCode) -> bool:

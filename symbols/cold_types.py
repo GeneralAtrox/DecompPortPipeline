@@ -23,7 +23,7 @@ from symbols.cold_lineage import Lineage
 from symbols.cold_model import ColdClass, ColdProgram, Draft, classes_by
 from symbols.cold_receivers import Receivers
 from symbols.cold_sigs import (
-    is_unoptimised, live_registers, recover_signatures, resolve_pops,
+    is_unoptimised, live_registers, recover_signatures, resolve_pops, settle_entries,
 )  # fmt: skip
 from symbols.cold_stack import takes_none
 from symbols.cold_thunks import without_link_thunks
@@ -64,18 +64,22 @@ class _Recovery(Lineage):
             if takes_x87_arguments(code):
                 special[va] = flow.run(code, FP_RESERVE).fp_change
         early = {va: flow.run(code) for va, code in self.functions.items()}
+        settle_entries(early)
         special |= dict.fromkeys(x87_imports(self.functions, early), -1)
         flow.argument_bytes = {va: summary.argument_bytes for va, summary in early.items()}
         flow.object_bytes = object_bytes(early)
         flow.result_bytes = result_bytes(early, flow.object_bytes)
         flow.is_unoptimised = is_unoptimised(self.functions, live_registers(early)["ecx"])
+        self.is_unoptimised = flow.is_unoptimised
         flow.takes_none = takes_none(early, self.pops)
         flow.returns_this = {va for va, summary in early.items() if summary.returns_this}
         found = {va: flow.run(code) for va, code in self.functions.items()}
+        settle_entries(found)
         while more := takes_none(found, self.pops) - flow.takes_none:  # nested calls show more of them
             flow.takes_none |= more
             again = [va for va, one in found.items() if any(site.target in more for site in one.calls)]
             found |= {va: flow.run(self.functions[va]) for va in again}
+            settle_entries(found)
         spread_floats(found)
         return found
 
@@ -102,11 +106,16 @@ class _Recovery(Lineage):
         for va in sorted(stores):
             slots = self._slots(va, stops - {va})
             if len(slots) >= 2 or slots and stores[va] and self._is_read_only(va) and (
-                slots[0] in self.live
+                slots[0] in self.live or self._is_like_com(slots[0])
             ):
                 name = f"VClass_0x{va:08X}"
                 self.drafts[name] = Draft(name, [VTable(name, "", va, 0, slots)])
                 self.table_of[va] = (name, 0)
+
+    def _is_like_com(self, va: int) -> bool:
+        """Whether a function gets an object as the first argument on the stack. A method that has it in
+        `ecx` would store that in a program that is not optimised, also if it does not need it."""
+        return self.is_unoptimised and bool(self.pops.get(va)) and 4 in self.summaries[va].addressed
 
     def _is_read_only(self, va: int) -> bool:
         return any(low <= va < high and fixed for low, high, fixed in self._data)

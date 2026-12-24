@@ -215,6 +215,8 @@ D:\DecompilePipeline\
 │   ├── cold_slot_plants.py       # Wrong answers about such arguments, asked of these programs
 │   ├── cold_object_shapes.py     # Two more: objects that constructors make, or callees return, where they are passed, in new room or over earlier arguments
 │   ├── cold_object_plants.py     # Wrong answers about such objects, asked of these programs
+│   ├── cold_entry_shapes.py      # Two more: `push ecx` as room for a local or an object, callees behind a pointer inside arguments, and a lone COM method
+│   ├── cold_entry_plants.py      # Wrong answers about these, asked of these programs
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

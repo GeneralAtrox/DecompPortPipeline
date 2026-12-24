@@ -6,8 +6,7 @@ from collections import defaultdict
 
 from symbols.cold_ahead import copied_bytes, is_copying
 from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem
-from symbols.cold_facts import LEFT, X87, CallSite, State, Summary
-from symbols.cold_places import object_of
+from symbols.cold_facts import LEFT, X87, CallSite, State, Summary, plain
 from symbols.cold_stack import Stack, drop_below
 
 _MAX_VISITS = 4  # of one block, each with other registers holding objects
@@ -110,6 +109,8 @@ class Flow(Stack):
             state.sp in state.pushes or any(state.sp == one[0] for one in state.open + state.spent)
         ):
             state.stack.pop(state.sp, None)  # an argument is about to be made there
+        if value and value[0] == "S" and target != "ebp" and not isinstance(target, Mem):
+            self._take_address(value[1], False)
         if isinstance(target, Mem):
             self._store(target, value, self._kind("mov", target.size))
         else:
@@ -123,6 +124,8 @@ class Flow(Stack):
                 self._touch(at, "lea")
             elif at[0] == "S" and at[1] >= 4:
                 self._touch(at, "i4")
+            elif at[0] == "S":
+                self._take_address(at[1], True)
         self._write(target, at if place.index is None else None)
 
     def _change(self, insn: Insn, sign: int) -> None:
@@ -139,6 +142,8 @@ class Flow(Stack):
             if value[0] == "K":
                 moved = ("K", moved[1] & 0xFFFFFFFF)
         self._write(target, moved)
+        if target not in ("esp", "ebp") and moved and moved[0] == "S":
+            self._take_address(moved[1], True)
         if target == "esp" and moved:
             for at in range(moved[1], min(value[1], moved[1] + 0x400), 4):
                 self.state.stack.pop(at, None)  # new locals hold nothing yet
@@ -179,19 +184,25 @@ class Flow(Stack):
     def _do_push(self, insn: Insn) -> None:
         state, source, later = self.state, insn.ops[0], self._later()
         opening, is_room = self._opening and source in ("ecx", "edx"), False  # for a local, more often
+        held = state.regs.get(source)
+        is_beside = held == ("P", "T", 0) and self._is_beside_object(later)
         if opening and self._opens_with_arguments(4, later):
             opening, value, is_room = False, None, True
         elif not opening and self._can_make_room(source) and self._only_makes_room(later):
             value, is_room = None, True  # `push ecx; fstp [esp]` passes a `float`, not `ecx`
             self._note_room(4, later)
         else:
-            value = state.regs.get(source) if opening else self._value(source, "push")
+            value = held if opening or is_beside else self._value(source, "push")
         if opening and (self.is_unoptimised or self._only_makes_room(later, True)):
             value = None  # what is to be kept is stored with a `mov` after this
         elif opening:
             opening = self._is_touched(4) or not self._has_object(later)  # else an argument next to it
         if state.sp is None:
             return
+        if source == "esp":
+            self._take_address(state.sp, False)
+        if value == ("P", "T", 0) and (opening or is_beside):
+            value = ("R", value, is_beside)
         state.sp -= 4
         state.stack[state.sp] = value
         if is_room:
@@ -208,6 +219,8 @@ class Flow(Stack):
             drop_below(state, state.sp)
         if insn.ops[0] == "ecx" and value and value[0] == "S":
             value = None  # a clean-up: that was the place for the callee's result
+        if value and value[0] == "R" and value[2]:
+            value = None  # so is this
         if isinstance(insn.ops[0], str):
             self._write(insn.ops[0], value, on_purpose=False)
 
@@ -236,12 +249,16 @@ class Flow(Stack):
                 self._touch(value, "lea")
             if register != "eax":
                 state.regs[register] = None
+        size = copied_bytes(insn, count[1] if count and count[0] == "K" else None) if is_copying(insn) else 0
         if is_copying(insn) and to and to[0] == "S":  # a `struct`, that can be an argument
-            size = copied_bytes(insn, count[1] if count and count[0] == "K" else None)
             places = range(to[1] - to[1] % 4, to[1] + min(size, _MAX_ARGUMENTS), 4) if size else range(0)
             state.stack.update(dict.fromkeys(at for at in places if at in state.stack or at >= 4))
             state.regs["edi"] = ("S", to[1] + size) if size else None
             self._written(places)
+        elif size and to and to[0] in "AB":  # where a result goes, or the like
+            end = size + sum(to[2:])
+            self.out.fills.add((to[1], end))
+            state.regs["edi"] = ("B", to[1], end)
 
     def _float(self, insn: Insn) -> None:
         name, state = insn.name, self.state
@@ -276,7 +293,7 @@ class Flow(Stack):
             return self._frame_helper(self.helpers[target])
         function = target if isinstance(operand, int) else 0
         made, cleaned = self._new_object(function), self._cleaned_behind(after, function)
-        self._gather_arguments(function)
+        self._gather_arguments(function, cleaned)
         # What lies there before a callee without arguments is for a call around this one: `f(g(), a)`.
         pushed, pops = 0 if function in self.takes_none else len(state.pushes), self.pops.get(function)
         if cleaned and not pops:  # nor is the rest, behind the clean-up for this one
@@ -285,7 +302,7 @@ class Flow(Stack):
             pushed = (made.start - state.sp) // 4
         idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
         out.calls.append(CallSite(
-            insn.va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0
+            insn.va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0, self._held()
         ))  # fmt: skip
         self._pass_on(target)
         if pops is None:
@@ -299,7 +316,7 @@ class Flow(Stack):
                 value = state.stack.get(at)
                 self._note_entry(value)
                 if target and at < state.sp + size:
-                    out.passed.add((target, at - state.sp + 4, value))
+                    out.passed.add((target, at - state.sp + 4, plain(value)))
             state.sp += pops
             drop_below(state, state.sp)
         if made is not None:
@@ -322,22 +339,6 @@ class Flow(Stack):
         state.eax, state.fp_call = ("call", target), target
         state.fp = max(state.fp + self.fp_change.get(target, 0), 0)
 
-    def _note_virtual(self, operand: object) -> None:
-        """How a call through a vtable passes the object that the vtable was read from. One that has it
-        in `ecx` and as the first argument says nothing: either can be what the callee takes."""
-        state, slot = self.state, None
-        if isinstance(operand, Mem) and operand.base and operand.index is None:
-            slot = state.regs.get(operand.base), operand.disp
-        elif isinstance(operand, str) and (value := state.regs.get(operand)) and value[0] == "W":
-            slot = value[1:]
-        one = object_of(slot[0]) if slot else None
-        if one is None:
-            return
-        in_register = state.regs.get("ecx") == one
-        on_stack = bool(state.pushes) and state.pushes[-1] == state.sp and state.stack.get(state.sp) == one
-        if in_register != on_stack:
-            self.out.virtual_calls.add((one, slot[1], "ecx" if in_register else "stack"))
-
     def _size_on_stack(self, target: int, cleaned: int | None) -> int:
         """Bytes of arguments for a callee that leaves them there. One `add esp` behind the last of
         several calls cleans up for all of them: nothing follows the first ones, too much the last."""
@@ -358,7 +359,7 @@ class Flow(Stack):
 
     def _pass_on(self, target: int) -> None:
         """Note what a callee gets in `ecx` and `edx`."""
-        value = self.state.regs.get("ecx")
+        value = plain(self.state.regs.get("ecx"))
         if value and value[0] == "A":
             self.out.builds.add((value[1], target))
         if value and value[0] == "P":

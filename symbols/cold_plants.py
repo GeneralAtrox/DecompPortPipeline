@@ -3,7 +3,7 @@
 Five kinds: a program that differs from the expected one in one thing, a vtable with a pointer that
 is no function, a header that puts something elsewhere, a wrong claim put before the score, and the
 wrong answers of earlier versions (`cold_shape_plants`, `cold_call_plants`, `cold_slot_plants`,
-`cold_object_plants`). The programs are built by Visual C++ 6 and only read; without that compiler the
+`cold_object_plants`, `cold_entry_plants`). The programs are built by Visual C++ 6 and only read; without that compiler the
 suite is not run.
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ from core.prepare_types import Types
 from core.stamp import short_temp_dir
 from symbols.cold_call_plants import plant_calls
 from symbols.cold_emit import compile_header, emit_checks, emit_cold_header, identifiers
+from symbols.cold_entry_plants import plant_entries
 from symbols.cold_eval import score_program
 from symbols.cold_fixtures import (
     CLASSES, COMPILER, SIGNATURES, VARIANTS, Probe, ProbeFailed, build_probe, has_tools, with_word,
@@ -234,7 +235,7 @@ def run_cold_plants() -> PlantReport | None:
         with short_temp_dir("cold plants") as folder, ThreadPoolExecutor(_JOBS) as pool:
             runs = [pool.submit(_run_kind, folder, with_rtti, build_probe) for with_rtti in _KINDS]
             runs += [pool.submit(plant, folder) for plant in (
-                plant_shapes, plant_calls, plant_slots, plant_objects
+                plant_shapes, plant_calls, plant_slots, plant_objects, plant_entries
             )]  # fmt: skip
             for run in runs:
                 some_faults, some_controls = run.result()

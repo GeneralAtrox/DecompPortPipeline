@@ -83,7 +83,7 @@ class Ahead(Places):
                     yield "store", range(to, to + size)
                     copies["edi"] = to + size
                 continue
-            for index, op in enumerate(ops):
+            for place, op in enumerate(ops):
                 if at is None and (op == "esp" or getattr(op, "base", None) == "esp"):
                     continue
                 if isinstance(op, Mem) and (
@@ -91,13 +91,13 @@ class Ahead(Places):
                 ):
                     start = op.disp + (at if op.base == "esp" else copies.get(op.base, frame))
                     how = "address" if name == "lea" else "load"
-                    if index == 0 and op.index is None and (name == "mov" or name in _FLOAT_STORES):
+                    if place == 0 and op.index is None and (name == "mov" or name in _FLOAT_STORES):
                         how = "store" if name != "mov" or op.base in copies else "set"
                         filled.add(start)
                     yield how, range(start, start + max(op.size, 1))
-                elif op == "esp" and (index or name == "push"):
+                elif op == "esp" and (place or name == "push"):
                     yield "copy", range(at, at + 1)  # `lea` takes the address of a local, not `mov`
-                elif op in copies and index and not (name == "mov" and isinstance(ops[0], str)):
+                elif op in copies and place and not (name == "mov" and isinstance(ops[0], str)):
                     yield "escape", range(copies[op], copies[op] + 1)
             if name in ("push", "pop"):
                 if given is not None:
@@ -169,6 +169,17 @@ class Ahead(Places):
 
     def _has_object(self, later: Sequence[Insn]) -> bool:
         return any(how == "made" for how, _ in self._uses(later, room=4))
+
+    def _is_beside_object(self, later: Sequence[Insn]) -> bool:
+        """Whether an object is made right below what a `push` stores, that is not seen to reach up to
+        there. Visual C++ makes room for eight bytes with two `push ecx`, for more with `sub esp`, so
+        that can be the rest of the object as well as the next argument."""
+        for how, places in self._uses(later, room=4):
+            if how == "made":
+                return places.start == -4
+            if how == "call" or how != "copy" and 0 in places:
+                break
+        return False
 
     def _only_makes_room(self, later: Sequence[Insn], is_local: bool = False) -> bool:
         """Whether what a `push` stores is replaced before anything can use it: by a value, or by an
@@ -282,6 +293,9 @@ class Ahead(Places):
                     seen.append(range(frame + op.disp, frame + op.disp + max(op.size, 1)))
             if name in ("push", "pop"):
                 at += 4 if name == "pop" else -4
+            elif name == "leave" and not unknown:
+                at = -sp  # nothing is left open for a callee that is not known
+                break
             elif ops and ops[0] == "esp" and name not in _READERS or name == "leave":
                 if name not in ("add", "sub") or not isinstance(ops[1], int):
                     return True
