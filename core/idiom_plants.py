@@ -27,6 +27,7 @@ from symbols.plant_report import PlantReport, judge_plants
 WANTED, MATCH = "?Draw@Tower@@QAEXXZ", "?Turn@Mill@@QAEXM@Z"  # in Tower.cpp and in Mill.cpp
 TWIN = "?Hide@Tower@@QAEXXZ"  # of the same unit as the first
 BUILDS = ("V1", "V2")
+OWN = "void Tower::Leave() { if (First == this) { First = Next; } Count(-1); }"  # its class is long
 SHOWN = "Matrix.RotateY(angle);"
 SOURCE = f"void Mill::Turn(float angle)\n{{\n    {SHOWN}\n}}\n"
 TWIN_SOURCE = "void Tower::Hide()\n{\n    IsShown = false;\n}\n"
@@ -51,6 +52,13 @@ struct LHMatrix
     void SetInverse();
 };
 """
+TOWER = (
+    "class Tower\n{\npublic:\n    static Tower* First;\n    Tower* Next; /* 0x0 */\n"
+    + "".join(f"    int Floor{number}; /* {4 * number:#x} */\n" for number in range(1, 80))
+    + "    void Draw();\n    static void Count(int by);\n    int Top() { return Floor79; }\n"
+    "    void Leave()\n    {\n        if (First == this)\n        {\n            First = Next;\n        }\n"
+    "        Count(-1);\n    }\n};\n"
+)
 
 
 def _subject(name: str) -> Subject | None:
@@ -282,6 +290,30 @@ def _header_hints(root: Path) -> str:
     return packet.markdown
 
 
+def _own_inline(root: Path) -> dict[str, bool]:
+    """The last function of a class that is longer than its lean header may be."""
+    atomic_write_bytes(root / "include" / "Tower.h", f"{HEADER}{TOWER}".encode())
+    types, long = Types([root / "include"], {}), [f"line {number:05}" for number in range(4000)]
+    lines = types.of(WANTED)
+    floats = Features(("Tower", "LHMatrix"), ("Tower::Count",), ("float",))
+    seen = Evidence(floats, frozenset(range(0, 48, 4)), frozenset({"Count", "cos"}))
+    quiet = types.hints(Evidence(Features(("Tower",))))
+    text = build_dossier(DossierInput(
+        WANTED, {"V1": 0x401000}, disassembly=long, starter="\n".join(long), reference="\n".join(long),
+        callers=long, neighbors=(TWIN_SOURCE, SOURCE), types=lines, hints=types.hints(seen),
+    )).markdown  # fmt: skip
+    return {
+        "a long class is cut, and keeps its own inline functions": (
+            any(line.startswith("… ") for line in lines) and OWN in lines
+        ),
+        "the one that the code speaks for is in a full dossier": (
+            OWN in text.partition("## Disassembly")[0]
+            and len(text.encode()) <= MAX_DOSSIER_BYTES
+        ),
+        "without a word in the code it stands behind": not quiet or quiet[0] != OWN,
+    }
+
+
 def _controls(root: Path) -> dict[str, bool]:
     bench = Bench(root / "sound")
     bench.open()
@@ -305,6 +337,7 @@ def _controls(root: Path) -> dict[str, bool]:
         "all builds of a project that has one": _is_admitted(root / "single", single, builds=("V1",)),
         "a rewrite of 6D, for its compiler and code": _recipe(root / "recipe"),
         "an inline function of several lines": "void LHMatrix::RotateY(float angle) {" in idioms,
+        **_own_inline(root / "own"),
         "a macro with parameters": "#define CLAMP(x, lo, hi) if (x < lo)" in idioms,
         "with both examples": SHOWN in idioms and "IsShown = false;" in idioms,
         "a dossier within its limits": len(text.encode()) <= MAX_DOSSIER_BYTES and len(idioms.encode()) <= MAX_IDIOM_BYTES,

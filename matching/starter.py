@@ -195,6 +195,7 @@ def declared_names(types: Sequence[str], method: str, count: int | None = None) 
     several functions of that name only those of `count` parameters matter, and where they differ
     in a name none is given."""
     scope, _, name = method.rpartition("::")
+    types = [re.sub(r"(\)\s*(?:const\s*)?)\{.*", r"\1", line) for line in types]  # no calls in bodies
     owner, found = scope.rpartition("::")[2], []
     inside = not scope
     for line in types:

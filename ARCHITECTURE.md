@@ -118,6 +118,7 @@ D:\DecompilePipeline\
 │   ├── live_header_plants.py     # Headers edited during or after a match, and compilers without an answer
 │   ├── inline_plants.py          # Helpers that the compiler inlines away, in the source's own text, to reject
 │   ├── lock_plants.py            # Changes to a whole unit beside its one function that no object shows, to reject
+│   ├── baseline_plants.py        # What is remembered of a unit from before: raced for, failed or mixed up, to reject
 │   ├── control_plants.py         # Control bytes that hide a directive from the checks, to reject
 │   ├── ledger_plants.py          # Lost or unproven matches, compiler gaps, dummy padding & wasted turns to reject
 │   ├── broker.py                 # One door to Zword, warm Ghidra slots and the RAM brake
@@ -199,7 +200,9 @@ D:\DecompilePipeline\
 │   ├── dossier.py                # Compact <12 KB unit/function packet builder for workers & reviewers
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
+│   ├── rewrites_alias.py         # Pointer casts kept in a typed local, and references that stand for a parameter
 │   ├── rewrites_x86_fp.py        # Other spellings of float arithmetic that MSVC 6 compiles to other x87 code
+│   ├── permuter_plants.py        # Rewrites that change a number, lose a `const` or do not compile, to reject
 │   ├── permuter.py               # Batch compile_many AST permuter + r_self_this / r_store_via_ref steerer
 │   └── tiebreak_solver.py        # Multi-version constraint solver (MSVC6 64-decl window, COMDAT/.bss order)
 │

@@ -59,6 +59,18 @@ _T = (
     "struct T { int a, b, c, d; float x, y; T* n; T* m; short s; int arr[8]; int g1(int);"
     " void h1(); int f(int k, T* p); };\n"
 )
+_J = (
+    "struct I { int a[7]; };\nstruct J : I { int b[6]; static J Infos[]; };\n"
+    "struct L { int pad[4]; I* info; int k; int f(int v, L* p); };\n"
+    "extern int out(int, int, int);\n"
+)
+_M = (
+    "struct M { long x, z; float y; int MapX() const { return ((unsigned short*)this)[1]; }"
+    " int MapZ() const { return ((unsigned short*)this)[3]; }"
+    " void SetX(int v) { ((unsigned short*)this)[1] = v; } };\n"
+    "extern int ok(int, int); extern void take(const M*, M*);\n"
+    "struct T { unsigned size; int f(const M& pos, int n); };\n"
+)
 _V = "extern int gain;\nstruct V { int a, b, c, d; short s; virtual void v1(int); int f(); };\n"
 
 
@@ -101,6 +113,13 @@ NEAR_MISSES = (
         _S + "int f(S* p) { g(p->a); return g(p->a); }",
         _S + "int f(S* p) { int a = p->a; g(a); return g(a); }",
     ),
+    NearMiss(  # `GStreetLantern::SaveObject` of bw1-decomp in small
+        "hoisted-load-cast",
+        _J + "int L::f(int v, L* p) { int d = p->k - v; int t = (const J*)info - J::Infos;"
+        " return out(v, d, t); }",
+        _J + "int L::f(int v, L* p) { int d = p->k - v; const J* i = (const J*)info;"
+        " return out(v, d, i - J::Infos); }",
+    ),
     NearMiss(
         "reg-swap",
         _S + "int f(S* p, S* q) { if (p->a == q->a) return p->b + q->c; return 0; }",
@@ -118,6 +137,15 @@ NEAR_MISSES = (
         "r_store_via_ref",
         _V + "int V::f() { a = s + s * gain; return c; }",
         _V + "int V::f() { { int& r = a; r = s + s * gain; } return c; }",
+    ),
+    NearMiss(  # `ClearAreaState::FindClearArea` of bw1-decomp in small
+        "r_store_via_ref-param",
+        _M + "int T::f(const M& pos, int n) { for (int x = 0; x < n; x++) { M c;"
+        " c.SetX(pos.MapX() - (size / 2) + x); take(&pos, &c); }"
+        " return ok(pos.MapX(), pos.MapZ()); }",
+        _M + "int T::f(const M& pos, int n) { const M& p = pos; for (int x = 0; x < n; x++) { M c;"
+        " c.SetX(p.MapX() - (size / 2) + x); take(&pos, &c); }"
+        " return ok(p.MapX(), p.MapZ()); }",
     ),
     NearMiss(
         "minmax",

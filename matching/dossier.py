@@ -36,7 +36,7 @@ MAX_NAME_BYTES = 400
 MAX_BUILDS = 16
 # section -> reserved share of the room after the header; listed by claim on unused room
 _SHARES = {
-    "disassembly": 0.34, "starter": 0.30, "idioms": 0.11, "reference": 0.13, "context": 0.12,
+    "disassembly": 0.34, "starter": 0.30, "idioms": 0.12, "reference": 0.13, "context": 0.11,
 }  # fmt: skip
 _ORDER = ("idioms", "disassembly", "starter", "reference", "context")
 _TITLES = {
@@ -51,7 +51,7 @@ _WINDOW_NOTE_ROOM = 104
 MAX_LISTED = 600  # instructions, about 2,000 bytes of x86
 MAX_NOISY_REFERENCE = 600  # bytes of a reference whose decompiler gave up on much of it
 NOISY_SHARE = 0.3
-MAX_IDIOM_BYTES = 1200  # of the section on style, whatever room is left
+MAX_IDIOM_BYTES = 1360  # of the section on style, whatever room is left: one long neighbour and the rest
 MAX_STYLE_BYTES = 500
 SHARED_STYLE_BYTES = 360  # of the style card where there are neighbours or hints beside it
 HINT_ROOM = 270  # that neighbours leave to the inline functions and macros
@@ -171,7 +171,9 @@ def style_card(compiler: str, types: Sequence[str]) -> list[str]:
 def _idiom_lines(data: DossierInput) -> list[str]:
     """The style card, then whole neighbours, inline functions and macros as far as there is room.
     Neighbours leave some of it to the others."""
-    hints = [[line] for line in dict.fromkeys([*data.hints, *accessors(data.types)])]
+    known = {line.partition(" {")[0] for line in data.hints}
+    others = [line for line in accessors(data.types) if line.partition(" {")[0] not in known]
+    hints = [[line] for line in dict.fromkeys([*data.hints, *others])]
     neighbors = [["", *text.splitlines()] for text in data.neighbors[:MAX_NEIGHBORS]]
     lines, room = [], SHARED_STYLE_BYTES if hints or neighbors else MAX_STYLE_BYTES
     for text in data.style or style_card(data.compiler, data.types):

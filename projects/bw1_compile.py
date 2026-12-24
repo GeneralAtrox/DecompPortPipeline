@@ -9,10 +9,11 @@ import hashlib
 import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+from typing import TypeVar
 
 from core.header_compile import HeaderCompiler
 from core.header_snapshot import PchSource, frozen, load_snapshot
@@ -36,6 +37,7 @@ _BENCH_BUILD = "BW1W120"  # whose spelling of the source folders `bw1_frozen_job
 _WORKERS = 10
 _FUNCTION_ALIGN = 16
 _NOP = b"\x90"
+_Key, _Answer = TypeVar("_Key"), TypeVar("_Answer")
 
 
 def _respelled(text: str, old: SourceTrees, new: SourceTrees) -> str:
@@ -103,6 +105,7 @@ class UnitCompiler:
             )
             self.jobs = dict(zip(WINDOWS_BUILDS, jobs))
         self._rounds: dict[tuple[str, str], Future[UnitRound]] = {}
+        self._refused: dict[tuple[str, str, str, str], Future[dict[str, str]]] = {}
         self._lock = threading.Lock()
         self._pool = ThreadPoolExecutor(_WORKERS)
         self.compiles = 0
@@ -149,25 +152,44 @@ class UnitCompiler:
         builds = {build: future.result() for build, future in futures.items()}
         return UnitRound(builds, time.perf_counter() - started)
 
-    def compile(self, unit: str, source: bytes) -> UnitRound:
-        key = (unit, hashlib.sha256(source).hexdigest())
+    def _once(
+        self, known: dict[_Key, Future[_Answer]], key: _Key, make: Callable[[], _Answer]
+    ) -> _Answer:
+        """The answer to one question, which only the first of those who ask it works out. An error
+        goes to those who wait for it, and whoever asks later tries again."""
         with self._lock:
-            future, is_mine = self._rounds.get(key), False
-            if future is None:
-                future = self._rounds[key] = Future()
-                is_mine, self.compiles = True, self.compiles + len(WINDOWS_BUILDS)
+            future = known.get(key)
+            if is_mine := future is None:
+                future = known[key] = Future()
         if is_mine:
             try:
-                future.set_result(self._round(unit, source))
+                future.set_result(make())
             except BaseException as error:
+                with self._lock:
+                    del known[key]
                 future.set_exception(error)
         return future.result()
 
+    def compile(self, unit: str, source: bytes) -> UnitRound:
+        def compiled() -> UnitRound:
+            with self._lock:
+                self.compiles += len(WINDOWS_BUILDS)
+            return self._round(unit, source)
+
+        return self._once(self._rounds, (unit, hashlib.sha256(source).hexdigest()), compiled)
+
     def refusals(self, unit: str, symbol: str, source: bytes, before: bytes) -> dict[str, str]:
         """Why a unit may not count, by build: whatever differs from the unit `before`, apart from
-        the function `symbol`. Empty if nothing else does."""
+        the function `symbol`. Empty if nothing else does. The compilers and the headers are frozen,
+        so the same question about the same two texts is only answered once."""
         if source == before:  # nobody wrote anything
             return {}
+        texts = (hashlib.sha256(text).hexdigest() for text in (source, before))
+        return dict(self._once(
+            self._refused, (unit, symbol, *texts), lambda: self._refusals(unit, symbol, source, before)
+        ))  # fmt: skip
+
+    def _refusals(self, unit: str, symbol: str, source: bytes, before: bytes) -> dict[str, str]:
         new, old = (self.compile(unit, text).builds for text in (source, aligned(before, source)))
 
         def refusal(build: str) -> str | None:

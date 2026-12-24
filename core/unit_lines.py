@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import re
 import secrets
+import threading
 from collections.abc import Callable, Iterable, Iterator
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -178,6 +179,7 @@ def _aligned(
 
 
 _asked: dict[tuple[str, tuple[int, ...]], Numbers] = {}
+_asked_lock = threading.Lock()  # the builds of a unit are asked at once
 
 
 def _answers(written: bytes, word: bytes, read: _Text, wanted: tuple[int, ...]) -> Numbers | None:
@@ -198,7 +200,9 @@ def _told(job, folder: Path, text: bytes, read: _Text, wanted: Iterable[int]) ->
     none. `CompileError` if it does not tell them, or something else may have."""
     wanted = tuple(wanted)
     key = job.key(text), wanted
-    if (numbers := _asked.get(key)) is None:
+    with _asked_lock:
+        numbers = _asked.get(key)
+    if numbers is None:
         word = secrets.token_hex(16).encode()
         kept, last = [], 0
         for at in wanted:
@@ -211,9 +215,10 @@ def _told(job, folder: Path, text: bytes, read: _Text, wanted: Iterable[int]) ->
         numbers = _answers(written, word, read, wanted)
         if numbers is None:
             raise CompileError(f"the numbers of its lines can't be told: {error or 'macros hide them'}")
-        while len(_asked) >= _KEPT:
-            _asked.pop(next(iter(_asked), None), None)
-        _asked[key] = numbers
+        with _asked_lock:
+            while len(_asked) >= _KEPT:
+                del _asked[next(iter(_asked))]
+            _asked[key] = numbers
     return numbers
 
 

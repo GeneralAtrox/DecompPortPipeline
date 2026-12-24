@@ -23,8 +23,8 @@ from matching.starter import pretty_name
 from modes.mode_b_records import read_mode_b, record_of
 
 MAX_COMPARED = 8  # of a unit's functions, those of the same class first
-MAX_OTHER_BYTES = 280  # of the one from another unit
-MAX_BOTH_BYTES = 560  # which leaves room for the style card and the inline functions
+MAX_OTHER_BYTES = 700  # of the one from another unit
+MAX_BOTH_BYTES = 1400  # the dossier still leaves room for the style card and the inline functions
 
 
 class Neighbors:

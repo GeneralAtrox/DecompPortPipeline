@@ -7,18 +7,11 @@ from typing import Iterator
 
 from matching.cxx_source import ASSIGNMENTS, Node, Range, Stmt
 from matching.cxx_types import TypedFunction
+from matching.rewrites_alias import around, cast_member_hoist, param_ref_alias
 from matching.rewrites_flow import MIRRORED, Edits
 
 COMMUTATIVE = frozenset("+ * & | ^ == !=".split())
 _MAX_RUN = 8
-
-
-def around(fn: TypedFunction, stmt: Stmt, before: str, changed: Edits) -> Edits:
-    """`before` put in front of a statement that is changed too, in a scope of their own."""
-    if stmt.kind == "decl":
-        return [fn.before(stmt.lo, before + " "), *changed]
-    end = fn.toks[stmt.hi - 1].end
-    return [fn.before(stmt.lo, "{ " + before + " "), *changed, (end, end, " }")]
 
 
 def assignment(fn: TypedFunction, stmt: Stmt) -> tuple[Range, str, Range] | None:
@@ -164,7 +157,8 @@ def _chains(fn: TypedFunction) -> dict[str, list[Range]]:
 
 def hoisted_load(fn: TypedFunction) -> Iterator[Edits]:
     """A member read once and kept in a local, from the start or from its first use; and the
-    reverse, a local replaced by reading the member each time."""
+    reverse, a local replaced by reading the member each time. A member that is cast first."""
+    yield from cast_member_hoist(fn)
     chains = _chains(fn)
     declared = {name for stmt in fn.statements() for name, *_ in fn.declared(stmt)}
     for text, places in sorted(chains.items(), key=lambda item: -len(item[1])):
@@ -304,7 +298,8 @@ def ref_hoist(fn: TypedFunction) -> Iterator[Edits]:
 def store_via_ref(fn: TypedFunction) -> Iterator[Edits]:
     """`T& ref = place; ref = value;` for a store, and the reverse. The reference can also last to
     the end of the block, or stand for the whole object that is stored to, or for a place that is
-    named more than once."""
+    named more than once, or for a parameter whose members are."""
+    yield from param_ref_alias(fn)
     for stmt in fn.statements():
         for name, kind, value in fn.declared(stmt):
             if kind.endswith("&"):

@@ -12,8 +12,10 @@ from __future__ import annotations
 import ntpath
 import os
 import re
+import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future
 from pathlib import Path
 
 from core.header_escape import include_folders, shown_folders
@@ -123,7 +125,9 @@ def _check_reads(listed: bytes, places: _Places) -> None:
 
 
 _BASELINES = 32
-_baselines: dict[tuple[str, tuple[Path, ...]], Parts] = {}  # what each became, only in memory
+# What each became, only in memory. The builds of a unit, and tries at its functions, ask at once.
+_baselines: dict[tuple[str, tuple[Path, ...]], Future[Parts]] = {}
+_baselines_lock = threading.Lock()
 
 
 def _expanded(job, source: bytes, folder: Path, places: _Places, plain: bytes = b"") -> Parts:
@@ -153,14 +157,30 @@ def _with_any_folder(text: bytes, spelled: Sequence[bytes]) -> bytes:
 
 def _baseline(job, before: bytes, source: bytes, folder: Path, places: _Places) -> Parts:
     """The same for what a unit was before, with the line numbers that it has in `source`. Every try
-    at its functions asks for that again."""
+    at its functions asks for that again: the first compiles and the others wait for it. A failure
+    is kept for nobody, so that each of them then asks the compiler itself."""
     text = aligned(before, source, job, folder)
     key = job.key(text), tuple(sorted(places.roots))
-    if (parts := _baselines.get(key)) is None:
+    while True:
+        with _baselines_lock:
+            found = _baselines.get(key)
+            if found is None:
+                while len(_baselines) >= _BASELINES:
+                    del _baselines[next(iter(_baselines))]
+                mine = _baselines[key] = Future()
+        if found is None:
+            break
+        if found.exception() is None:
+            return found.result()
+    try:
         parts = _expanded(job, text, folder, places, before)
-        while len(_baselines) >= _BASELINES:
-            _baselines.pop(next(iter(_baselines), None), None)
-        _baselines[key] = parts
+    except BaseException as error:
+        with _baselines_lock:
+            if _baselines.get(key) is mine:
+                del _baselines[key]
+        mine.set_exception(error)
+        raise
+    mine.set_result(parts)
     return parts
 
 

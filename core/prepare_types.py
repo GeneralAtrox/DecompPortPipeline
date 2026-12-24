@@ -24,10 +24,13 @@ from core.lean_select import UnitNotFound, project_classes
 from core.onboard import Workspace
 from core.onboard_headers import current_wave, header_roots
 from core.prepare_inputs import scope_of
-from matching.dossier import InlineFunction, inline_functions, inline_hint, macro_hint
+from matching.dossier import MAX_HINT_BYTES, InlineFunction, inline_functions, inline_hint, macro_hint
 from matching.starter import codewarrior_parameters, pretty_name
 
 MAX_TYPE_LINES = 60
+MAX_OWN_INLINE_BYTES = 900  # of the bodies that follow a lean header
+MAX_OWN_BODY_BYTES = 400  # of one of them, which is one line
+MAX_OWN_HINT_BYTES = 240  # what a dossier keeps free for hints holds one of these
 MAX_HINTS = 10
 MAX_NAMES_BYTES = 200  # of one line that only names inline functions
 MAX_NAMED_TYPES = 2
@@ -165,7 +168,11 @@ class Types:
         return _header_id(self._tree.sources) if self._tree else ""
 
     def of(self, name: str) -> tuple[str, ...]:
-        scope = scope_of(name)
+        """A lean header has no bodies, and a long one is cut. So the class's own inline functions
+        follow with theirs, wherever in the class they stand."""
+        return self._lines(scope_of(name))
+
+    def _lines(self, scope: str) -> tuple[str, ...]:
         if self._tree is None or not scope:
             return ()
         if scope not in self._known:
@@ -176,25 +183,43 @@ class Types:
             lines = [x for x in text.splitlines() if x.strip() and x.lstrip()[:2] not in _ASIDE]
             if len(lines) > MAX_TYPE_LINES:
                 lines = [*lines[:MAX_TYPE_LINES], f"… {len(lines) - MAX_TYPE_LINES} more lines"]
-            self._known[scope] = tuple(lines)
+            self._known[scope] = (*lines, *self._own_inlines(scope))
         return self._known[scope]
+
+    def _own_inlines(self, scope: str) -> list[str]:
+        found, room = [], MAX_OWN_INLINE_BYTES
+        for decl in self._with_bases(scope.rpartition("::")[2])[:1]:
+            for one in self._class(decl).inlines:
+                line = inline_hint(one, MAX_OWN_BODY_BYTES)
+                if one.body and len(line.encode("utf-8")) < room:
+                    found.append(line)
+                    room -= len(line.encode("utf-8")) + 1
+        return found
 
     # --- inline functions and macros ----------------------------------------------------------
 
     def hints(self, seen: Evidence) -> tuple[str, ...]:
         """The inline functions of the types that a function works with, and the macros, the ones that
         its code speaks for first. The best macro stands second, and then the names of what else each
-        type has: often nothing in the code tells which of them it was."""
+        type has: often nothing in the code tells which of them it was. An inline function of the
+        class itself comes before all others if anything in the code speaks for it."""
         if self._tree is None:
             return ()
         inlines, macros, names, classes = [], [], [], list(self._classes_of(seen))
-        own = self._with_bases(next(iter(seen.features.types), ""))
+        scope = next(iter(seen.features.types), "")
+        own, shown_of_own = self._with_bases(scope), "\n".join(self._lines(scope))
+        mine: list[str] = []
         for rank, (shift, one) in enumerate(classes):
             near = [(-one.nearness(inline.body, seen, shift), rank, inline) for inline in one.inlines]
             near = sorted((n for n in near if not self._is_called(n[2], seen)), key=lambda n: n[0])
-            inlines += [(value, rank, inline_hint(inline)) for value, rank, inline in near]
-            if near and one.decl not in own:  # those are in the lean header
-                calls = _calls_of(one.decl.name, [inline for *_, inline in near])
+            size = MAX_OWN_HINT_BYTES if one.decl in own[:1] else MAX_HINT_BYTES
+            inlines += [(value, rank, inline_hint(inline, size)) for value, rank, inline in near]
+            if one.decl in own[:1]:
+                mine = [inline_hint(inline, size) for value, _, inline in near if value < 0]
+            calls = _calls_of(one.decl.name, [inline for *_, inline in near])
+            if one.decl in own:  # what is left of the lean header names the others
+                calls = [call for call in calls if f"{call.partition('(')[0]}(" not in shown_of_own]
+            if calls:
                 names.append((near[0][0], rank, _names_line(one.decl.name, calls)))
         for macro, file in self._macros:
             if value := self._macro_value(macro, file, seen, classes):
@@ -204,7 +229,7 @@ class Types:
         shown = [text for *_, text in sorted(macros)]
         named = [text for *_, text in sorted(names)][:MAX_NAMED_TYPES]
         named.insert(1, _names_line("macros", [call for _, call, _ in sorted(macros)[1:]]))
-        found = [*best[:1], *shown[:1], *named, *best[1:4], *shown[1:3], *best[4:]]
+        found = [*mine[:1], *best[:1], *shown[:1], *named, *best[1:4], *shown[1:3], *best[4:]]
         return tuple(dict.fromkeys(filter(None, found)))[:MAX_HINTS]
 
     @staticmethod

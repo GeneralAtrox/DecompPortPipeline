@@ -9,7 +9,7 @@ from typing import Collection, Iterator, Sequence
 from core.header_parse import closing_brace, squeeze, without_comments
 from matching.cxx_source import FunctionSource, SourceError
 
-MAX_NEIGHBOR_BYTES = 450
+MAX_NEIGHBOR_BYTES = 700
 MAX_HINT_BYTES = 150
 MAX_NEIGHBORS = 2
 MAX_NEIGHBORS_READ = 24
@@ -71,10 +71,10 @@ def inline_functions(code: str) -> Iterator[InlineFunction]:
         start = at
 
 
-def inline_hint(one: InlineFunction) -> str:
-    """The signature and how the body begins, on one line."""
-    lead = clip(one.signature, 100)
-    return f"{lead} {{ {clip(one.body, MAX_HINT_BYTES - len(lead.encode()) - 5)} }}" if one.body else f"{lead} {{}}"
+def inline_hint(one: InlineFunction, limit: int = MAX_HINT_BYTES) -> str:
+    """The signature and how the body begins, on one line of up to `limit` bytes."""
+    lead = clip(one.signature, limit - 50)
+    return f"{lead} {{ {clip(one.body, limit - len(lead.encode()) - 5)} }}" if one.body else f"{lead} {{}}"
 
 
 def macro_hint(call: str, body: str) -> str:
