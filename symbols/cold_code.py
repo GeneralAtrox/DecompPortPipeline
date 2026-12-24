@@ -7,6 +7,7 @@ from __future__ import annotations
 import bisect
 import re
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from typing import NamedTuple
@@ -26,6 +27,8 @@ REGISTERS |= {f"{name[1]}{half}": (name, 1) for name in _FULL[:4] for half in "l
 _TERM = re.compile(r"([+-]?)\s*([a-z]+|0x[0-9a-f]+|\d+)(?:\*(\d))?")
 _ENDS = frozenset({"ret", "retf", "jmp", "int3", "hlt", "ud2", "iretd"})
 _MAX_TABLE = 1024
+_WINDOW = 128  # bytes to decode at once: most of them are never reached from one branch
+_LONGEST = 15  # bytes of an x86 instruction
 _IMPORT_JUMP = b"\xff\x25"  # these stand one behind the other, without padding
 
 
@@ -176,6 +179,22 @@ class ColdImage:
             found.append(target)
         return found
 
+    def _decode(self, data: bytes, base: int, at: int, limit: int) -> Iterator[tuple]:
+        """Instructions from `at` on. Capstone decodes all that it is given before it returns the
+        first one, so it gets a window at a time, and what the window's end may cut is left to the
+        next one."""
+        while at < limit:
+            end = min(at + _WINDOW, limit)
+            whole = end if end == limit else end - _LONGEST
+            before = at
+            for found in self._decoder.disasm_lite(data[at - base : end - base], at):
+                if found[0] > whole:
+                    break
+                yield found
+                at = found[0] + found[1]
+            if at == before or at <= whole and at < limit:
+                return  # these bytes are no instruction
+
     def _walk(self, start: int) -> ColdCode:
         limit = self._limit(start)
         section = self.image.section_at(start)
@@ -188,9 +207,7 @@ class ColdImage:
             at = work.pop()
             if at in seen or not start <= at < limit:
                 continue
-            for va, size, name, text in self._decoder.disasm_lite(
-                data[at - base : limit - base], at
-            ):
+            for va, size, name, text in self._decode(data, base, at, limit):
                 if va in seen:
                     leaders.add(va)
                     break

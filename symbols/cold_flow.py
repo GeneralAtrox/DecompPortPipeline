@@ -10,6 +10,7 @@ from symbols.cold_places import Places
 
 _MAX_VISITS = 4  # of one block, each with other registers holding objects
 _MAX_ALLOCATION = 0x100000
+_MAX_ARGUMENTS = 0x400  # bytes that are looked through for one call
 _READ_ONLY = frozenset({"cmp", "test", "bt", "push"})
 _WRITE_ONLY = frozenset({"mov", "movzx", "movsx", "lea", "pop", "bsf", "bsr"})
 
@@ -149,6 +150,8 @@ class Flow(Places):
         state, source = self.state, insn.ops[0]
         opening = self._opening and source in ("ecx", "edx")  # room for a local, more often
         value = state.regs.get(source) if opening else self._value(source, "push")
+        if opening and self.is_unoptimised:
+            value = None  # what is to be kept is stored with a `mov` after this
         if state.sp is None:
             return
         state.sp -= 4
@@ -222,7 +225,9 @@ class Flow(Places):
         cleaned = None
         for later in after:
             if later.name == "add" and later.ops[0] == "esp":
-                cleaned = later.ops[1]
+                by = later.ops[1]
+                if isinstance(by, int) and by < 0x80000000:  # below 0 it makes room, for the next call
+                    cleaned = by
             elif later.name == "pop" and later.ops[0] == "ecx":
                 cleaned = (cleaned or 0) + 4
                 continue
@@ -243,10 +248,10 @@ class Flow(Places):
         if top is None and not state.pushes and "ecx" in state.fresh:
             top = state.regs.get("ecx")
         if state.sp is not None:
-            for at in range(state.sp, state.sp + (pops or cleaned or 0), 4):
+            for at in range(state.sp, state.sp + min(pops or cleaned or 0, _MAX_ARGUMENTS), 4):
                 value = state.stack.get(at)
                 self._note_entry(value)
-                if target and value and value[0] in "FAX":
+                if target:
                     out.passed.add((target, at - state.sp + 4, value))
             state.sp += pops
             state.pushes = [at for at in state.pushes if at >= state.sp]

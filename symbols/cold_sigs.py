@@ -9,13 +9,17 @@ from collections import Counter, defaultdict
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
-from symbols.cold_code import ColdCode
+from symbols.cold_code import ColdCode, Mem
 from symbols.cold_facts import CallSite, Summary
 
 THISCALL, FASTCALL, STDCALL, CDECL = "__thiscall", "__fastcall", "__stdcall", "__cdecl"
 _RESULTS = {"fp": "float", "eax": "uint32_t", "ax": "uint16_t", "al": "uint8_t"}  # strongest first
 _FASTCALL_SHARE = 0.03  # of a program's functions, from which on /Gr was likely its default
 _MIN_SITES_SHARE = 0.5
+_SPILL_SHARE = 0.5  # of framed functions that get something in `ecx`; optimised programs have under 0.2
+_FRAME = (("push", ("ebp",)), ("mov", ("ebp", "esp")))
+_TELLING_SLOTS = 5  # a class where no method uses the object, and all have arguments, is no accident
+_IUNKNOWN = (12, 4, 4)  # what QueryInterface, AddRef and Release take off the stack
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +79,44 @@ def _dereferenced(summaries: Mapping[int, Summary]) -> set[int]:
     return using
 
 
+def _opening(code: ColdCode) -> list:
+    """The first instructions of a function that sets up a frame."""
+    insns = code.blocks[code.va].insns if code.va in code.blocks else []
+    return insns if tuple((insn.name, insn.ops) for insn in insns[:2]) == _FRAME else []
+
+
+def _spills(code: ColdCode) -> bool:
+    return any(
+        insn.name == "mov" and insn.ops[1] == "ecx" and isinstance(insn.ops[0], Mem)
+        and insn.ops[0].base == "ebp" and insn.ops[0].disp < 0 for insn in _opening(code)
+    )  # fmt: skip
+
+
+def is_unoptimised(functions: Mapping[int, ColdCode], live: Collection[int]) -> bool:
+    """Whether methods store the `ecx` they get before anything else, needed or not."""
+    framed = [va for va in live if va in functions and _opening(functions[va])]
+    return sum(_spills(functions[va]) for va in framed) > _SPILL_SHARE * max(len(framed), 1)
+
+
+def stack_methods(
+    functions: Mapping[int, ColdCode], live: Collection[int], pops: Mapping[int, int | None],
+    tables: Collection[tuple[int, ...]],
+) -> set[int]:  # fmt: skip
+    """Functions in vtables that get the object on the stack, as COM has it. Not to use `ecx` proves
+    little by itself, as a method need not use its object. It does in a program that is not
+    optimised, where every other method stores `ecx` first, and in a table that opens as IUnknown's
+    or has no function without arguments."""
+    must_spill, found = is_unoptimised(functions, live), set()
+    for slots in tables:
+        silent = [va for va in slots if pops.get(va) and va not in live]
+        is_com = len(silent) >= 3 and (
+            tuple(pops.get(va) for va in slots[:3]) == _IUNKNOWN and silent[:3] == list(slots[:3])
+            or len(silent) == len(slots) >= _TELLING_SLOTS
+        )
+        found.update(va for va in silent if is_com or must_spill and _opening(functions[va]))
+    return found
+
+
 def argument_votes(sites: Collection[CallSite], least: int) -> int:
     """Bytes that callers push for a `__cdecl` function. One `add esp` may clean up for several
     calls, so what it says counts most where the pushes agree with it."""
@@ -113,9 +155,9 @@ class _Results:
 
 def recover_signatures(
     functions: Mapping[int, ColdCode], summaries: Mapping[int, Summary],
-    slots: Collection[int] = (), methods: Collection[int] = (),
+    tables: Collection[tuple[int, ...]] = (), methods: Collection[int] = (),
 ) -> dict[int, ColdSignature]:  # fmt: skip
-    """`slots` are functions in vtables, `methods` those that get an object in `ecx` for sure."""
+    """`tables` are the functions of each vtable, `methods` those that get an object in `ecx` for sure."""
     live, pops = live_registers(summaries), resolve_pops(functions)
     sites: dict[int, list[CallSite]] = defaultdict(list)
     for summary in summaries.values():
@@ -124,13 +166,17 @@ def recover_signatures(
     both = live["ecx"] & live["edx"]
     is_fastcall_program = len(both) > _FASTCALL_SHARE * max(len(functions), 1)
     addressed = _dereferenced(summaries) if is_fastcall_program else set()
+    slots = {va for table in tables for va in table}
+    on_stack = stack_methods(functions, live["ecx"], pops, tables)
     results, found = _Results(summaries), {}
     for va, code in functions.items():
         taken, calls = pops[va] or 0, sites.get(va, [])
         written = Counter(register for site in calls for register in site.fresh)
         telling = sum(not site.idle for site in calls)
         given = {name for name, n in written.items() if n > _MIN_SITES_SHARE * telling}
-        if va in slots:
+        if va in on_stack:
+            convention = STDCALL
+        elif va in slots:
             convention = THISCALL
         elif va in both:
             convention = FASTCALL

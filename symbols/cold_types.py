@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from dataclasses import replace
 
 from formats.base import BinaryImage
@@ -20,7 +20,9 @@ from symbols.cold_floats import spread_floats
 from symbols.cold_flow import Flow
 from symbols.cold_layout import extent, resolve_fields
 from symbols.cold_model import ColdClass, ColdProgram, Draft, classes_by
-from symbols.cold_sigs import live_registers, recover_signatures, resolve_pops
+from symbols.cold_sigs import (
+    is_unoptimised, live_registers, recover_signatures, resolve_pops,
+)  # fmt: skip
 from symbols.cold_thunks import without_link_thunks
 from symbols.rtti import VTable, extract_rtti
 
@@ -62,6 +64,7 @@ class _Recovery:
         early = {va: flow.run(code) for va, code in self.functions.items()}
         special |= dict.fromkeys(x87_imports(self.functions, early), -1)
         flow.argument_bytes = {va: summary.argument_bytes for va, summary in early.items()}
+        flow.is_unoptimised = is_unoptimised(self.functions, live_registers(early)["ecx"])
         flow.returns_this = {va for va, summary in early.items() if summary.returns_this}
         found = {va: flow.run(code) for va, code in self.functions.items()}
         spread_floats(found)
@@ -124,21 +127,64 @@ class _Recovery:
                      and self.table_of.get(value, ("", 1))[1] == 0]  # fmt: skip
             if names:
                 stored[va] = names
+        callers = self._destroyed_by(stored)
         for va, names in stored.items():
-            slots = self.drafts[names[0]].tables[0].slots
-            is_destructor = va in slots or any(
-                ("call", "T", 0, va) in self.summaries[slot].events for slot in slots
-            )
+            users = callers.get(va, {})
+            is_destructor = bool(users)
             own = names[0] if is_destructor else names[-1]
             for name in names:  # RTTI knows better
                 if {base for base, _ in self._ancestors(name)} >= set(names):
                     own = name
+            if is_destructor and names[0] not in users:
+                # Of a class derived from that one: the store of its own table was dropped, as this
+                # one follows at once. What it does to the object says nothing of the base.
+                owners = [name for name, is_base in users.items() if not is_base]
+                for name in owners:
+                    self._chain([name, *names])
+                for name, is_base in users.items():
+                    if is_base and len(owners) == 1:
+                        self._chain([name, *owners])
+                continue
             self.drafts[own].seeds.add((va, 0))
             if not is_destructor:
                 self.makers[va] = own
             chain = names if is_destructor else names[::-1]
             self._chain(chain[chain.index(own) :])
         self._bases_from_calls(stored)
+
+    def _destroyed_by(self, stored: Mapping[int, list[str]]) -> dict[int, dict[str, bool]]:
+        """What the virtual functions of each class call for the object itself, and the destructors
+        among that in turn: its own destructor, or (True) that of a base."""
+        found: dict[int, dict[str, bool]] = defaultdict(dict)
+        for name, draft in self.drafts.items():
+            slots = draft.tables[0].slots if draft.tables else ()
+            work = [(slot, False) for slot in slots]
+            for slot in slots:
+                found[slot][name] = False
+            while work:
+                va, is_inside = work.pop()
+                has_stored = is_inside  # then only a base's table can follow
+                for what, root, offset, value in self.summaries[va].events:
+                    if root != "T" or offset:
+                        continue
+                    has_stored |= what == "store"
+                    if what != "call" or value not in stored or self._makes(value, name, stored):
+                        continue
+                    if found[value].get(name, 2) > has_stored:
+                        found[value][name] = has_stored
+                        work.append((value, True))
+        return found
+
+    def _makes(self, va: int, name: str, stored: Mapping[int, list[str]]) -> bool:
+        """Whether a function stores the class's table behind what a base does: a constructor, which a
+        virtual function can call as well. A destructor stores it first, or not at all."""
+        for what, root, offset, value in self.summaries[va].events:
+            if root == "T" and offset == 0:
+                if what == "store":
+                    return name in stored[va] and stored[va][0] != name
+                if value in stored:
+                    return name in stored[va]
+        return False
 
     def _chain(self, names: list[str]) -> None:
         """Each class in turn derives from the next one, unless RTTI has said so already."""
@@ -328,9 +374,9 @@ def recover_cold_program(image: BinaryImage) -> ColdProgram:
             if base in drafts and offset >= 0:
                 drafts[name].absorb(drafts[base], offset)
     classes = [_layout(draft, sizes[name]) for name, draft in drafts.items()]
-    slots = {slot for one in classes for table in one.tables for slot in table.slots}
+    tables = {table.slots for one in classes for table in one.tables}
     methods = {va for one in classes for va in one.methods}
-    signatures = recover_signatures(recovery.functions, recovery.summaries, slots, methods)
+    signatures = recover_signatures(recovery.functions, recovery.summaries, tables, methods)
     classes = [replace(one, size=max(one.size, _of_bases(one, classes_by(classes)))) if (
         one.size_source == "access") else one for one in classes]  # fmt: skip
     return ColdProgram(

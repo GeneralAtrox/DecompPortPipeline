@@ -194,7 +194,7 @@ D:\DecompilePipeline\
 │   ├── cold_facts.py             # The facts gathered of one function, the values they are made of, and x87 code
 │   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
 │   ├── cold_flow.py              # Follows `this`, arguments and results through one function
-│   ├── cold_floats.py            # Floats that code only ever moves as integers
+│   ├── cold_floats.py            # Floats that code only ever moves as integers, as most callers have it
 │   ├── cold_layout.py            # From the reads and writes of an object to its fields
 │   ├── cold_sigs.py              # Calling conventions, argument bytes and results of functions without names
 │   ├── cold_thunks.py            # Takes out the jump table of an incremental link
@@ -202,6 +202,8 @@ D:\DecompilePipeline\
 │   ├── cold_truth.py             # What a program's own PDB says, as the held-out truth
 │   ├── cold_eval.py              # Scores `cold_types` against it (`python -m symbols.cold_eval game.exe game.pdb`)
 │   ├── cold_fixtures.py          # Two small programs with known classes, with and without RTTI, for the plants
+│   ├── cold_shapes.py            # Two more programs: a debug build with a jump table and COM, and an optimised one
+│   ├── cold_shape_plants.py      # Wrong answers for real games that must not come back, asked of `cold_shapes`
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

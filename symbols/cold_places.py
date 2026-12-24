@@ -23,6 +23,7 @@ class Places:
         self.helpers: Mapping[int, str] = {}  # `frame_helpers`
         self.returns_this: set[int] = set()  # constructors, as an earlier run found them
         self.argument_bytes: Mapping[int, int] = {}  # of functions, also from an earlier run
+        self.is_unoptimised = False  # `cold_sigs.is_unoptimised`, from an earlier run as well
         self.state, self.out = State(), Summary(0)
 
     def _read(self, register: str, address: bool = False) -> tuple | None:
