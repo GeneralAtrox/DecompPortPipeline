@@ -353,13 +353,13 @@ def build_slots(parent: Path) -> Probe:
 
 
 def build_copies(parent: Path, is_small: bool) -> Probe:
-    return _build_twice(parent, is_small, "COPIES", COPY_SOURCE)
+    return build_twice(parent, is_small, "COPIES", COPY_SOURCE)
 
 
 def build_rooms(parent: Path, is_small: bool) -> Probe:
-    return _build_twice(parent, is_small, "ROOMS", ROOM_SOURCE)
+    return build_twice(parent, is_small, "ROOMS", ROOM_SOURCE)
 
 
-def _build_twice(parent: Path, is_small: bool, name: str, source: str) -> Probe:
+def build_twice(parent: Path, is_small: bool, name: str, source: str) -> Probe:
     size, options = "SMALL" if is_small else "FAST", ("/O1" if is_small else "/O2", "/Ob1")
     return build_probe(parent, False, size, name, source=source, options=options)

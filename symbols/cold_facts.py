@@ -10,6 +10,7 @@ one path only is still followed there. Values are small tuples:
     ("A", offset)        the argument that lies there
     ("K", number)        a constant        ("E", register)  a register the caller owns
     ("X",)               a `float` that was put where an argument goes
+    ("L",)               what a callee left in `ecx`, that is of no use to anybody
     ("W", value, offset) the dword that was read from where another value points to
 """
 from __future__ import annotations
@@ -32,6 +33,8 @@ X87 |= dict.fromkeys(
      "fstsw fstcw fclex finit fstenv fsave").split(),
     (0, 0),
 )
+_MAX_BASES = 4  # one below the other
+LEFT = ("L",)
 FP_RESERVE = 8  # depth to start with in a function that takes arguments on the x87 stack
 
 
@@ -150,6 +153,24 @@ def x87_imports(functions: Mapping[int, ColdCode], summaries: Mapping[int, Summa
                 votes[site.target] += 1 if site.has_x87 and not site.pushed else -1
     whole = {target for summary in summaries.values() for target, how in summary.results if how == "eax"}
     return {va for va, count in votes.items() if count > 0 and va in whole}
+
+
+def object_bytes(summaries: Mapping[int, Summary]) -> dict[int, int]:
+    """How much of the object in `ecx` each function is seen to use, itself or through those that it
+    passes the object on to, as a constructor does for a base or a member. It can be larger."""
+    found, calls = {}, []
+    for va, summary in summaries.items():
+        ends = [at + int(kind[1:]) if kind[1:].isdigit() else at + 4
+                for root, at, kind in summary.accesses if root == "T"]  # fmt: skip
+        for what, root, at, value in summary.events:
+            if root == "T":
+                ends.append(at + 4 if what == "store" else at)
+                calls += [(va, at, value)] if what == "call" else []
+        found[va] = max(ends, default=0) + 3 & ~3
+    for _ in range(_MAX_BASES):
+        for va, at, target in calls:
+            found[va] = max(found[va], at + found.get(target, 0) if found.get(target) else 0)
+    return found
 
 
 def frame_helpers(functions: Mapping[int, ColdCode]) -> dict[int, str]:

@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections import defaultdict
 
+from symbols.cold_ahead import copied_bytes, is_copying
 from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem
-from symbols.cold_facts import X87, CallSite, State, Summary
+from symbols.cold_facts import LEFT, X87, CallSite, State, Summary
 from symbols.cold_places import object_of
-from symbols.cold_stack import Stack, copied_bytes, drop_below, is_copying
+from symbols.cold_stack import Stack, drop_below
 
 _MAX_VISITS = 4  # of one block, each with other registers holding objects
 _MAX_LATER = 64  # instructions, from which on no further block is looked at
@@ -104,7 +105,11 @@ class Flow(Stack):
 
     def _do_mov(self, insn: Insn) -> None:
         target, source = insn.ops
-        value = self._value(source)
+        value, state = self._value(source), self.state
+        if source == "esp" and target != "ebp" and (
+            state.sp in state.pushes or any(state.sp == one[0] for one in state.open + state.spent)
+        ):
+            state.stack.pop(state.sp, None)  # an argument is about to be made there
         if isinstance(target, Mem):
             self._store(target, value, self._kind("mov", target.size))
         else:
@@ -173,20 +178,22 @@ class Flow(Stack):
 
     def _do_push(self, insn: Insn) -> None:
         state, source, later = self.state, insn.ops[0], self._later()
-        opening = self._opening and source in ("ecx", "edx")  # room for a local, more often
+        opening, is_room = self._opening and source in ("ecx", "edx"), False  # for a local, more often
         if opening and self._opens_with_arguments(4, later):
-            opening, value = False, None
+            opening, value, is_room = False, None, True
         elif not opening and isinstance(source, str) and self._only_makes_room(later):
-            value = None  # `push ecx; fstp [esp]` passes a `float`, not `ecx`
+            value, is_room = None, True  # `push ecx; fstp [esp]` passes a `float`, not `ecx`
             self._note_room(4, later)
         else:
             value = state.regs.get(source) if opening else self._value(source, "push")
-        if opening and self.is_unoptimised:
+        if opening and (self.is_unoptimised or self._only_makes_room(later, True)):
             value = None  # what is to be kept is stored with a `mov` after this
         if state.sp is None:
             return
         state.sp -= 4
         state.stack[state.sp] = value
+        if is_room:
+            del state.stack[state.sp]  # as `sub esp` leaves it
         if not (value and value[0] == "E" or opening):
             state.pushes.append(state.sp)
 
@@ -263,13 +270,15 @@ class Flow(Stack):
             out.pointers.add(value[1:])
         if target in self.helpers:
             return self._frame_helper(self.helpers[target])
-        function = target if isinstance(operand, int) else 0
+        function, made = target if isinstance(operand, int) else 0, self._new_object()
         cleaned = self._cleaned_behind(after, function)
         self._gather_arguments(function)
         # What lies there before a callee without arguments is for a call around this one: `f(g(), a)`.
         pushed, pops = 0 if function in self.takes_none else len(state.pushes), self.pops.get(function)
         if cleaned and not pops:  # nor is the rest, behind the clean-up for this one
             pushed = min(pushed, cleaned // 4)
+        if made is not None:
+            pushed = (made - state.sp) // 4
         idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
         out.calls.append(CallSite(
             insn.va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0
@@ -289,12 +298,14 @@ class Flow(Stack):
                     out.passed.add((target, at - state.sp + 4, value))
             state.sp += pops
             drop_below(state, state.sp)
-        if not pops and cleaned is None:  # one `add esp` comes later, for several calls
+        if made is not None:
+            self._made(made, function, after)
+        elif not pops and cleaned is None:  # one `add esp` comes later, for several calls
             self._settle_arguments(function)
         elif not pops and 0 < cleaned < 4 * len(state.pushes):  # the rest is for a call around this one
             self._give_back(self._reachable())
         given = state.regs.get("ecx")
-        state.regs["ecx"] = state.regs["edx"] = None
+        state.regs["ecx"], state.regs["edx"] = LEFT, None
         state.regs["eax"] = given if target in self.returns_this else None
         if target not in self.returns_this and (
             top and top[0] == "K" and 4 <= top[1] < _MAX_ALLOCATION
