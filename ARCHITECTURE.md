@@ -227,6 +227,8 @@ D:\DecompilePipeline\
 │   ├── cold_branch_plants.py     # Wrong answers about these, asked of this program
 │   ├── cold_check_shapes.py      # One more: objects checked for NULL before a call, several callees in one block that are not known, and lone methods
 │   ├── cold_check_plants.py      # Wrong answers about these, asked of this program
+│   ├── cold_batch_shapes.py      # One more: objects compared with another one behind the check for NULL, pointers in a register, and one clean-up behind several calls
+│   ├── cold_batch_plants.py      # Wrong answers about these, asked of this program
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

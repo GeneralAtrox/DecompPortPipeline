@@ -16,13 +16,14 @@ _READ_ONLY = frozenset({"cmp", "test", "bt", "push"})
 _WRITE_ONLY = frozenset({"mov", "movzx", "movsx", "lea", "pop", "bsf", "bsr"})
 
 
-def _without_object(block: Block) -> int | None:
-    """Where a block goes on that ends with a check of `ecx` for NULL, if it is: a callee gets nothing there."""
+def _without_object(block: Block, check: int | None) -> int | None:
+    """Where a block goes on if `ecx` is NULL, when it ends with the check for that at `check`: a callee gets
+    nothing there. Where `ecx` is compared with anything else, both ways have what it had."""
     last = block.insns[-1]
     for insn in reversed(block.insns[:-1]) if last.name in ("je", "jne") else ():
         if insn.name in ("mov", "lea", "push", "pop") and insn.ops[0] != "ecx":
             continue  # these leave the flags as they are
-        if insn.name in ("test", "cmp", "or", "and") and "ecx" in insn.ops:
+        if insn.va == check:
             return last.ops[0] if last.name == "je" else last.va + last.size
         break
     return None
@@ -56,7 +57,7 @@ class Flow(Calls):
                 continue
             seen[at].add(key)
             self._block(block, state)
-            null = _without_object(block) if state.is_checked and len(block.after) > 1 else None
+            null = _without_object(block, self._check) if state.is_checked and len(block.after) > 1 else None
             for after in reversed(block.after):
                 work.append((after, state.copy()))
                 if after == null:
@@ -64,7 +65,7 @@ class Flow(Calls):
         return self.out
 
     def _block(self, block: Block, state: State) -> None:
-        self.state = state
+        self.state, self._check = state, None  # where the last check of `ecx` for NULL is
         for index, insn in enumerate(block.insns):
             name, self._after = insn.name, (block, index + 1)
             if self._opening:
@@ -163,7 +164,7 @@ class Flow(Calls):
         if target == "esp" and moved:
             for at in range(moved[1], min(value[1], moved[1] + 0x400), 4):
                 self.state.stack.pop(at, None)  # new locals hold nothing yet
-            drop_below(self.state, moved[1])
+            self._clean_up(moved[1])
 
     def _do_add(self, insn: Insn, sign: int = 1) -> None:
         state, size, later = self.state, insn.ops[-1], self._later()
@@ -203,18 +204,26 @@ class Flow(Calls):
     _do_xor = _do_and = _do_or = _constant
 
     def _do_test(self, insn: Insn) -> None:
-        """Whether there is an object in `ecx` is asked before it is used, and is no use of it."""
-        state, is_followed = self.state, self.state.is_followed
+        """Whether there is an object in `ecx` is asked before it is used, and is no use of it. To compare it
+        with another one is, and does not take back that it was checked."""
+        state, is_followed, is_check = self.state, self.state.is_followed, self._is_null_check(insn)
         if insn.name in ("test", "cmp"):
             self._other(insn)
         else:
             self._read(insn.ops[0])
-        if insn.ops in (("ecx", "ecx"), ("ecx", 0)) or insn.name == "cmp" and "ecx" in insn.ops and any(
-            isinstance(one, str) and state.regs.get(one) == ("K", 0) for one in insn.ops
-        ):
-            state.is_followed, state.is_checked = is_followed, not is_followed
+        if is_check:
+            state.is_followed, state.is_checked, self._check = is_followed, True, insn.va
 
     _do_cmp = _do_test
+
+    def _is_null_check(self, insn: Insn) -> bool:
+        """`test ecx, ecx` and the like, or `cmp` with 0, also with a register that is known to have it."""
+        if insn.name != "cmp":
+            return insn.ops == ("ecx", "ecx")
+        other = [one for one in insn.ops if one != "ecx"]
+        return len(other) == 1 and (
+            other[0] == 0 or isinstance(other[0], str) and self.state.regs.get(other[0]) == ("K", 0)
+        )
 
     def _do_push(self, insn: Insn) -> None:
         state, source, later = self.state, insn.ops[0], self._later()
@@ -251,6 +260,8 @@ class Flow(Calls):
         if state.sp is not None:
             value = state.stack.get(state.sp)
             state.sp += 4
+            if insn.ops[0] == "ecx":
+                self._clean_up(state.sp)
             drop_below(state, state.sp)
         if insn.ops[0] == "ecx" and value and value[0] == "S":
             value = None  # a clean-up: that was the place for the callee's result

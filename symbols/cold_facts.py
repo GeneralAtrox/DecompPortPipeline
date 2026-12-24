@@ -55,7 +55,11 @@ class CallSite:
     says that `ecx` still has what the caller got in it, by chance or not. `has_x87` says that a
     value is on the x87 stack, where only functions such as `_ftol` expect one. `held` tells of an `ecx`
     that was not written for this call alone: "object" that it has one, not used before, "left" that it is of
-    no use. A tuple is the value that it has, "checked" one that nothing is known of but that it is not NULL."""
+    no use. A tuple is the value that it has, "checked" one that nothing is known of but that it is not NULL.
+    `waiting` are the calls before, by their index, that left arguments which nobody has cleaned up yet, `rest`
+    the bytes of these. `left` are the places of its own that a clean-up behind a later call took off. It is None
+    if that proves nothing: a clean-up before did not take them all, though a caller does that for all its calls
+    at once, or a callee in between is not known and was guessed to take something."""
 
     va: int
     target: int
@@ -65,6 +69,9 @@ class CallSite:
     idle: bool = False
     has_x87: bool = False
     held: str | tuple = ""
+    waiting: tuple[int, ...] = ()
+    rest: int = 0
+    left: set[int] | None = field(default_factory=set)
 
 
 @dataclass

@@ -21,13 +21,15 @@ class Calls(Guess):
     def _call(self, insn: Insn, after: list[Insn]) -> None:
         state, out, operand = self.state, self.out, insn.ops[0]
         self._note_virtual(operand)
+        if isinstance(operand, str):
+            operand, value = self._at_slot(operand), self._read(operand)
+            if isinstance(operand, str) and value and value[0] == "F":
+                out.pointers.add(value[1:])
         target = operand if isinstance(operand, int) else 0
         if isinstance(operand, Mem):
             place = self._address(operand)
             target = place[1] if place and place[0] == "K" else 0  # an import, by its slot
             self._touch(place, "p4")
-        elif isinstance(operand, str) and (value := self._read(operand)) and value[0] == "F":
-            out.pointers.add(value[1:])
         if target in self.helpers:
             return self._frame_helper(self.helpers[target])
         function = self._function(operand)
@@ -47,6 +49,9 @@ class Calls(Guess):
         if made is not None:
             pushed = (made.start - state.sp) // 4
         out.calls.append(self._site(insn.va, target, pushed, cleaned))
+        if is_guess and pops:
+            for call in out.calls[-1].waiting:
+                out.calls[call].left = None
         self._pass_on(target)
         if is_guess and state.sp is not None:
             self._guessed.update(call for at, _, call in state.open if at < state.sp + pops)
@@ -88,7 +93,16 @@ class Calls(Guess):
     def _site(self, va: int, target: int, pushed: int = 0, cleaned: int | None = None) -> CallSite:
         state = self.state
         idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
-        return CallSite(va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0, self._held())
+        left = state.open + state.spent
+        waiting = tuple(sorted({call for _, _, call in left}))
+        if cleaned and cleaned < 4 * (pushed + len(left)):
+            is_theirs = cleaned == 4 * len(left) != 4 * pushed  # and this callee took its own
+            for call in waiting:
+                self.out.calls[call].left = {at for at, _, one in left if one == call} if is_theirs else None
+        return CallSite(
+            va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0, self._held(),
+            waiting, 4 * len(left),
+        )  # fmt: skip
 
     @staticmethod
     def _is_result_passed(after: list[Insn]) -> bool:
@@ -138,7 +152,7 @@ class Calls(Guess):
         elif value and value[0] == "F" and ("ecx" in self.state.fresh or self.state.is_checked):
             if target:
                 self.out.receivers.add((*value[1:], target))
-            else:
+            elif "ecx" in self.state.fresh:  # what is only checked can be a number, next to any call
                 self.out.pointers.add(value[1:])
         if self.state.regs.get("edx") == ("P", "D", 0):
             self.out.forwards["edx"].add(target)

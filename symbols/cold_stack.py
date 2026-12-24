@@ -17,7 +17,7 @@ Nothing but that call writes to it, so `cold_ahead` tells how many of the places
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 
 from symbols.cold_ahead import Ahead
 from symbols.cold_code import Insn, Mem
@@ -46,14 +46,35 @@ def takes_none(summaries: Mapping[int, Summary], pops: Mapping[int, int | None])
 
 def leaves_all(summaries: Mapping[int, Summary], pops: Mapping[int, int | None]) -> set[int]:
     """Imports and other pointers, by their slots, and what jumps to one, behind which most callers clean up
-    just what they pushed: such a callee leaves its arguments there. One caller alone tells little, as that
-    can be for an earlier call too."""
+    what they pushed, for each call or for several at once: such a callee leaves its arguments there. One
+    caller alone tells little, as that can be for an earlier call too."""
+    every = [site for summary in summaries.values() for site in summary.calls]
+    has_some = {va for va, one in summaries.items() if one.argument_bytes}
+    has_some |= {site.target for site in every if site.pushed and site.cleaned == 4 * site.pushed}
+    known = {va for va in has_some if pops.get(va) == 0} | {
+        site.target for site in every
+        if pops.get(site.target) is None and site.pushed and site.cleaned == 4 * site.pushed and not site.waiting
+    }  # fmt: skip
     sites: dict[int, list[bool]] = defaultdict(list)
     for summary in summaries.values():
-        for site in summary.calls:
+        for site, has_left in zip(summary.calls, _have_left(summary.calls, known)):
             if site.target and pops.get(site.target) is None and (site.pushed or site.cleaned):
-                sites[site.target].append(site.cleaned == 4 * site.pushed)
+                sites[site.target].append(has_left)
     return {target for target, answers in sites.items() if 2 * sum(answers) >= len(answers)}
+
+
+def _have_left(calls: Sequence[CallSite], known: Collection[int]) -> list[bool]:
+    """Whether each callee has left all its arguments, as far as the clean-ups show. One takes off all that
+    waits for it, so `f(a); g(b); add esp, 4` is for `f` alone if that is `known` to leave its argument."""
+    found = [site.cleaned == 4 * site.pushed or 0 < len(site.left or ()) == site.pushed for site in calls]
+    for index, site in enumerate(calls):
+        if site.rest and site.cleaned == site.rest + 4 * site.pushed:
+            found[index] = all(calls[at].left is not None for at in site.waiting)
+        elif site.rest and site.cleaned == site.rest and (
+            site.cleaned != 4 * site.pushed or all(calls[at].target in known for at in site.waiting)
+        ):
+            found[index] = False
+    return found
 
 
 class Stack(Ahead):
@@ -128,6 +149,13 @@ class Stack(Ahead):
             state.spent = state.spent + left
         else:
             state.open = state.open + left
+
+    def _clean_up(self, sp: int) -> None:
+        """The caller moves `esp` up to there. What earlier callees have left below is taken off for them."""
+        for at, _, call in self.state.open + self.state.spent:
+            if at < sp and self.out.calls[call].left is not None:
+                self.out.calls[call].left.add(at)
+        drop_below(self.state, sp)
 
     def _cleaned_behind(self, after: Sequence[Insn], callee: object) -> int | None:
         """Bytes that the caller takes off right behind a call, None if it does so later. A result can go

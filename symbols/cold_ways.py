@@ -61,27 +61,34 @@ class Ways(Places):
         """Where `esp` is behind what `_later` gave, from where the return address lies. None if every way
         from there has a callee that is not known, or ends with a frame."""
         kept = self._kept()
-        ways, seen = [(at, 0, "") for at in reversed(self._last.after)], set()
+        ways, seen = [(at, 0, "", {}) for at in reversed(self._last.after)], set()
         while ways and len(seen) < _MAX_BLOCKS:
-            at, moved, before = ways.pop()
+            at, moved, before, loaded = ways.pop()
             if at in seen or at not in self.code.blocks:
                 continue
             seen.add(at)
-            block = self.code.blocks[at]
+            block, loaded = self.code.blocks[at], dict(loaded)
             for insn in block.insns:
                 name, target = insn.name, insn.ops[0] if insn.ops else None
                 if name == "ret":
                     return -moved
                 if name == "pop" and target in kept and moved >= 0 and before != "push":
                     return kept[target] - moved
-                before = name
-                step = self._step(insn)
+                before, callee = name, follow_loads(insn, loaded)
+                step = self._taken_by(callee) if name == "call" else self._step(insn)
                 if step is None:
                     break
                 moved += step
             else:
-                ways += [(after, moved, before) for after in reversed(block.after)]
+                ways += [(after, moved, before, loaded) for after in reversed(block.after)]
         return None
+
+    def _at_slot(self, callee: object) -> object:
+        """A callee in a register as the pointer that it was loaded from, if that is a global or an import:
+        `mov esi, [slot]; call esi`. A field or the slot of a vtable is none, that can be another one each time."""
+        value = self.state.regs.get(callee) if isinstance(callee, str) else None
+        is_flat = value and value[0] == "F" and value[1][0] == "K" and not value[2]
+        return Mem(4, None, None, 1, value[1][1]) if is_flat else callee
 
     def _function(self, callee: object) -> int:
         """The function that an operand calls, 0 if that is not known. All that one pointer can point to is
@@ -94,11 +101,10 @@ class Ways(Places):
     def _taken_by(self, callee: object) -> int | None:
         """Bytes that a callee takes off, None if that is not known. A register that callees do not change
         can have one for several calls."""
+        callee = self._at_slot(callee) if callee in SAVED else callee
         slot = callee if isinstance(callee, int) else None
         if isinstance(callee, Mem) and callee.base is None and callee.index is None:
             slot = callee.disp
-        elif callee in SAVED and (value := self.state.regs.get(callee)) and value[0] == "F" and value[1][0] == "K":
-            slot = value[1][1]
         if slot in self.leaves_all:
             return 0
         function = self._function(callee)
@@ -118,3 +124,13 @@ class Ways(Places):
         if name not in ("add", "sub") or not isinstance(insn.ops[1], int):
             return None
         return (insn.ops[1] - (insn.ops[1] >> 31 << 32)) * (1 if name == "add" else -1)
+
+
+def follow_loads(insn: Insn, loaded: dict[str, object]) -> object:
+    """What a `call` that lies ahead has as its operand, a register as what was loaded into it on the way."""
+    target = insn.ops[0] if insn.ops else None
+    if insn.name == "call":
+        return loaded.get(target, target) if isinstance(target, str) else target
+    if target in SAVED and insn.name not in ("push", "cmp", "test"):
+        loaded[target] = insn.ops[1] if insn.name == "mov" else None
+    return target

@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from symbols.cold_code import Insn, Mem
 from symbols.cold_facts import SAVED
 from symbols.cold_stack import Stack
+from symbols.cold_ways import follow_loads
 
 
 class Guess(Stack):
@@ -31,7 +32,7 @@ class Guess(Stack):
         more, guess, is_seen, count = 0, likely, False, 1  # `more` bytes, as if this callee took nothing
         own = outer = 0  # pushed for the next callee, and up to the result of the last one
         others: list[tuple[int, int]] = []  # the same of each other callee that is not known
-        loaded: dict[str, object] = {}  # registers that callees do not change
+        loaded = {name: self._at_slot(name) for name in SAVED}  # registers that callees do not change
         kept, before, is_result = self._kept(), "", True  # `eax` has what the last callee returned
         saved = {name for name, value in state.regs.items() if value and value[0] == "E"}
         for insn in later:
@@ -39,10 +40,8 @@ class Guess(Stack):
             if name == "ret" or name == "pop" and target in kept and before != "push":
                 level = kept[target] if name == "pop" else 0
                 break
-            if name == "mov" and target in SAVED:
-                loaded[target] = insn.ops[1]
-            elif name == "call":
-                target = loaded.get(target, target)  # `mov esi, [slot]; call esi`
+            called, is_constant = follow_loads(insn, loaded), name == "pop" and before == "push"
+            target = called if name == "call" else target  # `mov esi, [slot]; call esi`
             before, step = name, self._taken_by(target) if name == "call" else self._step(insn)
             if name == "call" and target not in self.helpers:
                 if step is None and target == callee and is_fixed(callee):
@@ -58,6 +57,10 @@ class Guess(Stack):
             if step < 0 and name != "call" and target not in saved:  # else a register is kept only now
                 own -= step
                 outer = own if target == "eax" and is_result else outer
+            elif name == "pop" and (is_constant or target != "ecx"):  # `push 5; pop esi` is no argument
+                own = max(own - step, 0)
+                outer = min(outer, own)
+                saved.discard(target)
             elif step > 0 and target in ("esp", "ecx"):
                 more += _left_by(others, step - there - more)
             elif not step and name not in ("cmp", "test"):
@@ -74,14 +77,26 @@ class Guess(Stack):
         if is_seen and others:
             return guess
         rest = more - state.sp + level
-        return min(_share(max(rest + _left_by(others, -rest), 0), count), likely)
+        rest = max(rest + _left_by(others, -rest), 0)
+        if is_seen and rest % (4 * count):
+            return guess  # not the same for each call, so an earlier guess is wrong: the first clean-up tells more
+        return min(_share(rest, count), likely)
 
 
 def _left_by(others: list[tuple[int, int]], missing: int) -> int:
     """Bytes that other callees have left after all, as so many are missing. With `f(g(a), h(), b)` what
-    `h` returned lies below the argument of `g`, and is for `f`. The last ones have left theirs first."""
+    `h` returned lies below the argument of `g`, and is for `f`. The last ones have left theirs first. Where
+    that is not all of it, as in `f(g(a), h(b), k(c))`, each of several left what the one before it returned.
+    It can be more than is missing: the rest is what the callee that is looked at has taken itself."""
     if missing <= 0:
         return 0
+    found, index = 0, len(others)
+    while found < missing and index and 0 < others[index - 1][1] < others[index - 1][0]:
+        index -= 1
+        found += others[index][1]
+    if found == missing:
+        others[index:] = [(own - outer, 0) for own, outer in others[index:]]
+        return found
     for part in (1, 0):
         for index in reversed(range(len(others))):
             if others[index][part] == missing:
