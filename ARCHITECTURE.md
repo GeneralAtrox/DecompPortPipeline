@@ -194,7 +194,7 @@ D:\DecompilePipeline\
 │   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks
 │   ├── cold_facts.py             # The facts gathered of one function, the values they are made of, and x87 code
 │   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
-│   ├── cold_stack.py             # Which pushed dwords belong to which call, and what an unknown callee takes off
+│   ├── cold_stack.py             # Which pushed or stored dwords belong to which call, and what an unknown callee takes off
 │   ├── cold_flow.py              # Follows `this`, arguments and results through one function
 │   ├── cold_floats.py            # Floats that code only ever moves as integers, as most callers have it
 │   ├── cold_layout.py            # From the reads and writes of an object to its fields
@@ -210,6 +210,8 @@ D:\DecompilePipeline\
 │   ├── cold_shape_plants.py      # Wrong answers for real games that must not come back, asked of these programs
 │   ├── cold_call_shapes.py       # Six more: object in `ecx` or on the stack, shared clean-ups, nested calls, bases in a line and side by side
 │   ├── cold_call_plants.py       # Wrong answers that only calls can correct, asked of these programs
+│   ├── cold_slot_shapes.py       # One more: arguments stored with `fstp`, in new room or in what an earlier call left
+│   ├── cold_slot_plants.py       # Wrong answers about such arguments, asked of this program
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

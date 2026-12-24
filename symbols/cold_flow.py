@@ -11,6 +11,7 @@ from symbols.cold_stack import Stack, drop_below
 
 _MAX_VISITS = 4  # of one block, each with other registers holding objects
 _MAX_ALLOCATION = 0x100000
+_MAX_ROOM = 0x40  # bytes that one `sub esp` makes for arguments
 _MAX_ARGUMENTS = 0x400  # bytes that are looked through for one call
 _READ_ONLY = frozenset({"cmp", "test", "bt", "push"})
 _WRITE_ONLY = frozenset({"mov", "movzx", "movsx", "lea", "pop", "bsf", "bsr"})
@@ -39,7 +40,7 @@ class Flow(Stack):
     def _block(self, block: Block, state: State) -> None:
         self.state = state
         for index, insn in enumerate(block.insns):
-            name = insn.name
+            name, self._after = insn.name, (block, index + 1)
             if self._opening:
                 self._opening = name in ("push", "sub") or name == "mov" and (
                     insn.ops[0] == "ebp" or any(getattr(op, "base", "") == "fs" for op in insn.ops)
@@ -47,7 +48,7 @@ class Flow(Stack):
             if name == "mov" and getattr(insn.ops[0], "base", "") == "fs":
                 state.pushes.clear()  # they were the record of an exception handler
             if name == "call":
-                self._call(insn, block.insns[index + 1 :])
+                self._call(insn, self._later())
             elif name == "ret":
                 self._return()
             elif name == "jmp":
@@ -60,6 +61,10 @@ class Flow(Stack):
                 self._string(name)
             else:
                 getattr(self, f"_do_{name}", self._other)(insn)
+
+    def _later(self) -> list[Insn]:
+        block, index = self._after
+        return block.insns[index:]
 
     # --- instructions -------------------------------------------------------------------------
 
@@ -125,11 +130,21 @@ class Flow(Stack):
                 self.state.stack.pop(at, None)  # new locals hold nothing yet
             drop_below(self.state, moved[1])
 
-    def _do_add(self, insn: Insn) -> None:
-        self._change(insn, 1)
+    def _do_add(self, insn: Insn, sign: int = 1) -> None:
+        state, size = self.state, insn.ops[-1]
+        size = -sign * (size - (size >> 31 << 32)) if isinstance(size, int) else 0  # `add esp, -8` too
+        is_room = (
+            insn.ops[0] == "esp" and not self._opening and state.sp is not None
+            and 0 < size <= _MAX_ROOM and size % 4 == 0 and self._is_for_arguments(size, self._later())
+        )  # fmt: skip
+        if is_room:
+            self._note_room(size, self._later())
+        self._change(insn, sign)
+        if is_room:
+            state.pushes += range(state.sp + size - 4, state.sp - 1, -4)
 
     def _do_sub(self, insn: Insn) -> None:
-        self._change(insn, -1)
+        self._do_add(insn, -1)
 
     _do_inc, _do_dec = _do_add, _do_sub
 
@@ -150,7 +165,11 @@ class Flow(Stack):
     def _do_push(self, insn: Insn) -> None:
         state, source = self.state, insn.ops[0]
         opening = self._opening and source in ("ecx", "edx")  # room for a local, more often
-        value = state.regs.get(source) if opening else self._value(source, "push")
+        if not opening and isinstance(source, str) and self._only_makes_room(self._later()):
+            value = None  # `push ecx; fstp [esp]` passes a `float`, not `ecx`
+            self._note_room(4, self._later())
+        else:
+            value = state.regs.get(source) if opening else self._value(source, "push")
         if opening and self.is_unoptimised:
             value = None  # what is to be kept is stored with a `mov` after this
         if state.sp is None:
@@ -233,7 +252,9 @@ class Flow(Stack):
             elif later.name == "pop" and later.ops[0] == "ecx":
                 cleaned = (cleaned or 0) + 4
                 continue
-            elif later.name in ("mov", "test", "fstp"):
+            elif later.name in ("mov", "test", "fstp") and not (
+                later.name == "fstp" and self._is_left(later.ops[0])  # the next argument, no clean-up
+            ):
                 continue
             break
         if target in self.helpers:

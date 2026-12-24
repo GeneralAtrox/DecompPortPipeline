@@ -2,8 +2,8 @@
 
 Five kinds: a program that differs from the expected one in one thing, a vtable with a pointer that
 is no function, a header that puts something elsewhere, a wrong claim put before the score, and the
-wrong answers of earlier versions (`cold_shape_plants`, `cold_call_plants`). The programs are built by
-Visual C++ 6 and only read; without that compiler the suite is not run.
+wrong answers of earlier versions (`cold_shape_plants`, `cold_call_plants`, `cold_slot_plants`). The
+programs are built by Visual C++ 6 and only read; without that compiler the suite is not run.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from symbols.cold_fixtures import (
 )  # fmt: skip
 from symbols.cold_model import ColdClass, ColdProgram
 from symbols.cold_shape_plants import plant_shapes
+from symbols.cold_slot_plants import plant_slots
 from symbols.cold_types import recover_cold_program
 from symbols.plant_report import PlantReport, judge_plants
 
@@ -230,7 +231,7 @@ def run_cold_plants() -> PlantReport | None:
     try:
         with short_temp_dir("cold plants") as folder, ThreadPoolExecutor(_JOBS) as pool:
             runs = [pool.submit(_run_kind, folder, with_rtti, build_probe) for with_rtti in _KINDS]
-            runs += [pool.submit(plant, folder) for plant in (plant_shapes, plant_calls)]
+            runs += [pool.submit(plant, folder) for plant in (plant_shapes, plant_calls, plant_slots)]
             for run in runs:
                 some_faults, some_controls = run.result()
                 faults |= some_faults

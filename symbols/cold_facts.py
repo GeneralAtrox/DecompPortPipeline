@@ -109,8 +109,10 @@ class State:
         self.eax: tuple = ("none",)
         self.fp, self.fp_call = 0, None
         self.pushes: list[int] = []  # where arguments of a coming call lie
-        self.open: list[tuple[int, int]] = []  # those before a call that may have taken none, and its callee
-        self.spent: list[int] = []  # those of earlier calls that nothing has cleaned up yet
+        # Those before a call that may have taken none, and those of calls that did, not cleaned up yet:
+        # (place, how many lay below it, index of the call in `Summary.calls`)
+        self.open: list[tuple[int, int, int]] = []
+        self.spent: list[tuple[int, int, int]] = []
 
     def copy(self) -> State:
         other = State.__new__(State)

@@ -130,8 +130,7 @@ class Places:
             self.state.stack[at[1]] = ("X",) if is_float else value if place.size == 4 else None
             if place.size == 8:
                 self.state.stack[at[1] + 4] = None
-            again = range(at[1], at[1] + max(place.size, 4), 4)  # the next call's own, in an old place
-            self.state.open = [(one, 0 if one in again else of) for one, of in self.state.open]
+            self._written(range(at[1], at[1] + max(place.size, 4), 4))
             return
         if place.size == 4 and value and value[0] == "K":
             number = value[1]
@@ -153,6 +152,9 @@ class Places:
         elif at and at[0] == "K" and value and value[0] == "E":
             self.out.is_dump = True
         self._touch(at, kind)
+
+    def _written(self, places: range) -> None:
+        """These dwords of the stack got a new value: `cold_stack` knows whether they are arguments."""
 
     @staticmethod
     def _kind(name: str, size: int) -> str:
