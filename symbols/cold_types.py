@@ -70,6 +70,10 @@ class _Recovery(Lineage):
         flow.takes_none = takes_none(early, self.pops)
         flow.returns_this = {va for va, summary in early.items() if summary.returns_this}
         found = {va: flow.run(code) for va, code in self.functions.items()}
+        while more := takes_none(found, self.pops) - flow.takes_none:  # nested calls show more of them
+            flow.takes_none |= more
+            again = [va for va, one in found.items() if any(site.target in more for site in one.calls)]
+            found |= {va: flow.run(self.functions[va]) for va in again}
         spread_floats(found)
         return found
 

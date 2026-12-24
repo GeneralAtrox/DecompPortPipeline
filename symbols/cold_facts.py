@@ -76,6 +76,7 @@ class Summary:
     returns: set[str] = field(default_factory=set)  # "eax", "ax", "al", "fp", "junk"
     returns_of: set[int] = field(default_factory=set)  # callees whose result it returns
     calls: list[CallSite] = field(default_factory=list)
+    nested: set[int] = field(default_factory=set)  # callees that left what lay on top to an outer call
     results: set = field(default_factory=set)  # (callee, "eax" | "al" | "fp") as they are used
     fp_change: int = 0
     returns_this: bool = False
@@ -108,7 +109,7 @@ class State:
         self.eax: tuple = ("none",)
         self.fp, self.fp_call = 0, None
         self.pushes: list[int] = []  # where arguments of a coming call lie
-        self.open: list[int] = []  # those before a call that may have taken none of them
+        self.open: list[tuple[int, int]] = []  # those before a call that may have taken none, and its callee
         self.spent: list[int] = []  # those of earlier calls that nothing has cleaned up yet
 
     def copy(self) -> State:

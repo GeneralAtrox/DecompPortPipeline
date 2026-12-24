@@ -208,7 +208,7 @@ D:\DecompilePipeline\
 │   ├── cold_shapes.py            # Two more programs: a debug build with a jump table and COM, and an optimised one
 │   ├── cold_inline_shapes.py     # Two more: inlined constructors, shared stack clean-ups, and a class with two vtables
 │   ├── cold_shape_plants.py      # Wrong answers for real games that must not come back, asked of these programs
-│   ├── cold_call_shapes.py       # Four more: object in `ecx` or on the stack, shared clean-ups, bases in a line and side by side
+│   ├── cold_call_shapes.py       # Six more: object in `ecx` or on the stack, shared clean-ups, nested calls, bases in a line and side by side
 │   ├── cold_call_plants.py       # Wrong answers that only calls can correct, asked of these programs
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │

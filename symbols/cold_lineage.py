@@ -34,10 +34,7 @@ class Lineage:
 
     def _ancestors(self, name: str) -> dict[tuple[str, int], None]:
         """Every base with its offset, the class itself first."""
-        found = {(name, 0): None}
-        for base, offset in _bases_of(found, self.drafts):
-            found.setdefault((base, offset))
-        return found
+        return ancestors_of(name, self.drafts)
 
     def find_makers(self) -> None:
         """Constructors store their own class's table last, destructors first."""
@@ -217,9 +214,17 @@ class Lineage:
         """Of several bases at one offset, those that another one derives from are no direct ones."""
         for draft in self.drafts.values():
             if not draft.has_rtti and len(draft.bases) > 1:
-                further = {(n, at) for base, by in draft.bases for n, at in self._ancestors(base)
+                further = {(n, by + at) for base, by in draft.bases for n, at in self._ancestors(base)
                            if n != base}  # fmt: skip
                 draft.bases = {pair: None for pair in draft.bases if pair not in further}
+
+
+def ancestors_of(name: str, drafts: Mapping[str, Draft]) -> dict[tuple[str, int], None]:
+    """Every base with its offset, the class itself first."""
+    found = {(name, 0): None}
+    for base, offset in _bases_of(found, drafts):
+        found.setdefault((base, offset))
+    return found
 
 
 def _bases_of(

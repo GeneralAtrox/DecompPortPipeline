@@ -11,6 +11,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 
 from symbols.cold_facts import Seen, Summary
+from symbols.cold_lineage import ancestors_of
 from symbols.cold_model import Draft
 
 _MAX_ROUNDS = 8  # of passing an object on as an argument
@@ -33,8 +34,9 @@ class Receivers:
         for name, draft in drafts.items():
             for va, shift in draft.gathered:
                 self._owners[va].add((name, shift))
-            for at, kept in draft.holds:
-                self._holds[name, at].add(kept)
+            for base, shift in ancestors_of(name, drafts):  # it has their fields
+                for at, kept in drafts[base].holds if base in drafts else ():
+                    self._holds[name, at + shift].add(kept)
         self._arguments: dict[tuple[int, int], set[Object]] = defaultdict(set)
         self._follow_arguments()
 

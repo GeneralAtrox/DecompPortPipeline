@@ -15,18 +15,21 @@ from symbols.cold_places import Places
 
 
 def takes_none(summaries: Mapping[int, Summary], pops: Mapping[int, int | None]) -> set[int]:
-    """Functions without arguments on the stack: they are called somewhere with nothing pushed, and
-    never cleaned up after. A method would take its arguments off by itself."""
+    """Functions without arguments on the stack: they are called somewhere with nothing pushed, or
+    inside the arguments of a call that needs all that was, and never cleaned up after. A method would
+    take its arguments off by itself. What reads arguments or takes them off has some."""
     sites: dict[int, list[CallSite]] = defaultdict(list)
     for summary in summaries.values():
         for site in summary.calls:
             sites[site.target].append(site)
+    nested = {target for summary in summaries.values() for target in summary.nested}
+    has_some = {va for va, one in summaries.items() if one.argument_bytes or pops.get(va)}
     methods = {va for va, one in summaries.items() if "ecx" in one.reads and pops.get(va) == 0}
-    return methods | {
+    return (methods | {
         target for target, calls in sites.items()
-        if target and any(not site.pushed and site.cleaned is None for site in calls)
+        if target and (target in nested or any(not site.pushed and site.cleaned is None for site in calls))
         and not any(site.pushed and site.cleaned == 4 * site.pushed for site in calls)
-    }  # fmt: skip
+    }) - has_some  # fmt: skip
 
 
 class Stack(Places):
@@ -35,22 +38,25 @@ class Stack(Places):
     takes_none: frozenset[int] | set[int] = frozenset()  # from an earlier run
 
     def _gather_arguments(self, target: int) -> None:
-        """Take back what was left open before a callee that took nothing, if this one needs it."""
+        """Take back what was left open before a callee, if it lies where this one has its arguments.
+        It was on top of the stack for the earlier callee too, so that one took nothing."""
         state = self.state
-        needed = max(self.argument_bytes.get(target, 0), self.pops.get(target) or 0) // 4
-        if 0 < needed - len(state.pushes) and state.open:
-            count = needed - len(state.pushes)
-            state.pushes = state.open[-count:] + state.pushes
-            state.open = state.open[:-count]
+        if state.sp is None or not state.open:
+            return
+        end = state.sp + max(self.argument_bytes.get(target, 0), self.pops.get(target) or 0)
+        needed = [one for one in state.open if one[0] < end]
+        self.out.nested.update(callee for _, callee in needed if callee)
+        state.pushes = [at for at, _ in needed] + state.pushes
+        state.open = [one for one in state.open if one[0] >= end]
 
     def _settle_arguments(self, target: int) -> None:
         """Behind a call that took nothing off the stack: what was pushed is not for the next one."""
         state = self.state
         if self.argument_bytes.get(target):
-            state.spent += state.open + state.pushes
+            state.spent += [at for at, _ in state.open] + state.pushes
             state.open, state.pushes = [], []
         elif target not in self.takes_none:
-            state.open, state.pushes = state.open + state.pushes, []
+            state.open, state.pushes = state.open + [(at, target) for at in state.pushes], []
 
     def _pops_unknown(self, later: Sequence[Insn]) -> int:
         """Bytes that a callee takes off which is not known, a pointer or an import. It is taken to have
@@ -85,6 +91,6 @@ class Stack(Places):
 
 def drop_below(state: State, sp: int) -> None:
     """Forget the pushes that are not on the stack any more."""
-    for name in ("pushes", "open", "spent"):
-        kept = [at for at in getattr(state, name) if at >= sp]
-        setattr(state, name, kept)
+    state.pushes = [at for at in state.pushes if at >= sp]
+    state.open = [one for one in state.open if one[0] >= sp]
+    state.spent = [at for at in state.spent if at >= sp]

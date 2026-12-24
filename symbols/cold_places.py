@@ -130,6 +130,8 @@ class Places:
             self.state.stack[at[1]] = ("X",) if is_float else value if place.size == 4 else None
             if place.size == 8:
                 self.state.stack[at[1] + 4] = None
+            again = range(at[1], at[1] + max(place.size, 4), 4)  # the next call's own, in an old place
+            self.state.open = [(one, 0 if one in again else of) for one, of in self.state.open]
             return
         if place.size == 4 and value and value[0] == "K":
             number = value[1]

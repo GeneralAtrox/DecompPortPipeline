@@ -1,11 +1,12 @@
-"""Four programs like those of `cold_shapes`, for what only the places that call a function can tell.
+"""Six programs like those of `cold_shapes`, for what only the places that call a function can tell.
 
 `OBJECT_SOURCE` has classes whose methods take their object in the one way and look as if they took it
 in the other, and one that has both kinds. `BATCH_SOURCE` has calls that share one clean-up of the
 stack, through a pointer and to a function that ignores its argument. `LINE_SOURCE` has three classes
 in a line, where the optimiser drops the store of every vtable that would show the one in the middle.
 `BRANCH_SOURCE` has a second base and a member, both constructed at the same offset of an object that
-`new` made.
+`new` made. `NEST_SOURCE` has calls among the arguments of other calls, `SECOND_SOURCE` a second base
+that has a base itself, with its constructor inlined in one place and called in another.
 """
 from __future__ import annotations
 
@@ -245,6 +246,116 @@ extern "C" void __cdecl Start() {
 }
 """
 
+NEST_SOURCE = START + """
+uint32_t __cdecl GetTick() { return ticks; }
+uint32_t __cdecl Combine(uint32_t a, uint32_t b) { return a * 31 + b; }
+void __cdecl LogStub(uint32_t) {}
+void __cdecl Wide(double by) { blended += (float)by; }
+
+uint32_t __cdecl Sum(uint32_t x, uint32_t y) { return Combine(GetTick(), x + y); }
+uint32_t __cdecl Fixed() { return Combine(GetTick(), 16); }
+void __cdecl Mix(uint32_t x, double by) { LogStub(x); Wide(by + 1.0); }  // `by` over the old `x`
+extern "C" void __cdecl Start() {
+#ifdef ALONE
+    ticks = GetTick();
+#endif
+    ticks += Sum(1, 2) + Fixed();
+    Mix(3, blended);
+}
+"""
+
+SECOND_SOURCE = START + """
+class Left {
+public:
+    Left();
+    virtual ~Left();
+    virtual uint32_t Port();
+    uint32_t left;
+};
+Left::Left() { left = 1; }
+Left::~Left() { left = 0; }
+uint32_t Left::Port() { return left; }
+class Right {
+public:
+    Right();
+    virtual ~Right();
+    virtual uint32_t Bow();
+    uint32_t right;
+};
+Right::Right() { right = 1; }
+Right::~Right() { right = 0; }
+uint32_t Right::Bow() { return right; }
+class MidRight : public Right {
+public:
+    MidRight() { mid = 2; }
+    MidRight(uint32_t by);
+    virtual ~MidRight();
+    virtual uint32_t Bow();
+    uint32_t mid;
+};
+MidRight::MidRight(uint32_t by) { mid = by; }
+MidRight::~MidRight() { mid = 0; }
+uint32_t MidRight::Bow() { return mid; }
+class Both : public Left, public MidRight {
+public:
+    Both() { both = 3; }
+    Both(uint32_t by) : MidRight(by) { both = by; }
+    virtual ~Both();
+    virtual uint32_t Bow();
+    uint32_t both;
+};
+Both::~Both() { both = 0; }
+uint32_t Both::Bow() { return both; }
+
+class Drive {  // only what a derived class does with an inherited field tells how `Name` is called
+public:
+    Drive();
+    virtual uint32_t __stdcall Name();
+    virtual uint32_t __stdcall Size();
+    uint32_t size;
+};
+Drive::Drive() { size = 5; }
+uint32_t Drive::Name() { return 7; }
+uint32_t Drive::Size() { return size; }
+class Owner {
+public:
+    Owner();
+    virtual uint32_t Ask();
+    void Fill();
+    Drive* drive;
+};
+Owner::Owner() { drive = 0; }
+void Owner::Fill() { drive = new Drive; }
+uint32_t Owner::Ask() { return drive != 0; }
+class Heir : public Owner {
+public:
+    Heir();
+    virtual uint32_t Ask();
+    uint32_t more;
+};
+Heir::Heir() { more = 1; }
+uint32_t Heir::Ask() { return drive->Name() + more; }
+
+Left* lefts[2];
+Right* right;
+Owner* owner;
+Owner* heir;
+extern "C" void __cdecl Start() {
+    lefts[0] = new Both;
+    lefts[1] = new Both(ticks);
+    right = new MidRight(4);
+    ticks = right->Bow() + lefts[0]->Port();
+    delete right;
+    delete lefts[0];
+    delete lefts[1];
+    owner = new Owner;
+    owner->Fill();
+    heir = new Heir;
+    heir->drive = owner->drive;
+    ticks += heir->Ask();
+}
+"""
+
 
 def build_objects(parent: Path) -> Probe:
     return build_probe(parent, False, "OBJECTS", source=OBJECT_SOURCE)
@@ -260,3 +371,11 @@ def build_line(parent: Path) -> Probe:
 
 def build_branch(parent: Path) -> Probe:
     return build_probe(parent, False, "BRANCH", source=BRANCH_SOURCE)
+
+
+def build_nest(parent: Path, *defines: str) -> Probe:
+    return build_probe(parent, False, "NEST", *defines, source=NEST_SOURCE)
+
+
+def build_second(parent: Path) -> Probe:
+    return build_probe(parent, False, "SECOND", source=SECOND_SOURCE)

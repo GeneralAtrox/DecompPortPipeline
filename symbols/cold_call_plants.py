@@ -1,7 +1,7 @@
 """Wrong answers that only the places that call a function can correct, asked of `cold_call_shapes`.
 
 Each fault was given once for a program such as these: a method that takes its object the other way, an
-argument of one call counted for the next, a base that is a further ancestor. The controls are close to
+argument of one call counted for the next or for one inside it, a base that is a further ancestor. The controls are close to
 them and have to hold. The programs are only read.
 """
 from __future__ import annotations
@@ -9,7 +9,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from pathlib import Path
 
-from symbols.cold_call_shapes import build_batch, build_branch, build_line, build_objects
+from symbols.cold_call_shapes import (
+    build_batch, build_branch, build_line, build_nest, build_objects, build_second,
+)  # fmt: skip
 from symbols.cold_emit import check_program, compile_header, emit_cold_header, identifiers
 from symbols.cold_eval import score_program
 from symbols.cold_facts import Summary
@@ -18,7 +20,7 @@ from symbols.cold_floats import spread_floats
 from symbols.cold_model import ColdClass, ColdProgram
 from symbols.cold_shape_plants import Results, _class, _fields, _signature
 from symbols.cold_sigs import CDECL, STDCALL, THISCALL
-from symbols.cold_types import recover_cold_program
+from symbols.cold_types import _Recovery, recover_cold_program
 
 _ONE, _TWO = "(uint32_t)", "(uint32_t, uint32_t)"
 
@@ -131,6 +133,50 @@ def _plant_lines(folder: Path) -> Results:
     return faults, controls
 
 
+def _plant_nest(folder: Path) -> Results:
+    """Two programs: one calls a function by itself as well, one only among the arguments of a call."""
+    faults, controls = {}, {}
+    for name, defines in (("nested calls only", ()), ("nested calls and others", ("ALONE",))):
+        probe = build_nest(folder, *defines)
+        program = recover_cold_program(probe.image)
+        asked = [callee for summary in _Recovery(probe.image).summaries.values()
+                 for _, callee in summary.allocations.values()]  # fmt: skip
+        faults |= {
+            f"{name}: an argument of the call around it is one of the callee": (
+                not _have(program, probe, CDECL, {"GetTick": 0})
+            ),
+            f"{name}: such an argument is the size of an object": probe.names["GetTick"] in asked,
+        }
+        controls |= {
+            f"{name}: the call around it has all arguments": _have(program, probe, CDECL, {"Combine": 8}),
+            f"{name}: an ignored argument, its place used again": (
+                _have(program, probe, CDECL, {"LogStub": 4, "Wide": 8})
+            ),
+        }
+    return faults, controls
+
+
+def _plant_second(folder: Path) -> Results:
+    probe = build_second(folder)
+    program = recover_cold_program(probe.image)
+    left, right, mid = (_class(program, probe, name) for name in ("Left", "Right", "MidRight"))
+    both = next((one for one in program.classes if (left.name, 0) in one.bases), ColdClass(""))
+    owner, heir = (_class(program, probe, name) for name in ("Owner", "Heir"))
+    faults = {
+        "second base program: the base of a second base is a direct one": (
+            both.bases != ((left.name, 0), (mid.name, 8))
+        ),
+        "second base program: an inherited field points to nothing known": (
+            _signature(program, probe, "Name@Drive") != (STDCALL, 4)
+        ),
+    }
+    controls = {
+        "second base program: the second base has its own": mid.bases == ((right.name, 0),),
+        "second base program: the field is inherited": heir.bases == ((owner.name, 0),),
+    }
+    return faults, controls
+
+
 def _plant_votes() -> Results:
     """Two callers pass a field on that x87 code reads as well. One of them follows it as a pointer."""
     def field_is_float(is_pointer: bool) -> bool:
@@ -151,6 +197,7 @@ def plant_calls(folder: Path) -> Results:
     folder = folder / "calls"
     folder.mkdir()
     faults, controls = _plant_votes()
-    for more in (_plant_objects(folder), _plant_batch(folder), _plant_lines(folder)):
+    for more in (_plant_objects(folder), _plant_batch(folder), _plant_lines(folder), _plant_nest(folder),
+                 _plant_second(folder)):  # fmt: skip
         faults, controls = faults | more[0], controls | more[1]
     return faults, controls

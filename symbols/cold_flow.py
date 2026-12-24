@@ -238,20 +238,23 @@ class Flow(Stack):
             break
         if target in self.helpers:
             return self._frame_helper(self.helpers[target])
-        self._gather_arguments(target if isinstance(operand, int) else 0)
+        function = target if isinstance(operand, int) else 0
+        self._gather_arguments(function)
+        # What lies there before a callee without arguments is for a call around this one: `f(g(), a)`.
+        pushed = 0 if function in self.takes_none else len(state.pushes)
         idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
         out.calls.append(CallSite(
-            insn.va, target, frozenset(state.fresh), len(state.pushes), cleaned, idle, state.fp > 0
+            insn.va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0
         ))  # fmt: skip
         self._pass_on(target)
-        pops = self.pops.get(target) if isinstance(operand, int) else None
+        pops = self.pops.get(function)
         if pops is None:
             pops = 0 if cleaned is not None else self._pops_unknown(after)
-        top = state.stack.get(state.sp) if state.pushes else None
-        if top is None and not state.pushes and "ecx" in state.fresh:
+        top = state.stack.get(state.sp) if pushed else None
+        if top is None and not pushed and "ecx" in state.fresh:
             top = state.regs.get("ecx")
         if state.sp is not None:
-            size = pops or self._size_on_stack(target, cleaned)
+            size = pops or (0 if function in self.takes_none else self._size_on_stack(target, cleaned))
             for at in range(state.sp, state.sp + min(max(size, cleaned or 0), _MAX_ARGUMENTS), 4):
                 value = state.stack.get(at)
                 self._note_entry(value)
@@ -260,7 +263,7 @@ class Flow(Stack):
             state.sp += pops
             drop_below(state, state.sp)
         if not pops and cleaned is None:  # one `add esp` comes later, for several calls
-            self._settle_arguments(target if isinstance(operand, int) else 0)
+            self._settle_arguments(function)
         given = state.regs.get("ecx")
         state.regs["ecx"] = state.regs["edx"] = None
         state.regs["eax"] = given if target in self.returns_this else None
