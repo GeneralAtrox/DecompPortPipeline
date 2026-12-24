@@ -1,0 +1,137 @@
+"""What a register holds, as far as its code tells: a variable's address, a number, and multiples of what
+nobody knows. `arr[i * 3 - 1]` is `arr`, -4 and 12 times one unknown.
+"""
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+# (what it is, the instruction or block that made it, where it was put)
+Symbol = tuple[str, int, "str | int | Value"]
+Terms = tuple[tuple[Symbol, int], ...]  # each symbol with its factor
+Range = tuple["int | None", "int | None"]  # the least and the most, where they are known
+_MOST_TERMS = 6
+
+
+def _signed(number: int) -> int:
+    return (number + 0x80000000 & 0xFFFFFFFF) - 0x80000000
+
+
+@dataclass(frozen=True, slots=True)
+class Value:
+    """`base` is the variable whose start is counted from, or empty."""
+
+    const: int = 0
+    terms: Terms = ()
+    base: str = ""
+
+    def plus(self, other: Value) -> Value | None:
+        """None if the sum has no such form."""
+        if self.base and other.base:
+            return None
+        factors = dict(self.terms)
+        for symbol, factor in other.terms:
+            factors[symbol] = _signed(factors.get(symbol, 0) + factor)
+        terms = tuple(sorted(((s, f) for s, f in factors.items() if f), key=repr))
+        if len(terms) > _MOST_TERMS:
+            return None
+        return Value(_signed(self.const + other.const), terms, self.base or other.base)
+
+    def times(self, factor: int) -> Value | None:
+        if self.base and factor != 1:
+            return None
+        terms = tuple((symbol, _signed(own * factor)) for symbol, own in self.terms if _signed(own * factor))
+        return Value(_signed(self.const * factor), terms, self.base)
+
+    def minus(self, other: Value) -> Value | None:
+        if other.base:
+            if other.base != self.base:
+                return None
+            return Value(self.const, self.terms).minus(Value(other.const, other.terms))
+        return self.plus(other.times(-1))
+
+    def replaced(self, symbol: Symbol, value: Value) -> Value | None:
+        """With a value in the place of a symbol."""
+        factor = dict(self.terms)[symbol]
+        rest = Value(self.const, tuple(one for one in self.terms if one[0] != symbol), self.base)
+        scaled = value.times(factor)
+        return scaled and rest.plus(scaled)
+
+
+def unknown(symbol: Symbol) -> Value:
+    return Value(0, ((symbol, 1),))
+
+
+# --- what comparisons tell of the unknown part ---------------------------------------------------
+
+Ranges = Mapping[Terms, Range]
+
+
+def _shared(terms: Terms) -> tuple[Terms, int]:
+    """(the terms without the factor that all of them share, that factor)"""
+    factor = math.gcd(*(own for _, own in terms))
+    factor = -factor if terms[0][1] < 0 else factor
+    return tuple((symbol, own // factor) for symbol, own in terms), factor
+
+
+def narrowed(ranges: Ranges, value: Value, least: int | None, most: int | None) -> dict[Terms, Range]:
+    """The ranges once a value is known to lie between two numbers."""
+    found = dict(ranges)
+    if value.base or not value.terms:
+        return found
+    key, factor = _shared(value.terms)
+    ends = [None if end is None else end - value.const for end in (least, most)]
+    if factor < 0:
+        ends = [None if end is None else -end for end in reversed(ends)]
+    low, high = ends
+    low = None if low is None else -(-low // abs(factor))
+    high = None if high is None else high // abs(factor)
+    was_low, was_high = found.get(key, (None, None))
+    low = max((one for one in (low, was_low) if one is not None), default=None)
+    high = min((one for one in (high, was_high) if one is not None), default=None)
+    if low is None or high is None or low <= high:  # else the code is never reached
+        found[key] = low, high
+    return found
+
+
+def either(one: Ranges, other: Ranges) -> dict[Terms, Range]:
+    """What is known if one of the two holds."""
+    found = {}
+    for key in one.keys() & other.keys():
+        lows, highs = zip(one[key], other[key])
+        low = None if None in lows else min(lows)
+        high = None if None in highs else max(highs)
+        if (low, high) != (None, None):
+            found[key] = low, high
+    return found
+
+
+def _folded(ranges: Ranges, value: Value, end: int) -> tuple[Value, bool]:
+    """(the value with the least, or with `end` 1 the most, of all that has a known one in its place,
+    whether there was any)"""
+    is_any = False
+    for key, known in sorted(ranges.items(), key=lambda one: -len(one[0])):
+        own = dict(value.terms)
+        factor, rest = divmod(own.get(key[0][0], 0), key[0][1])
+        if not factor or rest or any(own.get(symbol, 0) != each * factor for symbol, each in key):
+            continue
+        number = known[end if factor > 0 else 1 - end]
+        if number is None:
+            continue
+        symbols = {symbol for symbol, _ in key}
+        terms = tuple(one for one in value.terms if one[0] not in symbols)
+        value, is_any = Value(value.const + number * factor, terms, value.base), True
+    return value, is_any
+
+
+def least_of(ranges: Ranges, value: Value) -> Value | None:
+    """The value with all that has a known least one at it, or None if nothing has."""
+    found, is_any = _folded(ranges, value, 0)
+    return found if is_any else None
+
+
+def most_of(ranges: Ranges, value: Value) -> int | None:
+    """The most that the value's number can be, or None if it is not known."""
+    found, _ = _folded(ranges, value, 1)
+    return None if found.terms else found.const

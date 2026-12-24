@@ -12,11 +12,12 @@ from pathlib import Path
 
 from matching.multi_ver import CompileJob
 from projects.msvc_target import steady_name
+from symbols.map_reader import MSVC_NAME
 
 _APART = "/Ob0"  # puts no function into another
 _LISTING = "work.asm"
 _UNITS = {"DB": 1, "DW": 2, "DD": 4, "DF": 6, "DQ": 8, "DT": 10}
-_EMPTY = re.compile(r"^(\S+)\s+(D[BWDFQT])\s+([0-9A-Fa-f]+)H DUP \(\?\)", re.MULTILINE)
+_EMPTY = re.compile(rf"^({MSVC_NAME})\s+(D[BWDFQT])\s+([0-9A-Fa-f]+)H DUP \(\?\)", re.MULTILINE)
 
 
 def apart_job(job: CompileJob) -> CompileJob:

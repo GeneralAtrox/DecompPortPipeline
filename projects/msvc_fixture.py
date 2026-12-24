@@ -11,10 +11,14 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from matching.doctor_fixtures import MSVC_ROOT
+from projects.msvc_layout import split_command
 
 TOOLS = MSVC_ROOT / "6.5"
 _TIMEOUT_S = 60
-_FLAGS = r'/nologo /TP /O2 /Gr /GX /DLEVELS=4 /FIshape.h /YXshape.h "/I{root}\include" /Zi /Fd{build}\ /Fp{build}\x.pch'
+_FLAGS = (
+    r'/nologo /TP /O2 /Gr /GX /DLEVELS=4 /FIshape.h /YXshape.h "/I{root}\include" /Zi '
+    r'"/Fd{build}\\" "/Fp{build}\x.pch"'
+)
 
 HEADER = """#ifndef SHAPE_H
 #define SHAPE_H
@@ -135,8 +139,7 @@ def build_project(root: Path, sources: Mapping[str, str] = SOURCES, more: str = 
         flags = f"{_FLAGS.format(root=root, build=build)} {more}".strip()
         command = rf'"{TOOLS}\cl.exe" {flags} /Fo{name}.obj /c "{source}"'
         rows.append({"directory": str(build), "file": str(source), "command": command, "output": f"{name}.obj"})
-        words = [word.strip('"') for word in flags.split()]
-        _run(str(TOOLS / "cl.exe"), *words, f"/Fo{name}.obj", "/c", str(source), folder=build)
+        _run(str(TOOLS / "cl.exe"), *split_command(flags), f"/Fo{name}.obj", "/c", str(source), folder=build)
     (build / "compile_commands.json").write_text(json.dumps(rows), encoding="utf-8")
     (build / "zero.obj").write_bytes(_absolute_symbol("__except_list"))
     objects = [f"{name}.obj" for name in (*(name.replace("/", "_") for name in sources), "zero")]

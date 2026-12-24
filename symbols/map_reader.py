@@ -8,8 +8,10 @@ from symbols.debug_model import (
     Collector, DebugExtraction, DebugFormatError, DebugSymbol, size_by_next,
 )  # fmt: skip
 
+# A name of MSVC. That of an unnamed namespace holds the path of its source, which may have spaces.
+MSVC_NAME = r"(?:\?%[^@\r\n]*@|(?!\?%[^@\r\n]*@)\S)+"
 _MSVC_SYMBOL = re.compile(
-    r"^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+(\S+)\s+([0-9a-f]{8,16})\s+(?:(f)\s+)?(?:i\s+)?(.*)$", re.I
+    rf"^\s*([0-9a-f]{{4}}):([0-9a-f]{{8}})\s+({MSVC_NAME})\s+([0-9a-f]{{8,16}})\s+(?:(f)\s+)?(?:i\s+)?(.*)$", re.I
 )
 _MSVC_CHUNK = re.compile(r"^\s*([0-9a-f]{4}):([0-9a-f]{8})\s+([0-9a-f]{8})H\s+(\S+)\s+(\S+)", re.I)
 _MWCC_SECTION = re.compile(r"^(\S+) section layout")
@@ -17,7 +19,7 @@ _MWCC_SYMBOL = re.compile(
     r"^\s*([0-9a-f]{8})\s+([0-9a-f]{6,8})\s+([0-9a-f]{8})\s+(?:[0-9a-f]{8}\s+)?(\d+)\s+(.*)$", re.I
 )
 _SN_ROW = re.compile(r"^([0-9a-f]{8})\s+([0-9a-f]{8})\s+(\d+) (\s*)(\S.*)$", re.I)
-_DTK = re.compile(r"^(\S+) = (?:(\S+?):)?(0x[0-9A-Fa-f]+|extern);(?: // (.*))?$")
+_DTK = re.compile(rf"^({MSVC_NAME}) = (?:(\S+?):)?(0x[0-9A-Fa-f]+|extern);(?: // (.*))?$")
 _SMAP = re.compile(r"^0x([0-9a-fA-F]+) (.+)$")
 _SN_FILE_DEPTH, _SN_SYMBOL_DEPTH = 16, 24  # spaces after the alignment column
 _BINMAP_RECORD, _BINMAP_NAME = 160, 152
