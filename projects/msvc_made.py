@@ -19,12 +19,10 @@ from projects.msvc_values import MEET, Symbol, Value
 Node = Hashable  # an unknown, or a tuple of what kind it is and where: an instruction, or some of the memory
 _READS_FLAGS = ("set", "cmov", "sbb", "adc", "rcl", "rcr")
 _ENDLESS = 1 << 30
-_MOST_PUT = 16  # places on the stack from an address on that a function is thought to put something in
 _MOST_SMALL = 1 << 16  # no address of a variable is below that
 _ANYWHERE, _UNNAMED, _STACK, _SLOTS, _FLOATS = ("anywhere",), ("unnamed",), ("stack",), ("slots",), ("floats",)
 _FLOAT_BACK = ("float back",)  # what a function may have given back as one
-_FLAGS = ("flags", "flags ahead")
-_ANSWERS = (*_FLAGS, "out")  # what is no address that was made of another one, but tells of it, or is asked for alone
+_FLAGS = ("flags", "flags ahead")  # what is no address that was made of another one, but tells of it
 
 
 class Made:
@@ -77,7 +75,10 @@ class Made:
                 self._gets[pool[1]].append((one.address, ("read", one.address)))
             else:
                 self._next[pool].add(("read", one.address))
-        self._shared |= {one.address} if any(pool[0] != "slot" for pool in pools - {_STACK, _SLOTS}) else set()
+        # A function that anybody gave an address on the stack may write there later on, whatever it is given itself.
+        is_open = state.is_taken and not self._flow.is_private(one)
+        if any(is_open if pool[0] == "slot" else pool not in (_STACK, _SLOTS) for pool in pools):
+            self._shared.add(one.address)
         self._next["read", one.address].add(here)
         self._next["reached", one.address].add(("read", one.address))
         self._values["reached", one.address].update(held)
@@ -93,10 +94,6 @@ class Made:
             self._next[_FLOAT_BACK].add(here)
         if is_call:
             self._calls.add(here)
-            for number in {value.const // 4 for value in values if is_stack(value)}:
-                for each in range(number, min(number + _MOST_PUT, 0)):
-                    self._puts[each].append((one.address, ("out", one.address)))
-            self._next[here].add(("out", one.address))
         if is_call or name == "push":
             self._shown.update(values)
         self._write(one, state, values)
@@ -240,7 +237,7 @@ class Made:
     def _is_far(self, one: Node) -> bool:
         """Whether something is made by a function, or may be anywhere in the memory."""
         is_anywhere = one in (_ANYWHERE, _UNNAMED, _STACK, _SLOTS) or one[0] == "reached"
-        return is_anywhere or one[0] in _ANSWERS or one in self._calls
+        return is_anywhere or one[0] in _FLAGS or one in self._calls
 
     def of_name(self, name: str) -> set[Node]:
         """What the address of a variable went into on some way, and all that was made of that, but by functions or
@@ -269,7 +266,7 @@ class Made:
         again: it is read by, given to another function, or put where others may read it. That may be any other
         address, whatever type the function gives back, or a part of one, however few bits that has. Only what is
         known to read `is_within` a variable is none."""
-        given = self._calls & self._of(self._given(is_asked), lambda one: one[0] in _ANSWERS)
+        given = self._calls & self._of(self._given(is_asked), lambda one: one[0] in _FLAGS)
         return self._is_seen(self._of(given, lambda one: one[0] in _FLAGS), is_within)
 
     def _is_seen(self, some: Collection[Node], is_within: Callable[[Value, int], bool]) -> bool:
@@ -288,7 +285,7 @@ class Made:
         calls = {one for one in self._calls if any(self._is_behind(here[1], one[1]) for here in away)}
         # Any function may have made another one of it by then: what is read behind one is no longer the same.
         late = {to for call in calls for to in self._next[call] if to[0] == "read"}
-        plain = self._of(pools, lambda one: one[0] in ("at", "reached", *_ANSWERS) or one in late)
+        plain = self._of(pools, lambda one: one[0] in ("at", "reached", *_FLAGS) or one in late)
         found = self._of([*pools, *calls], lambda one: one[0] in _FLAGS)
         if self._is_seen(found - plain, is_within):
             return True

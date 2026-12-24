@@ -19,7 +19,7 @@ Compilers do write such distances for right code. Two are taken, if what the reg
 A distance within the variable is not enough either. All bytes that are read or written there have to be the
 variable's, and an address that is made from it must not be told to leave it later on, as `msvc_led` finds: by a
 register beside the field, where two ways meet, behind a search that found nothing, or handed on. Of an index that no
-comparison tells anything of, nothing is said.
+comparison and no mask tells anything of, nothing is said.
 """
 from __future__ import annotations
 
@@ -97,17 +97,16 @@ class VariableBounds:
         ]  # fmt: skip
         if not is_code or not odd and not any(fields.get(one.offset, _TAKEN).is_pointer for one in named):
             return {one.offset: one.target_name for one in odd}
-        sizes, reaches = {one.target_name: self._size(one.target_name) for one in named}, []
+        sizes = {one.target_name: self._size(one.target_name) for one in named}
+        # Whatever was proven of others, those that are in their variables are asked with all that the stack is
+        # known to hold: what is forgotten there proves nothing, but does not speak against a value either.
+        private = self._private(code, sites)
+        most = Reach(Spans(code, sites, private), sizes)
         if odd:
-            reaches.append(Reach(Spans(code, sites), sizes))
-            proven = reaches[0].proven(odd)
-            if len(proven) < len(odd) and (private := self._private(code, sites)):
-                reaches.append(Reach(Spans(code, sites, private), sizes))
-                proven |= reaches[1].proven(odd)
+            proven = (Reach(Spans(code, sites), sizes) if private else most).proven(odd)
+            proven |= most.proven(odd) if private and len(proven) < len(odd) else set()
             odd = [one for one in odd if one.offset not in proven]
-        # Those that are in their variables are asked whatever was proven of others.
-        last = reaches[-1] if reaches else Reach(Spans(code, sites, self._private(code, sites)), sizes)
-        out = {one.offset for one in odd} | last.led_out()
+        out = {one.offset for one in odd} | most.led_out()
         odd = [one for one in named if one.offset in out]
         return {one.offset: one.target_name for one in odd}
 

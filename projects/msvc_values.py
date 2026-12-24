@@ -343,11 +343,15 @@ def folded(ranges: Ranges, value: Value, end: int, *, is_sure: bool = True) -> t
         found.append(part)
         for symbol, _ in part.key:
             del own[symbol]
-    if len(found) == 1 and (number := found[0].turned(value.const, end)) is not None:
+    # What is told of one side of a part proves nothing of a sum with others, nor of how far ahead an index that may
+    # have any most is brought back. The most of one part and a number is exact, and its least is asked for as well.
+    is_sum = is_sure and (len(found) + len(own) > 1 or value.const != 0 and not end)
+    is_open = is_sum and any(None in part.known[:2] for part in found)
+    if len(found) == 1 and not own and not is_open and (number := found[0].turned(value.const, end)) is not None:
         return _put_in(value, found, number), True
     found = [part for part in found if part.end(end) is not None]
     left: list[_Part] = []
-    if is_sure and not _never_wraps(value.const, found):
+    if is_sure and (is_open or not _never_wraps(value.const, found)):
         kept = [part for part in found if None not in part.known[:2]]
         kept = kept if _never_wraps(value.const, kept) else []
         found, left = kept, [part for part in found if part not in kept]

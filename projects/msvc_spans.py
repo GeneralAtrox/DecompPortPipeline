@@ -30,12 +30,14 @@ class _EndlessError(Exception):
 class End:
     """What a value is at its least or most on one way. `is_part`: comparisons only tell this of a part of
     it, and the rest is unknown. `is_scaled`: they tell more, but only of an index that does not wrap once it is
-    multiplied. `others` are unknowns in it of which the other end is known, together."""
+    multiplied. `others` are unknowns in it of which the other end is known, together. `way` are the blocks that this
+    way came from where others meet it."""
 
     value: Value
     is_part: bool = False
     others: tuple[tuple[Terms, int], ...] = ()
     is_scaled: bool = False
+    way: tuple[tuple[int, int], ...] = ()
 
     def moved(self, by: int) -> End:
         return replace(self, value=replace(self.value, const=self.value.const + by))
@@ -66,6 +68,7 @@ class Spans(Counts):
         # {unknown: the most that it is, counted from its variable's start}, as only a whole loop can tell
         self.capped: dict[Symbol, int] = {}
         self._steps = 0
+        self._bits: dict[tuple[int, int], State] = {}  # {(block, the one before): what is held on that way}
         self._stops: dict[tuple, bool] = {}  # {(unknown, variable, end, row of numbers): whether it is never behind it}
 
     def ends(
@@ -77,7 +80,8 @@ class Spans(Counts):
         if counted is None:
             return []
         try:
-            return self._ends(counted, state.ranges, self.block_of(one), _Asked(end, name, {}, is_sure=is_sure))
+            found = self._ends(counted, state.ranges, self.block_of(one), _Asked(end, name, {}, is_sure=is_sure))
+            return list(dict.fromkeys(replace(each, way=()) for each in found))
         except _EndlessError:
             return []
 
@@ -87,6 +91,12 @@ class Spans(Counts):
         for symbol, most in self.small.items():
             ranges = told_of(ranges, ((symbol, 1),), Range(0, most)) or ranges
         return state.copy(ranges)
+
+    def _told_on(self, head: int, before: int) -> State:
+        """The same for what is held on a way into a block."""
+        if (head, before) not in self._bits:
+            self._bits[head, before] = self.told_bits(self.edges[head][before])
+        return self._bits[head, before]
 
     def _not(self, counted: Value, one: capstone.CsInsn) -> set[int]:
         return {number + counted.const for terms, number in self.excluded(one) if terms == counted.terms}
@@ -155,14 +165,28 @@ class Spans(Counts):
                 raise _EndlessError
             return [first]
         is_one = len(meets) == 1 and meets[0][1] == 1
-        if is_sure and not asked.is_other:
-            is_away = low.const > 0 if asked.end == LEAST else low.const < 0
-            if not is_one or is_away or low.terms != value.terms:  # `_sum` asks whether that end is a number
-                self._ends(value, *here, replace(asked, end=1 - asked.end, is_other=True))
-        if not is_one:
-            return self._of_several(first, meets, is_address, here, asked)
-        ((symbol, _),) = meets
-        name, at = asked.name if is_address else "", asked.at + low.const
+        found = (self._of_one if is_one else self._of_several)(first, meets, is_address, here, asked)
+        is_away = low.const > 0 if asked.end == LEAST else low.const < 0
+        # `_sum` asks whether this end is a number.
+        if is_sure and not asked.is_other and (not is_one or is_away or low.terms != value.terms):
+            self._check_other(found, self._ends(value, *here, replace(asked, end=1 - asked.end, is_other=True)))
+        return found
+
+    @staticmethod
+    def _check_other(found: Collection[End], others: Collection[End]) -> None:
+        """Whether a sum can't wrap on the side that nobody asked for: that end has to be a number on each way, but
+        for what the way leaves as unknown on both sides, of which nothing is told then."""
+        left = {(each.way, each.value.terms) for each in found}
+        open_ = {(each.way, each.value.terms) for each in others if each.value.terms}
+        if found and not others or open_ - left:
+            raise _EndlessError
+
+    def _of_one(
+        self, first: End, meets: list, is_address: bool, here: tuple[Ranges, int], asked: _Asked
+    ) -> list[End]:
+        """Of an unknown where ways meet, with something added to it."""
+        ((symbol, _),), rest = meets, first.value
+        name, at = asked.name if is_address else "", asked.at + rest.const
         try:
             if symbol in asked.path:
                 self._check_round(symbol, at, rest, asked)
@@ -231,7 +255,8 @@ class Spans(Counts):
             is_own = is_address and factor == 1 and self._is_in(symbol, asked.name)
             is_address = is_address and not is_own
             end = asked.end if factor > 0 else 1 - asked.end
-            after = _Asked(end, asked.name if is_own else "", {**path, symbol: 0}, is_sure=asked.is_sure)
+            name = asked.name if is_own else ""
+            after = replace(asked, end=end, name=name, path={**path, symbol: 0}, at=0)
             own = self._of_meet(symbol, here, after)
             found = [_sum(one, each, factor) for one in found for each in own]
         if is_address or len(found) > _MOST_STEPS:
@@ -249,6 +274,7 @@ class Spans(Counts):
             return [End(Value(self.capped[symbol]))]
         found: dict[End, None] = {}
         for before, state in self.edges[symbol[1]].items():
+            state = state if asked.is_sure else self._told_on(symbol[1], before)
             if (ranges := self._known_on(symbol, state, *here)) is None:
                 continue
             came = self.held(state, symbol[2])
@@ -256,7 +282,8 @@ class Spans(Counts):
             try:
                 if came is None or came.base:
                     raise _EndlessError
-                found |= dict.fromkeys(self._ends(came, ranges, before, asked))
+                ends = self._ends(came, ranges, before, asked)
+                found |= {replace(each, way=((symbol[1], before), *each.way)): None for each in ends}
             except _EndlessError:  # one way without an end does not hide those of another one
                 if asked.is_sure:
                     raise
@@ -296,4 +323,5 @@ def _sum(one: End, other: End, factor: int) -> End:
     others = tuple(
         (tuple((symbol, own * factor) for symbol, own in terms), number * factor) for terms, number in other.others
     )
-    return End(total, one.is_part or other.is_part, one.others + others, one.is_scaled or other.is_scaled)
+    is_part, is_scaled = one.is_part or other.is_part, one.is_scaled or other.is_scaled
+    return End(total, is_part, one.others + others, is_scaled, one.way + other.way)

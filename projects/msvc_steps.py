@@ -43,6 +43,10 @@ class Steps:
         frame = state.held["ebp"]
         return self._is_framed and is_stack(frame) and frame.const == -4
 
+    def is_private(self, one: capstone.CsInsn) -> bool:
+        """Whether an instruction uses a variable on the stack that nobody has the address of."""
+        return one.address in self._private
+
     def address(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Value | None:
         """What an operand in memory has as its address."""
         if op.mem.segment:
@@ -157,6 +161,8 @@ class Steps:
         for register in {whole(name) for name in names} & {*REGISTERS} - {place}:
             passed = state.held[register].plus(Value(size)) if size and register in ("esi", "edi") else None
             state.held[register] = passed or self._new(one, register, state)
+            if one.mnemonic[:3] == "set" or one.mnemonic == "mov" and most is not None:  # of a part of the register
+                self._note_mask(one, state.held[register].terms[0][0], None, most)
             if lookup:
                 self._lookups[state.held[register].terms[0][0]] = lookup
         if place is not None:
@@ -234,8 +240,10 @@ class Steps:
             return (1 << 8 * ops[1].size) - 1
         if name == "shr" and ops[1].type == X86_OP_IMM and ops[0].size == 4 and ops[1].imm & 31:
             return (1 << 32 - (ops[1].imm & 31)) - 1
-        if name[:3] == "set" and ops[0].type == X86_OP_REG:
-            return 1 if state.held.get(WHOLE.get(one.reg_name(ops[0].reg))) == Value() else None
+        if (name[:3] == "set" or name == "mov" and ops[0].size < 4) and ops[0].type == X86_OP_REG:
+            part = one.reg_name(ops[0].reg)  # MSVC 6 loads a byte like that, into a register that it has cleared
+            is_empty = state.held.get(WHOLE.get(part)) == Value() and part[-1] != "h"
+            return (1 if name[:3] == "set" else (1 << 8 * ops[0].size) - 1) if is_empty else None
         return None
 
     def _note_mask(self, one: capstone.CsInsn, made: Symbol, chosen: Value | None, most: int | None) -> None:

@@ -48,12 +48,13 @@ def fields_of(code: bytes) -> dict[int, Field]:
 def is_within_as_told(
     flow: Spans, value: Value, use: Use, state: State, sizes: Mapping[str, int], name: str = ""
 ) -> bool:
-    """Whether nothing tells that an address leaves its variable, or the one of that name, on any way. Of an unknown
-    index nothing is known. What is only handed on is read by at least a byte, and what is only kept may be the end."""
+    """Whether nothing tells that an address leaves its variable, or the one of that name, on any way: no comparison,
+    and no instruction that leaves only some bits. Of an unknown index nothing is known. What is only handed on is read
+    by at least a byte, and what is only kept may be the end."""
     name = name or value.base
     if (size := sizes.get(name)) is None:
         return True
-    width = use.width if use.width is not None else 0
+    state, width = flow.told_bits(state), use.width if use.width is not None else 0
     width = 1 if width == ENDLESS or width and not use.is_read else width
     for end in (MOST, LEAST):
         for each in flow.ends(value, use.one, state, end, name, is_sure=False):

@@ -7,7 +7,7 @@ from bisect import bisect_left
 from collections.abc import Iterator
 
 import capstone
-from capstone.x86 import X86_OP_IMM, X86_OP_REG
+from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from arch.base import DecoderPool
 from projects.msvc_state import WHOLE, whole
@@ -59,6 +59,12 @@ def _behind(one: capstone.CsInsn) -> Iterator[int | None]:
         yield one.address + one.size
 
 
+def _addressing(one: capstone.CsInsn) -> set[str]:
+    """The registers that an operand in memory has in its address, those of a string instruction among them."""
+    each = [register for op in one.operands if op.type == X86_OP_MEM for register in (op.mem.base, op.mem.index)]
+    return {whole(one.reg_name(register)) for register in each if register}
+
+
 def _used(one: capstone.CsInsn, name: str, asked: int) -> tuple[int, list[tuple[str, int]]]:
     """(how many low bytes of a register an instruction uses itself, what holds some of them behind it)"""
     ops = one.operands
@@ -81,6 +87,8 @@ def _used(one: capstone.CsInsn, name: str, asked: int) -> tuple[int, list[tuple[
     kept = [] if name in written else [(name, asked)]
     if not parts:
         return 0, kept
+    if one.mnemonic != "lea" and name in _addressing(one):  # all of an address counts, and none of it is loaded
+        return asked, kept
     if one.mnemonic in _LOW_BY_LOW and is_first and not (one.mnemonic == "shl" and ops[1].type != X86_OP_IMM):
         if one.mnemonic == "and" and ops[1].type == X86_OP_IMM and ops[1].imm > 0:
             asked = min(asked, (ops[1].imm.bit_length() + 7) // 8)

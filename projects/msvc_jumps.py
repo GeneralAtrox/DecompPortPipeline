@@ -17,9 +17,9 @@ _SIGNED = {
 }  # fmt: skip
 _UNSIGNED = {"jb": "jl", "jbe": "jle", "ja": "jg", "jae": "jge"}
 _SIGNS = {"js": "jl", "jns": "jge"}  # only of what is compared with 0
-# No variable of a program is in the first or the last 64 KB of the 2 GB that it has for itself.
+# No variable of a program is in the first or the last 64 KB of the 2 GB that it has for itself. Only a place that is
+# no further from one is known to be in them as well.
 _KEPT_FREE = 1 << 16
-_FURTHEST = 1 << 30  # from the start of a variable: more is no distance in one
 # The only instructions that may stand between a comparison and its jump. All others change the flags, use
 # them for something else, or are not known not to.
 _KEEPS_FLAGS = frozenset("""
@@ -112,7 +112,7 @@ def _told_of_place(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] 
     side of them all is less to one kind of jump and more to the other: two of the four then only tell that
     it is not close by on the wrong side. Whether it is a pointer that never gets further is told by `Spans`."""
     value, number = test.value, test.number + (jump in ("jbe", "ja", "jle", "jg"))
-    if abs(number) >= _FURTHEST:
+    if test.number < -_KEPT_FREE or number > _KEPT_FREE:
         return dict(ranges)
     if jump in ("jb", "jbe"):  # from address 0 on, which is no 2 GB ahead of any variable
         return narrowed(ranges, value, None, number - 1)

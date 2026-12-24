@@ -267,7 +267,7 @@ def verifies(units: MsvcUnitCompiler, unit: str, name: str, source: str) -> bool
 
 # Even their right bodies read outside the variable that they start in, or hand on an address there: whatever is
 # linked behind it, nothing shows that they are right.
-_LEAVING = frozenset("before_first copy_over idx_ge10_in_walk start_neg_in_walk give_far sub_behind".split())
+_LEAVING = frozenset("before_first copy_over idx_ge10_in_walk start_neg_in_walk give_far sub_behind wash_byte".split())
 
 
 def cases_of(

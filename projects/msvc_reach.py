@@ -149,16 +149,14 @@ class Reach:
 
     @staticmethod
     def _is_column(value: Value, state: State, size: int, is_sure: bool) -> bool:
-        """The same for a table of rows of which only the column is known: it has to be one of the row's.
-        Where nothing tells its most, it is at least counted from another column of the same row."""
+        """The same for a table of rows of which only the column is known: it has to be one of the row's, at its
+        most as well."""
         least, most = (folded(state.ranges, value, end, is_sure=is_sure)[0] for end in (LEAST, MOST))
         row = min((own for _, own in least.terms), default=-1)
         columns = [own for one, own in value.terms if one not in dict(least.terms)]
         if row < 0 or min(columns, default=-1) < 0 or row < 2 * max(columns) or size < 2 * row:
             return False
-        if most.terms == least.terms:
-            return 0 <= least.const <= most.const < row
-        return 0 <= least.const < row and least.const - value.const < row
+        return most.terms == least.terms and 0 <= least.const <= most.const < row
 
     # --- the end of an array ---------------------------------------------------------------------
 
