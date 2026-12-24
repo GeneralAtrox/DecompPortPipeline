@@ -294,13 +294,13 @@ class Lookup(Declarations):
         """The arguments for which the text has something else than the template of a name."""
         if name not in self.specials:
             self.specials[name] = Specials([None])  # what leads to itself is not told
-            self.specials[name] = Specials([self._given(name, one, at) for one, at in self.varied[name].items()])
+            self.specials[name] = Specials([self._given(one, at) for one, at in self.varied[name].items()])
         return self.specials[name]
 
-    def _given(self, name: str, one: Varied, place: Place) -> tuple | None:
+    def _given(self, one: Varied, place: Place) -> tuple | None:
         _, scope, given, own = one
         with self._at(tuple((around, None) for around in scope), place, own):
-            return None if given is None else self._names([name, "<", *given, ">"], 0)[0][0][1]
+            return None if given is None else self._names([*given], 0)[0][-1][1]
 
     def _is_hiding(self, name: str, scope: Names) -> bool:
         """Whether a name surely is that of a value in a scope from ahead of the function that is read."""

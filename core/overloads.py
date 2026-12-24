@@ -9,6 +9,7 @@ same. If still more than one may be meant, none is: then no change of either is 
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from functools import cached_property, lru_cache
 from itertools import product, zip_longest
@@ -16,7 +17,7 @@ from itertools import product, zip_longest
 from core.c_phases import code_readings
 from core.definition_scan import _DIRECTIVE, Definition, definitions
 from core.head_tokens import _behind_templates, _conversion, _read
-from core.open_types import open_arguments, open_lists, open_types, total
+from core.open_types import _words, held_apart, open_arguments, open_lists, open_types, total
 from core.symbol_scopes import Path, SymbolName, symbol_names
 from core.symbol_types import Signature, symbol_signature
 from core.unit_text import Body, blanked, bodies, marked
@@ -135,10 +136,27 @@ class Target:
         named = [body for body in dict.fromkeys(found) if self._is_named(body)]
         counts = {body: self._open(body) for body in named}
         fits = [body for body in named if counts[body] is not None]
+        fits = self._nearest(fits)
         if len(fits) > 1 and self.is_public:
             fits = [body for body in fits if not self._is_replaceable(body)]
         fits = [body for body in fits if not counts[body]] or fits
         return fits[0] if len(fits) == 1 and not _is_unread(fits[0]) else None
+
+    def _nearest(self, fits: list[Body]) -> list[Body]:
+        """Those that no other goes ahead of. Beside `f(const T (&a)[4])` the same with a `T` is not meant for a
+        `const int[4]`, unless an argument in the symbol has that `const`: CodeWarrior takes either then."""
+        names = self.meant.names if self.meant else ()
+        brought = {word for _, arguments in names for one in arguments or () for word in _words(one)}
+        found: defaultdict[tuple, list[tuple[Body, list[set[str]]]]] = defaultdict(list)
+        for body in fits if len(fits) > 1 else ():
+            if not _is_unread(body) and (written := self._signature(body)):
+                bare = held_apart(written.parameters, held := [])
+                found[written._replace(parameters=bare, result=None), _is_of_template(body)].append((body, held))
+        behind = {
+            body for alike in found.values() for (body, held), (_, other) in product(alike, alike)
+            if any(not b - a <= brought for a, b in zip(held, other)) and all(map(set.issubset, held, other))
+        }  # fmt: skip
+        return [body for body in fits if body not in behind]
 
     def _is_replaceable(self, body: Body) -> bool:
         """Whether the function is none that every file can call, and of which there is one copy. Of what a

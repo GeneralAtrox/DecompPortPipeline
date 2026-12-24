@@ -16,9 +16,10 @@ from core.definition_scan import _scope_of
 from core.head_tokens import (
     _SPECIFIERS, _TAGS, Angles, Tokens, _class_name, _close, _cut, _is_name, _outside, _read, doubtful,
 )  # fmt: skip
+from core.open_types import open_lists
 from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
 from core.written_heads import BASIC, CV, SKIPPED, basic, head_key, listed_names, lists_ahead, parameters, split
-from core.written_names import VALUE, Lookup, Names, _are_values, one_of, size
+from core.written_names import _MOST, VALUE, Lookup, Names, _are_values, _path, one_of, size
 from core.written_numbers import KEEPS, keeps
 from core.written_scopes import Place
 
@@ -281,26 +282,24 @@ class Types(Lookup):
                 if not names:
                     continue
                 owners = self.owners(ahead, names[:-1], is_global)
-                is_instance = self._is_instance(names, owners, lists, head[start:])
                 inside = next(iter(owners)) if len(owners) == 1 else _ANY
                 inside = tuple(one[:2] for one in inside) if all(one[2] for one in inside) else None
                 if len(names) == 1 and inside is not None:  # what a friend takes is looked up in its class
                     inside = tuple(one[:2] for one in around)
                 with self._at(inside, own=listed):
-                    return Signature(
-                        names, None if taken is None else self.parameters(taken),
-                        "const" in behind[:2], is_instance,
-                        result and self.type(result), owners,
-                    )  # fmt: skip
+                    takes, is_const = None if taken is None else self.parameters(taken), "const" in behind[:2]
+                    is_instance = self._is_instance(names, owners, lists, head[start:], takes, is_const)
+                    return Signature(names, takes, is_const, is_instance, result and self.type(result), owners)
             if (taken := self._of_typedef(tokens, name)) is not None:
                 return Signature(((name, None),), taken, owners=self.owners(ahead, (), False), is_typed=True)
         return None
 
     def _is_instance(self, names: Names, owners: frozenset[tuple[Owner, ...]], lists: list[Tokens],
-                     written: Tokens) -> bool | None:  # fmt: skip
+                     written: Tokens, takes: tuple[Type, ...] | None, is_const: bool) -> bool | None:  # fmt: skip
         """Whether a function is an instance of a template itself, or a template, and not only the member of one.
         `lists` are those ahead of it, and `written` is its name. `template<> int X<int>::f()` is a mere member,
-        but not if there is an `X<int>` for itself, whose `f` is a template: then it is not told."""
+        but not if there is an `X<int>` for itself, whose `f` is a template: then it is not told. If `f` is one in
+        `X`, CodeWarrior takes that for an instance of it, unless `X` has another `f` that takes the same."""
         if names[-1][1] is not None or not lists or len(names) == 1:
             return names[-1][1] is not None or bool(lists)
         if lists[-1]:  # the parameters are those of the class if that has them for its arguments
@@ -308,7 +307,31 @@ class Types(Lookup):
         owner, *others = owners
         if others or len(lists) > sum(arguments is not None for _, arguments, _ in owner):
             return None if others else True
-        return None if self._is_varied(tuple(one[:2] for one in owner)) else False
+        inside, name = tuple(one[:2] for one in owner), names[-1][0]
+        if self._is_varied(inside) or {*self.members.get((None, name), {}).values()} - {False}:
+            return None
+        path, mains = _path(inside), self.mains.get(_path(inside), {})
+        found = {  # those that no other `X` for some arguments has
+            head: is_maker for (head, at), is_maker in self.members.get((path, name), {}).items()
+            if at[0] not in mains or self._is_in_main(at, path)
+        }  # fmt: skip
+        if not {*found.values()} - {False}:
+            return False
+        plain = [head for head, is_maker in found.items() if not is_maker]
+        if None in found.values() or len(plain) > _MOST:
+            return None
+        counts = {self._open_member(inside, name, head, takes, is_const) for head in plain} - {None}
+        return False if 0 in counts else None if counts else True
+
+    def _open_member(self, inside: Names, name: str, head: str, takes: tuple[Type, ...] | None,
+                     is_const: bool) -> int | None:  # fmt: skip
+        """How much is open of whether a member with this head takes the same; None if it does not."""
+        with self._at(inside):
+            for ahead, taken, behind in self._heads(_cut(_read(head)[0], ":", "="), inside[-1][0]):
+                if _last_name(ahead)[0][-1] == name:
+                    own = None if taken is None else self.parameters(taken)
+                    return open_lists(own, takes) if ("const" in behind[:2]) == is_const else None
+        return 1
 
     def _of_typedef(self, tokens: Tokens, name: str) -> tuple[Type, ...] | None:
         """What the function `name` takes if a type alone declares it, as `extern "C" F f;` does."""

@@ -47,9 +47,10 @@ class Signature(NamedTuple):
     is_typed: bool = False
 
 
-def qualified(words: tuple[str, ...], inner: Type) -> Type:
-    """The type with more qualifiers. Those of an array and of what it holds are the same."""
-    if inner is None or not words:
+def qualified(words: tuple[str, ...], inner: Type, is_told: bool = False) -> Type:
+    """The type with more qualifiers. Those of an array and of what it holds are the same. A reference has none
+    (C++98 8.3.2/1), but where a symbol `is_told` to say so: CodeWarrior keeps that of a `const T` for it."""
+    if inner is None or not words or inner[0] == "R" and not is_told:
         return inner
     if inner[0] == "Q":
         words, inner = (*words, *inner[1].split()), inner[2]
@@ -221,7 +222,7 @@ class _Short:
                 raise _Unreadable(self.text)
             return _MWCC_BASIC[found[0]]
         if found := self._matches("[CV]"):
-            return qualified(("const" if found[0] == "C" else "volatile",), self.type())
+            return qualified(("const" if found[0] == "C" else "volatile",), self.type(), True)
         if found := self._matches("[PR]"):
             return found[0], self.type()
         if found := self._matches(r"A(\d+)_"):

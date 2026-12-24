@@ -79,7 +79,7 @@ class Table:
 Tagged = tuple[str, Path, int, bool, int]
 INNER, ELSEWHERE = 1, 2
 # For which arguments a template is something else, or None if that can't be told: the number of the reading and
-# the scope that says it, the arguments, and the parameters that stand ahead of them.
+# the scope that says it, the name up to the arguments and with them, and the parameters that stand ahead of them.
 Varied = tuple[int, Path, "tuple[str, ...] | None", frozenset[str]]
 
 
@@ -93,7 +93,9 @@ class Declarations:
     function in a scope, with a body or without, where it first stands in each reading.
     `unnamed` are the scopes that a path with None in it may mean, as a `typedef` may give the class a name,
     and `written` is that path of each such scope. `listed` are the parameters of the class templates, each in
-    the scope of its class and where the braces of that open, and `ends` tells where these close."""
+    the scope of its class and where the braces of that open, and `ends` tells where these close. `members` are
+    the heads that declare a function of a class, of None if that has no name, with their places, and whether
+    each is a template."""
 
     def __init__(self, codes: Iterable[str]) -> None:
         self.named, self.values, self.bases, self.listed = Table(), Table(), Table(), Table()
@@ -108,6 +110,8 @@ class Declarations:
         self.opened: defaultdict[Path, dict[tuple[int, tuple[str, ...]], Place]] = defaultdict(dict)
         self.late: set[str] = set()
         self.heads: defaultdict[tuple[str, Path, bool], dict[int, Place]] = defaultdict(dict)
+        self.members: defaultdict[tuple[Path | None, str], dict[tuple[str, Place], bool | None]]
+        self.members = defaultdict(dict)
         self.unnamed: defaultdict[Path, set[Path]] = defaultdict(set)
         self.written: dict[Path, Path] = {}
         for index, code in enumerate(sorted(codes)):
@@ -231,6 +235,11 @@ class Declarations:
         is_maker = is_template or "template" in head and _is_instance_head(head)
         told = Declared("template", scope, place) if is_maker else None
         self._add_values(names.items(), scope, place, told)
+        if scope not in self.spaces:  # a constructor and an operator are no values
+            ahead = (one for one, sign in zip(tokens, tokens[1:]) if sign == "(" and _is_name(one))
+            kind = None if found or tokens[:1] == ["template"] else is_maker
+            for name in {*names, *ahead}:
+                self.members[None if None in scope else scope, name][head, place] = kind
         if is_template and (kinds := taken(head)):
             for name in names:
                 self.takes[name][scope].add(kinds)
@@ -259,10 +268,9 @@ class Declarations:
         others = (one for one in tagged(tokens[name.start :]) if one != names[-1])
         self._tag(others, scope, (place[0], place[1] - 1))
         listed = parameters(head)
-        own, varied = frozenset(one for one, _ in listed), _varied(name, head)
+        own, varied = frozenset(one for one, _ in listed), _varied(name, head, ahead)
         for one, arguments in (dict.fromkeys(names) if _is_unclear(head) else varied).items():
-            given = None if arguments is None else tuple(arguments)
-            self.varied[one].setdefault((place[0], scope, given, own), place)
+            self.varied[one].setdefault((place[0], scope, arguments, own), place)
         if len(names) > 1:  # `struct N::V {`: that of an outer scope, if it is no other name
             fits = (scope[:end] for end in range(len(scope), -1, -1))
             scope = next((one for one in fits if self._is_class((*one, *names))), (*scope, None))
@@ -369,12 +377,16 @@ def _alone(tokens: Tokens) -> ClassName | None:
     return found if is_alone else None
 
 
-def _varied(name: ClassName, head: str) -> dict[str | None, Tokens | None]:
-    """The templates that are something else for the arguments that they have in the name of a class, and these.
+def _varied(name: ClassName, head: str, tokens: Tokens) -> dict[str | None, tuple[str, ...] | None]:
+    """The templates that are something else for the arguments that they have in the name of a class, and that
+    name up to these: in `struct N::X<257> {` it is the `X` of `N` that tells what becomes of the 257.
     With the parameters of a list ahead of it, as in `template<class T> struct X<T>::Inner {`, they
     are what they always are."""
     lists = [[one[-1:] for one in split(tokens) if "=" not in one] for tokens in _template_lists(head)]
+    start = name.start - (tokens[name.start - 1 : name.start] == ["::"])
+    ends = {tokens[at]: at + 1 for at in _outside(tokens) if at >= start and tokens[at + 1 : at + 2] == ["<"]}
     return {
-        one: arguments for one, arguments in name.instances.items()
+        one: None if arguments is None else tuple(tokens[start : ends[one] + len(arguments) + 2])
+        for one, arguments in name.instances.items()
         if arguments is None or split(arguments) not in lists
     }  # fmt: skip
