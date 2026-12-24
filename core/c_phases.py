@@ -36,6 +36,8 @@ _LITERAL = r"(\"[^\"\n]+\"|<[^>\n]+>)"
 _NAMED = re.compile(rf"{_BLANK}*{_LITERAL}")
 _BLANKS = "".join(map(chr, range(0x21)))
 _SHIFTS = {code: 0xE000 + code for code in range(0x100)}  # of a text read as Latin-1
+_MEANT_BY = {shifted: code for code, shifted in _SHIFTS.items()}
+_SHIFTED = re.compile('"([\ue000-\ue0ff]*)"')
 _LONE_RETURN = re.compile(rb"\r(?!\n)")
 # Under a double-byte code page, of the host or of `#pragma setlocale`, a high byte takes the `\`
 # behind it: it joins no lines and escapes no quote. A macro can write the pragma, so no name shows it.
@@ -105,6 +107,11 @@ def plain_text(text: str) -> str:
 def shifted(text: str) -> str:
     """The text in characters that no source has, so that no pattern for code finds any in it."""
     return text.translate(_SHIFTS)
+
+
+def unshifted(text: str) -> str:
+    """The text with each literal of `keeps_literals` as it was."""
+    return _SHIFTED.sub(lambda found: found[1].translate(_MEANT_BY), text)
 
 
 def code_readings(data: bytes, *, keeps_literals: bool = False) -> set[str]:

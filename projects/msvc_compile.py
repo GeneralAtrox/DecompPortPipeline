@@ -8,8 +8,10 @@ headers' text. The headers are the project's live ones; make another compiler on
 from __future__ import annotations
 
 import base64
+import dataclasses
 import hashlib
 import os
+import re
 import threading
 import time
 from collections.abc import Callable, Sequence
@@ -27,6 +29,7 @@ from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import hash_file, short_temp_dir, tree_digest
 from core.unit_lines import aligned
 from core.worker_expansion import expansion_refusal
+from core.worker_policy import added_refusal
 from formats import FormatError, ObjectUnit, load_object
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.multi_ver import CompileError, CompileJob, Toolchain, run_compiler
@@ -34,7 +37,8 @@ from matching.reloc_compare import stated_address, without_local_index
 from matching.variant_compile import FunctionBackend, MatchGoal
 from projects.base import AdapterError
 from projects.msvc_layout import HEADERS, CompileEntry, LinkedProgram, MsvcLayout, compiler_home
-from projects.msvc_target import MsvcTarget, UnitTarget, steady_name, with_steady_names
+from projects.msvc_target import MsvcTarget, UnitNames, steady_name, with_steady_names
+from projects.msvc_witness import UnitTarget
 
 _BINARIES = ("c1.dll", "c1xx.dll", "c2.dll")
 _SDK_FOLDERS = ("atl/include", "include", "mfc/include", "PlatformSDK/Include")  # VCVARS32.BAT's order
@@ -44,6 +48,9 @@ _LEFT_OUT = frozenset(
     "nologo showIncludes".split()
 )
 _FOLDERS = ("I", "external:I", "imsvc")
+_APART = "/Ob0"  # puts no function into another
+# How a report begins what it only could not prove. A symbol's name may hold the same word.
+_UNPROVEN = re.compile(r"0x[0-9a-f]+: unproven: ")
 _Answer = TypeVar("_Answer")
 
 
@@ -165,8 +172,8 @@ class _Once:
 @dataclass(frozen=True)
 class CompiledUnit:
     """`unit` is None if it did not compile, for the reason in `error`. `data` is the object file.
-    `named` tells that the source was given its project's path, as its code holds that. `stated` is
-    the unit with the address in the name of each start-up function, for a comparison."""
+    `named` tells that the source was given its project's path. `known` is the program as this unit
+    sees it."""
 
     unit: ObjectUnit | None
     job: CompileJob
@@ -174,12 +181,16 @@ class CompiledUnit:
     named: bool = False
     compile_ms: float = 0.0
     data: bytes = field(default=b"", repr=False)
-    stated: ObjectUnit | None = field(default=None, repr=False)
+    known: UnitTarget | None = field(default=None, repr=False)
+
+    def seen(self) -> UnitTarget:
+        if self.known is None:
+            raise CompileError(self.error)
+        return self.known
 
     def needed(self) -> ObjectUnit:
-        if self.stated is None:
-            raise CompileError(self.error)
-        return self.stated
+        """The unit with the address in the name of each start-up function, for a comparison."""
+        return self.seen().stated
 
 
 class MsvcUnitCompiler:
@@ -196,11 +207,15 @@ class MsvcUnitCompiler:
         self.entries = layout.units_of(self.program)
         self._temp_root, self._headers = temp_root, tuple(headers)
         self._jobs, self._compiled, self._refused, self._trees = _Once(), _Once(), _Once(), _Once()
-        self._targets = _Once()
+        self._names = _Once()
 
     @cached_property
     def target(self) -> MsvcTarget:
-        return MsvcTarget(self.program)
+        return MsvcTarget(self.program, [entry.source for entry in self.entries.values()])
+
+    def names_of(self, unit: str) -> UnitNames:
+        entry = self.entry_of(unit)
+        return self._names(unit, lambda: self.target.unit(entry.object_name, entry.source))
 
     @property
     def compiles(self) -> int:
@@ -230,44 +245,52 @@ class MsvcUnitCompiler:
         """Every folder that a compile may read headers from, but for the compiler's own."""
         return tuple(dict.fromkeys((entry.source.parent, *entry.include_dirs, *self._headers)))
 
-    def _compile(self, unit: str, source: bytes, named: bool = False) -> CompiledUnit:
-        job, entry = self.job_of(unit), self.entry_of(unit)
-        text = with_own_name(entry, source) if named else source
-        digest, started = hashlib.sha256(source).hexdigest(), time.perf_counter()
+    def _object(
+        self, unit: str, source: bytes, named: bool, job: CompileJob
+    ) -> tuple[ObjectUnit, bytes, bool]:
+        """(the unit, its object file, whether that holds the path of the temp folder)"""
+        text = with_own_name(self.entry_of(unit), source) if named else source
+        digest = hashlib.sha256(source).hexdigest()
         with short_temp_dir(f"{self.program.path}:{unit}:{digest}", self._temp_root) as folder:
-            try:
-                path = run_compiler(job, text, folder)
-                made, data = load_object(path, job.build_id), path.read_bytes()
-            except (CompileError, FormatError) as error:
-                spent = (time.perf_counter() - started) * 1000
-                return CompiledUnit(None, job, str(error), named, spent)
-            here = folder.name.lower().encode()
-        if not named and any(here in section.data.lower() for section in made.sections):
-            return self._compile(unit, source, named=True)
-        made = with_steady_names(made)
-        stated = self.target.with_stated_names(made, entry.object_name)
-        spent = (time.perf_counter() - started) * 1000
-        return CompiledUnit(made, job, "", named, spent, data, stated)
+            path = run_compiler(job, text, folder)
+            made, data = load_object(path, job.build_id), path.read_bytes()
+        spelled = [folder.name.lower().encode(code) for code in ("ascii", "utf-16le")]
+        held = [section.data.lower() for section in made.sections]
+        return with_steady_names(made), data, any(here in one for one in held for here in spelled)
 
-    def compile(self, unit: str, source: bytes, named: bool = False) -> CompiledUnit:
-        """`named` gives the source its project's path even if nothing in its code holds that."""
+    def _compile(self, unit: str, source: bytes, named: bool | None = None) -> CompiledUnit:
+        job, started = self.job_of(unit), time.perf_counter()
+        try:
+            made, data, has_place = self._object(unit, source, bool(named), job)
+            if named is None and has_place:
+                made, data, _ = self._object(unit, source, named := True, job)
+        except (CompileError, FormatError) as error:
+            spent = (time.perf_counter() - started) * 1000
+            return CompiledUnit(None, job, str(error), bool(named), spent)
+        spent = (time.perf_counter() - started) * 1000
+        flags = tuple(one for flag in job.flags for one in ((_APART, flag) if flag == "/c" else (flag,)))
+        other = dataclasses.replace(job, flags=flags)
+        known = UnitTarget(
+            self.names_of(unit), made, lambda: self._object(unit, source, bool(named), other)[0]
+        )
+        return CompiledUnit(made, job, "", bool(named), spent, data, known)
+
+    def compile(self, unit: str, source: bytes, named: bool | None = None) -> CompiledUnit:
+        """`named` tells whether the source is given its project's path. By default it is if the
+        object would else hold that of the temp folder."""
         key = unit, hashlib.sha256(source).hexdigest(), named
         return self._compiled(key, lambda: self._compile(unit, source, named))
 
     # --- the comparison ------------------------------------------------------------------------
 
     def goal(
-        self, unit: str, symbol: str, source: bytes | None = None, named: bool = False
+        self, unit: str, symbol: str, source: bytes | None = None, named: bool | None = None
     ) -> MatchGoal:
         """What the permuter has to reach for a function. The names of the unit's own variables are
         those of `source`, or of the project's source."""
         source, symbol = self.source_of(unit) if source is None else source, steady_name(symbol)
-        name = self.entry_of(unit).object_name
-        va, size = self.target.place(symbol, name)
-        key = unit, hashlib.sha256(source).hexdigest(), named
-        seen = self._targets(
-            key, lambda: UnitTarget(self.target, self.compile(unit, source, named).needed(), name)
-        )
+        seen = self.compile(unit, source, named).seen()
+        va, size = seen.place(symbol)
         return MatchGoal(seen.for_function(symbol), symbol, va, size)
 
     def backend(self, unit: str) -> FunctionBackend:
@@ -284,13 +307,19 @@ class MsvcUnitCompiler:
         MSVC 6 gives some functions other registers after a `#line`, and projects do restore lost
         line numbers with it. So a function of the right size is also looked for with one.
         """
-        report = self._verify(unit, symbol, source, False)
-        if not report.verified and report.compiled_size == report.target_size:
-            other = self._verify(unit, symbol, source, True)
-            return other if other.verified else report
-        return report
+        return self._judged(unit, symbol, source)[0]
 
-    def _verify(self, unit: str, symbol: str, source: bytes, named: bool) -> VerifyReport:
+    def _judged(self, unit: str, symbol: str, source: bytes) -> tuple[VerifyReport, bool]:
+        """The report, and whether the object that it is of was `named`."""
+        report, named = self._verify(unit, symbol, source), self.compile(unit, source).named
+        if not (report.verified or named) and report.compiled_size == report.target_size:
+            other = self._verify(unit, symbol, source, True)
+            return (other, True) if other.verified else (report, named)
+        return report, named
+
+    def _verify(
+        self, unit: str, symbol: str, source: bytes, named: bool | None = None
+    ) -> VerifyReport:
         compiled = self.compile(unit, source, named).needed()
         goal = self.goal(unit, symbol, source, named)
         return verify_object_against_target(
@@ -301,7 +330,7 @@ class MsvcUnitCompiler:
     def linked_functions(self, unit: str, source: bytes) -> list[str]:
         """The functions that the program has from this unit. An inline one that several units hold
         is in the program once, from the unit that the map names."""
-        own = self.target.own.get(self.entry_of(unit).object_name, {})
+        own = self.names_of(unit).own
         addresses = {va for vas in own.values() for va in vas}
         return [
             symbol.name for symbol in self.compile(unit, source).needed().symbols
@@ -321,12 +350,19 @@ class MsvcUnitCompiler:
         )
 
     def _refusal(self, unit: str, symbol: str, source: bytes, before: bytes) -> str | None:
-        made, was = self.compile(unit, source), self.compile(unit, aligned(before, source))
-        if made.unit and was.unit and made.named != was.named:  # both have to be compiled alike
-            made, was = (self.compile(unit, text, True) for text in (source, aligned(before, source)))
+        if why := added_refusal(source, before):
+            return why
+        try:  # the object to look into is the one that `verify` accepted
+            named = self._judged(unit, symbol, source)[1]
+        except (CompileError, FormatError):
+            named = None
+        made = self.compile(unit, source, named)
+        was = self.compile(unit, aligned(before, source), made.named)
         for what, one in (("the unit", made), ("the unit as it was before", was)):
             if one.unit is None:
                 return f"{what} does not compile: {one.error[-300:]}"
+        if other := made.seen().misplaced(symbol, was.seen(), symbol):
+            return f"{symbol} refers to {other}, which the program has elsewhere"
         headers = [*self._roots(self.entry_of(unit)), *made.job.toolchain.sdk_roots]
         digest = hashlib.sha256(source + b"\0" + before).hexdigest()
         key = f"audit {self.program.path}:{unit}:{symbol}:{digest}"
@@ -335,12 +371,13 @@ class MsvcUnitCompiler:
             """Of a function whose text is the same as before: what its variables are called need
             not be proven of it, only that nothing is known to be wrong."""
             try:
-                if self.target.lacks(name):
+                if self.names_of(unit).lacks(name):
                     return True
-                report = self.verify(unit, name, source)
+                report = self._verify(unit, name, source, made.named)
             except FormatError:
                 return False
-            return report.exact_bytes and all("unproven" in one for one in report.reloc_mismatches)
+            is_open = all(map(_UNPROVEN.match, report.reloc_mismatches))
+            return report.exact_bytes and is_open and not made.seen().misplaced(name, was.seen(), symbol)
 
         with short_temp_dir(key, self._temp_root) as folder:
             return expansion_refusal(

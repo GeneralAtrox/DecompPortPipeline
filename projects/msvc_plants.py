@@ -18,6 +18,7 @@ from projects.base import MODE_B, AdapterError, get_adapter, sha1_of
 from projects.msvc_compile import MsvcUnitCompiler
 from projects.msvc_fixture import SHAPE, START, TABLE, build_project, has_tools
 from projects.msvc_layout import DATABASE, options_of, read_layout, split_command
+from projects.msvc_trap_plants import trap_cases
 from symbols.plant_report import PlantReport, judge_plants
 
 _SHAPE, _TABLE, _START = "src/shape.cpp", "src/table.cpp", "src/start.cpp"
@@ -196,6 +197,7 @@ def run_msvc_plants() -> PlantReport | None:
         found = [
             _command_cases(), _compile_cases(units, scale), _refusal_cases(units, scale),
             _adapter_cases(root, program), ({}, _permuter_case(units)),
+            trap_cases(folder / "traps"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})

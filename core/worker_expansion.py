@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from pathlib import Path
 
+from core.c_phases import joined_text
 from core.header_escape import include_folders, shown_folders
 from core.header_opened import PREPROCESS, marked_path, preprocessed
 from core.object_audit import extra_definition
@@ -25,7 +26,7 @@ from core.source_definitions import own_definition
 from core.unit_lines import aligned
 from core.unit_lock import Parts, changed_unit, was_left_out
 from core.windows_names import names_stream, usual_path
-from core.worker_policy import STRICT, SourcePolicy, expanded_refusal
+from core.worker_policy import STRICT, SourcePolicy, expanded_refusal, named_places, place_refusal
 from formats import ObjectUnit
 from formats.base import SymbolDef
 from matching.multi_ver import CompileError, CompilerUnavailable, compiler_environment
@@ -216,11 +217,17 @@ def expansion_refusal(
     name = Path(job.toolchain.command[-1]).name.lower()
     if name not in PREPROCESS:
         return f"{name} cannot show what the macros become"
-    if name == "mwcceppc.exe" and b"stack depth" in source or _CL_MARK.search(source):
+    if why := place_refusal(source, baseline_source):
+        return why
+    text = source.decode("latin-1")
+    if name == "mwcceppc.exe" and ("stack depth" in text or "stack depth" in joined_text(text)):
         return "text that looks like a mark of the preprocessor"
     places = _Places(job, folder, headers)
     before: Parts | None = None
     try:
+        for text in named_places(source):  # those that it had before
+            if places.is_header(text.replace("\\\\", "\\")):
+                return f"a `#line` that names a header: {text}"
         if baseline_source is not None:  # first, as it is written where the source then stands
             before = _baseline(job, baseline_source, source, folder, places)
         parts = _expanded(job, source, folder, places)

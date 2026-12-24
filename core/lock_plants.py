@@ -351,7 +351,10 @@ def lock_check_plants(checked: Refusal, folder: Path, unit: str) -> tuple[Checks
 
 
 def _is_taken(compiler: str, what: str, why: str | None) -> bool:
-    if why and not why.startswith(("the source also defines", "the source changes")):
+    is_known = why and why.startswith(("the source also defines", "the source changes"))
+    if "another `__LINE__`" in what and not is_known:  # stopped ahead of the comparison
+        is_known = why and why.startswith("another meaning of `__LINE__`")
+    if why and not is_known:
         raise ValueError(f"{compiler}: {what}: refused for another reason: {why}")
     return why is None
 

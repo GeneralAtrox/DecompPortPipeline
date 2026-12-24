@@ -129,8 +129,36 @@ def mapped_plants(home: Path) -> tuple[Checks, Checks]:
     return faults, control
 
 
+# Each says that what follows is the text of a sealed header, or of another line.
+_FORGED = {
+    "as it is": '#line 1 "include/made.h"',
+    "behind a comment": '/**/#line 1 "include/made.h"',
+    "on joined lines": '#\\\nline 1 "include/made.h"',
+    "in the middle of its name": '#li\\\nne 1 "include/made.h"',
+    "with a trigraph": '??=line 1 "include/made.h"',
+    "with a file that a macro tells": '#define PLACE "include/made.h"\n#line 1 PLACE',
+    "without a file": "#line 1",
+    "behind another `__FILE__`": '#define __FILE__ "include/made.h"',
+}
+_HIDDEN = f"void g() {{ __asm nop }}\n{WANTED}"
+
+
+def forged_plants(folder: Path) -> Checks:
+    """Assembler that would pass for a header's, behind a harmless line that is shown."""
+    header = {"include/made.h": "enum { THREE = 3 };\n"}
+    faults = {}
+    for number, (what, mark) in enumerate(_FORGED.items()):
+        hiding = f'#include "made.h"\nextern int shown;\n{mark}\n{_HIDDEN}'
+        for name, source in (("assembler", hiding), ("a function", f"{mark}\n{WANTED}")):
+            faults[f"{name} behind a `#line` {what}"] = _is_expansion_taken(
+                msvc(), source, header, ("/Iinclude",), folder / f"{number}{name[:3].strip()}"
+            )
+    return faults
+
+
 def include_plants(folder: Path) -> tuple[Checks, Checks]:
     faults, mapped = mapped_plants(folder / "mapped")
+    faults |= forged_plants(folder / "forged")
     bodies = {"bytes of a naked function": _bytes_of_x86(), "dummy padding": _PAD}
     for number, (what, body) in enumerate(bodies.items()):
         for index, name in enumerate(_OTHER_NAMES):

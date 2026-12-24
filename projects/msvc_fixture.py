@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import subprocess
+from collections.abc import Mapping
 from pathlib import Path
 
 from matching.doctor_fixtures import MSVC_ROOT
@@ -118,26 +119,29 @@ def has_tools() -> bool:
     return all((TOOLS / name).is_file() for name in ("cl.exe", "link.exe", "c1xx.dll", "c2.dll"))
 
 
-def build_project(root: Path) -> Path:
-    """Writes the project below `root`, builds it, and gives the linked program."""
+def build_project(root: Path, sources: Mapping[str, str] = SOURCES, more: str = "", *link: str) -> Path:
+    """Writes the project below `root`, builds it, and gives the linked program. The object of
+    `src/ai/util.cpp` is `ai_util.obj`. `more` are flags of the compiler, `link` those of the linker."""
     build = root / "build"
     for folder in ("include", "src", "build"):
         (root / folder).mkdir(parents=True)
     (root / "include/shape.h").write_text(HEADER, encoding="ascii")
     rows = [{"directory": str(build), "file": str(root / "app.rc"), "command": "rc.exe /fo app.res app.rc"}]
-    for name, text in SOURCES.items():
+    for name, text in sources.items():
         source = root / f"src/{name}.cpp"
+        source.parent.mkdir(exist_ok=True)
+        name = name.replace("/", "_")
         source.write_text(text, encoding="ascii")
-        flags = _FLAGS.format(root=root, build=build)
+        flags = f"{_FLAGS.format(root=root, build=build)} {more}".strip()
         command = rf'"{TOOLS}\cl.exe" {flags} /Fo{name}.obj /c "{source}"'
         rows.append({"directory": str(build), "file": str(source), "command": command, "output": f"{name}.obj"})
         words = [word.strip('"') for word in flags.split()]
         _run(str(TOOLS / "cl.exe"), *words, f"/Fo{name}.obj", "/c", str(source), folder=build)
     (build / "compile_commands.json").write_text(json.dumps(rows), encoding="utf-8")
     (build / "zero.obj").write_bytes(_absolute_symbol("__except_list"))
-    objects = [f"{name}.obj" for name in (*SOURCES, "zero")]
+    objects = [f"{name}.obj" for name in (*(name.replace("/", "_") for name in sources), "zero")]
     _run(
         str(TOOLS / "link.exe"), "/nologo", "/nodefaultlib", "/entry:start", "/subsystem:console",
-        "/machine:ix86", "/opt:ref", "/out:shapes.exe", "/map:shapes.map", *objects, folder=build,
+        "/machine:ix86", "/opt:ref", "/out:shapes.exe", "/map:shapes.map", *link, *objects, folder=build,
     )  # fmt: skip
     return build / "shapes.exe"
