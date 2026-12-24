@@ -203,6 +203,12 @@ class _Reader:
             self._type()
         elif code == "$" and self._takes("0"):
             self._number()
+        elif code == "$" and self._takes("$C") and self._next() in "ABCD":  # `const int`
+            self._type()
+        elif code == "$" and self._takes("$B"):  # an array
+            self._type()
+        elif code == "$" and self._takes("$A"):  # a function
+            self._pointed()
         else:
             raise _Unreadable(self.text)
 
@@ -211,11 +217,16 @@ class _Reader:
             self.at += 1
         if self._takes("6"):
             self._function()
+        elif self._takes("8@@"):  # with a `const` behind it, and of no class
+            self._next()
+            self._function()
         elif self._takes("8"):
             self._scopes()
             self._next()
             self._function()
-        elif self._next() in "ABCD":
+        elif (code := self._next()) in "ABCDQRST":
+            if code in "QRST":  # to a member that is no function
+                self._scopes()
             self._type()
         else:
             raise _Unreadable(self.text)

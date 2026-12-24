@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator
 from functools import cached_property, lru_cache
+from itertools import product, zip_longest
 
 from core.c_phases import code_readings
 from core.definition_scan import _DIRECTIVE, Definition, _read, definitions
@@ -18,7 +19,7 @@ from core.head_tokens import _TOKEN, _behind_templates
 from core.symbol_scopes import Path, SymbolName, symbol_names
 from core.symbol_types import MEMBER, Signature, Type, as_parameter, symbol_signature
 from core.unit_text import _NOT_PUBLIC, Body, blanked, bodies, marked
-from core.written_types import Types
+from core.written_types import Owner, Types
 
 Parts = tuple[tuple[bool, bytes], ...]
 _CONVERSION = re.compile(r"\boperator\b\s*(\w[^()]*)\(")
@@ -106,17 +107,30 @@ def _open_arguments(written: tuple[Type, ...] | None, meant: tuple[Type, ...] | 
     return _sum([int(len(written) != len(meant)), *map(_open_types, written, meant)])
 
 
+def _open_owners(written: tuple[Owner, ...], meant: tuple[Owner, ...]) -> int | None:
+    """The same of what stands around two functions. A name that is not known may be any, and at the
+    start of a symbol's it stands for any number of them."""
+    if meant and meant[0][0] is None:
+        return _sum([1, _open_owners(written[max(len(written) - len(meant) + 1, 0) :], meant[1:])])
+    counts = []
+    for a, b in zip_longest(written[::-1], meant[::-1]):
+        if a is None or b is None:  # the text may leave some out, but has none too many
+            counts.append(None if a and a[2] else 1)
+        elif a[0] == b[0]:  # an instance may leave its arguments out, and MSVC 6 does not name them
+            counts.append(_open_arguments(a[1], b[1]))
+        else:
+            counts.append(None if a[2] and b[2] else 1)
+    return _sum(counts)
+
+
 def open_signature(written: Signature, meant: Signature) -> int | None:
-    """The same of two functions of one name."""
+    """The same of two functions of one name, without what stands around them."""
     if written.is_const != meant.is_const:
         return None
     result = 0
     if written.names[-1][0] == "operator@":  # conversions differ in what they give alone
         result = _open_types(written.result, meant.result)
-    # An instance may leave its arguments out, and MSVC 6 does not name them.
-    names = [_open_arguments(a[1], b[1]) for a, b in zip(written.names[-2::-1], meant.names[-2::-1])]
-    names.append(int(written.is_instance != meant.is_instance))
-    names.append(sum(a[0] != b[0] for a, b in zip(written.names[-2::-1], meant.names[-2::-1])))
+    names = [int(written.is_instance != meant.is_instance)]
     if written.names[-1][1] is not None and meant.names[-1][1] is not None:
         names.append(_open_arguments(written.names[-1][1], meant.names[-1][1]))
     return _sum([result, *names, _open_lists(written.parameters, meant.parameters)])
@@ -164,7 +178,6 @@ class Target:
     def among(self, found: Iterable[Body]) -> Body | None:
         """The one that is the function, or None if none is or it can't be told which."""
         named = [body for body in dict.fromkeys(found) if self._is_named(body)]
-        named = [body for body in named if self._names_class(body)] or named
         counts = {body: self._open(body) for body in named}
         fits = [body for body in named if counts[body] is not None]
         fits = [body for body in fits if not counts[body]] or fits
@@ -179,34 +192,32 @@ class Target:
         found = [one for one in definitions(text) if not (one.is_variable or one.is_template)]
         return has_name(found, self.names, True)
 
-    def _names_class(self, body: Body) -> bool:
-        """Whether the text names the class of the function. A name behind one that is not known, such
-        as `W::m`, may be that of any class."""
-        text = f"{body.scopes} {body.text.partition('{')[0]}"
-        owners = [name.path[-2] for name in self.names if len(name.path) > 1 and name.path[-2]]
-        return any(re.search(rf"\b{re.escape(owner)}\b", text) for owner in owners)
-
     def _open(self, body: Body) -> int | None:
         written = self._signature(body)
         if written is None:  # that of another name, if the symbol's can be read
             return None if any(self._last_names()) else 1
-        if self._is_of_another(written):
+        if self.meant:
+            owner = tuple((*one, True) for one in self.meant.names[:-1])
+            return _sum([self._open_scopes(written, {owner}), open_signature(written, self.meant)])
+        # What the symbol says of the scopes, though the rest of it can't be read.
+        owners = {
+            tuple((one, None, one is not None) for one in name.path[:-1])
+            for name in self.names if not name.is_plain
+        }  # fmt: skip
+        if owners:
+            return _sum([1, self._open_scopes(written, owners)])
+        # A name of C, which has no overloads but those of C++. It is that of no class's member.
+        types = self.text.types
+        if all(any(a[2] and types.is_class(a[0]) for a in one) for one in types.owners(written.names[:-1])):
             return None
-        if self.meant is None:  # a name of C, which has no overloads but those of C++
-            return int(not (all(one.is_plain for one in self.names) and self._is_said(body, _IN_C)))
-        return open_signature(written, self.meant)
+        return int(not self._is_said(body, _IN_C))
 
-    def _is_of_another(self, written: Signature) -> bool:
-        """Whether the text names a class ahead of the function, and one that is not the symbol's."""
-        if self.meant is None and not all(one.is_plain for one in self.names):
-            return False  # it can't be read
-        meant = [name for name, _ in self.meant.names[:-1]] if self.meant else []
-        for name, _ in written.names[-2::-1]:
-            owner = self.text.types.of(name)
-            if owner[0] == "C" and meant[-1:] != [owner[1][-1][0]]:
-                return True
-            del meant[-1:]
-        return False
+    def _open_scopes(self, written: Signature, meant: set[tuple[Owner, ...]]) -> int | None:
+        """How much is open of whether the function belongs where the symbol, or a declaration, says."""
+        may_be = self.text.types.owners(written.names[:-1])
+        counts = [_open_owners(a, b) for a, b in product(may_be, meant)]
+        fits = [one for one in counts if one is not None]
+        return min(fits) + int(len(may_be) > 1) if fits else None
 
     def _signature(self, body: Body) -> Signature | None:
         head = _head(body)
@@ -215,7 +226,9 @@ class Target:
         result = _TOKEN.findall(found[1]) if found else None
         is_instance = not is_template and any(True for _ in _behind_templates(head))
         for name in self._last_names():
-            if written := self.text.types.signature((), tokens, name, is_instance, result):
+            if written := self.text.types.signature(
+                blanked(body.scopes), tokens, name, is_instance, result
+            ):
                 return written
         return None
 
@@ -231,6 +244,7 @@ class Target:
         return written is not None and any(
             _says(one, sign) and self._is_named(one)
             and (other := self._signature(one)) is not None and open_signature(other, written) == 0
+            and self._open_scopes(other, self.text.types.owners(written.names[:-1])) is not None
             for one in self.text.declarations
             if "operator" in one.text or any(word in one.text for word in words)
         )  # fmt: skip

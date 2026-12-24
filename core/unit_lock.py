@@ -214,12 +214,13 @@ def _namespaces(scopes: str) -> Path | None:
     return tuple(found)
 
 
-def _added_names(parts: Parts, before: Parts, target: str) -> set[str | None]:
+def _added_names(parts: Parts, before: Parts, target: str, is_public: bool) -> set[str | None]:
     """The last names of the functions that the source did not have `before`. None is among them if
     that of one can't be told."""
     known, names = _known_bodies(before, STRICT), set()
+    function = Target(target, before, is_public)
     for code in _codes(parts):
-        for body, *_ in _new_functions(code, known, Target(target, before)):
+        for body, *_ in _new_functions(code, known, function):
             head = blanked(body.text.partition("{")[0])
             paths = [p for has_shifts in (False, True) for p in _functions(_read(head, has_shifts)[0])]
             names.update(path[-1] for path in paths or [(None,)])
@@ -227,12 +228,13 @@ def _added_names(parts: Parts, before: Parts, target: str) -> set[str | None]:
 
 
 def was_left_out(
-    before: Callable[[], Parts], now: Parts | None = None, target: str = ""
-) -> Callable[[SymbolDef], bool]:
+    before: Callable[[], Parts], now: Parts | None = None, target: str = "", *,
+    is_public: bool = False,
+) -> Callable[[SymbolDef], bool]:  # fmt: skip
     """Tells of a symbol whether it is a variable or a function of the file alone that the source or
     a header of it had `before`. That it is still the same there is told by `changed_unit`. A name
     does not tell one overload from another, so with the source as it is `now` none counts of which
-    that has a new one beside its function `target`."""
+    that has a new one beside its function `target`, which other files can call if it `is_public`."""
     added: list[set[str | None]] = []
 
     def is_known(symbol: SymbolDef) -> bool:
@@ -246,7 +248,7 @@ def was_left_out(
         ):  # fmt: skip
             return False
         if now is not None and not added:
-            added.append(_added_names(now, before(), target))
+            added.append(_added_names(now, before(), target, is_public))
         return not added or added[0].isdisjoint({None, *(name.path[-1] for name in names)})
 
     return is_known

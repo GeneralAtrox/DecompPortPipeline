@@ -55,6 +55,28 @@ _PLUS = "inline int operator+(S a, int x)"
 _GIVES_S = f"{KNOWN}struct S {{ int n; }};\n"
 _S_BODY = "{ S s; s.n = x ^ 5; return s; }"
 _ENUM, _OF_ENUM = "enum E { Z = 5 } h(int x)", "{ return (E)(x ^ Z); }"
+# Classes with two members, for what gives a pointer to one of them.
+_CLASSES = (
+    f"{_GIVES_S}struct C {{ S a, b; }};\nnamespace N {{ struct C {{ S a, b; }}; }}\n"
+    "template<class T> struct D { S a, b; };\n"
+    "struct A { template<class U> struct B { S a, b; }; };\n"
+)
+
+
+def _to_member(declared: str, given: str, *, is_instance: bool = False) -> Helper:
+    """One that a declaration, with its whole declarator in parentheses, lets others see."""
+    body = f"{given}::* h(int x) {{ return x ? &{given}::a : &{given}::b; }}"
+    called = "h<int>" if is_instance else "h"
+    own = (
+        f"template<> inline S {declared};\nstatic inline S {body}\n" if is_instance
+        else f'namespace {{ extern "C" {{ S {declared}; }} inline S {body} }}\n'
+    )  # fmt: skip
+    return Helper(
+        f"{own}int f(int a) {{ {given} c; c.a.n = a; c.b.n = a; return (c.*{called}(a)).n * 3 + q(a); }}\n",
+        _CLASSES + f"template<class T> S {given}::* h(T x);\n" * is_instance, compilers=(MSVC,),
+    )
+
+
 STATIC_INLINE = Helper(f"static inline int h(int x) {BODY}\n{_USE}", is_local=True)
 HELPERS = {
     "a `static inline` helper": STATIC_INLINE,
@@ -179,6 +201,21 @@ HELPERS = {
         "template<> inline S (*(h(int x)));\nstatic inline S* h(int x) { return (S*)(x ^ 5); }\n"
         f"{_USE_INSTANCE.replace('h<int>', '(int)h<int>')}", f"{_GIVES_S}template<class T> S* h(T x);\n",
         compilers=(MSVC,),
+    ),
+    "a `static` instance that is declared as one behind a `C::*` in parentheses": _to_member(
+        "(C::*h<int>(int x))", "C", is_instance=True
+    ),
+    "one that is declared as `extern \"C\"` behind a `C::*` in parentheses": _to_member(
+        "(C::*h(int x))", "C"
+    ),
+    "the same behind a `::N::C::*`": _to_member("(::N::C::*h(int x))", "N::C"),
+    "the same behind a `D<int>::*`": _to_member("(D<int>::*((h))(int x))", "D<int>"),
+    "the same behind a member template's `::*`": _to_member(
+        "(A::template B<int>::*h(int x))", "A::B<int>"
+    ),
+    "a helper with the name of a parameter that points to a member": Helper(
+        f'namespace {{ extern "C" int g(int S::*h); inline int h(int x) {BODY} }}\n{_USE}', _GIVES_S,
+        is_local=True,
     ),
     "a `static inline` helper beside a header's template that takes a member template": Helper(
         STATIC_INLINE.own, f"{KNOWN}struct A {{ template<class U> struct B {{}}; }};\n"

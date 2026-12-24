@@ -42,7 +42,7 @@ _KEYWORDS = _CONTROL | _SPECIFIERS | _WITH_GROUP | frozenset(
     "__int64 _Bool class struct union enum template using namespace typedef sizeof new delete "
     "__except __finally __try final override".split()
 )  # fmt: skip
-_DECLARATOR = _SPECIFIERS | {"*", "&"}  # may stand ahead of the name in its parentheses
+_DECLARATOR = _SPECIFIERS | {"*", "&"}
 _CLASS = frozenset("class struct union".split())
 _TAGS = _CLASS | {"enum"}
 
@@ -74,6 +74,32 @@ class _Scope:
 
 def _is_name(token: str) -> bool:
     return token not in _KEYWORDS and re.match(r"[^\W\d]", token) is not None
+
+
+def _to_member(tokens: Tokens, at: int) -> int | None:
+    """Where the `*` of a pointer to a member is, `::N::C<T>::*`, if one begins at a place."""
+    at += tokens[at : at + 1] == ["::"]
+    while at < len(tokens) and _is_name(tokens[at]):
+        at += 1
+        if tokens[at : at + 1] == ["<"]:
+            at = (_close(tokens, at) or len(tokens)) + 1
+        if tokens[at : at + 1] != ["::"]:
+            return None
+        at += 1
+        if tokens[at : at + 1] == ["*"]:
+            return at
+        at += tokens[at : at + 1] == ["template"]
+    return None
+
+
+def _is_ahead_of_name(tokens: Tokens) -> bool:
+    """Whether the tokens may stand ahead of a name in the parentheses of its declarator, as `*` and
+    `C::*` do. A type may not: what it is ahead of is a parameter."""
+    at: int | None = 0
+    while at is not None and at < len(tokens):
+        at = at if tokens[at] in _DECLARATOR else _to_member(tokens, at)
+        at = at if at is None else at + 1
+    return at is not None
 
 
 def _last_name(tokens: Tokens) -> tuple[Path, int] | None:
@@ -146,7 +172,7 @@ def _declared(tokens: Tokens, is_inside: bool = False, is_sure: bool = True) -> 
     that the tokens stood in parentheses, and `is_sure` that these were not those of parameters."""
     start = next((at for at in _outside(tokens) if tokens[at] == "("), len(tokens))
     found, end = _last_name(tokens[:start]), None
-    if not is_sure and not _DECLARATOR.issuperset(tokens[: found[1] if found else start]):
+    if not is_sure and not _is_ahead_of_name(tokens[: found[1] if found else start]):
         return
     if found:
         yield found[0]

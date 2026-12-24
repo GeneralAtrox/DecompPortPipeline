@@ -99,7 +99,7 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
     faults, controls = inline_plants(work)
     report = judge_plants(faults, controls)
     assert report.passed, (report.survived, report.refused_controls)
-    for compiler in (MSVC, GC):
+    for index, compiler in enumerate((MSVC, GC)):
         helpers = {f"{compiler}: {what}" for what, one in HELPERS.items() if compiler in one.compilers}
         assert helpers <= faults.keys()
         wanted = {f"{compiler}: {what}" for what, one in CONTROLS.items() if compiler in one.compilers}
@@ -107,7 +107,10 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
         for told in ("", ", from the texts"):
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_FAULTS} <= faults.keys()
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_CONTROLS} <= controls.keys()
-            wanted = {f"an overload changed: {compiler}: {what}{told}" for what in OVERLOADED}
+            wanted = {
+                f"an overload changed: {compiler}: {what}{told}"
+                for what, unit in OVERLOADED.items() if unit.symbols[index]
+            }  # fmt: skip
             assert wanted <= faults.keys()
         for whats, checks in ((LOCAL_FAULTS, faults), (LOCAL_CONTROLS, controls)):
             told = {f"{compiler}: a unit with {what}, where local ones are allowed" for what in whats}

@@ -247,7 +247,9 @@ def expansion_refusal(
         return f"its macros become {why}"
     if unit is None:
         return None
-    left_out = None if before is None else was_left_out(lambda: before, parts, symbol)
+    left_out = None if before is None else was_left_out(
+        lambda: before, parts, symbol, is_public=is_public(unit, symbol)
+    )  # fmt: skip
     extra = baseline_unit and extra_definition(unit, symbol, baseline_unit, left_out, is_proven)
     extra = extra or own_definition(
         unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline,

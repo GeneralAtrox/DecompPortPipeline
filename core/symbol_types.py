@@ -29,6 +29,7 @@ _MWCC_BASIC = dict(zip(
     "double,long double,void,bool,long long,unsigned long long,wchar_t,...".split(","),
 ))  # fmt: skip
 _QUALIFIERS = {"A": (), "B": ("const",), "C": ("volatile",), "D": ("const", "volatile")}
+_POINTERS = dict(zip("PQRS", _QUALIFIERS.values()))
 
 
 class Signature(NamedTuple):
@@ -86,7 +87,7 @@ class _Typed(_Reader):
         outer, self.known, self.types = (self.known, self.types), [], []
         name, found = _Named(self._own_name()), []
         while not self._takes("@"):
-            found.append(self._kept())
+            found.append(self._type())  # no digit stands for one of these
         name.arguments = tuple(found)
         self.known, self.types = [*outer[0], name], outer[1]
         return name
@@ -110,7 +111,9 @@ class _Typed(_Reader):
             return "C", _names(self._scopes())
         if code in tuple("ABPQRS"):
             inner = self._pointed()
-            return inner if inner == MEMBER else ("R" if code in "AB" else "P", inner)
+            if code in "AB":
+                return "R", inner
+            return qualified(_POINTERS[code], inner if inner == MEMBER else ("P", inner))
         if code == "?":
             return qualified(_QUALIFIERS.get(self._next(), ()), self._type())
         if code == "Y":
@@ -121,6 +124,12 @@ class _Typed(_Reader):
             return inner
         if code == "$" and self._takes("0"):
             return "N", self._value()
+        if code == "$" and self._takes("$C"):
+            return qualified(self._qualifiers(), self._type())
+        if code == "$" and self._takes("$B"):  # an array, among the arguments of a template
+            return self._type()
+        if code == "$" and self._takes("$A"):  # a function there
+            return self._pointed()
         raise _Unreadable(self.text[start:])
 
     def _value(self) -> int:
@@ -133,24 +142,30 @@ class _Typed(_Reader):
             value, code = value * 16 + ord(code) - ord("A"), self._next()
         return sign * value
 
+    def _qualifiers(self) -> tuple[str, ...]:
+        if (code := self._next()) not in _QUALIFIERS:
+            raise _Unreadable(self.text)
+        return _QUALIFIERS[code]
+
     def _pointed(self) -> Type:
         while self.text[self.at : self.at + 1] in ("E", "F", "I"):  # of 64-bit pointers
             self.at += 1
         if self._takes("6"):
+            return "F", *self._function()
+        if self._takes("8@@"):  # with a `const` behind it, and of no class
+            self._next()
             return "F", *self._function()
         if self._takes("8"):
             self._scopes()
             self._next()
             self._function()
             return MEMBER
-        code = self._next()
-        if code in "QRST":  # to a member
+        if self.text[self.at : self.at + 1] in tuple("QRST"):  # to a member
+            self.at += 1
             self._scopes()
             self._type()
             return MEMBER
-        if code not in _QUALIFIERS:
-            raise _Unreadable(self.text)
-        return qualified(_QUALIFIERS[code], self._type())
+        return qualified(self._qualifiers(), self._type())
 
     def _function(self) -> tuple[Type, tuple[Type, ...]]:
         self._next()  # how it is called
