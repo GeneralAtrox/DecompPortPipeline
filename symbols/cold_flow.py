@@ -6,7 +6,9 @@ from collections import defaultdict
 
 from symbols.cold_ahead import copied_bytes, is_copying
 from symbols.cold_calls import MAX_ARGUMENTS, Calls
-from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem, is_string
+from symbols.cold_code import (
+    REGISTERS, Block, ColdCode, Insn, Mem, is_string, written_registers,
+)  # fmt: skip
 from symbols.cold_facts import X87, State, Summary
 from symbols.cold_stack import drop_below
 
@@ -92,13 +94,11 @@ class Flow(Calls):
     def _other(self, insn: Insn) -> None:
         """Two operands, the first is changed; a single one is changed too. `push` is apart."""
         name, ops = insn.name, insn.ops
-        if not ops:
-            return
-        target, *sources = ops
+        target, *sources = ops or (0,)
         for source in sources:
             self._value(source, name)
         if isinstance(target, int):
-            return
+            return self._others_written(insn)
         if name in ("idiv", "div", "mul", "imul") and not sources:
             self._value(target, name)
             self._read("eax")
@@ -113,6 +113,14 @@ class Flow(Calls):
             self._store(target, None, self._kind(name, target.size))
         else:
             self._write(target)
+        self._others_written(insn)
+
+    def _others_written(self, insn: Insn) -> None:
+        """Forget what the registers had that an instruction changes without naming them."""
+        named = REGISTERS.get(insn.ops[0], ("",))[0] if insn.ops else ""
+        for register in written_registers(insn):
+            if register != named:
+                self._write(register, None, register == "eax")
 
     def _do_mov(self, insn: Insn) -> None:
         target, source = insn.ops
@@ -138,6 +146,27 @@ class Flow(Calls):
                 self._store(target, value, self._kind("mov", target.size))
             else:
                 self._write(target, value)
+
+    def _do_xadd(self, insn: Insn) -> None:
+        """The second operand gets what the first one had, the first one the sum."""
+        target, other = insn.ops
+        value = self._value(target, "xadd")
+        self._value(other, "xadd")
+        self._write(other, value)
+        if isinstance(target, Mem):
+            self._store(target, None, self._kind("xadd", target.size))
+        else:
+            self._write(target)
+
+    def _do_cmpxchg(self, insn: Insn) -> None:
+        """`eax` is compared with the first operand, and gets what that had."""
+        self._read("eax")
+        self._other(insn)
+
+    def _do_cmpxchg8b(self, insn: Insn) -> None:
+        for register in ("eax", "edx", "ebx", "ecx"):
+            self._read(register)
+        self._other(insn)
 
     def _do_lea(self, insn: Insn) -> None:
         target, place = insn.ops
@@ -276,6 +305,15 @@ class Flow(Calls):
         if isinstance(insn.ops[0], str):
             self._write(insn.ops[0], value, on_purpose=False)
 
+    def _do_pushal(self, _: Insn) -> None:
+        """All registers are kept, up to `popal`. Where `esp` is in between nothing asks for."""
+        self.state.regs["popal"] = ("all", dict(self.state.regs))
+
+    def _do_popal(self, insn: Insn) -> None:
+        regs = self.state.regs
+        kept = regs.pop("popal", None)
+        regs.update(kept[1] if kept else dict.fromkeys(written_registers(insn)))
+
     def _do_leave(self, _: Insn) -> None:
         base = self.state.regs.get("ebp")
         self.state.sp = base[1] + 4 if base and base[0] == "S" else None
@@ -301,6 +339,8 @@ class Flow(Calls):
                 self._touch(value, "lea")
             if register != "eax":
                 state.regs[register] = None
+        if operation == "lods":
+            self._write(insn.ops[0])
         size = copied_bytes(insn, count[1] if count and count[0] == "K" else None) if is_copying(insn) else 0
         if is_copying(insn) and to and to[0] == "S":  # a `struct`, that can be an argument
             places = range(to[1] - to[1] % 4, to[1] + min(size, MAX_ARGUMENTS), 4) if size else range(0)

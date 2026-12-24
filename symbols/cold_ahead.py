@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Container, Iterator, Mapping, Sequence
 from types import MappingProxyType
 
-from symbols.cold_code import REGISTERS, Insn, Mem
+from symbols.cold_code import Insn, Mem, written_registers
 from symbols.cold_facts import LEFT, SAVED
 from symbols.cold_ways import Ways, follow_loads
 
@@ -110,13 +110,14 @@ class Ahead(Ways):
                 if at is not None:
                     at += step if name == "add" else -step
                 pushed.clear()
-            if name == "push":
-                pushed.append(ops[0] if isinstance(ops[0], int) else None)
-            elif ops and isinstance(ops[0], str) and name not in _READERS:
-                register = REGISTERS.get(ops[0], ("", 0))[0]
+            for register in written_registers(insn):
                 copies.pop(register, None)
                 numbers.pop(register, None)
                 frame = None if register == "ebp" else frame
+            if name == "push":
+                pushed.append(ops[0] if isinstance(ops[0], int) else None)
+            elif ops and isinstance(ops[0], str) and name not in _READERS:
+                register = ops[0]
                 value = pushed.pop() if name == "pop" and pushed else ops[1] if name == "mov" else None
                 if value == "esp" and at is not None:
                     copies[register] = at
@@ -260,7 +261,7 @@ class Ahead(Ways):
         kept, before, loaded = self._kept(), "", self._loaded()
         for insn in later:
             name, ops, last, before = insn.name, insn.ops, before, insn.name
-            follow_loads(insn, loaded)
+            follow_loads(insn, loaded, self.pops)
             is_gone |= at >= 0
             if is_gone and not unknown:
                 break

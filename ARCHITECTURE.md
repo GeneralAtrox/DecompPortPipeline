@@ -191,7 +191,7 @@ D:\DecompilePipeline\
 │   ├── cold_types.py             # Classes of a stripped x86-32 program: vtables, inheritance, fields and sizes
 │   ├── cold_lineage.py           # Constructors, destructors and what they say of inheritance
 │   ├── cold_model.py             # What the cold synthesizer gives back, and a class while its evidence is gathered
-│   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks
+│   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks, and which registers an instruction writes to
 │   ├── cold_facts.py             # The facts gathered of one function, the values they are made of, and x87 code
 │   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
 │   ├── cold_ways.py              # The ways from an instruction to the end of a function, and where the stack has to be there
@@ -229,7 +229,7 @@ D:\DecompilePipeline\
 │   ├── cold_check_plants.py      # Wrong answers about these, asked of this program
 │   ├── cold_batch_shapes.py      # One more: objects compared with another one behind the check for NULL, pointers in a register, and one clean-up behind several calls
 │   ├── cold_batch_plants.py      # Wrong answers about these, asked of this program
-│   ├── cold_reuse_shapes.py      # One more: a register that has an import first and another callee later, by a load, a copy, `xchg`, or in part
+│   ├── cold_reuse_shapes.py      # One more: a register that has an import first and another callee later, by a load, a copy, `xchg`, `xadd`, `cpuid`, or in part; functions whose address code takes
 │   ├── cold_reuse_plants.py      # Wrong answers about these, asked of this program
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │

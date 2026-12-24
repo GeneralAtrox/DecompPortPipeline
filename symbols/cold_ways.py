@@ -5,16 +5,18 @@ that one is taken back. So a way to there tells what callees took off before it,
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Container, Iterator
 
-from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem, is_string
+from symbols.cold_code import Block, ColdCode, Insn, Mem, written_registers
 from symbols.cold_facts import SAVED
 from symbols.cold_places import Places
 
 _MAX_LATER = 64  # instructions, from which on no further block is looked at
 _MAX_BLOCKS = 64  # that a way out is looked for in
-_READ_ONLY = frozenset({"push", "cmp", "test", "bt", "call"})
+_MAX_VISITS = 512  # of these blocks, each with other callees in the registers
+_IN_ORDER = sorted(SAVED)
 Loaded = dict[str, object]  # each of `SAVED`, with the function or the global pointer that it has, else None
+_KEPT = "popal"  # in `Loaded`: all of it, as it was at the last `pushal`
 
 
 class Ways(Places):
@@ -62,13 +64,16 @@ class Ways(Places):
     def _level_behind(self, loaded: Loaded) -> int | None:
         """Where `esp` is behind what `_later` gave, from where the return address lies. None if every way
         from there has a callee that is not known, or ends with a frame. `loaded` is as it is behind that."""
-        kept = self._kept()
+        kept, blocks = self._kept(), set()
         ways, seen = [(at, 0, "", loaded) for at in reversed(self._last.after)], set()
-        while ways and len(seen) < _MAX_BLOCKS:
+        while ways and len(blocks) < _MAX_BLOCKS and len(seen) < _MAX_VISITS:
             at, moved, before, loaded = ways.pop()
-            if at in seen or at not in self.code.blocks:
+            # Where a block was left for a callee that is not known, another way can have a known one
+            visit = (at, *(self._taken_by(loaded[name]) for name in _IN_ORDER))
+            if visit in seen or at not in self.code.blocks:
                 continue
-            seen.add(at)
+            seen.add(visit)
+            blocks.add(at)
             block, loaded = self.code.blocks[at], dict(loaded)  # each way has its own
             for insn in block.insns:
                 name, target = insn.name, insn.ops[0] if insn.ops else None
@@ -86,8 +91,11 @@ class Ways(Places):
 
     def _at_slot(self, callee: object) -> object:
         """A callee in a register as the pointer that it was loaded from, if that is a global or an import:
-        `mov esi, [slot]; call esi`. A field or the slot of a vtable is none, that can be another one each time."""
+        `mov esi, [slot]; call esi`, or as the function itself: `mov esi, offset f`. A field or the slot of a
+        vtable is none, that can be another one each time."""
         value = self.state.regs.get(callee) if isinstance(callee, str) else None
+        if value and value[0] == "K" and value[1] in self.pops:
+            return value[1]
         is_flat = value and value[0] == "F" and value[1][0] == "K" and not value[2]
         return Mem(4, None, None, 1, value[1][1]) if is_flat else callee
 
@@ -95,7 +103,7 @@ class Ways(Places):
         """What a look ahead begins with, see `follow_loads`. From there on only that tells what a register
         has: `state` is as it was at the instruction that is looked ahead from."""
         slots = {name: self._at_slot(name) for name in SAVED}
-        return {name: slot if isinstance(slot, Mem) else None for name, slot in slots.items()}
+        return {name: None if isinstance(slot, str) else slot for name, slot in slots.items()}
 
     def _function(self, callee: object) -> int:
         """The function that an operand calls, 0 if that is not known. All that one pointer can point to is
@@ -107,8 +115,9 @@ class Ways(Places):
 
     def _taken_by(self, callee: object) -> int | None:
         """Bytes that a callee takes off, None if that is not known. One in a register is not: that has to be
-        given as what the register has there, by `_at_slot` or `called_by`."""
-        slot = callee if isinstance(callee, int) else None
+        given as what the register has there, by `_at_slot` or `called_by`. A number is a function, or nothing:
+        never the slot that lies at that address."""
+        slot = callee if isinstance(callee, int) and callee in self.pops else None
         if isinstance(callee, Mem) and callee.base is None and callee.index is None:
             slot = callee.disp
         if slot in self.leaves_all:
@@ -120,7 +129,7 @@ class Ways(Places):
         """By how much an instruction that lies ahead moves `esp`, None if that is not known. `loaded` is
         kept up to date."""
         name, target = insn.name, insn.ops[0] if insn.ops else None
-        follow_loads(insn, loaded)
+        follow_loads(insn, loaded, self.pops)
         if name in ("push", "pop"):
             return -4 if name == "push" else 4
         if name == "call":
@@ -139,26 +148,26 @@ def called_by(insn: Insn, loaded: Loaded) -> object:
     return loaded.get(insn.ops[0], insn.ops[0])
 
 
-def follow_loads(insn: Insn, loaded: Loaded) -> None:
+def follow_loads(insn: Insn, loaded: Loaded, functions: Container[int]) -> None:
     """Note what an instruction leaves in the registers that callees do not change. Whatever writes to one,
     or to a part of it, takes back what it had; only a copy of a register that is followed keeps it."""
     name, ops = insn.name, insn.ops
-    if not ops or name in _READ_ONLY:
-        return
-    if is_string(insn):
-        written = [op.base for op in ops if isinstance(op, Mem)]
-    else:
-        written = [REGISTERS.get(op, ("",))[0] for op in ops[:2 if name == "xchg" else 1] if isinstance(op, str)]
-    values = [None] * len(written)
-    if name == "mov" and ops[0] in loaded:
-        values = [_slot_of(ops[1], loaded)]
-    elif name == "xchg" and ops[0] in loaded and ops[1] in loaded:
-        values = [loaded[ops[1]], loaded[ops[0]]]
-    loaded.update((one, value) for one, value in zip(written, values) if one in loaded)
+    found = dict.fromkeys(written_registers(insn))
+    if name == "pushal":
+        loaded[_KEPT] = dict(loaded)
+    elif name == "popal":
+        found = loaded.pop(_KEPT, found)
+    elif name == "mov" and ops[0] in loaded:
+        found[ops[0]] = _slot_of(ops[1], loaded, functions)
+    elif name in ("xchg", "xadd"):  # the second one gets what the first one had
+        found |= {ops[1]: loaded.get(ops[0]), ops[0]: loaded.get(ops[1]) if name == "xchg" else None}
+    loaded.update((one, value) for one, value in found.items() if one in SAVED)
 
 
-def _slot_of(source: object, loaded: Loaded) -> object:
+def _slot_of(source: object, loaded: Loaded, functions: Container[int]) -> object:
     """A source of `mov` as a callee: a function, a pointer at one place, or what another register has."""
     if isinstance(source, Mem):
         return source if source.base is None and source.index is None else None
-    return source if isinstance(source, int) else loaded.get(source)
+    if isinstance(source, int):
+        return source if source in functions else None
+    return loaded.get(source)
