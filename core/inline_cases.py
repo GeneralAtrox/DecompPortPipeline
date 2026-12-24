@@ -310,4 +310,8 @@ CONTROLS = {
         "int f(int (*done)(int)) { int t[2][2] = { { q(1), 2 }, { done(3), 4 } };"
         " return t[0][0] + q(t[1][0]); }\n"
     ),
+    "a result with a number that is shifted, a `MyInt(1)` that is no function": Helper(
+        "Box<8 >> MyInt(1)> f(int a) { Box<4> b; b.n = q(a) * 3; return b; }\n",
+        f"{KNOWN}typedef int MyInt;\ntemplate<int N> struct Box {{ int n; }};\nBox<4> f(int a);\n",
+    ),
 }

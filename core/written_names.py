@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from core.head_tokens import Tokens
 from core.symbol_scopes import Path
 from core.symbol_types import Type
+from core.written_numbers import number
 from core.written_scopes import ELSEWHERE, INNER, Declarations, Declared, Place
 
 Names = tuple[tuple[str | None, tuple | None], ...]
@@ -22,6 +23,10 @@ _MOST_INSTANCES = 4096  # of what is read for arguments of templates: each may l
 
 def size(one: Type) -> int:
     return 1 + sum(map(size, one)) if isinstance(one, tuple) else 1
+
+
+def _are_values(found: set[Type]) -> bool:
+    return bool(found) and all(one is not None and one[0] == "N" for one in found)
 
 
 def _is_dependent(names: Names) -> bool:
@@ -39,8 +44,8 @@ def _path(names: Names) -> Path:
 class Lookup(Declarations):
     """A name is looked up from `scope`, where it stands, outwards. Of what stands at no known
     `place`, such as the head of a function, it is not known what was declared ahead of it, so there
-    each scope around may be meant. But if the text says where the function stands, that is `head`, and
-    a value that is declared ahead of it hides what is further out. `Types` reads the types that this
+    each scope around may be meant. But if the text says where the function stands, that is `head`, in
+    each reading that has it, and a value that is declared ahead of it hides what is further out. `Types` reads the types that this
     asks for."""
 
     def __init__(self, codes: Iterable[str]) -> None:
@@ -51,7 +56,7 @@ class Lookup(Declarations):
         self.lock, self.depth, self.instances = threading.RLock(), 0, 0
         self.scope: Names | None = ()  # None if it can't be told
         self.place: Place | None = None
-        self.head: Place | None = None
+        self.head: tuple[Place, ...] = ()
         self._declare_tagged()
 
     def _base(self, tokens: Tokens) -> tuple[Type, int]:
@@ -83,12 +88,14 @@ class Lookup(Declarations):
                 return arguments[one.index]
             return "?", ((name, None),)
         if (key := (one, owner, has_values and one.kind == "using")) not in self.known:
-            self.known[key] = "?", ((name, None),)
+            self.known[key] = VALUE if one.kind == "value" else ("?", ((name, None),))
             self.instances += any(arguments is not None for _, arguments in owner)
             self.depth += 1
             if self.depth <= _MOST and self.instances <= _MOST_INSTANCES:
                 with self._at(owner, one.place):
-                    if one.kind == "using":
+                    if one.kind == "value":
+                        self.known[key] = self._reckoned(one)
+                    elif one.kind == "using":
                         names, is_global, _ = self._names([*one.base], 0)
                         found = self._named(names, is_global, has_values=has_values) if names else ()
                         self.known[key] = next(iter(found)) if len(found) == 1 else ("?", ((name, None),))
@@ -96,6 +103,21 @@ class Lookup(Declarations):
                         self.known[key] = self.declared(self._base([*one.base])[0], [*one.tail])
             self.depth -= 1
         return self.known[key]
+
+    def _reckoned(self, one: Declared) -> Type:
+        """The number that an enumerator stands for."""
+        value = self.number([*one.base]) if one.base else 0
+        return VALUE if one.index is None or value is None else ("N", value + one.index)
+
+    def number(self, tokens: Tokens) -> int | None:
+        """The value of a whole number that a text writes, from where a name in it is looked up."""
+        return number(tokens, self._number_named)
+
+    def _number_named(self, tokens: Tokens, at: int) -> tuple[int | None, int]:
+        names, is_global, end = self._names(tokens, at)
+        found = self._named(names, is_global, has_values=True) if names else {VALUE}
+        told = found.pop() if len(found) == 1 else VALUE
+        return told[1] if told[0] == "N" else None, end
 
     def _is_before(self, place: Place, is_whole: bool = False) -> bool:
         return self.place is None or place[0] == self.place[0] and (is_whole or place < self.place)
@@ -163,8 +185,6 @@ class Lookup(Declarations):
         for one in says:
             if is_varied or one.kind == "loose":  # what another instance says of it may be this one's
                 found.add(unknown)
-            elif one.kind == "value":
-                found.add(VALUE)
             elif one.kind in ("class", "friend", "space"):
                 found.add(("C", (*owner, (name, None))))
             else:
@@ -207,15 +227,16 @@ class Lookup(Declarations):
         for end in range(len(self.scope), -1, -1) if self.scope is not None else ():
             here, is_own = self._members(self.scope[:end], name, has_values=has_values)
             found |= here
-            if is_own and (self.place is not None or here == {VALUE} and self._is_hiding(name, self.scope[:end])):
+            if is_own and (self.place is not None or _are_values(here) and self._is_hiding(name, self.scope[:end])):
                 break
         return found
 
     def _is_hiding(self, name: str, scope: Names) -> bool:
         """Whether a name surely is that of a value in a scope from ahead of the function that is read."""
         found = self.values.of(name, _path(scope))
-        return self.head is not None and any(
-            one.kind == "value" and one.place[0] == self.head[0] and one.place < self.head for one in found
+        return bool(self.head) and all(
+            any(one.kind == "value" and one.place[0] == head[0] and one.place < head for one in found)
+            for head in self.head
         )
 
     def _tagged(self, found: set[Type], name: str) -> set[Type]:

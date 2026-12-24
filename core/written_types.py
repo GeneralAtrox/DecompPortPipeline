@@ -13,11 +13,12 @@ from core.definition_scan import (
     _is_ahead_of_name, _is_alone, _is_name, _last_name, _scope_of, _to_member,
 )  # fmt: skip
 from core.head_tokens import (
-    _SPECIFIERS, _TAGS, Tokens, _class_name, _close, _cut, _outside, _read_clear,
+    _SPECIFIERS, _TAGS, Angles, Tokens, _class_name, _close, _cut, _outside, _read, doubtful,
 )  # fmt: skip
 from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
-from core.written_heads import BASIC, CV, KEEPS, SKIPPED, basic, keeps, number, split
-from core.written_names import VALUE, Lookup, Names, size
+from core.written_heads import BASIC, CV, SKIPPED, basic, head_key, split
+from core.written_names import VALUE, Lookup, Names, _are_values, size
+from core.written_numbers import KEEPS, keeps
 from core.written_scopes import Place
 
 # A name ahead of a `::`, the arguments of its template, and whether it is known to be this one.
@@ -52,7 +53,7 @@ class Types(Lookup):
         whether it is that of a class. None is a class without a name."""
         found: list[tuple[str | None, tuple | None, bool]] = []
         for head in filter(str.strip, text.split("{")):
-            tokens, is_template = _read_clear(head)
+            tokens, is_template = _read(head)
             scope = _scope_of(tokens, is_template)
             if scope is None or scope.is_c:
                 continue
@@ -73,6 +74,9 @@ class Types(Lookup):
                         (*name, path[:end] not in self.spaces) for end, name in enumerate(names[:-1], 1)
                     ]  # fmt: skip
             found.append((*names[-1], True))
+        inside = self.unnamed.get(tuple(one[0] for one in found), ())
+        if len(inside) == 1:  # the only one there, which a `typedef` may give a name
+            found = [(name, *one[1:]) for name, one in zip(*inside, found)]
         return tuple(found)
 
     # --- types --------------------------------------------------------------------------------
@@ -125,10 +129,12 @@ class Types(Lookup):
         each may be any. A number may be another if the type of its parameter may change it: a `bool`
         makes 1 of 2."""
         found = []
+        if len(tokens) == 1 and (inside := doubtful(tokens[0])) and (tokens := self._told_apart(inside)) is None:
+            return (None,)
         for at, one in enumerate(filter(None, split(tokens))):
             kinds = {kinds[at] if at < len(kinds) else "" for kinds in takes}
-            if (value := number(one)) is None:
-                is_type = kinds in ({"type"}, {"template"})
+            is_type = kinds in ({"type"}, {"template"})
+            if is_type or (value := self.number(one)) is None:
                 is_value = bool(kinds) and kinds <= KEEPS.keys()
                 told = self._argument(one, is_type, is_value, VALUE if is_known else None)
             else:
@@ -136,6 +142,26 @@ class Types(Lookup):
             is_other = told is not None and told[0] == "N" and not keeps(kinds, told[1])
             found.append(VALUE if is_other else told)
         return tuple(found) if size(tuple(found)) <= _LARGEST else (None,) * len(found)
+
+    def _told_apart(self, tokens: Tokens) -> Tokens | None:
+        """Arguments that can be read in several ways, as the names ahead of each `<` in them say it, or None if
+        that is not enough."""
+        known: dict[int, bool] = {}
+        for at in (at for at, token in enumerate(tokens) if token == "<" and at and _is_name(tokens[at - 1])):
+            start = at - 1
+            while start > 1 and tokens[start - 1] == "::" and _is_name(tokens[start - 2]):
+                start -= 2
+            start -= tokens[max(start - 1, 0)] == "::"
+            names, is_global, end = self._names(tokens[start:at], 0)
+            if end < at - start or tokens[max(start - 1, 0)] == ">":  # a scope that has arguments itself
+                continue
+            found = self._named(names, is_global, has_values=True)
+            if all(one[0] == "C" for one in found):
+                known[at] = True
+            elif _are_values(found):
+                known[at] = False
+        told = Angles(tokens, given=True, known=known).reading()
+        return None if told and any(map(doubtful, told[:1])) else told
 
     def _argument(self, tokens: Tokens, is_type: bool, is_value: bool, value: Type) -> Type:
         """One that is written without a number: a type, or a value that has a name or is reckoned. Then
@@ -152,7 +178,7 @@ class Types(Lookup):
             if sign in ("*", "&") and behind and _is_name(behind[0]) and behind[0][0] != "_":
                 return value if is_value else VALUE  # `K*J` declares nothing here, so it is a product
             if not is_value and found != self._named(names, is_global):
-                return VALUE if found == {VALUE} else None
+                return VALUE if _are_values(found) else None
         return value if is_value else self.type(tokens, is_alone=True)
 
     def type(self, tokens: Tokens, is_alone: bool = False) -> Type:
@@ -191,7 +217,7 @@ class Types(Lookup):
             end = _close(rest, 0) if rest[0] in ("(", "[") else None
             if end is None:
                 return None
-            length = number(rest[1:end])
+            length = self.number(rest[1:end])
             behind.append(("A", length) if rest[0] == "[" else ("F", self.parameters(rest[1:end])))
             rest = rest[end + 1 :]
         for kind, told in reversed(behind):
@@ -208,24 +234,24 @@ class Types(Lookup):
         return (*(() if ahead == ["void"] else ahead), *found)
 
     def signature(self, scopes: str, tokens: Tokens, name: str, is_instance: bool,
-                  result: Tokens | None, head: str = "") -> Signature | None:  # fmt: skip
+                  result: Tokens | None, head: str = "", has_body: bool = True) -> Signature | None:  # fmt: skip
         """That of the function `name` with this `head`, whose tokens are given, or None if it is not
         found there. `scopes` are the heads around it, and `result` is what a conversion gives. A friend
         is of no class."""
         around = self.scopes(scopes)
         with self._at(()):
-            self.head = self._head_place(head, tuple(one[0] for one in around))
+            self.head = self._head_places(head, tuple(one[0] for one in around), has_body)
             try:
                 return self._signature(around, tokens, name, is_instance, result)
             finally:
-                self.head = None
+                self.head = ()
 
-    def _head_place(self, head: str, path: tuple[str | None, ...]) -> Place | None:
-        """Where the function with a head stands in the text. Of a template it is none, as compilers differ
-        in from where they look up what is in it."""
+    def _head_places(self, head: str, path: tuple[str | None, ...], has_body: bool) -> tuple[Place, ...]:
+        """Where the function with a head first stands in each reading of the text. Of a template it is none,
+        as compilers differ in from where they look up what is in it."""
         if any(path[:end] in self.templates for end in range(1, len(path) + 1)):
-            return None
-        return self.heads.get(("".join(head.split()), path))
+            return ()
+        return tuple(self.heads.get((head_key(head), path, has_body), {}).values())
 
     def _signature(self, around: tuple[Owner, ...], tokens: Tokens, name: str, is_instance: bool,
                    result: Tokens | None) -> Signature | None:  # fmt: skip

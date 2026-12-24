@@ -15,14 +15,13 @@ from itertools import product, zip_longest
 
 from core.c_phases import code_readings
 from core.definition_scan import _DIRECTIVE, Definition, definitions
-from core.head_tokens import _TOKEN, _behind_templates, _read_clear
+from core.head_tokens import _behind_templates, _conversion, _read
 from core.symbol_scopes import Path, SymbolName, symbol_names
 from core.symbol_types import MEMBER, Signature, Type, as_parameter, symbol_signature
 from core.unit_text import Body, blanked, bodies, marked
 from core.written_types import Owner, Types
 
 Parts = tuple[tuple[bool, bytes], ...]
-_CONVERSION = re.compile(r"\boperator\b\s*(\w[^()]*)\(")
 _IN_C = re.compile(r'\bextern\s*""')
 _IN_CLASS = re.compile(r"\b(?:class|struct|union)\b")
 _INLINE = re.compile(r"\b(?:constexpr|_*(?:force)?inline_*)\b")
@@ -240,13 +239,11 @@ class Target:
 
     def _signature(self, body: Body) -> Signature | None:
         head = _head(body)
-        tokens, is_template = _read_clear(head)
-        found = _CONVERSION.search(head)
-        result = _TOKEN.findall(found[1]) if found else None
+        tokens, is_template = _read(head)
         is_instance = not is_template and any(True for _ in _behind_templates(head))
         for name in self._last_names():
             if written := self.text.types.signature(
-                blanked(body.scopes), tokens, name, is_instance, result, head
+                blanked(body.scopes), tokens, name, is_instance, _conversion(head), head, "{" in body.text
             ):
                 return written
         return None
@@ -259,9 +256,9 @@ class Target:
         says stands for all, wherever it is."""
         if says(body):
             return True
-        written = self._signature(body)
+        written = None if _is_unread(body) else self._signature(body)
         return written is not None and any(
-            says(one) and (other := self._signature(one)) is not None
+            says(one) and not _is_unread(one) and (other := self._signature(one)) is not None
             and (other.is_typed or self._is_named(one))
             and open_signature(other, written) == 0 and _is_beside(written, other)
             for one in self.text.declarations if self._is_in(one)

@@ -12,12 +12,12 @@ from typing import NamedTuple
 
 from core.c_phases import code_readings, shifted
 from core.definition_scan import _scope_of, HEADER, OWN
-from core.head_tokens import _read_clear
+from core.head_tokens import _read
 
 _SHIFTED = re.compile("[\ue000-\ue0ff]+")
 _VALUES = re.compile(r"=\s*(\{)")
 # `(*done)(int)`, a parameter that points to a function. Its name is that of no function.
-_POINTER = re.compile(r"(\(\s*(?:\w+\s+|\w+\s*::\s*)*[*&]\s*(?:const\b\s*)?)(\w+)(\s*\)\s*\()")
+POINTER = re.compile(r"(\(\s*(?:\w+\s+|\w+\s*::\s*)*[*&]\s*(?:const\b\s*)?)(\w+)(\s*\)\s*\()")
 _STOP = re.compile(f"[;{{}}{HEADER}]")
 _BRACE = re.compile(r"[{}]")
 # Blanks between a word and a sign mean nothing. Those before a literal are left, as in `L "a"`.
@@ -56,7 +56,7 @@ def _plain_heads(code: str) -> str:
         values = "".join(re.findall(f"[{OWN}{HEADER}]", text)) + shifted(words(text))
         kept += [code[at : found.start(1)], f"0{values}" if is_whole else "{"]
         at = end + 1 if is_whole else found.end()
-    return _POINTER.sub(lambda m: f"{m[1]}{shifted(m[2])}{m[3]}", "".join(kept) + code[at:])
+    return POINTER.sub(lambda m: f"{m[1]}{shifted(m[2])}{m[3]}", "".join(kept) + code[at:])
 
 
 def marked(parts: Iterable[tuple[bool, bytes]]) -> list[str]:
@@ -87,7 +87,7 @@ def bodies(code: str, *, has_statements: bool = False) -> Iterator[tuple[Body, i
             del scopes[-1:]
         elif stop[0] == "{":
             head = code[start : stop.start()]
-            tokens, is_template = _read_clear(blanked(head))
+            tokens, is_template = _read(blanked(head))
             if _scope_of(tokens, is_template):
                 scopes.append(words(head))
             else:

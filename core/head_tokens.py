@@ -9,15 +9,16 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from core.head_angles import (
-    _CLASS, _CONTROL, _KEYWORDS, _SPECIFIERS, _TAGS, _TYPE_OF, _WITH_GROUP, Angles, Tokens, _is_name,
+    _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, _WITH_GROUP, LESS, MORE, Angles, Tokens,
+    _is_name, doubtful,
 )  # fmt: skip
 from core.symbol_scopes import Path, operator_name
 
 OWN, HEADER = "\x01", "\x02"  # stand before the text of the source and before that of a header
 _MARKS = re.compile(f"[{OWN}{HEADER}]")
 _OPERATOR = re.compile(
-    r"\boperator\b\s*(\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|->\*?|<<=|>>=|<<|>>|&&|\|\|"
-    r"|\+\+|--|[-+*/%^&|=!<>]=|[-+*/%^&|~!=<>,]|[^()]*)"
+    r"\boperator\b\s*(\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|->\*?|<=>|<<=|>>=|<<|>>|&&|\|\|"
+    r"|\+\+|--|[-+*/%^&|=!<>]=|[-+*/%^&|~!=<>,]|\"\s*\"\s*\w*)"
 )
 _TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|>>|<<|[<>=!]=|\S")
 _LABEL = re.compile(r"\s*(?!case\b|default\b)\w+\s*:(?!:)")  # `public:` too
@@ -25,7 +26,8 @@ _BEHIND = frozenset("const volatile throw noexcept".split())  # what stands behi
 
 
 def _close(tokens: Tokens, at: int) -> int | None:
-    """Where the bracket at `at` closes. `<` and `>` in parentheses compare."""
+    """Where the bracket at `at` closes. `Angles` told which `<` and `>` compare: these are `LESS` and
+    `MORE`, and no brackets here."""
     opener = tokens[at]
     closer, depth, index = {"(": ")", "[": "]", "<": ">"}[opener], 0, at
     while index < len(tokens):
@@ -67,19 +69,6 @@ def _cut(tokens: Tokens, *signs: str) -> Tokens:
     return tokens[:end]
 
 
-def _template_end(tokens: Tokens, at: int) -> int | None:
-    """Where the `<` behind a `template` closes. In `template<int B = 1 < 2> struct X` it seems not to, as
-    one compares: then `Angles` tells which."""
-    end = _close(tokens, at)
-    return _angles(tuple(tokens)).template_end(at) if end is None else end
-
-
-@lru_cache(maxsize=256)
-def _angles(tokens: tuple[str, ...]) -> Angles:
-    """One head is read for its parameters, for what they take, and for the classes that they name."""
-    return Angles([*tokens])
-
-
 def _scope_sign(tokens: Tokens, at: int) -> int | None:
     """Where the `::` ahead of the name at `at` is, if there is one. A `template` may stand between
     them, as in `A::template B<int>`."""
@@ -98,9 +87,9 @@ class ClassName(NamedTuple):
 
 
 def _class_name(tokens: Tokens) -> ClassName | None:
-    """That behind the `struct` in a head without its bases, read from there on: from the end, the last
-    `>` of `struct X<K < 2>` is that of `K`. A name with another behind it is an attribute, but not if it
-    has arguments: of `struct X<Y<8 >> K < 3 && 1 < 2> >` it isn't known where these end."""
+    """That behind the `struct` in a head without its bases, read from there on. A name with another behind
+    it is an attribute, but not if it has arguments: of a head that `_is_unclear` it isn't known where
+    these end."""
     start = next((at + 1 for at in _outside(tokens) if tokens[at] in _TAGS), len(tokens))
     while start < len(tokens):
         path: list[str | None] = []
@@ -128,15 +117,11 @@ def _class_name(tokens: Tokens) -> ClassName | None:
     return None
 
 
-def _is_unclear(tokens: Tokens) -> bool:
-    """Whether some `<` never closes, as in `Get<1<2>(int)`, or some `>` closes none."""
-    tokens = _cut(tokens, ":", "=")
-    for at in _outside(tokens):
-        if tokens[at] in ("<", ">"):
-            return True
-        if tokens[at] == "(" and _is_unclear(tokens[at + 1 : _close(tokens, at)]):
-            return True
-    return False
+def _plain(head: str) -> str:
+    """The text without its marks and labels, each operator that has a sign as one word."""
+    while label := _LABEL.match(head):
+        head = head[label.end() :]
+    return _OPERATOR.sub(lambda m: f" {operator_name(''.join(m[1].split()))} ", _MARKS.sub(" ", head))
 
 
 def _signs(text: str, has_shifts: bool) -> Tokens:
@@ -146,49 +131,94 @@ def _signs(text: str, has_shifts: bool) -> Tokens:
     return [sign for one in tokens for sign in ([">", ">"] if one == ">>" else [one])]
 
 
-def _plain(head: str) -> str:
-    """The text without its marks and labels, each operator that a function is called by as one word."""
-    while label := _LABEL.match(head):
-        head = head[label.end() :]
-    return _OPERATOR.sub(lambda m: f" {_operator(m[1])} ", _MARKS.sub(" ", head))
+class _Head(NamedTuple):
+    """The tokens of a whole head, and those without the types that conversions give. `has_values` says that
+    some parentheses can only be read as those behind a variable, so that no function has the head."""
+
+    tokens: tuple[str, ...]
+    named: tuple[str, ...]
+    is_unclear: bool
+    has_values: bool
 
 
-def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
-    """The tokens of a head, and whether it is a template's. `>>` closes two templates, or it is a
-    shift, as every `>>` was before C++11. What reads a head by one of the two alone has to ask
-    `_read_clear` which it is."""
-    tokens, is_template = _signs(_plain(head), has_shifts), False
-    while tokens and tokens[0] in ("template", "export"):
-        end = _template_end(tokens, 1) if tokens[1:2] == ["<"] else 0
-        if end is None:
-            break
-        is_template |= end > 2  # `template<>` is one function
-        tokens = tokens[end + 1 :]
-    return _ungrouped(tokens), is_template
+@lru_cache(maxsize=4096)
+def _head_once(head: str) -> _Head:
+    """The one reading of a head, that all go by. Each `>>` is a shift, as in C++98, if the head can be read so
+    at all, and else closes two templates."""
+    text = _plain(head)
+    tokens, is_unclear, has_values = _signs(text, True), False, False
+    if not {"<", ">", ">>"}.isdisjoint(tokens):
+        found, has_values = _found(text, ">>" in tokens)
+        tokens, is_unclear = found or tokens, found is None
+    return _Head(tuple(tokens), tuple(_without_conversions(tokens)), is_unclear, has_values)
+
+
+def _found(text: str, may_close: bool) -> tuple[Tokens | None, bool]:
+    for has_values in (False, True):
+        for has_shifts in (True, False)[: 1 + may_close]:
+            angles = Angles(_signs(text, has_shifts), has_values)
+            if angles.is_whole() or angles.is_lost:
+                return angles.reading(), has_values
+    return None, False
+
+
+def _is_unclear(head: str, has_body: bool = False) -> bool:
+    """Whether it can't be told which `<` and `>` of a head are brackets, as in `Get<1<2(int)`, or in one that
+    can be read in two ways. Then nothing that its tokens say may be taken for certain."""
+    found = _head_once(head)
+    return found.is_unclear or has_body and found.has_values
+
+
+def _tokens(head: str) -> Tokens:
+    """All tokens of a head, with `LESS` and `MORE` for the signs that compare."""
+    return [*_head_once(head).named]
+
+
+def _as_text(tokens: Tokens) -> str:
+    """Tokens of a head as a text that is read as they were."""
+    return " ".join({LESS: "<", MORE: ">"}.get(token, token) for token in tokens)
+
+
+def _conversion_end(tokens: Tokens, at: int) -> int:
+    """Where the type ends that a conversion gives, whose `operator` is ahead of a place."""
+    while at < len(tokens) and (tokens[at] in ("::", "*", "&", "<") or re.match(r"\w", tokens[at])):
+        has_group = tokens[at] in _WITH_GROUP and tokens[at + 1 : at + 2] == ["("]
+        end = _close(tokens, at + has_group) if has_group or tokens[at] == "<" else at
+        at = (at if end is None else end) + 1
+    return at
+
+
+def _without_conversions(tokens: Tokens) -> Iterator[str]:
+    at = 0
+    while at < len(tokens):
+        is_conversion = tokens[at] == "operator"
+        yield operator_name("") if is_conversion else tokens[at]
+        at = _conversion_end(tokens, at + 1) if is_conversion else at + 1
+
+
+def _conversion(head: str) -> Tokens | None:
+    """The type that the conversion in a head gives, if one is."""
+    tokens = [*_head_once(head).tokens]
+    at = tokens.index("operator") + 1 if "operator" in tokens else None
+    return None if at is None else tokens[at : _conversion_end(tokens, at)]
 
 
 @lru_cache(maxsize=4096)
 def _read_once(head: str) -> tuple[tuple[str, ...], bool]:
-    tokens, is_template = _read(head, _has_shifts(head))
-    return tuple(tokens), is_template
+    tokens, is_template = _tokens(head), False
+    while tokens and tokens[0] in ("template", "export"):
+        end = _close(tokens, 1) if tokens[1:2] == ["<"] else 0
+        if end is None:
+            break
+        is_template |= end > 2  # `template<>` is one function
+        tokens = tokens[end + 1 :]
+    return tuple(_ungrouped(tokens)), is_template
 
 
-def _read_clear(head: str) -> tuple[Tokens, bool]:
-    """`_read` with a `>>` as what `_has_shifts` says."""
+def _read(head: str) -> tuple[Tokens, bool]:
+    """The tokens of a head without the lists ahead of it, and whether it is a template's."""
     tokens, is_template = _read_once(head)
     return [*tokens], is_template
-
-
-def _has_shifts(head: str) -> bool:
-    """Whether each `>>` in a head is a shift, as in C++98: it is if the head can be read so at all. Where it
-    can be read both ways, as `f(X<Y<A>> b, Z<C> d)`, some `<` then has no partner, and nothing is told of
-    it that may be wrong. If it can be read in neither, it is one if else something has no partner."""
-    if ">>" not in head:
-        return False
-    text = _plain(head)
-    if _angles(tuple(_signs(text, True))).is_whole():
-        return True
-    return not _angles(tuple(_signs(text, False))).is_whole() and _is_unclear(_read(head)[0])
 
 
 def _template_lists(head: str, has_inner: bool = True) -> Iterator[Tokens]:
@@ -196,10 +226,10 @@ def _template_lists(head: str, has_inner: bool = True) -> Iterator[Tokens]:
     if it never closes. One in another, of a parameter that is a template, comes too if it `has_inner`."""
     if "template" not in head:
         return
-    tokens, last = _signs(_plain(head), _has_shifts(head)), 0
+    tokens, last = _tokens(head), 0
     for at, token in enumerate(tokens):
         if token == "template" and tokens[at + 1 : at + 2] == ["<"] and (has_inner or at >= last):
-            end = _template_end(tokens, at + 1)
+            end = _close(tokens, at + 1)
             last = max(last, len(tokens) if end is None else end)
             yield tokens[at + 2 : end]
 
@@ -233,9 +263,9 @@ def _is_nameless(head: str, is_scope: bool) -> bool:
     not the type that `typeof(x) y` has, as nothing is behind it. `is_scope` says that it reads as
     that of a class or a namespace, as `struct S alignas(int x)` does. What is right behind a `struct`
     or another such group is no name of a function: `struct __declspec(align(16)) {` has none."""
-    if not is_scope and "(" in _cut(_read_clear(head)[0], ":"):
+    if not is_scope and "(" in _cut(_read(head)[0], ":"):
         return True
-    tokens = _cut(_TOKEN.findall(_MARKS.sub(" ", head)), ":")
+    tokens = _cut(_tokens(head), ":")
     of_tag = 0  # where the groups behind a `struct` end
     for at in _outside(tokens) if is_scope else range(len(tokens)):
         if tokens[at] in _TAGS:
@@ -255,10 +285,3 @@ def _is_instance_head(head: str) -> bool:
     """Whether some `template` in a head has no parameters, as `template<> int h(int)` and
     `template int h(int)`."""
     return any(signs[:1] != ["<"] or signs == ["<", ">"] for signs in _behind_templates(head))
-
-
-def _operator(text: str) -> str:
-    """The sign of an operator, or nothing for the type that a conversion gives."""
-    sign = "".join(text.split())
-    is_type = re.match(r"\w", sign) and not re.fullmatch(r"(?:new|delete)(?:\[\])?", sign)
-    return operator_name("" if is_type else sign)

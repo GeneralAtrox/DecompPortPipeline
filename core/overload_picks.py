@@ -220,9 +220,12 @@ PICKS: tuple[tuple[str, dict[str, int]], ...] = (
     }),
     ("typedef float T; template<class T> struct W { friend int f(T a) {1;} }; int f(float a) {2;}", {"?f@@YAHH@Z": 1}),
     # One whose name can't be read may be the function: then it is not told, unless another surely is.
-    ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(Lost a) {2;}", {"?f@S@@QAEHH@Z": 0}),
-    ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(int a) {2;}", {
+    ("template<int N> struct I {}; int I<1 < 2::f(int a) {1;} int S::f(Lost a) {2;}", {"?f@S@@QAEHH@Z": 0}),
+    ("template<int N> struct I {}; int I<1 < 2::f(int a) {1;} int S::f(int a) {2;}", {
         "?f@S@@QAEHH@Z": 2, "?f@?$I@$00@@QAEHH@Z": 0,
+    }),
+    ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(Lost a) {2;}", {
+        "?f@S@@QAEHH@Z": 2, "?f@?$I@$00@@QAEHH@Z": 1,
     }),
     ("int ::template f<int>(int a) {1;} int S::template f<int>(int a) {2;}", {"f<i>__Fi": 1, "f<i>__1SFi": 2}),
 )  # fmt: skip
@@ -234,27 +237,6 @@ READ = {
     "?f@?$X@P8S@@AEHH@Z@@QAEHH@Z": ("X", "f"), "?f@?$X@$$A6AHH@Z@@QAEHH@Z": ("X", "f"),
     "?f@?$X@$$A8@@BAHH@Z@@QAEHH@Z": ("X", "f"),
 }  # fmt: skip
-# Heads that have a `>>`, or a `<` that compares, and how they are read. Of one of a template this is what
-# stands in its list, and else all of it.
-HEADS = {
-    "Wrap<X<1 < 8 >> K && K < 2> >::P T": "Wrap < X < 1 < 8 >> K & & K < 2 > > :: P T",
-    "Deep<Wrap<X<K < 8 >> J && J < 2> > >::P T": "Deep < Wrap < X < K < 8 >> J & & J < 2 > > > :: P T",
-    "Wrap<Wrap<X<8 >> K < 3, K < 2> > >::P T": "Wrap < Wrap < X < 8 >> K < 3 , K < 2 > > > :: P T",
-    "struct Outer<Wrap<X<K < 8 >> J, M < 2> > >": "struct Outer < Wrap < X < K < 8 >> J , M < 2 > > >",
-    "template<class T = Wrap<X<8 >> K < 3 && 1 < 2> >, class U = int> struct Y":
-        "class T = Wrap < X < 8 >> K < 3 & & 1 < 2 > > , class U = int",
-    "template<class T = Deep<Wrap<X<K < 8 >> J && J < 2> > >, class U = int> struct Y":
-        "class T = Deep < Wrap < X < K < 8 >> J & & J < 2 > > > , class U = int",
-    "template<int A = 1 < 2, class U = Box<int> S<3>::*, class W = int> struct X":
-        "int A = 1 < 2 , class U = Box < int > S < 3 > :: * , class W = int",
-    "template<int A = 1 < 2, class U = X<Box<int> S::*>, class W = int> struct X":
-        "int A = 1 < 2 , class U = X < Box < int > S :: * > , class W = int",
-    "template<int A = 1 < 2, Box<int> S::* P = 0, class W = int> struct X":
-        "int A = 1 < 2 , Box < int > S :: * P = 0 , class W = int",
-    "template<int A = 1 < 2, Box<int> P = 0, class W = int> struct X":
-        "int A = 1 < 2 , Box < int > P = 0 , class W = int",
-    "template<int A = 1 < 2, class T> bool operator>(X<T> a, int b)": "int A = 1 < 2 , class T",
-}
 # The names of classes and enumerations that a text has.
 TAGGED = {
     "using P = struct A*; template<class T> using Q = struct B*;": {"A", "B"},

@@ -114,6 +114,7 @@ D:\DecompilePipeline\
 │   ├── written_scopes.py         # What an expanded text declares, and in which namespace or class
 │   ├── written_heads.py          # What the head of one declaration says: its names, and what a template takes
 │   ├── written_names.py          # Which of those a name means, and what an instance of a template has
+│   ├── written_numbers.py        # What the value of an enumerator or a template's argument comes to, where that is sure
 │   ├── overloads.py              # Which of several overloads in a text is that of a symbol, or none
 │   ├── object_audit.py           # Refuses an object that defines more than its one function
 │   ├── wave_project.py           # The functions of a wave and the orchestrator's hooks for them
@@ -129,6 +130,7 @@ D:\DecompilePipeline\
 │   ├── overload_plants.py        # Edits of one overload that pass for the filling in of another, to reject
 │   ├── overload_cases.py         # Those overloads, as units for real compilers
 │   ├── overload_hidden.py        # More of them, whose types have a name that hides another
+│   ├── overload_heads.py         # More with a head whose `<` are hard to tell apart, and how such heads are read
 │   ├── overload_picks.py         # Which function of a text each symbol means, told without a compiler
 │   ├── line_end_plants.py        # Text behind a lone carriage return, and `#line`s whose file a macro tells, to reject
 │   ├── lock_plants.py            # Changes to a whole unit beside its one function that no object shows, to reject

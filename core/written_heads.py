@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from typing import NamedTuple
 
 from core.definition_scan import _is_instance_head, _is_name, _to_member
 from core.head_tokens import (
-    _MARKS, _SPECIFIERS, _TAGS, _TOKEN, _TYPE_OF, _WITH_GROUP, Tokens, _close, _cut, _outside,
-    _template_end, _template_lists,
+    _SPECIFIERS, _TAGS, _TOKEN, _TYPE_OF, _WITH_GROUP, Tokens, _close, _cut, _is_unclear, _outside,
+    _template_lists, _tokens,
 )  # fmt: skip
+from core.unit_text import POINTER
 
 BASIC = frozenset(
     "void bool char short int long float double signed unsigned wchar_t __int8 __int16 __int32 "
@@ -22,16 +24,21 @@ SKIPPED = (_SPECIFIERS - {*CV}) | {"template", '"', "typedef"}
 _WIDTHS = {"__int8": "char", "__int16": "short", "__int32": "int", "__int64": "long long"}
 LATE = ("bool", "wchar_t")  # these were no words of the language yet
 BRACKETS = re.compile(r"[;{}]")
-_NUMBER = re.compile(r"(0[xX][\da-fA-F]+|0[0-7]*|[1-9][0-9]*)[uUlL]*", re.ASCII)
-_MOST_INT = 0x7FFFFFFF
-# The greatest number that each kind of a template's parameter surely keeps as it is. An `int` keeps one
-# below 0 too. What has another type may be a `bool`, or a pointer, whose 0 MSVC 6.5 writes otherwise.
-KEEPS = {"int": _MOST_INT, "wide": _MOST_INT, "short": 0x7FFF, "char": 0x7F, "bool": 1, "value": -1}
 _NARROW = {"bool": "bool", "char": "char", "__int8": "char", "short": "short", "__int16": "short",
            "wchar_t": "short"}  # fmt: skip
 _NO_NUMBERS = frozenset("void float double".split())
+_SIGN = re.compile(r"\w+|\S")
 _GROUPS = _WITH_GROUP - _TYPE_OF
+_ANGLES = frozenset("<>")
 _TAG = re.compile(r"\b(?:class|struct|union|enum)\b")
+
+
+def head_key(head: str) -> str:
+    """A head without its blanks, and without the names of parameters that point to functions: `unit_text`
+    leaves these out of the text that it gives."""
+    while (plain := POINTER.sub(r"\1 \3", head)) != head:
+        head = plain
+    return " ".join(_SIGN.findall(head))
 
 
 def split(tokens: Tokens) -> list[Tokens]:
@@ -51,25 +58,6 @@ def basic(words: list[str]) -> str:
     if "unsigned" in kept or base == "char" and "signed" in kept:
         return f"{'unsigned' if 'unsigned' in kept else 'signed'} {base}"
     return base
-
-
-def number(tokens: Tokens) -> int | None:
-    """The value of a whole number, or of one that is shifted; None for all else, and for what is no
-    `int` any more, or was none."""
-    while tokens[:1] == ["("] and _close(tokens, 0) == len(tokens) - 1:
-        tokens = tokens[1:-1]
-    if shifts := [at for at in _outside(tokens) if tokens[at] in ("<<", ">>")]:
-        value, places = number(tokens[: shifts[-1]]), number(tokens[shifts[-1] + 1 :])
-        if value is None or places is None or not (0 <= value <= _MOST_INT and 0 <= places < 32):
-            return None
-        value = value << places if tokens[shifts[-1]] == "<<" else value >> places
-        return value if value <= _MOST_INT else None
-    sign = -1 if tokens[:1] == ["-"] else 1
-    found = _NUMBER.fullmatch("".join(tokens[sign < 0 :]))
-    if not found:
-        return None
-    value = int(found[1], 16 if "x" in found[1].lower() else 8 if found[1][0] == "0" else 10)
-    return sign * value if value <= _MOST_INT else None
 
 
 def name_end(tokens: Tokens, at: int) -> int:
@@ -116,12 +104,12 @@ def own_name(tokens: Tokens, is_near: bool = False) -> str | None:
 
 def parameters(head: str) -> set[tuple[str, int | None]]:
     """The parameters that a head names behind a `template`, each with the number of its argument. Of
-    two such lists, or of a number that is no `int`, it is not told which value a name has. What
-    stands behind a `=` is no parameter."""
-    lists, found = list(_template_lists(head)), set()
+    two such lists, of a head that is unclear, or of a number that is no `int`, it is not told which value
+    a name has. What stands behind a `=` is no parameter."""
+    lists, found, is_clear = list(_template_lists(head)), set(), not _is_unclear(head)
     for index, one in ((at, _cut(one, "=")) for tokens in lists for at, one in _listed(tokens)):
         names = [token for token in one if _is_name(token)]
-        is_told = len(lists) == 1 and len(one) == 2 and one[0] in ("class", "typename", "int")
+        is_told = is_clear and len(lists) == 1 and len(one) == 2 and one[0] in ("class", "typename", "int")
         # `int (*F)(X x)`: which of the names it is, is not told.
         found |= {(name, index if is_told else None) for name in (names if "(" in one else names[-1:])}
     return found
@@ -218,14 +206,37 @@ def loose_names(tokens: Tokens) -> Iterator[str]:
     return (name for name, sign in behind if _is_name(name) and sign not in ("<", "::"))
 
 
-def enumerators(body: str) -> Iterator[tuple[str, bool]]:
-    """What stands behind the `{` and each `,` of an enumeration that is in no parentheses, and whether that
-    `,` surely is none in a value."""
-    parts = _parted(_TOKEN.findall(body))
-    is_set = [one[1:2] == ["="] for one in parts]
+class Enumerator(NamedTuple):
+    """`is_sure` says that its name surely is one, and `end` where it ends in the braces. It is `more` than the
+    `value`, which is 0 if it is empty; None if this isn't told."""
+
+    name: str
+    is_sure: bool
+    end: int
+    value: tuple[str, ...]
+    more: int | None
+
+
+def enumerators(body: str) -> Iterator[Enumerator]:
+    """What stands behind the `{` and each `,` of an enumeration that is in no parentheses. A `,` may
+    stand in a value too, if there is a `<` ahead of it."""
+    places = [*_TOKEN.finditer(body)]
+    parts = _parted([one[0] for one in places])
+    is_set, at = [one[1:2] == ["="] for one in parts], 0
+    value, more = (), -1
     for one, is_apart in zip(parts, _apart(parts, is_set)):
-        if one and _is_name(one[0]):
-            yield one[0], is_apart and (len(one) == 1 or one[1] == "=")
+        at += len(one) + 1
+        if not one or not _is_name(one[0]):
+            more = None if one else more
+            continue
+        is_sure = is_apart and (len(one) == 1 or one[1] == "=")
+        if len(one) > 1:
+            value, more = tuple(one[2:]), 0
+        elif more is not None:
+            more += 1
+        more = more if is_sure and _ANGLES.isdisjoint(value) else None
+        end = places[at - 1].start() if at <= len(places) else len(body)
+        yield Enumerator(one[0], is_sure, end, value if more is not None else (), more)
 
 
 def tagged(tokens: Tokens) -> Iterator[str]:
@@ -234,7 +245,7 @@ def tagged(tokens: Tokens) -> Iterator[str]:
     if _TAGS.isdisjoint(tokens):
         return
     lists = [
-        (at, _template_end(tokens, at + 1) or len(tokens))
+        (at, _close(tokens, at + 1) or len(tokens))
         for at, pair in enumerate(zip(tokens, tokens[1:])) if pair == ("template", "<")
     ]  # fmt: skip
     for at, token in enumerate(tokens):
@@ -255,7 +266,7 @@ def tagged_apart(head: str) -> Iterator[tuple[str, bool]]:
         ahead = _cut(one, "=")
         yield from ((name, False) for name in tagged(one[len(ahead) :]))
         yield from ((name, True) for name in tagged(ahead[:-2] if ahead[-2:-1] == ["class"] else ahead))
-    tokens = _TOKEN.findall(_MARKS.sub(" ", head))
+    tokens = _tokens(head)
     for at, pair in enumerate(zip(tokens, tokens[1:])):
         if pair[0] in _GROUPS and pair[1] == "(":
             yield from ((name, False) for name in tagged(tokens[at + 2 : _close(tokens, at + 1)]))
@@ -270,7 +281,7 @@ def taken(head: str) -> tuple[str, ...]:
     """What each parameter takes of the template that a head declares: a "type", a "template" or a number
     as one of `KEEPS`, or nothing if that can't be told. Only the last of two lists is that of the
     name itself."""
-    lists = [] if _is_instance_head(head) else [*_template_lists(head, False)]
+    lists = [] if _is_instance_head(head) or _is_unclear(head) else [*_template_lists(head, False)]
     return tuple("" if at is None else _kind(one) for at, one in _listed(lists[-1])) if lists else ()
 
 
@@ -290,10 +301,3 @@ def _kind(tokens: Tokens) -> str:
         return "value"
     narrow = next((_NARROW[word] for word in words if word in _NARROW), "")
     return narrow or ("int" if {*words} <= {"int", "signed"} else "wide")
-
-
-def keeps(kinds: set[str], value: int | None) -> bool:
-    """Whether a number stays what it is as the argument of a parameter that is one of these kinds."""
-    if value is None or "" in kinds or not (most := [KEEPS[kind] for kind in kinds if kind in KEEPS]):
-        return False
-    return value <= min(most) and (value >= 0 or kinds & KEEPS.keys() == {"int"})

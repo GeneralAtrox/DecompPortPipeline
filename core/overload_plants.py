@@ -4,7 +4,8 @@ into its callers, and that it is `inline` may only be said by a declaration of i
 
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
 texts alone, with symbols that these compilers gave, and a long text may take no more steps to read
-than its length asks for. The cases are in `overload_cases`, `overload_hidden` and `overload_picks`.
+than its length asks for. The cases are in `overload_cases`, `overload_hidden`, `overload_heads` and
+`overload_picks`.
 """
 from __future__ import annotations
 
@@ -14,13 +15,15 @@ from itertools import product
 from pathlib import Path
 
 from core.definition_scan import definitions
-from core.head_tokens import _read_clear, _template_lists
+from core.head_tokens import _head_once, _is_unclear, _read, _read_once, _template_lists
 from core.overload_cases import KNOWN, UNITS
+from core.overload_heads import ADDED, HEADED, HEADS, LONG, UNCLEAR
 from core.overload_hidden import HIDDEN
-from core.overload_picks import HEADS, NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
+from core.overload_picks import NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
 from core.overloads import Target
 from core.symbol_scopes import symbol_names
 from core.symbol_types import symbol_signature
+from core.unit_lock import _added_names
 from core.unit_text import bodies, marked
 from core.written_types import Types
 
@@ -32,7 +35,7 @@ def _unit_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, 
     faults: Checks = {}
     controls: Checks = {}
     for (what, unit), (index, compiler), has_object in product(
-        (UNITS | HIDDEN).items(), enumerate(compilers), (True, False)
+        (UNITS | HIDDEN | HEADED).items(), enumerate(compilers), (True, False)
     ):
         if not unit.symbols[index]:
             continue
@@ -64,7 +67,7 @@ def _picked(own: str, symbol: str) -> int:
 
 
 def _head(text: str) -> str:
-    return " ".join(next(_template_lists(text, False), None) or _read_clear(text)[0])
+    return " ".join(next(_template_lists(text, False), None) or _read(text)[0])
 
 
 def _tagged(text: str) -> set[str]:
@@ -75,6 +78,8 @@ def _tagged(text: str) -> set[str]:
 def _steps(code: str) -> int:
     """How many steps it takes to read what a text declares. Unlike the time, they are always the same."""
     steps, before = 0, sys.gettrace()
+    for cached in (_head_once, _read_once):  # what was read before would cost nothing
+        cached.cache_clear()
 
     def count(*_) -> Callable:
         nonlocal steps
@@ -95,6 +100,21 @@ def _is_slow(text: str) -> bool:
     return _steps(many) > 10 * _steps(few)
 
 
+def _is_long_slow(start: str, text: str, between: str, end: str) -> bool:
+    """The same of one head."""
+    few, many = (
+        start + between.join(text.replace("#", str(at)) for at in range(count))
+        + "".join(part * (count if at == 1 else 1) for at, part in enumerate(end.split("@")))
+        for count in (40, 320)
+    )  # fmt: skip
+    return _steps(many) > 10 * _steps(few)
+
+
+def _added(head: str) -> set[str | None]:
+    before = ((True, b"int z(int a);\n"),)
+    return _added_names(((True, f"int z(int a);\n{head} {{ }}\n".encode()),), before, "?z@@YAHH@Z", False)
+
+
 def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, Checks]:
     faults, controls = _unit_plants(refusal, compilers)
     controls |= {
@@ -108,6 +128,10 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     }  # fmt: skip
     controls |= {f"what `{text}` tags": _tagged(text) == wanted for text, wanted in TAGGED.items()}
     controls |= {f"how `{head}` is read": _head(head) == wanted for head, wanted in HEADS.items()}
+    controls |= {f"what `{head}` adds": _added(head) == {name} for head, name in ADDED.items()}
+    for head, wanted in UNCLEAR.items():
+        (faults if wanted else controls)[f"`{head}` is read as that of a function"] = not _is_unclear(head, True)
+    faults |= {f"a long `{long[0]}{long[1]}` is read slowly": _is_long_slow(*long) for long in LONG}
     faults |= {f"a header that says `{text}` many times is read slowly": _is_slow(text) for text in REPEATED}
     for head, wanted in NAMELESS.items():
         is_unclear = any(one.is_unclear for one in definitions(f"{head} {{ int n; }} g;"))

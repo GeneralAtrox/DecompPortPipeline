@@ -3,7 +3,7 @@ full name of each. The text is one that a preprocessor wrote, without comments, 
 
 This reads heads, not bodies: what stands before each `{` or `;` that is in no parentheses. A
 declarator may stand in as many parentheses as its author likes. Where a head can be read in two
-ways, both names are given. Where its `<` and `>` can't be paired, it is said to be unclear. A head
+ways, both names are given. Where it can't be told what its `<` and `>` are, it is unclear. A head
 goes on behind the braces of a class or an enumeration that it names its type by, and behind any that
 stand in its parentheses: `extern "C" enum E { Z } h(int x) {` is one head.
 """
@@ -17,9 +17,9 @@ from typing import NamedTuple
 
 from core.c_phases import _BLANK
 from core.head_tokens import (
-    _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN,
-    _behind_templates, _class_name, _close, _cut, _has_shifts, _is_instance_head, _is_name, _is_nameless, _is_unclear, _open,
-    _outside, _read, _read_clear, _scope_sign, _template_end,
+    _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, HEADER, OWN, Tokens, _MARKS, _as_text,
+    _behind_templates, _class_name, _close, _cut, _is_instance_head, _is_name, _is_nameless, _is_unclear,
+    _open, _outside, _read, _scope_sign, _tokens,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -172,18 +172,17 @@ def _declared(tokens: Tokens, is_inside: bool = False, is_sure: bool = True) -> 
 def _seen_names(head: str, is_hidden: bool, is_c: bool) -> Iterator[str]:
     """The last names of the functions that a declaration lets other files see: of an instance of a
     template, and of what is `extern "C"` where it `is_hidden`, in a namespace without a name. `is_c`
-    says that it stands in an `extern "C" {`. If its `<` and `>` can't be paired, each word is one."""
-    readings = [_read(head, has_shifts)[0] for has_shifts in (False, True)]
-    is_c = is_hidden and (is_c or '"' in (readings[0][at] for at in _outside(readings[0])))
+    says that it stands in an `extern "C" {`. If the head `_is_unclear`, each word is one."""
+    tokens = _read(head)[0]
+    is_c = is_hidden and (is_c or '"' in (tokens[at] for at in _outside(tokens)))
     if not (is_c or _is_instance_head(head)):
         return
-    clear = [tokens for tokens in readings if not _is_unclear(tokens)]
-    for tokens in clear:
-        for one in _declarators([token for token in tokens if token != '"']):
-            if is_c or "(" in one:  # `extern "C" F h;` declares a function by a typedef
-                yield from (path[-1] for path in _declared(one))
-    if not clear:
-        yield from readings[0]
+    if _is_unclear(head):
+        yield from tokens
+        return
+    for one in _declarators([token for token in tokens if token != '"']):
+        if is_c or "(" in one:  # `extern "C" F h;` declares a function by a typedef
+            yield from (path[-1] for path in _declared(one))
 
 
 def _variables(tokens: Tokens) -> Iterator[Path]:
@@ -228,31 +227,23 @@ class _Origins:
 
 
 def _is_type(head: Tokens, tags: frozenset[str]) -> bool:
-    """Whether a `{` behind these tokens, without what follows a `:`, opens a type of these tags. Those
-    of `struct X<(K) < 2>` have a `(` as well, but a `>` behind it, as no head of a function has."""
-    if tags.isdisjoint(head):
-        return False
-    signs = {head[at] for at in _outside(head)}
-    behind = head[len(head) - head[::-1].index(")") :] if ")" in head else []
-    is_compared = ">" in behind and tags.isdisjoint(behind) and "->" not in head and _is_unclear(head)
-    return "=" not in signs and ("(" not in signs or is_compared)
+    """Whether a `{` behind these tokens, without what follows a `:`, opens a type of these tags."""
+    return not tags.isdisjoint(head) and {"=", "("}.isdisjoint(head[at] for at in _outside(head))
 
 
 def _behind_type(head: str) -> str | None:
     """With what a head goes on behind the `}` if its `{` opens a type: what it says ahead of that, and
     `int` for the type. None if it opens no type."""
-    if not _is_type(_cut(_read_clear(head)[0], ":"), _TAGS):
+    if not _is_type(_cut(_read(head)[0], ":"), _TAGS):
         return None
-    head = head if _has_shifts(head) else head.replace(">>", "> >")
-    signs = list(_TOKEN.finditer(head))
-    tokens = [sign[0] for sign in signs]
+    tokens = _tokens(head)
     lists = [  # a `class` in one of these is a parameter
-        range(at, _template_end(tokens, at + 1) or at)
+        range(at, _close(tokens, at + 1) or at)
         for at, pair in enumerate(zip(tokens, tokens[1:])) if pair == ("template", "<")
     ]  # fmt: skip
     tags = (at for at in _outside(tokens) if tokens[at] in _TAGS)
     first = next((at for at in tags if not any(at in one for one in lists)), None)
-    return "" if first is None else f"{head[: signs[first].start()]} int "
+    return "" if first is None else f"{_as_text(tokens[:first])} int "
 
 
 def _scope_of(tokens: Tokens, is_template: bool) -> _Scope | None:
@@ -274,7 +265,7 @@ def _is_body(head: str, depth: int) -> bool:
     variable, a class, or something in parentheses that are still open."""
     if depth:
         return False
-    tokens, is_template = _read_clear(head)
+    tokens, is_template = _read(head)
     scope = _scope_of(tokens, is_template)
     return not (scope and scope.is_class) and all(tokens[at] != "=" for at in _outside(tokens))
 
@@ -354,10 +345,10 @@ def definitions(code: str) -> Iterator[Definition]:
             is_variable = mark != "}" and _VARIABLE.search(head) is not None
             is_variable = is_variable and not (mark == "{" and _is_body(head, depth))
             if not is_inner and (mark == "{" or is_variable):
-                if all(_is_unclear(_read(head, has_shifts)[0]) for has_shifts in (False, True)):
+                if _is_unclear(head, mark == "{"):
                     yield Definition((), origins.is_own(*place), False, is_unclear=True)
             if is_variable:
-                tokens, is_template = _read_clear(head)
+                tokens, is_template = _read(head)
                 is_any = any(map(_ANY_COPY.fullmatch, re.findall(r"\w+", head)))
                 paths = (p for p in _variables(tokens) if is_any or is_template and len(p) > 1)
                 yield from found(paths, place, tokens, is_template, True)
@@ -366,14 +357,14 @@ def definitions(code: str) -> Iterator[Definition]:
                 is_c = any(scope.is_c for _, scope, _ in scopes)
                 seen_outside.update(_seen_names(head, is_hidden, is_c))
             if mark == "{":
-                tokens, is_template = _read_clear(head)
+                tokens, is_template = _read(head)
                 scope, names = _scope_of(tokens, is_template), []
                 if not tokens and since_brace < place[0] and not is_inner:  # `int f(a) int a; {`
                     place, parts = (since_brace, at + 1), code[since_brace:at].split(";")
-                    names = [path for one in parts for path in _functions(_read_clear(one)[0])]
+                    names = [path for one in parts for path in _functions(_read(one)[0])]
                     yield from found(names, place, [], False, False)
                 elif scope is None and tokens and tokens[0] not in _CONTROL and tokens[-1] != "=":
-                    names = [p for has_shifts in (False, True) for p in _functions(_read(head, has_shifts)[0])]
+                    names = [*_functions(tokens)]
                     is_special = not is_template and any(True for _ in _behind_templates(head))
                     yield from found(names, place, tokens, is_template, False, is_special)
                 is_named = names or is_inner or depth or tokens[-1:] == ["="]
