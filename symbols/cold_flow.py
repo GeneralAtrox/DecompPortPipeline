@@ -7,11 +7,11 @@ from collections import defaultdict
 from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem
 from symbols.cold_facts import X87, CallSite, State, Summary
 from symbols.cold_places import object_of
-from symbols.cold_stack import Stack, drop_below
+from symbols.cold_stack import Stack, copied_bytes, drop_below, is_copying
 
 _MAX_VISITS = 4  # of one block, each with other registers holding objects
 _MAX_ALLOCATION = 0x100000
-_MAX_ROOM = 0x40  # bytes that one `sub esp` makes for arguments
+_MAX_ROOM = 0x400  # bytes that one `sub esp` makes for arguments
 _MAX_ARGUMENTS = 0x400  # bytes that are looked through for one call
 _READ_ONLY = frozenset({"cmp", "test", "bt", "push"})
 _WRITE_ONLY = frozenset({"mov", "movzx", "movsx", "lea", "pop", "bsf", "bsr"})
@@ -58,7 +58,7 @@ class Flow(Stack):
             elif "s" in name and name.split()[-1][:4] in ("movs", "stos", "scas", "cmps", "lods") and (
                 name != "movsx"
             ):
-                self._string(name)
+                self._string(insn)
             else:
                 getattr(self, f"_do_{name}", self._other)(insn)
 
@@ -131,14 +131,14 @@ class Flow(Stack):
             drop_below(self.state, moved[1])
 
     def _do_add(self, insn: Insn, sign: int = 1) -> None:
-        state, size = self.state, insn.ops[-1]
+        state, size, later = self.state, insn.ops[-1], self._later()
         size = -sign * (size - (size >> 31 << 32)) if isinstance(size, int) else 0  # `add esp, -8` too
         is_room = (
-            insn.ops[0] == "esp" and not self._opening and state.sp is not None
-            and 0 < size <= _MAX_ROOM and size % 4 == 0 and self._is_for_arguments(size, self._later())
+            insn.ops[0] == "esp" and state.sp is not None and 0 < size <= _MAX_ROOM and size % 4 == 0
+            and (self._opens_with_arguments if self._opening else self._is_for_arguments)(size, later)
         )  # fmt: skip
         if is_room:
-            self._note_room(size, self._later())
+            self._note_room(size, later)
         self._change(insn, sign)
         if is_room:
             state.pushes += range(state.sp + size - 4, state.sp - 1, -4)
@@ -163,11 +163,13 @@ class Flow(Stack):
     _do_xor = _do_and = _do_or = _constant
 
     def _do_push(self, insn: Insn) -> None:
-        state, source = self.state, insn.ops[0]
+        state, source, later = self.state, insn.ops[0], self._later()
         opening = self._opening and source in ("ecx", "edx")  # room for a local, more often
-        if not opening and isinstance(source, str) and self._only_makes_room(self._later()):
+        if opening and self._opens_with_arguments(4, later):
+            opening, value = False, None
+        elif not opening and isinstance(source, str) and self._only_makes_room(later):
             value = None  # `push ecx; fstp [esp]` passes a `float`, not `ecx`
-            self._note_room(4, self._later())
+            self._note_room(4, later)
         else:
             value = state.regs.get(source) if opening else self._value(source, "push")
         if opening and self.is_unoptimised:
@@ -200,8 +202,9 @@ class Flow(Stack):
     def _do_nop(self, _: Insn) -> None:
         pass
 
-    def _string(self, name: str) -> None:
-        operation = name.split()[-1][:4]
+    def _string(self, insn: Insn) -> None:
+        name, state = insn.name, self.state
+        operation, to, count = name.split()[-1][:4], state.regs.get("edi"), state.regs.get("ecx")
         for register, used in (
             ("esi", operation in ("movs", "cmps", "lods")), ("edi", operation != "lods"),
             ("eax", operation in ("stos", "scas")), ("ecx", " " in name),
@@ -212,7 +215,13 @@ class Flow(Stack):
             if register in ("esi", "edi"):
                 self._touch(value, "lea")
             if register != "eax":
-                self.state.regs[register] = None
+                state.regs[register] = None
+        if is_copying(insn) and to and to[0] == "S":  # a `struct`, that can be an argument
+            size = copied_bytes(insn, count[1] if count and count[0] == "K" else None)
+            places = range(to[1] - to[1] % 4, to[1] + min(size, _MAX_ARGUMENTS), 4) if size else range(0)
+            state.stack.update(dict.fromkeys(at for at in places if at in state.stack or at >= 4))
+            state.regs["edi"] = ("S", to[1] + size) if size else None
+            self._written(places)
 
     def _float(self, insn: Insn) -> None:
         name, state = insn.name, self.state
@@ -285,6 +294,8 @@ class Flow(Stack):
             drop_below(state, state.sp)
         if not pops and cleaned is None:  # one `add esp` comes later, for several calls
             self._settle_arguments(function)
+        elif not pops and 0 < cleaned < 4 * len(state.pushes):  # the rest is for a call around this one
+            self._give_back(self._reachable())
         given = state.regs.get("ecx")
         state.regs["ecx"] = state.regs["edx"] = None
         state.regs["eax"] = given if target in self.returns_this else None

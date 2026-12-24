@@ -1,8 +1,10 @@
-"""One more program like those of `cold_call_shapes`, for arguments that are not simply pushed.
+"""Two more programs like those of `cold_call_shapes`, for arguments that are not simply pushed.
 
 Visual C++ 6 stores a `float` or `double` argument with `fstp` in a place that it made with `push ecx`
 or `sub esp`, or in one that an earlier call has left on the stack. `SLOT_SOURCE` has each of these,
-and close to them the locals that look the same.
+and close to them the locals that look the same. `COPY_SOURCE` has more calls inside the arguments of
+others, and a `struct` that is copied to be one, also where a function begins. It is built both for speed
+and for size, as the code for these differs most.
 """
 from __future__ import annotations
 
@@ -136,6 +138,101 @@ extern "C" void __cdecl Start() {
 }
 """
 
+COPY_SOURCE = START + """
+uint32_t __cdecl ZeroA() { return ticks; }
+uint32_t __cdecl ZeroB() { return ticks + 1; }
+uint32_t __cdecl ZeroC() { return ticks + 2; }
+uint32_t __cdecl ZeroD() { return ticks + 3; }
+float __cdecl FloatInner(uint32_t a) { return blended * (float)(int)a; }
+float __cdecl FloatIgnore(uint32_t) { return blended; }
+void __cdecl OuterThree(float f, uint32_t b, uint32_t c) { blended += f; ticks += b * c; }
+void __cdecl OuterThreeIg(float f, uint32_t b, uint32_t) { blended += f; ticks ^= b; }
+void __cdecl OuterFourIg(float, uint32_t, uint32_t, uint32_t) {}
+void __cdecl NestThree(uint32_t a, uint32_t z) { OuterThree(FloatInner(a), ZeroA(), z); }
+void __cdecl NestThreeIg(uint32_t a, uint32_t z) { OuterThreeIg(FloatIgnore(a), ZeroB(), z); }
+void __cdecl NestFourIg(uint32_t a, uint32_t z) { OuterFourIg(FloatIgnore(a), ZeroB(), ZeroC(), z); }
+uint32_t __cdecl WholeIgnore(uint32_t) { return ticks; }
+void __cdecl OuterWhole(uint32_t, uint32_t, uint32_t) {}
+void __cdecl NestWhole(uint32_t a, uint32_t z) { OuterWhole(WholeIgnore(a), ZeroD(), z); }
+void __cdecl Before(uint32_t) {}
+void __cdecl OuterTwo(float, uint32_t) {}
+void __cdecl BeforeNest(uint32_t a, uint32_t z) { Before(a); OuterTwo(FloatIgnore(a), z); }  // apart
+
+struct Tiny { uint8_t r, g, b; };
+struct Vec { float x, y, z; };
+struct Big { uint32_t all[8]; };
+struct Huge { uint32_t all[20]; };
+Tiny a_tiny;
+Vec one_vec, other_vec;
+Big a_big;
+Huge a_huge;
+void __cdecl TakeTiny(Tiny) {}
+void __cdecl PassTiny() { TakeTiny(a_tiny); }
+void __cdecl TakeBigPrologue(Big) {}
+void __cdecl PassBigOnce() { TakeBigPrologue(a_big); }
+void __cdecl TakeHuge(Huge) {}
+void __cdecl PassHuge() { TakeHuge(a_huge); }
+void __cdecl TakeVecStub(Vec) {}
+void __cdecl TakeVecIg(Vec) { ticks++; }
+void __cdecl PassVecTwice() { TakeVecStub(one_vec); TakeVecIg(other_vec); }  // in the same room
+void __cdecl Skip8(uint32_t a, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+    ticks += a;
+}
+void __cdecl TakeBigReuse(Big) {}
+void __cdecl SkipThenBig(uint32_t x) { Skip8(x, 1, 2, 3, 4, 5, 6, 7); TakeBigReuse(a_big); }
+void __cdecl WideIgnore(double) {}
+void __cdecl SendZeroWide() { WideIgnore(0.0); }
+void __stdcall TakeFar(Big) {}
+void (__stdcall *ExtTakeFar)(Big) = TakeFar;  // called as an import is, through a slot
+uint32_t __cdecl PassFar(uint32_t a, uint32_t b) { ExtTakeFar(a_big); return a * b; }
+
+uint32_t __cdecl Idle() { return ticks; }  // called with nothing but locals on the stack
+void __cdecl Fill(Big* place) { ticks += place->all[3]; }
+uint32_t __cdecl KeepSeven() {
+    volatile uint32_t one = 7;
+    Idle();
+    return ticks;
+}
+uint32_t __cdecl KeepTwo() {
+    volatile uint32_t one[2];
+    one[0] = 7;
+    one[1] = 8;
+    Idle();
+    return ticks;
+}
+double __cdecl KeepWide() {
+    double one = blended * 2.0;
+    Idle();
+    return one + blended;
+}
+void __cdecl KeepBig() {
+    Big one = a_big;
+    Fill(&one);
+}
+
+extern "C" void __cdecl Start() {
+    NestThree(1, 2);
+    NestThreeIg(3, 4);
+    NestFourIg(5, 6);
+    NestWhole(7, 8);
+    BeforeNest(9, 10);
+    PassTiny();
+    PassBigOnce();
+    PassHuge();
+    PassVecTwice();
+    SkipThenBig(5);
+    SendZeroWide();
+    ticks += PassFar(1, 2) + KeepSeven() + KeepTwo();
+    blended += (float)KeepWide();
+    KeepBig();
+}
+"""
+
 
 def build_slots(parent: Path) -> Probe:
     return build_probe(parent, False, "SLOTS", source=SLOT_SOURCE)
+
+
+def build_copies(parent: Path, is_small: bool) -> Probe:
+    options = ("/O1" if is_small else "/O2", "/Ob1")
+    return build_probe(parent, False, "SMALL" if is_small else "FAST", source=COPY_SOURCE, options=options)
