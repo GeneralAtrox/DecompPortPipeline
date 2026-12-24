@@ -5,9 +5,10 @@ that one is taken back. So a way to there tells what callees took off before it,
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Collection, Iterator
 
-from symbols.cold_code import Block, ColdCode, Insn
+from symbols.cold_code import Block, ColdCode, Insn, Mem
+from symbols.cold_facts import SAVED
 from symbols.cold_places import Places
 
 _MAX_LATER = 64  # instructions, from which on no further block is looked at
@@ -20,6 +21,8 @@ class Ways(Places):
     code: ColdCode
     _after: tuple[Block, int]  # where the next instruction is
     _last: Block  # where the last `_later` ended
+    word: Callable[[int], int | None] = staticmethod(lambda _: None)  # of the program's data
+    leaves_all: Collection[int] = frozenset()  # `cold_stack.leaves_all`, from an earlier run
 
     def _later(self) -> list[Insn]:
         """What runs next, for sure: the rest of the block, and of those that nothing else can follow."""
@@ -58,9 +61,9 @@ class Ways(Places):
         """Where `esp` is behind what `_later` gave, from where the return address lies. None if every way
         from there has a callee that is not known, or ends with a frame."""
         kept = self._kept()
-        ways, seen = [(at, 0) for at in reversed(self._last.after)], set()
+        ways, seen = [(at, 0, "") for at in reversed(self._last.after)], set()
         while ways and len(seen) < _MAX_BLOCKS:
-            at, moved = ways.pop()
+            at, moved, before = ways.pop()
             if at in seen or at not in self.code.blocks:
                 continue
             seen.add(at)
@@ -69,15 +72,37 @@ class Ways(Places):
                 name, target = insn.name, insn.ops[0] if insn.ops else None
                 if name == "ret":
                     return -moved
-                if name == "pop" and target in kept and moved >= 0:
+                if name == "pop" and target in kept and moved >= 0 and before != "push":
                     return kept[target] - moved
+                before = name
                 step = self._step(insn)
                 if step is None:
                     break
                 moved += step
             else:
-                ways += [(after, moved) for after in reversed(block.after)]
+                ways += [(after, moved, before) for after in reversed(block.after)]
         return None
+
+    def _function(self, callee: object) -> int:
+        """The function that an operand calls, 0 if that is not known. All that one pointer can point to is
+        called alike, so the one that it has before anything runs speaks for all of them."""
+        if isinstance(callee, Mem) and callee.base is None and callee.index is None:
+            callee = self.word(callee.disp)
+            return callee if callee in self.pops else 0
+        return callee if isinstance(callee, int) else 0
+
+    def _taken_by(self, callee: object) -> int | None:
+        """Bytes that a callee takes off, None if that is not known. A register that callees do not change
+        can have one for several calls."""
+        slot = callee if isinstance(callee, int) else None
+        if isinstance(callee, Mem) and callee.base is None and callee.index is None:
+            slot = callee.disp
+        elif callee in SAVED and (value := self.state.regs.get(callee)) and value[0] == "F" and value[1][0] == "K":
+            slot = value[1][1]
+        if slot in self.leaves_all:
+            return 0
+        function = self._function(callee)
+        return self.pops.get(function) if function not in self.helpers else None
 
     def _step(self, insn: Insn) -> int | None:
         """By how much an instruction moves `esp`, None if that is not known."""
@@ -85,7 +110,7 @@ class Ways(Places):
         if name in ("push", "pop"):
             return -4 if name == "push" else 4
         if name == "call":
-            return self.pops.get(target) if isinstance(target, int) and target not in self.helpers else None
+            return self._taken_by(target)
         if name == "leave" or name == "ret":
             return None
         if target != "esp" or name in ("cmp", "test"):

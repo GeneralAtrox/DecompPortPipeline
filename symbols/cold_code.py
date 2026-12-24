@@ -134,6 +134,21 @@ class ColdImage:
             if va in sure or va >= end:
                 found[va] = self._walk(va)
                 end = found[va].end
+        return dict(sorted(self._add_tails(found).items()))
+
+    def _add_tails(self, found: dict[int, ColdCode]) -> dict[int, ColdCode]:
+        """Functions that others only jump to, as `if (one) one->Run()` at the end does. Without padding
+        nothing else shows them. What lies in a function that is known is a part of it."""
+        starts, work = sorted(found), [target for one in found.values() for target in one.tails]
+        while work:
+            va = work.pop()
+            at = bisect.bisect_right(starts, va)
+            if va in found or at and va < found[starts[at - 1]].end or not self.is_plausible(va):
+                continue
+            starts.insert(at, va)
+            bisect.insort(self._sure, va)
+            found[va] = self._walk(va)
+            work += found[va].tails
         return found
 
     @cached_property
@@ -154,7 +169,7 @@ class ColdImage:
                 return section.data[at] not in (0xCC, 0x00) and (
                     before[-1] in (0x90, 0xCC, 0xC3)
                     or before[-3:-2] == b"\xc2" and before[-1] == 0
-                    or before[-5:-4] == b"\xe9" or before[:2] == _IMPORT_JUMP
+                    or before[-5:-4] == b"\xe9" or before[-6:-4] == _IMPORT_JUMP
                     or before[-2:-1] == b"\xeb"
                 )
         return False

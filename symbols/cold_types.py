@@ -18,15 +18,13 @@ from symbols.cold_facts import (
 )  # fmt: skip
 from symbols.cold_floats import spread_floats
 from symbols.cold_flow import Flow
+from symbols.cold_held import checked_callees, settle_entries, unsure_entries
 from symbols.cold_layout import extent, resolve_fields
 from symbols.cold_lineage import Lineage
 from symbols.cold_model import ColdClass, ColdProgram, Draft, classes_by
 from symbols.cold_receivers import Receivers
-from symbols.cold_sigs import (
-    is_unoptimised, live_registers, recover_signatures, resolve_pops, settle_entries,
-    unsure_entries,
-)  # fmt: skip
-from symbols.cold_stack import takes_none
+from symbols.cold_sigs import is_unoptimised, live_registers, recover_signatures, resolve_pops
+from symbols.cold_stack import leaves_all, takes_none
 from symbols.cold_thunks import without_link_thunks
 from symbols.rtti import VTable, extract_rtti
 
@@ -62,7 +60,7 @@ class _Recovery(Lineage):
     def _summarise(self) -> dict[int, Summary]:
         self.pops, special = resolve_pops(self.functions), {}
         flow = Flow(self.pops, self._is_table, self._is_data, special)
-        flow.helpers = frame_helpers(self.functions)
+        flow.helpers, flow.word = frame_helpers(self.functions), self.memory.word
         for va, code in self.functions.items():
             if takes_x87_arguments(code):
                 special[va] = flow.run(code, FP_RESERVE).fp_change
@@ -75,6 +73,7 @@ class _Recovery(Lineage):
         flow.is_unoptimised = is_unoptimised(self.functions, live_registers(early)["ecx"])
         self.is_unoptimised = flow.is_unoptimised
         flow.takes_none = takes_none(early, self.pops)
+        flow.leaves_all = leaves_all(early, self.pops)
         flow.returns_this = {va for va, summary in early.items() if summary.returns_this}
         found = {va: flow.run(code) for va, code in self.functions.items()}
         settle_entries(found, pops=self.pops)
@@ -93,9 +92,12 @@ class _Recovery(Lineage):
         when it is known what class each object is. The same goes for tables of one function."""
         self._find_classes(image)
         tables = [table.slots for draft in self.drafts.values() for table in draft.tables]
-        if any(len(slots) == 1 and slots[0] not in self.live or not self.unsure.isdisjoint(slots) for slots in tables):
+        is_open = any(
+            len(slots) == 1 and slots[0] not in self.live or not self.unsure.isdisjoint(slots) for slots in tables
+        )
+        if is_open or not self.unsure.isdisjoint(checked_callees(self.summaries)):
             called, self.proven = self._called_virtually()
-            settle_entries(self.summaries, called, self.pops)
+            settle_entries(self.summaries, called, self.pops, self.receivers().points)
             self.live, self.unsure = live_registers(self.summaries)["ecx"], set()
             for found in (self.drafts, self.table_of, self.makers, self.site_class, self.cells):
                 found.clear()
@@ -122,7 +124,10 @@ class _Recovery(Lineage):
         """The virtual functions that get their object in `ecx`, and all that are called so that they get
         one, or can. With nothing on the stack `ecx` is the only place for it, if a constructor shows that
         there is one. A method that takes arguments off has it there too, unless it uses the first as one."""
-        seen, built = self.receivers().seen(), set(self.makers.values())
+        seen, built = self.receivers().seen(), {*self.makers.values(), *self.site_class.values()}
+        built |= {name for root, names in self.cells.items() if root[0] == "K" for name in names}
+        in_frame = {va for one in self.summaries.values() for _, va in one.locals}
+        built |= {self.table_of[va][0] for va in in_frame if va in self.table_of}
         slots = {va for name in built for table in self.drafts[name].tables for va in table.slots}
         unsure = {va for va in slots & self.unsure if self.pops.get(va)} - seen.in_register - seen.on_stack
         either = {va for va in unsure if self._uses_first(va)}
@@ -149,6 +154,10 @@ class _Recovery(Lineage):
                 if what == "store" and value not in self.table_of:
                     known = root is not None
                     stores[value] = stores.get(value, False) or known and offset == 0
+            seen = {one[1] for one, _, _ in summary.virtual_calls if one[0] == "S"}
+            for at, value in summary.frame_tables:  # a constructor that is inlined, for an object in the frame
+                if at in seen and value not in self.table_of:
+                    stores[value] = True
         stops = {*stores, *(va - 4 for va in self.table_of)}
         for va in sorted(stores):
             slots = self._slots(va, stops - {va})

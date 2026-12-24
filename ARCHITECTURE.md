@@ -196,12 +196,14 @@ D:\DecompilePipeline\
 │   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
 │   ├── cold_ways.py              # The ways from an instruction to the end of a function, and where the stack has to be there
 │   ├── cold_ahead.py             # What the rest of a function does with its stack: arguments, a local, or an object made in place
-│   ├── cold_stack.py             # Which pushed or stored dwords belong to which call, and what an unknown callee takes off
+│   ├── cold_stack.py             # Which pushed or stored dwords belong to which call, and which callees leave all of them
+│   ├── cold_guess.py             # What a callee that is not known takes off, from what is still there behind it
 │   ├── cold_calls.py             # What a call or a jump out of a function passes on, and what the function returns
 │   ├── cold_flow.py              # Follows `this`, arguments and results through one function
 │   ├── cold_floats.py            # Floats that code only ever moves as integers, as most callers have it
 │   ├── cold_layout.py            # From the reads and writes of an object to its fields
 │   ├── cold_sigs.py              # Calling conventions, argument bytes and results of functions without names
+│   ├── cold_held.py              # What `ecx` has at a call where it was not written for that call alone, and which functions that makes methods
 │   ├── cold_receivers.py         # How virtual functions get their object, as the places that call them show
 │   ├── cold_thunks.py            # Takes out the jump table of an incremental link
 │   ├── cold_emit.py              # Recovered classes as a C++ header that MSVC 6 compiles to the same layout, with checks
@@ -223,6 +225,8 @@ D:\DecompilePipeline\
 │   ├── cold_local_plants.py      # Wrong answers about these, asked of these programs
 │   ├── cold_branch_shapes.py     # One more: what a branch hides from a look ahead, pointers compared in `ecx`, and lone methods that a factory's result or a local shows
 │   ├── cold_branch_plants.py     # Wrong answers about these, asked of this program
+│   ├── cold_check_shapes.py      # One more: objects checked for NULL before a call, several callees in one block that are not known, and lone methods
+│   ├── cold_check_plants.py      # Wrong answers about these, asked of this program
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

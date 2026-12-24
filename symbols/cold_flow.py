@@ -16,6 +16,18 @@ _READ_ONLY = frozenset({"cmp", "test", "bt", "push"})
 _WRITE_ONLY = frozenset({"mov", "movzx", "movsx", "lea", "pop", "bsf", "bsr"})
 
 
+def _without_object(block: Block) -> int | None:
+    """Where a block goes on that ends with a check of `ecx` for NULL, if it is: a callee gets nothing there."""
+    last = block.insns[-1]
+    for insn in reversed(block.insns[:-1]) if last.name in ("je", "jne") else ():
+        if insn.name in ("mov", "lea", "push", "pop") and insn.ops[0] != "ecx":
+            continue  # these leave the flags as they are
+        if insn.name in ("test", "cmp", "or", "and") and "ecx" in insn.ops:
+            return last.ops[0] if last.name == "je" else last.va + last.size
+        break
+    return None
+
+
 class Flow(Calls):
     """Runs over every path of a function, with `run`."""
 
@@ -44,8 +56,11 @@ class Flow(Calls):
                 continue
             seen[at].add(key)
             self._block(block, state)
+            null = _without_object(block) if state.is_checked and len(block.after) > 1 else None
             for after in reversed(block.after):
                 work.append((after, state.copy()))
+                if after == null:
+                    work[-1][1].regs["ecx"], work[-1][1].is_checked = ("K", 0), False
         return self.out
 
     def _block(self, block: Block, state: State) -> None:
@@ -104,7 +119,7 @@ class Flow(Calls):
         target, source = insn.ops
         state, is_followed = self.state, self.state.is_followed
         value = self._value(source)
-        if source == "ecx" and isinstance(target, Mem) and value and value[0] == "P" and value[1] != "T":
+        if source == "ecx" and isinstance(target, Mem) and value and value[:2] != ("P", "T"):
             state.is_followed = is_followed  # `(one = new One)->Run()`: to be stored only it was in `eax`
         if source == "esp" and target != "ebp" and (
             state.sp in state.pushes or any(state.sp == one[0] for one in state.open + state.spent)
@@ -169,7 +184,8 @@ class Flow(Calls):
     _do_inc, _do_dec = _do_add, _do_sub
 
     def _constant(self, insn: Insn) -> None:
-        """`xor r, r`, `and r, 0` and `or r, -1` set a register without using what it held."""
+        """`xor r, r`, `and r, 0` and `or r, -1` set a register without using what it held. `or r, r` only
+        asks whether it is 0."""
         target, source = insn.ops
         fixed = {"xor": target == source, "and": source == 0, "or": source == 0xFFFFFFFF}
         if isinstance(target, str) and fixed[insn.name]:
@@ -177,6 +193,10 @@ class Flow(Calls):
         elif insn.name == "and" and target == "eax" and source == 0xFF and self.state.eax[0] == "call":
             self._read("al")
             self._write("eax")
+        elif target == source and isinstance(target, str):
+            self._do_test(insn)
+            if target == "eax":
+                self.state.eax = ("w", 4)  # it can be the result
         else:
             self._other(insn)
 
@@ -184,12 +204,15 @@ class Flow(Calls):
 
     def _do_test(self, insn: Insn) -> None:
         """Whether there is an object in `ecx` is asked before it is used, and is no use of it."""
-        is_followed = self.state.is_followed
-        self._other(insn)
+        state, is_followed = self.state, self.state.is_followed
+        if insn.name in ("test", "cmp"):
+            self._other(insn)
+        else:
+            self._read(insn.ops[0])
         if insn.ops in (("ecx", "ecx"), ("ecx", 0)) or insn.name == "cmp" and "ecx" in insn.ops and any(
-            isinstance(one, str) and self.state.regs.get(one) == ("K", 0) for one in insn.ops
+            isinstance(one, str) and state.regs.get(one) == ("K", 0) for one in insn.ops
         ):
-            self.state.is_followed = is_followed
+            state.is_followed, state.is_checked = is_followed, not is_followed
 
     _do_cmp = _do_test
 

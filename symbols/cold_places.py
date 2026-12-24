@@ -72,7 +72,7 @@ class Places:
             return
         state.regs[whole] = value if width == 4 else None
         if whole == "ecx":
-            state.is_followed = False
+            state.is_followed = state.is_checked = False
         if whole in ("ecx", "edx"):
             (state.fresh.add if on_purpose else state.fresh.discard)(whole)
         elif whole == "eax" and not (width < 4 and state.eax == ("w", 4)):
@@ -138,7 +138,7 @@ class Places:
         if not at:
             return _read_from(pointer, place.disp)
         if at[0] == "S":
-            return ("A", at[1]) if at[1] >= 4 else None
+            return ("A", at[1]) if at[1] >= 4 else ("W", at, 0)  # maybe the vtable of an object there
         if at[0] == "K":
             return ("F", at, 0) if self.is_data(at[1]) else None
         return ("F", at[1], at[2]) if at[0] == "P" else None
@@ -156,12 +156,15 @@ class Places:
                 self._note_local(place_of_4)
             if value and value[0] == "K" and self.is_table(value[1]):
                 self.out.locals.add((at[1], value[1]))
+                self.out.frame_tables.add((at[1], value[1]))
             is_float = value is None and kind == "f4"
             self.state.stack[at[1]] = ("X",) if is_float else value if place.size == 4 else None
             if place.size == 8:
                 self.state.stack[at[1] + 4] = None
             self._written(range(at[1], at[1] + max(place.size, 4), 4))
             return
+        if at and place.index is None:
+            self._keep_same(("F", *at[1:]) if at[0] == "P" else ("F", at, 0), value if place.size == 4 else None)
         if place.size == 4 and value and value[0] == "K":
             number = value[1]
             if self.is_table(number):
@@ -185,17 +188,31 @@ class Places:
             self.out.is_dump = True
         self._touch(at, kind)
 
+    def _keep_same(self, place: tuple, value: tuple | None) -> None:
+        """`(it = new It)->Run(Count())` has the object in `eax` first, and reads `it` again for the call."""
+        if value and value[0] in "PFAWC":
+            self.state.same[place] = self._first(value)
+        else:
+            self.state.same.pop(place, None)
+
+    def _first(self, value: tuple | None) -> tuple | None:
+        """What a value was before it was stored to where it was read from now."""
+        return self.state.same.get(plain(value), plain(value))
+
     def _held(self) -> str | tuple:
         """What `ecx` has at a call: see `CallSite`. An object that `ecx` was used for before can be there for
         that alone, as in `if (one != other) f()`."""
-        value = self.state.regs.get("ecx")
-        if value and not self.state.is_followed and (value[0] == "P" and value[1] not in ("T", "D") or (
-            value[0] == "F" and value[1:] in self.out.pointers
-        )):
+        state = self.state
+        value = state.regs.get("ecx")
+        if value == LEFT:
+            return "left"
+        if state.is_followed or value and value[:2] in (("P", "T"), ("P", "D")):
+            return ""
+        if value and value[0] == "P":
             return "object"
-        if value and not self.state.is_followed and value[0] == "F" and value[1][0] == "K":
-            return value[1:]
-        return "left" if value == LEFT else ""
+        if not state.is_checked and "ecx" not in state.fresh:
+            return ""
+        return value if value and value[0] in "FAWC" else "checked" if state.is_checked else ""
 
     def _note_local(self, at: int) -> None:
         """The code reads or writes a place itself. Visual C++ never keeps `this` with the `push ecx` alone,
@@ -227,13 +244,18 @@ class Places:
             slot = state.regs.get(operand.base), operand.disp
         elif isinstance(operand, str) and (value := state.regs.get(operand)) and value[0] == "W":
             slot = value[1:]
-        one = object_of(slot[0]) if slot else None
+        if not slot or not slot[0]:
+            return
+        top = state.stack.get(state.sp) if state.pushes and state.pushes[-1] == state.sp else None
+        given, pushed = self._first(state.regs.get("ecx")), self._first(top)
+        if slot[0][0] == "K":  # the table that was just stored to an object in the frame
+            in_frame = [it for it in (given, pushed) if it and it[0] == "S"]
+            one = next((it for it in in_frame if state.stack.get(it[1]) == slot[0]), None)
+        else:
+            one = self._first(object_of(slot[0]))
         if one is None:
             return
-        in_register = state.regs.get("ecx") == one
-        on_stack = bool(state.pushes) and state.pushes[-1] == state.sp and (
-            plain(state.stack.get(state.sp)) == one
-        )
+        in_register, on_stack = given == one, pushed == one
         if in_register != on_stack:
             self.out.virtual_calls.add((one, slot[1], "ecx" if in_register else "stack"))
 

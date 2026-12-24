@@ -64,50 +64,11 @@ def live_registers(summaries: Mapping[int, Summary]) -> dict[str, set[int]]:
     return found
 
 
-def _given(calls: Collection[CallSite]) -> set[str]:
+def given_registers(calls: Collection[CallSite]) -> set[str]:
     """The registers that most callers write for a function. One that is `idle` tells nothing."""
     written = Counter(register for site in calls for register in site.fresh)
     telling = sum(not site.idle for site in calls)
     return {name for name, n in written.items() if n > _MIN_SITES_SHARE * telling}
-
-
-def unsure_entries(summaries: Mapping[int, Summary]) -> set[int]:
-    return {va for va, one in summaries.items() if one.may_read and "ecx" not in one.reads}
-
-
-def settle_entries(
-    summaries: Mapping[int, Summary], called: Collection[int] = (), pops: Mapping[int, int | None] = {},
-) -> None:  # fmt: skip
-    """A `push ecx` can pass an object on or make room for one, by the same code. The callers tell: they
-    write `ecx` for a method, or all of them are methods and leave their own object there. An object that
-    they have there tells it too, unless there is a call for which `ecx` has only what another callee left.
-    `called` are virtual functions that get an object in `ecx`. A method takes its arguments off the stack,
-    so what has some and leaves them there, as `pops` tells, is none."""
-    sites: dict[int, list[CallSite]] = defaultdict(list)
-    callers: dict[int, set[int]] = defaultdict(set)
-    unsure = {va for va in unsure_entries(summaries) if not summaries[va].argument_bytes or pops.get(va) != 0}
-    if not unsure:
-        return
-    for va, summary in summaries.items():
-        for site in (*summary.calls, *summary.jumps):
-            if site.target in summaries:
-                sites[site.target].append(site)
-                callers[site.target].add(va)
-    getting = {va for va, calls in sites.items() if "ecx" in _given(calls)}.union(called)
-    known = {root for one in summaries.values() for root in (*one.pointers, *((*h[:2],) for h in one.holds))}
-    for va in unsure:
-        held = {"object" if site.held in known else site.held for site in sites[va]}
-        if "object" in held and "left" not in held:
-            getting.add(va)
-    quiet = {va: callers[va] - {va} for va, calls in sites.items() if all(site.idle for site in calls)}
-    while True:
-        for va in unsure & getting:
-            summaries[va].reads.add("ecx")
-        getting |= live_registers(summaries)["ecx"]
-        more = {va for va, those in quiet.items() if va not in getting and those and those <= getting}
-        if not more:
-            return
-        getting |= more  # who only passes its object on is no less a method
 
 
 def _dereferenced(summaries: Mapping[int, Summary]) -> set[int]:
@@ -220,7 +181,7 @@ def recover_signatures(
     results, found = _Results(summaries), {}
     for va, code in functions.items():
         taken, calls = pops[va] or 0, sites.get(va, [])
-        given = _given(calls)
+        given = given_registers(calls)
         if va in on_stack:
             convention = STDCALL
         elif va in slots:

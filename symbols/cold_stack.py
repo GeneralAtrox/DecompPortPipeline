@@ -44,20 +44,32 @@ def takes_none(summaries: Mapping[int, Summary], pops: Mapping[int, int | None])
     }) - has_some  # fmt: skip
 
 
+def leaves_all(summaries: Mapping[int, Summary], pops: Mapping[int, int | None]) -> set[int]:
+    """Imports and other pointers, by their slots, and what jumps to one, behind which most callers clean up
+    just what they pushed: such a callee leaves its arguments there. One caller alone tells little, as that
+    can be for an earlier call too."""
+    sites: dict[int, list[bool]] = defaultdict(list)
+    for summary in summaries.values():
+        for site in summary.calls:
+            if site.target and pops.get(site.target) is None and (site.pushed or site.cleaned):
+                sites[site.target].append(site.cleaned == 4 * site.pushed)
+    return {target for target, answers in sites.items() if 2 * sum(answers) >= len(answers)}
+
+
 class Stack(Ahead):
     """The part of `Flow` that knows the arguments of a call."""
 
     takes_none: frozenset[int] | set[int] = frozenset()  # from an earlier run
     _guessed: set[int]  # calls before one that took off what lay on top for them, as far as that is known
 
-    def _gather_arguments(self, target: int, cleaned: int | None, after: Sequence[Insn]) -> None:
+    def _gather_arguments(self, target: int, cleaned: int | None, after: Sequence[Insn], callee: object) -> None:
         """Take back what was left open before a callee, if it lies where this one has its arguments.
         It was on top of the stack for the earlier callee too, so that one took nothing."""
         state = self.state
-        self._gather_rest(target, cleaned, after)
+        self._gather_rest(cleaned, after, callee)
         if state.sp is None or not state.open:
             return
-        end = state.sp + max(self.argument_bytes.get(target, 0), self.pops.get(target) or 0)
+        end = state.sp + max(self.argument_bytes.get(target, 0), self._taken_by(callee) or 0)
         self._give_back([one for one in self._reachable() if one[0] < end])
 
     def _left_over(self) -> list[tuple[int, int, int]]:
@@ -72,15 +84,15 @@ class Stack(Ahead):
             at += 4
         return found
 
-    def _gather_rest(self, target: int, cleaned: int | None, after: Sequence[Insn]) -> None:
+    def _gather_rest(self, cleaned: int | None, after: Sequence[Insn], callee: object) -> None:
         """What is left over is for this call: `f(b, g(a), c)`. How much of it, its callee tells or the
         clean-up. If that comes later it is all, as an inner call has its own one before the outer call."""
-        state, left, size = self.state, self._left_over(), self.pops.get(target) or cleaned
+        state, left, taken = self.state, self._left_over(), self._taken_by(callee)
+        size = taken or cleaned
         if not left or not size and not state.pushes:
             return
         if not size:
-            is_known = self.pops.get(target) == 0
-            size = 4 * (len(state.pushes) + len(left)) if is_known else self._pops_unknown(after)
+            size = 4 * (len(state.pushes) + len(left)) if taken == 0 else self._pops_unknown(after, callee)
         self._give_back([one for one in left if one[0] < state.sp + size])
 
     def _reachable(self) -> list[tuple[int, int, int]]:
@@ -117,7 +129,7 @@ class Stack(Ahead):
         else:
             state.open = state.open + left
 
-    def _cleaned_behind(self, after: Sequence[Insn], function: int) -> int | None:
+    def _cleaned_behind(self, after: Sequence[Insn], callee: object) -> int | None:
         """Bytes that the caller takes off right behind a call, None if it does so later. A result can go
         where the last argument was: `pop ecx; fstp [esp]` is the end of 8 bytes, not of 4."""
         state, cleaned, is_apart = self.state, None, False
@@ -139,7 +151,7 @@ class Stack(Ahead):
             break
         if is_apart and (cleaned or 0) > 4 * len(state.pushes):
             return None  # it is for several calls, and says nothing of the last one
-        if not cleaned or state.sp is None or self.pops.get(function):
+        if not cleaned or state.sp is None or self._taken_by(callee):
             return cleaned
         end, uses, there = cleaned, self._uses(after), {at - state.sp for at in state.pushes}
         for how, places in uses:
@@ -245,43 +257,9 @@ class Stack(Ahead):
         at = state.sp + place.disp
         return at in state.pushes or any(at == one[0] for one in state.open + state.spent)
 
-    def _pops_unknown(self, later: Sequence[Insn], pointer: object = None) -> int:
-        """Bytes that a callee takes off which is not known, a pointer or an import. It is taken to have
-        what was pushed, unless the rest of the block tells: where the function ends, `esp` is back at
-        the return address, and a clean-up in between shows what was still there. What is called through
-        the same `pointer` takes the same."""
-        state, made = self.state, self._new_object(0)
-        if made is not None:
-            return made.start - state.sp  # what a constructor gets lies below its object
-        likely = 4 * (len(state.pushes) + len({*self._reachable(), *self._left_over()}))
-        if state.sp is None:
-            return likely
-        there = 4 * (len(state.pushes) + len(state.open) + len(state.spent))
-        more, guess = 0, likely  # bytes on top of that, as if this callee and others took nothing
-        is_seen, others, kept, before = False, [], self._kept(), ""
-        for insn in later:
-            name, target = insn.name, insn.ops[0] if insn.ops else None
-            if name == "ret" or name == "pop" and target in kept and before != "push":
-                level = kept[target] if name == "pop" else 0
-                break
-            before = name
-            step = self._step(insn)
-            if name == "call" and target not in self.helpers and step is None:
-                others.append(target)
-                continue
-            if step is None:
-                return guess
-            more -= step
-            if more < 0 and not is_seen and step and (name == "call" or target in ("esp", "ecx")):
-                is_seen, guess = True, there + more if 0 < there + more <= likely else 0
-        else:
-            level = self._level_behind()
-            if level is None or any(one != pointer for one in others):
-                return guess
-        size, count = max(more - state.sp + level, 0), len(others) + 1
-        if isinstance(pointer, Mem) and others.count(pointer) == len(others) and size % (4 * count) == 0:
-            size //= count
-        return min(size, likely)
+    def _pops_unknown(self, later: Sequence[Insn], callee: object = None) -> int:
+        """Bytes that a callee takes off which is not known: see `cold_guess`."""
+        raise NotImplementedError
 
 
 def drop_below(state: State, sp: int) -> None:

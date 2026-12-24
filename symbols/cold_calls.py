@@ -6,18 +6,14 @@ from __future__ import annotations
 
 from symbols.cold_code import Insn, Mem
 from symbols.cold_facts import LEFT, CallSite, plain
-from symbols.cold_stack import Stack, drop_below
+from symbols.cold_guess import Guess
+from symbols.cold_stack import drop_below
 
 _MAX_ALLOCATION = 0x100000
 MAX_ARGUMENTS = 0x400  # bytes that are looked through for one call
 
 
-def _static(operand: object) -> Mem | None:
-    """A pointer that lies at a fixed place, as an import does."""
-    return operand if isinstance(operand, Mem) and operand.base is None and operand.index is None else None
-
-
-class Calls(Stack):
+class Calls(Guess):
     """The part of `Flow` that follows calls and returns."""
 
     _fp_base: int  # depth of the x87 stack that the function starts with
@@ -34,26 +30,31 @@ class Calls(Stack):
             out.pointers.add(value[1:])
         if target in self.helpers:
             return self._frame_helper(self.helpers[target])
-        function = target if isinstance(operand, int) else 0
-        made, cleaned = self._new_object(function), self._cleaned_behind(after, function)
-        self._gather_arguments(function, cleaned, after)
-        # What lies there before a callee without arguments is for a call around this one: `f(g(), a)`.
-        pushed, pops = 0 if function in self.takes_none else len(state.pushes), self.pops.get(function)
-        if cleaned and not pops:  # nor is the rest, behind the clean-up for this one
+        function = self._function(operand)
+        target = function or target
+        made, cleaned = self._new_object(function), self._cleaned_behind(after, operand)
+        self._gather_arguments(function, cleaned, after, operand)
+        pops, is_guess = self._taken_by(operand), False
+        if pops is None:
+            pops, is_guess = 0 if cleaned is not None else self._pops_unknown(after, operand), True
+        is_free = function in self.takes_none or not pops and cleaned is None and made is None and (
+            (is_guess or not isinstance(operand, int) and self.argument_bytes.get(function) == 0)
+            and self._is_result_passed(after)
+        )
+        pushed = 0 if is_free else len(state.pushes)
+        if cleaned and not pops:  # what is behind the clean-up for this one is for a call around it
             pushed = min(pushed, cleaned // 4)
         if made is not None:
             pushed = (made.start - state.sp) // 4
         out.calls.append(self._site(insn.va, target, pushed, cleaned))
         self._pass_on(target)
-        if pops is None:
-            pops = 0 if cleaned is not None else self._pops_unknown(after, _static(operand))
-            if state.sp is not None:
-                self._guessed.update(call for at, _, call in state.open if at < state.sp + pops)
+        if is_guess and state.sp is not None:
+            self._guessed.update(call for at, _, call in state.open if at < state.sp + pops)
         top = state.stack.get(state.sp) if pushed else None
         if top is None and not pushed and "ecx" in state.fresh:
             top = state.regs.get("ecx")
         if state.sp is not None:
-            size = pops or (0 if function in self.takes_none else self._size_on_stack(target, cleaned))
+            size = pops or (0 if is_free else self._size_on_stack(target, cleaned))
             for at in range(state.sp, state.sp + min(max(size, cleaned or 0), MAX_ARGUMENTS), 4):
                 value = state.stack.get(at)
                 self._note_entry(value)
@@ -68,7 +69,8 @@ class Calls(Stack):
                 self._settle_arguments(function, made.start)
             self._made(made, after)
         elif not pops and cleaned is None:  # one `add esp` comes later, for several calls
-            self._settle_arguments(function)
+            if not is_free:
+                self._settle_arguments(function)
         elif not pops and 0 < cleaned < 4 * len(state.pushes):  # the rest is for a call around this one
             self._give_back(self._reachable())
         given = state.regs.get("ecx")
@@ -87,6 +89,17 @@ class Calls(Stack):
         state = self.state
         idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
         return CallSite(va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0, self._held())
+
+    @staticmethod
+    def _is_result_passed(after: list[Insn]) -> bool:
+        """Whether what a callee returns is an argument of the next one: `f(g(), a)`. If that callee takes
+        nothing off, through a pointer that nobody cleans up behind, what lies there is for `f` as well."""
+        for insn in after:
+            if insn.name == "push" and insn.ops[0] == "eax":
+                return True
+            if insn.name in ("call", "ret") or insn.name[0] == "j" or insn.ops[:1] == ("eax",):
+                return False
+        return False
 
     def _size_on_stack(self, target: int, cleaned: int | None) -> int:
         """Bytes of arguments for a callee that leaves them there. One `add esp` behind the last of
@@ -122,7 +135,7 @@ class Calls(Stack):
                 self.out.forwards["ecx"].add(target)
         elif value and value[0] == "K" and self.is_data(value[1]):
             self.out.events.setdefault(("call", value, 0, target))
-        elif value and value[0] == "F" and "ecx" in self.state.fresh:
+        elif value and value[0] == "F" and ("ecx" in self.state.fresh or self.state.is_checked):
             if target:
                 self.out.receivers.add((*value[1:], target))
             else:

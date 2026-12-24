@@ -54,8 +54,8 @@ class CallSite:
     """How one place calls `target`. `fresh` are the registers written for this call only, `idle`
     says that `ecx` still has what the caller got in it, by chance or not. `has_x87` says that a
     value is on the x87 stack, where only functions such as `_ftol` expect one. `held` tells of an `ecx`
-    that was not written for this call: "object" that it has one, not used before, "left" that it is of no use,
-    a tuple is where a global lies from which it was read."""
+    that was not written for this call alone: "object" that it has one, not used before, "left" that it is of
+    no use. A tuple is the value that it has, "checked" one that nothing is known of but that it is not NULL."""
 
     va: int
     target: int
@@ -80,13 +80,14 @@ class Summary:
     events: dict = field(default_factory=dict)  # ("call" | "store", root, offset, value)
     allocations: dict[int, tuple[int, int]] = field(default_factory=dict)  # site: (size, callee)
     reads: set[str] = field(default_factory=set)  # registers whose value on entry is used
-    may_read: bool = False  # `ecx` too, or it was pushed for the room: `cold_sigs.settle_entries`
+    may_read: bool = False  # `ecx` too, or it was pushed for the room: `cold_held.settle_entries`
     derefs: set[str] = field(default_factory=set)  # those that are used as an address
     forwards: dict = field(default_factory=lambda: defaultdict(set))  # register: callees
     argument_bytes: int = 0
     returns: set[str] = field(default_factory=set)  # "eax", "ax", "al", "fp", "junk"
     gives_back: set = field(default_factory=set)  # values that it returns, objects or what points to one
     locals: set = field(default_factory=set)  # (offset, constructor or vtable) of objects in the frame
+    frame_tables: set = field(default_factory=set)  # the same for vtables alone, which code stores there itself
     keeps: set = field(default_factory=set)  # (global, callee): puts what that one returned there
     returns_of: set[int] = field(default_factory=set)  # callees whose result it returns
     calls: list[CallSite] = field(default_factory=list)
@@ -117,7 +118,7 @@ class Seen:
 
 class State:
     __slots__ = ("regs", "sp", "stack", "fresh", "eax", "fp", "fp_call", "pushes", "open", "spent",
-                 "is_followed")  # fmt: skip
+                 "is_followed", "is_checked", "same")  # fmt: skip
 
     def __init__(self) -> None:
         self.regs = {"ecx": ("P", "T", 0), "edx": ("P", "D", 0)}
@@ -126,6 +127,8 @@ class State:
         self.stack: dict[int, tuple | None] = {}
         self.fresh: set[str] = set()
         self.is_followed = False  # `ecx` was used since it got its value, for more than a check for NULL
+        self.is_checked = False  # for that, since then
+        self.same: dict[tuple, tuple] = {}  # what was stored to a global or field, by what a load of it gives
         self.eax: tuple = ("none",)
         self.fp, self.fp_call = 0, None
         self.pushes: list[int] = []  # where arguments of a coming call lie
@@ -139,8 +142,9 @@ class State:
         other.regs, other.stack = dict(self.regs), dict(self.stack)
         other.fresh, other.pushes = set(self.fresh), list(self.pushes)
         other.open, other.spent = list(self.open), list(self.spent)
+        other.same = dict(self.same)
         other.sp, other.eax, other.fp, other.fp_call = self.sp, self.eax, self.fp, self.fp_call
-        other.is_followed = self.is_followed
+        other.is_followed, other.is_checked = self.is_followed, self.is_checked
         return other
 
     def key(self) -> frozenset:

@@ -44,10 +44,17 @@ class Receivers:
         for summary in summaries.values():
             for cell, callee in summary.keeps:
                 self._returned[cell].add(callee)
+        self._callees = {site: callee for one in summaries.values() for site, (_, callee) in one.allocations.items()}
+        for summary in summaries.values():  # `it = Make(4)` looks as `new` does
+            for root, _, site in summary.holds:
+                if isinstance(root, tuple) and root[0] == "K" and site not in made and site in self._callees:
+                    self._returned[root].add(self._callees[site])
         self._arguments: dict[tuple[int, int], set[Object]] = defaultdict(set)
+        self._addresses = {(target, at) for summary in summaries.values()
+                           for target, at, value in summary.passed if value and value[0] in "PS"}  # fmt: skip
         self._follow_arguments()
 
-    def _classes(self, va: int, value: tuple | None, depth: int = 0) -> set[Object]:
+    def classes(self, va: int, value: tuple | None, depth: int = 0) -> set[Object]:
         """What a value points to in the function at `va`, as far as that is an object."""
         if value is None or depth > _MAX_CALLEES:
             return set()
@@ -58,6 +65,9 @@ class Receivers:
                 return {(name, shift + offset) for name, shift in self._owners.get(va, ())}
             if isinstance(root, tuple) and root[0] == "N" and root[1] in self._made:
                 return {(self._made[root[1]], offset)}
+            if isinstance(root, tuple) and root[0] == "N":  # no `new` but a function that has one in it
+                results = self.classes(va, ("C", self._callees.get(root[1])), depth)
+                return {(name, at + offset) for name, at in results}
         elif kind == "K":
             return {(name, 0) for name in self._cells.get(value, ())}
         elif kind == "S":
@@ -69,13 +79,13 @@ class Receivers:
             if isinstance(root, tuple) and root[0] == "K":
                 start = ("K", self._word(root[1]))  # what a global points to before anything runs
                 known = {(name, 0) for name in self._cells.get(("*", root)) or self._cells.get(start, ())}
-                return known.union(*(self._classes(va, ("C", one), depth) for one in self._returned.get(root, ())))
-            return self._kept_in(self._classes(va, ("P", root, 0), depth), offset)
+                return known.union(*(self.classes(va, ("C", one), depth) for one in self._returned.get(root, ())))
+            return self._kept_in(self.classes(va, ("P", root, 0), depth), offset)
         elif kind == "W":
-            return self._kept_in(self._classes(va, rest[0], depth), rest[1])
+            return self._kept_in(self.classes(va, rest[0], depth), rest[1])
         elif kind == "C" and rest[0] in self._summaries:  # `Make()->Run()`
             results = self._summaries[rest[0]].gives_back
-            return set().union(*(self._classes(rest[0], one, depth + 1) for one in results))
+            return set().union(*(self.classes(rest[0], one, depth + 1) for one in results))
         return set()
 
     def _kept_in(self, objects: set[Object], offset: int) -> set[Object]:
@@ -88,11 +98,31 @@ class Receivers:
             grown = False
             for va, target, at, value in passed:
                 known = self._arguments[target, at]
-                new = self._classes(va, value) - known
+                new = self.classes(va, value) - known
                 known |= new
                 grown |= bool(new)
             if not grown:
                 break
+
+    def points(self, va: int, value: tuple) -> bool:
+        """Whether a value is an object, or read from a field that has the address of one elsewhere."""
+        if self.classes(va, value):
+            return True
+        kind, *rest = value
+        if kind not in "FW" or kind == "F" and isinstance(rest[0], tuple) and rest[0][0] == "K":
+            return False
+        owners = self.classes(va, ("P", rest[0], 0) if kind == "F" else rest[0])
+        return any(self._is_pointer(name, at + rest[1]) for name, at in owners if name in self._drafts)
+
+    def _is_pointer(self, name: str, offset: int) -> bool:
+        """Whether a field is used as one by any method, or `Owner(Child* c) { child = c; }` puts an object
+        there."""
+        draft = self._drafts[name]
+        return offset in draft.pointers or any(
+            root == "T" and at + shift == offset and (va, argument) in self._addresses
+            for va, shift in draft.gathered if va in self._summaries
+            for root, at, argument in self._summaries[va].stored_arguments
+        )
 
     # --- slots --------------------------------------------------------------------------------
 
@@ -104,7 +134,7 @@ class Receivers:
         for va, summary in self._summaries.items():
             for value, offset, how in summary.virtual_calls:
                 if offset % 4 == 0:
-                    found[how] |= {(*one, offset // 4) for one in self._classes(va, value)}
+                    found[how] |= {(*one, offset // 4) for one in self.classes(va, value)}
         family: dict[Slot, list[Slot]] = defaultdict(list)
         for one, other in self._overrides(slots):
             family[one].append(other)
