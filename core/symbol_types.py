@@ -36,21 +36,31 @@ class Signature(NamedTuple):
     """`names` are those of the scopes and the function, each with the arguments of its template or
     None. `parameters` is None where they can't be told, and `result` is that of a conversion. Only
     a function in a text has `owners`, see `Types.owners`, and may be declared by a type alone. `is_instance`
-    is of the function itself, not of its class, and None if that is not said, as MSVC 6.5 never does."""
+    is of the function itself, not of its class, and None if that is not said, as MSVC 6.5 never does. `cv`
+    are the qualifiers behind the parameters, those of what `this` is a pointer to."""
 
     names: tuple[tuple[str, tuple | None], ...] = ()
     parameters: tuple[Type, ...] | None = None
-    is_const: bool = False
+    cv: frozenset[str] = frozenset()
     is_instance: bool | None = False
     result: Type = None
     owners: frozenset[tuple[tuple[str | None, tuple | None, bool], ...]] = frozenset()
     is_typed: bool = False
 
 
+def _unqualified(one: Type) -> Type:
+    return one[2] if one[0] == "Q" else one
+
+
+def is_free_of_cv(one: Type) -> bool:
+    """Whether a type is a reference or a function, which has no qualifiers in C++98, whatever is written."""
+    return one is not None and _unqualified(one)[0] in ("F", "R")
+
+
 def qualified(words: tuple[str, ...], inner: Type, is_told: bool = False) -> Type:
-    """The type with more qualifiers. Those of an array and of what it holds are the same. A reference has none
-    (C++98 8.3.2/1), but where a symbol `is_told` to say so: CodeWarrior keeps that of a `const T` for it."""
-    if inner is None or not words or inner[0] == "R" and not is_told:
+    """The type with more qualifiers. Those of an array and of what it holds are the same. A reference takes none
+    (C++98 8.3.2/1), but where it `is_told` to: CodeWarrior keeps that of a `const T` for it."""
+    if inner is None or not words or _unqualified(inner)[0] == "R" and not is_told:
         return inner
     if inner[0] == "Q":
         words, inner = (*words, *inner[1].split()), inner[2]
@@ -64,14 +74,15 @@ def array(length: int | None, inner: Type) -> Type:
 
 
 def as_parameter(one: Type) -> Type:
-    """What a function takes where it is written so: no qualifiers of its own, and no array."""
-    if one is not None and one[0] == "Q" and one[2] is not None:
+    """What a function takes where it is written so: no qualifiers of its own, no array and no function. A
+    pointer to a `const Fn` is what CodeWarrior makes of one."""
+    if one is not None and one[0] == "Q":
         if one[2][0] == "A":
-            return "P", qualified(tuple(one[1].split()), one[2][2])
-        one = one[2]
+            return "P", qualified(tuple(one[1].split()), one[2][2], True)
+        one = one if one[2][0] == "F" else one[2]
     if one is not None and one[0] == "A":
         return "P", one[2]
-    return ("P", one) if one is not None and one[0] == "F" else one
+    return ("P", one) if one is not None and _unqualified(one)[0] == "F" else one
 
 
 # --- MSVC -------------------------------------------------------------------------------------
@@ -189,13 +200,13 @@ class _Typed(_Reader):
         kind = self._next()
         if not "A" <= kind <= "Y" or kind < "Y" and (ord(kind) - ord("A")) % 8 > 5:
             raise _Unreadable(self.text)
-        is_const = False
+        cv: tuple[str, ...] = ()
         if kind < "Y" and (ord(kind) - ord("A")) % 8 not in (2, 3):  # neither free nor `static`
             while self.text[self.at : self.at + 1] in ("E", "F", "I"):
                 self.at += 1
-            is_const = self._next() in "BD"
+            cv = self._qualifiers()
         result, parameters = self._function()
-        return Signature(names, parameters, is_const, names[-1][1] is not None or None, result)
+        return Signature(names, parameters, frozenset(cv), names[-1][1] is not None or None, result)
 
 
 def _names(path: tuple[str | None, ...]) -> tuple[tuple[str, tuple | None], ...]:
@@ -291,13 +302,14 @@ def _mwcc_signature(symbol: str) -> Signature | None:
     own = _with_arguments(symbol[:at])
     reader = _Short(symbol[at + 2 :])
     names = (*(reader.names() if scopes else ()), own)
-    head = reader._matches("(C?)V?F")
+    head = reader._matches("(C?)(V?)F")
     if not head:
         return None
     result, is_instance = None, own[1] is not None
     if found := re.fullmatch("__op(.+)", symbol[:at]):  # `__op6Box<4>` is no instance, as `__opi<i>` is
         result, is_instance = _argument(found[1]), None
-    return Signature(names, reader.parameters(), bool(head[1]), is_instance, result)
+    cv = frozenset(word for word, sign in zip(("const", "volatile"), head.groups()) if sign)
+    return Signature(names, reader.parameters(), cv, is_instance, result)
 
 
 @lru_cache(maxsize=256)

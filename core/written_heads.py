@@ -131,9 +131,9 @@ def lists_ahead(head: str) -> list[Tokens]:
     return [*_template_lists(head, False)] or [[]] * _is_instance_head(head)
 
 
-def listed_names(tokens: Tokens) -> set[str | None]:
-    """The names of the parameters in one such list."""
-    return {_listed_name([token for token in _cut(one, "=") if token != "."]) for one in split(tokens)}
+def listed_places(tokens: Tokens) -> dict[str | None, int | None]:
+    """The names of the parameters in one such list, each with the number of its argument if that is told."""
+    return {_listed_name([token for token in _cut(one, "=") if token != "."]): at for at, one in _listed(tokens)}
 
 
 def _listed(tokens: Tokens) -> Iterator[tuple[int | None, Tokens]]:

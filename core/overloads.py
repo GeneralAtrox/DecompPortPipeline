@@ -9,7 +9,6 @@ same. If still more than one may be meant, none is: then no change of either is 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from functools import cached_property, lru_cache
 from itertools import product, zip_longest
@@ -17,10 +16,11 @@ from itertools import product, zip_longest
 from core.c_phases import code_readings
 from core.definition_scan import _DIRECTIVE, Definition, definitions
 from core.head_tokens import _behind_templates, _conversion, _read
-from core.open_types import _words, held_apart, open_arguments, open_lists, open_types, total
+from core.open_types import open_arguments, open_lists, open_types, total
 from core.symbol_scopes import Path, SymbolName, symbol_names
 from core.symbol_types import Signature, symbol_signature
 from core.unit_text import Body, blanked, bodies, marked
+from core.written_names import Names
 from core.written_types import Owner, Types
 
 Parts = tuple[tuple[bool, bytes], ...]
@@ -79,7 +79,7 @@ def _open_owners(written: tuple[Owner, ...], meant: tuple[Owner, ...]) -> int | 
 def open_signature(written: Signature, meant: Signature) -> int | None:
     """The same of two functions of one name, without what stands around them. An instance of a template is
     no other function, unless the symbol does not say whether it is one."""
-    if written.is_const != meant.is_const:
+    if written.cv != meant.cv:
         return None
     if None not in (written.is_instance, meant.is_instance) and written.is_instance != meant.is_instance:
         return None
@@ -98,13 +98,13 @@ def open_signature(written: Signature, meant: Signature) -> int | None:
 class _Text:
     """What a source and its headers declare, read once it is asked for."""
 
-    def __init__(self, parts: Parts) -> None:
-        self.parts = parts
+    def __init__(self, parts: Parts, is_msvc: bool) -> None:
+        self.parts, self.is_msvc = parts, is_msvc
 
     @cached_property
     def types(self) -> Types:
         codes = code_readings(b"\n".join(text for _, text in self.parts))
-        return Types({_DIRECTIVE.sub("", code) for code in codes})
+        return Types({_DIRECTIVE.sub("", code) for code in codes}, self.is_msvc)
 
     @cached_property
     def declarations(self) -> dict[Body, None]:
@@ -118,8 +118,8 @@ class _Text:
 
 
 @lru_cache(maxsize=8)
-def _text_of(parts: Parts) -> _Text:
-    return _Text(parts)
+def _text_of(parts: Parts, is_msvc: bool) -> _Text:
+    return _Text(parts, is_msvc)
 
 
 class Target:
@@ -129,34 +129,17 @@ class Target:
     def __init__(self, symbol: str, parts: Parts, is_public: bool = False) -> None:
         self.names, self.is_public, self.is_msvc = symbol_names(symbol), is_public, symbol.startswith("?")
         self.meant = symbol_signature(symbol)
-        self.text = _text_of(tuple((own, text.translate(_NO_MARKS)) for own, text in parts))
+        self.text = _text_of(tuple((own, text.translate(_NO_MARKS)) for own, text in parts), self.is_msvc)
 
     def among(self, found: Iterable[Body]) -> Body | None:
         """The one that is the function, or None if none is or it can't be told which."""
         named = [body for body in dict.fromkeys(found) if self._is_named(body)]
         counts = {body: self._open(body) for body in named}
         fits = [body for body in named if counts[body] is not None]
-        fits = self._nearest(fits)
         if len(fits) > 1 and self.is_public:
             fits = [body for body in fits if not self._is_replaceable(body)]
         fits = [body for body in fits if not counts[body]] or fits
         return fits[0] if len(fits) == 1 and not _is_unread(fits[0]) else None
-
-    def _nearest(self, fits: list[Body]) -> list[Body]:
-        """Those that no other goes ahead of. Beside `f(const T (&a)[4])` the same with a `T` is not meant for a
-        `const int[4]`, unless an argument in the symbol has that `const`: CodeWarrior takes either then."""
-        names = self.meant.names if self.meant else ()
-        brought = {word for _, arguments in names for one in arguments or () for word in _words(one)}
-        found: defaultdict[tuple, list[tuple[Body, list[set[str]]]]] = defaultdict(list)
-        for body in fits if len(fits) > 1 else ():
-            if not _is_unread(body) and (written := self._signature(body)):
-                bare = held_apart(written.parameters, held := [])
-                found[written._replace(parameters=bare, result=None), _is_of_template(body)].append((body, held))
-        behind = {
-            body for alike in found.values() for (body, held), (_, other) in product(alike, alike)
-            if any(not b - a <= brought for a, b in zip(held, other)) and all(map(set.issubset, held, other))
-        }  # fmt: skip
-        return [body for body in fits if body not in behind]
 
     def _is_replaceable(self, body: Body) -> bool:
         """Whether the function is none that every file can call, and of which there is one copy. Of what a
@@ -178,7 +161,7 @@ class Target:
     def _open(self, body: Body) -> int | None:
         if _is_unread(body):
             return 1
-        written = self._signature(body)
+        written = self._signature(body, self.meant.names if self.meant else ())
         if written is None:  # that of another name, if the symbol's can be read
             return None if any(self._last_names()) else 1
         if self.meant:
@@ -206,12 +189,14 @@ class Target:
         fits = [one for one in counts if one is not None]
         return min(fits) + int(len(written.owners) > 1) if fits else None
 
-    def _signature(self, body: Body) -> Signature | None:
+    def _signature(self, body: Body, meant: Names = ()) -> Signature | None:
+        """What the text says of the function, or what it does if that is the one with the names of a symbol."""
         head = _head(body)
         tokens, is_instance = _read(head)[0], any(True for _ in _behind_templates(head))
         for name in self._last_names():
             if written := self.text.types.signature(
-                blanked(body.scopes), tokens, name, is_instance, _conversion(head), head, "{" in body.text
+                blanked(body.scopes), tokens, name, is_instance, _conversion(head), head, "{" in body.text,
+                meant,
             ):
                 return written
         return None

@@ -5,7 +5,7 @@ into its callers, and that it is `inline` may only be said by a declaration of i
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
 texts alone, with symbols that these compilers gave, and a long text may take no more steps to read
 than its length asks for. The cases are in `overload_cases`, `overload_hidden`, `overload_heads`,
-`overload_picks`, `overload_templates` and `overload_special`.
+`overload_picks`, `overload_templates`, `overload_special` and `overload_bound`.
 """
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from pathlib import Path
 
 from core.definition_scan import definitions
 from core.head_tokens import _conversion, _head_once, _is_unclear, _read, _read_once, _template_lists
+from core.overload_bound import ASKED_FOR, BOUND, OF_BOUND
 from core.overload_cases import KNOWN, UNITS
 from core.overload_heads import (
     _LISTS, ADDED, ADDED_TWICE, CONVERSIONS, HEADED, HEADS, LISTED, LONG, LOOKED_UP, UNCLEAR,
@@ -39,7 +40,7 @@ def _unit_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, 
     faults: Checks = {}
     controls: Checks = {}
     for (what, unit), (index, compiler), has_object in product(
-        (UNITS | HIDDEN | HEADED | TEMPLATED | SPECIAL).items(), enumerate(compilers), (True, False)
+        (UNITS | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND).items(), enumerate(compilers), (True, False)
     ):
         if not unit.symbols[index]:
             continue
@@ -55,9 +56,10 @@ def _unit_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, 
 
         told = f"{compiler}: {what}{'' if has_object else ', from the texts'}"
         faults[f"an overload changed: {told}"] = why(unit.text(), unit.text(" + 7")) is None
-        controls[f"the target changed beside an overload: {told}"] = (
-            why(unit.text(), unit.text("", unit.filled)) is None
-        )
+        if unit.filled:
+            controls[f"the target changed beside an overload: {told}"] = (
+                why(unit.text(), unit.text("", unit.filled)) is None
+            )
     return faults, controls
 
 
@@ -102,6 +104,12 @@ def _search_steps(start: str, text: str, head: str, count: int) -> int:
     types = Types([" ".join([start, *(text.replace("#", str(at)) for at in range(count))])])
     tokens, is_instance = _read(head)[0], head.startswith("template")
     return _counted(lambda: types.signature("", tokens, "f", is_instance, None, head))
+
+
+def _asked_steps(start: str, text: str, asked: str, count: int) -> int:
+    """The same of a head that asks for as many instances."""
+    head = "int f({})".format(", ".join(asked.replace("#", str(at)) for at in range(count)))
+    return _search_steps(start, text, head, count)
 
 
 def _steps(code: str) -> int:
@@ -169,14 +177,16 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     for head, wanted in UNCLEAR.items():
         (faults if wanted else controls)[f"`{head}` is read as that of a function"] = not _is_unclear(head, True)
     faults |= {f"a long `{long[0]}{long[1]}` is read slowly": _is_long_slow(*long) for long in LONG}
-    faults |= {f"a header that says `{text}` many times is read slowly": _is_slow(text) for text in (*REPEATED, *OF_MANY)}
+    faults |= {
+        f"a header that says `{text}` many times is read slowly": _is_slow(text) for text in (*REPEATED, *OF_MANY)
+    }  # fmt: skip
     faults |= {
         f"something is told of the list in `{head}`": "('Outer', (None,))" not in _said(_LISTS, head)
         for head in LISTED
     }  # fmt: skip
     controls |= {
         f"which functions the symbols mean in `{own}`": wanted == {one: _picked(own, one) for one in wanted}
-        for own, wanted in (*OF_TEMPLATES, *OF_SPECIAL)
+        for own, wanted in (*OF_TEMPLATES, *OF_SPECIAL, *OF_BOUND)
     }  # fmt: skip
     controls |= {
         f"what `{head}` hides, and `{other}` does not": hidden not in _said(AROUND, head)
@@ -185,6 +195,10 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     faults |= {
         f"what `{one[-1]}` means is told slowly beside many of `{one[1]}`":
         _search_steps(*one, 320) > 10 * _search_steps(*one, 40) for one in LOOKED_FOR
+    }  # fmt: skip
+    faults |= {
+        f"what many of `{one[-1]}` mean is told slowly beside many of `{one[1]}`":
+        _asked_steps(*one, 320) > 8 * _asked_steps(*one, 40) for one in ASKED_FOR
     }  # fmt: skip
     faults["what a function takes is read slowly"] = _signature_steps(320) > 10 * _signature_steps(40)
     for head, wanted in NAMELESS.items():

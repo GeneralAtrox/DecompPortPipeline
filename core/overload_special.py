@@ -297,7 +297,7 @@ OF_SPECIAL: tuple[tuple[str, dict[str, int]], ...] = (
     }),
     # What is surely another function is none of these.
     ("template<class T> struct Box { int f(T (&a)[4]); }; template<class T> int Box<T>::f(T (&a)[4]) {1;}", {
-        "?f@?$Box@H@@QAEHAAY04H@Z": 0, "f__7Box<Ci>FRA5_Ci": 0, "f__6Box<i>FRA4_A2_i": 1, "f__6Box<i>FRi": 0,
+        "?f@?$Box@H@@QAEHAAY04H@Z": 0, "f__7Box<Ci>FRA5_Ci": 0, "f__6Box<i>FRA4_A2_i": 0, "f__6Box<i>FRi": 0,
     }),
     ("template<class T> struct Box { int f(const T (&a)[4]); }; template<class T> int Box<T>::f(const T (&a)[4])"
      " {1;}", {"?f@?$Box@H@@QAEHAAY03H@Z": 0, "f__7Box<Vi>FRA4_Vi": 0, "f__7Box<Vi>FRA4_CVi": 1}),

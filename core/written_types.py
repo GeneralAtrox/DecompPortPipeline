@@ -7,32 +7,27 @@ nothing of it. What may be meant there `Types.owners` tells.
 """
 from __future__ import annotations
 
+from collections import defaultdict
 from collections.abc import Iterator
 
-from core.declarators import (
-    Head, _called, _inner_heads, _is_alone, _last_name, _parameter_name, _to_member,
-)  # fmt: skip
+from core.declarators import Head, _called, _inner_heads, _is_alone, _last_name
 from core.definition_scan import _scope_of
-from core.head_tokens import (
-    _SPECIFIERS, _TAGS, Angles, Tokens, _class_name, _close, _cut, _is_name, _outside, _read, doubtful,
+from core.head_tokens import Tokens, _class_name, _close, _cut, _outside, _read
+from core.open_types import bind_all, open_arguments, open_lists
+from core.symbol_types import Signature, Type
+from core.written_heads import (
+    CV, base_end, head_key, listed_places, lists_ahead, own_name, parameters, split,
 )  # fmt: skip
-from core.open_types import open_lists
-from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
-from core.written_heads import BASIC, CV, SKIPPED, basic, head_key, listed_names, lists_ahead, parameters, split
-from core.written_names import _MOST, VALUE, Lookup, Names, _are_values, _path, one_of, size
-from core.written_numbers import KEEPS, keeps
+from core.written_names import _MOST, Names, _path
+from core.written_parts import Parts
 from core.written_scopes import Place
 
 # A name ahead of a `::`, the arguments of its template, and whether it is known to be this one.
 Owner = tuple[str | None, tuple | None, bool]
 _ANY: tuple[Owner, ...] = ((None, None, False),)  # any scopes
-# Ahead of a name that is looked up in the class of an object first, or that can only be that of a type or of a
-# template there, whatever hides it elsewhere: how `Angles` reads that needs no more to be known.
-_OTHERWISE = _TAGS | frozenset(". -> template operator typename new".split())
-_LARGEST = 256  # of the parts of the arguments of a template: a type may double in each of many steps
 
 
-class Types(Lookup):
+class Types(Parts):
     """The types that a text declares, and reads."""
 
     def owners(self, around: Names, names: Names, is_global: bool) -> frozenset[tuple[Owner, ...]]:
@@ -82,178 +77,18 @@ class Types(Lookup):
             found = [(name, *one[1:]) for name, one in zip(*inside, found)]
         return tuple(found)
 
-    # --- types --------------------------------------------------------------------------------
-
-    def _base(self, tokens: Tokens) -> tuple[Type, int]:
-        """The type ahead of a declarator, and where that begins, as `base_end` tells it."""
-        words, qualifiers, base, at, is_tagged = [], [], None, 0, False
-        while at < len(tokens):
-            token = tokens[at]
-            if token in CV:
-                qualifiers.append(token)
-            elif token in _TAGS:
-                is_tagged = True
-            elif token in BASIC and not base:
-                words.append(token)
-            elif (_is_name(token) or token == "::") and not base and not words:
-                names, is_global, at = self._names(tokens, at)
-                if names:
-                    found = self._named(names, is_global, is_tagged)
-                    base = self._instance(found.pop()) if len(found) == 1 else ("?", names)
-                continue
-            elif token not in SKIPPED and token != "::":
-                break
-            at += 1
-        if words:
-            base = basic(words)
-            if (word := next((one for one in words if one in self.late), None)):
-                base = "?", ((word, None),)  # a `bool` from before there was one
-        return qualified(tuple(qualifiers), base), at
-
-    def _names(self, tokens: Tokens, at: int) -> tuple[Names, bool, int]:
-        """The name with its scopes at a place, whether a `::` is ahead of it, and what stands
-        behind it. A `template` may stand behind each `::`."""
-        found, is_global = [], tokens[at : at + 1] == ["::"]
-        while tokens[at : at + 1] in (["::"], ["template"]):
-            at += 1
-        while at < len(tokens) and _is_name(tokens[at]):
-            name, arguments, at = tokens[at], None, at + 1
-            if tokens[at : at + 1] == ["<"] and (end := _close(tokens, at)):
-                takes = self._taken((*found, (name, None)), is_global)
-                arguments, at = self.arguments(*takes, tokens[at + 1 : end]), end + 1
-            found.append((name, arguments))
-            if tokens[at : at + 1] != ["::"] or tokens[at + 1 : at + 2] == ["*"]:
-                break
-            at += 1 + (tokens[at + 1 : at + 2] == ["template"])
-        return tuple(found), is_global, at
-
-    def arguments(self, takes: set[tuple[str, ...]], is_known: bool, tokens: Tokens) -> tuple[Type, ...]:
-        """Those of a template that takes one of these, for sure if that `is_known`. If they are too large,
-        each may be any. A number may be another if the type of its parameter may change it: a `bool`
-        makes 1 of 2."""
-        found = []
-        if len(tokens) == 1 and (inside := doubtful(tokens[0])) and (tokens := self._told_apart(inside)) is None:
-            return (None,)
-        for at, one in enumerate(filter(None, split(tokens))):
-            kinds = {kinds[at] if at < len(kinds) else "" for kinds in takes}
-            is_type = kinds in ({"type"}, {"template"})
-            if is_type or (value := self.number(one)) is None:
-                is_value = bool(kinds) and kinds <= KEEPS.keys()
-                told = self._argument(one, is_type, is_value, VALUE if is_known else None)
-            else:
-                told = "N", value
-            is_other = told is not None and told[0] == "N" and not keeps(kinds, told[1])
-            found.append(VALUE if is_other else told)
-        return tuple(found) if size(tuple(found)) <= _LARGEST else (None,) * len(found)
-
-    def _told_apart(self, tokens: Tokens) -> Tokens | None:
-        """Arguments that can be read in several ways, as the names ahead of each `<` in them say it, or None if
-        that is not enough. Of a parameter that a function has ahead nothing is said: MSVC 6.5 takes a name for
-        that, and CodeWarrior for what is around the function."""
-        known: dict[int, bool] = {}
-        for at in (at for at, token in enumerate(tokens) if token == "<" and at and _is_name(tokens[at - 1])):
-            if tokens[max(at - 2, 0)] == "template":  # `A::template B<`, whatever another `B` is
-                known[at] = True
-                continue
-            if (start := _start_from_here(tokens, at - 1)) is None:
-                continue
-            names, is_global, _ = self._names(tokens[start:at], 0)
-            if len(names) == 1 and not is_global and names[0][0] in self.taken:
-                continue
-            told = {self._is_template(one) for one in self._named(names, is_global, has_values=True)}
-            if len(told) == 1 and None not in told:  # else one of them may be a template, and another none
-                known[at] = told.pop()
-        told = Angles(tokens, given=True, known=known).reading()
-        return None if told and any(map(doubtful, told[:1])) else told
-
-    def _argument(self, tokens: Tokens, is_type: bool, is_value: bool, value: Type) -> Type:
-        """One that is written without a number: a type, or a value that has a name or is reckoned. Then
-        it is open, but for a parameter of the template around that stands for a number. If it is not
-        known what the template takes, a name may still be hidden by that of a value, and then what
-        begins with it is no type either. `value` is what one is of which no more is told."""
-        names, is_global, end = self._names(tokens, 0) if not is_type else ((), False, 0)
-        if names:
-            found = self._named(names, is_global, has_values=True)
-            if end == len(tokens):
-                told = self._instance(one_of(found, names))
-                return told if not is_value or told is not None and told[0] == "N" else value
-            sign, *behind = tokens[end : end + 2]
-            if sign in ("*", "&") and behind and _is_name(behind[0]) and behind[0][0] != "_":
-                return value if is_value else VALUE  # `K*J` declares nothing here, so it is a product
-            if not is_value and found != self._named(names, is_global):
-                return VALUE if _are_values(found) else None
-        return value if is_value else self.type(tokens, is_alone=True)
-
-    def type(self, tokens: Tokens, is_alone: bool = False) -> Type:
-        """That which tokens write. One that `is_alone` declares nothing."""
-        base, at = self._base(tokens)
-        return self.declared(base, tokens[at:], is_alone)
-
-    def declared(self, base: Type, tokens: Tokens, is_alone: bool = False) -> Type:
-        """What a declarator makes of the type ahead of it; None if this can't be read, or if it has a
-        name though it `is_alone`."""
-        at = 0
-        while base is not None and at < len(tokens):
-            if (member := _to_member(tokens, at)) is not None:
-                base, at = MEMBER, member
-            elif tokens[at] in ("*", "&"):
-                base = "P" if tokens[at] == "*" else "R", base
-            elif tokens[at] in CV:
-                base = qualified((tokens[at],), base)
-            elif tokens[at] not in _SPECIFIERS:
-                break
-            at += 1
-        rest, inner = tokens[at:], None
-        if rest and _is_name(rest[0]):
-            if is_alone:
-                return None
-            rest = rest[1:]
-        elif rest[:1] == ["("] and (end := _close(rest, 0)):
-            inside = rest[1:end]
-            is_declarator = inside and (inside[0] in ("*", "&", "(") or inside[0] in _SPECIFIERS - {*CV})
-            if is_declarator or _to_member(inside, 0) is not None:
-                rest, inner = rest[end + 1 :], inside
-            elif len(inside) == 1 and _is_name(inside[0]):  # `(h)`: a name or a type
-                return None
-        behind: list[tuple] = []
-        while rest:
-            end = _close(rest, 0) if rest[0] in ("(", "[") else None
-            if end is None:
-                return None
-            length = self.number(rest[1:end])
-            behind.append(("A", length) if rest[0] == "[" else ("F", self.parameters(rest[1:end])))
-            rest = rest[end + 1 :]
-        for kind, told in reversed(behind):
-            base = array(told, base) if kind == "A" else ("F", base, told)
-        return base if inner is None else self.declared(base, inner, is_alone)
-
-    def parameters(self, tokens: Tokens) -> tuple[Type, ...]:
-        """Those between the parentheses of a function. The name of each is `taken` for those behind it, and for
-        what these take themselves."""
-        found, ahead, names = [], [], []
-        while tokens[-3:] == [".", ".", "."]:
-            tokens, found = tokens[:-3], ["..."]
-        tokens = tokens[:-1] if tokens[-1:] == [","] else tokens
-        for one in (_cut(one, "=") for one in split(tokens)) if tokens else ():
-            base, at = self._base(one)
-            ahead.append(as_parameter(self.declared(base, one[at:])))
-            if (name := _parameter_name(one[at:])) and name not in self.taken:
-                self.taken.add(name)
-                names.append(name)
-        self.taken.difference_update(names)
-        return (*(() if ahead == ["void"] else ahead), *found)
-
     def signature(self, scopes: str, tokens: Tokens, name: str, is_instance: bool,
-                  result: Tokens | None, head: str = "", has_body: bool = True) -> Signature | None:  # fmt: skip
+                  result: Tokens | None, head: str = "", has_body: bool = True,
+                  meant: Names = ()) -> Signature | None:  # fmt: skip
         """That of the function `name` with this `head`, whose tokens are given, or None if it is not
         found there. `scopes` are the heads around it, and `result` is what a conversion gives. A friend
-        is of no class."""
+        is of no class. With the names that a symbol has, what the function takes is told as if it were `meant`."""
         around = self.scopes(scopes)
         with self._at(()):
             self.head = self._head_places(head, tuple(one[0] for one in around), has_body)
             try:
                 lists = lists_ahead(head) if is_instance else []
-                return self._signature(around, tokens, name, lists, result, _listed_names(head))
+                return self._signature(around, tokens, name, lists, result, _listed_names(head), meant)
             finally:
                 self.head = ()
 
@@ -265,7 +100,7 @@ class Types(Lookup):
         return tuple(self.heads.get((head_key(head), path, has_body), {}).values())
 
     def _signature(self, around: tuple[Owner, ...], tokens: Tokens, name: str, lists: list[Tokens],
-                   result: Tokens | None, listed: set[str]) -> Signature | None:  # fmt: skip
+                   result: Tokens | None, listed: dict[str, Type], meant: Names) -> Signature | None:  # fmt: skip
         """`lists` are those of each `template` ahead of the function, and `listed` the names in them."""
         scope = around[-1][0] if around else None
         ahead = tuple(one[:2] for one in around if not (one[2] and "friend" in tokens))
@@ -286,16 +121,53 @@ class Types(Lookup):
                 inside = tuple(one[:2] for one in inside) if all(one[2] for one in inside) else None
                 if len(names) == 1 and inside is not None:  # what a friend takes is looked up in its class
                     inside = tuple(one[:2] for one in around)
-                with self._at(inside, own=listed):
-                    takes, is_const = None if taken is None else self.parameters(taken), "const" in behind[:2]
-                    is_instance = self._is_instance(names, owners, lists, head[start:], takes, is_const)
-                    return Signature(names, takes, is_const, is_instance, result and self.type(result), owners)
+                own = listed
+                if meant and inside is not None:
+                    inside, own = self._as_meant(inside, listed, _own_places(names, lists, head[start:]), meant)
+                with self._at(inside, own=own):
+                    takes, cv = None if taken is None else self.parameters(taken), _cv(behind)
+                    is_instance = self._is_instance(names, owners, lists, head[start:], takes, cv)
+                    return Signature(names, takes, cv, is_instance, result and self.type(result), owners)
             if (taken := self._of_typedef(tokens, name)) is not None:
                 return Signature(((name, None),), taken, owners=self.owners(ahead, (), False), is_typed=True)
         return None
 
+    def _as_meant(self, inside: Names, listed: dict[str, Type], places: dict[str | None, int | None],
+                  meant: Names) -> tuple[Names, dict[str, Type]]:  # fmt: skip
+        """The scopes around a function with the arguments that these have in a symbol's names, and what each of
+        the parameters that are `listed` ahead of it stands for if it is that function: the argument at its own
+        place in its own template, whatever others there are. `places` are those of its own list, of which MSVC 6.5
+        says nothing. What isn't told stays open, as does a parameter that a member of a class around may hide."""
+        found: defaultdict[str | None, set[Type]] = defaultdict(set)
+        scopes = [*inside]
+        for at, (one, other) in enumerate(zip(inside[::-1], meant[-2::-1]), 1):
+            path, (name, written), (_, given) = _path(inside[: len(inside) - at + 1]), one, other
+            if name != other[0]:
+                break
+            if given is None or written is None and path not in self.templates:
+                continue
+            told: defaultdict[str | None, set[Type]] = defaultdict(set)
+            bind_all(written, given, told)
+            for one, types in told.items():
+                if one in listed or any(True for _ in self.listed.of(one, path)):
+                    found[one] |= types
+            if written is None or open_arguments(written, given) is not None:
+                scopes[-at] = name, given
+        given = meant[-1][1]
+        for one, at in places.items():
+            is_told = given is not None and at is not None and len(places) == len(given)
+            found[one] = {given[at] if is_told else None}
+        classes = [tuple(scopes[:end]) for end in range(1, len(scopes) + 1)]
+        classes = [one for one in classes if _path(one) not in self.spaces]
+        own = dict(listed)
+        for name, types in found.items():
+            is_hidden = len(types) > 1 or any(self._members(one, name, True)[0] for one in classes)
+            if name in listed or not is_hidden:
+                own[name] = None if is_hidden else next(iter(types))
+        return tuple(scopes), own
+
     def _is_instance(self, names: Names, owners: frozenset[tuple[Owner, ...]], lists: list[Tokens],
-                     written: Tokens, takes: tuple[Type, ...] | None, is_const: bool) -> bool | None:  # fmt: skip
+                     written: Tokens, takes: tuple[Type, ...] | None, cv: frozenset[str]) -> bool | None:  # fmt: skip
         """Whether a function is an instance of a template itself, or a template, and not only the member of one.
         `lists` are those ahead of it, and `written` is its name. `template<> int X<int>::f()` is a mere member,
         but not if there is an `X<int>` for itself, whose `f` is a template: then it is not told. If `f` is one in
@@ -303,7 +175,7 @@ class Types(Lookup):
         if names[-1][1] is not None or not lists or len(names) == 1:
             return names[-1][1] is not None or bool(lists)
         if lists[-1]:  # the parameters are those of the class if that has them for its arguments
-            return listed_names(lists[-1]).isdisjoint(written)
+            return bool(_own_places(names, lists, written))
         owner, *others = owners
         if others or len(lists) > sum(arguments is not None for _, arguments, _ in owner):
             return None if others else True
@@ -320,18 +192,31 @@ class Types(Lookup):
         plain = [head for head, is_maker in found.items() if not is_maker]
         if None in found.values() or len(plain) > _MOST:
             return None
-        counts = {self._open_member(inside, name, head, takes, is_const) for head in plain} - {None}
+        counts = {one for head in plain for one in self._open_members(inside, name, head, takes, cv)} - {None}
         return False if 0 in counts else None if counts else True
 
-    def _open_member(self, inside: Names, name: str, head: str, takes: tuple[Type, ...] | None,
-                     is_const: bool) -> int | None:  # fmt: skip
-        """How much is open of whether a member with this head takes the same; None if it does not."""
+    def _open_members(self, inside: Names, name: str, head: str, takes: tuple[Type, ...] | None,
+                      cv: frozenset[str]) -> set[int | None]:  # fmt: skip
+        """How much is open of whether each member of a name that a statement declares takes the same; None if it
+        does not. One statement may declare several, as `int f(char* a), f(int a);` does, or one by a type."""
+        found: set[int | None] = set()
+        tokens = _read(head)[0]
+        base = tokens[: base_end(tokens)]
         with self._at(inside):
-            for ahead, taken, behind in self._heads(_cut(_read(head)[0], ":", "="), inside[-1][0]):
-                if _last_name(ahead)[0][-1] == name:
-                    own = None if taken is None else self.parameters(taken)
-                    return open_lists(own, takes) if ("const" in behind[:2]) == is_const else None
-        return 1
+            for one in split(tokens[len(base) :]):
+                one = [*base, *_cut(one, ":", "=")]
+                heads = (one for one in self._heads(one, inside[-1][0]) if _last_name(one[0])[0][-1] == name)
+                if told := next(heads, None):
+                    own, own_cv = None if told[1] is None else self.parameters(told[1]), _cv(told[2])
+                elif own_name(one[len(base) :]) == name:
+                    if (own := self._of_typedef(one, name)) is None:  # what its type is can't be told
+                        found.add(1)
+                        continue
+                    own_cv = frozenset()
+                else:
+                    continue
+                found.add(open_lists(own, takes) if own_cv == cv else None)
+        return found or {1}
 
     def _of_typedef(self, tokens: Tokens, name: str) -> tuple[Type, ...] | None:
         """What the function `name` takes if a type alone declares it, as `extern "C" F f;` does."""
@@ -377,23 +262,18 @@ class Types(Lookup):
         return all(one and one[0] == "C" and tuple(a for a, _ in one[1]) in self.spaces for one in found)
 
 
-def _listed_names(head: str) -> set[str]:
-    return {name for name, _ in parameters(head)} if "template" in head else set()
+def _listed_names(head: str) -> dict[str, Type]:
+    """The parameters of the templates ahead of a head, of which it isn't told what they stand for."""
+    return dict.fromkeys(name for name, _ in parameters(head)) if "template" in head else {}
 
 
-def _start_from_here(tokens: Tokens, at: int) -> int | None:
-    """Where the name at a place begins, with its scopes, if it is looked up from where it stands, or from
-    around all if a `::` is ahead of it. That of a member is not, as in `g.h`, `p->A::h` and `g.~K`, nor one in a
-    scope that is no mere name, as in `X<1>::h` and `decltype(v)::h`."""
-    while at > 1 and tokens[at - 1] == "::" and _is_name(tokens[at - 2]):
-        at -= 2
-    if at and tokens[at - 1] == "::":
-        at -= 1
-        if at and tokens[at - 1] in (">", ")", "]"):
-            return None
-    before = at - 1
-    while before >= 0 and tokens[before] in CV:  # `g.operator const T<1>*()`
-        before -= 1
-    if before > 0 and tokens[before] == "~" and tokens[before - 1] in (".", "->", "::"):
-        return None
-    return None if before >= 0 and tokens[before] in _OTHERWISE else at
+def _own_places(names: Names, lists: list[Tokens], written: Tokens) -> dict[str | None, int | None]:
+    """The places of the parameters that a function has itself, if it is a template. The last list ahead of a
+    member is that of its class if this has them for its arguments."""
+    places = listed_places(lists[-1]) if lists and lists[-1] else {}
+    return places if len(names) == 1 or places.keys().isdisjoint(written) else {}
+
+
+def _cv(behind: Tokens) -> frozenset[str]:
+    """The qualifiers behind what a function takes."""
+    return frozenset(CV).intersection(behind[:2])

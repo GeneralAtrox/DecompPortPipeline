@@ -4,8 +4,9 @@ and one that a text writes (`overloads`), or two that a text gives to a template
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 
-from core.symbol_types import MEMBER, Type, as_parameter, qualified
+from core.symbol_types import MEMBER, Type, as_parameter, is_free_of_cv, qualified
 
 Arguments = tuple[Type, ...]
 
@@ -17,26 +18,22 @@ def _is_open(one: Type) -> bool:
 def _inward(one: Type) -> Type:
     """An array with its qualifiers at what it holds (C++98 8.3.4/1), where an open `T` may have them too."""
     if one[0] == "Q" and one[2][0] == "A":
-        return "A", one[2][1], qualified(tuple(one[1].split()), one[2][2])
+        return "A", one[2][1], qualified(tuple(one[1].split()), one[2][2], True)
     return one
-
-
-def _bare(one: Type) -> Type:
-    """The type without the qualifiers of a function or a reference. MSVC 6.5 drops those of a `const Fn`, and
-    CodeWarrior keeps them, as it does for a `const T` that is a reference."""
-    return one[2] if one[0] == "Q" and one[2][0] in ("F", "R") else one
 
 
 def _words(one: Type) -> set[str]:
     return set(one[1].split()) if one is not None and one[0] == "Q" else set()
 
 
-def _open_held(written: Type, meant: Type) -> int | None:
-    """The same of what two arrays hold. That is no function and no reference, so a `const T` has its `const`."""
-    for one, other in ((written, meant), (meant, written)):
-        if None not in (one, other) and _is_open(one) and not _is_open(other) and not _words(one) <= _words(other):
-            return None
-    return open_types(written, meant)
+def _lacks(one: Type, other: Type) -> bool:
+    """Whether an open type has a qualifier that another one has not, so that this is no `const T`. Those of an
+    array are at what it holds. Of a function and a reference some are dropped, so of these nothing is told."""
+    while other is not None and other[0] == "A":
+        other = other[2]
+    if not (words := _words(one)) or other is None or _is_open(other) or other[0] == "N" or is_free_of_cv(other):
+        return False
+    return not words <= _words(other)
 
 
 def open_types(written: Type, meant: Type) -> int | None:
@@ -47,11 +44,9 @@ def open_types(written: Type, meant: Type) -> int | None:
         return 1
     written, meant = _inward(written), _inward(meant)
     if _is_open(written) or _is_open(meant):
-        return 1
+        return None if _lacks(written, meant) or _lacks(meant, written) else 1
     if (written[0] == "N") != (meant[0] == "N"):  # what the text has as a type may be a number, misread
         return None if written[0] == "N" else 1
-    if (bare := (_bare(written), _bare(meant))) != (written, meant) and _words(written) != _words(meant):
-        return total([1, open_types(*bare)])
     if isinstance(written, str) or isinstance(meant, str) or written[0] != meant[0]:
         return 0 if written == meant else None
     if written == MEMBER:  # of which class, and which type it has, is not read
@@ -63,21 +58,42 @@ def open_types(written: Type, meant: Type) -> int | None:
     if written[0] == "N" and None in (written[1], meant[1]):
         return 1
     if written[0] == "A" and (written[1] == meant[1] or None in (written[1], meant[1])):
-        return total([int(None in (written[1], meant[1])), _open_held(written[2], meant[2])])
+        return total([int(None in (written[1], meant[1])), open_types(written[2], meant[2])])
     if written[1] != meant[1] and written[0] in ("A", "N", "Q"):
         return None
     return 0 if written[0] == "N" else open_types(written[-1], meant[-1])
 
 
-def held_apart(one: Type, held: list[set[str]]) -> Type:
-    """The type without the qualifiers of what its arrays hold, where that is open. These come to `held`."""
-    if not isinstance(one, tuple):
-        return one
-    if len(one) == 3 and one[0] in ("A", "Q") and one[2] is not None and (one := _inward(one))[0] == "A":
-        if one[2] is not None and _is_open(one[2]):
-            held.append(_words(one[2]))
-            return "A", one[1], one[2][2] if one[2][0] == "Q" else one[2]
-    return tuple(held_apart(part, held) for part in one)
+def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None:
+    """What each open name in a type stands for if that is the one that is given; None if this isn't told."""
+    if not isinstance(written, tuple):
+        return
+    if _is_open(written):
+        names = written[-1][1] if written[0] == "Q" else written[1]
+        if len(names) == 1 and names[0][1] is None:
+            words = _words(written)
+            if given is None or not words <= _words(given):
+                given = None
+            elif words:
+                given = qualified(tuple(_words(given) - words), given[2])
+            found[names[0][0]].add(given)
+        return
+    written, given = _inward(written), _inward(given) if given is not None else None
+    if given is None or written[0] != given[0]:
+        return
+    if written[0] == "C":
+        for (_, some), (_, others) in zip(written[1][::-1], given[1][::-1]):
+            bind_all(some, others, found)
+    elif written[0] == "F":
+        bind(written[1], given[1], found)
+        bind_all(written[2], given[2], found)
+    elif written[0] in ("A", "P", "Q", "R"):
+        bind(written[-1], given[-1], found)
+
+
+def bind_all(written: Arguments | None, given: Arguments | None, found: defaultdict[str, set[Type]]) -> None:
+    for one, other in zip(written or (), given or ()):
+        bind(one, other, found)
 
 
 def total(counts: list[int | None]) -> int | None:
@@ -125,47 +141,68 @@ def _of_any_length(one: Type) -> Type:
     return ("A", None, parts[2]) if len(one) == 3 and one[0] == "A" and _is_partial(one[2]) else parts
 
 
-def _key(one: Type) -> tuple | None:
-    """What two types surely are others by, if they do not have the same; None if there is no such thing. A
-    number and a type are not told apart by it, as either may be misread."""
+def _tell(one: Type, at: tuple, found: dict[tuple, object]) -> None:
+    """What two types surely are others by if they have it at the same place and it differs. Every part of a type
+    has its own place: of `X<char[4]>` that it is an `X`, that this has an array, of 4, and of `char`. A number
+    and a type are not told apart by it, as either may be misread, so a number is at no place of a type."""
     if one is None or _is_open(one):
-        return None
-    if isinstance(one, str):
-        return "T", one
-    one = _bare(_inward(one))
+        return
     if one[0] == "N":
-        return None if one[1] is None else one[:2]
-    if one[0] == "C":
-        return None if one[1][-1][0] is None else ("C", one[1][-1][0])
-    if one[0] in ("A", "F") or one == MEMBER:
-        return (one[0],)
-    inner = _key(one[-1])
-    return None if inner is None or inner[0] == "N" else (*one[:-1], inner)
+        if one[1] is not None:
+            found[*at, "N"] = one[1]
+        return
+    one = _inward(one)
+    words, one = (one[1], one[2]) if one[0] == "Q" else ("", one)
+    if one[0] != "C":
+        found[at] = words, one if isinstance(one, str) else one[0]
+    elif one[1][-1][0] is not None:
+        found[at] = words, "C", one[1][-1][0]
+        for depth, (_, arguments) in enumerate(one[1][::-1]):
+            _tell_all(arguments or (), (*at, depth), found)
+    if one[0] in ("P", "R"):
+        _tell(one[1], (*at, 0), found)
+    elif one[0] == "A":
+        if one[1] is not None:
+            found[*at, "A"] = one[1]
+        _tell(one[2], (*at, 0), found)
+    elif one[0] == "F":
+        _tell(one[1], (*at, 0), found)
+        if one[2] is not None:
+            found[*at, "F"] = len(one[2])
+            _tell_all(map(as_parameter, one[2]), (*at, 1), found)
+
+
+def _tell_all(arguments: Iterable[Type], at: tuple, found: dict[tuple, object]) -> dict[tuple, object]:
+    for index, one in enumerate(arguments):
+        _tell(one, (*at, index), found)
+    return found
 
 
 class Specials:
     """The arguments for which a template is something else. A header may have as many of these as of the
-    instances that are to be told from them, so they are found by what they have at one place."""
+    instances that are to be told from them, so they are found by all that is told of both, wherever it is in
+    them. `shapes` are the places at which something is told, with the arguments of which it is told there."""
 
     def __init__(self, lists: list[Arguments | None]) -> None:
-        self.lists, self.is_told = [_of_any_length(one) for one in lists if one is not None], None not in lists
-        self.width = max(map(len, self.lists), default=0)
-        self.keyed: defaultdict[tuple[int, tuple | None], list[Arguments]] = defaultdict(list)
-        self.numbers: defaultdict[tuple[int, bool], list[Arguments]] = defaultdict(list)
-        for one in self.lists:
-            for at in range(self.width):
-                key = _key(one[at]) if at < len(one) else None
-                self.keyed[at, key].append(one)
-                if key is not None:
-                    self.numbers[at, key[0] == "N"].append(one)
+        self.is_told = None not in lists
+        self.shapes: defaultdict[tuple, list[tuple[dict[tuple, object], Arguments]]] = defaultdict(list)
+        self.shared: dict[tuple[tuple, tuple], defaultdict[tuple, list[Arguments]]] = {}
+        for one in lists:
+            if one is not None:
+                told = _tell_all(one := _of_any_length(one), (), {})
+                self.shapes[tuple(told)].append((told, one))
 
-    def _like(self, at: int, key: tuple) -> list[Arguments]:
-        """Those that may be the same as others with this at a place."""
-        others = self.numbers.get((at, key[0] != "N"), [])
-        return self.keyed.get((at, key), []) + self.keyed.get((at, None), []) + others
+    def _likely(self, arguments: Arguments) -> Iterator[Arguments]:
+        """Those that nothing is told of by which they differ from these."""
+        own = _tell_all(arguments, (), {})
+        for shape, alike in self.shapes.items():
+            places = tuple(at for at in shape if at in own)
+            if (found := self.shared.get((shape, places))) is None:
+                found = self.shared[shape, places] = defaultdict(list)
+                for told, one in alike:
+                    found[tuple(told[at] for at in places)].append(one)
+            yield from found.get(tuple(own[at] for at in places), ())
 
     def are_others(self, arguments: Arguments) -> bool:
         """Whether all of them surely are not these arguments."""
-        keys = [(at, key) for at, one in enumerate(arguments[: self.width]) if (key := _key(one)) is not None]
-        likely = min([self.lists, *(self._like(*one) for one in keys)], key=len)
-        return self.is_told and all(_are_others(one, arguments) for one in likely)
+        return self.is_told and all(_are_others(one, arguments) for one in self._likely(arguments))

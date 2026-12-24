@@ -5,7 +5,7 @@ another `X` for some arguments: unless these surely are others, such members sta
 from __future__ import annotations
 
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 
 from core.head_tokens import Tokens
@@ -59,13 +59,16 @@ class Lookup(Declarations):
     the types that this asks for.
 
     The parameters of a `template` ahead of what is read are `own`, and hide all of their name, ahead of a
-    `::` too: what they stand for is not told. Those of a function, `taken`, are objects: none hides a type,
-    and what else they hide is not the same for each compiler."""
+    `::` too: each stands for what is said there, and None is what is not told. Those of a function,
+    `taken`, are objects: none hides a type, and what else they hide is not the same for each compiler."""
 
-    def __init__(self, codes: Iterable[str]) -> None:
-        """`codes` are the readings of the text, without comments, its literals empty."""
+    def __init__(self, codes: Iterable[str], is_msvc: bool = False) -> None:
+        """`codes` are the readings of the text, without comments, its literals empty. Which compiler reads it
+        tells what becomes of a `const` that a reference or a function has."""
         super().__init__(codes)
+        self.is_msvc = is_msvc
         self.known: dict[tuple[Declared, Names, bool], Type] = {}
+        self.dependent: dict[tuple[Declared, Names], bool | None] = {}
         self.reaches: dict[Path, frozenset[Path] | None] = {}
         self.specials: dict[str, Specials] = {}
         self.lock, self.depth, self.instances = threading.RLock(), 0, 0
@@ -73,7 +76,7 @@ class Lookup(Declarations):
         self.place: Place | None = None
         self.head: tuple[Place, ...] = ()
         self.taken: set[str] = set()
-        self.own: frozenset[str] = frozenset()
+        self.own: Mapping[str, Type] = {}
         self._declare_tagged()
 
     def _base(self, tokens: Tokens) -> tuple[Type, int]:
@@ -86,10 +89,11 @@ class Lookup(Declarations):
         raise NotImplementedError
 
     @contextmanager
-    def _at(self, scope: Names | None, place: Place | None = None, own: Iterable[str] = ()) -> Iterator[None]:
+    def _at(self, scope: Names | None, place: Place | None = None,
+            own: Mapping[str, Type] | None = None) -> Iterator[None]:  # fmt: skip
         with self.lock:
             before = self.scope, self.place, self.taken, self.own
-            self.scope, self.place, self.taken, self.own = scope, place, set(), frozenset(own)
+            self.scope, self.place, self.taken, self.own = scope, place, set(), own or {}
             try:
                 yield
             finally:
@@ -257,7 +261,7 @@ class Lookup(Declarations):
     def _lookup(self, name: str, has_values: bool = False) -> set[Type]:
         """What a name without its scopes may be."""
         if name in self.own:
-            return {("?", ((name, None),))}
+            return {("?", ((name, None),)) if (told := self.own[name]) is None else told}
         found: set[Type] = set()
         for end in range(len(self.scope), -1, -1) if self.scope is not None else ():
             here, is_own = self._members(self.scope[:end], name, has_values=has_values)
@@ -299,7 +303,7 @@ class Lookup(Declarations):
 
     def _given(self, one: Varied, place: Place) -> tuple | None:
         _, scope, given, own = one
-        with self._at(tuple((around, None) for around in scope), place, own):
+        with self._at(tuple((around, None) for around in scope), place, dict.fromkeys(own)):
             return None if given is None else self._names([*given], 0)[0][-1][1]
 
     def _is_hiding(self, name: str, scope: Names) -> bool:

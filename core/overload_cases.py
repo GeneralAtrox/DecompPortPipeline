@@ -17,8 +17,8 @@ _CONST = ("?f@V@@QBEHH@Z", "f__1VCFi")
 
 class Unit(NamedTuple):
     """`sibling` is the overload, whose `$` is where a worker may write, and `own` the target, with
-    a `$` too, for what is `filled` in. `lean` is the header. A compiler without a symbol does not
-    take the unit."""
+    a `$` too, for what is `filled` in, or nothing if it can't be told that it is the target. `lean` is the
+    header. A compiler without a symbol does not take the unit."""
 
     sibling: str
     own: str
