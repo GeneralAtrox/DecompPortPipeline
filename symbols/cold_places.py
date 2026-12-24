@@ -122,6 +122,8 @@ class Places:
     def _store(self, place: Mem, value: tuple | None, kind: str) -> None:
         pointer = self.state.regs.get(place.base) if place.base and place.index is None else None
         at = self._address(place)
+        if pointer and pointer[0] == "A" and 0 <= place.disp < MAX_OFFSET:
+            self.out.fills.add((pointer[1], place.disp + place.size))
         if pointer and pointer[0] == "A" and not place.disp and value and value[0] == "P":
             if isinstance(value[1], tuple) and value[2] == 0:
                 self.out.gives.add((pointer[1], value[1][1]))

@@ -90,6 +90,8 @@ class Summary:
     virtual_calls: set = field(default_factory=set)  # (object, offset of the slot, "ecx" | "stack")
     points: set = field(default_factory=set)  # (global, address of static data that is put there)
     gives: set = field(default_factory=set)  # (argument, site): puts what a call returned where it says
+    fills: set = field(default_factory=set)  # (argument, end): writes up to there where it points to
+    builds: set = field(default_factory=set)  # (argument, callee): passes it on in `ecx`
 
 
 @dataclass(frozen=True)
@@ -160,7 +162,7 @@ def object_bytes(summaries: Mapping[int, Summary]) -> dict[int, int]:
     passes the object on to, as a constructor does for a base or a member. It can be larger."""
     found, calls = {}, []
     for va, summary in summaries.items():
-        ends = [at + int(kind[1:]) if kind[1:].isdigit() else at + 4
+        ends = [at + int(kind[1:]) if kind[1:].isdigit() else at + 1  # `lea`: something is there
                 for root, at, kind in summary.accesses if root == "T"]  # fmt: skip
         for what, root, at, value in summary.events:
             if root == "T":
@@ -170,6 +172,21 @@ def object_bytes(summaries: Mapping[int, Summary]) -> dict[int, int]:
     for _ in range(_MAX_BASES):
         for va, at, target in calls:
             found[va] = max(found[va], at + found.get(target, 0) if found.get(target) else 0)
+    return found
+
+
+def result_bytes(summaries: Mapping[int, Summary], objects: Mapping[int, int]) -> dict[int, int]:
+    """The same for what each function writes to where its first argument points, itself, with a
+    constructor or through another callee, as one does that returns an object."""
+    found, calls = {}, []
+    for va, one in summaries.items():
+        ends = [end for at, end in one.fills if at == 4]
+        ends += [objects.get(callee, 0) for at, callee in one.builds if at == 4]
+        found[va] = max(ends, default=0) + 3 & ~3
+        calls += [(va, callee) for callee, at, value in one.passed if at == 4 and value == ("A", 4)]
+    for _ in range(_MAX_BASES):
+        for va, callee in calls:
+            found[va] = max(found[va], found.get(callee, 0))
     return found
 
 

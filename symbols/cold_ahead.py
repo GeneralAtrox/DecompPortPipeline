@@ -2,8 +2,8 @@
 the next call, for a local, or for an object that a constructor makes where it is passed.
 
 A `struct` is copied, by `mov edx, esp` and stores through that register, or by `rep movsd`; one with a
-constructor is made in place, with that register in `ecx`. A local gets its address with `lea`, and is
-there until the function ends.
+constructor is made in place, with that register in `ecx`, or by a callee that returns it, with that
+address as its first argument. A local gets its address with `lea`, and is there until the function ends.
 """
 from __future__ import annotations
 
@@ -23,34 +23,53 @@ class Ahead(Places):
     """The part of `Flow` that looks ahead."""
 
     object_bytes: Mapping[int, int] = MappingProxyType({})  # `cold_facts.object_bytes`, of an earlier run
+    result_bytes: Mapping[int, int] = MappingProxyType({})  # `cold_facts.result_bytes`, of the same
     code: ColdCode
     _after: tuple[Block, int]  # where the next instruction is
 
     def _uses(
-        self, later: Sequence[Insn], copies: Mapping[str, int] = MappingProxyType({})
+        self, later: Sequence[Insn], copies: Mapping[str, int] = MappingProxyType({}), room: int = 0
     ) -> Iterator[tuple[str, range]]:
         """What the rest of a block does with the stack, by offset from where `esp` is now. It ends where
         that is not known any more. A plain `mov` to `[esp]` is a "set", as a push would do for an
         argument. A "store" is what no push can do: from the x87 stack, or through a copy of `esp`, that
-        a register of `copies` has or gets. "made" is an object whose constructor gets such a copy: as
-        much of it as that one is known to use. A place that has a value is no new object."""
+        a register of `copies` has or gets. "made" is an object whose constructor gets such a copy, or
+        that a callee returns there: as much of it as that one is known to use. A place that has a value
+        is no new object. An "inner" call is for what the constructor gets: a register keeps the copy.
+        `room` is what the instruction before `later` is about to make."""
         at, pushed, copies, filled = 0, [], dict(copies), set()
+        given: int | None = None  # the copy that was pushed last, as a callee gets it for its result
         numbers = {name: value[1] for name, value in self.state.regs.items() if value and value[0] == "K"}
-        for insn in later:
+        frame = self._frame(room)
+        for index, insn in enumerate(later):
             name, ops = insn.name, insn.ops
             if name == "call":
                 function, own = ops[0] if isinstance(ops[0], int) else 0, copies.get("ecx")
-                if own in filled:
-                    own = None  # a `struct` was copied there with this register
+                pops, sizes = self.pops.get(function), self.object_bytes
+                if own is None or own in filled:  # a `struct` was copied there with this register
+                    own, sizes = given if given not in filled else None, self.result_bytes
+                is_inner = own is None and any(
+                    copies.get(one) not in (None, *filled) and _is_for_object(one, later[index + 1:])
+                    for one in SAVED
+                )  # fmt: skip
                 if own is not None:
-                    yield "made", range(own, own + max(self.object_bytes.get(function, 0), 1))
-                yield "call", range(at, at)
-                pops = self.pops.get(function)
-                if pops is None and (own is None or own < at):
+                    yield "made", range(own, own + max(sizes.get(function, 0), 1))
+                yield "inner" if is_inner else "call", range(at or 0, at or 0)
+                if own is not None and (at is None or pops is None):
+                    if at is not None and own < at:
+                        return
+                    at = own  # what a constructor gets lies below its object
+                elif at is not None and pops is not None:
+                    at += pops
+                elif is_inner:
+                    at = None  # until the object is made
+                else:
                     return
-                at = own if pops is None else at + pops  # what a constructor gets lies below its object
-                filled.clear()
-                yield "free", range(at, at)
+                given = None
+                if not is_inner:
+                    filled.clear()
+                if at is not None:
+                    yield "free", range(at, at)
                 for register in _SCRATCH:
                     copies.pop(register, None)
                     numbers.pop(register, None)
@@ -65,24 +84,33 @@ class Ahead(Places):
                     copies["edi"] = to + size
                 continue
             for index, op in enumerate(ops):
-                if isinstance(op, Mem) and (op.base == "esp" or op.base in copies):
-                    start = op.disp + (at if op.base == "esp" else copies[op.base])
+                if at is None and (op == "esp" or getattr(op, "base", None) == "esp"):
+                    continue
+                if isinstance(op, Mem) and (
+                    op.base == "esp" or op.base in copies or op.base == "ebp" and frame is not None
+                ):
+                    start = op.disp + (at if op.base == "esp" else copies.get(op.base, frame))
                     how = "address" if name == "lea" else "load"
                     if index == 0 and op.index is None and (name == "mov" or name in _FLOAT_STORES):
-                        how = "set" if name == "mov" and op.base == "esp" else "store"
+                        how = "store" if name != "mov" or op.base in copies else "set"
                         filled.add(start)
                     yield how, range(start, start + max(op.size, 1))
-                elif op == "esp" and index:  # `lea` takes the address of a local, `mov` that of a copy
-                    yield "copy", range(at, at + 1)
-                elif op in copies and (index or name == "push"):
+                elif op == "esp" and (index or name == "push"):
+                    yield "copy", range(at, at + 1)  # `lea` takes the address of a local, not `mov`
+                elif op in copies and index and not (name == "mov" and isinstance(ops[0], str)):
                     yield "escape", range(copies[op], copies[op] + 1)
             if name in ("push", "pop"):
-                at += 4 if name == "pop" else -4
+                if given is not None:
+                    yield "escape", range(given, given + 1)  # it is a pointer to something else
+                given = None if name == "pop" else at if ops[0] == "esp" else copies.get(ops[0])
+                if at is not None:
+                    at += 4 if name == "pop" else -4
             elif ops and ops[0] == "esp" and name not in _READERS:
                 if name not in ("add", "sub") or not isinstance(ops[1], int):
                     return
                 step = ops[1] - (ops[1] >> 31 << 32)
-                at += step if name == "add" else -step
+                if at is not None:
+                    at += step if name == "add" else -step
                 pushed.clear()
             if name == "push":
                 pushed.append(ops[0] if isinstance(ops[0], int) else None)
@@ -90,12 +118,21 @@ class Ahead(Places):
                 register = REGISTERS.get(ops[0], ("", 0))[0]
                 copies.pop(register, None)
                 numbers.pop(register, None)
+                frame = None if register == "ebp" else frame
                 value = pushed.pop() if name == "pop" and pushed else ops[1] if name == "mov" else None
-                if value == "esp":
+                if value == "esp" and at is not None:
                     copies[register] = at
+                elif isinstance(value, str) and value in copies:
+                    copies[register] = copies[value]
                 elif isinstance(value, int):
                     numbers[register] = value
-            yield "free", range(at, at)
+            if at is not None:
+                yield "free", range(at, at)
+
+    def _frame(self, room: int = 0) -> int | None:
+        """Where `ebp` points to, if it is there for the frame, from where `esp` is behind that room."""
+        base, sp = self.state.regs.get("ebp"), self.state.sp
+        return base[1] - sp + room if base and base[0] == "S" and sp is not None else None
 
     def _object_end(self, uses: Iterator[tuple[str, range]], start: int, is_making: bool) -> int | None:
         """Where the object ends that is made at `start`, as the rest shows: what the callee that gets it
@@ -126,22 +163,31 @@ class Ahead(Places):
             stop += 4
         return range(made.start, stop, 4)
 
+    def _can_make_room(self, source: object) -> bool:
+        """Whether a `push` of it can be there for the room alone, and not to keep a caller's register."""
+        return isinstance(source, str) and self.state.regs.get(source) != ("E", source)
+
+    def _has_object(self, later: Sequence[Insn]) -> bool:
+        return any(how == "made" for how, _ in self._uses(later, room=4))
+
     def _only_makes_room(self, later: Sequence[Insn], is_local: bool = False) -> bool:
         """Whether what a `push` stores is replaced before anything can use it: by a value, or by an
         object that is made there. One that is a local gets its address with `lea`."""
-        is_unused = self.state.regs.get("ecx") == LEFT
-        for how, places in self._uses(later):
+        is_unused, is_called = self.state.regs.get("ecx") == LEFT, False
+        for how, places in self._uses(later, room=4):
             if how == "made" and places.start < 0 and is_unused:
                 return True  # one of several `push ecx`, for an object of which not all is seen
-            if how == "call" or how != "copy" and 0 in places:
-                return how in ("store", "set", "made") or is_local and how == "address"
+            if how == "call" and is_local and places.start < 0:
+                is_called = True  # it has something else on top: another local gets its value first
+            elif how == "call" or how != "copy" and 0 in places:
+                return not is_called and how in ("store", "set", "made") or is_local and how == "address"
         return False
 
     def _is_for_arguments(self, size: int, later: Sequence[Insn]) -> bool:
         """Whether room on the stack is filled for the next call. A local is read again, or passed by its
         address; `mov edx, esp` is how a `struct` is copied to be an argument."""
         empty, is_called, is_made = set(range(0, size, 4)), False, False
-        for how, places in self._uses(later):
+        for how, places in self._uses(later, room=size):
             if how == "call":
                 if empty:
                     return False
@@ -163,7 +209,7 @@ class Ahead(Places):
     def _opens_with_arguments(self, size: int, later: Sequence[Insn]) -> bool:
         """The same where a function begins, as most of them make room for their locals there. So it has
         to be filled as only arguments are, and to be gone once the call is over."""
-        empty, is_called, is_copied = set(range(0, size, 4)), False, False
+        empty, is_called, is_copied, is_making = set(range(0, size, 4)), False, False, False
         saved = {name for name in SAVED if self.state.regs.get(name) == ("E", name)}
         for insn in later:
             if insn.name == "call":
@@ -171,11 +217,11 @@ class Ahead(Places):
             if insn.name == "push" and insn.ops[0] in saved:
                 return False  # registers are kept below the locals
             saved.difference_update(insn.ops[:1])
-        for how, places in self._uses(later):
+        for how, places in self._uses(later, room=size):
             if how == "call":
-                if empty and not is_copied:  # a call for what the constructor gets can come before it
+                if empty and not is_copied:
                     return False
-                is_called = True
+                is_called, is_making = is_called or not is_making, False
             elif how == "free":
                 if is_called and places.start >= size:
                     return True
@@ -183,10 +229,12 @@ class Ahead(Places):
                 is_copied |= places.start == 0 and not is_called
             elif how in ("escape", "made") and is_copied:
                 empty.clear()  # a constructor fills it, or a callee with its result
+                is_making = how == "made"
             elif places.start < size and places.stop > 0:
                 if how not in ("store", "made"):
                     return False
                 is_copied |= how == "made"
+                is_making = how == "made"
                 empty -= {at for at in empty if at in places}
         return is_called and (is_copied or self._is_taken_off(size))
 
@@ -206,29 +254,83 @@ class Ahead(Places):
                 after = [self.code.blocks[at] for at in block.after if at not in seen]
                 ways += [(one, (*way, one)) for one in reversed(after)]
 
+    def _is_touched(self, size: int, is_stored: bool = False) -> bool:
+        """Whether the function can use the room that is made now itself, from then on, or its address. What
+        nobody reads is no local of optimised code, also not one that `is_stored`. It is told only where one
+        way leads to the `ret`."""
+        later, sp, frame = self._later(), self.state.sp, self._frame()
+        if self.is_unoptimised or sp is None or not later or later[-1].name != "ret":
+            return True
+        at, unknown, places, seen = -size, 0, [], []  # `at` is from where `esp` is before that
+        most = 0  # that callees which are not known can have taken off, if none took the room
+        for insn in later:
+            name, ops = insn.name, insn.ops
+            if name == "call":
+                pops = self.pops.get(ops[0]) if isinstance(ops[0], int) else None
+                if pops is None:
+                    unknown, most = unknown + 1, max(-size - at, 0)
+                at += pops or 0
+                continue
+            for index, op in enumerate(ops):
+                if is_stored and index == 0 and (name == "mov" or name in _FLOAT_STORES):
+                    continue
+                if op == "esp" and (index or name == "push"):
+                    places.append((at, 1, unknown, most))
+                elif isinstance(op, Mem) and op.base == "esp":
+                    places.append((at + op.disp, max(op.size, 1), unknown, most))
+                elif isinstance(op, Mem) and op.base == "ebp" and frame is not None:
+                    seen.append(range(frame + op.disp, frame + op.disp + max(op.size, 1)))
+            if name in ("push", "pop"):
+                at += 4 if name == "pop" else -4
+            elif ops and ops[0] == "esp" and name not in _READERS or name == "leave":
+                if name not in ("add", "sub") or not isinstance(ops[1], int):
+                    return True
+                at += (ops[1] - (ops[1] >> 31 << 32)) * (1 if name == "add" else -1)
+        popped = -sp - at  # by all callees that are not known, as the `ret` finds its address
+        for start, width, calls, most in places:  # before the last one of them, a part of it
+            low, high = (popped, popped) if calls == unknown else (0, min(most, popped))
+            seen.append(range(start + low, start + high + width))
+        return popped < 0 or any(one.start < 0 and one.stop > -size for one in seen)
+
     def _is_taken_off(self, size: int) -> bool:
         """Whether a callee that is not known, a pointer or an import, took off the room that is made now:
         up to the end of the function, only what lay there before is."""
-        there, more, pushed, unsure, is_called = -(self.state.sp or 0), 0, 0, 0, False
+        there, more, unsure, is_called = -(self.state.sp or 0), 0, 0, False
         for insn in self._to_the_end():
             name, target = insn.name, insn.ops[0] if insn.ops else None
             if name == "ret":
-                return is_called and more <= there and more + unsure < there + size
+                return is_called and more <= there and (
+                    more + unsure < there + size or not self._is_touched(size, is_stored=True)
+                )
             if name == "call":
                 pops = self.pops.get(target) if isinstance(target, int) else None
                 more += pops or 0 if is_called else 0
-                if pops is None:  # it may take off all that was pushed since then, or nothing
-                    is_called, unsure = True, pushed
+                if pops is None:
+                    # All later ones together take off no more than what was pushed since the first and
+                    # is not cleaned up when the last is called: if one before it did, less is there.
+                    is_called, unsure = True, max(-more, 0)
             elif is_called and name in ("push", "pop"):
                 more += 4 if name == "pop" else -4
-                pushed += 4 if name == "push" else 0
             elif target == "esp" and name not in _READERS or name == "leave":
                 if name not in ("add", "sub") or not isinstance(insn.ops[1], int):
                     return False
                 step = (insn.ops[1] - (insn.ops[1] >> 31 << 32)) * (1 if name == "add" else -1)
                 more += step if is_called else 0
-                pushed += max(-step, 0) if is_called else 0
         return False
+
+
+def _is_for_object(register: str, later: Sequence[Insn]) -> bool:
+    """Whether a copy of `esp` is still to be used for what lies there: by a constructor, by a callee that
+    returns an object, or for a store. A check of the stack compares it only."""
+    for insn in later:
+        name, ops = insn.name, insn.ops
+        if ops == ("ecx", register) and name == "mov" or name == "push" and ops[0] == register or (
+            any(isinstance(op, Mem) and op.base == register for op in ops)
+        ):
+            return True
+        if register in ops or name[0] == "j" or name in ("ret", "leave"):
+            return False
+    return False
 
 
 def is_copying(insn: Insn) -> bool:

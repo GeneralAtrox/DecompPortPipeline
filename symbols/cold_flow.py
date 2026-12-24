@@ -181,13 +181,15 @@ class Flow(Stack):
         opening, is_room = self._opening and source in ("ecx", "edx"), False  # for a local, more often
         if opening and self._opens_with_arguments(4, later):
             opening, value, is_room = False, None, True
-        elif not opening and isinstance(source, str) and self._only_makes_room(later):
+        elif not opening and self._can_make_room(source) and self._only_makes_room(later):
             value, is_room = None, True  # `push ecx; fstp [esp]` passes a `float`, not `ecx`
             self._note_room(4, later)
         else:
             value = state.regs.get(source) if opening else self._value(source, "push")
         if opening and (self.is_unoptimised or self._only_makes_room(later, True)):
             value = None  # what is to be kept is stored with a `mov` after this
+        elif opening:
+            opening = self._is_touched(4) or not self._has_object(later)  # else an argument next to it
         if state.sp is None:
             return
         state.sp -= 4
@@ -204,6 +206,8 @@ class Flow(Stack):
             value = state.stack.get(state.sp)
             state.sp += 4
             drop_below(state, state.sp)
+        if insn.ops[0] == "ecx" and value and value[0] == "S":
+            value = None  # a clean-up: that was the place for the callee's result
         if isinstance(insn.ops[0], str):
             self._write(insn.ops[0], value, on_purpose=False)
 
@@ -270,15 +274,15 @@ class Flow(Stack):
             out.pointers.add(value[1:])
         if target in self.helpers:
             return self._frame_helper(self.helpers[target])
-        function, made = target if isinstance(operand, int) else 0, self._new_object()
-        cleaned = self._cleaned_behind(after, function)
+        function = target if isinstance(operand, int) else 0
+        made, cleaned = self._new_object(function), self._cleaned_behind(after, function)
         self._gather_arguments(function)
         # What lies there before a callee without arguments is for a call around this one: `f(g(), a)`.
         pushed, pops = 0 if function in self.takes_none else len(state.pushes), self.pops.get(function)
         if cleaned and not pops:  # nor is the rest, behind the clean-up for this one
             pushed = min(pushed, cleaned // 4)
         if made is not None:
-            pushed = (made - state.sp) // 4
+            pushed = (made.start - state.sp) // 4
         idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
         out.calls.append(CallSite(
             insn.va, target, frozenset(state.fresh), pushed, cleaned, idle, state.fp > 0
@@ -299,7 +303,9 @@ class Flow(Stack):
             state.sp += pops
             drop_below(state, state.sp)
         if made is not None:
-            self._made(made, function, after)
+            if not pops and cleaned is None:
+                self._settle_arguments(function, made.start)
+            self._made(made, after)
         elif not pops and cleaned is None:  # one `add esp` comes later, for several calls
             self._settle_arguments(function)
         elif not pops and 0 < cleaned < 4 * len(state.pushes):  # the rest is for a call around this one
@@ -353,6 +359,8 @@ class Flow(Stack):
     def _pass_on(self, target: int) -> None:
         """Note what a callee gets in `ecx` and `edx`."""
         value = self.state.regs.get("ecx")
+        if value and value[0] == "A":
+            self.out.builds.add((value[1], target))
         if value and value[0] == "P":
             self.out.events.setdefault(("call", value[1], value[2], target))
             if value[1:] == ("T", 0):

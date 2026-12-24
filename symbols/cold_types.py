@@ -14,7 +14,7 @@ from dataclasses import replace
 from formats.base import BinaryImage
 from symbols.cold_code import ColdImage
 from symbols.cold_facts import (
-    FP_RESERVE, Summary, frame_helpers, object_bytes, takes_x87_arguments, x87_imports,
+    FP_RESERVE, Summary, frame_helpers, object_bytes, result_bytes, takes_x87_arguments, x87_imports,
 )  # fmt: skip
 from symbols.cold_floats import spread_floats
 from symbols.cold_flow import Flow
@@ -67,6 +67,7 @@ class _Recovery(Lineage):
         special |= dict.fromkeys(x87_imports(self.functions, early), -1)
         flow.argument_bytes = {va: summary.argument_bytes for va, summary in early.items()}
         flow.object_bytes = object_bytes(early)
+        flow.result_bytes = result_bytes(early, flow.object_bytes)
         flow.is_unoptimised = is_unoptimised(self.functions, live_registers(early)["ecx"])
         flow.takes_none = takes_none(early, self.pops)
         flow.returns_this = {va for va, summary in early.items() if summary.returns_this}

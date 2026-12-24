@@ -213,8 +213,8 @@ D:\DecompilePipeline\
 │   ├── cold_call_plants.py       # Wrong answers that only calls can correct, asked of these programs
 │   ├── cold_slot_shapes.py       # Three more: arguments stored with `fstp`, copied or made in place, in new room or in what an earlier call left
 │   ├── cold_slot_plants.py       # Wrong answers about such arguments, asked of these programs
-│   ├── cold_object_shapes.py     # One more: objects that constructors make where they are passed, in new room or over earlier arguments
-│   ├── cold_object_plants.py     # Wrong answers about such objects, asked of this program
+│   ├── cold_object_shapes.py     # Two more: objects that constructors make, or callees return, where they are passed, in new room or over earlier arguments
+│   ├── cold_object_plants.py     # Wrong answers about such objects, asked of these programs
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

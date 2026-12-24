@@ -219,5 +219,156 @@ extern "C" void __cdecl Start() {
 """
 
 
+# Objects whose place waits in a register for a call that gives the constructor its argument, objects that
+# a callee returns where they are passed, and callees behind a pointer with other calls between them.
+HELD_SOURCE = START + """
+uint32_t __stdcall CheckDouble(double) { return ticks; }
+void __stdcall NotifyFar() { ticks++; }
+void __stdcall PairFar(uint32_t a, uint32_t b) { ticks += a * b; }
+void __cdecl CountFar(uint32_t a, uint32_t b) { ticks += a * b; }
+uint32_t __stdcall NumFar(uint32_t a) { return ticks * a; }
+uint32_t (__stdcall *ExtCheckDouble)(double) = CheckDouble;
+void (__stdcall *ExtNotifyFar)() = NotifyFar;
+void (__stdcall *ExtPairFar)(uint32_t, uint32_t) = PairFar;
+void (__cdecl *ExtCountFar)(uint32_t, uint32_t) = CountFar;
+uint32_t (__stdcall *ExtNumFar)(uint32_t) = NumFar;
+void __cdecl Keep(uint32_t a) { ticks ^= a; }
+void __cdecl Skip2(uint32_t a, uint32_t b) { ticks += a ^ b; }
+void __cdecl Skip3(uint32_t a, uint32_t, uint32_t) { ticks += a; }
+void __stdcall Std2(uint32_t a, uint32_t b) { ticks += a ^ b; }
+void __cdecl Sink(float what) { blended += what; }
+uint32_t __cdecl NumK(uint32_t a) { return ticks + a; }
+void __cdecl Fill(uint32_t* to) { *to = ticks; }
+class Meter8 {
+public:
+    Meter8();
+    virtual void Virt1();
+    virtual void Virt2();
+    void Send();
+    uint32_t a;
+    float gain;
+};
+Meter8::Meter8() { a = ticks; }
+void Meter8::Virt1() { ticks += a; }
+void Meter8::Virt2() { ticks ^= a; }
+#define ZERO ExtCheckDouble(0.0)
+void __cdecl FarRelay(Meter8* m, float extra) { ZERO; Skip2(m->a, 2); ExtNotifyFar(); Sink(extra); }
+void Meter8::Send() { FarRelay(this, gain); }
+#define FAR(name, body) uint32_t __cdecl name(uint32_t a, uint32_t b) { body return a + b; }
+FAR(FarKnown, ZERO; Skip2(1, 2); ExtNotifyFar();)
+FAR(FarOne, ZERO; Keep(1); ExtNotifyFar(); Skip2(1, 2); ExtNotifyFar();)
+FAR(FarTakes, ZERO; Std2(1, 2); ExtNotifyFar();)
+FAR(FarCleaned, ZERO; ExtCountFar(1, 2); ExtNotifyFar();)
+FAR(FarLast, ZERO; ExtCountFar(1, 2);)
+FAR(FarBetween, ZERO; Keep(a); ExtPairFar(1, 2); Keep(b); ExtNotifyFar();)
+FAR(FarPair, ZERO; ExtPairFar(1, 2); ExtNotifyFar();)
+FAR(FarTwice, ZERO; Skip2(1, 2); ZERO;)
+#define LOCAL(name, body) double __cdecl name(uint32_t a, uint32_t b) { \\
+    double one = blended * 2.0; ExtNotifyFar(); body return one; }
+LOCAL(LocalKnown, Skip2(a, b); ExtCheckDouble(blended * 3.0);)
+LOCAL(LocalMany, Skip2(a, b); ExtPairFar(1, 2); Keep(3); ExtNotifyFar();)
+LOCAL(LocalPairs, ExtPairFar(1, a); ExtPairFar(1, b);)
+LOCAL(LocalCleaned, ExtCountFar(1, a); ExtPairFar(1, b);)
+LOCAL(LocalLast, ExtCountFar(a, b);)
+
+class Mixed {
+public:
+    Mixed(uint32_t x, uint32_t y);
+    Mixed(const Mixed& from);
+    uint32_t a, b, c;
+};
+Mixed::Mixed(uint32_t x, uint32_t y) { a = x; b = y; c = ticks; }
+Mixed::Mixed(const Mixed& from) { a = from.a; b = from.b; c = from.c + 1; }
+class Pair2 {
+public:
+    Pair2(uint32_t x, uint32_t y);
+    Pair2(const Pair2& from);
+    uint32_t a, b;
+};
+Pair2::Pair2(uint32_t x, uint32_t y) { a = x; b = y + ticks; }
+Pair2::Pair2(const Pair2& from) { a = from.a; b = from.b + 1; }
+#define TAKES(name, what) void __cdecl Take##name what {} void __cdecl Pass##name(uint32_t x)
+TAKES(MixedPart, (Mixed)) { Keep(x); TakeMixedPart(Mixed(NumK(x), 4)); }
+TAKES(MixedMid, (Mixed)) { ticks ^= 7; TakeMixedMid(Mixed(NumK(x), 4)); }
+TAKES(PairOpen, (Pair2)) { TakePairOpen(Pair2(NumK(x), 4)); }
+TAKES(PairMid, (Pair2)) { ticks ^= 7; TakePairMid(Pair2(NumK(x), 4)); }
+TAKES(PairReuse, (Pair2)) { Keep(x); TakePairReuse(Pair2(NumK(x), 4)); }
+TAKES(PairBranch, (Pair2)) { if (x) TakePairBranch(Pair2(NumK(x), 4)); Keep(x); }
+TAKES(PairNums, (Pair2, uint32_t)) { TakePairNums(Pair2(NumK(x), NumK(4)), x); }
+TAKES(Pairs, (Pair2, Pair2)) { ticks ^= 7; TakePairs(Pair2(NumK(x), 1), Pair2(NumK(x), 4)); }
+TAKES(PairFarOpen, (Pair2)) { TakePairFarOpen(Pair2(ExtNumFar(x), 4)); }
+TAKES(PairFarMid, (Pair2)) { ticks ^= 7; TakePairFarMid(Pair2(ExtNumFar(x), 4)); }
+
+class NonTriv { public: NonTriv(); NonTriv(const NonTriv& from); uint32_t a, b, c; };
+NonTriv::NonTriv() { a = ticks; b = 2; c = 3; }
+NonTriv::NonTriv(const NonTriv& from) { a = from.a; b = from.b; c = from.c + 1; }
+class Handle { public: Handle(); Handle(const Handle& from); uint32_t a; };
+Handle::Handle() { a = ticks; }
+Handle::Handle(const Handle& from) { a = from.a + 1; }
+NonTriv __cdecl MakeNT() { return NonTriv(); }
+Handle __cdecl MakeHandle() { return Handle(); }
+Pair2 __cdecl MakePair(uint32_t a) { return Pair2(a, 3); }
+void __cdecl UseNT(const NonTriv& one) { ticks += one.a; }
+TAKES(Made, (NonTriv)) { TakeMade(MakeNT()); }
+TAKES(MadeSmall, (Handle)) { TakeMadeSmall(MakeHandle()); }
+TAKES(MadeMid, (NonTriv)) { ticks ^= 7; TakeMadeMid(MakeNT()); }
+TAKES(MadeSmallMid, (Handle)) { ticks ^= 7; TakeMadeSmallMid(MakeHandle()); }
+TAKES(MadeOver, (NonTriv)) { Skip3(x, 1, 2); TakeMadeOver(MakeNT()); }
+TAKES(MadePart, (NonTriv)) { Keep(x); TakeMadePart(MakeNT()); }
+TAKES(MadeSmallOver, (Handle)) { Keep(x); TakeMadeSmallOver(MakeHandle()); }
+TAKES(TwoMade, (Handle, NonTriv)) { ticks ^= 7; TakeTwoMade(MakeHandle(), MakeNT()); }
+TAKES(MadePair, (Pair2, uint32_t)) { TakeMadePair(MakePair(x), x); }
+TAKES(MadePairMid, (Pair2)) { ticks ^= 7; TakeMadePairMid(MakePair(x)); }
+TAKES(HeldMade, (Pair2, Handle)) { ticks ^= 7; TakeHeldMade(Pair2(NumK(x), 1), MakeHandle()); }
+TAKES(MadeFloat, (Handle, float)) { ticks ^= x; TakeMadeFloat(MakeHandle(), blended * 2.0f); }
+void __cdecl LocalMade() { UseNT(MakeNT()); }
+void __cdecl LocalMadeTwice() { NonTriv one = MakeNT(); Keep(1); UseNT(one); }
+void __cdecl LocalHandle() { Handle one = MakeHandle(); Keep(one.a); }
+void __cdecl LocalFilled() { uint32_t one; Fill(&one); Keep(one); }
+void __cdecl LocalsFilled(uint32_t a) { uint32_t one, two; Fill(&one); Fill(&two); Keep(one + two + a); }
+
+class Tiny {  // passes the address of its last byte on, and is no larger for that
+public:
+    Tiny();
+    Tiny(const Tiny& from);
+    uint8_t a, b, c, d;
+};
+void __cdecl Poke(uint8_t* to) { *to = (uint8_t)ticks; }
+Tiny::Tiny() { a = b = c = 1; Poke(&d); }
+Tiny::Tiny(const Tiny& from) { a = b = c = 2; Poke(&d); }
+class User { public: User(); void Tin(); void Hand(); uint32_t a; };
+void __cdecl TakeTin(Tiny, User*) {}
+void __cdecl TakeHand(Handle, User*) {}
+User::User() { a = ticks; }
+void User::Tin() { TakeTin(Tiny(), this); }
+void User::Hand() { TakeHand(MakeHandle(), this); }
+
+Meter8* meter;
+User* user;
+extern "C" void __cdecl Start() {
+    meter = new Meter8;
+    meter->Send();
+    meter->Meter8::Virt1();
+    meter->Meter8::Virt2();
+    ticks += FarKnown(1, 2) + FarOne(1, 2) + FarTakes(1, 2) + FarCleaned(1, 2) + FarLast(1, 2);
+    ticks += FarBetween(1, 2) + FarPair(1, 2) + FarTwice(1, 2);
+    blended += (float)(LocalKnown(1, 2) + LocalMany(1, 2) + LocalPairs(1, 2) + LocalCleaned(1, 2));
+    blended += (float)LocalLast(1, 2);
+    PassMixedPart(1); PassMixedMid(1); PassPairOpen(1); PassPairMid(1); PassPairReuse(1); PassPairBranch(1);
+    PassPairNums(1); PassPairs(1); PassPairFarOpen(1); PassPairFarMid(1);
+    PassMade(1); PassMadeSmall(1); PassMadeMid(1); PassMadeSmallMid(1); PassMadeOver(1); PassMadePart(1);
+    PassMadeSmallOver(1); PassTwoMade(1); PassMadePair(1); PassMadePairMid(1); PassHeldMade(1); PassMadeFloat(1);
+    LocalMade(); LocalMadeTwice(); LocalHandle(); LocalFilled(); LocalsFilled(1);
+    user = new User;
+    user->Tin();
+    user->Hand();
+}
+"""
+
+
 def build_objects_in_place(parent: Path, is_small: bool) -> Probe:
     return build_twice(parent, is_small, "OBJECTS", OBJECT_SOURCE)
+
+
+def build_held_objects(parent: Path, is_small: bool) -> Probe:
+    return build_twice(parent, is_small, "HELD", HELD_SOURCE)

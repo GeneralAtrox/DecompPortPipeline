@@ -11,8 +11,8 @@ And if new room is made next to places that seem left, they are not: the callee 
 Arguments with a call in them begin on a clean stack, Visual C++ takes off before what is left there. So
 a call that proves to be inside another one has only places for that one above it, `f(g(a), h(), b)`.
 
-An object that a constructor makes where it is passed can lie there too. Nothing but the constructor
-writes to it, so `cold_ahead` tells how many of the places are used again.
+An object that a constructor makes where it is passed can lie there too, or one that a callee returns.
+Nothing but that call writes to it, so `cold_ahead` tells how many of the places are used again.
 """
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 
 from symbols.cold_ahead import Ahead
 from symbols.cold_code import Insn, Mem
-from symbols.cold_facts import CallSite, State, Summary
+from symbols.cold_facts import LEFT, CallSite, State, Summary
 
 _MAX_COPY = 0x400  # bytes of one `struct` that are looked at
 
@@ -75,14 +75,16 @@ class Stack(Ahead):
         state.pushes = sorted({*state.pushes, *(at for at, _, _ in needed)}, reverse=True)
         state.open = [one for one in state.open if one not in needed]
 
-    def _settle_arguments(self, target: int) -> None:
-        """Behind a call that took nothing off the stack: what was pushed is not for the next one."""
+    def _settle_arguments(self, target: int, end: int | None = None) -> None:
+        """Behind a call that took nothing off the stack: what was pushed is not for the next one, up to
+        an object at `end` that it returned."""
         state = self.state
         if target in self.takes_none:
             return
         call = len(self.out.calls) - 1
-        left = [(at, below, call) for below, at in enumerate(reversed(state.pushes))]
-        state.pushes = []
+        own = [at for at in state.pushes if end is None or at < end]
+        left = [(at, below, call) for below, at in enumerate(reversed(own))]
+        state.pushes = [at for at in state.pushes if at not in own]
         if self.argument_bytes.get(target):
             state.spent = state.spent + left
         else:
@@ -120,25 +122,37 @@ class Stack(Ahead):
                 end = max(end, places.stop)
         return end
 
-    def _new_object(self) -> int | None:
-        """Where the object lies that a constructor is about to make among the arguments, if one is: its
-        address is in `ecx`, and nothing has been stored there."""
-        state, own = self.state, self.state.regs.get("ecx")
-        if state.sp is None or not own or own[0] != "S" or own[1] < state.sp:
+    def _new_object(self, function: int) -> range | None:
+        """Where the object lies that is about to be made among the arguments, if one is, as far as the
+        callee is seen to use it. A constructor has its address in `ecx`, one that returns it as the first
+        argument, and nothing has been stored there."""
+        state = self.state
+        if state.sp is None:
             return None
-        is_left = any(own[1] == one[0] for one in state.open + state.spent)
-        return own[1] if is_left or own[1] in state.pushes and own[1] not in state.stack else None
+        left = {at for at, _, _ in state.open + state.spent} | self._room()
+        for own, sizes, least in (
+            (state.regs.get("ecx"), self.object_bytes, state.sp),
+            (state.stack.get(state.sp), self.result_bytes, state.sp + 4),
+        ):
+            if own and own[0] == "S" and own[1] >= least and own[1] in left:
+                return range(own[1], own[1] + max(sizes.get(function, 0), 1))
+        return None
 
-    def _made(self, own: int, function: int, after: Sequence[Insn]) -> None:
-        """A constructor made an object at `own`. Where an earlier call left that place, or the one
-        behind the new room, it is used again, with as many of the next ones as the object needs."""
-        state, sp = self.state, self.state.sp
-        free = {at for at in state.pushes if at not in state.stack}
-        free |= {at for at, _, _ in state.open + state.spent}
-        made = range(own - sp, own - sp + max(self.object_bytes.get(function, 0), 1))
+    def _room(self) -> set[int]:
+        """The places among the arguments that have no value yet. What a callee left in `ecx` is none."""
+        return {at for at in self.state.pushes if self.state.stack.get(at, LEFT) == LEFT}
+
+    def _made(self, made: range, after: Sequence[Insn]) -> None:
+        """An object was made there. Where an earlier call left that place, or the one behind the new
+        room, it is used again, with as many of the next ones as the object needs."""
+        state, sp, own = self.state, self.state.sp, made.start
+        free = {at for at, _, _ in state.open + state.spent} | self._room()
+        made = range(own - sp, made.stop - sp)
         places = self._object_places(self._uses(after), made, False, {at - sp for at in free})
         for at in places:
-            state.stack.pop(sp + at, None)
+            value = state.stack.pop(sp + at, None)
+            if at >= made.stop:
+                self._note_entry(value)  # not seen to be of the object: it can be the next argument
         self._written(range(own, sp + places.stop, 4))
 
     def _written(self, places: range) -> None:
@@ -181,7 +195,7 @@ class Stack(Ahead):
         last = next((call for at, _, call in state.open if at == state.sp), None)
         if last is None or self.out.calls[last].target not in self.pops:
             return
-        uses = self._uses(later)
+        uses = self._uses(later, room=size)
         for how, places in uses:
             if how == "call":
                 break
@@ -208,9 +222,9 @@ class Stack(Ahead):
         """Bytes that a callee takes off which is not known, a pointer or an import. It is taken to have
         what was pushed, unless the rest of the block tells: where the function ends, `esp` is back at
         the return address, and a clean-up in between shows what was still there."""
-        state, own = self.state, self._new_object()
-        if own is not None:
-            return own - state.sp  # what a constructor gets lies below its object
+        state, made = self.state, self._new_object(0)
+        if made is not None:
+            return made.start - state.sp  # what a constructor gets lies below its object
         likely = 4 * (len(state.pushes) + len(self._reachable()))
         if state.sp is None:
             return likely
