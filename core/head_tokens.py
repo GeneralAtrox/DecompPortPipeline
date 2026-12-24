@@ -16,9 +16,11 @@ _OPERATOR = re.compile(
 )
 _TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|>>|[<>=!]=|\S")
 _LABEL = re.compile(r"\s*(?!case\b|default\b)\w+\s*:(?!:)")  # `public:` too
+_TYPE_OF = frozenset("decltype typeof __typeof __typeof__".split())  # these give a type
 _WITH_GROUP = frozenset(
-    "__declspec _declspec __attribute__ __attribute throw noexcept alignas decltype __pragma".split()
-)
+    "__declspec _declspec __attribute__ __attribute throw noexcept alignas __pragma".split()
+) | _TYPE_OF
+_BEHIND = frozenset("const volatile throw noexcept".split())  # what stands behind the parameters
 Tokens = list[str]
 
 
@@ -101,11 +103,21 @@ def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
     return _ungrouped(tokens), is_template
 
 
+def _read_clear(head: str) -> tuple[Tokens, bool]:
+    """`_read` with a `>>` as a shift if some `<` or `>` has no partner else: `X<8 >> 1>::f`."""
+    found = _read(head)
+    if _is_unclear(found[0]) and not _is_unclear((shifted := _read(head, True))[0]):
+        return shifted
+    return found
+
+
 def _ungrouped(tokens: Tokens) -> Tokens:
-    """The tokens without what a compiler is told of a declaration, as by `__declspec(...)`."""
+    """The tokens without what a compiler is told of a declaration, as by `__declspec(...)`. Of what
+    gives a type, as `decltype(...)`, the word stays, or a name behind it would be the type."""
     kept, at = [], 0
     while at < len(tokens):
         if tokens[at] in _WITH_GROUP and tokens[at + 1 : at + 2] == ["("]:
+            kept += [tokens[at]] if tokens[at] in _TYPE_OF else []
             at = (_close(tokens, at + 1) or len(tokens)) + 1
         else:
             kept.append(tokens[at])
@@ -120,6 +132,22 @@ def _behind_templates(head: str) -> Iterator[Tokens]:
     for at, token in enumerate(tokens):
         if token == "template" and tokens[max(at - 1, 0)] not in ("::", ".", "->"):
             yield tokens[at + 1 : at + 3]
+
+
+def _is_nameless(head: str, is_scope: bool) -> bool:
+    """Whether a head in which no name was found may still be that of a function, whose name another
+    compiler knows as a word of its language: `int final(int x)`, and `int typeof(int x)`, which is
+    not the type that `typeof(x) y` has, as nothing is behind it. `is_scope` says that it reads as
+    that of a class or a namespace, as `struct S alignas(int x)` does."""
+    if not is_scope and "(" in _cut(_read(head)[0], ":"):
+        return True
+    tokens = _cut(_TOKEN.findall(_MARKS.sub(" ", head)), ":")
+    for at in _outside(tokens) if is_scope else range(len(tokens)):
+        if tokens[at] in _WITH_GROUP and tokens[at + 1 : at + 2] == ["("]:
+            behind = "".join(tokens[(_close(tokens, at + 1) or len(tokens)) + 1 :][:1])
+            if not re.match(r"\w|[*&:(]", behind) or behind in _BEHIND:
+                return True
+    return False
 
 
 def _is_instance_head(head: str) -> bool:

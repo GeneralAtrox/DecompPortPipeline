@@ -19,8 +19,6 @@ _VALUES = re.compile(r"=\s*(\{)")
 _POINTER = re.compile(r"(\(\s*(?:\w+\s+|\w+\s*::\s*)*[*&]\s*(?:const\b\s*)?)(\w+)(\s*\)\s*\()")
 _STOP = re.compile(f"[;{{}}{HEADER}]")
 _BRACE = re.compile(r"[{}]")
-_NOT_PUBLIC = re.compile(r"\b(?:static|constexpr|_*(?:force)?inline_*)\b")
-_IN_CLASS = re.compile(r"\b(?:class|struct|union)\b")
 # Blanks between a word and a sign mean nothing. Those before a literal are left, as in `L "a"`.
 _IDLE = re.compile(r"(?<=\w) (?=[^\w\s\"])|(?<=[^\w\s\"]) (?=\w)")
 
@@ -71,12 +69,6 @@ class Body(NamedTuple):
 
     scopes: str
     text: str
-
-    @property
-    def is_hidden(self) -> bool:
-        """Whether its head keeps it from being a function that every file can call."""
-        head = self.text.partition("{")[0]
-        return bool(_NOT_PUBLIC.search(head) or _IN_CLASS.search(self.scopes))
 
 
 def bodies(code: str, *, has_statements: bool = False) -> Iterator[tuple[Body, int, int]]:

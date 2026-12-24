@@ -275,7 +275,25 @@ HELPERS = {
         f"{_CMP}\nint f(int* a) {{ a[2] = Cmp()(a[3], a[4]); {_ORDERS}", _SWAP
     ),
 }  # fmt: skip
+# A word of a later C++, or of another compiler, may be the name of a function.
+HELPERS |= {
+    f"one that is called `{word}`": Helper(
+        f"inline int {word}(int x) {BODY}\n{_USE.replace('h(a)', f'{word}(a)')}"
+    )
+    for word in ("decltype", "typeof", "alignas", "noexcept", "final")
+}
+HELPERS["one that is called `alignas`, behind the `struct` that it gives"] = Helper(
+    f"inline struct S alignas(int x) {_S_BODY}\n{_USE.replace('h(a)', 'alignas(a).n')}", _GIVES_S
+)
 CONTROLS = {
+    "one that gives a `__typeof__`": Helper(
+        "__typeof__(q(0)) f(int a) { return q(a) * 3; }\n", compilers=(GC,)
+    ),
+    "classes with two `__declspec` and for a `sizeof`": Helper(
+        "template<> struct X<sizeof(int)> { int n; };\n"
+        "struct __declspec(novtable) __declspec(novtable) Z { int n; };\nint f(int a) { return q(a) * 3; }\n",
+        f"{KNOWN}template<int N> struct X {{}};\n", compilers=(MSVC,),
+    ),
     "a helper of the header": Helper(_USE, f"{KNOWN}static inline int h(int x) {BODY}\n"),
     "a header's class with its member": Helper(
         "int f(V* v, int a) { return v->m(a) * 3 + q(a); }\n",

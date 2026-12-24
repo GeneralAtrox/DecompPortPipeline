@@ -11,15 +11,14 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from itertools import chain
 from typing import NamedTuple
 
 from core.c_phases import _BLANK
 from core.head_tokens import (
-    _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _behind_templates, _close, _cut, _is_instance_head,
-    _is_unclear, _open, _outside, _read, _scope_sign,
+    _TYPE_OF, _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _behind_templates, _close, _cut, _is_instance_head,
+    _is_nameless, _is_unclear, _open, _outside, _read, _scope_sign,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -118,6 +117,8 @@ def _last_name(tokens: Tokens) -> tuple[Path, int] | None:
             before = (_open(tokens, before) or 0) - 1
             if before < 0 or not _is_name(tokens[before]):  # `X<1<2>::m`
                 return (None, *path), 0
+        if before >= 0 and tokens[before] in _TYPE_OF:  # `decltype(v)::f`
+            return (None, *path), 0
         if before < 0 or not _is_name(tokens[before]):  # `int ::f(int)`
             break
         path.insert(0, tokens[before])
@@ -324,7 +325,7 @@ def definitions(code: str) -> Iterator[Definition]:
                 names = (None,) if scope.is_block else (*names, *scope.names)
         return names
 
-    def found(paths: Iterator[Path], place: tuple[int, int], tokens: Tokens, is_template: bool,
+    def found(paths: Iterable[Path], place: tuple[int, int], tokens: Tokens, is_template: bool,
               is_variable: bool, is_special: bool = False) -> Iterator[Definition]:  # fmt: skip
         names = around("friend" in tokens)
         is_template |= any(scope.is_template for _, scope, _ in scopes)
@@ -371,15 +372,18 @@ def definitions(code: str) -> Iterator[Definition]:
                 seen_outside.update(_seen_names(head, is_hidden, is_c))
             if mark == "{":
                 tokens, is_template = _read(head)
-                scope = _scope_of(tokens, is_template)
+                scope, names = _scope_of(tokens, is_template), []
                 if not tokens and since_brace < place[0] and not is_inner:  # `int f(a) int a; {`
-                    place = since_brace, at + 1
-                    for one in code[since_brace:at].split(";"):
-                        yield from found(_functions(_read(one)[0]), place, [], False, False)
+                    place, parts = (since_brace, at + 1), code[since_brace:at].split(";")
+                    names = [path for one in parts for path in _functions(_read(one)[0])]
+                    yield from found(names, place, [], False, False)
                 elif scope is None and tokens and tokens[0] not in _CONTROL and tokens[-1] != "=":
-                    names = chain(_functions(tokens), _functions(_read(head, True)[0]))
+                    names = [*_functions(tokens), *_functions(_read(head, True)[0])]
                     is_special = not is_template and any(True for _ in _behind_templates(head))
                     yield from found(names, place, tokens, is_template, False, is_special)
+                is_named = names or is_inner or depth or tokens[-1:] == ["="]
+                if not is_named and _is_nameless(head, scope is not None):
+                    yield Definition((), origins.is_own(*place), False, is_unclear=True)
                 ahead = None if is_inner else head if depth else _behind_type(head)
                 scopes.append((
                     depth, scope or _Scope(is_block=True), None if ahead is None else (ahead, place[0])

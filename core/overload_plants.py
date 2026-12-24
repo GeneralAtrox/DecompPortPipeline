@@ -3,7 +3,8 @@ target `f(int)`, whatever hides the difference. The object shows nothing of a fu
 into its callers, and that it is `inline` may only be said by a declaration of it, far away.
 
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
-texts alone, with symbols that these compilers gave. The cases are in `overload_cases`.
+texts alone, with symbols that these compilers gave. The cases are in `overload_cases`
+and `overload_picks`.
 """
 from __future__ import annotations
 
@@ -11,7 +12,8 @@ from collections.abc import Callable
 from itertools import product
 from pathlib import Path
 
-from core.overload_cases import KNOWN, PICKS, READ, TAGGED, TYPES, UNITS
+from core.overload_cases import KNOWN, UNITS
+from core.overload_picks import PICKS, READ, TAGGED, TYPES
 from core.overloads import Target
 from core.symbol_scopes import symbol_names
 from core.symbol_types import symbol_signature
@@ -57,6 +59,11 @@ def _picked(own: str, symbol: str) -> int:
     return int(chosen.text.rpartition("{")[2].strip(";} ")) if chosen else 0
 
 
+def _tagged(text: str) -> set[str]:
+    named = Types([text]).named
+    return {name for name, found in named.items() if any(one.kind == "class" for one in found)}
+
+
 def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, Checks]:
     faults, controls = _unit_plants(refusal, compilers)
     controls |= {
@@ -68,7 +75,7 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
         f"the function of {symbol} in `{own}`": _picked(own, symbol) == number
         for own, wanted in PICKS for symbol, number in wanted.items()
     }  # fmt: skip
-    controls |= {f"what `{text}` tags": Types([text]).tagged == wanted for text, wanted in TAGGED.items()}
+    controls |= {f"what `{text}` tags": _tagged(text) == wanted for text, wanted in TAGGED.items()}
     return faults, controls
 
 

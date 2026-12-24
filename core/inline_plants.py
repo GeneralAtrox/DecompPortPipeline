@@ -36,7 +36,10 @@ from matching.permuter_batch import symbol_of
 from matching.variant_compile import CompilerBackend
 
 Checks = dict[str, bool]
+_NAMELESS = "the source also defines something whose name can't be told"
 LOCAL = SourcePolicy(allow_tu_local_inline=True)
+
+
 def _backends() -> dict[str, CompilerBackend]:
     found = {MSVC: msvc(), **_codewarriors()}
     return {name: found[name] for name in (MSVC, GC) if name in found}
@@ -71,7 +74,7 @@ def _is_text_taken(
         if not (bool(left) == is_seen == (compiler in helper.leaves)):
             raise ValueError(f"{compiler} leaves {left}, which was not foreseen: {helper.own}")
         why = expansion_refusal(job, source, folder, policy, unit=made, symbol=name)
-    if why and not why.startswith("the source also defines another function, inlined or not"):
+    if why and not why.startswith(("the source also defines another function, inlined or not", _NAMELESS)):
         raise ValueError(f"refused for another reason: {why}")
     return why is None
 

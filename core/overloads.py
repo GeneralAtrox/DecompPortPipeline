@@ -9,21 +9,24 @@ same. If still more than one may be meant, none is: then no change of either is 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from functools import cached_property, lru_cache
 from itertools import product, zip_longest
 
 from core.c_phases import code_readings
-from core.definition_scan import _DIRECTIVE, Definition, _read, definitions
-from core.head_tokens import _TOKEN, _behind_templates
+from core.definition_scan import _DIRECTIVE, Definition, definitions
+from core.head_tokens import _TOKEN, _behind_templates, _read_clear
 from core.symbol_scopes import Path, SymbolName, symbol_names
 from core.symbol_types import MEMBER, Signature, Type, as_parameter, symbol_signature
-from core.unit_text import _NOT_PUBLIC, Body, blanked, bodies, marked
+from core.unit_text import Body, blanked, bodies, marked
 from core.written_types import Owner, Types
 
 Parts = tuple[tuple[bool, bytes], ...]
 _CONVERSION = re.compile(r"\boperator\b\s*(\w[^()]*)\(")
 _IN_C = re.compile(r'\bextern\s*""')
+_IN_CLASS = re.compile(r"\b(?:class|struct|union)\b")
+_INLINE = re.compile(r"\b(?:constexpr|_*(?:force)?inline_*)\b")
+_SIGNS = re.compile(rf'{_INLINE.pattern}|\bstatic\b|{_IN_C.pattern}')
 _NO_MARKS = bytes.maketrans(b"\x01\x02", b"  ")
 
 
@@ -157,7 +160,7 @@ class _Text:
             body: None
             for code in marked((True, text) for _, text in self.parts)
             for body, *_ in bodies(_DIRECTIVE.sub("", code), has_statements=True)
-            if "(" in body.text and any(_says(body, sign) for sign in (_NOT_PUBLIC, _IN_C))
+            if _SIGNS.search(f"{blanked(body.scopes)} {_head(body)}")
         }
 
 
@@ -180,16 +183,16 @@ class Target:
         named = [body for body in dict.fromkeys(found) if self._is_named(body)]
         counts = {body: self._open(body) for body in named}
         fits = [body for body in named if counts[body] is not None]
-        fits = [body for body in fits if not counts[body]] or fits
         if len(fits) > 1 and self.is_public:
-            fits = [body for body in fits if not (body.is_hidden or self._is_said(body, _NOT_PUBLIC))]
+            fits = [
+                body for body in fits
+                if not (_IN_CLASS.search(body.scopes) or self._is_said(body, _is_hidden))
+            ]  # fmt: skip
+        fits = [body for body in fits if not counts[body]] or fits
         return fits[0] if len(fits) == 1 else None
 
     def _is_named(self, body: Body) -> bool:
-        head = _head(body)
-        scopes = f"{blanked(body.scopes)} {{ " if body.scopes else ""
-        text = f"{scopes}{head}{{}}{'}' * scopes.count('{')}"
-        found = [one for one in definitions(text) if not (one.is_variable or one.is_template)]
+        found = [one for one in _defined(body) if not (one.is_variable or one.is_template)]
         return has_name(found, self.names, True)
 
     def _open(self, body: Body) -> int | None:
@@ -208,29 +211,19 @@ class Target:
             return _sum([1, self._open_scopes(written, owners)])
         # A name of C, which has no overloads but those of C++. It is that of no class's member.
         types = self.text.types
-        if all(any(a[2] and types.is_class(a[0]) for a in one) for one in types.owners(written.names[:-1])):
+        if all(any(a[2] and types.is_class(a[0]) for a in one) for one in written.owners):
             return None
-        return int(not self._is_said(body, _IN_C))
+        return int(not self._is_said(body, _is_in_c))
 
     def _open_scopes(self, written: Signature, meant: set[tuple[Owner, ...]]) -> int | None:
         """How much is open of whether the function belongs where the symbol says."""
-        may_be = self.text.types.owners(written.names[:-1])
-        counts = [_open_owners(a, b) for a, b in product(may_be, meant)]
+        counts = [_open_owners(a, b) for a, b in product(written.owners, meant)]
         fits = [one for one in counts if one is not None]
-        return min(fits) + int(len(may_be) > 1) if fits else None
-
-    def _is_beside(self, written: Signature, declared: Signature) -> bool:
-        """Whether a function stands in the scope of a declaration. That says all of its scopes, so the
-        function has none that it lacks, and none is not one of them: `N::f` is not the global `f`."""
-        both = (self.text.types.owners(one.names[:-1]) for one in (written, declared))
-        return any(
-            len(a) >= len(b) and bool(a) == bool(b) and _open_owners(a, b) is not None
-            for a, b in product(*both)
-        )
+        return min(fits) + int(len(written.owners) > 1) if fits else None
 
     def _signature(self, body: Body) -> Signature | None:
         head = _head(body)
-        tokens, is_template = _read(head)
+        tokens, is_template = _read_clear(head)
         found = _CONVERSION.search(head)
         result = _TOKEN.findall(found[1]) if found else None
         is_instance = not is_template and any(True for _ in _behind_templates(head))
@@ -244,25 +237,50 @@ class Target:
     def _last_names(self) -> Iterator[str]:
         return (name for name in dict.fromkeys(one.path[-1] for one in self.names) if name)
 
-    def _is_said(self, body: Body, sign: re.Pattern[str]) -> bool:
-        """Whether the head of the function has the sign, or a declaration of it: what one of them
+    def _is_said(self, body: Body, says: Callable[[Body], bool]) -> bool:
+        """Whether the head of the function says something, or a declaration of it: what one of them
         says stands for all, wherever it is."""
-        if _says(body, sign):
+        if says(body):
             return True
         written, words = self._signature(body), [name.strip("~") for name in self._last_names()]
         return written is not None and any(
-            _says(one, sign) and self._is_named(one)
-            and (other := self._signature(one)) is not None and open_signature(other, written) == 0
-            and self._is_beside(written, other)
+            says(one) and (other := self._signature(one)) is not None
+            and (other.is_typed or self._is_named(one))
+            and open_signature(other, written) == 0 and _is_beside(written, other)
             for one in self.text.declarations
             if "operator" in one.text or any(word in one.text for word in words)
         )  # fmt: skip
+
+
+def _is_beside(written: Signature, declared: Signature) -> bool:
+    """Whether a function surely stands in the scope of a declaration. That says all of its scopes, so
+    the function has none that it lacks, and none is not one of them: `N::f` is not the global `f`."""
+    return all(
+        len(a) >= len(b) and bool(a) == bool(b) and _open_owners(a, b) is not None
+        for a, b in product(written.owners, declared.owners)
+    )
 
 
 def _head(body: Body) -> str:
     return blanked(body.text.partition("{")[0]).rstrip("; ")
 
 
-def _says(body: Body, sign: re.Pattern[str]) -> bool:
-    scopes = blanked(body.scopes) if sign is _IN_C else ""
-    return sign.search(f"{scopes} {_head(body)}") is not None
+@lru_cache(maxsize=4096)
+def _defined(body: Body) -> tuple[Definition, ...]:
+    """What `definition_scan` finds in the function alone, or in a declaration of it."""
+    scopes = f"{blanked(body.scopes)} {{ " if body.scopes else ""
+    return tuple(definitions(f"{scopes}{_head(body)}{{}}{'}' * scopes.count('{')}"))
+
+
+def _is_in_c(body: Body) -> bool:
+    return _IN_C.search(f"{blanked(body.scopes)} {_head(body)}") is not None
+
+
+def _is_hidden(body: Body) -> bool:
+    """Whether the head keeps the function from being one that every file can call, and of which there
+    is one copy. A `static` in a class does not, nor does that of `static int V::f()`."""
+    head = _head(body)
+    if _INLINE.search(head):
+        return True
+    is_static = re.search(r"\bstatic\b", head) and not _IN_CLASS.search(body.scopes)
+    return bool(is_static) and all(one.is_local for one in _defined(body))

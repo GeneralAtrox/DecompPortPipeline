@@ -6,7 +6,7 @@ A type is a word such as `int`, or a tuple: ("P", type) a pointer, ("R", type) a
 "const", type) with its qualifiers, ("A", length, type) an array, ("F", result, parameters) a
 function, ("N", 5) a number, ("M",) a pointer to a member of a class, ("C", names) a class or an
 enumeration, each name with the arguments of its template or None. None is a type that can't be
-read. ("?", word) is one that a text names and does not declare.
+read. ("?", names) is one that a text names, and of which it does not tell what it is.
 """
 from __future__ import annotations
 
@@ -34,13 +34,16 @@ _POINTERS = dict(zip("PQRS", _QUALIFIERS.values()))
 
 class Signature(NamedTuple):
     """`names` are those of the scopes and the function, each with the arguments of its template or
-    None. `parameters` is None where they can't be told, and `result` is that of a conversion."""
+    None. `parameters` is None where they can't be told, and `result` is that of a conversion. Only
+    a function in a text has `owners`, see `Types.owners`, and may be declared by a type alone."""
 
     names: tuple[tuple[str, tuple | None], ...] = ()
     parameters: tuple[Type, ...] | None = None
     is_const: bool = False
     is_instance: bool = False
     result: Type = None
+    owners: frozenset[tuple[tuple[str | None, tuple | None, bool], ...]] = frozenset()
+    is_typed: bool = False
 
 
 def qualified(words: tuple[str, ...], inner: Type) -> Type:
