@@ -19,7 +19,8 @@ from modes.mode_a_lint import LintPolicy
 
 type Folder = str | os.PathLike[str]
 MODE_B = "mode_b"
-ADAPTERS = ("bw1_adapter", "generic_dtk", "generic_splat")
+_HASH_LISTS = ("*.sha1", "*.sha", "config/*.sha1", "config/*.sha")
+ADAPTERS = ("bw1_adapter", "generic_dtk", "generic_msvc", "generic_splat")
 
 
 class AdapterError(ValueError):
@@ -189,6 +190,10 @@ def get_adapter(name: str) -> ProjectAdapter:
             from projects.generic_dtk import DtkAdapter
 
             return DtkAdapter()
+        case "generic_msvc":
+            from projects.generic_msvc import MsvcAdapter
+
+            return MsvcAdapter()
         case "generic_splat":
             from projects.generic_splat import SplatAdapter
 
@@ -231,3 +236,9 @@ def read_sha1_list(text: str) -> dict[str, str]:
         if len(digest) == 40 and name.strip(" *"):
             found[name.strip(" *").replace("\\", "/")] = digest.lower()
     return found
+
+
+def read_hash_lists(root: Path) -> dict[str, str]:
+    """{path from the root: hash} of every such list at the top of a project or in its `config`."""
+    paths = (path for pattern in _HASH_LISTS for path in sorted(root.glob(pattern)))
+    return {name: digest for path in paths for name, digest in read_sha1_list(read_input(path)).items()}

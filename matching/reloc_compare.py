@@ -155,6 +155,8 @@ class RelocComparer:
         kinds = {target.target_kind, compiled.target_kind}
         wrong = f"refers to {label(compiled)}, target has {label(target)}"
         if _is_defaulted_destructor(target, compiled):
+            if target.target_kind == "self":  # the slot of a vtable that leads to the function
+                return None if target.addend == compiled.addend else wrong
             compiled = dataclasses.replace(compiled, target_name=target.target_name)
         if "outside" in kinds:
             return f"branch to no known symbol: {wrong}"

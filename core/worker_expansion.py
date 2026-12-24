@@ -203,6 +203,7 @@ def expansion_refusal(
     job, source: bytes, folder: Path, policy: SourcePolicy = STRICT, *,
     headers: Sequence[Path] = (), unit: ObjectUnit | None = None, symbol: str = "",
     baseline_source: bytes | None = None, baseline_unit: ObjectUnit | None = None,
+    is_proven: Callable[[str], bool] = lambda name: False,
 ) -> str | None:  # fmt: skip
     """Why the expanded source may not count as a match, or None. `folder` is that of the compile,
     with every file in it that the source includes. `headers` are the files and folders that are
@@ -211,7 +212,7 @@ def expansion_refusal(
 
     `baseline_source` is a whole unit from before `symbol` was filled in, and `baseline_unit` the
     object of that, compiled as `aligned` with the source. Only what differs from them is judged,
-    and all else that they declare has to stay."""
+    and all else that they declare has to stay. `is_proven` is for `extra_definition`."""
     name = Path(job.toolchain.command[-1]).name.lower()
     if name not in PREPROCESS:
         return f"{name} cannot show what the macros become"
@@ -240,7 +241,7 @@ def expansion_refusal(
     if unit is None:
         return None
     left_out = None if before is None else was_left_out(lambda: before, parts, symbol)
-    extra = baseline_unit and extra_definition(unit, symbol, baseline_unit, left_out)
+    extra = baseline_unit and extra_definition(unit, symbol, baseline_unit, left_out, is_proven)
     extra = extra or own_definition(
         unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline,
         baseline_parts=before,

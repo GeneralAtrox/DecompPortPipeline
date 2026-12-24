@@ -34,6 +34,9 @@ _HIGH = {"R_PPC_ADDR16_HA": 0x8000, "R_PPC_ADDR16_HI": 0}  # what is added befor
 _LOW = "R_PPC_ADDR16_LO"
 _UNKNOWN = "unresolved"
 _START_UP_BYTES = 32
+# Offsets in the thread's block, which `fs` leads to. The C run-time defines the names, and no map
+# lists them.
+_THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
 
 
 def small_data_register(code: bytes, offset: int) -> int:
@@ -111,6 +114,9 @@ class LinkedTarget:
         for name, vas in self._vas_of.items():
             for va in vas:
                 self._name_at.setdefault(va, name)
+        if image.arch == "x86_32":
+            for name, offset in _THREAD_BLOCK.items():
+                self._vas_of.setdefault(name, {offset})
         self._bases = _small_data_bases(image) if image.arch == "ppc_32_be" else {}
 
     def slice_for(
@@ -217,7 +223,10 @@ class LinkedTarget:
             return RelocSite(site.offset, site.kind, "address", _UNKNOWN)
         at_end = site.target_kind == "self" and address == span.stop
         if address in span or at_end:
-            return RelocSite(site.offset, site.kind, "self", symbol_id, address - span.start)
+            return RelocSite(
+                site.offset, site.kind, "self", symbol_id, address - span.start,
+                has_vector_twin=self._has_vector_twin(symbol_id, span.start),
+            )  # fmt: skip
         base = address - site.addend & (1 << (64 if "_64" in self.image.arch else 32)) - 1
         section = self._section(base, len(site.target_const_bytes or b""))
         storage = self._storage(site, base, section, register)
@@ -230,7 +239,7 @@ class LinkedTarget:
             storage,
             name,
             site.addend,
-            has_vector_twin=self._has_vector_twin(without_local_index(name)),
+            has_vector_twin=self._has_vector_twin(without_local_index(name), base),
         )
         if section is None or section.bss or not site.target_const_bytes:
             return plain
@@ -281,9 +290,10 @@ class LinkedTarget:
         name = without_local_index(wanted)
         return is_real_name(name) and address not in self._vas_of.get(name, {address})
 
-    def _has_vector_twin(self, name: str) -> bool:
+    def _has_vector_twin(self, name: str, address: int) -> bool:
+        """Whether the class has a vector deleting destructor of its own, elsewhere than here."""
         twin = VECTOR_DELETE + name.removeprefix(SCALAR_DELETE)
-        return name.startswith(SCALAR_DELETE) and twin in self._vas_of
+        return name.startswith(SCALAR_DELETE) and address not in self._vas_of.get(twin, {address})
 
     def _name(self, address: int, wanted: str, *, by_content: bool = False) -> str:
         """The name to show for an address: the compiled one where that is known to be right.

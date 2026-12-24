@@ -21,8 +21,8 @@ from projects.base import (
     GateCheck,
     LinkGateResult,
     StyleCard,
+    read_hash_lists,
     read_input,
-    read_sha1_list,
     sha1_of,
     workspace_path,
 )
@@ -39,7 +39,6 @@ _ASSEMBLY = {"hasm": ".s", "asm": ".s"}
 _UNDECOMPILED = re.compile(r"INCLUDE_ASM\s*\(|#pragma\s+GLOBAL_ASM")
 _SYMBOL = re.compile(r"^\s*([A-Za-z_.$][\w.$@]*)\s*=\s*(0x[0-9A-Fa-f]+)\s*;[ \t]*(?://[ \t]*(.*))?$", re.MULTILINE)
 _ATTRIBUTE = re.compile(r"(\w+):(\S+)")
-_HASH_LISTS = ("*.sha1", "*.sha", "config/*.sha1", "config/*.sha")
 _COMMON = ("s8/u8, s16/u16, s32/u32, f32/f64 as the project's headers have them.",)
 _STYLE = StyleCard((
     *_COMMON,
@@ -252,9 +251,7 @@ class SplatAdapter:
         the right one."""
         root = workspace_path(workspace)
         wanted = {_below(root, c.target): c.sha1 for c in splat_configs(root) if c.sha1}
-        for pattern in _HASH_LISTS:
-            for path in sorted(root.glob(pattern)):
-                wanted |= read_sha1_list(read_input(path))
+        wanted |= read_hash_lists(root)
         return {name: sha1_of(root / name) == digest for name, digest in wanted.items()}
 
     def run_link_gate(

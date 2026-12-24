@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from symbols.plant_report import PlantReport
 
 MAX_SHOWN = 40
+MSVC_SUITE = "generic MSVC adapter"
 
 
 @dataclass(frozen=True)
@@ -135,10 +136,16 @@ def _run_plants(as_json: bool) -> int:
     from core.onboard_gates import print_gates
     from modes.mode_plants import run_mode_plants, suites
     from projects.authentic import authentic_sources
+    from projects.msvc_plants import run_msvc_plants
 
-    if missing := suites()[1]:
-        print(f"not run, no compiler here: {', '.join(missing)}", file=sys.stderr)
     reports = {"workspace audit": run_audit_plants(), **run_mode_plants(authentic_sources())}
+    missing = list(suites()[1])
+    if (msvc := run_msvc_plants()) is None:
+        missing.append(MSVC_SUITE)
+    else:
+        reports[MSVC_SUITE] = msvc
+    if missing:
+        print(f"not run, no compiler here: {', '.join(missing)}", file=sys.stderr)
     return print_gates(reports, "audit --plant", as_json)
 
 

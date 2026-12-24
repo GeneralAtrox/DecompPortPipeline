@@ -96,6 +96,19 @@ def _two_constants(first: str, second: str) -> SliceRecord:
     return _record(_X86, bytes.fromhex("d90500000000 d90500000000 c3"), relocs)
 
 
+def _own_slot(place: int = 0, **facts: bool) -> tuple[SliceRecord, SliceRecord]:
+    """push [slot]; ret, in a scalar destructor. The slot of its class's table leads to itself: the
+    object asks for the vector destructor there, whose default is the scalar one."""
+    scalar, vector = "??_GThing@@UAEPAXI@Z", "??_EThing@@UAEPAXI@Z"
+    code, kind = bytes.fromhex("ff3500000000 c3"), "IMAGE_REL_I386_DIR32"
+    linked = RelocSite(0, kind, "self", scalar, place, **facts)
+    asked = RelocSite(0, kind, "extern", vector, 0, weak_default=scalar)
+    return tuple(
+        _record(_X86, code, [RelocSite(2, kind, "const", "??_7Thing@@6B@", 0, _b64(bytes(4)), (one,))])
+        for one in (linked, asked)
+    )
+
+
 def ppc_sample(
     real: int = ONE,
     real_name: str = "@12",
@@ -183,6 +196,11 @@ def planted_faults() -> Iterator[Fault]:
     yield Fault(2, _X86, "vector destructor with a body", x86_sample(callee=scalar),
                 x86_sample(callee=vector), _only_reference)  # fmt: skip
     yield Fault(2, _X86, "target has both destructors", twins, weak, _only_reference)
+    for name, (slot, wrong) in {
+        "destructor with a twin elsewhere": _own_slot(has_vector_twin=True),
+        "slot behind the destructor's start": _own_slot(4),
+    }.items():
+        yield Fault(2, _X86, name, slot, wrong, _only_reference)
     for name in ("__real@4@3fff8000000000000000", "lbl_00403000", "0x00403000"):
         variable = x86_sample(real_name=name, real_kind="data")
         yield Fault(2, _X86, f"literal for variable {name}", variable, x86, _only_reference)
@@ -242,6 +260,7 @@ def correct_answers() -> dict[str, tuple[SliceRecord, SliceRecord]]:
                 callee="??_EThing@@UAEPAXI@Z", weak_default="??_GThing@@UAEPAXI@Z"
             ),
         ),
+        "x86 destructor in its own table": _own_slot(),
         "x86 equal constants": (
             _two_constants("lbl_00402000", "lbl_00402004"),
             _two_constants("_kA", "_kB"),

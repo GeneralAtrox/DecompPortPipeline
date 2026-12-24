@@ -37,7 +37,7 @@ def needs(*paths: Path) -> None:
 
 
 def test_registry():
-    assert set(ADAPTERS) == {"bw1_adapter", "generic_dtk", "generic_splat"}
+    assert set(ADAPTERS) == {"bw1_adapter", "generic_dtk", "generic_msvc", "generic_splat"}
     for name in ADAPTERS:
         adapter = get_adapter(name)
         assert isinstance(adapter, ProjectAdapter) and adapter.adapter_id == name

@@ -145,7 +145,9 @@ def _is_resized(now: _Contents, before: _Contents, name: str) -> bool:
     return abs(new.size - old.size) >= _MOST_PADDING
 
 
-def _changes(now: _Contents, before: _Contents, name: str) -> Iterator[str]:
+def _changes(
+    now: _Contents, before: _Contents, name: str, is_proven: Callable[[str], bool]
+) -> Iterator[str]:
     """What the unit had before and has no longer as it was. What only the function `name` used
     may go: a `static` that nothing calls, and a header's inline function."""
     for old in before.defined.values():
@@ -153,7 +155,8 @@ def _changes(now: _Contents, before: _Contents, name: str) -> Iterator[str]:
             continue
         what = "another function" if old.is_function else "a variable"
         if old.name in now.defined:
-            if now.of(old.name) != before.of(old.name) or _is_resized(now, before, old.name):
+            is_other = now.of(old.name) != before.of(old.name) or _is_resized(now, before, old.name)
+            if is_other and not (old.is_function and is_proven(old.name)):
                 yield f"{what}, not as it was before: {old.name}"
         elif old.storage_class == "external" and not (
             old.is_weak or before.sections[old.section_index].is_replaceable
@@ -170,10 +173,12 @@ def _special_sections(unit: ObjectUnit) -> Counter[Content]:
     )  # fmt: skip
 
 
-def _known_symbols(unit: ObjectUnit, name: str, baseline: ObjectUnit) -> frozenset[str] | str:
+def _known_symbols(
+    unit: ObjectUnit, name: str, baseline: ObjectUnit, is_proven: Callable[[str], bool]
+) -> frozenset[str] | str:
     """The symbols that the unit had before, or what has changed of them."""
     now, before = _Contents(unit), _Contents(baseline)
-    if changed := next(_changes(now, before, name), None):
+    if changed := next(_changes(now, before, name, is_proven), None):
         return changed
     left = before.counted()
     shared = {(s.name, s.size) for s in baseline.symbols if s.storage_class == "common"}
@@ -191,17 +196,21 @@ def _known_symbols(unit: ObjectUnit, name: str, baseline: ObjectUnit) -> frozens
 def extra_definition(
     unit: ObjectUnit, name: str, baseline_unit: ObjectUnit | None = None,
     was_left_out: Callable[[SymbolDef], bool] | None = None,
+    is_proven: Callable[[str], bool] = lambda name: False,
 ) -> str | None:  # fmt: skip
     """What the object defines besides the function `name`, or None. With `baseline_unit`, the
     object of the unit before that function was filled in, whatever was in it has to be there
     unchanged, and only what is new counts. `was_left_out` tells of a new symbol whether it is a
-    `static` that the unit's source had all along, and that nothing referred to: such may appear."""
+    `static` that the unit's source had all along, and that nothing referred to: such may appear.
+    `is_proven` tells of a function whether it now has the code of the program that is matched, or
+    is not in there. A compiler puts one function into another, so what was there may change with
+    `name`, but only to that. Whether its text is still the same is for `unit_lock` to tell."""
     sections = {section.index: section for section in unit.sections}
     target = unit.symbol(name)
     home = sections.get(target.section_index)
     if home is None or not home.executable or not target.is_function:
         return f"{name} is not a function of this object"
-    known = _known_symbols(unit, name, baseline_unit) if baseline_unit else frozenset()
+    known = _known_symbols(unit, name, baseline_unit, is_proven) if baseline_unit else frozenset()
     if isinstance(known, str):
         return known
     old = _special_sections(baseline_unit) if baseline_unit else Counter()
