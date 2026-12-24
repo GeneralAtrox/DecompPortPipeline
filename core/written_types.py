@@ -12,7 +12,9 @@ import threading
 from collections import defaultdict
 from collections.abc import Iterable, Iterator
 
-from core.definition_scan import _SPECIFIERS, _TAGS, _is_name, _last_name, _scope_of, _to_member
+from core.definition_scan import (
+    _SPECIFIERS, _TAGS, _is_ahead_of_name, _is_alone, _is_name, _last_name, _scope_of, _to_member,
+)  # fmt: skip
 from core.head_tokens import Tokens, _close, _cut, _outside, _read
 from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
 
@@ -26,14 +28,20 @@ _SKIPPED = (_SPECIFIERS - {*_CV}) | {"template", '"', "typedef"}
 _TYPEDEF = re.compile(r"\btypedef\b")
 _BRACKETS = re.compile(r"[;{}]")
 _GROUP = r"\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*\)"
-# Not `<class T, class U>`: these are no classes of that name.
+# Not `<class T, class U>` and `<template<class> class T>`: these are no classes of that name.
 _TAGGED = re.compile(
-    r"([<,]\s*)?\b(?:class|struct|union|enum)\b\s*(?:(?:_*declspec|__attribute(?:__)?|alignas)\s*"
+    r"([<,]\s*|>\s*(?=class\s+\w+\s*[,>=]))?\b(?:enum\s+(?:class|struct)|class|struct|union|enum)\b\s*(?:"
+    r"(?:_*declspec|__attribute(?:__)?|alignas)\s*"
     rf"{_GROUP}\s*|__(?:single|multiple|virtual)_inheritance\b\s*)*((?:::\s*)?\w+(?:\s*::\s*\w+)*)"
 )
 _NAMESPACE = re.compile(r"\bnamespace\s+(\w[\w\s:]*)(?:\{|=\s*([\w\s:]+);)")
 # A name ahead of a `::`, the arguments of its template, and whether it is known to be this one.
-Owner = tuple[str, tuple | None, bool]
+Owner = tuple[str | None, tuple | None, bool]
+Names = tuple[tuple[str | None, tuple | None], ...]
+# That of a function up to its name, what it takes, or None if this is in doubt, and what is behind.
+Head = tuple[Tokens, Tokens | None, Tokens]
+_ANY: tuple[Owner, ...] = ((None, None, False),)  # any scopes
+_MOST = 64  # of the scopes that one name may stand for, and of the steps to them
 
 
 def split(tokens: Tokens) -> Iterator[Tokens]:
@@ -67,7 +75,7 @@ class Types:
         self.namespaces: set[str] = {""}  # one without a name has this
         self.renamed: defaultdict[str, set[tuple[str, ...]]] = defaultdict(set)  # `namespace A = B::C;`
         self.known: dict[str, Type] = {}
-        self.lock = threading.RLock()
+        self.lock, self.steps = threading.RLock(), 0
         written: set[tuple[str, str | None]] = set()
         for code in codes:
             for ahead, names in _TAGGED.findall(code):
@@ -116,11 +124,17 @@ class Types:
             self.declared(self._base(list(base))[0], list(one)) for base, one in self.meant.get(name, ())
         }
 
-    def _owner(self, name: str, arguments: tuple | None) -> set[tuple[tuple[Owner, ...], bool]]:
-        """What a name ahead of a `::` may stand for, and whether a `typedef` says so."""
+    def _owner(
+        self, name: str, arguments: tuple | None, seen: frozenset[str]
+    ) -> set[tuple[tuple[Owner, ...], bool]]:
+        """What a name ahead of a `::` may stand for, and whether a `typedef` or another name of a
+        namespace says so. Those in `seen` lead here, and are not followed once more."""
         is_known = name in self.tagged or name in self.namespaces
         found = {(((name, arguments, True),), False)} if is_known else set()
-        found |= {(tuple((one, None, True) for one in path), True) for path in self.renamed.get(name, ())}
+        if name in seen:
+            return found or {(((name, arguments, False),), True)}
+        self.steps += 1
+        others: set[Names] = {tuple((one, None) for one in path) for path in self.renamed.get(name, ())}
         for one in self._told(name) if arguments is None else ():
             one = one[2] if one is not None and one[0] == "Q" else one
             if one is None or one[0] == "?":
@@ -128,24 +142,35 @@ class Types:
             elif one == ("C", ((name, None),)):  # `typedef struct V V;`
                 found.add((((name, None, True),), False))
             elif one[0] == "C":
-                found.add((tuple((*part, True) for part in one[1]), True))
+                others.add(one[1])
+        found |= {(path, True) for one in others for path in self._paths(one, seen | {name})}
         return found or {(((name, arguments, False),), False)}
 
-    def is_class(self, name: str) -> bool:
-        """Whether a name ahead of a `::` is that of a class, and of no namespace."""
-        return name in self.tagged and name not in self.namespaces
+    def is_class(self, name: str | None) -> bool:
+        """Whether a name ahead of a `::` is that of a class, and of no namespace. It may have no tag:
+        `typedef struct {...} S;`."""
+        is_untagged = (("struct", name), (name,)) in self.meant.get(name, ())
+        return (name in self.tagged or is_untagged) and name not in self.namespaces
 
-    def owners(self, names: Iterable[tuple[str | None, tuple | None]]) -> set[tuple[Owner, ...]]:
-        """What the scopes ahead of a name may be. Those ahead of another name of a class only say where
-        that is declared, so they are not known to be the class's own."""
-        paths: set[tuple[Owner, ...]] = {()}
+    def owners(self, names: Names) -> set[tuple[Owner, ...]]:
+        """What the scopes ahead of a name may be, each `typedef` and each other name of a namespace
+        followed to its end. Those ahead of another name of a class only say where that is declared, so
+        they are not known to be the class's own. What leads to too many may be any."""
         with self.lock:
-            for name, arguments in names:
-                told = {(((None, None, False),), False)} if name is None else self._owner(name, arguments)
-                paths = {
-                    (*((a, b, c and not is_other) for a, b, c in path), *found)
-                    for path in paths for found, is_other in told
-                }  # fmt: skip
+            self.steps = 0
+            return self._paths(names, frozenset())
+
+    def _paths(self, names: Names, seen: frozenset[str]) -> set[tuple[Owner, ...]]:
+        paths: set[tuple[Owner, ...]] = {()}
+        for name, arguments in names:
+            told = {(_ANY, False)} if name is None else self._owner(name, arguments, seen)
+            if self.steps > _MOST or len(paths) * len(told) > _MOST:
+                self.steps = _MOST + 1  # nor does what this is a part of tell anything
+                return {_ANY}
+            paths = {
+                (*((a, b, c and not is_other) for a, b, c in path), *found)
+                for path in paths for found, is_other in told
+            }  # fmt: skip
         return paths
 
     def scopes(self, text: str) -> tuple[tuple[str | None, tuple | None, bool], ...]:
@@ -204,7 +229,7 @@ class Types:
             found.append((name, arguments))
             if tokens[at : at + 1] != ["::"] or tokens[at + 1 : at + 2] == ["*"]:
                 break
-            at += 1
+            at += 1 + (tokens[at + 1 : at + 2] == ["template"])
         return tuple(found), at
 
     def arguments(self, tokens: Tokens) -> tuple[Type, ...]:
@@ -267,37 +292,69 @@ class Types:
                   result: Tokens | None) -> Signature | None:  # fmt: skip
         """That of the function `name` with this head, or None if it is not found there. `scopes`
         are the heads around it, and `result` is what a conversion gives. A friend is of no class."""
-        word = name.removeprefix("~")
-        for at, token in enumerate(_cut(tokens, ":")):
-            if token == "=":  # what follows is the value of a parameter
-                break
-            if token != word or (name != word) != (tokens[max(at - 1, 0)] == "~"):
+        around = self.scopes(scopes)
+        for head, taken, behind in self._heads(_cut(tokens, ":", "="), around[-1][0] if around else None):
+            path, start = _last_name(head)
+            if path[-1] != name:
                 continue
-            arguments, end = None, at + 1
-            if tokens[end : end + 1] == ["<"] and (close := _close(tokens, end)):
-                arguments, end = self.arguments(tokens[end + 1 : close]), close + 1
-            while tokens[end : end + 1] == [")"]:
-                end += 1
-            if tokens[end : end + 1] != ["("] or not (close := _close(tokens, end)):
-                continue
-            ahead = (one[:2] for one in self.scopes(scopes) if not (one[2] and "friend" in tokens))
-            names = self._around(tokens[: at - (name != word)])
+            names, _ = self._names(head, start + (head[start] == "::"))
+            if path[0] is None:  # `X<1<2>::f`
+                names = (None, None), (name, None)
+            elif name[0] == "~":
+                names = *names, (name, None)
+            ahead = (one[:2] for one in around if not (one[2] and "friend" in tokens))
             return Signature(
-                (*ahead, *names, (name, arguments)),
-                self.parameters(tokens[end + 1 : close]), "const" in tokens[close + 1 : close + 3],
-                is_instance or arguments is not None, result and self.type(result),
+                (*ahead, *names), None if taken is None else self.parameters(taken),
+                "const" in behind[:2], is_instance or names[-1][1] is not None,
+                result and self.type(result),
             )  # fmt: skip
         return None
 
-    def _around(self, tokens: Tokens) -> tuple[tuple[str, tuple | None], ...]:
-        """The scopes that are written ahead of a name, `X<int>::` and the like."""
-        if tokens[-1:] != ["::"]:
-            return ()
-        for start in range(len(tokens)):
-            found, end = self._names(tokens, start)
-            if found and end == len(tokens):  # the first has the most of them
-                return found
-        return ()
+    def _heads(self, tokens: Tokens, scope: str | None) -> Iterator[Head]:
+        """The functions that a head may be that of, the likelier first. `T (f(int a))` is an `f` that
+        gives `T`, or a `T` that takes such a function: of an `f` that is in doubt the parameters are
+        left open. `scope` is the class around, whose constructor has its name."""
+        for at in (at for at in _outside(tokens) if tokens[at] == "("):
+            ahead, end = tokens[:at], _close(tokens, at)
+            if end is None or ahead[-1:] == [")"]:  # the parameters of `(V::f)`, or of what `f` gives
+                continue
+            inside, behind = tokens[at + 1 : end], tokens[end + 1 :]
+            found = _last_name(ahead)
+            if not found or behind[:1] == ["("]:  # what stands ahead is only the type
+                yield from _inner_heads(inside, _called(behind))
+                continue
+            name, others = found[0][-1], []
+            if len(_cut(inside, ",")) == len(inside):  # else they are parameters
+                others = list(_inner_heads(inside, None))
+            is_type = _is_alone(ahead, found) and (name in self.meant or name in self.tagged)
+            is_type &= name != (found[0][-2] if len(found[0]) > 1 else scope)
+            yield from others if is_type else ()
+            yield ahead, inside, behind
+            yield from () if is_type else ((head, None, rest) for head, _, rest in others)
+
+
+def _called(behind: Tokens) -> tuple[Tokens, Tokens] | None:
+    """What a function takes, and what is behind that, if its parameters stand here."""
+    end = _close(behind, 0) if behind[:1] == ["("] else None
+    return None if end is None else (behind[1:end], behind[end + 1 :])
+
+
+def _inner_heads(tokens: Tokens, outer: tuple[Tokens, Tokens] | None) -> Iterator[Head]:
+    """The function that the inside of a declarator's parentheses names. `outer` is what `_called`
+    tells of the place behind them: `(V::f)(int a)` has its parameters there, `(*f(int a))(int)` not."""
+    at = next((at for at in _outside(tokens) if tokens[at] == "("), len(tokens))
+    ahead, end = tokens[:at], _close(tokens, at) if at < len(tokens) else None
+    found = _last_name(ahead)
+    if not _is_ahead_of_name(ahead[: found[1]] if found else ahead):  # these are parameters
+        return
+    if any(ahead[one] in ("*", "&") for one in _outside(ahead)):  # what is behind is what this gives
+        outer = None
+    if found and end is not None:
+        yield ahead, tokens[at + 1 : end], tokens[end + 1 :]
+    elif found and outer:
+        yield ahead, *outer
+    elif end is not None:
+        yield from _inner_heads(tokens[at + 1 : end], _called(tokens[end + 1 :]) or outer)
 
 
 def _typedef(code: str, start: int) -> tuple[str, str | None] | None:

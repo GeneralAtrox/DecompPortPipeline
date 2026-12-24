@@ -65,6 +65,13 @@ def _cut(tokens: Tokens, *signs: str) -> Tokens:
     return tokens[:end]
 
 
+def _scope_sign(tokens: Tokens, at: int) -> int | None:
+    """Where the `::` ahead of the name at `at` is, if there is one. A `template` may stand between
+    them, as in `A::template B<int>`."""
+    before = at - 1 - (tokens[at - 1 : at] == ["template"])
+    return before if before >= 0 and tokens[before] == "::" else None
+
+
 def _is_unclear(tokens: Tokens) -> bool:
     """Whether some `<` never closes, as in `Get<1<2>(int)`, or some `>` closes none."""
     tokens = _cut(tokens, ":", "=")

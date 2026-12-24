@@ -21,7 +21,7 @@ from core.lock_plants import CONTROLS as LOCK_CONTROLS
 from core.lock_plants import FAULTS as LOCK_FAULTS
 from core.lock_plants import LOCAL_CONTROLS, LOCAL_FAULTS
 from core.orch_types import FunctionTask
-from core.overload_plants import UNITS as OVERLOADED
+from core.overload_cases import UNITS as OVERLOADED
 from core.worker_policy import STRICT, SourcePolicy
 from matching import rewrites_data, rewrites_flow
 from matching.cxx_types import TypedFunction

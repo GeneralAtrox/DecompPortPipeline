@@ -123,6 +123,7 @@ D:\DecompilePipeline\
 │   ├── inline_plants.py          # Helpers that the compiler inlines away, in the source's own text, to reject
 │   ├── inline_cases.py           # Those helpers, and which of them no other file can see, as the compilers' symbols say
 │   ├── overload_plants.py        # Edits of one overload that pass for the filling in of another, to reject
+│   ├── overload_cases.py         # Those overloads, and which function of a text each symbol means
 │   ├── line_end_plants.py        # Text behind a lone carriage return, and `#line`s whose file a macro tells, to reject
 │   ├── lock_plants.py            # Changes to a whole unit beside its one function that no object shows, to reject
 │   ├── baseline_plants.py        # What is remembered of a unit from before: raced for, failed or mixed up, to reject

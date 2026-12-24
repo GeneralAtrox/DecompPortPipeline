@@ -213,11 +213,20 @@ class Target:
         return int(not self._is_said(body, _IN_C))
 
     def _open_scopes(self, written: Signature, meant: set[tuple[Owner, ...]]) -> int | None:
-        """How much is open of whether the function belongs where the symbol, or a declaration, says."""
+        """How much is open of whether the function belongs where the symbol says."""
         may_be = self.text.types.owners(written.names[:-1])
         counts = [_open_owners(a, b) for a, b in product(may_be, meant)]
         fits = [one for one in counts if one is not None]
         return min(fits) + int(len(may_be) > 1) if fits else None
+
+    def _is_beside(self, written: Signature, declared: Signature) -> bool:
+        """Whether a function stands in the scope of a declaration. That says all of its scopes, so the
+        function has none that it lacks, and none is not one of them: `N::f` is not the global `f`."""
+        both = (self.text.types.owners(one.names[:-1]) for one in (written, declared))
+        return any(
+            len(a) >= len(b) and bool(a) == bool(b) and _open_owners(a, b) is not None
+            for a, b in product(*both)
+        )
 
     def _signature(self, body: Body) -> Signature | None:
         head = _head(body)
@@ -244,7 +253,7 @@ class Target:
         return written is not None and any(
             _says(one, sign) and self._is_named(one)
             and (other := self._signature(one)) is not None and open_signature(other, written) == 0
-            and self._open_scopes(other, self.text.types.owners(written.names[:-1])) is not None
+            and self._is_beside(written, other)
             for one in self.text.declarations
             if "operator" in one.text or any(word in one.text for word in words)
         )  # fmt: skip

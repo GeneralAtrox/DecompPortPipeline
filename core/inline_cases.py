@@ -61,6 +61,7 @@ _CLASSES = (
     "template<class T> struct D { S a, b; };\n"
     "struct A { template<class U> struct B { S a, b; }; };\n"
 )
+_MEMBER_TEMPLATE = f"{KNOWN}struct A {{ template<class U> struct B {{ typedef int Type; int n; }}; }};\n"
 
 
 def _to_member(declared: str, given: str, *, is_instance: bool = False) -> Helper:
@@ -212,6 +213,16 @@ HELPERS = {
     "the same behind a `D<int>::*`": _to_member("(D<int>::*((h))(int x))", "D<int>"),
     "the same behind a member template's `::*`": _to_member(
         "(A::template B<int>::*h(int x))", "A::B<int>"
+    ),
+    "one that is declared as `extern \"C\"` in parentheses, behind a member template's type": Helper(
+        f'namespace {{ extern "C" {{ A::template B<int>::Type (h(int x)); }} inline int h(int x) {BODY} }}\n'
+        f"{_USE}", _MEMBER_TEMPLATE, compilers=(MSVC,),
+    ),
+    "a `static` instance that is declared as one in parentheses, behind a member template": Helper(
+        "template<> inline A::template B<int> (h<int>(int x));\n"
+        "static inline A::B<int> h(int x) { A::B<int> b; b.n = x ^ 5; return b; }\n"
+        f"{_USE_INSTANCE.replace('(a) *', '(a).n *')}",
+        f"{_MEMBER_TEMPLATE}template<class T> A::B<int> h(T x);\n", compilers=(MSVC,),
     ),
     "a helper with the name of a parameter that points to a member": Helper(
         f'namespace {{ extern "C" int g(int S::*h); inline int h(int x) {BODY} }}\n{_USE}', _GIVES_S,

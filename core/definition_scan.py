@@ -19,7 +19,7 @@ from typing import NamedTuple
 from core.c_phases import _BLANK
 from core.head_tokens import (
     _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN, _behind_templates, _close, _cut, _is_instance_head,
-    _is_unclear, _open, _outside, _read,
+    _is_unclear, _open, _outside, _read, _scope_sign,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -112,9 +112,8 @@ def _last_name(tokens: Tokens) -> tuple[Path, int] | None:
     path: list[str | None] = [tokens[at]]
     if at and tokens[at - 1] == "~":
         path, at = ["~" + tokens[at]], at - 1
-    while at and tokens[at - 1] == "::":
-        at -= 1
-        before = at - 1
+    while (sign := _scope_sign(tokens, at)) is not None:
+        at, before = sign, sign - 1
         if before >= 0 and tokens[before] == ">":
             before = (_open(tokens, before) or 0) - 1
             if before < 0 or not _is_name(tokens[before]):  # `X<1<2>::m`
