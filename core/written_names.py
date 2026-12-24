@@ -11,11 +11,12 @@ from contextlib import contextmanager
 from core.head_tokens import Tokens
 from core.symbol_scopes import Path
 from core.symbol_types import Type
-from core.written_scopes import Declarations, Declared, Place
+from core.written_scopes import ELSEWHERE, INNER, Declarations, Declared, Place
 
 Names = tuple[tuple[str | None, tuple | None], ...]
+VALUE = "N", None  # what is surely a number, but it is not told which
 _WEAK = ("friend", "maybe")  # see `Declared`
-_MOST = 64  # of the scopes that one name may stand for, and of the names that lead to one
+_MOST = 64  # of the scopes that one name may stand for, and of the names, bases or spaces that lead to one
 _MOST_INSTANCES = 4096  # of what is read for arguments of templates: each may lead to more
 
 
@@ -26,7 +27,7 @@ def size(one: Type) -> int:
 def _is_dependent(names: Names) -> bool:
     """Whether some argument of a template is open."""
     def is_open(one: Type) -> bool:
-        return isinstance(one, tuple) and (one[:1] == ("?",) or any(map(is_open, one)))
+        return isinstance(one, tuple) and (one[:1] == ("?",) or one == VALUE or any(map(is_open, one)))
 
     return any(one is None or is_open(one) for _, arguments in names for one in arguments or ())
 
@@ -43,7 +44,8 @@ class Lookup(Declarations):
     def __init__(self, codes: Iterable[str]) -> None:
         """`codes` are the readings of the text, without comments, its literals empty."""
         super().__init__(codes)
-        self.known: dict[tuple[Declared, Names], Type] = {}
+        self.known: dict[tuple[Declared, Names, bool], Type] = {}
+        self.reaches: dict[Path, frozenset[Path] | None] = {}
         self.lock, self.depth, self.instances = threading.RLock(), 0, 0
         self.scope: Names | None = ()  # None if it can't be told
         self.place: Place | None = None
@@ -68,21 +70,27 @@ class Lookup(Declarations):
             finally:
                 self.scope, self.place = before
 
-    def _told(self, name: str, one: Declared, owner: Names) -> Type:
+    def _told(self, name: str, one: Declared, owner: Names, has_values: bool = False) -> Type:
         """What a declaration in the scope `owner` says of a name. One that leads to itself, or too
-        far, tells nothing. A parameter is the argument that the owner has for it."""
+        far, tells nothing. A parameter is the argument that the owner has for it. What a `using N::V;`
+        says may be no type, if that is asked for."""
         if one.kind in ("open", "maybe", "parameter"):
             arguments = owner[-1][1] or () if owner else ()
             if one.kind == "parameter" and one.index is not None and one.index < len(arguments):
                 return arguments[one.index]
             return "?", ((name, None),)
-        if (key := (one, owner)) not in self.known:
+        if (key := (one, owner, has_values and one.kind == "using")) not in self.known:
             self.known[key] = "?", ((name, None),)
             self.instances += any(arguments is not None for _, arguments in owner)
             self.depth += 1
             if self.depth <= _MOST and self.instances <= _MOST_INSTANCES:
                 with self._at(owner, one.place):
-                    self.known[key] = self.declared(self._base(list(one.base))[0], list(one.tail))
+                    if one.kind == "using":
+                        names, is_global, _ = self._names([*one.base], 0)
+                        found = self._named(names, is_global, has_values=has_values) if names else ()
+                        self.known[key] = next(iter(found)) if len(found) == 1 else ("?", ((name, None),))
+                    else:
+                        self.known[key] = self.declared(self._base([*one.base])[0], [*one.tail])
             self.depth -= 1
         return self.known[key]
 
@@ -92,26 +100,51 @@ class Lookup(Declarations):
     def _declare_tagged(self) -> None:
         """What each `struct V*` declares of which no class is seen from there: one of the namespace
         around, not of the class (C++98 3.3.1/5)."""
-        for name, scope, place, is_friend in self.elaborated:
+        for (name, scope, _, is_friend, doubt), place in self.elaborated.items():
             space = self._space_of(scope)
             with self._at(tuple((one, None) for one in scope), place):
                 found = self._tagged(self._lookup(name), name)
             if not found or any(one is None or one[0] == "?" for one in found):
-                kind = "maybe" if found else "friend" if is_friend else "class"
+                is_inner = doubt == INNER and not self.spaces.issuperset(self.named.scopes.get(name, ()))
+                is_told = not (found or is_inner or doubt == ELSEWHERE)
+                kind = "maybe" if not is_told else "friend" if is_friend else "class"
                 self._add(name, Declared(kind, space, place))
         self.known.clear()
+        self.reaches.clear()
         self.instances = 0
+
+    def _spaces_told(self, owner: Names, space: tuple[str, ...], place: Place) -> set[Type]:
+        """What a `using namespace` in the scope `owner` means."""
+        if space == ("",):
+            return {("C", (*owner, ("", None)))}
+        with self._at(owner, place):
+            return self._named(*self._names([*space], 0)[:2])
+
+    def _reach(self, start: Path) -> frozenset[Path] | None:
+        """The namespaces that are seen from one by any `using namespace`, also by one in another of these;
+        None if this can't be told. So not each has to be searched for a name that is in none."""
+        if start not in self.reaches:
+            self.reaches[start], reach, pending = None, {start}, [start]
+            while pending:
+                owner = tuple((one, None) for one in pending.pop())
+                for (_, space), place in self.opened.get(_path(owner), {}).items():
+                    told = self._spaces_told(owner, space, place)
+                    paths = {_path(one[1]) if one[0] == "C" else (None,) for one in told}
+                    if not paths <= self.spaces:
+                        return None
+                    pending += paths - reach
+                    reach |= paths
+            self.reaches[start] = frozenset(reach)
+        return self.reaches[start]
 
     def _says(self, name: str, path: Path, is_whole: bool, has_values: bool) -> list[Declared]:
         """What is declared of a name in one scope. See `Declared` for what counts only alone."""
         found = [
-            one for one in self.named.get(name, ())
-            if one.scope == path and self._is_before(one.place, is_whole)
-            and not (is_whole and one.kind == "parameter")
+            one for one in self.named.of(name, path)
+            if self._is_before(one.place, is_whole) and not (is_whole and one.kind == "parameter")
         ]  # fmt: skip
         if has_values:
-            values = self.values.get(name, ())
-            found += (one for one in values if one.scope == path and self._is_before(one.place, is_whole))
+            found += (one for one in self.values.of(name, path) if self._is_before(one.place, is_whole))
         return [one for one in found if one.kind not in _WEAK] or found
 
     def _members(self, owner: Names, name: str, is_whole: bool = False, has_values: bool = False,
@@ -120,24 +153,28 @@ class Lookup(Declarations):
         from, and no `using namespace` in it. `is_whole` says that this is a class that is asked for
         its member from outside: then the place does not matter, and it has no parameters. From
         inside, a class that depends on a parameter may be passed over, as compilers differ. With
-        `has_values` it need not be a type, and what is none is open."""
+        `has_values` it need not be a type."""
         path, found, unknown = _path(owner), set(), ("?", ((name, None),))
         is_varied = any(one in self.varied and path[:at] not in self.spaces for at, one in enumerate(path, 1))
         says = self._says(name, path, is_whole, has_values)
         for one in says:
-            if is_varied or one.kind == "value":  # what another instance says of it may be this one's
+            if is_varied or one.kind == "loose":  # what another instance says of it may be this one's
                 found.add(unknown)
+            elif one.kind == "value":
+                found.add(VALUE)
             elif one.kind in ("class", "friend", "space"):
                 found.add(("C", (*owner, (name, None))))
             else:
-                found.add(self._told(name, one, owner))
+                found.add(self._told(name, one, owner, has_values))
         if found:
             return found, any(one.kind not in _WEAK for one in says)
-        if path in seen:
-            return (set(), False) if path in self.spaces else ({unknown}, True)
+        if path in seen and path in self.spaces:
+            return set(), False
+        if path in seen or len(seen) > _MOST:
+            return {unknown}, True
         seen |= {path}
         inside = owner if is_whole else tuple((one, None) for one in path)
-        for base in self.bases.get(path, ()):
+        for base in self.bases.of("", path):
             if not self._is_before(base.place, is_whole):  # what stands in the head of the class itself
                 continue
             told = None if is_varied else self._told("", base, inside)
@@ -147,14 +184,14 @@ class Lookup(Declarations):
                 found |= self._members(told[1], name, True, has_values, seen)[0]
         if found:
             return found, True
-        for place, space in self.opened.get(path, ()):
+        opened = self.opened.get(path, {})
+        if opened and (reach := self._reach(path)) is not None:
+            if all(reach.isdisjoint(table.scopes.get(name, ())) for table in (self.named, self.values)):
+                return found, False
+        for (_, space), place in opened.items():
             if not self._is_before(place):
                 continue
-            told = {("C", (*owner, ("", None)))}
-            if space != ("",):
-                with self._at(owner, place):
-                    told = self._named(*self._names(list(space), 0)[:2])
-            for one in told:
+            for one in self._spaces_told(owner, space, place):
                 if one[0] == "C":
                     found |= self._members(one[1], name, False, has_values, seen)[0]
                 else:
@@ -205,6 +242,17 @@ class Lookup(Declarations):
         found = {("?", names) if one is None else one for one in found}
         return found if 0 < len(found) <= _MOST else {("?", names)}
 
+    def _taken(self, names: Names, is_global: bool) -> tuple[set[tuple[str, ...]], bool]:
+        """What the parameters take of the template that the last of the names is that of, and whether this
+        is known to be the one. Else it is what those of any template of its name take."""
+        if not (scopes := self.takes.get(names[-1][0])):
+            return set(), False
+        found = self._named(names, is_global, has_values=True)
+        paths = {_path(one[1])[:-1] if one[0] == "C" else None for one in found}
+        if is_known := paths <= scopes.keys():
+            scopes = {path: scopes[path] for path in paths}
+        return {kinds for taken in scopes.values() for kinds in taken}, is_known
+
     def _instance(self, one: Type) -> Type:
         """The type with the arguments that a template has in the scopes around, where it is written
         without them: `X` in `X<int>` is that. If there are none, they may be any."""
@@ -228,5 +276,5 @@ class Lookup(Declarations):
 
     def is_class(self, name: str | None) -> bool:
         """Whether a name ahead of a `::` is that of a class, and of no namespace."""
-        kinds = {one.kind for one in self.named.get(name, ())}
+        kinds = {one.kind for one in self.named.all(name)}
         return "class" in kinds and "space" not in kinds

@@ -16,8 +16,8 @@ from core.head_tokens import (
     _SPECIFIERS, _TAGS, Tokens, _class_name, _close, _cut, _outside, _read_clear,
 )  # fmt: skip
 from core.symbol_types import MEMBER, Signature, Type, array, as_parameter, qualified
-from core.written_heads import BASIC, CV, SKIPPED, basic, name_end, number, split
-from core.written_names import Lookup, Names, size
+from core.written_heads import BASIC, CV, KEEPS, SKIPPED, basic, keeps, number, split
+from core.written_names import VALUE, Lookup, Names, size
 
 # A name ahead of a `::`, the arguments of its template, and whether it is known to be this one.
 Owner = tuple[str | None, tuple | None, bool]
@@ -111,42 +111,57 @@ class Types(Lookup):
         while at < len(tokens) and _is_name(tokens[at]):
             name, arguments, at = tokens[at], None, at + 1
             if tokens[at : at + 1] == ["<"] and (end := _close(tokens, at)):
-                arguments, at = self.arguments(name, tokens[at + 1 : end]), end + 1
+                takes = self._taken((*found, (name, None)), is_global)
+                arguments, at = self.arguments(*takes, tokens[at + 1 : end]), end + 1
             found.append((name, arguments))
             if tokens[at : at + 1] != ["::"] or tokens[at + 1 : at + 2] == ["*"]:
                 break
             at += 1 + (tokens[at + 1 : at + 2] == ["template"])
         return tuple(found), is_global, at
 
-    def arguments(self, name: str, tokens: Tokens) -> tuple[Type, ...]:
-        """Those of a template. If they are too large, each may be any."""
-        takes = self.takes.get(name, ())
+    def arguments(self, takes: set[tuple[str, ...]], is_known: bool, tokens: Tokens) -> tuple[Type, ...]:
+        """Those of a template that takes one of these, for sure if that `is_known`. If they are too large,
+        each may be any. A number may be another if the type of its parameter may change it: a `bool`
+        makes 1 of 2."""
         found = []
         for at, one in enumerate(filter(None, split(tokens))):
             kinds = {kinds[at] if at < len(kinds) else "" for kinds in takes}
-            value = number(one)
-            is_type = kinds in ({"type"}, {"template"})
-            found.append(self._argument(one, is_type, kinds == {"value"}) if value is None else ("N", value))
+            if (value := number(one)) is None:
+                is_type = kinds in ({"type"}, {"template"})
+                is_value = bool(kinds) and kinds <= KEEPS.keys()
+                told = self._argument(one, is_type, is_value, VALUE if is_known else None)
+            else:
+                told = "N", value
+            is_other = told is not None and told[0] == "N" and not keeps(kinds, told[1])
+            found.append(VALUE if is_other else told)
         return tuple(found) if size(tuple(found)) <= _LARGEST else (None,) * len(found)
 
-    def _argument(self, tokens: Tokens, is_type: bool, is_value: bool) -> Type:
+    def _argument(self, tokens: Tokens, is_type: bool, is_value: bool, value: Type) -> Type:
         """One that is written without a number: a type, or a value that has a name or is reckoned. Then
         it is open, but for a parameter of the template around that stands for a number. If it is not
-        known what the template takes, a name may still be hidden by that of a value."""
-        if not is_type and name_end(tokens, tokens[0] == "::") == len(tokens):
-            names, is_global, _ = self._names(tokens, 0)
-            found = self._named(names, is_global, has_values=True) if names else set()
-            told = self._instance(found.pop()) if len(found) == 1 else ("?", names)
-        else:
-            told = None if is_value else self.type(tokens)
-        return told if not is_value or told is not None and told[0] in ("N", "?") else None
+        known what the template takes, a name may still be hidden by that of a value, and then what
+        begins with it is no type either. `value` is what one is of which no more is told."""
+        names, is_global, end = self._names(tokens, 0) if not is_type else ((), False, 0)
+        if names:
+            found = self._named(names, is_global, has_values=True)
+            if end == len(tokens):
+                told = self._instance(next(iter(found))) if len(found) == 1 else ("?", names)
+                return told if not is_value or told is not None and told[0] == "N" else value
+            sign, *behind = tokens[end : end + 2]
+            if sign in ("*", "&") and behind and _is_name(behind[0]) and behind[0][0] != "_":
+                return value if is_value else VALUE  # `K*J` declares nothing here, so it is a product
+            if not is_value and found != self._named(names, is_global):
+                return VALUE if found == {VALUE} else None
+        return value if is_value else self.type(tokens, is_alone=True)
 
-    def type(self, tokens: Tokens) -> Type:
+    def type(self, tokens: Tokens, is_alone: bool = False) -> Type:
+        """That which tokens write. One that `is_alone` declares nothing."""
         base, at = self._base(tokens)
-        return self.declared(base, tokens[at:])
+        return self.declared(base, tokens[at:], is_alone)
 
-    def declared(self, base: Type, tokens: Tokens) -> Type:
-        """What a declarator makes of the type ahead of it; None if this can't be read."""
+    def declared(self, base: Type, tokens: Tokens, is_alone: bool = False) -> Type:
+        """What a declarator makes of the type ahead of it; None if this can't be read, or if it has a
+        name though it `is_alone`."""
         at = 0
         while base is not None and at < len(tokens):
             if (member := _to_member(tokens, at)) is not None:
@@ -160,6 +175,8 @@ class Types(Lookup):
             at += 1
         rest, inner = tokens[at:], None
         if rest and _is_name(rest[0]):
+            if is_alone:
+                return None
             rest = rest[1:]
         elif rest[:1] == ["("] and (end := _close(rest, 0)):
             inside = rest[1:end]
@@ -178,7 +195,7 @@ class Types(Lookup):
             rest = rest[end + 1 :]
         for kind, told in reversed(behind):
             base = array(told, base) if kind == "A" else ("F", base, told)
-        return base if inner is None else self.declared(base, inner)
+        return base if inner is None else self.declared(base, inner, is_alone)
 
     def parameters(self, tokens: Tokens) -> tuple[Type, ...]:
         """Those between the parentheses of a function."""
@@ -249,7 +266,7 @@ class Types(Lookup):
             name, others = found[0][-1], []
             if len(_cut(inside, ",")) == len(inside):  # else they are parameters
                 others = list(_inner_heads(inside, None))
-            is_type = _is_alone(ahead, found) and any(one.kind != "space" for one in self.named.get(name, ()))
+            is_type = _is_alone(ahead, found) and any(one.kind != "space" for one in self.named.all(name))
             is_maker = name == (found[0][-2] if len(found[0]) > 1 else scope)
             is_maker = is_maker and not self._is_space(ahead, found[1])
             is_sure = [is_type and (not is_maker or len(_last_name(one[0])[0]) > 1) for one in others]
@@ -261,7 +278,7 @@ class Types(Lookup):
         """Whether what is ahead of the last name of the one at a place is a namespace."""
         names, is_global, _ = self._names(tokens, at)
         found = self._named(names[:-1], is_global) if len(names) > 1 else {None}
-        return all(one and one[0] == "C" and tuple(name for name, _ in one[1]) in self.spaces for one in found)
+        return all(one and one[0] == "C" and tuple(a for a, _ in one[1]) in self.spaces for one in found)
 
 
 def _called(behind: Tokens) -> tuple[Tokens, Tokens] | None:

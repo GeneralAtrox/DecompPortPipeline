@@ -3,11 +3,12 @@ target `f(int)`, whatever hides the difference. The object shows nothing of a fu
 into its callers, and that it is `inline` may only be said by a declaration of it, far away.
 
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
-texts alone, with symbols that these compilers gave. The cases are in `overload_cases`,
-`overload_hidden` and `overload_picks`.
+texts alone, with symbols that these compilers gave, and a long text may take no more steps to read
+than its length asks for. The cases are in `overload_cases`, `overload_hidden` and `overload_picks`.
 """
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable
 from itertools import product
 from pathlib import Path
@@ -15,7 +16,7 @@ from pathlib import Path
 from core.definition_scan import definitions
 from core.overload_cases import KNOWN, UNITS
 from core.overload_hidden import HIDDEN
-from core.overload_picks import NAMELESS, PICKS, READ, TAGGED, TYPES
+from core.overload_picks import NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
 from core.overloads import Target
 from core.symbol_scopes import symbol_names
 from core.symbol_types import symbol_signature
@@ -63,7 +64,30 @@ def _picked(own: str, symbol: str) -> int:
 
 def _tagged(text: str) -> set[str]:
     named = Types([text]).named
-    return {name for name, found in named.items() if any(one.kind == "class" for one in found)}
+    return {name for name in named.scopes if any(one.kind == "class" for one in named.all(name))}
+
+
+def _steps(code: str) -> int:
+    """How many steps it takes to read what a text declares. Unlike the time, they are always the same."""
+    steps, before = 0, sys.gettrace()
+
+    def count(*_) -> Callable:
+        nonlocal steps
+        steps += 1
+        return count
+
+    sys.settrace(count)
+    try:
+        Types([code])
+    finally:
+        sys.settrace(before)
+    return steps
+
+
+def _is_slow(text: str) -> bool:
+    """Whether to say the same 8 times as often takes a lot more than 8 times as long to read."""
+    few, many = ("\n".join(text.replace("#", str(at)) for at in range(count)) for count in (40, 320))
+    return _steps(many) > 10 * _steps(few)
 
 
 def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, Checks]:
@@ -78,6 +102,7 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
         for own, wanted in PICKS for symbol, number in wanted.items()
     }  # fmt: skip
     controls |= {f"what `{text}` tags": _tagged(text) == wanted for text, wanted in TAGGED.items()}
+    faults |= {f"a header that says `{text}` many times is read slowly": _is_slow(text) for text in REPEATED}
     for head, wanted in NAMELESS.items():
         is_unclear = any(one.is_unclear for one in definitions(f"{head} {{ int n; }} g;"))
         (faults if wanted else controls)[f"`{head}` is that of a function without a name"] = not is_unclear

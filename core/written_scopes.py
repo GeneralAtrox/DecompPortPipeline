@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable, Iterator
 from typing import NamedTuple
 
 from core.definition_scan import _is_type, _scope_of
@@ -21,7 +21,7 @@ from core.head_tokens import (
 from core.symbol_scopes import Path
 from core.written_heads import (
     BRACKETS, CV, LATE, base_end, enumerators, loose_names, own_name, parameters, split, tagged,
-    taken, typedef_text, value_names,
+    tagged_apart, tagged_values, taken, typedef_text, value_names,
 )  # fmt: skip
 
 _TYPEDEF = re.compile(r"\btypedef\b")
@@ -33,9 +33,11 @@ Place = tuple[int, int]  # the number of the reading, and where in that
 
 class Declared(NamedTuple):
     """`kind` is "class", for an enumeration too, "space", "parameter" for that of a template, "value"
-    for what is no type, "open" for what can't be told, or "other" for another name: then `base` is the
-    type ahead of the declarator `tail`. A class that another is made from is one of these without a
-    name. `index` is which argument of a template a parameter stands for, if that can be told.
+    for what is no type, "loose" for what may be none, "open" for what can't be told, or "other" for
+    another name: then `base` is the type ahead of the declarator `tail`. A class that another is made
+    from is one of these without a name. "using" is what a `using N::V;` says, whose `base` may be a
+    value as well as a type. `index` is
+    which argument of a template a parameter stands for, if that can be told.
 
     "friend" is a class that only a friend declares: some compilers see it in the namespace around, and
     some don't. "maybe" is one that a `struct V*` declares there if no other is seen, where this can't be
@@ -49,23 +51,51 @@ class Declared(NamedTuple):
     index: int | None = None
 
 
+class Table:
+    """What is declared of each name in each scope. A header says the same many times over: of what is
+    said again in a reading only the first counts, as all that comes behind the others is behind it too.
+    Two classes without a name have one scope here, so of what their types say none is left out."""
+
+    def __init__(self) -> None:
+        self.scopes: defaultdict[str, dict[Path, dict[tuple, Declared]]] = defaultdict(dict)
+
+    def add(self, name: str, one: Declared) -> None:
+        found = self.scopes[name].setdefault(one.scope, {})
+        is_shared = one.base and None in one.scope
+        key = (one.place if is_shared else one.place[0], one.kind, one.base, one.tail, one.index)
+        if key not in found or one.place < found[key].place:
+            found[key] = one
+
+    def of(self, name: str, scope: Path) -> Collection[Declared]:
+        scopes = self.scopes.get(name)
+        return scopes[scope].values() if scopes and scope in scopes else ()
+
+    def all(self, name: str | None) -> Iterator[Declared]:
+        return (one for found in self.scopes.get(name, {}).values() for one in found.values())
+
+
+# A `struct V`: its name and scope, the number of the reading, whether a friend says it, and what is in
+# doubt of it: `INNER` if it may be the class of another scope, `ELSEWHERE` if compilers differ.
+Tagged = tuple[str, Path, int, bool, int]
+INNER, ELSEWHERE = 1, 2
+
+
 class Declarations:
-    """All that the readings of a text declare. `bases` are those of each class, and `opened` what
-    `using namespace` says in each scope, with the place. `templates` are the classes that take
-    arguments, and `varied` the names of those that are something else for some of them. `takes` is
-    what the templates of a name take, and `elaborated` each `struct V` that may declare a class, with
-    whether a friend does. `values` are the names that are no types."""
+    """All that the readings of a text declare. `bases` are those of each class, all of the name "", and
+    `opened` what `using namespace` says in each scope and reading, with its first place. `templates` are
+    the classes that take arguments, and `varied` the names of those that are something else for some of
+    them. `takes` is what the templates of a name take in each scope, and `elaborated` each `struct V`
+    that may declare a class, with its first place. `values` are the names that are no types."""
 
     def __init__(self, codes: Iterable[str]) -> None:
-        self.named: defaultdict[str, dict[Declared, None]] = defaultdict(dict)
-        self.values: defaultdict[str, dict[Declared, None]] = defaultdict(dict)
-        self.takes: defaultdict[str, set[tuple[str, ...]]] = defaultdict(set)
-        self.elaborated: list[tuple[str, Path, Place, bool]] = []
+        self.named, self.values, self.bases = Table(), Table(), Table()
+        self.takes: defaultdict[str, defaultdict[Path, set[tuple[str, ...]]]]
+        self.takes = defaultdict(lambda: defaultdict(set))
+        self.elaborated: dict[Tagged, Place] = {}
         self.spaces: set[Path] = {()}
-        self.bases: defaultdict[Path, list[Declared]] = defaultdict(list)
         self.templates: set[Path] = set()
         self.varied: set[str | None] = set()
-        self.opened: defaultdict[Path, list[tuple[Place, tuple[str, ...]]]] = defaultdict(list)
+        self.opened: defaultdict[Path, dict[tuple[int, tuple[str, ...]], Place]] = defaultdict(dict)
         self.late: set[str] = set()
         for index, code in enumerate(sorted(codes)):
             self._walk(index, code)
@@ -77,6 +107,8 @@ class Declarations:
         while stop := BRACKETS.search(code, at):
             head, place, at = code[start : stop.start()], (index, stop.start()), stop.end()
             scope, own = scopes[-1][0], None
+            for name, is_parameter in tagged_apart(head):
+                self._tag((name,), scope, (index, start), doubt=ELSEWHERE if is_parameter else 0)
             if found := _TYPEDEF.search(head):
                 ahead = _read_clear(head[: found.start()])[0]
                 own = self._typedef(code, start + found.end(), scope, index, ahead, behind == "value")
@@ -102,18 +134,26 @@ class Declarations:
 
     def _add(self, name: str, one: Declared) -> None:
         """What stands in a class without a name may be seen from around it."""
-        self.named[name][one] = None
+        self.named.add(name, one)
         while one.scope[-1:] == (None,):
             one = Declared("open", one.scope[:-1], one.place)
-            self.named[name][one] = None
+            self.named.add(name, one)
 
-    def _add_values(self, names: Iterable[str], scope: Path, place: Place) -> None:
-        for name in names:
-            self.values[name][Declared("value", scope, place)] = None
+    def _add_values(self, names: Iterable[tuple[str, bool]], scope: Path, place: Place) -> None:
+        """With each name comes whether it surely is that of a value."""
+        for name, is_sure in names:
+            self.values.add(name, Declared("value" if is_sure else "loose", scope, place))
             around = scope
             while around[-1:] == (None,):
                 around = around[:-1]
-                self.values[name][Declared("value", around, place)] = None
+                self.values.add(name, Declared("loose", around, place))
+
+    def _tag(self, names: Iterable[str], scope: Path, place: Place, is_friend: bool = False,
+             doubt: int = 0) -> None:  # fmt: skip
+        """The classes that something names by a `struct V`."""
+        for name in names:
+            key = name, scope, place[0], is_friend, doubt
+            self.elaborated[key] = min(place, self.elaborated.get(key, place))
 
     def _add_class(self, name: str, scope: Path, place: Place) -> None:
         self._add(name, Declared("class", scope, place))
@@ -133,21 +173,28 @@ class Declarations:
         if _is_type(ahead, _TAGS):
             if _CLASS.isdisjoint(ahead):  # the names of an `enum class` are its own
                 self._add_values(enumerators(inside), scope, place)
+                self._tag(tagged_values(inside), scope, place)
             return True
         has_values = any(tokens[at] == "=" for at in _outside(tokens))
+        if has_values:
+            self._tag(tagged_values(inside), scope, place, doubt=INNER if "::" in tokens else 0)
         self._declare(tokens if has_values else ahead, head, scope, start, place, is_behind, is_template)
         return has_values
 
     def _declare(self, tokens: Tokens, head: str, scope: Path, start: Place, place: Place,
                  is_behind: bool, is_template: bool) -> None:  # fmt: skip
-        """The functions and variables of a statement, and the classes that it names by a `struct V`."""
+        """The functions and variables of a statement, and the classes that it names by a `struct V`. What
+        `int C::f(struct V* a)` takes may be a class of `C`."""
         is_friend = "friend" in tokens
-        self.elaborated += ((name, scope, start, is_friend) for name in tagged(tokens))
-        names = [*(loose_names(tokens) if _is_unclear(tokens) else value_names(tokens, is_behind))]
-        self._add_values(names, self._space_of(scope) if is_friend else scope, place)
+        self._tag(tagged(tokens), scope, start, is_friend, INNER if "::" in tokens else 0)
+        found = dict.fromkeys(loose_names(tokens), False) if _is_unclear(tokens) else {}
+        names = found or dict(value_names(tokens, is_behind))
+        if is_friend:  # not each compiler sees it in the namespace around
+            names, scope = dict.fromkeys(names, False), self._space_of(scope)
+        self._add_values(names.items(), scope, place)
         if is_template and (kinds := taken(head)):
             for name in names:
-                self.takes[name].add(kinds)
+                self.takes[name][scope].add(kinds)
 
     def _opened(self, head: str, scope: Path, place: Place, own: str | None) -> Path | None:
         """The scope that a `{` opens, or None if that is no namespace and no class. `own` is what a
@@ -164,14 +211,14 @@ class Declarations:
             for name in found.names:
                 self._add(name, Declared("space", scope, place))
                 if name == "":
-                    self.opened[scope].append((place, ("",)))
+                    self.opened[scope].setdefault((place[0], ("",)), place)
                 scope = (*scope, name)
                 self.spaces.add(scope)
             return scope
         names = (own,) if found.names == (None,) else found.names
         name = _class_name(ahead) or ClassName((None,), len(ahead), len(ahead), {})
         others = (one for one in tagged(tokens[name.start :]) if one != names[-1])
-        self.elaborated += ((one, scope, (place[0], place[1] - 1), False) for one in others)
+        self._tag(others, scope, (place[0], place[1] - 1))
         self.varied.update(_varied(name, head))
         if len(names) > 1:  # `struct N::V {`: that of an outer scope, if it is no other name
             fits = (scope[:end] for end in range(len(scope), -1, -1))
@@ -183,34 +230,39 @@ class Declarations:
         for one in split(tokens[len(ahead) + 1 :]):
             if base := [token for token in one if token not in _ACCESS]:
                 is_whole = base_end(base) == len(base)  # else it is any class, as is `X<K < 2>::Q`
-                self.bases[inside].append(Declared("other", inside, place, tuple(base) if is_whole else ()))
+                self.bases.add("", Declared("other", inside, place, tuple(base) if is_whole else ()))
         if is_template:
             self._add_template(inside, name, head)
         for one, index in parameters(head):
-            self.named[one][Declared("parameter", inside, (place[0], -1), index=index)] = None
+            self.named.add(one, Declared("parameter", inside, (place[0], -1), index=index))
         return inside
 
     def _add_template(self, path: Path, name: ClassName, head: str) -> None:
         self.templates.add(path)
         if path[-1] is not None and not name.instances and (kinds := taken(head)):
-            self.takes[path[-1]].add(kinds)
+            self.takes[path[-1]][path[:-1]].add(kinds)
 
     def _is_class(self, path: Path) -> bool:
-        return any(one[:2] == ("class", path[:-1]) for one in self.named.get(path[-1], ()))
+        return any(one.kind == "class" for one in self.named.of(path[-1], path[:-1]))
 
     def _statement(self, head: str, scope: Path, start: Place, place: Place, behind: str) -> None:
         """What a statement without braces declares. What a `typedef` does is told elsewhere."""
         tokens, is_template = _read_clear(head)
         if behind == "typedef":
-            self.elaborated += ((name, scope, start, False) for name in tagged(tokens))
+            self._tag(tagged(tokens), scope, start)
         elif tokens[:2] == ["using", "namespace"]:
-            self.opened[scope].append((place, tuple(tokens[2:])))
+            self.opened[scope].setdefault((place[0], tuple(tokens[2:])), place)
         elif len(tokens) > 3 and tokens[0] in ("using", "namespace") and tokens[2] == "=":
             base, tail = tokens[3 : 3 + base_end(tokens[3:])], tokens[3 + base_end(tokens[3:]) :]
             one = Declared("other", scope, place, tuple(base), tuple(tail))
             self._add(tokens[1], Declared("open", scope, place) if is_template else one)
-        elif tokens[:1] == ["using"] and len(tokens) > 1:
-            self._add(tokens[-1], Declared("other", scope, place, tuple(tokens[1:])))
+            self._tag(tagged(tokens), scope, start)
+            if is_template and (kinds := taken(head)):
+                self.takes[tokens[1]][scope].add(kinds)
+        elif tokens[:1] == ["using"]:
+            for one in filter(None, split(tokens[1:])):
+                base = one[1:] if one[0] == "typename" else one
+                self._add(one[-1], Declared("using", scope, place, tuple(base)))
         elif found := _alone(tokens):
             if len(found.path) == 1 and found.path != (None,):
                 self._add_class(found.path[0], scope, place)

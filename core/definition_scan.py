@@ -19,7 +19,7 @@ from core.c_phases import _BLANK
 from core.head_tokens import (
     _CLASS, _CONTROL, _SPECIFIERS, _TAGS, _TYPE_OF, _WITH_GROUP, HEADER, OWN, Tokens, _MARKS, _TOKEN,
     _behind_templates, _class_name, _close, _cut, _is_instance_head, _is_name, _is_nameless, _is_unclear, _open,
-    _outside, _read, _scope_sign,
+    _outside, _read, _read_clear, _scope_sign,
 )  # fmt: skip
 from core.symbol_scopes import Path
 
@@ -362,7 +362,7 @@ def definitions(code: str) -> Iterator[Definition]:
                 seen_outside.update(_seen_names(head, is_hidden, is_c))
             if mark == "{":
                 tokens, is_template = _read(head)
-                scope, names = _scope_of(tokens, is_template), []
+                scope, names = _scope_of(*_read_clear(head)), []
                 if not tokens and since_brace < place[0] and not is_inner:  # `int f(a) int a; {`
                     place, parts = (since_brace, at + 1), code[since_brace:at].split(";")
                     names = [path for one in parts for path in _functions(_read(one)[0])]

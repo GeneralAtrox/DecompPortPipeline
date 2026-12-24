@@ -72,8 +72,8 @@ def _open_types(written: Type, meant: Type) -> int | None:
         return 1
     if _is_open(written) or _is_open(meant):
         return 1
-    if (written[0] == "N") != (meant[0] == "N"):  # both are arguments, so one of them is misread
-        return 1
+    if (written[0] == "N") != (meant[0] == "N"):  # what the text has as a type may be a number, misread
+        return None if written[0] == "N" else 1
     if isinstance(written, str) or isinstance(meant, str) or written[0] != meant[0]:
         return 0 if written == meant else None
     if written == MEMBER:  # of which class, and which type it has, is not read
@@ -82,6 +82,8 @@ def _open_types(written: Type, meant: Type) -> int | None:
         return _open_names(written[1], meant[1])
     if written[0] == "F":
         return _sum([_open_types(written[1], meant[1]), _open_lists(written[2], meant[2])])
+    if written[0] == "N" and None in (written[1], meant[1]):
+        return 1
     if written[0] == "A" and None in (written[1], meant[1]):
         return _sum([1, _open_types(written[2], meant[2])])
     if written[1] != meant[1] and written[0] in ("A", "N", "Q"):

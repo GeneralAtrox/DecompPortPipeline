@@ -1,8 +1,9 @@
 """More units for `overload_plants`: a name in them is another thing than what a declaration further out
 says, as something stands ahead of that which is easily overlooked. That is what an instance of a
-template has for itself, an enumerator, the class that a `struct V*` in some parameter declares, or a
-`typedef` in an unusual place. What is read of the hidden one rules the target out. The type of its
-`inline` overload stays open, and so that would be left for it.
+template has for itself, an enumerator, the class that a `struct V*` in some parameter declares, a
+`typedef` in an unusual place, or a number whose parameter makes another of it. What is read of the
+hidden one rules the target out. The type of its `inline` overload stays open, and so that would be
+left for it.
 """
 from __future__ import annotations
 
@@ -49,9 +50,36 @@ def _of_less(primary: str, instance: str, written: str = "X<1>::P* a") -> Unit:
     return _of_member(f"enum {{ K = 1 }};\n{primary}\ntemplate<> {instance}\n", written)
 
 
+def _of_default(parameters: str, written: str = "X<1>::P", symbols: tuple[str, str] = ("", "f__1MFPi")) -> Unit:
+    """One of `M` that takes the `P` of the `X` there, an `int`, beside an `X` further out with a class of
+    that name. MSVC 6.5 takes few of the defaults."""
+    own = f"int M::f({written}* a) {{ return f(1.5f) + q(*a)$; }}\n"
+    outer = parameters.replace(" = 1 < 2", "").replace(" = K < 2", "").replace(" = int", "").partition(" = ")[0]
+    header = (
+        f"{_OPEN}enum {{ K = 1 }};\ntemplate<int N> struct Y {{ int n; }};\n"
+        f"template<{outer}> struct X {{ struct P {{ int n; }}; }};\n"
+        f"namespace M {{ template<{parameters}> struct X {{ typedef int P; }}; inline int f(float x);"
+        f" int f({written}* a); }}\n"
+    )
+    return Unit(_SIBLING.format("M::"), own, symbols, header)
+
+
+def _of_kinds(sibling: str, target: str, header: str, *symbols: str) -> Unit:
+    """Two instances of an `h`, of which there is one for types and one for numbers. The `inline` one of
+    them that a declaration names is `h<4>`."""
+    return Unit(f"{sibling}\n", f"{target}\n", symbols, f"{_OPEN}{header}\n")
+
+
 _X = "template<int N> struct X { struct P { int n; }; };"
 _M_F = "inline int f(float x); int f(V* a);"
 _C_F = f"int n; {_M_F}"
+_OUTER = "template<{}> struct X {{ int n; }};\ntemplate<class T> struct Outer {{ struct P {{ int n; }}; }};"
+_H = "template<class T> int h(int a); template<int N> int h(int a); template<> inline int h<4>(int x);"
+_BOTH_BOXES = (
+    "struct K { int n; };\nnamespace Other { template<class T> struct Box { int n; }; }\n"
+    "namespace M { enum { K = 2, J = 2 }; template<int N> struct Box { int n; };"
+    " inline int f(Box<4>* x); int f(Other::Box< ::K* >* a); }"
+)
 HIDDEN = {
     # What an instance has for itself is not told, a class neither.
     "a member of a type that an instance has from its base, and another as a class": _of_member(
@@ -116,6 +144,83 @@ HIDDEN = {
         f"{_OPEN}enum {{ K = 1 }};\ntemplate<int N> struct X {{ int n; }};\ntypedef float Y;\n"
         "namespace M { typedef X<K < 2> Y; inline int f(float x); int f(Y* a); }\n",
     ),
+    # A number that the type of its parameter makes another.
+    "one that takes an instance for a 2 that is a `bool`": _of_box(
+        "Flag<2>", "template<bool B> struct Flag { int n; };",
+        ("?f@@YAHPAU?$Flag@$00@@@Z", "f__FP7Flag<1>"),
+    ),
+    "one that takes an instance for a 257 that is an `unsigned char`": _of_box(
+        "Byte<257>", "template<unsigned char C> struct Byte { int n; };",
+        ("?f@@YAHPAU?$Byte@$00@@@Z", "f__FP7Byte<1>"),
+    ),
+    "one that takes an instance for a -1 that is an `unsigned int`": _of_box(
+        "Mask<-1>", "template<unsigned int U> struct Mask { int n; };", ("", "f__FP16Mask<4294967295>")
+    ),
+    "one that takes an instance for a -1 that is an `unsigned short`": _of_box(
+        "Word<-1>", "template<unsigned short N> struct Word { int n; };",
+        ("?f@@YAHPAU?$Word@$0PPPP@@@@Z", "f__FP11Word<65535>"),
+    ),
+    "one that takes an instance for a 257 of a type that a `typedef` names": _of_box(
+        "Byte<257>", "typedef unsigned char u8;\ntemplate<u8 C> struct Byte { int n; };",
+        ("?f@@YAHPAU?$Byte@$00@@@Z", "f__FP7Byte<1>"),
+    ),
+    "one that takes an instance for a number whose type another parameter takes": _of_box(
+        "Any<unsigned char, 257>", "template<class T, T N> struct Any { int n; };",
+        ("?f@@YAHPAU?$Any@E$00@@@Z", "f__FP9Any<Uc,1>"),
+    ),
+    # A `>>` that shifts, beside numbers that are compared: a `<` then has a partner by chance.
+    "a member of a type of an instance for `8 >> K < 3 && 1 < 2`": _of_less(
+        _OUTER.format("int N"), "struct Outer<X<8 >> K < 3 && 1 < 2> > { typedef int P; };",
+        "Outer<X<0> >::P* a",
+    ),
+    "a member of a type of an instance for `8 >> K < 3, K < 2`": _of_less(
+        _OUTER.format("int N, int O"), "struct Outer<X<8 >> K < 3, K < 2> > { typedef int P; };",
+        "Outer<X<0, 1> >::P* a",
+    ),
+    "a member of a type of an instance for `8 >> K < 3` alone": _of_less(
+        _X, "struct X<8 >> K < 3> { typedef int P; };", "X<0>::P* a"
+    ),
+    "a member of a typedef for an instance for `8 >> K < 3 && 1 < 2`": Unit(
+        _SIBLING.format("M::"), "int M::f(T* a) { return f(1.5f) + q(*a)$; }\n",
+        ("?f@M@@YAHPAH@Z", "f__1MFPi"),
+        f"{_OPEN}enum {{ K = 1 }};\ntypedef float T;\ntemplate<int N> struct X {{ int n; }};\n"
+        "template<class T> struct Outer { typedef int P; };\nnamespace M {"
+        " typedef Outer<X<8 >> K < 3 && 1 < 2> >::P T; inline int f(float x); int f(T* a); }\n",
+    ),
+    # A number that is compared where no argument is given.
+    "a member of a type of a template with `1 < 2` for a default": _of_default("int B = 1 < 2"),
+    "a member of a type of a template with `K < 2` for a default": _of_default("int B = K < 2"),
+    "a member of a type of a template with another default behind `1 < 2`": _of_default(
+        "int A = 1 < 2, class T = int", "X<1, int>::P"
+    ),
+    "a member of a type of a template with another default behind `K < 2`": _of_default(
+        "int A = K < 2, class T = int", "X<1, int>::P"
+    ),
+    "a member of a type of a template with `Y<1 < 2>` for a default": _of_default(
+        "class T = Y<1 < 2> ", "X<int>::P"
+    ),
+    # A name that is a number for one template, and one for another template of the same name.
+    "an instance for a type beside one for an enumerator that a `using` names": _of_kinds(
+        "template<> int h<Derived::K>(int x) { return x$; }",
+        "template<> int h<float>(Id<int>::Q a) { return h<4>(a) + q(a)$; }",
+        "struct OuterBase { typedef float K; };\nstruct MidBase : OuterBase { enum { K = 4 }; };\n"
+        f"struct Derived : MidBase {{ using MidBase::K; }};\n{_H}", "", "h<f>__Fi",
+    ),
+    "an instance for a type beside one for a product, which reads as a pointer": _of_kinds(
+        "namespace M { template<> int h<K*J>(int x) { return x$; } }",
+        "namespace M { template<> int h< ::K* >(Id<int>::Q a) { return h<4>(a) + q(a)$; } }",
+        f"struct K {{ int n; }};\nnamespace M {{ enum {{ K = 2, J = 2 }}; {_H} }}", "", "h<P1K>__1MFi",
+    ),
+    "an instance for a type beside one for a `&`, which reads as a reference": _of_kinds(
+        "namespace M { template<> int h<K&J>(int x) { return x$; } }",
+        "namespace M { template<> int h< ::K& >(Id<int>::Q a) { return h<4>(a) + q(a)$; } }",
+        f"struct K {{ int n; }};\nnamespace M {{ enum {{ K = 6, J = 12 }}; {_H} }}", "", "h<R1K>__1MFi",
+    ),
+    "one that takes a template's instance beside one for another template of its name": Unit(
+        "int M::f(Box<K*J>* x) { return x->n$; }\n",
+        "int M::f(Other::Box<Id< ::K* >::Q>* a) { Box<4> b; b.n = 1; return f(&b) + q(a->n)$; }\n",
+        ("?f@M@@YAHPAU?$Box@PAUK@@@Other@@@Z", "f__1MFPQ25Other8Box<P1K>"), f"{_OPEN}{_BOTH_BOXES}\n",
+    ),
     # The class that a `struct V` declares in the namespace around, where none is seen.
     "one of a class that a parameter declares": _of_tag(f"int g(struct V* a); {_M_F}"),
     "one of a class that a parameter declares, where the name is a type": _of_tag(
@@ -137,6 +242,20 @@ HIDDEN = {
     "a member of a class that another member's parameter declares": _of_tag(
         f"struct C {{ int g(struct V* a); {_C_F} }};", _IN_C_OF_M, "M::C::"
     ),
+    "one of a class that an enumerator's value declares": _of_tag(f"enum {{ A = sizeof(struct V*) }}; {_M_F}"),
+    "one of a class that a value in braces declares": _of_tag(
+        f"static void* g[] = {{ (struct V*)0 }}; {_M_F}"
+    ),
+    "one of a class that a default of a template declares": _of_tag(
+        f"template<class T = struct V*> struct W {{ int n; }}; {_M_F}", ("", _IN_M[1])
+    ),
+    "one of a class that a default in a mere declaration of a template declares": _of_tag(
+        f"template<class S, int N = sizeof(struct V*)> struct W; {_M_F}", ("", _IN_M[1])
+    ),
+    "one of a class that a parameter of a template declares": _of_tag(
+        f"template<struct V* N> struct W {{ int n; }}; {_M_F}", ("", _IN_M[1])
+    ),
+    "one of a class that what a function throws declares": _of_tag(f"int g() throw(struct V*); {_M_F}"),
     # A `typedef` need not stand first, and what is said ahead of the braces counts too.
     "one of a type whose `typedef` is not first": Unit(
         _SIBLING.format("M::"), "int M::f(T* a) { return f(1.5f) + q(*a)$; }\n",

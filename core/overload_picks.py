@@ -192,6 +192,28 @@ PICKS: tuple[tuple[str, dict[str, int]], ...] = (
      " int f(I<int, K>* a) {2;} int f(char* a) {3;} }", {
         "?f@M@@YAHPAU?$I@UK@@$03@@@Z": 1, "?f@M@@YAHPAU?$I@H$03@@@Z": 2, "?f@M@@YAHPAD@Z": 3,
     }),
+    # The kind of each parameter is told though one is a template, and a `>>` may close two of them.
+    ("template<template<class> class C, int N> struct I {}; struct K {}; namespace M { enum { K = 4 };"
+     " int f(I<X, K>* a) {1;} int f(I<X, 5>* a) {2;} int f(char* a) {3;} }", {
+        "?f@M@@YAHPAU?$I@UX@@$03@@@Z": 1, "?f@M@@YAHPAD@Z": 3,
+    }),
+    ("int f(X<X<int>> a, Y<X<int>, int>* b) {1;} int f(X<X<int>> a, int b) {2;} X<X<int>> f(int a) {3;}", {
+        "?f@@YAHU?$X@U?$X@H@@@@PAU?$Y@U?$X@H@@H@@@Z": 1, "?f@@YAHU?$X@U?$X@H@@@@H@Z": 2, "?f@@YAHH@Z": 3,
+    }),
+    # What a number is stays, if its type is wide enough.
+    ("template<bool B> struct I {}; template<unsigned N> struct J {}; int f(I<0>* a) {1;} int f(I<1>* a) {2;}"
+     " int f(J<300>* a) {3;} int f(J<301>* a) {4;}", {
+        "?f@@YAHPAU?$I@$0A@@@@Z": 1, "?f@@YAHPAU?$I@$00@@@Z": 2, "f__FP6J<300>": 3, "f__FP6J<301>": 4,
+    }),
+    # A name for a `struct V*` declares the class as well.
+    ("namespace M { using V2 = struct V*; int f(V* a) {1;} int f(char* a) {2;} } typedef float V;", {
+        "?f@M@@YAHPAUV@1@@Z": 1, "?f@M@@YAHPAD@Z": 2,
+    }),
+    # A `using` names a template too, and a type of another scope.
+    ("namespace N { template<class T> struct Q {}; typedef int R; } namespace M { using N::Q; using N::R;"
+     " int f(Q<int>* a) {1;} int f(R* a) {2;} int f(Lost a) {3;} }", {
+        "?f@M@@YAHPAU?$Q@H@N@@@Z": 1, "?f@M@@YAHPAH@Z": 2,
+    }),
     # One whose name can't be read may be the function: then it is not told, unless another surely is.
     ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(Lost a) {2;}", {"?f@S@@QAEHH@Z": 0}),
     ("template<int N> struct I {}; int I<1<2>::f(int a) {1;} int S::f(int a) {2;}", {
@@ -209,12 +231,25 @@ READ = {
 }  # fmt: skip
 # The names of classes and enumerations that a text has.
 TAGGED = {
+    "using P = struct A*; template<class T> using Q = struct B*;": {"A", "B"},
+    "enum { K = sizeof(struct A*) }; void* g[] = { (struct B*)0 }; int f() throw(struct C*);": {"A", "B", "C"},
+    "template<class T = struct A*, template<class U> class V = X, int N = 1 < 2> struct Y;": {"A", "Y"},
     "enum class Color { A }; enum struct Tint { B }; enum Old { C };": {"Color", "Tint", "Old"},
     "template<template<class> class T, template<class> class U = V> struct X { T<int> t; };": {"X"},
     "template<class T> class Y; template<class T> struct Z : Y<T> {};": {"Y", "Z"},
     "template<> struct X<K < 2> {}; template<> struct N::Y<1 < 2 && 3 < 4>; struct Z<(K) < 2> {};": {"X", "Z"},
     "struct A; int f(struct A* a, class B b, struct N::C* c); template<class T> int g(union D* d);": {"A", "B", "D"},
 }
+# What a header may say many times over, with another number for each `#`.
+REPEATED = (
+    "struct TagA; struct TagB { int x; float y; }; typedef struct TagB AliasB; namespace NS {"
+    " enum { E1 = 1, E2 = 2 }; int proto(struct Fwd* p, int a, const AliasB* b); }",
+    "struct V; int p#(struct V* a);",
+    "namespace N# { int a#; } using namespace N#; int p#(struct T#* a);",
+    "struct B { int n; }; struct D : B { struct T#* a; };", "using V = X<1 < 2>; int p#(struct V* a);",
+    "typedef struct tagV V; typedef V* PV; int p(struct V* a);",
+    "namespace N { struct V; } using N::V; int p#(struct V* a);",
+)
 # Heads ahead of a `{`, and whether they may be that of a function whose name can't be told.
 NAMELESS = {
     "struct __declspec(align(16))": False, "typedef struct __declspec(align(16)) __declspec(novtable)": False,

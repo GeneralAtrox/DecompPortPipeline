@@ -4,9 +4,9 @@ of several functions of one name in a source is the symbol's own.
 
 A type is a word such as `int`, or a tuple: ("P", type) a pointer, ("R", type) a reference, ("Q",
 "const", type) with its qualifiers, ("A", length, type) an array, ("F", result, parameters) a
-function, ("N", 5) a number, ("M",) a pointer to a member of a class, ("C", names) a class or an
-enumeration, each name with the arguments of its template or None. None is a type that can't be
-read. ("?", names) is one that a text names, and of which it does not tell what it is.
+function, ("N", 5) a number, or ("N", None) if it isn't known which, ("M",) a pointer to a member of a
+class, ("C", names) a class or an enumeration, each name with the arguments of its template or None.
+None is a type that can't be read. ("?", names) is one that a text names, and of which it does not tell what it is.
 """
 from __future__ import annotations
 

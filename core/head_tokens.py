@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterator
+from functools import lru_cache
 from typing import NamedTuple
 
 from core.symbol_scopes import Path, operator_name
@@ -81,6 +82,27 @@ def _cut(tokens: Tokens, *signs: str) -> Tokens:
     return tokens[:end]
 
 
+def _template_end(tokens: Tokens, at: int) -> int | None:
+    """Where the `<` behind a `template` closes. In `template<int B = 1 < 2> struct X` it seems not to, as
+    one compares: then it is at the first `>` with a declaration behind it, but for that of a list in it."""
+    if (end := _close(tokens, at)) is not None:
+        return end
+    at += 1
+    while at < len(tokens):
+        if tokens[at] == "(":
+            at = _close(tokens, at) or len(tokens)
+        elif tokens[at] == "template" and tokens[at + 1 : at + 2] == ["<"]:
+            at = _template_end(tokens, at + 1) or len(tokens)
+        elif tokens[at] == ">" and re.match(r"[^\W\d]", "".join(tokens[at + 1 : at + 2])):
+            behind = at + 1
+            while tokens[behind : behind + 1] in (["const"], ["volatile"]):
+                behind += 1
+            if behind == at + 1 or tokens[behind : behind + 1] not in ([","], [">"], ["*"], ["&"]):
+                return at
+        at += 1
+    return None
+
+
 def _scope_sign(tokens: Tokens, at: int) -> int | None:
     """Where the `::` ahead of the name at `at` is, if there is one. A `template` may stand between
     them, as in `A::template B<int>`."""
@@ -104,7 +126,8 @@ class ClassName(NamedTuple):
 
 def _class_name(tokens: Tokens) -> ClassName | None:
     """That behind the `struct` in a head without its bases, read from there on: from the end, the last
-    `>` of `struct X<K < 2>` is that of `K`. A name with another behind it is an attribute."""
+    `>` of `struct X<K < 2>` is that of `K`. A name with another behind it is an attribute, but not if it
+    has arguments: of `struct X<Y<8 >> K < 3 && 1 < 2> >` it isn't known where these end."""
     start = next((at + 1 for at in _outside(tokens) if tokens[at] in _TAGS), len(tokens))
     while start < len(tokens):
         path: list[str | None] = []
@@ -126,8 +149,8 @@ def _class_name(tokens: Tokens) -> ClassName | None:
                 break
             at += 1 + (tokens[at + 1 : at + 2] == ["template"])
         is_last = not any(map(_is_name, tokens[at:])) or tokens[at] in ("sealed", "abstract")
-        if path and is_last:
-            return ClassName(tuple(path), start, at, instances)
+        if path and (is_last or instances):
+            return ClassName(tuple(path), start, at, instances if is_last else {**instances, path[-1]: None})
         start = max(at, start + 1)
     return None
 
@@ -158,7 +181,7 @@ def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
     text = _OPERATOR.sub(lambda m: f" {_operator(m[1])} ", _MARKS.sub(" ", head))
     tokens, is_template = _signs(text, has_shifts), False
     while tokens and tokens[0] in ("template", "export"):
-        end = _close(tokens, 1) if tokens[1:2] == ["<"] else 0
+        end = _template_end(tokens, 1) if tokens[1:2] == ["<"] else 0
         if end is None:
             break
         is_template |= end > 2  # `template<>` is one function
@@ -166,22 +189,67 @@ def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
     return _ungrouped(tokens), is_template
 
 
+@lru_cache(maxsize=4096)
+def _read_once(head: str) -> tuple[tuple[str, ...], bool]:
+    tokens, is_template = _read(head, _has_shifts(head))
+    return tuple(tokens), is_template
+
+
 def _read_clear(head: str) -> tuple[Tokens, bool]:
     """`_read` with a `>>` as a shift if some `<` or `>` has no partner else: `X<8 >> 1>::f`."""
-    return _read(head, _has_shifts(head))
+    tokens, is_template = _read_once(head)
+    return [*tokens], is_template
 
 
 def _has_shifts(head: str) -> bool:
-    return _is_unclear(_read(head)[0]) and not _is_unclear(_read(head, True)[0])
+    if ">>" not in head:
+        return False
+    return _is_unclear(_read(head)[0]) or _is_chance(_signs(_MARKS.sub(" ", head), True))
 
 
-def _template_lists(head: str) -> Iterator[Tokens]:
-    """What stands between the `<` and `>` behind each `template` in a head, or all that is behind
-    the `<` if it never closes. One in another, of a parameter that is a template, comes too."""
-    tokens = _signs(_MARKS.sub(" ", head), _has_shifts(head))
+def _is_chance(tokens: Tokens) -> bool:
+    """Whether each `<` has a partner only by chance if a `>>` closes two, as in `X<Y<8 >> K < 3 && 1 < 2> >`,
+    where that closes the `X`. Before C++11 it never did, and `> >` stood where it does now: so none
+    of these is expected behind it, nor a `<` that has no name ahead of it."""
+    depth, outer, at = 0, 0, 0
+    is_behind = is_next = False  # behind such a `>>`, in its declaration or in the next of a list
+    while at < len(tokens):
+        token = tokens[at]
+        if token == "(":
+            end = _close(tokens, at) or len(tokens)
+            if _is_chance(tokens[at + 1 : end]):
+                return True
+            at = end
+        elif token == "<":
+            if (is_behind or is_next) and not _is_name(tokens[at - 1]) and tokens[at - 1] != "template":
+                return True
+            outer = outer if depth else at
+            depth += 1
+        elif token == ">>":
+            if depth == 2 and tokens[max(outer - 1, 0)] != "template":
+                is_behind = True
+            depth = max(depth - 2, 0)
+        elif token == ">":
+            if depth == 2 and (is_behind or is_next and tokens[at + 1 : at + 2] == [">"]):
+                return True
+            depth = max(depth - 1, 0)
+        elif token == "," and not depth and is_behind:
+            is_behind, is_next = False, True
+        at += 1
+    return False
+
+
+def _template_lists(head: str, has_inner: bool = True) -> Iterator[Tokens]:
+    """What stands between the `<` and `>` behind each `template` in a head, or all that is behind the `<`
+    if it never closes. One in another, of a parameter that is a template, comes too if it `has_inner`."""
+    if "template" not in head:
+        return
+    tokens, last = _signs(_MARKS.sub(" ", head), _has_shifts(head)), 0
     for at, token in enumerate(tokens):
-        if token == "template" and tokens[at + 1 : at + 2] == ["<"]:
-            yield tokens[at + 2 : _close(tokens, at + 1)]
+        if token == "template" and tokens[at + 1 : at + 2] == ["<"] and (has_inner or at >= last):
+            end = _template_end(tokens, at + 1)
+            last = max(last, len(tokens) if end is None else end)
+            yield tokens[at + 2 : end]
 
 
 def _ungrouped(tokens: Tokens) -> Tokens:
