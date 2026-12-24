@@ -8,7 +8,6 @@ headers' text. The headers are the project's live ones; make another compiler on
 from __future__ import annotations
 
 import base64
-import dataclasses
 import hashlib
 import os
 import re
@@ -37,6 +36,7 @@ from matching.reloc_compare import stated_address, without_local_index
 from matching.variant_compile import FunctionBackend, MatchGoal
 from projects.base import AdapterError
 from projects.msvc_layout import HEADERS, CompileEntry, LinkedProgram, MsvcLayout, compiler_home
+from projects.msvc_listing import apart_job, listed_sizes
 from projects.msvc_target import MsvcTarget, UnitNames, steady_name, with_steady_names
 from projects.msvc_witness import UnitTarget
 
@@ -48,7 +48,6 @@ _LEFT_OUT = frozenset(
     "nologo showIncludes".split()
 )
 _FOLDERS = ("I", "external:I", "imsvc")
-_APART = "/Ob0"  # puts no function into another
 # How a report begins what it only could not prove. A symbol's name may hold the same word.
 _UNPROVEN = re.compile(r"0x[0-9a-f]+: unproven: ")
 _Answer = TypeVar("_Answer")
@@ -247,31 +246,31 @@ class MsvcUnitCompiler:
 
     def _object(
         self, unit: str, source: bytes, named: bool, job: CompileJob
-    ) -> tuple[ObjectUnit, bytes, bool]:
-        """(the unit, its object file, whether that holds the path of the temp folder)"""
+    ) -> tuple[ObjectUnit, bytes, bool, dict[str, int]]:
+        """(the unit, its object file, whether that holds the path of the temp folder, the sizes that the
+        listing gives)"""
         text = with_own_name(self.entry_of(unit), source) if named else source
         digest = hashlib.sha256(source).hexdigest()
         with short_temp_dir(f"{self.program.path}:{unit}:{digest}", self._temp_root) as folder:
             path = run_compiler(job, text, folder)
             made, data = load_object(path, job.build_id), path.read_bytes()
+            sizes = listed_sizes(folder)
         spelled = [folder.name.lower().encode(code) for code in ("ascii", "utf-16le")]
         held = [section.data.lower() for section in made.sections]
-        return with_steady_names(made), data, any(here in one for one in held for here in spelled)
+        return with_steady_names(made), data, any(here in one for one in held for here in spelled), sizes
 
     def _compile(self, unit: str, source: bytes, named: bool | None = None) -> CompiledUnit:
         job, started = self.job_of(unit), time.perf_counter()
         try:
-            made, data, has_place = self._object(unit, source, bool(named), job)
+            made, data, has_place, _ = self._object(unit, source, bool(named), job)
             if named is None and has_place:
-                made, data, _ = self._object(unit, source, named := True, job)
+                made, data, *_ = self._object(unit, source, named := True, job)
         except (CompileError, FormatError) as error:
             spent = (time.perf_counter() - started) * 1000
             return CompiledUnit(None, job, str(error), bool(named), spent)
         spent = (time.perf_counter() - started) * 1000
-        flags = tuple(one for flag in job.flags for one in ((_APART, flag) if flag == "/c" else (flag,)))
-        other = dataclasses.replace(job, flags=flags)
         known = UnitTarget(
-            self.names_of(unit), made, lambda: self._object(unit, source, bool(named), other)[0]
+            self.names_of(unit), made, lambda: self._object(unit, source, bool(named), apart_job(job))[::3]
         )
         return CompiledUnit(made, job, "", bool(named), spent, data, known)
 

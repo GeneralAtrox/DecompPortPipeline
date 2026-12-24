@@ -10,7 +10,7 @@ import bisect
 import dataclasses
 import struct
 from collections import defaultdict
-from typing import Collection, Mapping, Sequence
+from typing import Callable, Collection, Mapping, Sequence
 
 from arch import ArchError, get_adapter
 from core.schema import RelocSite, SliceRecord
@@ -93,7 +93,8 @@ class LinkedTarget:
     unless it is reached through r2 or its name has a known address.
 
     `inferred` are the names whose address is only concluded from that of others, with the size of
-    each: see `_strays`.
+    each: see `_strays`. `outside` gives the offsets of the sites that lead out of the variable that they
+    name. It is told the linked bytes, the sites in them, and whether the bytes are a function's.
     """
 
     def __init__(
@@ -102,10 +103,12 @@ class LinkedTarget:
         symbols: Mapping[str, int | Collection[int]] | None = None,
         sections: Mapping[str, tuple[int, int]] | None = None,
         inferred: Mapping[str, int] | None = None,
+        outside: Callable[[bytes, Sequence[RelocSite], bool], Collection[int]] | None = None,
     ) -> None:
         self.image = image
         self._adapter = get_adapter(image.arch)
         self._sections, self._inferred = dict(sections or {}), dict(inferred or {})
+        self._outside = outside or (lambda code, sites, is_code: ())
         if unknown := self._sections.keys() - READ_ONLY_NAMES - WRITABLE_NAMES:
             raise FormatError(f"not known whether {sorted(unknown)} are read-only")
         defined = [symbol for symbol in image.symbols if symbol.section_index is not None]
@@ -166,7 +169,8 @@ class LinkedTarget:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
         addresses = self._addresses(code, va, sites, recorded)
-        found, strays = [], self._strays(sites, addresses) if self._inferred else {}
+        found, outside = [], self._outside(code, sites, va == span.start)
+        strays = self._strays(sites, addresses, outside) if self._inferred or outside else {}
         for site in sites:
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
             if start + len(mask) > len(code):
@@ -295,14 +299,20 @@ class LinkedTarget:
             return "const" if register == 2 else "data"
         return "unclassified"
 
-    def _strays(self, sites: Sequence[RelocSite], addresses: Mapping[int, int]) -> dict[int, str]:
-        """{offset of a site: what is known where it leads}, if it starts at an inferred name and leads
-        out of that variable, or to where another name is known. Loops end at the address behind a
-        variable, so for one that is known to be there that is no fault. Of any other the reference
-        proves nothing, whatever else the code refers to."""
+    def _strays(
+        self, sites: Sequence[RelocSite], addresses: Mapping[int, int], outside: Collection[int]
+    ) -> dict[int, str]:
+        """{offset of a site: what is known where it leads}, if it is one of those `outside`, or starts at
+        an inferred name and leads out of that variable, or to where another name is known. Loops end at
+        the address behind a variable, so for one that is known to be there that is no fault. Of any other
+        the reference proves nothing, whatever else the code refers to."""
         found = {}
         for site in sites:
             name, address = without_local_index(site.target_name), addresses.get(site.offset)
+            if address is not None and site.offset in outside:
+                there = address_site(0, "", address).target_name
+                found[site.offset] = self._name_at.get(address, there)
+                continue
             if address is None or (size := self._inferred.get(name)) is None:
                 continue
             last = bisect.bisect_right(self._named, address) - 1

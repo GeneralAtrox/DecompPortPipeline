@@ -6,7 +6,7 @@ import bisect
 import dataclasses
 import re
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from functools import cached_property, lru_cache
 from pathlib import PureWindowsPath
 
@@ -167,8 +167,9 @@ class MsvcTarget:
     def _may_lie_between(self, before: str, me: str, after: str) -> bool:
         """Whether an object's variables may stand between the last named one of an object and the first
         of another. A map names no `static` ones, so an object that has only such ones is known by the
-        link order. Behind the last object's `.data` begins the first one's `.bss`."""
-        if me in (before, after):
+        link order. Behind the last object's `.data` begins the first one's `.bss`. A `symbols.txt` names no
+        objects, and then nothing says that it may not."""
+        if me in (before, after) or not (before and after):
             return True
         first, own, last = (self._link_order.get(name) for name in (before, me, after))
         if before == after or None in (first, own, last):
@@ -180,10 +181,17 @@ class MsvcTarget:
         at = bisect.bisect_left(self._variables, (va,))
         return at < len(self._variables) and self._variables[at][0] == va
 
-    def is_one_piece(self, first: int, last: int, object_name: str) -> bool:
-        """Whether the map names no variable of another object from one address to another."""
+    def is_one_piece(
+        self, first: int, last: int, object_name: str, own: Mapping[str, Collection[int]] | None = None
+    ) -> bool:
+        """Whether the map names no variable of another object from one address to another. One whose
+        object nobody tells is another's if it is none of the names in `own`, where these are given."""
         start, end = (bisect.bisect_left(self._variables, (va,)) for va in (first, last + 1))
-        return {row[1] for row in self._variables[start:end]} <= {object_name.casefold()}
+        rows = [row for row in self._variables[start:end] if row[1] != object_name.casefold()]
+        if own is None or not rows:
+            return not any(row[1] for row in rows)
+        ours = {va for vas in own.values() for va in vas}
+        return all(not row[1] and row[0] in ours for row in rows)
 
     def unit(self, object_name: str, source: PureWindowsPath | str) -> UnitNames:
         return UnitNames(self, object_name, PureWindowsPath(source))

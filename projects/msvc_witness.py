@@ -9,7 +9,7 @@ to it.
 
 No text may vouch for itself. A function that took in another one refers to what that one refers to,
 so the two are one witness. Who wrote a reference is told by the same unit compiled with `/Ob0`,
-where no function is put into another: see `Origins`.
+where no function is put into another: see `msvc_origins`.
 """
 from __future__ import annotations
 
@@ -25,70 +25,25 @@ from formats import FormatError, ObjectUnit
 from formats.base import SymbolDef
 from matching.linked_target import LinkedTarget
 from matching.reloc_compare import RelocComparer, is_real_name, without_local_index
+from projects.msvc_bounds import ADDRESS, VariableBounds, addresses_of, sharing
+from projects.msvc_origins import Origins, is_start_up
 from projects.msvc_target import UnitNames, renamed
 
-_ADDRESS, _CALL = "IMAGE_REL_I386_DIR32", "IMAGE_REL_I386_REL32"
 _NUMBERED = re.compile(r"_\$E\d+")  # the start-up functions of a file's own variables
 _STATED = "_$E_"
-_START_UP = "_$E"
-_VTABLE = "??_7"
 _UNPROVEN = "unproven: "
 _Place = tuple[SymbolDef, int]
-
-
-def _is_start_up(name: str) -> bool:
-    return name.startswith(_START_UP)
-
-
-class Origins:
-    """Which functions' own texts a function's references come from, itself among them."""
-
-    def __init__(self, apart: ObjectUnit) -> None:
-        """`apart` is the unit with no function put into another."""
-        self._refers: dict[str, set[str]] = defaultdict(set)
-        # What may be put into a function: one that it calls, or whose address it hands to one that is
-        # put in, or finds in a table.
-        self._leads: dict[str, set[str]] = defaultdict(set)
-        for symbol in apart.symbols:
-            if symbol.section_index is None or not symbol.size or symbol.name.startswith(_VTABLE):
-                continue
-            inside = range(symbol.offset, symbol.offset + symbol.size)
-            sites = [
-                (without_local_index(site.target_name), site.kind)
-                for site in apart.relocs_by_section.get(symbol.section_index, ()) if site.offset in inside
-            ]  # fmt: skip
-            name, names = without_local_index(symbol.name), {target for target, _ in sites}
-            called = {target for target, kind in sites if kind == _CALL}
-            # The address of a start-up function only goes to `atexit`.
-            self._leads[name] |= called | {one for one in names if not _is_start_up(one)}
-            if symbol.is_function:
-                self._refers[name] |= names
-        self._reached: dict[str, frozenset[str]] = {}
-
-    def _reach(self, function: str) -> frozenset[str]:
-        if function not in self._reached:
-            seen, left = set(), [function]
-            while left:
-                if (name := left.pop()) not in seen and name in self._leads:
-                    seen.add(name)
-                    left += self._leads[name]
-            self._reached[function] = frozenset(seen)
-        return self._reached[function]
-
-    def of(self, function: str, variable: str) -> frozenset[str]:
-        """The functions whose text names `variable`, of those that may be put into `function`."""
-        variable = without_local_index(variable)
-        reached = self._reach(without_local_index(function))
-        return frozenset(one for one in reached if variable in self._refers.get(one, ()))
+_Apart = tuple[ObjectUnit, Mapping[str, int]]
 
 
 class UnitTarget:
     """The program as one compiled unit sees it, which knows more of its own names than the map.
 
-    `apart` gives the unit compiled with `/Ob0`. It is only asked if a function is a witness."""
+    `apart` gives the unit compiled with `/Ob0`, and the sizes in its listing. It is only asked if a
+    function is a witness, or refers to a place inside of a variable that has no value."""
 
-    def __init__(self, names: UnitNames, unit: ObjectUnit, apart: Callable[[], ObjectUnit]) -> None:
-        self._names, self._raw, self._apart = names, unit, apart
+    def __init__(self, names: UnitNames, unit: ObjectUnit, apart: Callable[[], _Apart]) -> None:
+        self._names, self._raw, self._compile_apart = names, unit, apart
         self._data = {
             section.index for section in unit.sections if not (section.executable or section.is_comdat)
         }
@@ -97,6 +52,11 @@ class UnitTarget:
             symbol.name: symbol for symbol in unit.symbols
             if symbol.is_function and symbol.size and symbol.section_index is not None
         }  # fmt: skip
+        # Of one that nobody gives an object, a public name says enough: there is one in the program.
+        public = {one.name for one in unit.symbols if one.storage_class == "external" and one.section}
+        unclaimed = {name: vas for name, vas in names.whole.own.get("", {}).items() if name in public}
+        self._own = {**unclaimed, **names.own}
+        self._bounds = VariableBounds(unit, self._listed)
         self._said_by_map = list(self._by_map())
         self._lock = threading.RLock()  # what one thread asks for first, the others wait for
         self._linked: dict[frozenset, LinkedTarget] = {}
@@ -104,11 +64,19 @@ class UnitTarget:
 
     @cached_property
     def _origins(self) -> Origins:
-        return Origins(self._apart())
+        return Origins(self._apart[0])
+
+    @cached_property
+    def _apart(self) -> _Apart:
+        return self._compile_apart()
+
+    def _listed(self) -> Mapping[str, int]:
+        with self._lock:
+            return self._apart[1]
 
     def _by_map(self) -> Iterator[_Place]:
         for name, symbol in self._variables.items():
-            vas = self._names.own.get(name, ())
+            vas = self._own.get(name, ())
             if symbol.storage_class == "external" and len(vas) == 1:
                 yield symbol, next(iter(vas))
 
@@ -134,22 +102,27 @@ class UnitTarget:
         nothing of one if any of its references leads out of that variable, or to where the program
         has one of another name."""
         symbol, (va, size) = self._functions[name], self._code_of(name)
-        found, strays = [], set()
+        found, strays = [], set(self._outside(name)) if is_witness else set()
         for site in self._raw.relocs_by_section.get(symbol.section_index, ()):
             offset, variable = site.offset - symbol.offset, self._variables.get(site.target_name)
-            if variable and site.kind == _ADDRESS and 0 <= offset <= min(size, symbol.size) - 4:
+            if variable and site.kind == ADDRESS and 0 <= offset <= min(size, symbol.size) - 4:
                 field = int.from_bytes(self._names.whole.image.read_va(va + offset, 4), "little")
                 found.append((variable, field - site.addend))
                 if is_witness and self._is_stray(variable, field, site.addend):
                     strays.add(variable.name)
         return [one for one in found if one[0].name not in strays]
 
+    def _outside(self, name: str) -> list[str]:
+        """The variables that a function's references lead out of."""
+        cut = self._raw.slice_symbol(name)
+        return list(self._bounds.outside(cut.raw_bytes, cut.relocs).values())
+
     def _is_stray(self, variable: SymbolDef, field: int, addend: int) -> bool:
         whole, start = self._names.whole, field - addend
         is_inside = 0 <= addend <= max(variable.size, 1)
         return bool(addend) and (
             whole.is_named(field) or not is_inside
-            or not whole.is_one_piece(start, field, self._names.object_name)
+            or not whole.is_one_piece(start, field, self._names.object_name, self._own)
         )
 
     @cached_property
@@ -157,7 +130,7 @@ class UnitTarget:
         """{function: what it says}. A function is no witness unless all else that it refers to is
         proven, and none if it has a variable where the program is known to have another one."""
         by_map, found = self._with({}), {}
-        taken, listed = self._names.whole.is_taken, self._names.own
+        taken, listed = self._names.whole.is_taken, self._own
         for name in self._functions:
             if self._code_of(name) is None or not (places := self._places_in(name)):
                 continue
@@ -180,41 +153,39 @@ class UnitTarget:
         """Whether both refer to the start-up function of one number, which has the same code."""
         name = other.target_name
         is_known = one.target_name == name and one.addend == other.addend and name in self._functions
-        return is_known and _is_start_up(name) and self._code_of(name) is not None
+        return is_known and is_start_up(name) and self._code_of(name) is not None
 
     @cached_property
     def _alike(self) -> set[str]:
         """The start-up functions that have the code of another one. If two variables are built in
         the other order, such code is where it was."""
         by_code: dict[bytes, list[str]] = defaultdict(list)
-        for name in filter(_is_start_up, self._functions):
+        for name in filter(is_start_up, self._functions):
             cut = self._raw.slice_symbol(name)
             by_code[get_adapter(cut.arch).mask_relocs(cut.raw_bytes, cut.relocs)].append(name)
         return {name for names in by_code.values() if len(names) > 1 for name in names}
 
     def _known(self, name: str) -> dict[int | str, int]:
         """{section, or name of a variable: its address}, by those who don't owe it to `name` or to
-        a function that `name` owes its own reference to. Where two variables would share a byte,
-        wherever else they are said to be, or a section would be torn, nobody is believed but the map, and
-        nothing is told of their sections."""
-        is_start_up = _is_start_up(name)
-        said = list(self._said_by_map)
+        a function that `name` owes its own reference to. The others vouch for nothing, but `name` can't
+        silence them either: where anybody tells another address, two variables would share a byte or
+        a section would be torn, nobody is believed but the map."""
+        is_own_start = is_start_up(name)
+        vouched, said = list(self._said_by_map), list(self._said_by_map)
         for witness, places in self._said.items():
-            if witness != name and not (is_start_up and witness in self._alike):
-                said += [one for one in places if self._is_apart(witness, name, one[0].name)]
-        seen: dict[int | str, set[int]] = defaultdict(set)
-        for variable, address in said:
-            seen[variable.section_index].add(address - variable.offset)
-            seen[variable.name].add(address)
+            if witness != name and not (is_own_start and witness in self._alike):
+                said += places
+                vouched += [one for one in places if self._is_apart(witness, name, one[0].name)]
+        told = addresses_of(said)
         claims = {(variable.name, address) for variable, address in said}
         torn = self._torn(claims)
         wrong = {one for one, _ in claims if self._variables[one].section_index in torn}
-        wrong |= self._clashing(claims)
+        wrong |= sharing(self._variables, claims)
         public = {variable.name for variable, _ in self._said_by_map}
         unsure = {self._variables[one].section_index for one in wrong} | (wrong - public)
         return {
-            what: next(iter(told)) for what, told in seen.items()
-            if len(told) == 1 and what not in unsure
+            what: next(iter(vas)) for what, vas in addresses_of(vouched).items()
+            if len(told[what]) == 1 and what not in unsure
         }  # fmt: skip
 
     def _torn(self, claims: Collection[tuple[str, int]]) -> set[int]:
@@ -234,20 +205,8 @@ class UnitTarget:
             sure = [(va, va + v.size) for v, va in self._said_by_map if v.section_index == section]
             is_inside = bool(sure) and min(sure)[0] <= first and end <= max(end for _, end in sure)
             is_long = not is_inside and end - first > sizes[section]
-            if is_long or not whole.is_one_piece(first, last, self._names.object_name):
+            if is_long or not whole.is_one_piece(first, last, self._names.object_name, self._own):
                 found.add(section)
-        return found
-
-    def _clashing(self, places: Collection[tuple[str, int]]) -> set[str]:
-        """The variables that share a byte with another one, if they are at these addresses. One that is
-        said to be at several still takes up the bytes at each of them."""
-        found: set[str] = set()
-        open_: list[tuple[int, str]] = []  # (end, name) of those that reach the address
-        for name, start in sorted(places, key=lambda one: one[1]):
-            open_ = [one for one in open_ if one[0] > start]
-            if others := {other for _, other in open_ if other != name}:
-                found |= {name, *others}
-            open_.append((start + max(self._variables[name].size, 1), name))
         return found
 
     def _is_apart(self, witness: str, name: str, variable: str) -> bool:
@@ -301,10 +260,12 @@ class UnitTarget:
 
     def misplaced(self, name: str, before: UnitTarget, written: str) -> str | None:
         """A variable that a function refers to at another address than the unit had it at `before`
-        somebody wrote the function `written`."""
+        somebody wrote the function `written`, or whose bytes it leaves."""
         raw = self._raw_name(name)
         if raw not in self._functions or self._code_of(raw) is None:
             return None
+        if left := self._outside(raw):
+            return left[0]
         with before._lock:
             known = before._known(written)
         return next((v.name for v, va in self._places_in(raw) if known.get(v.name, va) != va), None)
@@ -325,7 +286,7 @@ class UnitTarget:
         that call others come after them: the name of one that is not known proves nothing."""
         left = {
             name: without_local_index(name) for name, symbol in self._functions.items()
-            if symbol.storage_class == "static" and without_local_index(name) not in self._names.own
+            if symbol.storage_class == "static" and without_local_index(name) not in self._own
         }  # fmt: skip
         left = {name: plain for name, plain in left.items() if is_real_name(plain) and self._code_of(name)}
         found: dict[str, int] = {}
@@ -350,7 +311,7 @@ class UnitTarget:
             without_local_index(name): max(self._variables[name].size, 1)
             for name in placed if name not in known
         }  # fmt: skip
-        return LinkedTarget(whole.image, symbols, whole.constants, inferred)
+        return LinkedTarget(whole.image, symbols, whole.constants, inferred, self._bounds.outside)
 
     def _placed(self, known: Mapping[int | str, int]) -> dict[str, int]:
         """{variable that the map does not list: its address}. One that nobody refers to is only known
@@ -369,14 +330,14 @@ class UnitTarget:
             address, section = known.get(name), variable.section_index
             if address is None and variable.offset > first.get(section, variable.offset):
                 address = known[section] + variable.offset
-                if not whole.is_one_piece(known[section] + first[section], address, unit):
+                if not whole.is_one_piece(known[section] + first[section], address, unit, self._own):
                     continue
             if address is not None:
                 found[name] = address
-        clashing = self._clashing(found.items())
+        clashing = sharing(self._variables, found.items())
         return {
             name: va for name, va in found.items() if name not in clashing
-            and without_local_index(name) not in self._names.own
+            and without_local_index(name) not in self._own
             and not whole.is_taken(va, self._variables[name].size, unit)
         }  # fmt: skip
 
@@ -390,7 +351,7 @@ class UnitTarget:
         local: dict[str, set[int]] = {without_local_index(name): set() for name in statics}
         for symbol_name in statics:
             name = without_local_index(symbol_name)
-            own = self._names.own.get(name, ())
+            own = self._own.get(name, ())
             if len(own) == 1 or not is_real_name(name):  # else of two objects of one name
                 local[name] |= set(own)
             if name in folded:
