@@ -17,7 +17,7 @@ from pathlib import Path
 from compilers.registry import is_available
 from core.stamp import hash_file
 from formats import FormatError, load_object
-from modes.mode_a_linked import LinkedWave, LinkStep, Matched
+from modes.mode_a_linked import LinkedWave, LinkStep, Matched, hook_script
 from modes.mode_b_object import BlockerProvenance, ModeBVerdict, ObjectPair, judge_mode_b
 from projects.base import AdapterError
 from projects.bw1_adapter import LHDLL, LHVERSION, Bw1Adapter
@@ -101,19 +101,22 @@ class ModeAWave:
             for path, text in files.items()
         }
         hooks = tuple(hook for hook in wave.hooks if not WRITING.intersection(hook.command))
+        root = self.root.resolve()
         for hook in hooks:  # the judge asks for the script in the wave's own folder
-            script = self.root / hook.command[0]
-            if script.suffix == ".py" and script.is_file():
-                copy = self.folder / hook.command[0]
+            script = hook_script(self.root, hook)
+            if script is not None and script.is_relative_to(root):
+                copy = self.folder / script.relative_to(root)
                 copy.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(script, copy)
         return replace(wave, root=self.folder, before=before, hooks=hooks)
 
     def run(self, command: Sequence[str], folder: Path, timeout_s: float) -> tuple[int, str]:
         """The judge's commands. After a build's last link comes the project's post-link step."""
-        if command[0] == sys.executable:  # a hook: the checkout's own script, in the checkout
-            script = Path(command[2]).resolve().relative_to(self.folder.resolve())
-            return execute([*command[:2], self.root / script, *command[3:]], self.root, timeout_s)
+        if command[0] == sys.executable:  # a hook: the checkout's own script or a bundled one, in the checkout
+            script, copies = Path(command[2]).resolve(), self.folder.resolve()
+            if script.is_relative_to(copies):
+                script = self.root / script.relative_to(copies)
+            return execute([*command[:2], str(script), *command[3:]], self.root, timeout_s)
         if Path(command[0]).name != self.linker.name:
             return execute(command, self.root, timeout_s)
         code, text = execute(command, folder, timeout_s)

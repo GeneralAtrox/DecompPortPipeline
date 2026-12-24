@@ -34,6 +34,8 @@ type Relink = Callable[[Path], Relinked]
 
 WRITING = frozenset({"--fix", "--apply", "--verify"})  # these change or compile the checkout
 _TOOL_FOLDERS = ("tools", ".work/tools")
+# Tools that a public checkout does not have, and the pipeline's own copies of them.
+BUNDLED = {"mac-crosscheck.py": Path(__file__).resolve().with_name("bw1_mac_crosscheck.py")}
 _TIMEOUT_S = 90.0
 _SHARED = "build/lib/"
 _CI_SPLITS = re.compile(r"^\s*(?:-\s*)?run: python tools/split-gaps\.py (--check .+?)\s*$", re.MULTILINE)
@@ -41,11 +43,12 @@ _TAIL = 400
 
 
 def run_tool(root: Path, name: str, arguments: Sequence[str] = (), label: str = "") -> GateCheck:
-    """One of the project's static tools. A tool that is not there gives no verdict."""
+    """One of the project's static tools, or the pipeline's copy of it where the checkout has none.
+    A tool that is in neither gives no verdict."""
     label = label or name
     if refused := WRITING.intersection(arguments):
         raise ValueError(f"{name} {', '.join(sorted(refused))} would write into the checkout")
-    script = next((p for f in _TOOL_FOLDERS if (p := root / f / name).is_file()), None)
+    script = next((p for f in _TOOL_FOLDERS if (p := root / f / name).is_file()), BUNDLED.get(name))
     if script is None:
         return GateCheck(label, None, "not in this checkout")
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"}
@@ -96,8 +99,8 @@ def wave_hooks(base: str, paths: Sequence[str]) -> tuple[LinterHook, ...]:
         LinterHook("review-lint", ("tools/review-lint.py", base, *paths, "--fail"), required=True),
         LinterHook("minmax-scan", ("tools/minmax-scan.py", "--verify")),
         LinterHook("mac-crosscheck", (
-            ".work/tools/mac-crosscheck.py", "--repo", ".", "--base", base,
-        ), required=True),
+            "tools/mac-crosscheck.py", "--repo", ".", "--base", base,
+        ), required=True, bundled=BUNDLED["mac-crosscheck.py"]),
         LinterHook("clang-format", ("clang-format.exe", "--dry-run", "--Werror", *paths)),
     )  # fmt: skip
 

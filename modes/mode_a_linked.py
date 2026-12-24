@@ -27,6 +27,7 @@ LINK_TOOLS = frozenset({
 })  # fmt: skip
 LINT_TOOLS = frozenset({"clang-format.exe"})
 HOOK_FOLDERS = ("tools", ".work/tools")
+BUNDLED_FOLDER = Path(__file__).resolve().parents[1] / "projects"  # the pipeline's own copies of hooks
 SPLIT_FOLDER = "obj"  # of `build/<version>`: the objects cut out of the original
 _HASH_LINE = re.compile(r"^([0-9a-fA-F]{40})[ \t]+\*?(.+?)[ \t]*$", re.MULTILINE)
 _PLACEHOLDER = re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER|NOT_IMPLEMENTED|STUBBED|__opaque|halt_baddata)\b")
@@ -52,12 +53,15 @@ class LinkStep:
 @dataclass(frozen=True)
 class LinterHook:
     """A check of the project's own. `command` starts with a script of its `HOOK_FOLDERS`, or with
-    `clang-format.exe`. One that is not `required` may be missing, which the verdict then says."""
+    `clang-format.exe`. One that is not `required` may be missing, which the verdict then says.
+    `bundled` is the pipeline's own copy of the script, by its whole path below `BUNDLED_FOLDER`. It
+    runs where none of the project's `HOOK_FOLDERS` holds a script of that name."""
 
     name: str
     command: tuple[str, ...]
     required: bool = False
     timeout_s: float = 300.0
+    bundled: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -202,6 +206,19 @@ def _link(wave: LinkedWave, step: LinkStep, run: Runner) -> list[str]:
     return hash_problems(wave.root, step)
 
 
+def hook_script(root: Path, hook: LinterHook) -> Path | None:
+    """The script that the hook runs: the project's own, else the pipeline's copy, else None."""
+    folders = [(root / name).resolve() for name in HOOK_FOLDERS]
+    scripts = [((root / hook.command[0]).resolve(), folders)]
+    if hook.bundled is not None:
+        scripts += [((folder / Path(hook.command[0]).name).resolve(), folders) for folder in folders]
+        scripts.append((hook.bundled.resolve(), [BUNDLED_FOLDER]))
+    for script, allowed in scripts:
+        if any(map(script.is_relative_to, allowed)) and script.is_file():
+            return script
+    return None
+
+
 def _hook_command(root: Path, hook: LinterHook) -> list[str] | None:
     """The hook's command, or None where this machine or project does not have it."""
     first = hook.command[0]
@@ -211,11 +228,8 @@ def _hook_command(root: Path, hook: LinterHook) -> list[str] | None:
         except ToolRefusedError:
             return None
         return [str(tool), *hook.command[1:]]
-    script = (root / first).resolve()
-    folders = [(root / name).resolve() for name in HOOK_FOLDERS]
-    if not any(map(script.is_relative_to, folders)) or not script.is_file():
-        return None
-    return [sys.executable, "-B", str(script), *hook.command[1:]]
+    script = hook_script(root, hook)
+    return None if script is None else [sys.executable, "-B", str(script), *hook.command[1:]]
 
 
 def judge_mode_a(

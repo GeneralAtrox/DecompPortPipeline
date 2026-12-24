@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Cross-check a change to bw1-decomp against the Mac binary's symbols and code.
+
+It needs nothing but a checkout: `bw1_gates.py` runs it where the checkout has no mac-crosscheck.py of its own.
+
+Reads the added and edited lines of .h/.cpp files under src/ and include/ and compares every address
+comment, declaration and function body they touch with config/BW1M119 (Creature Isle: BW1MCI119).
+
+ERROR (exit 1):
+  missing-slot   an added address comment (`// BW1W...`, `win1.41`) has no BW1M119 address, `null` or `inlined`
+  bad-address    the Mac address is no symbol there, or a function comment points at data (or the reverse)
+  name           the Mac symbol at that address has another class or function name
+  signature      it has other parameters or const-ness
+  false-null     `null`/`inlined`, but BW1M119 (BW1WCI comments: BW1MCI119) has the function or data, in the main
+                 symbols.txt or any module's. Looked up by the declaration's class and name and by the name the
+                 Windows symbols.txt has at that address, so a placeholder on one side does not hide it. An overload,
+                 a template instance or a C function that only shares the name is told apart by its signature.
+REVIEW (exit 0, or 1 with --strict):
+  false-null     the same, where only the name agrees: another template instance, or parameters that do not fit
+  unparsed       `null`/`inlined` on something this script cannot name: check it by hand
+  moved          `null`/`inlined`, but a similarly named class or function on Mac is still unclaimed
+  signature      a type this script cannot resolve, or `uint32_t`/`int32_t`/... where Mac has a `long`
+  callees        functions the Mac body calls and ours does not name, and the reverse
+  untouched      the same faults on lines of a touched file that the change did not edit: never fail; the first few
+                 of the unit's own header are listed, the rest counted (-v lists all)
+CHECKLIST        names Mac cannot confirm (`null` functions, new #defines): list them in the PR description
+
+  python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout    # working tree vs merge-base(origin/main)
+  python C:/path/to/pipeline/projects/bw1_mac_crosscheck.py --base origin/main
+  python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout --commit 39165fc3
+  python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout --range origin/main..my-branch
+  python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout --all --no-callees    # audit the whole tree
+
+Symbols and the Mac binary always come from the checkout on disk (a worktree without orig/ uses the main
+checkout's); with --commit/--range the sources and Windows symbols come from that revision. Virtual calls go through a vtable on
+Mac and are not named there, so an unqualified call of any `virtual` name is never reported as absent.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+import time
+from pathlib import Path
+
+if not __package__:  # run by its path: the folder above `projects` is what it is imported from
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from projects.bw1_mac_check import Checker
+from projects.bw1_mac_symbols import MAC_BINARY
+from projects.bw1_mac_tree import Tree, changed_lines, git, ours
+
+
+def print_entries(title, entries, limit=None):
+    if not entries:
+        return
+    entries = sorted(entries)
+    print(f"{title} ({len(entries)})")
+    for path, line, kind, text in entries[:limit]:
+        print(f"  {path}:{line}: {kind}: {text}")
+    if limit is not None and len(entries) > limit:
+        print(f"  ... {len(entries) - limit} more")
+
+
+def main(argv=None):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--repo", type=Path, help="checkout to check (default: the git toplevel of the cwd)")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--base", default="origin/main", help="working tree against its merge base with this ref (default origin/main)")
+    group.add_argument("--commit", help="one commit against its first parent")
+    group.add_argument("--range", help="A..B: revision B against A (A...B: against their merge base)")
+    group.add_argument("--all", action="store_true", help="every line of the working tree")
+    parser.add_argument("--strict", action="store_true", help="review items fail too")
+    parser.add_argument("--no-callees", action="store_true", help="skip the comparison of function bodies")
+    parser.add_argument("-v", "--verbose", action="store_true", help="list untouched faults and container helpers too")
+    args = parser.parse_args(argv)
+    start = time.monotonic()
+
+    repo = (args.repo or Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())).resolve()
+    if not (repo / "config" / "BW1M119" / "symbols.txt").is_file():
+        sys.exit(f"Not a bw1-decomp checkout: {repo}")
+    main_checkout = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).parent
+
+    if args.commit:
+        new = git(repo, "rev-parse", "--verify", args.commit + "^{commit}").strip()
+        old, what = new + "^", f"commit {new[:8]}"
+    elif args.range:
+        m = re.fullmatch(r"(.+?)(\.{2,3})(.+)", args.range)
+        if not m:
+            sys.exit("--range wants A..B or A...B")
+        old, new = (git(repo, "rev-parse", "--verify", m.group(k) + "^{commit}").strip() for k in (1, 3))
+        if m.group(2) == "...":
+            old = git(repo, "merge-base", old, new).strip()
+        what = args.range
+    else:
+        old, new = git(repo, "merge-base", args.base, "HEAD").strip(), None
+        what = f"working tree vs merge-base({args.base})"
+    if args.all:
+        touched, what = {}, "whole tree"
+        for path in git(repo, "ls-files", "--", "src", "include").splitlines():
+            if ours(path) and (repo / path).is_file():
+                touched[path] = (range(1, 1 << 30), ())
+    else:
+        touched = changed_lines(repo, old, new)
+    if not touched:
+        print(f"mac-crosscheck: {what}: no changed sources. PASS ({time.monotonic() - start:.1f}s)")
+        return 0
+
+    checker = Checker(repo, Tree(repo, new), touched, args, main_checkout)
+    checker.run()
+
+    print_entries("ERROR", checker.errors)
+    print_entries("REVIEW", checker.reviews)
+    if args.verbose:
+        print_entries("UNTOUCHED faults in the same files", checker.untouched)
+        print_entries("CONTAINER HELPERS", checker.notes)
+    elif checker.untouched:
+        units = {Path(p).stem.lower() for p in touched if p.endswith((".cpp", ".c"))}
+        own = [e for e in checker.untouched if Path(e[0]).stem.lower() in units and e[2] in ("false-null", "bad-address", "name")
+               or "pointer vs reference" in e[3]]
+        print(f"UNTOUCHED: {len(checker.untouched)} fault(s) on unedited lines of these files (-v lists all)"
+              + ("; first of the unit's own:" if own else ""))
+        for path, line, kind, text in sorted(own)[:6]:
+            print(f"  {path}:{line}: {kind}: {text}")
+    if checker.skipped_callees:
+        print(f"SKIPPED: callee check of {checker.skipped_callees} function(s), no Mac binary ({', '.join(MAC_BINARY.values())})")
+    if checker.checklist:
+        print("CHECKLIST for the PR description: names Mac cannot confirm")
+        for kind, path, line, text in checker.checklist:
+            print(f"  {'Mac null' if kind == 'null' else '#define '}  {text}  ({path}:{line})")
+    failed = bool(checker.errors) or (args.strict and bool(checker.reviews))
+    print(f"mac-crosscheck: {what}: {len(touched)} file(s), {len(checker.errors)} error(s), {len(checker.reviews)} review item(s)."
+          f" {'FAIL' if failed else 'PASS'} ({time.monotonic() - start:.1f}s)")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

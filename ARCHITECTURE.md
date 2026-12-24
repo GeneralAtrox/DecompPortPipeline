@@ -259,6 +259,15 @@ D:\DecompilePipeline\
 │   ├── bw1_layout.py            # Its builds, units and symbols, read from the checkout
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
 │   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage
+│   ├── bw1_mac_crosscheck.py    # Its Mac cross-check by command line, which `bw1_gates.py` runs where the checkout has none of its own
+│   ├── bw1_mac_check.py         # Every address comment, declaration and body that a change touches, against the Mac symbols
+│   ├── bw1_mac_absent.py        # Whether a `null` or `inlined` is false: which Mac symbols could be the same item
+│   ├── bw1_mac_callees.py       # What the Mac body of a function calls against what ours names
+│   ├── bw1_mac_source.py        # Declarations, bodies and address comments of one C++ file, without a compiler
+│   ├── bw1_mac_symbols.py       # What the Windows and Mac symbols.txt name at each address
+│   ├── bw1_mac_types.py         # CodeWarrior's mangled names, C++ types, and whether two of them agree
+│   ├── bw1_mac_pef.py           # The Mac executable's PEF containers as data: code and imports
+│   ├── bw1_mac_tree.py          # Files of a checkout on disk or at a revision, and the lines a change edits
 │   ├── bw1_comments.py          # The comments that it writes itself, by their whole form
 │   ├── bw1_mac_null.py          # Fail-closed BW1 Mac `null`-vs-`inlined` gate (inline/unguarded `null` and dead `inlined` checks)
 │   ├── bw1_mac_null_plants.py   # Planted faults and positive controls for `bw1_mac_null.py`, wired into `dp.py audit --plant`
@@ -338,9 +347,11 @@ D:\DecompilePipeline\
 │
 └── tests/
     ├── binary_fixtures.py
+    ├── bw1_mac_fixtures.py
     ├── conftest.py
     ├── test_apple_xbox_formats.py
     ├── test_broker_and_starter.py
+    ├── test_bw1_mac_crosscheck.py
     ├── test_bw1_mac_null.py
     ├── test_cleanroom_plants.py
     ├── test_compilers_and_polish.py
