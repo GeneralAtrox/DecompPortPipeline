@@ -1,0 +1,315 @@
+"""Follows `this`, arguments and results through one x86-32 function: see `cold_facts` for the
+values that registers and stack slots can have."""
+from __future__ import annotations
+
+from collections import defaultdict
+
+from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem
+from symbols.cold_facts import X87, CallSite, State, Summary
+from symbols.cold_places import Places
+
+_MAX_VISITS = 4  # of one block, each with other registers holding objects
+_MAX_ALLOCATION = 0x100000
+_READ_ONLY = frozenset({"cmp", "test", "bt", "push"})
+_WRITE_ONLY = frozenset({"mov", "movzx", "movsx", "lea", "pop", "bsf", "bsr"})
+
+
+class Flow(Places):
+    """Runs over every path of a function, with `run`."""
+
+    def run(self, code: ColdCode, fp: int = 0) -> Summary:
+        self.code, self.out = code, Summary(code.va)
+        state = State()
+        state.fp = fp
+        self._fp_base, self._opening = fp, True
+        work, seen = [(code.va, state)], defaultdict(set)
+        while work:
+            at, state = work.pop()
+            block, key = code.blocks.get(at), state.key()
+            if block is None or key in seen[at] or len(seen[at]) >= _MAX_VISITS:
+                continue
+            seen[at].add(key)
+            self._block(block, state)
+            for after in reversed(block.after):
+                work.append((after, state.copy()))
+        return self.out
+
+    def _block(self, block: Block, state: State) -> None:
+        self.state = state
+        for index, insn in enumerate(block.insns):
+            name = insn.name
+            if self._opening:
+                self._opening = name in ("push", "sub") or name == "mov" and (
+                    insn.ops[0] == "ebp" or any(getattr(op, "base", "") == "fs" for op in insn.ops)
+                )
+                if self._opening and getattr(insn.ops[0], "base", "") == "fs":
+                    state.pushes.clear()  # they were the record of an exception handler
+            if name == "call":
+                self._call(insn, block.insns[index + 1 : index + 4])
+            elif name == "ret":
+                self._return()
+            elif name == "jmp":
+                self._jump(insn)
+            elif name[0] == "f" or name == "wait":
+                self._float(insn)
+            elif "s" in name and name.split()[-1][:4] in ("movs", "stos", "scas", "cmps", "lods") and (
+                name != "movsx"
+            ):
+                self._string(name)
+            else:
+                getattr(self, f"_do_{name}", self._other)(insn)
+
+    # --- instructions -------------------------------------------------------------------------
+
+    def _other(self, insn: Insn) -> None:
+        """Two operands, the first is changed; a single one is changed too. `push` is apart."""
+        name, ops = insn.name, insn.ops
+        if not ops:
+            return
+        target, *sources = ops
+        for source in sources:
+            self._value(source, name)
+        if isinstance(target, int):
+            return
+        if name in ("idiv", "div", "mul", "imul") and not sources:
+            self._value(target, name)
+            self._read("eax")
+            self._write("eax")
+            self._write("edx", None, False)
+            return
+        if name not in _WRITE_ONLY and not name.startswith("set"):
+            self._value(target, name)
+        if name in _READ_ONLY or name[0] == "j":
+            return
+        if isinstance(target, Mem):
+            self._store(target, None, self._kind(name, target.size))
+        else:
+            self._write(target)
+
+    def _do_mov(self, insn: Insn) -> None:
+        target, source = insn.ops
+        value = self._value(source)
+        if isinstance(target, Mem):
+            self._store(target, value, self._kind("mov", target.size))
+        else:
+            self._write(target, value)
+
+    def _do_lea(self, insn: Insn) -> None:
+        target, place = insn.ops
+        at = self._address(place, is_access=False)
+        if at and place.index is None:
+            if at[0] == "P" and at[2]:
+                self._touch(at, "lea")
+            elif at[0] == "S" and at[1] >= 4:
+                self._touch(at, "i4")
+        self._write(target, at if place.index is None else None)
+
+    def _change(self, insn: Insn, sign: int) -> None:
+        target, amount = insn.ops[0], insn.ops[1] if len(insn.ops) > 1 else 1
+        if isinstance(target, Mem) or REGISTERS.get(target, ("", 0))[1] != 4:
+            return self._other(insn)
+        if target == amount and sign < 0:
+            return self._write(target, ("K", 0))
+        value, by = self._read(target), self._value(amount, insn.name)
+        moved = None
+        if value and by and by[0] == "K" and value[0] in "PSK":
+            step = by[1] - (by[1] >> 31 << 32)
+            moved = (*value[:-1], value[-1] + sign * step)
+            if value[0] == "K":
+                moved = ("K", moved[1] & 0xFFFFFFFF)
+        self._write(target, moved)
+        if target == "esp" and moved:
+            for at in range(moved[1], min(value[1], moved[1] + 0x400), 4):
+                self.state.stack.pop(at, None)  # new locals hold nothing yet
+            self.state.pushes = [at for at in self.state.pushes if at >= moved[1]]
+
+    def _do_add(self, insn: Insn) -> None:
+        self._change(insn, 1)
+
+    def _do_sub(self, insn: Insn) -> None:
+        self._change(insn, -1)
+
+    _do_inc, _do_dec = _do_add, _do_sub
+
+    def _constant(self, insn: Insn) -> None:
+        """`xor r, r`, `and r, 0` and `or r, -1` set a register without using what it held."""
+        target, source = insn.ops
+        fixed = {"xor": target == source, "and": source == 0, "or": source == 0xFFFFFFFF}
+        if isinstance(target, str) and fixed[insn.name]:
+            self._write(target, ("K", 0xFFFFFFFF if insn.name == "or" else 0))
+        elif insn.name == "and" and target == "eax" and source == 0xFF and self.state.eax[0] == "call":
+            self._read("al")
+            self._write("eax")
+        else:
+            self._other(insn)
+
+    _do_xor = _do_and = _do_or = _constant
+
+    def _do_push(self, insn: Insn) -> None:
+        state, source = self.state, insn.ops[0]
+        opening = self._opening and source in ("ecx", "edx")  # room for a local, more often
+        value = state.regs.get(source) if opening else self._value(source, "push")
+        if state.sp is None:
+            return
+        state.sp -= 4
+        state.stack[state.sp] = value
+        if not (value and value[0] == "E" or opening):
+            state.pushes.append(state.sp)
+
+    def _do_pop(self, insn: Insn) -> None:
+        state = self.state
+        value = None
+        if state.sp is not None:
+            value = state.stack.get(state.sp)
+            state.sp += 4
+            state.pushes = [at for at in state.pushes if at >= state.sp]
+        if isinstance(insn.ops[0], str):
+            self._write(insn.ops[0], value, on_purpose=False)
+
+    def _do_leave(self, _: Insn) -> None:
+        base = self.state.regs.get("ebp")
+        self.state.sp = base[1] + 4 if base and base[0] == "S" else None
+        self.state.regs["ebp"] = None
+
+    def _do_cdq(self, _: Insn) -> None:
+        self._write("edx", None, False)  # `eax` stays what it was
+
+    def _do_nop(self, _: Insn) -> None:
+        pass
+
+    def _string(self, name: str) -> None:
+        operation = name.split()[-1][:4]
+        for register, used in (
+            ("esi", operation in ("movs", "cmps", "lods")), ("edi", operation != "lods"),
+            ("eax", operation in ("stos", "scas")), ("ecx", " " in name),
+        ):  # fmt: skip
+            if not used:
+                continue
+            value = self._read(register, register in ("esi", "edi"))
+            if register in ("esi", "edi"):
+                self._touch(value, "lea")
+            if register != "eax":
+                self.state.regs[register] = None
+
+    def _float(self, insn: Insn) -> None:
+        name, state = insn.name, self.state
+        need, change = X87.get(name, (1, 0))
+        if state.fp < need and state.fp_call is not None:
+            self.out.results.add((state.fp_call, "fp"))
+            state.fp, state.fp_call = state.fp + 1, None
+        state.fp = max(state.fp, need) + change
+        for operand in insn.ops:
+            if isinstance(operand, Mem):
+                kind = self._kind(name, operand.size)
+                if name.startswith(("fst", "fist")):
+                    self._store(operand, None, kind)
+                elif operand.size in (2, 4, 8):
+                    self._load(operand, kind)
+        if insn.ops == ("ax",):
+            self._write("eax", None, False)
+
+    # --- calls and returns --------------------------------------------------------------------
+
+    def _call(self, insn: Insn, after: list[Insn]) -> None:
+        state, out, operand = self.state, self.out, insn.ops[0]
+        target = operand if isinstance(operand, int) else 0
+        if isinstance(operand, Mem):
+            place = self._address(operand)
+            target = place[1] if place and place[0] == "K" else 0  # an import, by its slot
+            self._touch(place, "p4")
+        elif isinstance(operand, str) and (value := self._read(operand)) and value[0] == "F":
+            out.pointers.add(value[1:])
+        cleaned = None
+        for later in after:
+            if later.name == "add" and later.ops[0] == "esp":
+                cleaned = later.ops[1]
+            elif later.name == "pop" and later.ops[0] == "ecx":
+                cleaned = (cleaned or 0) + 4
+                continue
+            elif later.name in ("mov", "test", "fstp"):
+                continue
+            break
+        if target in self.helpers:
+            return self._frame_helper(self.helpers[target])
+        idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
+        out.calls.append(CallSite(
+            insn.va, target, frozenset(state.fresh), len(state.pushes), cleaned, idle, state.fp > 0
+        ))  # fmt: skip
+        self._pass_on(target)
+        pops = self.pops.get(target) if isinstance(operand, int) else None
+        if pops is None:
+            pops = 0 if cleaned is not None else 4 * len(state.pushes)
+        top = state.stack.get(state.sp) if state.pushes else None
+        if top is None and not state.pushes and "ecx" in state.fresh:
+            top = state.regs.get("ecx")
+        if state.sp is not None:
+            for at in range(state.sp, state.sp + (pops or cleaned or 0), 4):
+                value = state.stack.get(at)
+                self._note_entry(value)
+                if target and value and value[0] in "FAX":
+                    out.passed.add((target, at - state.sp + 4, value))
+            state.sp += pops
+            state.pushes = [at for at in state.pushes if at >= state.sp]
+        if cleaned is None and not pops and (used := self.argument_bytes.get(target, 0) // 4):
+            del state.pushes[-used:]  # one `add esp` comes later, for several calls
+        given = state.regs.get("ecx")
+        state.regs["ecx"] = state.regs["edx"] = None
+        state.regs["eax"] = given if target in self.returns_this else None
+        if target not in self.returns_this and (
+            top and top[0] == "K" and 4 <= top[1] < _MAX_ALLOCATION
+        ):
+            out.allocations[insn.va] = (top[1], target)
+            state.regs["eax"] = ("P", ("N", insn.va), 0)
+        state.fresh.clear()
+        state.eax, state.fp_call = ("call", target), target
+        state.fp = max(state.fp + self.fp_change.get(target, 0), 0)
+
+    def _frame_helper(self, kind: str) -> None:
+        state = self.state
+        size = state.regs.get("eax")
+        state.regs["eax"], state.eax = None, ("junk",)
+        if state.sp is None:
+            return
+        if kind == "prolog":  # as `push ebp; mov ebp, esp` and a handler's record would do
+            state.regs["ebp"] = ("S", state.sp - 4)
+            state.sp -= 16
+        else:
+            state.sp = state.sp - size[1] if size and size[0] == "K" else None
+
+    def _pass_on(self, target: int) -> None:
+        """Note what a callee gets in `ecx` and `edx`."""
+        value = self.state.regs.get("ecx")
+        if value and value[0] == "P":
+            self.out.events.setdefault(("call", value[1], value[2], target))
+            if value[1:] == ("T", 0):
+                self.out.forwards["ecx"].add(target)
+        elif value and value[0] == "K" and self.is_data(value[1]):
+            self.out.events.setdefault(("call", value, 0, target))
+        elif value and value[0] == "F" and "ecx" in self.state.fresh:
+            if target:
+                self.out.receivers.add((*value[1:], target))
+            else:
+                self.out.pointers.add(value[1:])
+        if self.state.regs.get("edx") == ("P", "D", 0):
+            self.out.forwards["edx"].add(target)
+
+    def _jump(self, insn: Insn) -> None:
+        operand = insn.ops[0] if insn.ops else None
+        if operand in self.code.tails:
+            self._pass_on(operand)
+            self.out.returns_of.add(operand)
+        elif isinstance(operand, Mem):
+            self._address(operand)
+
+    def _return(self) -> None:
+        state, out = self.state, self.out
+        out.fp_change = state.fp - self._fp_base
+        out.returns_this |= state.regs.get("eax") == ("P", "T", 0)
+        if state.fp > self._fp_base:
+            out.returns.add("fp")
+        elif state.eax[0] == "call":
+            out.returns_of.add(state.eax[1])
+        elif state.eax[0] == "w":
+            out.returns.add({4: "eax", 2: "ax", 1: "al"}[state.eax[1]])
+        else:
+            out.returns.add("junk")

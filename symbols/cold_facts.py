@@ -1,0 +1,152 @@
+"""The facts that `cold_flow` gathers of one x86-32 function, and what it knows of x87 code.
+
+Every fact is read along a real path from the function's start, so a register that holds `this` on
+one path only is still followed there. Values are small tuples:
+
+    ("P", root, offset)  a pointer into an object; root "T" is what `ecx` held on entry, "D" what
+                         `edx` held, ("N", site) what the call at `site` returned
+    ("F", root, offset)  the dword that was read from there; root ("K", address) is a global
+    ("S", offset)        an address in the frame, from where the return address lies
+    ("A", offset)        the argument that lies there
+    ("K", number)        a constant        ("E", register)  a register the caller owns
+    ("X",)               a `float` that was put where an argument goes
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+
+from symbols.cold_code import ColdCode, Mem
+
+SAVED = frozenset({"ebx", "esi", "edi", "ebp"})
+# x87: (values needed on the stack, change of its depth)
+X87 = dict.fromkeys("fld fild fldz fld1 fldpi fldl2e fldl2t fldln2 fldlg2 fbld".split(), (0, 1))
+X87 |= dict.fromkeys("fstp fistp fcomp ficomp fucomp fcomip fucomip fbstp".split(), (1, -1))
+X87 |= dict.fromkeys("faddp fsubp fsubrp fmulp fdivp fdivrp fpatan fyl2x fyl2xp1".split(), (2, -1))
+X87 |= dict.fromkeys("fcompp fucompp fcompi fucompi".split(), (2, -2))
+X87 |= {"fsincos": (1, 1), "fptan": (1, 1), "fxch": (2, 0), "fscale": (2, 0)}
+X87 |= dict.fromkeys(
+    ("fnstsw fnstcw fldcw fnclex fninit wait fwait ffree fnop fldenv fnstenv fnsave frstor "
+     "fstsw fstcw fclex finit fstenv fsave").split(),
+    (0, 0),
+)
+FP_RESERVE = 8  # depth to start with in a function that takes arguments on the x87 stack
+
+
+def is_float_like(bits: int) -> bool:
+    """Whether a constant is far likelier a `float` than an integer: 0.0001 to 1e7, round-ish."""
+    size = bits & 0x7FFFFFFF
+    return 0x38D1B717 <= size <= 0x4B18967F and (bits & 0xFF == 0 or size % 0x10000 == 0xCCCD
+                                                 or bits & 0xFFFF in (0x999A, 0x3333, 0x6666))
+
+
+@dataclass
+class CallSite:
+    """How one place calls `target`. `fresh` are the registers written for this call only, `idle`
+    says that `ecx` still has what the caller got in it, by chance or not. `has_x87` says that a
+    value is on the x87 stack, where only functions such as `_ftol` expect one."""
+
+    va: int
+    target: int
+    fresh: frozenset[str]
+    pushed: int
+    cleaned: int | None
+    idle: bool = False
+    has_x87: bool = False
+
+
+@dataclass
+class Summary:
+    """The facts of one function. `events` keeps the order that they happen in."""
+
+    va: int
+    accesses: Counter = field(default_factory=Counter)  # (root, offset, kind)
+    indexed: set = field(default_factory=set)  # (root, offset) of what a register indexes
+    pointers: set = field(default_factory=set)  # (root, offset) whose value is an address
+    receivers: set = field(default_factory=set)  # (root, offset, target): passed on in `ecx`
+    holds: set = field(default_factory=set)  # (root, offset, site): keeps what a call returned
+    events: dict = field(default_factory=dict)  # ("call" | "store", root, offset, value)
+    allocations: dict[int, tuple[int, int]] = field(default_factory=dict)  # site: (size, callee)
+    reads: set[str] = field(default_factory=set)  # registers whose value on entry is used
+    derefs: set[str] = field(default_factory=set)  # those that are used as an address
+    forwards: dict = field(default_factory=lambda: defaultdict(set))  # register: callees
+    argument_bytes: int = 0
+    returns: set[str] = field(default_factory=set)  # "eax", "ax", "al", "fp", "junk"
+    returns_of: set[int] = field(default_factory=set)  # callees whose result it returns
+    calls: list[CallSite] = field(default_factory=list)
+    results: set = field(default_factory=set)  # (callee, "eax" | "al" | "fp") as they are used
+    fp_change: int = 0
+    returns_this: bool = False
+    float_arguments: set[int] = field(default_factory=set)  # offsets that x87 code reads
+    stored_arguments: set = field(default_factory=set)  # (root, offset, argument)
+    passed: set = field(default_factory=set)  # (callee, its argument, value)
+
+
+class State:
+    __slots__ = ("regs", "sp", "stack", "fresh", "eax", "fp", "fp_call", "pushes")
+
+    def __init__(self) -> None:
+        self.regs = {"ecx": ("P", "T", 0), "edx": ("P", "D", 0)}
+        self.regs |= {name: ("E", name) for name in SAVED}
+        self.sp: int | None = 0
+        self.stack: dict[int, tuple | None] = {}
+        self.fresh: set[str] = set()
+        self.eax: tuple = ("none",)
+        self.fp, self.fp_call = 0, None
+        self.pushes: list[int] = []  # where arguments of a coming call lie
+
+    def copy(self) -> State:
+        other = State.__new__(State)
+        other.regs, other.stack = dict(self.regs), dict(self.stack)
+        other.fresh, other.pushes = set(self.fresh), list(self.pushes)
+        other.sp, other.eax, other.fp, other.fp_call = self.sp, self.eax, self.fp, self.fp_call
+        return other
+
+    def key(self) -> frozenset:
+        found = {(name, v[1]) for name, v in self.regs.items() if v and v[0] == "P"}
+        return frozenset(found | {(at, v[1]) for at, v in self.stack.items() if v and v[0] == "P"})
+
+
+def takes_x87_arguments(code: ColdCode) -> bool:
+    """Whether the first x87 instruction uses a value that the function did not load, as `__ftol`
+    does with what it is to round."""
+    for insn in code.blocks[code.va].insns if code.va in code.blocks else ():
+        if insn.name == "call":
+            return False
+        if insn.name[0] == "f" and X87.get(insn.name, (1, 0)) != (0, 0):
+            return X87.get(insn.name, (1, 0))[0] > 0
+    return False
+
+
+def x87_imports(functions: Mapping[int, ColdCode], summaries: Mapping[int, Summary]) -> set[int]:
+    """Jumps to a DLL's `_ftol`: what they are called with is on the x87 stack, never pushed, and
+    callers use `eax` after them."""
+    jumps = {va for va, code in functions.items() if not code.tails and all(
+        insn.name == "jmp" for block in code.blocks.values() for insn in block.insns)}  # fmt: skip
+    votes: Counter[int] = Counter()
+    for summary in summaries.values():
+        for site in summary.calls:
+            if site.target in jumps:
+                votes[site.target] += 1 if site.has_x87 and not site.pushed else -1
+    whole = {target for summary in summaries.values() for target, how in summary.results if how == "eax"}
+    return {va for va, count in votes.items() if count > 0 and va in whole}
+
+
+def frame_helpers(functions: Mapping[int, ColdCode]) -> dict[int, str]:
+    """`__chkstk` and `__EH_prolog` of the C library, which change the caller's frame and leave its
+    `ecx` alone. They are told by how they do it: one moves `esp` down by `eax`, the other sets
+    `ebp`."""
+    found = {}
+    for va, code in functions.items():
+        insns = [insn for block in code.blocks.values() for insn in block.insns]
+        if len(insns) > 32 or code.pops is None:
+            continue
+        if any(i.name == "lea" and i.ops == ("ebp", Mem(0, "esp", None, 1, 12)) for i in insns):
+            found[va] = "prolog"
+        elif any(i.name == "mov" and i.ops in (("esp", "ecx"), ("esp", "eax")) or
+                 i.name == "xchg" and set(i.ops) == {"eax", "esp"} for i in insns) and any(
+            i.name == "test" and isinstance(i.ops[0], Mem) for i in insns
+        ):  # fmt: skip
+            found[va] = "probe"
+    return found

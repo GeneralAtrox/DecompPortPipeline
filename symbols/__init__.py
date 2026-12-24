@@ -3,7 +3,13 @@
 Stream 1 `read_debug_file`, stream 2 `extract_metadata`, stream 3 `match_libraries`,
 stream 4 `align_builds`, stream 5 `transplant`. Each `run_*_plants` proves its stream refuses
 known faults.
+
+`recover_cold_program` works without any of them, from a stripped Win32 program alone, and
+`emit_cold_header` writes what it found as C++. `cold_eval` scores it against a PDB.
 """
+from symbols.cold_emit import emit_cold_header
+from symbols.cold_model import ColdClass, ColdProgram
+from symbols.cold_types import recover_cold_program
 from symbols.cross_build import align_builds, run_cross_build_plants
 from symbols.cross_game import Donor, match_code, run_cross_game_plants, transplant
 from symbols.debug_model import (
@@ -26,6 +32,8 @@ from symbols.sdk_signature import load_library
 
 __all__ = [
     "STREAMS",
+    "ColdClass",
+    "ColdProgram",
     "DebugExtraction",
     "DebugField",
     "DebugFormatError",
@@ -35,6 +43,7 @@ __all__ = [
     "Donor",
     "SymbolGraph",
     "align_builds",
+    "emit_cold_header",
     "extract_file_metadata",
     "extract_metadata",
     "is_placeholder",
@@ -42,6 +51,7 @@ __all__ = [
     "match_code",
     "match_libraries",
     "read_debug_file",
+    "recover_cold_program",
     "run_cross_build_plants",
     "run_cross_game_plants",
     "run_debug_rtc_plants",

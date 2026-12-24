@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 
 from compilers.plants import run_compiler_plants
+from symbols.cold_plants import run_cold_plants
 from symbols.cross_build import run_cross_build_plants
 from symbols.cross_game import run_cross_game_plants
 from symbols.debug_plants import run_controls
@@ -30,6 +31,7 @@ SUITES = {
     "cross-build aligner": run_cross_build_plants,
     "cross-game transplant": run_cross_game_plants,
     "symbol library": run_library_plants,
+    "cold Win32 synthesizer": run_cold_plants,
 }
 
 
