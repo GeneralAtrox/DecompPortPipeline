@@ -114,6 +114,97 @@ SHARED_FAULTS = {
     for name in names.split()
 }  # fmt: skip
 
+# What a reference leads to behind its variable, and where a witness may put one.
+_PAIR, _QUAD = "struct Pair { int a, b; };\n", "struct Quad { int a, b, c, d; };\n"
+_LATER = _WITNESSES.replace("one", "three").replace("two", "four")
+_FIELD_BEHIND = f"""{_PAIR}extern Pair g_back_pair;
+static int z_pad;
+static int mine;
+{_LATER}int target(int v) {{ return g_back_pair.b * 11 + v; }}
+"""
+_NAME_BEHIND = f"""extern int g_pub_target;
+static int z_local[1];
+static int mine;
+{_LATER}int target(int v) {{ return z_local[0] * 5 + g_pub_target * 11 + v; }}
+int again(int v) {{ return z_local[0] * 3 + g_pub_target * 17 + v; }}
+"""
+_FIELD_AHEAD = f"""{_QUAD}extern Quad g_quad;
+static int mine;
+{_WITNESSES}int field1(int v) {{ return g_quad.c * 9 + v; }}
+int field2(int v) {{ g_quad.c = v; return v * 13; }}
+"""
+_FAR_AHEAD = f"""{_PAIR}extern Pair g_pair;
+int g_unit_pub;
+static int mine;
+int one(int v) {{ g_unit_pub = v; mine = v; return v * 5; }}
+int two(int v) {{ return g_unit_pub + mine * 7 + v; }}
+int field1(int v) {{ return g_pair.b * 9 + v; }}
+int field2(int v) {{ g_pair.b = v; return v * 13; }}
+"""
+_CONTESTED = """static int right_x;
+static int other_z;
+int f1(int v) { return right_x * 3 + v; }
+int f2(int v) { right_x = v; return v * 5; }
+int g1(int v) { return right_x * 7 + v; }
+int g2(int v) { right_x = v * 9; return v; }
+int h1(int v) { return other_z * 11 + v; }
+"""
+_PUBLIC_BEHIND = "int g_pub_target;\nint of_back(int v) { g_pub_target = v; return g_pub_target * 3; }\n"
+
+
+def _changed(source: str, *changes: tuple[str, str]) -> str:
+    for old, new in changes:
+        if old not in source:
+            raise ValueError(f"not in the unit: {old}")
+        source = source.replace(old, new)
+    return source
+
+
+# {what is wrong: (the program, its unit, the functions that are wrong, the unit's wrong source)}
+REACH = {
+    "an element behind a `static` array for a field of the next object's variable": (
+        _started({
+            "front": _FIELD_BEHIND,
+            "back": f"{_PAIR}Pair g_back_pair;\n"
+            "int of_back(int v) { g_back_pair.a = v; return g_back_pair.b; }\n",
+        }, "three four target of_back"), "front", "target",
+        _changed(_FIELD_BEHIND, ("int z_pad", "int early[1]"), ("g_back_pair.b *", "early[2] *")),
+    ),
+    "the same for a public variable, beside a reference to the array itself": (
+        _started({"front": _NAME_BEHIND, "back": _PUBLIC_BEHIND}, "three four target again of_back"),
+        "front", "target again",
+        _changed(_NAME_BEHIND, ("z_local", "early"), ("g_pub_target *", "early[1] *")),
+    ),
+    "a section that would be longer than the compiled one": (
+        _started({
+            "other": f"{_QUAD}Quad g_quad;\nint of_quad(int v) {{ g_quad.a = v; return g_quad.d; }}\n",
+            "unit": _FIELD_AHEAD,
+        }, "of_quad one two field1 field2"), "unit", "field1 field2",
+        _changed(_FIELD_AHEAD, ("static int mine", "static int extra[2];\nstatic int mine"),
+                 ("g_quad.c", "extra[1]")),
+    ),
+    "a section with another object's variable in it": (
+        _started({
+            "other": _AHEAD, "between": "int g_o3;\nint of_o3(int v) { g_o3 = v; return g_o3 + 1; }\n",
+            "unit": _FAR_AHEAD,
+        }, "of_pair of_o3 one two field1 field2"), "unit", "field1 field2",
+        _changed(_FAR_AHEAD, ("static int mine", "static int extra;\nstatic int mine"), ("g_pair.b", "extra")),
+    ),
+    "two that vouch for each other where a third one contradicts the right variable": (
+        _started({"cycle": _CONTESTED}, "f1 f2 g1 g2 h1"), "cycle", "f1 f2",
+        _changed(_swapped(_CONTESTED, "f1 f2", "right_x", "wrong_y"), ("int other_z", "int wrong_y"),
+                 ("other_z", "right_x")),
+    ),
+}  # fmt: skip
+# Right functions that the same rules must leave alone: variables of objects without a public one, which
+# only the link order tells apart from those beside them, and a loop to the end of a known array.
+_LOOPED = """static int row[4];
+int put(int v) { row[v & 3] = v; return v * 5; }
+int sum(int v) { for (int* one = row; one < row + 4; ++one) v += *one * 3; return v; }
+"""
+LOOPED = _started({"loop": _LOOPED, "back": _PUBLIC_BEHIND}, "put sum of_back")
+KEPT = ((BESIDE, "unit", "one two"), (BESIDE, "front", "three four"), (LOOPED, "loop", "sum"))
+
 _CALLEES = f"int helper(int v) {_LONG % (3, 5)}int inner(int v) {_LONG % (4, 9)}" + (
     f"int outer(int v) {{ int n = inner(v); {_LOOP % 7}return n; }}\n"
     'extern "C" int state = 0;\n'
@@ -165,6 +256,15 @@ def _check_layout(units: MsvcUnitCompiler) -> None:
             raise ValueError(f"the compiler puts `{other}` ahead of `{one}` in {unit}.cpp")
 
 
+def _verifies(units: MsvcUnitCompiler, unit: str, name: str, source: str) -> bool:
+    try:
+        return units.verify(f"src/{unit}.cpp", f"?{name}@@YIHH@Z", source.encode()).verified
+    except FormatError:
+        return False
+    except CompileError as error:
+        raise ValueError(f"a plant does not compile: {error}") from error
+
+
 def _cases(
     root: Path, sources: _Sources, wrong: Mapping[str, tuple[str, str, str]], how: str = ""
 ) -> tuple[_Cases, _Cases]:
@@ -172,22 +272,33 @@ def _cases(
     units = MsvcUnitCompiler(read_layout(root))
     if sources is BESIDE:
         _check_layout(units)
-
-    def verifies(unit: str, name: str, source: str) -> bool:
-        try:
-            return units.verify(f"src/{unit}.cpp", f"?{name}@@YIHH@Z", source.encode()).verified
-        except FormatError:
-            return False
-        except CompileError as error:
-            raise ValueError(f"a plant does not compile: {error}") from error
-
     faults, controls = {}, {}
     for what, (unit, name, source) in wrong.items():
         if source == sources[unit]:
             raise ValueError(f"{what}: nothing is wrong in it")
-        faults[what + how] = verifies(unit, name, source)
-        controls[f"`{name}` of {unit}.cpp{how}"] = verifies(unit, name, sources[unit])
+        faults[what + how] = _verifies(units, unit, name, source)
+        controls[f"`{name}` of {unit}.cpp{how}"] = _verifies(units, unit, name, sources[unit])
     return faults, controls
+
+
+def _reach_cases(root: Path) -> tuple[_Cases, _Cases]:
+    found = []
+    for number, (what, (sources, unit, names, source)) in enumerate(REACH.items()):
+        build_project(root / f"r{number}", sources)
+        wrong = {f"{what}, in `{name}`": (unit, name, source) for name in names.split()}
+        found.append(_cases(root / f"r{number}", sources, wrong, f", in program {number}"))
+    build_project(root / "loop", LOOPED)
+    kept = {}
+    for sources, unit, names in KEPT:
+        units = MsvcUnitCompiler(read_layout(root / ("beside" if sources is BESIDE else "loop")))
+        for name in names.split():
+            kept[f"`{name}` of {unit}.cpp"] = _verifies(units, unit, name, sources[unit])
+    return _joined([*found, ({}, kept)])
+
+
+def _joined(found: list[tuple[_Cases, _Cases]]) -> tuple[_Cases, _Cases]:
+    faults = {what: is_taken for some, _ in found for what, is_taken in some.items()}
+    return faults, {what: is_taken for _, some in found for what, is_taken in some.items()}
 
 
 def alias_cases(root: Path) -> tuple[_Cases, _Cases]:
@@ -200,5 +311,5 @@ def alias_cases(root: Path) -> tuple[_Cases, _Cases]:
         found.append(_cases(root / name, sources, wrong))
     _use_symbols(root / "named")
     found.append(_cases(root / "named", NAMED, NAMED_FAULTS, ", by a symbols.txt"))
-    faults = {what: is_taken for some, _ in found for what, is_taken in some.items()}
-    return faults, {what: is_taken for _, some in found for what, is_taken in some.items()}
+    found.append(_reach_cases(root))
+    return _joined(found)

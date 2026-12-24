@@ -16,7 +16,7 @@ from __future__ import annotations
 import re
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from functools import cached_property
 
 from arch import get_adapter
@@ -131,17 +131,26 @@ class UnitTarget:
 
     def _places_in(self, name: str, *, is_witness: bool = False) -> list[_Place]:
         """Where a function that has the program's code refers to the unit's variables. A witness tells
-        nothing of one that it only refers to where the program has a variable of another name."""
+        nothing of one if any of its references leads out of that variable, or to where the program
+        has one of another name."""
         symbol, (va, size) = self._functions[name], self._code_of(name)
-        found, shown = [], set()
+        found, strays = [], set()
         for site in self._raw.relocs_by_section.get(symbol.section_index, ()):
             offset, variable = site.offset - symbol.offset, self._variables.get(site.target_name)
             if variable and site.kind == _ADDRESS and 0 <= offset <= min(size, symbol.size) - 4:
                 field = int.from_bytes(self._names.whole.image.read_va(va + offset, 4), "little")
                 found.append((variable, field - site.addend))
-                if not (site.addend and self._names.whole.is_named(field)):
-                    shown.add(variable.name)
-        return [one for one in found if one[0].name in shown] if is_witness else found
+                if is_witness and self._is_stray(variable, field, site.addend):
+                    strays.add(variable.name)
+        return [one for one in found if one[0].name not in strays]
+
+    def _is_stray(self, variable: SymbolDef, field: int, addend: int) -> bool:
+        whole, start = self._names.whole, field - addend
+        is_inside = 0 <= addend <= max(variable.size, 1)
+        return bool(addend) and (
+            whole.is_named(field) or not is_inside
+            or not whole.is_one_piece(start, field, self._names.object_name)
+        )
 
     @cached_property
     def _said(self) -> dict[str, list[_Place]]:
@@ -186,7 +195,8 @@ class UnitTarget:
     def _known(self, name: str) -> dict[int | str, int]:
         """{section, or name of a variable: its address}, by those who don't owe it to `name` or to
         a function that `name` owes its own reference to. Where two variables would share a byte,
-        nobody is believed but the map, and nothing is told of their sections."""
+        wherever else they are said to be, or a section would be torn, nobody is believed but the map, and
+        nothing is told of their sections."""
         is_start_up = _is_start_up(name)
         said = list(self._said_by_map)
         for witness, places in self._said.items():
@@ -196,20 +206,47 @@ class UnitTarget:
         for variable, address in said:
             seen[variable.section_index].add(address - variable.offset)
             seen[variable.name].add(address)
-        known = {what: next(iter(told)) for what, told in seen.items() if len(told) == 1}
-        clashing = self._clashing({what: va for what, va in known.items() if isinstance(what, str)})
-        doubtful = {self._variables[one].section_index for one in clashing}
+        claims = {(variable.name, address) for variable, address in said}
+        torn = self._torn(claims)
+        wrong = {one for one, _ in claims if self._variables[one].section_index in torn}
+        wrong |= self._clashing(claims)
         public = {variable.name for variable, _ in self._said_by_map}
-        return {what: va for what, va in known.items() if what not in doubtful | (clashing - public)}
+        unsure = {self._variables[one].section_index for one in wrong} | (wrong - public)
+        return {
+            what: next(iter(told)) for what, told in seen.items()
+            if len(told) == 1 and what not in unsure
+        }  # fmt: skip
 
-    def _clashing(self, places: Mapping[str, int]) -> set[str]:
-        """The variables that share a byte with another one, if they are at these addresses."""
+    def _torn(self, claims: Collection[tuple[str, int]]) -> set[int]:
+        """The sections that can't lie where all of their variables are said to be: another object's
+        would stand between them, or they reach further than the section is long. The linker puts each
+        section of an object in one piece. What lies between two that the map names is in it for sure:
+        in another order of its variables a section has other bytes between them."""
+        spans: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        for name, start in claims:
+            variable = self._variables[name]
+            spans[variable.section_index].append((start, start + variable.size))
+        whole, sizes = self._names.whole, {one.index: -(-one.size // 4) * 4 for one in self._raw.sections}
+        found = set()
+        for section, told in spans.items():
+            first, last = min(told)[0], max(start for start, _ in told)
+            end = max(end for _, end in told)
+            sure = [(va, va + v.size) for v, va in self._said_by_map if v.section_index == section]
+            is_inside = bool(sure) and min(sure)[0] <= first and end <= max(end for _, end in sure)
+            is_long = not is_inside and end - first > sizes[section]
+            if is_long or not whole.is_one_piece(first, last, self._names.object_name):
+                found.add(section)
+        return found
+
+    def _clashing(self, places: Collection[tuple[str, int]]) -> set[str]:
+        """The variables that share a byte with another one, if they are at these addresses. One that is
+        said to be at several still takes up the bytes at each of them."""
         found: set[str] = set()
         open_: list[tuple[int, str]] = []  # (end, name) of those that reach the address
-        for name, start in sorted(places.items(), key=lambda one: one[1]):
+        for name, start in sorted(places, key=lambda one: one[1]):
             open_ = [one for one in open_ if one[0] > start]
-            if open_:
-                found |= {name, *(other for _, other in open_)}
+            if others := {other for _, other in open_ if other != name}:
+                found |= {name, *others}
             open_.append((start + max(self._variables[name].size, 1), name))
         return found
 
@@ -309,7 +346,10 @@ class UnitTarget:
     def _target(self, known: Mapping[int | str, int], folded: Mapping[str, int]) -> LinkedTarget:
         whole, placed = self._names.whole, self._placed(known)
         symbols = {**self._names.symbols, **self._local(placed, folded)}
-        inferred = {without_local_index(name) for name in placed if name not in known}
+        inferred = {
+            without_local_index(name): max(self._variables[name].size, 1)
+            for name in placed if name not in known
+        }  # fmt: skip
         return LinkedTarget(whole.image, symbols, whole.constants, inferred)
 
     def _placed(self, known: Mapping[int | str, int]) -> dict[str, int]:
@@ -333,7 +373,7 @@ class UnitTarget:
                     continue
             if address is not None:
                 found[name] = address
-        clashing = self._clashing(found)
+        clashing = self._clashing(found.items())
         return {
             name: va for name, va in found.items() if name not in clashing
             and without_local_index(name) not in self._names.own

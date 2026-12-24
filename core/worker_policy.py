@@ -134,7 +134,7 @@ def _place_marks(data: bytes) -> Counter[tuple[str, str]]:
 def place_refusal(data: bytes, before: bytes | None = None) -> str | None:
     """Why it can't be told where the text of a source comes from, or None. What the unit had
     `before` may stay, if it plainly names a line."""
-    if why := lone_return(data):
+    if why := lone_return(data) or lone_return(before or b""):
         return why
     old = Counter() if before is None else _place_marks(before)
     for what, text in _place_marks(data) - old:

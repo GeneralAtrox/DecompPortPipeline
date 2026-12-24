@@ -7,7 +7,7 @@ import dataclasses
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import PureWindowsPath
 
 from core.schema import RelocSite
@@ -139,8 +139,8 @@ class MsvcTarget:
 
     def is_taken(self, va: int, size: int, object_name: str) -> bool:
         """Whether any of the `size` bytes from an address on is of a variable that the map names, or
-        they lie between two of another object. The linker puts what an object has of a section in one
-        piece."""
+        they lie between two of other objects where this one's can't be. The linker puts what an object
+        has of a section in one piece."""
         at = bisect.bisect_left(self._variables, (va,))
         after = self._variables[at] if at < len(self._variables) else None
         if after and after[0] < va + max(size, 1):
@@ -148,12 +148,32 @@ class MsvcTarget:
         before = self._variables[at - 1] if at else None
         if before and before[0] + before[2] > va:
             return True
-        if not (before and after and before[1] == after[1] != object_name.casefold()):
+        if not (before and after) or self._may_lie_between(before[1], object_name.casefold(), after[1]):
             return False
         try:
             return self.image.section_at(before[0], 1) == self.image.section_at(after[0], 1)
         except FormatError:
             return False
+
+    @cached_property
+    def _link_order(self) -> dict[str, int]:
+        """{object: where its first function is}. The linker lays out every section in the order in which
+        it was given the objects."""
+        found: dict[str, int] = {}
+        for va in sorted(self.function_at):
+            found.setdefault(_object_of(self.function_at[va]), va)
+        return found
+
+    def _may_lie_between(self, before: str, me: str, after: str) -> bool:
+        """Whether an object's variables may stand between the last named one of an object and the first
+        of another. A map names no `static` ones, so an object that has only such ones is known by the
+        link order. Behind the last object's `.data` begins the first one's `.bss`."""
+        if me in (before, after):
+            return True
+        first, own, last = (self._link_order.get(name) for name in (before, me, after))
+        if before == after or None in (first, own, last):
+            return False
+        return first < own < last if first < last else own > first or own < last
 
     def is_named(self, va: int) -> bool:
         """Whether a variable that the map names starts at an address."""

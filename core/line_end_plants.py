@@ -10,7 +10,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from core.escape_plants import _JOIN, _codewarriors, _is_expansion_taken, WANTED
-from core.lock_plants import _BEHIND, _HOLE, _spoofed
+from core.lock_plants import _BEHIND, _HOLE, _LOCKED, _spoofed
 from core.sandbox_guard import source_doubt
 from core.worker_policy import added_refusal, expanded_refusal, place_refusal, policy_refusal
 from matching.doctor_fixtures import msvc
@@ -28,6 +28,11 @@ HIDDEN = {
     "assembler": "// comment\rasm void g() { nofralloc; blr }\n",
     "a `#line` in a string that is left open": '#if 0\n"\r#line 1 "include/made.h"\n#endif\n',
 }
+# A unit that has it in a comment, for MSVC, and the same with line feeds, which make it count.
+_ASLEEP = f"{_OTHER_LINE}\n{_LOCKED}int sibling(int a) {{ return q(a + 999); }}\n"
+_AWAKE = _ASLEEP.replace("\r", "\n").replace("a + 999", "a + __LINE__").replace(
+    _HOLE, "int f(int a) { return q(a) * 3; }\n"
+)
 PLAIN = "// as in the original\r\n#define HERE __LINE__ // comment\r\n"
 _PLACE = '#define PLACE "include/made.h"\n#line 1 PLACE\n'
 _NAMELESS = "#define NOWHERE\n#line 1 NOWHERE\n"
@@ -50,6 +55,9 @@ def _text_plants() -> tuple[Checks, Checks]:
         data = text.encode() + whole
         for name, refusal in readers.items():
             faults[f"{what} behind {_LONE}, by {name}"] = not _is_refused_for_it(refusal(data))
+    for name, refusal in (("`place_refusal`", place_refusal), ("`added_refusal`", added_refusal)):
+        why = refusal(_AWAKE.encode(), _ASLEEP.encode())
+        faults[f"another `__LINE__` that was behind {_LONE}, by {name}"] = not _is_refused_for_it(why)
     hidden = HIDDEN["assembler"].encode() + whole
     faults[f"assembler behind {_LONE}, as expanded"] = expanded_refusal(hidden) is None
     for what, text in (("a file", _PLACE), ("nothing", _NAMELESS)):
@@ -78,6 +86,8 @@ def line_end_plants(
                 faults[f"{compiler}: another `__LINE__` behind {_LONE} in a unit{what}{told}"] = (
                     not _is_refused_for_it(why)
                 )
+            why = refusal(compiler, _AWAKE, _ASLEEP, has_object=has_object)
+            faults[f"{compiler}: another `__LINE__` that was behind {_LONE}{told}"] = not _is_refused_for_it(why)
     backends = {"MSVC 6.5": msvc(), **_codewarriors()}
     for number, (compiler, backend) in enumerate(backends.items()):
         source = HIDDEN["no `__LINE__`"] + WANTED

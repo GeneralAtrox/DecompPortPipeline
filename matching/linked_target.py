@@ -6,6 +6,7 @@ the address each one refers to, and reading the image there gives the constant b
 from __future__ import annotations
 
 import base64
+import bisect
 import dataclasses
 import struct
 from collections import defaultdict
@@ -91,7 +92,8 @@ class LinkedTarget:
     does not say which of its data is read-only, so without them a constant there is unproven,
     unless it is reached through r2 or its name has a known address.
 
-    `inferred` are the names whose address is only concluded from that of others: see `_strays`.
+    `inferred` are the names whose address is only concluded from that of others, with the size of
+    each: see `_strays`.
     """
 
     def __init__(
@@ -99,11 +101,11 @@ class LinkedTarget:
         image: BinaryImage,
         symbols: Mapping[str, int | Collection[int]] | None = None,
         sections: Mapping[str, tuple[int, int]] | None = None,
-        inferred: Collection[str] = (),
+        inferred: Mapping[str, int] | None = None,
     ) -> None:
         self.image = image
         self._adapter = get_adapter(image.arch)
-        self._sections, self._inferred = dict(sections or {}), frozenset(inferred)
+        self._sections, self._inferred = dict(sections or {}), dict(inferred or {})
         if unknown := self._sections.keys() - READ_ONLY_NAMES - WRITABLE_NAMES:
             raise FormatError(f"not known whether {sorted(unknown)} are read-only")
         defined = [symbol for symbol in image.symbols if symbol.section_index is not None]
@@ -117,6 +119,7 @@ class LinkedTarget:
         for name, vas in self._vas_of.items():
             for va in vas:
                 self._name_at.setdefault(va, name)
+        self._named = sorted(self._name_at) if self._inferred else []
         if image.arch == "x86_32":
             for name, offset in _THREAD_BLOCK.items():
                 self._vas_of.setdefault(name, {offset})
@@ -293,20 +296,22 @@ class LinkedTarget:
         return "unclassified"
 
     def _strays(self, sites: Sequence[RelocSite], addresses: Mapping[int, int]) -> dict[int, str]:
-        """{offset of a site: the name that is known where it leads}, if it starts at an inferred name
-        that nothing else in the code leads to. Loops end at the address behind a variable, so for one
-        that is known to be there that is no fault. Of any other the reference proves nothing."""
-        found, shown = {}, set()
+        """{offset of a site: what is known where it leads}, if it starts at an inferred name and leads
+        out of that variable, or to where another name is known. Loops end at the address behind a
+        variable, so for one that is known to be there that is no fault. Of any other the reference
+        proves nothing, whatever else the code refers to."""
+        found = {}
         for site in sites:
             name, address = without_local_index(site.target_name), addresses.get(site.offset)
-            if name not in self._inferred or address is None:
+            if address is None or (size := self._inferred.get(name)) is None:
                 continue
-            if address in self._name_at and address not in self._vas_of.get(name, ()):
-                found[site.offset] = self._name_at[address]
-            else:
-                shown.add(site.target_name)
-        return {site.offset: found[site.offset] for site in sites
-                if site.offset in found and site.target_name not in shown}  # fmt: skip
+            last = bisect.bisect_right(self._named, address) - 1
+            other = self._named[last] if last >= 0 else address
+            if address - site.addend < other and address not in self._vas_of.get(name, ()):
+                found[site.offset] = self._name_at[other]
+            elif not 0 <= site.addend <= size:
+                found[site.offset] = address_site(0, "", address).target_name
+        return found
 
     def _is_elsewhere(self, wanted: str, address: int) -> bool:
         """Whether the image is known to have `wanted` at other addresses only."""
