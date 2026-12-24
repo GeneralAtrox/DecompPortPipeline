@@ -8,6 +8,7 @@ from symbols.cold_code import REGISTERS, Mem
 from symbols.cold_facts import State, Summary, is_float_like
 
 MAX_OFFSET = 0x10000
+_MAX_READS = 3  # one after the other from where a value points to: object, vtable, slot
 _BITWISE = frozenset({"test", "and", "or", "xor", "bt", "not"})
 
 
@@ -74,8 +75,6 @@ class Places:
         if is_access and base[0] == "F" and -0x100 < place.disp < MAX_OFFSET:
             if place.index is None or place.scale > 1:
                 self.out.pointers.add(base[1:])
-        if is_access and base[0] == "A" and place.index is None:
-            self.out.through.add((base[1], place.disp))
         if base[0] == "P":
             at = base[2] + place.disp
             if abs(at) >= MAX_OFFSET:
@@ -97,6 +96,7 @@ class Places:
             self.out.argument_bytes = max(self.out.argument_bytes, (at[1] - 4 & ~3) + size)
 
     def _load(self, place: Mem, kind: str) -> tuple | None:
+        pointer = self.state.regs.get(place.base) if place.base and place.index is None else None
         at = self._address(place)
         slot = self.state.stack.get(at[1]) if at and at[0] == "S" else None
         if slot is not None:
@@ -109,8 +109,10 @@ class Places:
         self._touch(at, kind)
         if at and at[0] == "S" and at[1] >= 4 and kind == "f4":
             self.out.float_arguments.add(at[1])
-        if place.size != 4 or not at:
+        if place.size != 4:
             return None
+        if not at:
+            return _read_from(pointer, place.disp)
         if at[0] == "S":
             return ("A", at[1]) if at[1] >= 4 else None
         if at[0] == "K":
@@ -118,7 +120,11 @@ class Places:
         return ("F", at[1], at[2]) if at[0] == "P" else None
 
     def _store(self, place: Mem, value: tuple | None, kind: str) -> None:
+        pointer = self.state.regs.get(place.base) if place.base and place.index is None else None
         at = self._address(place)
+        if pointer and pointer[0] == "A" and not place.disp and value and value[0] == "P":
+            if isinstance(value[1], tuple) and value[2] == 0:
+                self.out.gives.add((pointer[1], value[1][1]))
         if at and at[0] == "S":
             is_float = value is None and kind == "f4"
             self.state.stack[at[1]] = ("X",) if is_float else value if place.size == 4 else None
@@ -132,6 +138,8 @@ class Places:
                 self.out.events.setdefault(("store", root, offset, number))
                 if at and at[0] == "P":
                     return
+            if at and at[0] == "K" and self.is_data(number):
+                self.out.points.add((at, value))
             kind = "p4" if self.is_data(number) else "w4" if is_float_like(number) else kind
         elif place.size == 4 and value and value[0] == "A" and at and at[0] == "P":
             self.out.stored_arguments.add((at[1], at[2], value[1]))
@@ -140,6 +148,8 @@ class Places:
             if at and value[0] == "P" and value[1] not in ("T", "D") and value[2] == 0:
                 cell = at[1:] if at[0] == "P" else (at, 0)
                 self.out.holds.add((*cell, value[1][1]))
+        elif at and at[0] == "K" and value and value[0] == "E":
+            self.out.is_dump = True
         self._touch(at, kind)
 
     @staticmethod
@@ -154,3 +164,20 @@ class Places:
         if isinstance(operand, Mem):
             return self._load(operand, self._kind(name, operand.size))
         return self._read(operand)
+
+
+def _read_from(pointer: tuple | None, offset: int) -> tuple | None:
+    """The dword at `offset` from where a value points to, a value that is no known object."""
+    depth, inner = 1, pointer
+    while inner and inner[0] == "W":
+        depth, inner = depth + 1, inner[1]
+    is_known = inner and inner[0] in "FA" and depth <= _MAX_READS and 0 <= offset < MAX_OFFSET
+    return ("W", pointer, offset) if is_known else None
+
+
+def object_of(vtable: tuple | None) -> tuple | None:
+    """The object whose first dword a value is, if it is one that was read from somewhere."""
+    if vtable and vtable[0] == "F":
+        root = vtable[1]
+        return root if isinstance(root, tuple) and root[0] == "K" else ("P", *vtable[1:])
+    return vtable[1] if vtable and vtable[0] == "W" and not vtable[2] else None

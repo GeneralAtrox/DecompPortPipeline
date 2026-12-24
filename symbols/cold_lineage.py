@@ -71,6 +71,8 @@ class Lineage:
             chain = names if is_destructor else names[::-1]
             self._chain(chain[chain.index(own) :])
         self._bases_from_calls(stored)
+        self._bases_from_objects(stored)
+        self._keep_nearest()
 
     def _chain_users(self, names: list[str], users: Mapping[str, bool]) -> None:
         """For the destructor of a class derived from `names[0]`: the store of its own table was
@@ -170,7 +172,50 @@ class Lineage:
         for own, bases in direct.items():
             if not any((own, 0) in self._ancestors(base) for base in bases):
                 self.drafts[own].bases.update({(base, 0): None for base in bases})
-        for draft in self.drafts.values():  # keep the nearest of several at one offset
+
+    def _bases_from_objects(self, stored: Stored) -> None:
+        """Where a constructor is inlined into the function that allocates the object, that one shows
+        the bases: it calls their constructors, then it stores the class's own table."""
+        for va, summary in self.summaries.items():
+            built: dict[object, list[str]] = defaultdict(list)
+            parts: dict[object, list[tuple[int, str, int]]] = defaultdict(list)
+            tables: dict[object, dict[int, int]] = defaultdict(dict)  # offset: the last one there
+            used = set()  # through its vtable, or destroyed: what follows is another object
+            for what, root, offset, value in summary.events:
+                if root in used or not (isinstance(root, tuple) or root == "T" and va in self.makers):
+                    continue
+                name = self.makers.get(value) if what == "call" else self.table_of.get(value, ("",))[0]
+                if what == "call" and offset == 0 and not name and (not value or value in stored):
+                    used.add(root)
+                elif offset == 0 and name and built[root][-1:] != [name]:
+                    built[root].append(name)
+                elif offset > 0 and name and what == "call":
+                    parts[root].append((offset, name, len(built[root])))
+                elif offset > 0 and name:
+                    tables[root][offset] = value
+            for root, names in built.items():
+                if len(set(names)) < len(names):
+                    continue
+                self._chain(names[::-1])
+                for offset, base, before in parts[root]:
+                    if before < len(names) and self._leads_back(tables[root].get(offset), offset):
+                        self._chain_part(names[before], base, offset)
+
+    def _leads_back(self, table: int | None, offset: int) -> bool:
+        """Whether a vtable is that of a second base. A member can have a constructor inside as well,
+        but only the functions of a base go back from it to the whole object."""
+        slots = next((t.slots for t in self.drafts[self.table_of[table][0]].tables if t.va == table),
+                     ()) if table else ()  # fmt: skip
+        return any(what == "call" and root == "T" and at == -offset
+                   for slot in slots for what, root, at, _ in self.summaries[slot].events)  # fmt: skip
+
+    def _chain_part(self, name: str, base: str, offset: int) -> None:
+        if not self.drafts[name].has_rtti and all(name != one for one, _ in self._ancestors(base)):
+            self.drafts[name].bases.setdefault((base, offset))
+
+    def _keep_nearest(self) -> None:
+        """Of several bases at one offset, those that another one derives from are no direct ones."""
+        for draft in self.drafts.values():
             if not draft.has_rtti and len(draft.bases) > 1:
                 further = {(n, at) for base, by in draft.bases for n, at in self._ancestors(base)
                            if n != base}  # fmt: skip

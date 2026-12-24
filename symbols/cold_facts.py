@@ -10,6 +10,7 @@ one path only is still followed there. Values are small tuples:
     ("A", offset)        the argument that lies there
     ("K", number)        a constant        ("E", register)  a register the caller owns
     ("X",)               a `float` that was put where an argument goes
+    ("W", value, offset) the dword that was read from where another value points to
 """
 from __future__ import annotations
 
@@ -78,14 +79,25 @@ class Summary:
     results: set = field(default_factory=set)  # (callee, "eax" | "al" | "fp") as they are used
     fp_change: int = 0
     returns_this: bool = False
+    is_dump: bool = False  # puts registers of its caller into globals, as a crash report does
     float_arguments: set[int] = field(default_factory=set)  # offsets that x87 code reads
     stored_arguments: set = field(default_factory=set)  # (root, offset, argument)
     passed: set = field(default_factory=set)  # (callee, its argument, value)
-    through: set = field(default_factory=set)  # (argument, offset) of what lies where it points to
+    virtual_calls: set = field(default_factory=set)  # (object, offset of the slot, "ecx" | "stack")
+    points: set = field(default_factory=set)  # (global, address of static data that is put there)
+    gives: set = field(default_factory=set)  # (argument, site): puts what a call returned where it says
+
+
+@dataclass(frozen=True)
+class Seen:
+    """Virtual functions that are seen to be called with their object in `ecx`, or on the stack."""
+
+    in_register: frozenset[int] = frozenset()
+    on_stack: frozenset[int] = frozenset()
 
 
 class State:
-    __slots__ = ("regs", "sp", "stack", "fresh", "eax", "fp", "fp_call", "pushes")
+    __slots__ = ("regs", "sp", "stack", "fresh", "eax", "fp", "fp_call", "pushes", "open", "spent")
 
     def __init__(self) -> None:
         self.regs = {"ecx": ("P", "T", 0), "edx": ("P", "D", 0)}
@@ -96,11 +108,14 @@ class State:
         self.eax: tuple = ("none",)
         self.fp, self.fp_call = 0, None
         self.pushes: list[int] = []  # where arguments of a coming call lie
+        self.open: list[int] = []  # those before a call that may have taken none of them
+        self.spent: list[int] = []  # those of earlier calls that nothing has cleaned up yet
 
     def copy(self) -> State:
         other = State.__new__(State)
         other.regs, other.stack = dict(self.regs), dict(self.stack)
         other.fresh, other.pushes = set(self.fresh), list(self.pushes)
+        other.open, other.spent = list(self.open), list(self.spent)
         other.sp, other.eax, other.fp, other.fp_call = self.sp, self.eax, self.fp, self.fp_call
         return other
 

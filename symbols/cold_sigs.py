@@ -10,7 +10,7 @@ from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
 from symbols.cold_code import ColdCode, Mem
-from symbols.cold_facts import CallSite, Summary
+from symbols.cold_facts import CallSite, Seen, Summary
 
 THISCALL, FASTCALL, STDCALL, CDECL = "__thiscall", "__fastcall", "__stdcall", "__cdecl"
 _RESULTS = {"fp": "float", "eax": "uint32_t", "ax": "uint16_t", "al": "uint8_t"}  # strongest first
@@ -18,8 +18,6 @@ _FASTCALL_SHARE = 0.03  # of a program's functions, from which on /Gr was likely
 _MIN_SITES_SHARE = 0.5
 _SPILL_SHARE = 0.5  # of framed functions that get something in `ecx`; optimised programs have under 0.2
 _FRAME = (("push", ("ebp",)), ("mov", ("ebp", "esp")))
-_TELLING_SLOTS = 5  # of a class where every method takes arguments and none has a use for `ecx`
-_TELLING_FIELDS = 3  # that such methods use of their first argument, if that is the object
 _IUNKNOWN = (12, 4, 4)  # what QueryInterface, AddRef and Release take off the stack
 
 
@@ -52,7 +50,7 @@ def live_registers(summaries: Mapping[int, Summary]) -> dict[str, set[int]]:
     """The functions that take something in `ecx` and in `edx`, themselves or for a callee."""
     found = {}
     for register in ("ecx", "edx"):
-        using = {va for va, summary in summaries.items() if register in summary.reads}
+        using = {va for va, one in summaries.items() if register in one.reads and not one.is_dump}
         callers = defaultdict(set)
         for va, summary in summaries.items():
             for target in summary.forwards.get(register, ()):
@@ -101,29 +99,24 @@ def is_unoptimised(functions: Mapping[int, ColdCode], live: Collection[int]) -> 
 
 def stack_methods(
     functions: Mapping[int, ColdCode], live: Collection[int], pops: Mapping[int, int | None],
-    tables: Mapping[tuple[int, ...], int], summaries: Mapping[int, Summary],
+    tables: Collection[tuple[int, ...]], summaries: Mapping[int, Summary], seen: Seen,
 ) -> set[int]:  # fmt: skip
     """Functions in vtables that get the object on the stack, as COM has it. Not to use `ecx` proves
     nothing by itself, as a method need not use its object, and there are classes where none does. It
-    does in a program that is not optimised, where every other method stores `ecx` first, in a table
-    that opens as IUnknown's, and where the object is seen to be the first argument instead."""
+    does in a program that is not optimised, where every other method stores `ecx` first, and in a
+    table that opens as IUnknown's. Else the places tell that call the methods."""
     must_spill, found = is_unoptimised(functions, live), set()
-    for slots, room in tables.items():
+    for slots in tables:
         silent = [va for va in slots if pops.get(va) and va not in live]
-        is_com = len(silent) >= 3 and (
-            tuple(pops.get(va) for va in slots[:3]) == _IUNKNOWN and silent[:3] == list(slots[:3])
-            or len(silent) == len(slots) >= _TELLING_SLOTS and _is_first_argument(slots, room, summaries)
-        )
-        found.update(va for va in silent if is_com or must_spill and _opening(functions[va]))
+        is_com = tuple(pops.get(va) for va in slots[:3]) == _IUNKNOWN and silent[:3] == list(slots[:3])
+        # What is not called itself is as the others, in a class where none shows anything else. To
+        # leave `ecx` as it is for a callee shows nothing: that need not be on purpose.
+        is_all = not seen.on_stack.isdisjoint(silent) and seen.in_register.isdisjoint(slots) and all(
+            pops.get(va) and "ecx" not in summaries[va].reads for va in slots)  # fmt: skip
+        found.update(va for va in (slots if is_all else silent) if va not in seen.in_register and (
+            is_all or is_com or va in seen.on_stack or must_spill and _opening(functions[va])
+        ))  # fmt: skip
     return found
-
-
-def _is_first_argument(slots: Collection[int], room: int, summaries: Mapping[int, Summary]) -> bool:
-    """Whether what the first argument of these methods points to is an object of their own class, of
-    `room` bytes: they use several fields of it, and all of them lie in the object. A class without
-    fields has no room for any, and there is none where a caller passes the object in `ecx`."""
-    used = {at for va in slots for argument, at in summaries[va].through if argument == 4 and at}
-    return len(used) >= _TELLING_FIELDS and min(used) > 0 and max(used) < room
 
 
 def argument_votes(sites: Collection[CallSite], least: int) -> int:
@@ -164,11 +157,9 @@ class _Results:
 
 def recover_signatures(
     functions: Mapping[int, ColdCode], summaries: Mapping[int, Summary],
-    tables: Mapping[tuple[int, ...], int] | None = None, methods: Collection[int] = (),
+    tables: Collection[tuple[int, ...]] = (), methods: Collection[int] = (), seen: Seen = Seen(),
 ) -> dict[int, ColdSignature]:  # fmt: skip
-    """`tables` has the functions of each vtable with the size of the object that starts with it, 0
-    where they get that in `ecx` for sure. So do `methods`."""
-    tables = tables or {}
+    """`tables` has the functions of each vtable. `methods` get an object in `ecx` for sure."""
     live, pops = live_registers(summaries), resolve_pops(functions)
     sites: dict[int, list[CallSite]] = defaultdict(list)
     for summary in summaries.values():
@@ -178,7 +169,7 @@ def recover_signatures(
     is_fastcall_program = len(both) > _FASTCALL_SHARE * max(len(functions), 1)
     addressed = _dereferenced(summaries) if is_fastcall_program else set()
     slots = {va for table in tables for va in table}
-    on_stack = stack_methods(functions, live["ecx"], pops, tables, summaries)
+    on_stack = stack_methods(functions, live["ecx"], pops, tables, summaries, seen)
     results, found = _Results(summaries), {}
     for va, code in functions.items():
         taken, calls = pops[va] or 0, sites.get(va, [])

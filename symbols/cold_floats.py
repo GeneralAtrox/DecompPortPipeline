@@ -21,16 +21,16 @@ Argument = tuple[int, int]  # function, offset
 
 def _vote(one: Summary, value: tuple | None) -> str | None:
     """What a value that a caller passes says about the argument; None if it says nothing at all."""
-    if value is None or value[0] in "AE":
+    if value is None or value[0] in "AEW":
         return _OPEN
     if value[0] == "X":
         return _FLOAT
     if value[0] == "K":
         return None if value[1] == 0 else _FLOAT if is_float_like(value[1]) else _OTHER
     if value[0] == "F":
-        if one.accesses.get((*value[1:], "f4")):
-            return _FLOAT
-        return _OTHER if value[1:] in one.pointers else _OPEN
+        if value[1:] in one.pointers:  # x87 code on a path that is never taken says nothing then
+            return _OTHER
+        return _FLOAT if one.accesses.get((*value[1:], "f4")) else _OPEN
     return _OTHER  # an address
 
 

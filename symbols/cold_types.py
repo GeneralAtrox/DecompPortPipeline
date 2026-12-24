@@ -21,9 +21,11 @@ from symbols.cold_flow import Flow
 from symbols.cold_layout import extent, resolve_fields
 from symbols.cold_lineage import Lineage
 from symbols.cold_model import ColdClass, ColdProgram, Draft, classes_by
+from symbols.cold_receivers import Receivers
 from symbols.cold_sigs import (
     is_unoptimised, live_registers, recover_signatures, resolve_pops,
 )  # fmt: skip
+from symbols.cold_stack import takes_none
 from symbols.cold_thunks import without_link_thunks
 from symbols.rtti import VTable, extract_rtti
 
@@ -41,7 +43,7 @@ class _Recovery(Lineage):
         self.live = live_registers(self.summaries)["ecx"]
         self.site_class: dict[int, str] = {}  # what the call there allocates
         self.allocated = 0
-        self.in_register: set[str] = set()  # classes whose virtual functions get the object in `ecx`
+        self.cells: dict[object, set[str]] = defaultdict(set)  # global or field: classes it can hold
 
     # --- functions ----------------------------------------------------------------------------
 
@@ -65,6 +67,7 @@ class _Recovery(Lineage):
         special |= dict.fromkeys(x87_imports(self.functions, early), -1)
         flow.argument_bytes = {va: summary.argument_bytes for va, summary in early.items()}
         flow.is_unoptimised = is_unoptimised(self.functions, live_registers(early)["ecx"])
+        flow.takes_none = takes_none(early, self.pops)
         flow.returns_this = {va for va, summary in early.items() if summary.returns_this}
         found = {va: flow.run(code) for va, code in self.functions.items()}
         spread_floats(found)
@@ -115,7 +118,7 @@ class _Recovery(Lineage):
 
     def find_objects(self) -> None:
         """Follow what `new` returned, and globals, from their constructor to other methods."""
-        cells: dict[object, set[str]] = defaultdict(set)  # global or field: classes it can hold
+        cells = self.cells
         for summary in self.summaries.values():
             made: dict[object, str] = {}
             for what, root, offset, value in summary.events:
@@ -126,8 +129,6 @@ class _Recovery(Lineage):
                 if name:
                     made[root] = name
             for root, name in made.items():
-                if ("call", root, 0, 0) in summary.events:  # through its vtable
-                    self.in_register.add(name)
                 if root[0] == "K":
                     cells[root].add(name)
                     continue
@@ -140,12 +141,28 @@ class _Recovery(Lineage):
                 if ("N", site) in made and isinstance(root, tuple) and root[0] == "K":
                     cells["*", root].add(made["N", site])
         for summary in self.summaries.values():
+            for cell, static in summary.points:
+                cells["*", cell] |= cells.get(static, set())
+        self._follow_gifts()
+        for summary in self.summaries.values():
             for what, root, offset, value in summary.events:
                 if what == "call" and isinstance(root, tuple) and len(cells.get(root, ())) == 1:
                     self._add_method(next(iter(cells[root])), value)
             for root, offset, target in summary.receivers:
                 for name in cells.get(("*", root), ()) if isinstance(root, tuple) else ():
                     self._add_method(name, target)
+
+    def _follow_gifts(self) -> None:
+        """`Make(&global)` puts what it allocates where its caller says."""
+        givers: dict[tuple[int, int], set[str]] = defaultdict(set)
+        for va, summary in self.summaries.items():
+            for argument, site in summary.gives:
+                if site in self.site_class:
+                    givers[va, argument].add(self.site_class[site])
+        for summary in self.summaries.values() if givers else ():
+            for target, at, value in summary.passed:
+                if value and value[0] == "K" and (target, at) in givers:
+                    self.cells["*", value] |= givers[target, at]
 
     def _add_method(self, name: str, target: int) -> None:
         if target in self.live and target in self.functions:
@@ -267,13 +284,10 @@ def recover_cold_program(image: BinaryImage) -> ColdProgram:
             if base in drafts and offset >= 0:
                 drafts[name].absorb(drafts[base], offset)
     classes = [_layout(draft, sizes[name]) for name, draft in drafts.items()]
-    rooms: dict[tuple[int, ...], int] = {}  # vtable: size of the object that starts with it
-    for one in classes:
-        for table in one.tables:
-            room = 0 if one.name in recovery.in_register else one.size - table.offset
-            rooms[table.slots] = min(room, rooms.get(table.slots, room))
+    tables = {table.slots for one in classes for table in one.tables}
     methods = {va for one in classes for va in one.methods}
-    signatures = recover_signatures(recovery.functions, recovery.summaries, rooms, methods)
+    receivers = Receivers(recovery.summaries, drafts, recovery.cells, recovery.site_class, recovery.memory.word)
+    signatures = recover_signatures(recovery.functions, recovery.summaries, tables, methods, receivers.seen())
     classes = [replace(one, size=max(one.size, _of_bases(one, classes_by(classes)))) if (
         one.size_source == "access") else one for one in classes]  # fmt: skip
     return ColdProgram(

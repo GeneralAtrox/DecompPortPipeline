@@ -6,7 +6,8 @@ from collections import defaultdict
 
 from symbols.cold_code import REGISTERS, Block, ColdCode, Insn, Mem
 from symbols.cold_facts import X87, CallSite, State, Summary
-from symbols.cold_places import Places
+from symbols.cold_places import object_of
+from symbols.cold_stack import Stack, drop_below
 
 _MAX_VISITS = 4  # of one block, each with other registers holding objects
 _MAX_ALLOCATION = 0x100000
@@ -15,7 +16,7 @@ _READ_ONLY = frozenset({"cmp", "test", "bt", "push"})
 _WRITE_ONLY = frozenset({"mov", "movzx", "movsx", "lea", "pop", "bsf", "bsr"})
 
 
-class Flow(Places):
+class Flow(Stack):
     """Runs over every path of a function, with `run`."""
 
     def run(self, code: ColdCode, fp: int = 0) -> Summary:
@@ -43,10 +44,10 @@ class Flow(Places):
                 self._opening = name in ("push", "sub") or name == "mov" and (
                     insn.ops[0] == "ebp" or any(getattr(op, "base", "") == "fs" for op in insn.ops)
                 )
-                if self._opening and getattr(insn.ops[0], "base", "") == "fs":
-                    state.pushes.clear()  # they were the record of an exception handler
+            if name == "mov" and getattr(insn.ops[0], "base", "") == "fs":
+                state.pushes.clear()  # they were the record of an exception handler
             if name == "call":
-                self._call(insn, block.insns[index + 1 : index + 4])
+                self._call(insn, block.insns[index + 1 :])
             elif name == "ret":
                 self._return()
             elif name == "jmp":
@@ -122,7 +123,7 @@ class Flow(Places):
         if target == "esp" and moved:
             for at in range(moved[1], min(value[1], moved[1] + 0x400), 4):
                 self.state.stack.pop(at, None)  # new locals hold nothing yet
-            self.state.pushes = [at for at in self.state.pushes if at >= moved[1]]
+            drop_below(self.state, moved[1])
 
     def _do_add(self, insn: Insn) -> None:
         self._change(insn, 1)
@@ -165,7 +166,7 @@ class Flow(Places):
         if state.sp is not None:
             value = state.stack.get(state.sp)
             state.sp += 4
-            state.pushes = [at for at in state.pushes if at >= state.sp]
+            drop_below(state, state.sp)
         if isinstance(insn.ops[0], str):
             self._write(insn.ops[0], value, on_purpose=False)
 
@@ -215,6 +216,7 @@ class Flow(Places):
 
     def _call(self, insn: Insn, after: list[Insn]) -> None:
         state, out, operand = self.state, self.out, insn.ops[0]
+        self._note_virtual(operand)
         target = operand if isinstance(operand, int) else 0
         if isinstance(operand, Mem):
             place = self._address(operand)
@@ -223,7 +225,7 @@ class Flow(Places):
         elif isinstance(operand, str) and (value := self._read(operand)) and value[0] == "F":
             out.pointers.add(value[1:])
         cleaned = None
-        for later in after:
+        for later in after[:3]:
             if later.name == "add" and later.ops[0] == "esp":
                 by = later.ops[1]
                 if isinstance(by, int) and by < 0x80000000:  # below 0 it makes room, for the next call
@@ -236,6 +238,7 @@ class Flow(Places):
             break
         if target in self.helpers:
             return self._frame_helper(self.helpers[target])
+        self._gather_arguments(target if isinstance(operand, int) else 0)
         idle = "ecx" not in state.fresh and state.regs.get("ecx") == ("P", "T", 0)
         out.calls.append(CallSite(
             insn.va, target, frozenset(state.fresh), len(state.pushes), cleaned, idle, state.fp > 0
@@ -243,7 +246,7 @@ class Flow(Places):
         self._pass_on(target)
         pops = self.pops.get(target) if isinstance(operand, int) else None
         if pops is None:
-            pops = 0 if cleaned is not None else 4 * len(state.pushes)
+            pops = 0 if cleaned is not None else self._pops_unknown(after)
         top = state.stack.get(state.sp) if state.pushes else None
         if top is None and not state.pushes and "ecx" in state.fresh:
             top = state.regs.get("ecx")
@@ -255,9 +258,9 @@ class Flow(Places):
                 if target and at < state.sp + size:
                     out.passed.add((target, at - state.sp + 4, value))
             state.sp += pops
-            state.pushes = [at for at in state.pushes if at >= state.sp]
-        if cleaned is None and not pops and (used := self.argument_bytes.get(target, 0) // 4):
-            del state.pushes[-used:]  # one `add esp` comes later, for several calls
+            drop_below(state, state.sp)
+        if not pops and cleaned is None:  # one `add esp` comes later, for several calls
+            self._settle_arguments(target if isinstance(operand, int) else 0)
         given = state.regs.get("ecx")
         state.regs["ecx"] = state.regs["edx"] = None
         state.regs["eax"] = given if target in self.returns_this else None
@@ -269,6 +272,22 @@ class Flow(Places):
         state.fresh.clear()
         state.eax, state.fp_call = ("call", target), target
         state.fp = max(state.fp + self.fp_change.get(target, 0), 0)
+
+    def _note_virtual(self, operand: object) -> None:
+        """How a call through a vtable passes the object that the vtable was read from. One that has it
+        in `ecx` and as the first argument says nothing: either can be what the callee takes."""
+        state, slot = self.state, None
+        if isinstance(operand, Mem) and operand.base and operand.index is None:
+            slot = state.regs.get(operand.base), operand.disp
+        elif isinstance(operand, str) and (value := state.regs.get(operand)) and value[0] == "W":
+            slot = value[1:]
+        one = object_of(slot[0]) if slot else None
+        if one is None:
+            return
+        in_register = state.regs.get("ecx") == one
+        on_stack = bool(state.pushes) and state.pushes[-1] == state.sp and state.stack.get(state.sp) == one
+        if in_register != on_stack:
+            self.out.virtual_calls.add((one, slot[1], "ecx" if in_register else "stack"))
 
     def _size_on_stack(self, target: int, cleaned: int | None) -> int:
         """Bytes of arguments for a callee that leaves them there. One `add esp` behind the last of

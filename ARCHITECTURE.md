@@ -194,10 +194,12 @@ D:\DecompilePipeline\
 │   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks
 │   ├── cold_facts.py             # The facts gathered of one function, the values they are made of, and x87 code
 │   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
+│   ├── cold_stack.py             # Which pushed dwords belong to which call, and what an unknown callee takes off
 │   ├── cold_flow.py              # Follows `this`, arguments and results through one function
 │   ├── cold_floats.py            # Floats that code only ever moves as integers, as most callers have it
 │   ├── cold_layout.py            # From the reads and writes of an object to its fields
 │   ├── cold_sigs.py              # Calling conventions, argument bytes and results of functions without names
+│   ├── cold_receivers.py         # How virtual functions get their object, as the places that call them show
 │   ├── cold_thunks.py            # Takes out the jump table of an incremental link
 │   ├── cold_emit.py              # Recovered classes as a C++ header that MSVC 6 compiles to the same layout, with checks
 │   ├── cold_truth.py             # What a program's own PDB says, as the held-out truth
@@ -206,6 +208,8 @@ D:\DecompilePipeline\
 │   ├── cold_shapes.py            # Two more programs: a debug build with a jump table and COM, and an optimised one
 │   ├── cold_inline_shapes.py     # Two more: inlined constructors, shared stack clean-ups, and a class with two vtables
 │   ├── cold_shape_plants.py      # Wrong answers for real games that must not come back, asked of these programs
+│   ├── cold_call_shapes.py       # Four more: object in `ecx` or on the stack, shared clean-ups, bases in a line and side by side
+│   ├── cold_call_plants.py       # Wrong answers that only calls can correct, asked of these programs
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/
