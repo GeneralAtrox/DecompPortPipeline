@@ -109,6 +109,15 @@ class _Reader:
 
     # --- names -----------------------------------------------------------------------------------
 
+    def numbers(self) -> None:
+        """Reads the name of an array of numbers. That of a pointer to some is the same."""
+        self._take(r"\?")
+        self._qualified()
+        self._take(rf"[0-4][PQ]{_QUALIFIERS}")
+        for _ in range(self._count()) if self._has("Y") else ():
+            self._take(_NUMBER)
+        self._take(rf"(?:[C-KMN]|_[JKNW]){_QUALIFIERS}\Z")
+
     def function(self) -> _Function:
         """What the name of a function says, if nothing in it is left unread."""
         self._take(r"\?")
@@ -304,6 +313,16 @@ def registers_given(name: str) -> int:
     if not name.startswith("?"):
         return min(int(name.rpartition("@")[2]) // 4, _IN_REGISTERS)
     return max(used for _, used in _read(name).given_in(how, is_constructor=name.startswith("??0")))
+
+
+@lru_cache(maxsize=65536)
+def is_of_numbers(name: str) -> bool:
+    """Whether a variable is an array of numbers by its name, or a pointer to some."""
+    try:
+        _Reader(name).numbers()
+    except (_UnreadableError, RecursionError):
+        return False
+    return True
 
 
 def returned_by(name: str) -> Returned:

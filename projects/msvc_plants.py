@@ -17,6 +17,7 @@ from matching.permuter import permute_near_miss
 from projects.base import MODE_B, AdapterError, get_adapter, sha1_of
 from projects.msvc_alias_plants import alias_cases
 from projects.msvc_bounds_plants import bounds_cases
+from projects.msvc_carry_plants import carry_cases
 from projects.msvc_compile import MsvcUnitCompiler
 from projects.msvc_drift_plants import drift_cases
 from projects.msvc_escape_plants import escape_cases
@@ -31,6 +32,7 @@ from projects.msvc_rest_plants import rest_cases
 from projects.msvc_side_plants import side_cases
 from projects.msvc_sign_plants import sign_cases
 from projects.msvc_slip_plants import slip_cases
+from projects.msvc_slot_plants import slot_cases
 from projects.msvc_split_plants import split_cases
 from projects.msvc_trap_plants import trap_cases
 from projects.msvc_walk_plants import walk_cases
@@ -222,6 +224,7 @@ def run_msvc_plants() -> PlantReport | None:
             regain_cases(folder / "regain"), split_cases(folder / "split"), side_cases(folder / "side"),
             rest_cases(folder / "rest"), open_cases(folder / "open"),
             lost_cases(folder / "lost"), sign_cases(folder / "sign"),
+            slot_cases(folder / "slot"), carry_cases(folder / "carry"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})

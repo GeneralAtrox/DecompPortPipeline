@@ -6,7 +6,7 @@ that `movsx` loads later on. It hangs on nothing but the value, wherever that is
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from itertools import product
 from operator import and_, or_, xor
 
@@ -15,16 +15,25 @@ from projects.msvc_values import COUNT, START, Range, Symbol, Terms, Value, leas
 
 _MIXED = {"and": and_, "or": or_, "xor": xor}
 _FEW = 256  # pairs of numbers, which are then gone through
-_LOW = {1: "low1", 2: "low2"}
-_LEAST, _MOST = -(1 << 31), (1 << 31) - 1
+# {(bytes ahead of it, its own): what a part of a value is called}
+_PART = {
+    (0, 1): "low1", (0, 2): "low2", (1, 1): "byte1", (2, 1): "byte2", (3, 1): "byte3", (1, 2): "mid2", (2, 2): "high2",
+}  # fmt: skip
+_LEAST, _MOST, _ALL = -(1 << 31), (1 << 31) - 1, 1 << 32
 # Bytes, which no program is long: an end that is further away than that tells no more than none does.
 FAR = 1 << 27
 
 
 def whole_of(symbol: Symbol) -> Symbol | None:
-    """The unknown that another one is the low bytes of. None if it is none."""
-    is_low = isinstance(symbol[2], tuple) and symbol[2][0] in _LOW.values()
-    return symbol[2][1] if is_low else None
+    """The unknown that another one is some bytes of. None if it is none."""
+    is_part = isinstance(symbol[2], tuple) and symbol[2][0] in _PART.values()
+    return symbol[2][1] if is_part else None
+
+
+def wholes_of(value: Value | None) -> set[Symbol]:
+    """The unknowns that a value is made of some bytes of."""
+    found = (whole_of(symbol) for symbol, _ in value.terms) if value else ()
+    return {symbol for symbol in found if symbol is not None}
 
 
 def signed(number: int, size: int) -> int:
@@ -55,6 +64,56 @@ def mixed(name: str, one: tuple[int, int], other: tuple[int, int]) -> Range | No
     return Range(None, min(tops)) if name == "and" and tops else None
 
 
+def _told(ends: Collection[int]) -> Range | None:
+    """The ends of what an instruction makes of numbers that are told. None if it may wrap."""
+    least, most = min(ends), max(ends)
+    return Range(least, most) if _LEAST < least and most < _MOST else None
+
+
+def _is_told(*some: tuple[int, int]) -> bool:
+    """Whether both ends of each are more than those of any number of 32 bits."""
+    return all(_LEAST < least and most < _MOST for least, most in some)
+
+
+def carried(name: str, one: tuple[int, int], other: tuple[int, int]) -> Range | None:
+    """The same of `adc` and `sbb`, with a carry or without."""
+    if name == "adc":
+        return _told((one[0] + other[0], one[1] + other[1] + 1))
+    return _told((one[0] - other[1] - 1, one[1] - other[0]))
+
+
+def multiplied(one: tuple[int, int], other: tuple[int, int], *, is_same: bool) -> Range | None:
+    """The same of a product, or of a square if `is_same`."""
+    if not _is_told(one, other):
+        return None
+    ends = [first * second for first, second in (zip(one, one) if is_same else product(one, other))]
+    return _told([*ends, 0] if is_same and one[0] < 0 < one[1] else ends)
+
+
+def halves(name: str, one: tuple[int, int], other: tuple[int, int]) -> dict[str, Range]:
+    """{register: the ends of what a product of 64 bits leaves there}. `mul` takes both for numbers without a sign."""
+    if not _is_told(one, other):
+        return {}
+    if name == "mul":
+        one, other = (
+            ends if ends[0] >= 0 else (ends[0] + _ALL, ends[1] + _ALL) if ends[1] < 0 else (0, _ALL - 1)
+            for ends in (one, other)
+        )
+    ends = [first * second for first, second in product(one, other)]
+    found = {"eax": _told(ends), "edx": _told([end >> 32 for end in ends])}
+    return {register: known for register, known in found.items() if known is not None}
+
+
+def shifted(name: str, one: tuple[int, int], by: tuple[int, int]) -> Range | None:
+    """The same of a shift by a number that is not told itself, of which only 5 bits count."""
+    by = by if 0 <= by[0] and by[1] < 32 else (0, 31)
+    if name == "shr" and one[0] < 0:
+        return Range(0, (_ALL - 1) >> by[0]) if by[0] else None
+    if not _is_told(one) and (name != "sar" or _MOST >> by[0] >= FAR):
+        return None
+    return _told([end << each if name == "shl" else end >> each for end, each in product(one, by)])
+
+
 def _of_both(which: Callable[[int, int], int], one: int | None, other: int | None) -> int | None:
     return None if one is None or other is None else which(one, other)
 
@@ -67,15 +126,21 @@ class Parts:
         self.small: dict[Symbol, int] = {}  # {what has fewer bits than a register and is never below 0: its most}
         self.signed: dict[Symbol, Range] = {}  # the same of what may be below 0, or has only one end
         self._wide: set[Symbol] = set()  # what had more bits than that whenever its instruction was gone through
-        self._lows: dict[tuple[Symbol, int], Value] = {}  # {(what was only written in part, bytes): that part}
+        # {what was only written in part: (bytes ahead of that part, its own, what it is)}
+        self._written: dict[Symbol, tuple[int, int, Value]] = {}
         self._signs: dict[Symbol, Value] = {}  # {what `cdq` made: the value whose sign that is}
         self.forgotten: set[Symbol] = set()  # what the stack was known to hold, but nobody knows any more
+        # What had its upper bytes asked for, or some compared, or only some written: what that tells of the whole is not
+        # followed.
+        self.split: set[Symbol] = set()
+        # {what the stack held behind a call or a write that may have changed it: what that was before, on any way}
+        self.shared_with: dict[Symbol, set[Value]] = {}
 
     def _forget_all(self) -> None:
         """Before the function is gone through anew: what was told of a value then does not hold for it now."""
         for known in (
-            self._lookups, self._masks, self.chosen, self.small, self.signed, self._wide, self._lows, self._signs,
-            self.forgotten,
+            self._lookups, self._masks, self.chosen, self.small, self.signed, self._wide, self._written, self._signs,
+            self.forgotten, self.split, self.shared_with,
         ):  # fmt: skip
             known.clear()
 
@@ -113,32 +178,57 @@ class Parts:
         if ends.least <= least and most <= ends.most:
             return value
         symbol = value.terms[0][0]
-        if value != unknown(symbol) or symbol[0] in (START, COUNT) or is_frame(value):
+        if value == unknown(symbol):
+            return self._part(symbol, 0, size, state)
+        # The low bytes of a sum are the sum of the low bytes, as long as that does not wrap.
+        found: Value | None = Value(signed(value.const, size))
+        for symbol, factor in value.terms:
+            own = self._part(symbol, 0, size, state)
+            scaled = own and own.times(factor)
+            found = found and scaled and found.plus(scaled)
+        least, most = self._ends_of(found, state)
+        return found if ends.least <= least and most <= ends.most else None
+
+    def part(self, value: Value | None, at: int, size: int, state: State) -> Value | None:
+        """The same of the bytes that stand so many behind the first."""
+        if not at or value is None or value.base:
+            return None if at else self.low(value, size, state)
+        self.split |= {symbol for symbol, _ in value.terms}
+        least, most = (end >> 8 * at for end in self._ends_of(value, state))
+        if least == most or not value.terms:
+            return Value(signed(value.const >> 8 * at if not value.terms else least, size))
+        symbol = value.terms[0][0]
+        return self._part(symbol, at, size, state) if value == unknown(symbol) else None
+
+    def _part(self, symbol: Symbol, at: int, size: int, state: State) -> Value | None:
+        """Some bytes of an unknown, by the name that they have wherever they are asked for."""
+        if symbol[0] in (START, COUNT) or is_frame(unknown(symbol)):
             return None
-        if (symbol, size) in self._lows:
-            return self._lows[symbol, size]
-        wider = self._lows.get((symbol, 2)) or whole_of(symbol) and unknown(whole_of(symbol))
-        if size == 1 and wider:
-            return self.low(wider, size, state)
-        found = "made", symbol[1], (_LOW[size], symbol)
-        self.signed[found] = ends
+        if symbol in self._written:
+            ahead, own, value = self._written[symbol]
+            if ahead <= at and at + size <= ahead + own:
+                return self.part(value, at - ahead, size, state)
+        if (inner := whole_of(symbol)) is not None:
+            ahead, own = next(where for where, name in _PART.items() if name == symbol[2][0])
+            return self._part(inner, ahead + at, size, state) if at + size <= own else None
+        found = "made", symbol[1], (_PART[at, size], symbol)
+        self.signed[found] = signed_range(size)
         return unknown(found)
 
     def _note(
         self, made: Symbol, lookup: tuple[int, Value] | None, chosen: Value | None, bits: Range | None,
-        low: tuple[int, Value] | None = None,
+        low: tuple[int, Value] | None = None, at: int = 0,
     ) -> None:
         """Keeps what is told of a value that an instruction makes. The same one is gone through again once more
         ways lead to it: what it no longer tells is not known of it, and its ends are those of all times. `low` are the
-        bytes of it that the instruction writes: (how many, what they are)."""
+        bytes of it that the instruction writes: (how many, what they are), and `at` how many stand ahead of them."""
         for known, own in (self._lookups, lookup), (self.chosen, chosen):
             known.pop(made, None)
             if own is not None:
                 known[made] = own
-        for size in _LOW:
-            self._lows.pop((made, size), None)
+        self._written.pop(made, None)
         if low is not None:
-            self._lows[made, low[0]] = low[1]
+            self._written[made] = (at, *low)
         was = self._bits_of(made)
         self.small.pop(made, None)
         self.signed.pop(made, None)

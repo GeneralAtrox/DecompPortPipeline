@@ -6,13 +6,13 @@ from __future__ import annotations
 
 from bisect import bisect
 from collections import defaultdict
-from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 
 import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_loops import Loops
-from projects.msvc_names import returned_by
+from projects.msvc_names import is_of_numbers, returned_by
 from projects.msvc_parts import whole_of
 from projects.msvc_state import REGISTERS, WHOLE, State, is_stack, writes
 from projects.msvc_uses import data_of, given_to, is_cleared
@@ -21,6 +21,7 @@ from projects.msvc_values import MEET, Symbol, Value, unknown
 Node = Hashable  # an unknown, or a tuple of what kind it is and where: an instruction, or some of the memory
 _READS_FLAGS = ("set", "cmov", "sbb", "adc", "rcl", "rcr")
 _ENDLESS = 1 << 30
+_POINTER = 4  # bytes
 _MOST_SMALL = 1 << 16  # no address of a variable is below that
 _ANYWHERE, _UNNAMED, _STACK, _SLOTS, _FLOATS = ("anywhere",), ("unnamed",), ("stack",), ("slots",), ("floats",)
 _FLOAT_BACK = ("float back",)  # what a function may have given back as one
@@ -28,8 +29,10 @@ _FLAGS = ("flags", "flags ahead")  # what is no address that was made of another
 
 
 class Made:
-    def __init__(self, flow: Loops) -> None:
-        self._flow = flow
+    """`sizes` are those of the unit's own variables."""
+
+    def __init__(self, flow: Loops, sizes: Mapping[str, int]) -> None:
+        self._flow, self._sizes = flow, sizes
         self._next: dict[Node, set[Node]] = defaultdict(set)  # {any: what was made of it}
         self._values: dict[Node, set[Value]] = defaultdict(set)  # {an instruction: the values that went into it}
         self._calls: set[Node] = set()
@@ -40,6 +43,7 @@ class Made:
         self._away: dict[Node, list[Node]] = {}  # {an instruction: the memory it writes that nobody follows}
         self._shared: set[int] = set()  # the instructions that read what a function may have written
         self._returned: list[Value] = []  # what the function gives back
+        self._back: dict[Value, set[Symbol]] = {}  # {any of that: the unknowns in it that may be of an address}
         self._numbers: set[Symbol] = set()  # what functions give back whose names say that it is a number
         # {where on the stack: (the instruction, what it reads or puts there)}
         self._gets: dict[int, list[tuple[int, Node]]] = defaultdict(list)
@@ -55,7 +59,7 @@ class Made:
         self._heads = [*self._behind]
         self._link_slots()
         self._link_calls()
-        self._shown |= self._given_back()
+        self._back = self._given_back()
         for node, values in self._values.items():
             for symbol in {symbol for value in values for symbol, _ in value.terms}:
                 self._next[symbol].add(node)
@@ -118,21 +122,22 @@ class Made:
         """Those of `eax` and `edx` that the function's result is in."""
         return [value for value, end in zip(held, (4, 8)) if self._flow.returned.size >= end]
 
-    def _given_back(self) -> set[Value]:
+    def _given_back(self) -> dict[Value, set[Symbol]]:
         """What the function gives back that may be an address: who has called it may do anything with that. If its name
-        says that it is a number, it has to be one as it is on some way, not put together with others, and none that
-        another function gave as a number."""
+        says that it is a number, all that it is put together from has to be known for one on each way, however often
+        it is in there: what another function gave as a number, or what has few bits."""
         if self._flow.returned.is_address:
-            return {*self._returned}
+            return {one: {symbol for symbol, _ in one.terms} for one in self._returned}
         found = {one for value in self._returned for one in self._flow.sources(value) or {value}}
-        return {one for one in found if [own for _, own in one.terms] == [1] and not self._is_number(one.terms[0][0])}
+        return {one: {term[0] for term in one.terms if not self._is_number(*term)} for one in found}
 
-    def _is_number(self, symbol: Symbol) -> bool:
+    def _is_number(self, symbol: Symbol, factor: int) -> bool:
         is_told = symbol[0] == MEET and bool(self._flow.came_from(symbol))  # by what it was on each way
-        return is_told or symbol in self._numbers or symbol in self._flow.small and self.is_small(symbol)
+        return is_told or symbol in self._numbers or symbol in self._flow.small and self.is_small(symbol, factor)
 
     def _seen(self) -> Iterator[Value]:
         yield from self._shown
+        yield from self._back
         yield from (value for value, _ in self._reads)
 
     @staticmethod
@@ -302,11 +307,45 @@ class Made:
         address, whatever type the function gives back, or a part of one, however few bits that has. Only what is
         known to read `is_within` a variable is none."""
         given = self._calls & self._of(self._given(is_asked), lambda one: one[0] in _FLAGS)
-        return self._is_seen(self._of(given, lambda one: one[0] in _FLAGS), is_within)
+        return self._is_seen(given, is_asked, is_within)
 
-    def _is_seen(self, some: Collection[Node], is_within: Callable[[Value, int], bool]) -> bool:
+    def _is_seen(
+        self, starts: Collection[Node], is_asked: Callable[[Value], bool], is_within: Callable[[Value, int], bool],
+        but: Collection[Node] = frozenset(),
+    ) -> bool:  # fmt: skip
+        """Whether anything that was made of these, `but` for some, is used as an address may be. In a sum that is given
+        back as a number, what is made of a number that a function gave is one as well."""
+        some = self._of(starts, lambda one: one[0] in _FLAGS) - but
         seen = [*self._shown, *(value for value, width in self._reads if not is_within(value, width))]
-        return any(symbol in some for value in seen for symbol, _ in value.terms)
+        if any(symbol in some for value in seen for symbol, _ in value.terms):
+            return True
+        others = self._of(starts, lambda one: one[0] in _FLAGS or one in self._numbers) - but
+        return any(
+            symbol in (some if self._is_whole(value) else others)
+            for value in self._back for symbol in self._put_back(value, is_asked)
+        )  # fmt: skip
+
+    def _is_whole(self, value: Value) -> bool:
+        """Whether what is given back may be an address as it is."""
+        return self._flow.returned.is_address or [own for _, own in value.terms] == [1]
+
+    def _put_back(self, value: Value, is_asked: Callable[[Value], bool]) -> set[Symbol]:
+        """The unknowns in what the function gives back that may be of an address."""
+        found = self._back[value]
+        if self._is_whole(value):
+            return found
+        return {one for one, own in value.terms if one in found and not self._is_counted(one, own, is_asked)}
+
+    def _is_counted(self, symbol: Symbol, factor: int, is_asked: Callable[[Value], bool]) -> bool:
+        """Whether what is read from memory is only a number in a sum: an element of the very array whose address is
+        asked for, if the array's name says that it has numbers, or a multiple of a local, of which nothing tells the
+        type. The multiple of an address is none."""
+        place = symbol[2]
+        if symbol[0] != "made" or not isinstance(place, Value):
+            return symbol[0] == "made" and isinstance(place, int) and abs(factor) != 1
+        origins = self._flow.origins(place) if is_asked(place) else None
+        names = {root.base for root in origins.roots} if origins else {""}
+        return all(is_of_numbers(name) and self._sizes.get(name, 0) > _POINTER for name in names)
 
     def is_found_again(self, is_asked: Callable[[Value], bool], is_within: Callable[[Value, int], bool],
                        is_well: Callable[[Value], bool]) -> bool:  # fmt: skip
@@ -321,10 +360,11 @@ class Made:
         # Any function may have made another one of it by then: what is read behind one is no longer the same.
         late = {to for call in calls for to in self._next[call] if to[0] == "read"}
         plain = self._of(pools, lambda one: one[0] in ("at", "reached", *_FLAGS) or one in late)
-        found = self._of([*pools, *calls], lambda one: one[0] in _FLAGS)
-        if self._is_seen(found - plain, is_within):
+        if self._is_seen([*pools, *calls], is_asked, is_within, plain):
             return True
-        return any(symbol in plain for value in self._seen() for symbol, _ in value.terms if not is_well(value))
+        used = [(value, dict(value.terms)) for value in (*self._shown, *(value for value, _ in self._reads))]
+        used += [(value, self._put_back(value, is_asked)) for value in self._back]
+        return any(symbol in plain for value, symbols in used for symbol in symbols if not is_well(value))
 
     def _given(self, is_asked: Callable[[Value], bool]) -> list[Node]:
         return [node for node, values in self._values.items() if any(map(is_asked, values))]

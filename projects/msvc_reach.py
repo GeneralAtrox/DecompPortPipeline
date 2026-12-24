@@ -268,7 +268,7 @@ class Reach:
 
     @cached_property
     def _made(self) -> Made:
-        return Made(self._flow)
+        return Made(self._flow, self._sizes)
 
     def led_out(self) -> set[int]:
         return led_out(self._flow, self._sizes, self._uses)

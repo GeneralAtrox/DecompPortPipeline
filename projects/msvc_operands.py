@@ -76,7 +76,10 @@ class Operands(Parts):
         if place not in state.held or place in state.private and not is_private:
             made = self._new(one, (BEFORE, place) if is_written else place, state)
             if state.is_lost(place, name):
-                self.forgotten.add(made.terms[0][0])
+                if place in state.lost:
+                    self.shared_with.setdefault(made.terms[0][0], set()).update(state.lost[place])
+                else:
+                    self.forgotten.add(made.terms[0][0])
             state.put(place, made, is_private=is_private, name=name)
         return state.held[place]
 
@@ -86,11 +89,16 @@ class Operands(Parts):
             return None if self.number_site(one) else Value(signed(op.imm, one.operands[0].size))
         if op.type == X86_OP_REG:
             name = one.reg_name(op.reg)
-            return self.low(state.held[WHOLE[name]], op.size, state) if name in WHOLE and name[-1] != "h" else None
+            return self.part(state.held[WHOLE[name]], int(name[-1] == "h"), op.size, state) if name in WHOLE else None
         at = self.address(one, op, state) if op.type == X86_OP_MEM and op.size < 4 else None
-        if at is None or is_stack(at) and at.const % 4:
+        if at is None or not is_stack(at):
+            return at and self.low(self._get(one, at, state), op.size, state)
+        beside = at.const % 4
+        if beside + op.size > 4:  # of two places, and what it tells of either is not followed
+            for place in (at.const - beside, at.const - beside + 4):
+                self.split |= {symbol for symbol, _ in self._get(one, place, state).terms}
             return None
-        return self.low(self._get(one, at.const if is_stack(at) else at, state), op.size, state)
+        return self.part(self._get(one, at.const - beside, state), beside, op.size, state)
 
     def _is_lost(self, one: capstone.CsInsn, state: State) -> bool:
         """Whether an instruction reads anything from the stack that was known there, but is not any more."""

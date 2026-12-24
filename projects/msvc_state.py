@@ -7,7 +7,7 @@ variable that has no address, as `msvc_locals` tells, stays.
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 import capstone
@@ -23,6 +23,7 @@ WHOLE = {part: f"e{name}x" for name in "abcd" for part in (f"{name}l", f"{name}h
 Place = str | int | Value
 _STACK: Symbol = ("in", 0, "esp")
 _UNSURE = "?"  # whose a place was, where ways meet that do not agree
+_MOST_LOST = 8  # values that a place may have held
 ENDLESS = 1 << 31  # bytes, where nobody knows how many
 _FLOAT_STORES = ("fst", "fist", "fbst", "fnst", "fnsave", "fsave")
 
@@ -50,7 +51,8 @@ class State:
     says whether anything but the registers of the stack may hold the address of a place on it, and `private`
     are the places on it that are now a variable's which has no address. `seen` are the places on the stack of which
     anything was known on some way, held or not, each with the variable that has an address and is there, if any.
-    `shared` are the variables whose address was taken on some way: who has it may write to them."""
+    `shared` are the variables whose address was taken on some way: who has it may write to them. `lost` is what places
+    held that they may have written to since then, by what each way tells."""
 
     held: dict[Place, Value]
     ranges: dict[Terms, Range] = field(default_factory=dict)
@@ -60,12 +62,14 @@ class State:
     private: frozenset[int] = frozenset()
     seen: dict[Place, str] = field(default_factory=dict)
     shared: frozenset[str] = frozenset()
+    lost: dict[Place, frozenset[Value]] = field(default_factory=dict)
 
     def copy(self, ranges: dict[Terms, Range] | None = None) -> State:
         ranges = dict(self.ranges) if ranges is None else ranges
         return State(
-            dict(self.held), ranges, self.pushed, self.tested, self.is_taken, self.private, dict(self.seen), self.shared
-        )
+            dict(self.held), ranges, self.pushed, self.tested, self.is_taken, self.private, dict(self.seen), self.shared,
+            dict(self.lost),
+        )  # fmt: skip
 
     def forget(self, symbol: Symbol) -> None:
         """The low bytes of what is forgotten are as well."""
@@ -74,6 +78,7 @@ class State:
 
     def put(self, place: Place, value: Value, *, is_private: bool = False, name: str = "") -> None:
         self.held[place] = value
+        self.lost.pop(place, None)
         if isinstance(place, int) or isinstance(place, Value) and is_frame(place):
             self.seen[place] = name
         if isinstance(place, int):
@@ -87,8 +92,11 @@ class State:
         return was is not None and (was in (name, _UNSURE) or name not in self.shared)
 
     def change(self, names: Collection[str]) -> None:
-        """Whatever these variables were known to hold, they may well hold something else now."""
-        self.seen = {place: name for place, name in self.seen.items() if name not in names}
+        """Whatever these variables were known to hold, they may well hold something else now, or still the same."""
+        self.lost |= {
+            place: frozenset({self.held[place]}) for place, name in self.seen.items()
+            if name in names and place in self.held and place not in self.private
+        }  # fmt: skip
 
     def drop(self, *, stack: bool, memory: bool = True, names: Collection[str] | None = None) -> None:
         """Forgets all that is held in memory, on the stack or elsewhere, and that others may write to. On the stack only
@@ -97,7 +105,7 @@ class State:
         written = self.shared if names is None else self.shared | {*names}
         kept = self.private | {place for place, name in self.seen.items() if name not in ("", _UNSURE, *written)}
         if stack:
-            self.change(self.shared if names is None else names)
+            self.change(written)
         for place in list(self.held):
             if stack and isinstance(place, int) and place not in kept or memory and isinstance(place, Value):
                 del self.held[place]
@@ -125,7 +133,9 @@ class State:
         end = self.held["esp"]
         if is_stack(end):
             self.drop_below(end.const)
-            self.seen = {each: own for each, own in self.seen.items() if not isinstance(each, int) or each >= end.const}
+            for known in (self.seen, self.lost):
+                for place in [each for each in known if isinstance(each, int) and each < end.const]:
+                    del known[place]
             self.pushed = frozenset(each for each in self.pushed if each >= end.const)
         else:
             self.pushed = frozenset()
@@ -173,6 +183,8 @@ class State:
             self.seen = {
                 each: own for each, own in self.seen.items() if not isinstance(each, int) or not first <= each <= end - 4
             }
+            for place in [each for each in self.lost if isinstance(each, int) and first - 4 < each < end]:
+                del self.lost[place]
             self.seen |= {each - each % 4: name for each in (first, end - 1) if not first <= each - each % 4 <= end - 4}
         reached = self.reached(start, size, is_frames=is_frames)
         for place in list(self.held):
@@ -190,6 +202,17 @@ def seen_on(states: Sequence[State]) -> dict[Place, str]:
     for one in states:
         for place, name in one.seen.items():
             found[place] = name if found.get(place, name) == name else _UNSURE
+    return found
+
+
+def lost_on(states: Sequence[State], held: Mapping[Place, Value]) -> dict[Place, frozenset[Value]]:
+    """What places held that others may have written to on some of these ways, where that is told on each of them on
+    which anything was known there."""
+    found: dict[Place, frozenset[Value]] = {}
+    for place in {place for one in states for place in one.lost} - held.keys():
+        ways = [one.lost.get(place) or {*filter(None, [one.held.get(place)])} for one in states if place in one.seen]
+        if all(ways) and len(every := frozenset().union(*ways)) <= _MOST_LOST:
+            found[place] = every
     return found
 
 

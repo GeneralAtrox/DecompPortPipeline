@@ -162,6 +162,18 @@ class Counts(Loops):
         found = value.replaced(symbol, self.risen[symbol]) if symbol else None
         return self.put(found) if found else None
 
+    def rise_of(self, symbol: Symbol, ranges: Mapping[Terms, Range], end: int) -> int:
+        """How far the rounds of a loop have moved an unknown up at least (`end` 0) or at most (1) from what it was
+        ahead of the loop, if all of them move it by the same step. 0 if no most is known of them."""
+        if symbol[0] != MEET or symbol[1] not in self.loops:
+            return 0
+        came = [self.held(state, symbol[2]) for _, state in self._ways(symbol[1])[1]]
+        moves = {one and one.minus(unknown(symbol)) for one in came}
+        move = next(iter(moves)) if len(moves) == 1 else None
+        if move is None or move.terms or move.base or move.const <= 0:
+            return 0
+        return (ranges.get(((count_of(symbol[1]), 1),), Range())[end] or 0) * move.const
+
     def held(self, state: State, place: Place) -> Value | None:
         if isinstance(place, Value) and place not in state.held:
             place = self.put(place, numbers_of(state))

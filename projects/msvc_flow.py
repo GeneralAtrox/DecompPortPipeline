@@ -20,7 +20,7 @@ from core.schema import RelocSite
 from projects.msvc_jumps import OTHERWISE, Test, told
 from projects.msvc_locals import Locals
 from projects.msvc_names import CDECL, Returned, convention, is_long_shift, registers_given, stack_bytes
-from projects.msvc_state import REGISTERS, Place, State, is_frame, seen_on
+from projects.msvc_state import REGISTERS, Place, State, is_frame, lost_on, seen_on
 from projects.msvc_steps import Steps, is_prolog, is_room
 from projects.msvc_values import MEET, Value, either, least_of, most_of, narrowed, unknown
 from projects.msvc_width import is_rest_used
@@ -248,7 +248,8 @@ class Flow(Steps):
         private = frozenset.union(*(one.private for one in states)) - others
         pushed = frozenset.intersection(*(one.pushed for one in states))
         shared = frozenset.union(*(one.shared for one in states))
-        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared)
+        lost = lost_on(states, held)
+        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared, lost)
         for place in met:
             found.forget((MEET, head, place))
         found.settle(is_framed=self.is_framed(found))
