@@ -2,18 +2,26 @@
 
 A `Flow` follows the branches of one function, not the order of its words: what stands ahead of an
 instruction but ends in `blr` never comes to it. Where a `bctr` leads is not in the code, so the
-caller says. What an instruction may write is said in full, and of one that is not known, more.
+caller says. A `blr` leaves the function only if LR has the caller's address in it on every way there:
+see `Frame`. Any other may lead to every instruction. What an instruction may write is said in full, and
+of one that is not known, more.
+
+One thing is taken for granted: what is called from outside, through a pointer, or at its own first
+instruction, is a whole function. It comes back behind the call, with r14 to r31 as they were.
 """
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
 from functools import lru_cache
+from types import MappingProxyType
 
-CTR = 32  # as a register, behind r0 to r31
+from matching.ppc_frame import CTR, LR, RETURN, Frame, _signed
+
 ENTRY = -1  # in place of an instruction: the value was there when the function was called
-_CALL = frozenset({0, *range(3, 13), CTR})  # what a call may leave anything in
-_ALL = frozenset(range(33))
-_TO_CTR = 9 << 16  # mtspr CTR, rS: the field of the special register
+_CALL = frozenset({0, *range(3, 13), CTR, LR})  # what a call may leave anything in
+_ALL = frozenset(range(34))
+_KEPT = frozenset(range(14, 32))  # what one has to put back
+_SPECIAL = {8 << 16: LR, 9 << 16: CTR}  # mtspr: the field of the special register
 
 # Opcode 31, by what is written: rA, rA by an update, nothing, rD and rA, and rD alone.
 _LOGIC = {24, 26, 28, 60, 124, 284, 316, 412, 444, 476, 536, 792, 824, 922, 954}
@@ -37,7 +45,7 @@ _INTO_D = {
 
 @lru_cache(maxsize=4096)
 def written(word: int) -> frozenset[int]:
-    """The general registers, and CTR, that an instruction may write."""
+    """The general registers, and CTR and LR, that an instruction may write."""
     opcode, first, second = word >> 26, word >> 21 & 31, word >> 16 & 31
     if opcode in (16, 18) or opcode == 19 and word >> 1 & 0x3FF in (16, 528):
         counts = opcode != 18 and not first & 4  # `bdnz` and its like
@@ -64,8 +72,8 @@ def written(word: int) -> frozenset[int]:
 
 def _written_31(word: int, first: int, second: int) -> frozenset[int]:
     extended = word >> 1 & 0x3FF
-    if extended == 467 and word & 0x1FF800 == _TO_CTR:
-        return frozenset({CTR})
+    if extended == 467 and word & 0x1FF800 in _SPECIAL:
+        return frozenset({_SPECIAL[word & 0x1FF800]})
     if extended in _NONE:
         return frozenset()
     if extended in _LOGIC or extended in _UPDATES:
@@ -82,57 +90,102 @@ def is_jump_by_ctr(word: int) -> bool:
     return word >> 26 == 19 and word >> 1 & 0x3FF == 528 and not word & 1
 
 
-def _signed(value: int, bits: int) -> int:
-    return value - (1 << bits) if value >> bits - 1 else value
-
-
 class Flow:
     """The ways through a function of these `words`; places are numbers of words.
 
-    `relocated` has the branches whose field a linker fills in, with the place in the function that
-    each leads to, or None for one that leaves it. `jumps` says where each jump by CTR may lead.
+    `relocated` has the fields that a linker fills in, with the place in the function that each leads
+    to, or None for one that leaves it. `jumps` says where each jump by CTR may lead. `helpers` are
+    calls that only store or load registers for the function, with what each writes.
     """
 
     def __init__(
         self, words: Sequence[int], relocated: Mapping[int, int | None],
-        jumps: Mapping[int, Collection[int]],
+        jumps: Mapping[int, Collection[int]], helpers: Mapping[int, frozenset[int]] = MappingProxyType({}),
     ) -> None:  # fmt: skip
         self.words = words
         self._relocated, self._jumps = relocated, jumps
-        self._before: dict[int, list[int]] = {0: []}  # of what can be reached
-        waiting = [0] if words else []
-        while waiting:
-            at = waiting.pop()
-            for place in self._after(at):
-                if place not in self._before:
-                    self._before[place] = []
-                    waiting.append(place)
+        self._writes = [
+            helpers[at] if at in helpers else self._written(at, word) for at, word in enumerate(words)
+        ]
+        if lost := self._changed(helpers):
+            for at, word in enumerate(words):
+                if word >> 26 in (16, 18) and word & 1 and not self._branch(at, word):
+                    self._writes[at] |= lost
+        frames = self._frames()  # of what can be reached
+        self._before: dict[int, list[int]] = {at: [] for at in frames}
+        for at, frame in frames.items():
+            for place in self._after(at, frame):
                 self._before[place].append(at)
 
-    def _after(self, at: int) -> set[int]:
+    def _changed(self, helpers: Mapping[int, frozenset[int]]) -> frozenset[int]:
+        """The registers that a call of the function itself does not keep: it stores them nowhere."""
+        kept = set().union(*helpers.values())
+        for word in self.words:
+            if word >> 16 & 31 == 1 and word >> 26 in (36, 47):  # stw and stmw, over r1
+                first = word >> 21 & 31
+                kept.update(range(first, 32 if word >> 26 == 47 else first + 1))
+        return frozenset(set().union(*self._writes) & _KEPT - kept)
+
+    def _written(self, at: int, word: int) -> frozenset[int]:
+        if not self._is_inner_call(at, word):
+            return written(word)
+        return written(word & ~1) | {LR}
+
+    def _is_inner_call(self, at: int, word: int) -> bool:
+        """Whether this is a branch with a link into the middle of the function. One to its start calls
+        the whole of it, as one from outside does."""
+        return bool(word >> 26 in (16, 18) and word & 1 and 0 < self._branch(at, word) < len(self.words))
+
+    def _frames(self) -> dict[int, Frame]:
+        """What is known of the frame ahead of each instruction that can be reached: what holds on every
+        way to it. The ways follow from that in turn, so both grow until nothing changes."""
+        frames = {0: Frame.at_entry()} if self.words else {}
+        waiting = [0] if self.words else []
+        while waiting:
+            at = waiting.pop()
+            frame, word = frames[at], self.words[at]
+            is_call = bool(word & 1) and LR in self._writes[at]
+            behind = frame.behind(word, self._writes[at], at in self._relocated)
+            if is_call and self._is_inner_call(at, word):
+                behind = behind.with_link(at + 1)
+            elif is_call:
+                behind = behind.called()
+            for place in self._after(at, frame):
+                known = frames.get(place)
+                merged = behind if known is None else known.common(behind)
+                if merged != known:
+                    frames[place] = merged
+                    waiting.append(place)
+        return frames
+
+    def _after(self, at: int, frame: Frame) -> Collection[int]:
         """Where the function may go on behind an instruction."""
         word = self.words[at]
-        opcode, places = word >> 26, {at + 1}
+        opcode, extended, places = word >> 26, word >> 1 & 0x3FF, {at + 1}
         is_always = opcode == 18 or word >> 21 & 0x14 == 0x14
-        if opcode in (16, 18) and not word & 1:
+        if opcode in (16, 18) and (not word & 1 or self._is_inner_call(at, word)):
             places = set() if is_always else places
             places.add(self._branch(at, word))
-        elif opcode == 19 and word >> 1 & 0x3FF in (16, 528) and not word & 1:
+        elif opcode == 19 and extended in (16, 528) and not word & 1:
             places = set() if is_always else places
-            places.update(self._jumps.get(at, ()))
-        elif opcode == 19 and word >> 1 & 0x3FF == 50:  # rfi
+            places.update(self._jumps.get(at, ()) if extended == 528 else self._returns(frame))
+        elif opcode == 19 and extended == 50:  # rfi
             places = set()
         return {place for place in places if 0 <= place < len(self.words)}
+
+    def _returns(self, frame: Frame) -> Collection[int]:
+        """Where a `blr` leads inside the function."""
+        link = frame.link
+        if link == RETURN:
+            return ()
+        return range(len(self.words)) if link is None else (link,)
 
     def _branch(self, at: int, word: int) -> int:
         if at in self._relocated:
             place = self._relocated[at]
             return ENTRY if place is None else place
-        distance = _signed(word & 0x3FFFFFC, 26) if word >> 26 == 18 else _signed(word & 0xFFFC, 16)
+        distance = _signed(word & 0x3FFFFFC, 26) if word >> 26 == 18 else _signed(word & 0xFFFC)
         return ENTRY if word & 2 else at + distance // 4  # an absolute one leaves the function
-
-    def is_reached(self, at: int) -> bool:
-        return at in self._before
 
     def writers(self, register: int, at: int) -> frozenset[int]:
         """Each instruction whose value of the register may be the one there when `at` begins, ENTRY
@@ -143,7 +196,7 @@ class Flow:
             if not place:
                 found.add(ENTRY)
             for before in self._before[place]:
-                if register in written(self.words[before]):
+                if register in self._writes[before]:
                     found.add(before)
                 elif before not in seen:
                     seen.add(before)

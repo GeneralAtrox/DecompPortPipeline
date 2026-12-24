@@ -25,7 +25,7 @@ from operator import and_
 from typing import NamedTuple
 
 from core.c_phases import code_readings
-from core.definition_scan import _DIRECTIVE, HEADER, OWN, Definition, definitions
+from core.definition_scan import _DIRECTIVE, _behind_type, HEADER, OWN, Definition, definitions
 from core.symbol_scopes import Path, SymbolName, operator_name, symbol_names
 from core.unit_text import Body, blanked, bodies, marked, words
 from formats import ObjectUnit
@@ -63,14 +63,17 @@ def has_name(found: Iterable[Definition], names: Iterable[SymbolName], is_functi
     )
 
 
-def _without_target(own: list[Definition], target: tuple[SymbolName, ...]) -> list[Definition]:
+def _without_target(
+    own: list[Definition], target: tuple[SymbolName, ...], is_public: bool
+) -> list[Definition]:
     """The source's definitions but for the one of the function that was asked for. A second one of
     that name is another overload, and a template may have more instances than one. Which of them is
-    the target can't be told, so one that other files can see is never left out for a local one."""
+    the target can't be told, so one that other files can see is never left out for a local one, unless
+    the target `is_public`: then it is no local one itself, and any second one that is seen stays."""
     fits = [one for one in own if not one.is_template and has_name([one], target, True)]
     if not fits:
         return own
-    index = own.index(next((one for one in fits if one.is_local), fits[0]))
+    index = own.index(next((one for one in fits if one.is_local != is_public), fits[0]))
     return own[:index] + own[index + 1 :]
 
 
@@ -146,6 +149,8 @@ def _without_known(code: str, known: Counter[Body]) -> tuple[str, list[Body]]:
     code = _DIRECTIVE.sub("", code)
     left, kept, new, last = Counter(known), [], [], 0
     for body, start, end in bodies(code):
+        if _behind_type(blanked(body.text.partition("{")[0])) is not None:
+            continue  # an enumeration, which the head of a function may go on behind
         left[body] -= 1
         if left[body] < 0:
             new.append(body)
@@ -197,7 +202,7 @@ def _new_definitions(
         if one.is_own and not (one.is_variable or one.is_unclear)
     ]  # fmt: skip
     if not is_public or not all(body.is_hidden for body in changed):
-        found = _without_target(found, target)
+        found = _without_target(found, target, is_public)
     return found + [one for one in added if one.is_variable]
 
 
@@ -255,7 +260,7 @@ def own_definition(
     for code, found in zip(codes, readings):
         others = [d for d in found if d.is_own]
         if baseline_parts is None:
-            others = _without_target(others, target)
+            others = _without_target(others, target, _is_public(unit, name))
         else:
             others = _new_definitions(code, others, known, target, _is_public(unit, name))
         code = _own_text(blanked(code))

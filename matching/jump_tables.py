@@ -8,12 +8,13 @@ looks like one is not taken for it. PowerPC only. In doubt an object is no jump 
 """
 from __future__ import annotations
 
+import re
 import struct
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 
 from core.schema import RelocSite, SliceRecord
-from formats.base import places_referred_to
 from matching.ppc_flow import CTR, ENTRY as CALLER, Flow, is_jump_by_ctr
+from matching.ppc_frame import LR
 
 ENTRY = 4
 _POINTERS = frozenset({"R_PPC_ADDR32", "R_PPC_UADDR32"})
@@ -24,6 +25,7 @@ _MTCTR, _MTCTR_BITS = 0x7C0903A6, 0xFC1FFFFF
 _LWZX, _LWZX_BITS = 0x7C00002E, 0xFC0007FF
 _MR, _MR_BITS = 0x7C000378, 0xFC0007FF  # `or rA, rS, rB`, a copy if rS is rB
 _ADDI, _ADDIS = 14, 15
+_HELPER = re.compile(r"_(save|rest)[gf]pr_(\d+)")  # of CodeWarrior, for a function's own registers
 
 
 def is_code_table(site: RelocSite, size: int) -> bool:
@@ -58,14 +60,28 @@ def is_whole_table(
     return not goes_on and (base in edges or pointer_at(base - ENTRY) not in span)
 
 
+def is_cut_from(
+    base: int, size: int, known: Mapping[int, Iterable[tuple[str, int]]], wrap: int
+) -> bool:
+    """Whether some object of a `known` size shares bytes with these and is not just them: one that
+    they are a part of, that ends or begins inside, or that is longer or shorter from the same start.
+    `wrap` is the last address."""
+    return any(
+        one_size and (va, one_size) != (base, size)
+        and (base - va & wrap < one_size or va - base & wrap < size)
+        for va, found in known.items() for _, one_size in found
+    )  # fmt: skip
+
+
 def dispatched_tables(record: SliceRecord) -> frozenset[str]:
     """The names of the objects of which the function loads a word and jumps to it: `lis rH,
     table@ha`, `addi rT, rH, table@l`, `lwzx rX, rT, rI`, `mtctr rX`, `bctr`, on every way to each.
 
     Where a `bctr` leads takes knowing its table. So first each is given the table that is found
     without the ways that lead over those not known yet. Then all are looked at again with every way:
-    a `bctr` whose table is not proven may lead to any place that the function refers to, and each
-    that this takes the proof from is one more of them. What is left holds from the first jump on.
+    a `bctr` whose table is not proven may lead to any instruction, as its address may be the sum of
+    anything, and each that this takes the proof from is one more of them. What is left holds from the
+    first jump on.
     """
     if record.arch != "ppc_32_be":
         return frozenset()
@@ -74,7 +90,7 @@ def dispatched_tables(record: SliceRecord) -> frozenset[str]:
     found: dict[int, str] = {}
     while more := code.tables([at for at in jumps if at not in found], found, ()):
         found |= more
-    anywhere = {place // 4 for place in places_referred_to(record.relocs)}
+    anywhere = range(len(code.words))
     while (kept := code.tables(found, found, anywhere)) != found:
         found = kept
     return frozenset(found.values())
@@ -91,6 +107,11 @@ class _Code:
             at: site.addend // 4 if site.target_kind == "self" else None
             for at, site in self._sites.items()
         }
+        # They leave every register but those that the name says.
+        self._helpers = {
+            at: frozenset({LR, *(range(int(name[2]), 32) if site.target_name.startswith("_restg") else ())})
+            for at, site in self._sites.items() if (name := _HELPER.fullmatch(site.target_name))
+        }  # fmt: skip
         self._entries = {
             site.target_name: {entry.addend // 4 for entry in site.target_relocs}
             for site in record.relocs if is_code_table(site, record.size)
@@ -105,7 +126,7 @@ class _Code:
             at: self._entries[known[at]] if at in known else anywhere
             for at, word in enumerate(self.words) if is_jump_by_ctr(word)
         }  # fmt: skip
-        flow = Flow(self.words, self._relocated, leads_to)
+        flow = Flow(self.words, self._relocated, leads_to, self._helpers)
         tables = {at: self._table(flow, at) for at in jumps if self.words[at] == _BCTR}
         return {at: name for at, name in tables.items() if name is not None}
 

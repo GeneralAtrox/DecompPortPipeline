@@ -212,6 +212,15 @@ def table_faults() -> Iterator[Pair]:
                     good, section, after=[7], symbols={},
                     sized=[("first", TABLE, 0), ("@14", TABLE, size + 4), ("last", TABLE, 0)],
                 ),
+                **{f"a part of {what}": _linked(good, section, symbols={}, sized=one, data_at=place)
+                   for what, place, one in (
+                    ("a longer object with a name", DATA, [("g_blob", TABLE - 16, size + 32)]),
+                    ("one that ends inside", DATA, [("@13", TABLE - 16, 20)]),
+                    ("one that ends with it", DATA, [("@13", TABLE - 16, size + 16)]),
+                    ("one at the end of the address space", HIGH_DATA, [
+                        ("g_blob", HIGH_DATA + 0x30, size + 32)
+                    ]),
+                )},
                 "one more entry behind, at the end of the address space": _linked(
                     good, section, after=[inside], data_at=HIGH_DATA
                 ),
@@ -254,6 +263,9 @@ def sound_tables() -> Iterator[Pair]:
                 ("two tables side by side", _linked(two, section), two),
                 ("a table with a name that a shorter one of another file has", _linked(
                     good, section, symbols={}, sized=_each_own(32, 16)
+                ), good),
+                ("a table behind another of the function, which ends there", _linked(
+                    good, section, before=[CODE + 0x10], symbols={}, sized=[("@13", TABLE - 4, 4)]
                 ), good),
                 ("a table at the end of the address space", _linked(
                     good, section, size=32, data_at=HIGH_DATA

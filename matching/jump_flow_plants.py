@@ -87,6 +87,32 @@ _CHANGES = {
     "psq_lu f1, 8(r5)": 0xE4250008, "psq_stu f1, 8(r5)": 0xF4250008, "lmw r5, 0(r6)": 0xB8A60000,
     "lwzu r6, 4(r5)": 0x84C50004, "psq_lux f1, r5, r7": 0x1025384C,
 }  # fmt: skip
+_CLOBBER = (0x38A00000, 0x4BFFFFF0)  # li r5, 0; b to the jump ahead of it
+_SUM = (0x80C50000, 0x38C6FFF8)  # lwz r6, 0(r5); addi r6, r6, -8
+_LOAD_14, _MFLR_15, _MTLR_15 = 0x7C0E202E, 0x7DE802A6, 0x7DE803A6  # lwzx r0, r14, r4
+_LEAVE = (0x80010014, 0x7C0803A6, 0x38210010, _BLR)  # lwz r0, 20(r1); mtlr r0; addi r1, r1, 16
+_ENTER = (0x7C0802A6, 0x90010004, 0x9421FFF0, _SCALE)  # mflr r0; stw r0, 4(r1); stwu r1, -16(r1)
+_CALLS_ITSELF = (  # with the table in r14 over the call, which is the eighth word
+    _MFLR_15, 0x91E1000C, *_address(14, _ONE), _IF, _beq(2), 0x4BFFFFE5, _MTLR_15, _SCALE,
+    _LOAD_14, _MTCTR, _BCTR,
+)  # fmt: skip
+WRITTEN_FAULTS |= {
+    "an array behind a `bl` that goes on elsewhere": (
+        *_address(14, _ONE), 0x48000015, _LOAD_14, _MTCTR, _BCTR, 0x60000000, _MTLR_15, 0x3860002A, _BLR
+    ),
+    "an array in a register that a `blr` to a sum leads past": (
+        0x7D0802A6, _SCALE, *_address(5, _ONE), _IF, _beq(5), *_SUM, 0x7CC803A6, _BLR, *_JUMP, *_CLOBBER
+    ),
+    "an array in a register that a `bctr` to a sum leads past": (
+        _SCALE, *_address(5, _ONE), _IF, _beq(5), *_SUM, 0x7CC903A6, _BCTR, *_JUMP, *_CLOBBER
+    ),
+    "an array in a register that a `blr` leads past, as another word is over the caller's address": (
+        *_ENTER, *_address(5, _ONE), _IF, _beq(6), 0x90C10014, *_LEAVE, *_JUMP, *_CLOBBER
+    ),
+    "an array in a register that the function itself changes when it is called": (
+        0x60000000, *_CALLS_ITSELF
+    ),
+}
 WRITTEN_FAULTS |= {
     f"an array in r5 ahead of `{text}`": (_SCALE, *_address(5, _ONE), word, *_JUMP)
     for text, word in _CHANGES.items()
@@ -107,6 +133,15 @@ WRITTEN_SOUND: dict[str, Sequence[Word]] = {
         0x5465103A, *_address(4, _TWO), *_JUMP  # slwi r5, r3, 2
     ),
     "a table in a register that was copied": (_SCALE, *_address(6, _TWO), 0x7CC53378, *_JUMP),
+    "a table beside a `blr` with the caller's address back in LR": (
+        *_ENTER, *_address(5, _ONE), _IF, _beq(6), 0x60000000, *_LEAVE, *_JUMP, *_CLOBBER
+    ),
+    "a table in a register that the function stores ahead of a call of itself": (
+        0x91C10008, *_CALLS_ITSELF  # stw r14, 8(r1)
+    ),
+    "a table over a call inside the function that comes back": (
+        _MFLR_15, _SCALE, *_address(5, _ONE), 0x48000015, _MTLR_15, *_JUMP, 0x60000000, _BLR
+    ),
     "a table behind a way that uses its register and returns": (
         _SCALE, *_address(5, _TWO), _IF, _beq(4), 0x80A30000, 0x7CA32B78, _BLR, *_JUMP
     ),  # lwz r5, 0(r3); mr r3, r5

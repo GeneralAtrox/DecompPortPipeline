@@ -51,6 +51,7 @@ _TESTED = (
 _HIDDEN = f"static inline char h(char x) {BODY}\n"  # an overload that is what the other is not
 _USE_MEMBER, _USE_INSTANCE = _USE.replace("h(a)", "W::h(a)"), _USE.replace("h(a)", "h<int>(a)")
 _TEMPLATE = f"{KNOWN}template<class T> T h(T x);\n"
+_ENUM, _OF_ENUM = "enum E { Z = 5 } h(int x)", "{ return (E)(x ^ Z); }"
 STATIC_INLINE = Helper(f"static inline int h(int x) {BODY}\n{_USE}", is_local=True)
 HELPERS = {
     "a `static inline` helper": STATIC_INLINE,
@@ -124,6 +125,39 @@ HELPERS = {
     ),
     "one that is `extern \"C\"` in a namespace without a name": Helper(
         f'namespace {{ extern "C" inline int h(int x) {BODY} }}\n{_USE}'
+    ),
+    "one that is `extern \"C\"` ahead of the `enum` that it gives": Helper(
+        f'namespace {{ extern "C" inline {_ENUM} {_OF_ENUM} }}\n{_USE}'
+    ),
+    "one that is `extern \"C\"` ahead of the `struct` that it gives": Helper(
+        'namespace { extern "C" struct S : B { int n; } inline h(int x) { S s; s.n = x ^ 5; return s; } }\n'
+        f"{_USE.replace('h(a)', 'h(a).n')}", f"{KNOWN}struct B {{}};\n", compilers=(MSVC,),
+    ),
+    "one that is declared in an `extern \"C\" {` first": Helper(
+        f'namespace {{ extern "C" {{ int h(int x); }} inline int h(int x) {BODY} }}\n{_USE}',
+        compilers=(MSVC,),
+    ),
+    "a `static` instance of a template that is declared as one first": Helper(
+        f"template<> inline int h<int>(int x);\nstatic inline int h<int>(int x) {BODY}\n{_USE_INSTANCE}",
+        _TEMPLATE, compilers=(MSVC,),
+    ),
+    "a `static` instance that a header declares as one": Helper(
+        f"static inline int h<int>(int x) {BODY}\n{_USE_INSTANCE}",
+        f"{_TEMPLATE}template<> inline int h<int>(int x);\n", compilers=(MSVC,),
+    ),
+    "a `static` instance that is declared as one first, without its arguments": Helper(
+        f"template<> inline int h(int x);\nstatic inline int h(int x) {BODY}\n{_USE_INSTANCE}",
+        _TEMPLATE, compilers=(MSVC,),
+    ),
+    "one with an `enum` in the parentheses of its head": Helper(
+        f"inline int h(int x, int y = sizeof(enum {{ A }})) {{ return x ^ y; }}\n{_USE}", compilers=(GC,)
+    ),
+    "a `static inline` helper that gives an `enum` of its own": Helper(
+        f"static inline {_ENUM} {_OF_ENUM}\n{_USE}", is_local=True
+    ),
+    "a `static inline` overload of a function that others can see": Helper(
+        f"static inline int f(char x) {BODY}\nint f(int a) {{ return f((char)a) * 3 + q(a); }}\n",
+        is_local=True,
     ),
     "one in a namespace without a name in `extern \"C\"`": Helper(
         f'extern "C" {{ namespace {{ inline int h(int x) {BODY} }} }}\n{_USE}'

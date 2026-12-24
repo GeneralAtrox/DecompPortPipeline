@@ -22,7 +22,7 @@ from formats.base import (
     SectionView,
     address_site,
 )
-from matching.jump_tables import ENTRY, is_code_table, is_whole_table
+from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.reloc_compare import is_real_name, stated_address, without_local_index
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
@@ -207,8 +207,9 @@ class LinkedTarget:
         """`others` are where begins and ends what else the function refers to."""
         edges = {place for start, length in self._sections.values() for place in (start, start + length)}
         edges.update(others, self._name_at, self._sizes_at)
-        is_other_size = any(known != size for _, known in self._sizes_at.get(base, ()))
-        return not is_other_size and is_whole_table(base, size, span, edges, self._pointer_at)
+        edges.update(va + one & self._wrap for va, known in self._sizes_at.items() for _, one in known)
+        is_cut = is_cut_from(base, size, self._sizes_at, self._wrap)
+        return not is_cut and is_whole_table(base, size, span, edges, self._pointer_at)
 
     def _pointer_at(self, va: int) -> int:
         """The address that a word of data holds; -1 where there is none."""

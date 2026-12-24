@@ -1,0 +1,108 @@
+"""The tokens of the head of a declaration in C++, and which of them stand in brackets, for
+`definition_scan`. The text is one that a preprocessor wrote, without comments, its literals empty.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Iterator
+
+from core.symbol_scopes import operator_name
+
+OWN, HEADER = "\x01", "\x02"  # stand before the text of the source and before that of a header
+_MARKS = re.compile(f"[{OWN}{HEADER}]")
+_OPERATOR = re.compile(
+    r"\boperator\b\s*(\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|->\*?|<<=|>>=|<<|>>|&&|\|\|"
+    r"|\+\+|--|[-+*/%^&|=!<>]=|[-+*/%^&|~!=<>,]|[^()]*)"
+)
+_TOKEN = re.compile(r"\w+(?:@\w*)?|::|->|>>|[<>=!]=|\S")
+_LABEL = re.compile(r"\s*(?!case\b|default\b)\w+\s*:(?!:)")  # `public:` too
+_WITH_GROUP = frozenset(
+    "__declspec _declspec __attribute__ __attribute throw noexcept alignas decltype __pragma".split()
+)
+Tokens = list[str]
+
+
+def _close(tokens: Tokens, at: int) -> int | None:
+    """Where the bracket at `at` closes. `<` and `>` in parentheses compare."""
+    opener = tokens[at]
+    closer, depth, index = {"(": ")", "[": "]", "<": ">"}[opener], 0, at
+    while index < len(tokens):
+        if opener == "<" and tokens[index] == "(":
+            index = _close(tokens, index) or len(tokens)
+        else:
+            depth += (tokens[index] == opener) - (tokens[index] == closer)
+            if not depth:
+                return index
+        index += 1
+    return None
+
+
+def _open(tokens: Tokens, at: int) -> int | None:
+    """Where the `<` of the `>` at `at` is."""
+    angle, round_ = 0, 0
+    for index in range(at, -1, -1):
+        round_ += (tokens[index] == ")") - (tokens[index] == "(")
+        if not round_:
+            angle += (tokens[index] == ">") - (tokens[index] == "<")
+            if not angle:
+                return index
+    return None
+
+
+def _outside(tokens: Tokens) -> Iterator[int]:
+    """The places that are in no brackets, those of `(` and `[` with them."""
+    at = 0
+    while at < len(tokens):
+        is_open = tokens[at] in ("(", "[", "<")
+        end = _close(tokens, at) if is_open else None
+        if not is_open or tokens[at] != "<" or end is None:
+            yield at
+        at = at + 1 if end is None else end + 1
+
+
+def _cut(tokens: Tokens, *signs: str) -> Tokens:
+    end = next((at for at in _outside(tokens) if tokens[at] in signs), len(tokens))
+    return tokens[:end]
+
+
+def _is_unclear(tokens: Tokens) -> bool:
+    """Whether some `<` never closes, as in `Get<1<2>(int)`, or some `>` closes none."""
+    tokens = _cut(tokens, ":", "=")
+    for at in _outside(tokens):
+        if tokens[at] in ("<", ">"):
+            return True
+        if tokens[at] == "(" and _is_unclear(tokens[at + 1 : _close(tokens, at)]):
+            return True
+    return False
+
+
+def _read(head: str, has_shifts: bool = False) -> tuple[Tokens, bool]:
+    """The tokens of a head, and whether it is a template's. `>>` closes two templates, or it is a
+    shift, as every `>>` was before C++11."""
+    while label := _LABEL.match(head):
+        head = head[label.end() :]
+    text = _OPERATOR.sub(lambda m: f" {_operator(m[1])} ", _MARKS.sub(" ", head))
+    tokens, is_template = _TOKEN.findall(text), False
+    if not has_shifts:
+        tokens = [sign for one in tokens for sign in ([">", ">"] if one == ">>" else [one])]
+    while tokens and tokens[0] in ("template", "export"):
+        end = _close(tokens, 1) if tokens[1:2] == ["<"] else 0
+        if end is None:
+            break
+        is_template |= end > 2  # `template<>` is one function
+        tokens = tokens[end + 1 :]
+    kept, at = [], 0
+    while at < len(tokens):
+        if tokens[at] in _WITH_GROUP and tokens[at + 1 : at + 2] == ["("]:
+            at = (_close(tokens, at + 1) or len(tokens)) + 1
+        else:
+            kept.append(tokens[at])
+            at += 1
+    return kept, is_template
+
+
+def _operator(text: str) -> str:
+    """The sign of an operator, or nothing for the type that a conversion gives."""
+    sign = "".join(text.split())
+    is_type = re.match(r"\w", sign) and not re.fullmatch(r"(?:new|delete)(?:\[\])?", sign)
+    return operator_name("" if is_type else sign)

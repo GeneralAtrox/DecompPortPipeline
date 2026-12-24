@@ -78,7 +78,7 @@ def _is_text_taken(
 def _is_left_out_unseen() -> bool:
     """Whether an overload that others can see is taken for a target that they can't."""
     text = f"inline int f(char x) {BODY}\nstatic int f(int x) {BODY}\n"
-    left = _without_target(list(definitions(OWN + text)), symbol_names("?f@@YAHH@Z"))
+    left = _without_target(list(definitions(OWN + text)), symbol_names("?f@@YAHH@Z"), False)
     return all(one.is_local for one in left)
 
 

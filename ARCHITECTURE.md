@@ -106,6 +106,7 @@ D:\DecompilePipeline\
 │   ├── unit_lines.py             # The line numbers that a unit from before has in the filled-in one
 │   ├── unit_lock.py              # Whether all of a unit but its one function is what it was before
 │   ├── definition_scan.py        # Every definition in an expanded text, with its full name and whose text it is
+│   ├── head_tokens.py            # The tokens of a C++ declaration's head, and which of them stand in brackets
 │   ├── symbol_scopes.py          # The qualified name behind a decorated symbol of MSVC or CodeWarrior
 │   ├── object_audit.py           # Refuses an object that defines more than its one function
 │   ├── wave_project.py           # The functions of a wave and the orchestrator's hooks for them
@@ -209,6 +210,7 @@ D:\DecompilePipeline\
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
 │   ├── jump_tables.py            # Which `@N` objects of CodeWarrior are the jump tables of a function's own `switch`es
 │   ├── ppc_flow.py               # What each PowerPC instruction writes, and which values reach a place along the branches
+│   ├── ppc_frame.py              # Whether a PowerPC function still has its caller's address where a `blr` takes it from
 │   ├── jump_flow_plants.py       # Arrays that a function loads but does not jump through, and tables in reused registers
 │   ├── jump_table_plants.py      # Wrong jump tables, and arrays that look like one, from the real `mwcceppc`, to reject
 │   ├── bench_5ver.py             # Real 5-build compile + verify timing (`dp.py verify --bench-5ver`)
