@@ -15,6 +15,7 @@ RELATION = {"jl": "<", "jb": "<", "jle": "<=", "jbe": "<=", "jg": ">", "ja": ">"
 _SIGNED = {
     "jl": Range(None, -1), "jle": Range(None, 0), "jg": Range(1, None), "jge": Range(0, None), "je": Range(0, 0),
 }  # fmt: skip
+_TURNED = {"jl": "jg", "jg": "jl", "jle": "jge", "jge": "jle", "jb": "ja", "ja": "jb", "jbe": "jae", "jae": "jbe"}
 _UNSIGNED = {"jb": "jl", "jbe": "jle", "ja": "jg", "jae": "jge"}
 _SIGNS = {"js": "jl", "jns": "jge"}  # only of what is compared with 0
 # No variable of a program is in the first or the last 64 KB of the 2 GB that it has for itself. Only a place that is
@@ -35,12 +36,15 @@ def keeps_flags(mnemonic: str) -> bool:
 @dataclass(frozen=True, slots=True)
 class Test:
     """The last comparison: of a value with a number, of a `place` with one in the same variable, where both
-    are counted from its start, or whether a `result` was 0. `also` are values that are the same number."""
+    are counted from its start, or whether a `result` was 0. `also` are values that are the same number. With `up_to` it
+    was compared with any of the numbers from the one to the other, and that stood first if `is_turned`."""
 
     value: Value
     number: int
     kind: Literal["number", "place", "result"] = "number"
     also: tuple[Value, ...] = ()
+    up_to: int | None = None
+    is_turned: bool = False
 
     def is_of_start(self) -> bool:
         """Whether it hangs on where a variable is, so that numbers tell nothing of it: what is no pointer less a
@@ -80,6 +84,8 @@ def _told_of_one(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | 
     value, number = test.value, test.number
     if test.is_of_start():
         return dict(ranges)
+    if test.up_to is not None:
+        return _told_by_ends(ranges, test, test.up_to, _TURNED.get(jump, jump) if test.is_turned else jump)
     if test.kind == "place" and jump not in ("je", "jne"):
         return _told_of_place(ranges, test, jump)
     if jump == "jne":
@@ -95,6 +101,19 @@ def _told_of_one(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | 
         return dict(ranges)
     ends = (None if end is None else number + end for end in (known.least, known.most))
     return narrowed(ranges, value, *ends)
+
+
+def _told_by_ends(ranges: Ranges, test: Test, most: int, jump: str) -> dict[Terms, Range] | None:
+    """The same of a comparison with a number of which only the least and the most are known. What is the same as any of a
+    few bits may be all that these can be: only that it is no 0 tells of it."""
+    if jump == "je":
+        is_exact = test.number == most
+        least = test.number if is_exact or test.number > 0 else None
+        return narrowed(ranges, test.value, least, most if is_exact or most < 0 else None)
+    if test.number != most and jump not in _SIGNED and (jump not in _UNSIGNED or test.number < 0):
+        return dict(ranges)
+    number = most if jump in ("jl", "jle", "jb", "jbe") else test.number
+    return _told_of_one(ranges, replace(test, number=number, up_to=None, is_turned=False), jump)
 
 
 def _told_unsigned(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | None:

@@ -11,6 +11,7 @@ import heapq
 import re
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
+from dataclasses import replace
 
 import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
@@ -249,7 +250,8 @@ class Flow(Steps):
         pushed = frozenset.intersection(*(one.pushed for one in states))
         shared = frozenset.union(*(one.shared for one in states))
         lost = lost_on(states, held)
-        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared, lost)
+        bits = {made: own for made, own in states[0].bits.items() if all(one.bits.get(made) == own for one in states)}
+        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared, lost, bits)
         for place in met:
             found.forget((MEET, head, place))
         found.settle(is_framed=self.is_framed(found))
@@ -263,13 +265,13 @@ class Flow(Steps):
         """The comparison that the flags are of where ways meet: each of them has compared what then is in the same
         place with the same number."""
         tests = [one.tested for one in states]
-        if None in tests or len({(one.number, one.kind) for one in tests}) > 1 or tests[0].kind == "place":
+        if None in tests or len({replace(one, value=Value(), also=()) for one in tests}) > 1 or tests[0].kind == "place":
             return None
         same = [
             met[place] for place in sorted(met, key=repr)
             if all(one.held.get(place) == test.value for one, test in zip(states, tests))
         ]  # fmt: skip
-        return Test(same[0], tests[0].number, tests[0].kind, tuple(same[1:])) if same else None
+        return replace(tests[0], value=same[0], also=tuple(same[1:])) if same else None
 
     def block(self, head: int) -> Iterator[capstone.CsInsn]:
         for one in self._all[self._at[head] :]:
@@ -314,7 +316,11 @@ class Flow(Steps):
         if target == after:
             return [(after, state)]
         ways = (target, last.mnemonic), (after, OTHERWISE.get(last.mnemonic, ""))
-        known = [(to, told(state.ranges, state.tested, jump)) for to, jump in ways]
+        return self._told_all([(to, told(state.ranges, state.tested, jump)) for to, jump in ways], state)
+
+    def _told_all(self, ways: list[tuple[int, dict | None]], state: State) -> list[tuple[int, State]]:
+        """The ways that may be taken, with all that is told on them of any bits of an unknown."""
+        known = [(to, ranges and self.spread(ranges, state.bits)) for to, ranges in ways]
         return [(to, state.copy(ranges)) for to, ranges in known if ranges is not None]
 
     def is_tail(self, one: capstone.CsInsn) -> bool:
@@ -354,8 +360,9 @@ class Flow(Steps):
             entry = self._code[lookup[0] + number] if lookup and lookup[0] + number < len(self._code) else number
             if entry < len(targets):
                 rows[targets[entry]].append(number)
-        known = [(target, narrowed(state.ranges, index, min(own), max(own))) for target, own in rows.items()]
-        return [(target, state.copy(ranges)) for target, ranges in known if ranges is not None]
+        return self._told_all(
+            [(target, narrowed(state.ranges, index, min(own), max(own))) for target, own in rows.items()], state
+        )
 
     @staticmethod
     def _range(state: State, value: Value) -> tuple[int | None, int | None]:

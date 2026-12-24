@@ -11,16 +11,16 @@ from pathlib import Path
 from projects.msvc_alias_plants import LONG, Cases, joined
 from projects.msvc_lost_plants import CUT, DECLARED, HELPERS, Case, cases_beside
 
-_MORE = HELPERS + (
+MORE = HELPERS + (
     "int g_tab[16];\nint of_tab(int v) { g_tab[v & 15] = v; return g_tab[0]; }\n"
     f"int far_one(int v) {LONG % (6, 7)}"
 )
-_ROWS = DECLARED + (
+LONGER = DECLARED + (
     "extern int g_tab[16];\nstatic char bytes_tab[400];\n"
     "int third(int v) { bytes_tab[0] = (char)v; return v * 11; }\n"
     "int fourth(int v) { return bytes_tab[0] * 3 + bytes_tab[200] * 17 + v; }\n"
 )  # fmt: skip
-_SHORTER = (
+SHORTER = (
     *CUT, ("static char bytes_tab[400];", "static char bytes_tab[128];\nstatic char z_bytes[272];"),
     ("bytes_tab[200] * 17", "z_bytes[72] * 17"),
 )  # fmt: skip
@@ -40,8 +40,8 @@ def _over(name: str, what: str, index: str, ahead: str = "") -> dict[str, Case]:
 
 
 def _ahead(name: str, what: str, index: str, ahead: str = "") -> dict[str, Case]:
-    """One that gets ahead of an array of 4."""
-    return _of(name, what, f"{ahead}int i = {index}; return @ * 3 + long_one(v);", "g_ahead[i + 16]", "a_row[i]")
+    """One that gets ahead of an array of 4, which `g_ahead`, `g_tab` and `bytes_tab` are linked ahead of."""
+    return _of(name, what, f"{ahead}int i = {index}; return @ * 3 + long_one(v);", "g_ahead[i + 132]", "a_row[i]")
 
 
 def _right(name: str, index: str, ahead: str = "") -> dict[str, Case]:
@@ -119,6 +119,6 @@ _RIGHT_MOVED = {
 def carry_cases(root: Path) -> tuple[Cases, Cases]:
     """(faults that were taken, right answers that were taken)"""
     return joined([
-        cases_beside(root / "few", _MORE, _ROWS, _FEW, _RIGHT_FEW, cut=_SHORTER),
-        cases_beside(root / "rounds", _MORE, _ROWS, _ROUNDS, _RIGHT_MOVED, cut=_SHORTER),
+        cases_beside(root / "few", MORE, LONGER, _FEW, _RIGHT_FEW, cut=SHORTER),
+        cases_beside(root / "rounds", MORE, LONGER, _ROUNDS, _RIGHT_MOVED, cut=SHORTER),
     ])  # fmt: skip

@@ -41,7 +41,7 @@ class Made:
         self._shown: set[Value] = set()  # all that is given to functions, or put where others may read it
         self._reads: set[tuple[Value, int]] = set()  # (address, bytes) of all that is read or written by
         self._away: dict[Node, list[Node]] = {}  # {an instruction: the memory it writes that nobody follows}
-        self._shared: set[int] = set()  # the instructions that read what a function may have written
+        self._shared: dict[int, Node] = {}  # {an instruction: what it reads, which a function may have written}
         self._returned: list[Value] = []  # what the function gives back
         self._back: dict[Value, set[Symbol]] = {}  # {any of that: the unknowns in it that may be of an address}
         self._numbers: set[Symbol] = set()  # what functions give back whose names say that it is a number
@@ -84,11 +84,11 @@ class Made:
             if pool[0] == "slot":
                 self._gets[pool[1]].append((one.address, ("read", one.address)))
             else:
-                self._next[pool].add(("read", one.address))
+                self._next[pool].add(self._loaded(one))
         # A function that anybody gave an address on the stack may write there later on, whatever it is given itself.
         is_open = state.is_taken and not self._flow.is_private(one)
         if any(is_open if pool[0] == "slot" else pool not in (_STACK, _SLOTS) for pool in pools):
-            self._shared.add(one.address)
+            self._shared[one.address] = self._loaded(one)
         self._next["read", one.address].add(here)
         self._next["reached", one.address].add(("read", one.address))
         self._values["reached", one.address].update(held)
@@ -99,7 +99,7 @@ class Made:
             self._next[flags].add(here)
         if is_float or is_call:
             self._next[_FLOATS].add(here)
-            self._next[here].add(_FLOAT_BACK if is_call else _FLOATS)
+            self._next[here].add(("float of", one.address) if is_call else _FLOATS)
         if is_float:
             self._next[_FLOAT_BACK].add(here)
         if is_call:
@@ -108,7 +108,9 @@ class Made:
             self._shown.update(values)
         if is_call:
             back = [("made", one.address, each) for each in ("eax", "edx")]
-            self._numbers |= set() if returned_by(self._flow.callee(one)).is_address else {*back}
+            self._next["float of", one.address].add(_FLOAT_BACK)
+            is_address = returned_by(self._flow.callee(one)).is_address
+            self._numbers |= set() if is_address else {*back, ("float of", one.address)}
             self._returned += self._of_result([unknown(each) for each in back]) if is_tail else []
         elif name.startswith("ret"):
             self._returned += self._of_result([state.held[each] for each in ("eax", "edx")])
@@ -129,11 +131,16 @@ class Made:
         if self._flow.returned.is_address:
             return {one: {symbol for symbol, _ in one.terms} for one in self._returned}
         found = {one for value in self._returned for one in self._flow.sources(value) or {value}}
-        return {one: {term[0] for term in one.terms if not self._is_number(*term)} for one in found}
+        return {one: {symbol for symbol, _ in one.terms if not self._is_number(symbol, one)} for one in found}
 
-    def _is_number(self, symbol: Symbol, factor: int) -> bool:
+    def _is_number(self, symbol: Symbol, value: Value) -> bool:
+        """What has few bits is one as long as nothing in the value makes more of it: another such one, or a number."""
         is_told = symbol[0] == MEET and bool(self._flow.came_from(symbol))  # by what it was on each way
-        return is_told or symbol in self._numbers or symbol in self._flow.small and self.is_small(symbol, factor)
+        if is_told or symbol in self._numbers:
+            return True
+        small = self._flow.small
+        most = abs(value.const) + sum(small[one] * abs(own) for one, own in value.terms if one in small)
+        return symbol in small and most < _MOST_SMALL
 
     def _seen(self) -> Iterator[Value]:
         yield from self._shown
@@ -152,6 +159,12 @@ class Made:
             return [value]
         return [state.held[name] for name in (one.reg_name(each) for each in (op.mem.base, op.mem.index) if each)
                 if name in state.held]  # fmt: skip
+
+    def _loaded(self, one: capstone.CsInsn) -> Node:
+        """What an instruction reads. A float that is read from memory is one already, whoever has put it there."""
+        is_float = one.mnemonic[0] == "f" and not one.mnemonic.startswith("fi")
+        self._next["loaded", one.address].add(("read", one.address))
+        return "loaded" if is_float else "read", one.address
 
     def _pools(self, start: Value | None, size: int | None, state: State, *, is_frames: bool) -> list[Node]:
         """The parts of the memory that so many bytes at an address may be of."""
@@ -219,7 +232,7 @@ class Made:
     def _link_calls(self) -> None:
         """What a function was given it may put where others find it: whatever is read there behind it."""
         for call in self._calls:
-            self._next[call] |= {("read", at) for at in self._shared if self._is_behind(call[1], at)}
+            self._next[call] |= {read for at, read in self._shared.items() if self._is_behind(call[1], at)}
 
     def _ways_behind(self) -> dict[int, set[int]]:
         """{block: all that a way leads to from it}"""
@@ -320,10 +333,16 @@ class Made:
         if any(symbol in some for value in seen for symbol, _ in value.terms):
             return True
         others = self._of(starts, lambda one: one[0] in _FLAGS or one in self._numbers) - but
+        if self._flow.returned.is_float and _FLOATS in self._of(starts, self._is_told_or_flag) - but:
+            return True
         return any(
             symbol in (some if self._is_whole(value) else others)
             for value in self._back for symbol in self._put_back(value, is_asked)
         )  # fmt: skip
+
+    def _is_told_or_flag(self, one: Node) -> bool:
+        """Whether something is a number as a function's name says, a float that was read from memory, or no number."""
+        return one in self._numbers or one[0] in ("loaded", *_FLAGS)
 
     def _is_whole(self, value: Value) -> bool:
         """Whether what is given back may be an address as it is."""
@@ -339,13 +358,22 @@ class Made:
     def _is_counted(self, symbol: Symbol, factor: int, is_asked: Callable[[Value], bool]) -> bool:
         """Whether what is read from memory is only a number in a sum: an element of the very array whose address is
         asked for, if the array's name says that it has numbers, or a multiple of a local, of which nothing tells the
-        type. The multiple of an address is none."""
+        type. The multiple of an address is none, nor that of what the function itself has made of one and put there."""
         place = symbol[2]
         if symbol[0] != "made" or not isinstance(place, Value):
-            return symbol[0] == "made" and isinstance(place, int) and abs(factor) != 1
+            is_local = symbol[0] == "made" and isinstance(place, int) and abs(factor) != 1
+            return is_local and not self._is_put_there(place, symbol[1], is_asked)
         origins = self._flow.origins(place) if is_asked(place) else None
         names = {root.base for root in origins.roots} if origins else {""}
         return all(is_of_numbers(name) and self._sizes.get(name, 0) > _POINTER for name in names)
+
+    def _is_put_there(self, place: int, at: int, is_asked: Callable[[Value], bool]) -> bool:
+        """Whether the function itself has put an address that is asked for on the stack ahead of an instruction, or what
+        another function made of one."""
+        puts = {node for by, node in self._puts.get(place // 4, ()) if self._is_behind(by, at)}
+        given = self._given(is_asked)
+        made = self._of(self._calls & self._of(given, lambda one: one[0] in _FLAGS), self._is_told_or_flag)
+        return bool(puts & (made | {*given}))
 
     def is_found_again(self, is_asked: Callable[[Value], bool], is_within: Callable[[Value, int], bool],
                        is_well: Callable[[Value], bool]) -> bool:  # fmt: skip

@@ -109,7 +109,7 @@ class Loops(Flow):
             other = {last.address + last.size: OTHERWISE.get(last.mnemonic, "")}
             target = last.operands[0].imm if last.mnemonic in OTHERWISE else None
             jump = last.mnemonic if head == target else other.get(head, "")
-            if state.tested and jump == "jne" and target not in other:
+            if state.tested and state.tested.up_to is None and jump == "jne" and target not in other:
                 found.add((state.tested.value.terms, state.tested.number - state.tested.value.const))
             head = before
         return found

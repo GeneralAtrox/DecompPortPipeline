@@ -38,18 +38,22 @@ class _Type(NamedTuple):
     is_object: bool = False
     width: int = 4
     is_address: bool = False
+    is_float: bool = False
 
 
 class Returned(NamedTuple):
     """How many bytes a function gives back at most, of which the first 4 are in `eax` and the others in `edx`: that is
-    where a small object is, and what a name does not tell may be one. `is_address`: they may be meant for one."""
+    where a small object is, and what a name does not tell may be one. `is_address`: they may be meant for one.
+    `is_float`: it may give back a `float` or a `double`, which is in none of these."""
 
     size: int = 8
     is_address: bool = True
+    is_float: bool = True
 
 
 _WORD, _UNKNOWN, _ADDRESS = _Type(4, True), _Type(), _Type(4, True, is_address=True)
-_PLAIN = {**dict.fromkeys("CDEFGHIJK", _WORD), "M": _Type(4), "N": _Type(8), "O": _Type(8), "X": _Type(0)}
+_FLOAT, _DOUBLE = _Type(4, is_float=True), _Type(8, is_float=True)
+_PLAIN = {**dict.fromkeys("CDEFGHIJK", _WORD), "M": _FLOAT, "N": _DOUBLE, "O": _DOUBLE, "X": _Type(0)}
 _PLAIN |= {**dict.fromkeys(("_N", "_W", "_S", "_U", "_Q", "$$T"), _WORD), "_J": _Type(8), "_K": _Type(8)}
 _WIDTHS = {**dict.fromkeys("XMNO", 0), "_J": 8, "_K": 8}
 _WIDTHS |= {**dict.fromkeys(("C", "D", "E", "_N"), 1), **dict.fromkeys(("F", "G", "_W"), 2)}
@@ -328,8 +332,8 @@ def is_of_numbers(name: str) -> bool:
 def returned_by(name: str) -> Returned:
     found = _read(name) if name.startswith("?") else None
     if found is None or found.result.size is None:
-        return Returned()
-    return Returned(found.result.width, found.result.is_address)
+        return Returned(is_float=found is None)
+    return Returned(found.result.width, found.result.is_address, found.result.is_float)
 
 
 def is_long_shift(name: str) -> bool:

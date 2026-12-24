@@ -6,6 +6,7 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from core.schema import RelocSite
 from projects.msvc_locals import Locals
+from projects.msvc_looks import Look, over, part_look
 from projects.msvc_parts import Parts, signed
 from projects.msvc_state import REGISTERS, WHOLE, Place, State, is_frame, is_stack, whole
 from projects.msvc_values import Value, unknown
@@ -83,22 +84,36 @@ class Operands(Parts):
             state.put(place, made, is_private=is_private, name=name)
         return state.held[place]
 
-    def _narrow(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Value | None:
-        """What an operand of one or two bytes is, as a number with a sign. None if nothing is known of it."""
-        if op.type == X86_OP_IMM:
-            return None if self.number_site(one) else Value(signed(op.imm, one.operands[0].size))
+    def _source(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> tuple[Value | None, int]:
+        """(what an operand of one or two bytes is a part of, how many bytes stand ahead of it there). None if nothing is
+        known of it."""
         if op.type == X86_OP_REG:
             name = one.reg_name(op.reg)
-            return self.part(state.held[WHOLE[name]], int(name[-1] == "h"), op.size, state) if name in WHOLE else None
+            return (state.held[WHOLE[name]], int(name[-1] == "h")) if name in WHOLE else (None, 0)
         at = self.address(one, op, state) if op.type == X86_OP_MEM and op.size < 4 else None
         if at is None or not is_stack(at):
-            return at and self.low(self._get(one, at, state), op.size, state)
+            return at and self._get(one, at, state), 0
         beside = at.const % 4
         if beside + op.size > 4:  # of two places, and what it tells of either is not followed
             for place in (at.const - beside, at.const - beside + 4):
                 self.split |= {symbol for symbol, _ in self._get(one, place, state).terms}
-            return None
-        return self.part(self._get(one, at.const - beside, state), beside, op.size, state)
+            return None, 0
+        return self._get(one, at.const - beside, state), beside
+
+    def _narrow(self, one: capstone.CsInsn, op: capstone.x86.X86Op, state: State) -> Value | None:
+        """What an operand of one or two bytes is, as a number with a sign. None if nothing is known of it."""
+        if op.type == X86_OP_IMM:
+            return None if self.number_site(one) else Value(signed(op.imm, one.operands[0].size))
+        value, at = self._source(one, op, state)
+        return self.part(value, at, op.size, state)
+
+    def _seen(self, one: capstone.CsInsn, op: capstone.x86.X86Op, look: Look, state: State) -> Value | None:
+        """What a look at an operand gives, by the name that it has wherever it is asked for."""
+        if op.size == 4:
+            return self.looked(self._read(one, op, state), look, state.bits)
+        value, at = self._source(one, op, state)
+        found = over(look, part_look(at, op.size))
+        return self.looked(value, found, state.bits) if found else None
 
     def _is_lost(self, one: capstone.CsInsn, state: State) -> bool:
         """Whether an instruction reads anything from the stack that was known there, but is not any more."""

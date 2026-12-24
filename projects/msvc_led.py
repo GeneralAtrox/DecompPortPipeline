@@ -13,6 +13,7 @@ from capstone.x86 import X86_OP_MEM
 from arch.base import DecoderPool
 from core.schema import RelocSite
 from projects.msvc_ends import LEAST, MOST, End, has_rounds
+from projects.msvc_looks import Fact, is_possible
 from projects.msvc_spans import Spans
 from projects.msvc_state import State
 from projects.msvc_uses import ENDLESS, Use
@@ -54,17 +55,21 @@ def is_within_as_told(
     and no instruction that leaves only some bits. Of an unknown index nothing is known, but what loops add to it
     has to fit into the variable. What is only handed on is read by at least a byte, and what is
     only kept may be the end. What the stack was known to hold and nobody knows any more is no unknown index: what the code
-    tells of it is lost."""
+    tells of it is lost. What it tells of some bits of an index has to leave one that is in the variable."""
     name = name or value.base
     if (size := sizes.get(name)) is None:
         return True
     width = _width(use)
+    if value.base == name and not _may_be_in(value, flow.facts(value, flow.told_bits(state).ranges), size - width):
+        return False
     for end in (MOST, LEAST):
         ends = flow.ends(value, use.one, state, end, name, is_sure=False)
         if any(map(flow.is_forgotten, [each.value for each in ends] or flow.sources(value) or [value])):
             return False
         for each in ends:
             number = each.value.const
+            if not _may_be_in(each.value, each.facts, size - width):
+                return False
             if each.value.terms or not use.is_read and abs(number) >= _FURTHEST:
                 continue
             if not 0 <= number <= size - width:
@@ -73,6 +78,22 @@ def is_within_as_told(
                     return False
     span = _span(flow, value, use, state, name)
     return span <= size - width or not use.is_read and span >= _FURTHEST
+
+
+def _may_be_in(value: Value, facts: Sequence[Fact], last: int) -> bool:
+    """Whether the one unknown in an address may be such that this is one of a variable, whose last one is given, for all
+    that is told of its bits. Of others nothing is told."""
+    facts = [fact for fact in facts if len(value.terms) == 1 and fact.symbol == value.terms[0][0]]
+    if all(not fact.look.rest for fact in facts):
+        return True
+    factor = value.terms[0][1]
+    first, end = (-value.const, last - value.const)[:: 1 if factor > 0 else -1]
+    least, most = -(-first // factor), end // factor
+    for fact in facts:
+        if not fact.look.rest and not fact.look.more:
+            least = least if fact.known.least is None else max(least, fact.known.least)
+            most = most if fact.known.most is None else min(most, fact.known.most)
+    return least > most or is_possible(facts, least, most)
 
 
 def _span(flow: Spans, value: Value, use: Use, state: State, name: str) -> int:

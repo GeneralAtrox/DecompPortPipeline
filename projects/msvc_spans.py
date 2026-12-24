@@ -19,10 +19,13 @@ from projects.msvc_ends import (
 from projects.msvc_flow import MEET
 from projects.msvc_jumps import counted_from
 from projects.msvc_locals import Locals
+from projects.msvc_looks import Fact, Look, part_look
 from projects.msvc_names import Returned
-from projects.msvc_parts import whole_of
+from projects.msvc_parts import look_of, whole_of
 from projects.msvc_state import State
-from projects.msvc_values import START, Range, Ranges, Symbol, Value, folded, learned, parts_of, told_of, unknown
+from projects.msvc_values import (
+    START, Range, Ranges, Symbol, Value, folded, learned, least_of, most_of, parts_of, told_of, unknown,
+)  # fmt: skip
 
 _MOST_STEPS = 2000
 
@@ -78,14 +81,38 @@ class Spans(Counts):
 
     def told_bits(self, state: State) -> State:
         """What is held, with the ends of each unknown that has fewer bits than a register, or is a mask."""
-        return state.copy(self.with_bits(state.ranges))
+        ranges = self.spread(state.ranges, state.bits)
+        return state.copy(self.with_bits(state.ranges if ranges is None else ranges))
+
+    def facts(self, value: Value, ranges: Ranges) -> tuple[Fact, ...]:
+        """All that is told of the bits of the one unknown in a value."""
+        if len(value.terms) != 1:
+            return ()
+        symbol, found = value.terms[0][0], []
+        for key, known in ranges.items():
+            if len(key) == 1 and key[0][1] == 1:
+                root, look = look_of(key[0][0]) or (key[0][0], Look())
+                found += [Fact(symbol, look, known)] if root == symbol else []
+        if symbol in self._written:
+            at, size, own = self._written[symbol]
+            found.append(Fact(symbol, part_look(at, size), Range(least_of(ranges, own), most_of(ranges, own))))
+        return tuple(found)
 
     def is_forgotten(self, value: Value) -> bool:
         """Whether an unknown was read from the stack where it is not understood what that holds, or where nobody knew
         any more where it ends: it is only unknown here, and may well be told by the code."""
-        if any(one in self.split for symbol, _ in value.terms for one in summands(symbol)):
+        if self.split and any(one in self._all_split() for symbol, _ in value.terms for one in summands(symbol)):
             return True
         return any(self._is_forgotten(one) for symbol, _ in value.terms for one in _inner(symbol))
+
+    def _all_split(self) -> set[Symbol]:
+        """All that was asked for together with what stands beside it, wherever that came from."""
+        found, waiting = set(), [*self.split]
+        while waiting:
+            if (one := waiting.pop()) not in found:
+                found.add(one)
+                waiting += [symbol for value in self.came_from(one) for symbol, _ in value.terms]
+        return found
 
     def _is_forgotten(self, symbol: Symbol) -> bool:
         place = symbol[2][1] if isinstance(symbol[2], tuple) else symbol[2]
@@ -166,7 +193,8 @@ class Spans(Counts):
         if low.base or is_address and starts != [((START, 0, asked.name), -1)]:
             raise EndlessError
         others = parts_of(here[0], rest, 1 - asked.end)
-        first = End(rest, told.told, others, told.is_scaled, own=value.const, rounds=told.rounds)
+        facts = () if asked.is_sure else self.facts(rest, here[0])
+        first = End(rest, told.told, others, told.is_scaled, own=value.const, rounds=told.rounds, facts=facts)
         if not meets:
             if is_address:  # of who knows what
                 raise EndlessError
@@ -320,7 +348,7 @@ class Spans(Counts):
         for key, known in ranges.items() if self.is_over(head, block) else ():
             if is_carried and not all(self.is_steady(symbol, head) for symbol, _ in key):
                 continue
-            came = {symbol: self.held(state, symbol[2]) for symbol, _ in key if symbol[:2] == (MEET, head)}
+            came = {symbol: self._came_on(symbol, state) for symbol, _ in key if _is_met(symbol, head)}
             if None in came.values() or not all(symbol in came or self._stays(symbol, head) for symbol, _ in key):
                 continue
             value = Value(0, key).renamed(came)
@@ -330,11 +358,24 @@ class Spans(Counts):
                 return None
         return found
 
+    def _came_on(self, symbol: Symbol, state: State) -> Value | None:
+        """What an unknown of a block, or some bits of one, was on a way into it."""
+        root, look = look_of(symbol) or (symbol, Look())
+        came = self.held(state, root[2])
+        if look == Look():
+            return came
+        moved = came and Value(look.more).plus(came.times(look.way))
+        return self.looked(moved, look._replace(more=0, way=1), state.bits) if moved else None
+
     def _stays(self, symbol: Symbol, head: int) -> bool:
         """Whether an unknown still stands for the same behind the start of a block as ahead of it: it is only
         made again by going through that block again."""
         home = self.home(symbol)
         return home is None or home != head and home in self.entry and self.is_over(home, head)
+
+
+def _is_met(symbol: Symbol, head: int) -> bool:
+    return (whole_of(symbol) or symbol)[:2] == (MEET, head)
 
 
 def _inner(symbol: Symbol) -> Iterator[Symbol]:

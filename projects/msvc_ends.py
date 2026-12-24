@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass, replace
 
+from projects.msvc_looks import Fact
 from projects.msvc_values import COUNT, Ranges, Symbol, Terms, Value, folded
 
 LEAST, MOST = 0, 1
@@ -21,7 +22,8 @@ class End:
     multiplied. `others` are unknowns in it of which the other end is known, together. `way` are the blocks that this
     way came from where others meet it. `own` is what was added to the unknown rest wherever that was put together, but
     for what is a number itself on this way: that much more than its field's distance is no proof of anything. `rounds`
-    is what the rounds of loops alone add to it, whatever else is told."""
+    is what the rounds of loops alone add to it, whatever else is told. `facts` are what is told of some bits of the
+    unknown rest, or of all of them, on this way."""
 
     value: Value
     told: int = NOTHING
@@ -30,6 +32,7 @@ class End:
     way: tuple[tuple[int, int], ...] = ()
     own: int = 0
     rounds: int = 0
+    facts: tuple[Fact, ...] = ()
 
     @property
     def is_part(self) -> bool:
@@ -91,4 +94,4 @@ def summed(one: End, other: End, factor: int) -> End:
     told |= NOTHING if other.value.terms else TOLD
     own = one.own + (other.own * factor if other.value.terms else 0)
     rounds = one.rounds + other.rounds * factor
-    return End(total, told, one.others + others, is_scaled, one.way + other.way, own, rounds)
+    return End(total, told, one.others + others, is_scaled, one.way + other.way, own, rounds, one.facts + other.facts)

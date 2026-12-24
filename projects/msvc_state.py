@@ -14,6 +14,7 @@ import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_REG_FS
 
 from projects.msvc_jumps import Test
+from projects.msvc_looks import Look
 from projects.msvc_values import Range, Symbol, Terms, Value
 
 REGISTERS = ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp")
@@ -52,7 +53,8 @@ class State:
     are the places on it that are now a variable's which has no address. `seen` are the places on the stack of which
     anything was known on some way, held or not, each with the variable that has an address and is there, if any.
     `shared` are the variables whose address was taken on some way: who has it may write to them. `lost` is what places
-    held that they may have written to since then, by what each way tells."""
+    held that they may have written to since then, by what each way tells. `bits` are the unknowns that are only some bits
+    of another one: (that one, which)."""
 
     held: dict[Place, Value]
     ranges: dict[Terms, Range] = field(default_factory=dict)
@@ -63,18 +65,21 @@ class State:
     seen: dict[Place, str] = field(default_factory=dict)
     shared: frozenset[str] = frozenset()
     lost: dict[Place, frozenset[Value]] = field(default_factory=dict)
+    bits: dict[Symbol, tuple[Symbol, Look]] = field(default_factory=dict)
 
     def copy(self, ranges: dict[Terms, Range] | None = None) -> State:
         ranges = dict(self.ranges) if ranges is None else ranges
         return State(
             dict(self.held), ranges, self.pushed, self.tested, self.is_taken, self.private, dict(self.seen), self.shared,
-            dict(self.lost),
+            dict(self.lost), dict(self.bits),
         )  # fmt: skip
 
     def forget(self, symbol: Symbol) -> None:
         """The low bytes of what is forgotten are as well."""
         for key in [key for key in self.ranges if any(symbol in (one, *_inner(one)) for one, _ in key)]:
             del self.ranges[key]
+        for key in [key for key, (root, _) in self.bits.items() if symbol in (key, root, *_inner(root))]:
+            del self.bits[key]
 
     def put(self, place: Place, value: Value, *, is_private: bool = False, name: str = "") -> None:
         self.held[place] = value

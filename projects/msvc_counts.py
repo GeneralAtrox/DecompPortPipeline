@@ -7,14 +7,17 @@ pointer gets, and a loop within a loop moves the outer one's places by a plain n
 from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from dataclasses import replace
 
 from core.schema import RelocSite
 from projects.msvc_flow import MEET
-from projects.msvc_jumps import Test
 from projects.msvc_locals import Locals
 from projects.msvc_loops import Loops
+from projects.msvc_parts import look_of
 from projects.msvc_state import Place, State
-from projects.msvc_values import COUNT, Range, Symbol, Terms, Value, fitted, folded, learned, shared, told_of, unknown
+from projects.msvc_values import (
+    COUNT, Range, Symbol, Terms, Value, fitted, folded, learned, least_of, shared, told_of, unknown,
+)  # fmt: skip
 
 _MOST_ROUNDS = 100
 _MOST_NUMBER = (1 << 31) - 1
@@ -153,7 +156,16 @@ class Counts(Loops):
             if other is None:
                 break
             value = other
-        return value
+        some = {symbol: own for symbol, _ in value.terms if (own := self._put_look(symbol)) is not None}
+        return (value.renamed(some) or value) if some else value
+
+    def _put_look(self, symbol: Symbol) -> Value | None:
+        """The same of some bits of an unknown. None if they are none, or stay what they are."""
+        root, look = look_of(symbol) or (symbol, None)
+        if look is None or root not in self.counted:
+            return None
+        moved = Value(look.more).plus(self.put(unknown(root)).times(look.way))
+        return self.looked(moved, look._replace(more=0, way=1)) if moved else None
 
     def in_rounds(self, value: Value) -> Value | None:
         """An address by a pointer that starts at an unknown index, told by how often its loop went round. None if it is
@@ -163,16 +175,52 @@ class Counts(Loops):
         return self.put(found) if found else None
 
     def rise_of(self, symbol: Symbol, ranges: Mapping[Terms, Range], end: int) -> int:
-        """How far the rounds of a loop have moved an unknown up at least (`end` 0) or at most (1) from what it was
-        ahead of the loop, if all of them move it by the same step. 0 if no most is known of them."""
+        """How far the rounds of a loop have moved an unknown at least (`end` 0) or at most (1) from what it was ahead of
+        the loop, if all of them move it the same way: by no less than the shortest way through a round does. 0 if no most
+        is known of them."""
         if symbol[0] != MEET or symbol[1] not in self.loops:
             return 0
-        came = [self.held(state, symbol[2]) for _, state in self._ways(symbol[1])[1]]
-        moves = {one and one.minus(unknown(symbol)) for one in came}
-        move = next(iter(moves)) if len(moves) == 1 else None
-        if move is None or move.terms or move.base or move.const <= 0:
-            return 0
-        return (ranges.get(((count_of(symbol[1]), 1),), Range())[end] or 0) * move.const
+        back = [state for _, state in self._ways(symbol[1])[1]]
+        for way in (1, -1):
+            moves = [self._least_move(state, symbol[2], symbol, way, {}) for state in back]
+            if moves and None not in moves and (move := min(moves)) > 0:
+                known = ranges.get(((count_of(symbol[1]), 1),), Range())
+                return (known[end if way > 0 else 1 - end] or 0) * move * way
+        return 0
+
+    def _moved_from(self, state: State, place: Place, own: Collection[Symbol], way: int) -> tuple[Symbol, int] | None:
+        """(one of some unknowns, how far it at least was moved up (`way` 1) or down (-1) to what a place holds)"""
+        value = self.held(state, place)
+        symbol = next((one for one, by in value.terms if one in own and by == 1), None) if value else None
+        if symbol is None or value.base:
+            return None
+        others = tuple(one for one in value.terms if one[0] != symbol)
+        least, most = self._ends_of(Value(0, others), state)
+        return symbol, value.const * way + (least if way > 0 else -most)
+
+    def _least_move(self, state: State, place: Place, start: Symbol, way: int,
+                    path: Mapping[Symbol, int]) -> int | None:  # fmt: skip
+        """How far what a place holds has at least been moved up (`way` 1) or down (-1) within a round from what an
+        unknown was at its start. None if that is not known. `path` are the unknowns that led here, with how far each
+        was moved since."""
+        value, body = self.held(state, place), self.loops[start[1]]
+        met = [one for one, _ in value.terms if one[0] == MEET and one[1] in body] if value else []
+        came = self._moved_from(state, place, [start] if start in met else met[:1], way)
+        if came is None or came[0] == start:
+            return came and came[1]
+        symbol, moved = came
+        if len(path) > _MOST_ROUNDS:
+            return None
+        inner, found = {**{one: by + moved for one, by in path.items()}, symbol: 0}, []
+        for before in self.edges[symbol[1]].values():
+            if (again := self._moved_from(before, symbol[2], inner, way)) is not None:
+                if again[1] + inner[again[0]] < 0:  # an inner loop, which may go round any number of times
+                    return None
+            elif (own := self._least_move(before, symbol[2], start, way, inner)) is None:
+                return None
+            else:
+                found.append(own)
+        return min(found) + moved if found else None
 
     def held(self, state: State, place: Place) -> Value | None:
         if isinstance(place, Value) and place not in state.held:
@@ -211,7 +259,7 @@ class Counts(Loops):
                     state.ranges[key] = left
             if state.tested:
                 value = self.put(state.tested.value, numbers)
-                state.tested = Test(value, state.tested.number, state.tested.kind)
+                state.tested = replace(state.tested, value=value, also=())
 
     # --- how often a loop goes round -------------------------------------------------------------
 
@@ -228,6 +276,12 @@ class Counts(Loops):
             most = self._most(head, key, Value(0, key).times(1 if is_up else -1), abs(dict(key)[count]))
             for state in self._states(None if key == alone else body) if most is not None else ():
                 self._learn(state, key, Range(None, most) if is_up else Range(-most, None))
+            # What else is in the sum may have few bits: what they are at least then tells the most of the count alone.
+            others = tuple(one for one in key if one[0] != count)
+            if most is not None and others:
+                rest = least_of(self.with_bits({}, others), Value(0, others).times(1 if is_up else -1))
+                for state in self._states() if rest is not None else ():
+                    self._learn(state, alone, Range(None, (most - rest) // abs(dict(key)[count])))
 
     def _is_steady(self, key: Terms, count: Symbol, body: Collection[int]) -> bool:
         """Whether all in a sum but the loop's own count stays as it is in the loop."""
@@ -247,7 +301,7 @@ class Counts(Loops):
         value is the unknown part `key` or that less than 0."""
         ahead, back = self._ways(head)
         first = value.replaced(count_of(head), Value())
-        starts = [folded(state.ranges, first, 1)[0] for _, state in ahead]
+        starts = [folded(self.with_bits(state.ranges, first.terms), first, 1)[0] for _, state in ahead]
         if any(one.terms or one.base for one in starts):
             return None
         most, met, ends = max(one.const for one in starts), set(), []
@@ -275,7 +329,9 @@ class Counts(Loops):
     def _number_met(self, before: int, head: int, state: State, value: Value) -> int | None:
         """The number that a value is not where a way leads back to the first block."""
         last, test = list(self.block(before))[-1], state.tested
-        if test is None or not test.value.terms or test.is_of_start() or last.mnemonic not in ("je", "jne"):
+        if test is None or test.up_to is not None or last.mnemonic not in ("je", "jne"):
+            return None
+        if not test.value.terms or test.is_of_start():
             return None
         target, after = last.operands[0].imm, last.address + last.size
         if target == after or head != (target if last.mnemonic == "jne" else after):

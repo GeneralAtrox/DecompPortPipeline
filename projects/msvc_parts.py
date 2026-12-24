@@ -10,8 +10,11 @@ from collections.abc import Callable, Collection, Mapping
 from itertools import product
 from operator import and_, or_, xor
 
+from projects.msvc_looks import FAR, Look, ends_of, number_of, over, part_look, spread
 from projects.msvc_state import State, is_frame
-from projects.msvc_values import COUNT, START, Range, Symbol, Terms, Value, least_of, most_of, told_of, unknown
+from projects.msvc_values import (
+    COUNT, START, Range, Symbol, Terms, Value, learned, least_of, most_of, told_of, unknown,
+)  # fmt: skip
 
 _MIXED = {"and": and_, "or": or_, "xor": xor}
 _FEW = 256  # pairs of numbers, which are then gone through
@@ -19,21 +22,32 @@ _FEW = 256  # pairs of numbers, which are then gone through
 _PART = {
     (0, 1): "low1", (0, 2): "low2", (1, 1): "byte1", (2, 1): "byte2", (3, 1): "byte3", (1, 2): "mid2", (2, 2): "high2",
 }  # fmt: skip
+_LOOK_OF = {name: part_look(*where) for where, name in _PART.items()}
+_LOOK = "look"  # what any other bits are called
+Bits = Mapping[Symbol, tuple[Symbol, Look]]
+_NONE: Bits = {}
 _LEAST, _MOST, _ALL = -(1 << 31), (1 << 31) - 1, 1 << 32
-# Bytes, which no program is long: an end that is further away than that tells no more than none does.
-FAR = 1 << 27
+
+
+def look_of(symbol: Symbol) -> tuple[Symbol, Look] | None:
+    """(the unknown that another one is some bits of, which). None if it is none."""
+    if isinstance(symbol[2], tuple):
+        if symbol[2][0] == _LOOK:
+            return symbol[2][1], symbol[2][2]
+        if symbol[2][0] in _LOOK_OF:
+            return symbol[2][1], _LOOK_OF[symbol[2][0]]
+    return None
 
 
 def whole_of(symbol: Symbol) -> Symbol | None:
-    """The unknown that another one is some bytes of. None if it is none."""
-    is_part = isinstance(symbol[2], tuple) and symbol[2][0] in _PART.values()
-    return symbol[2][1] if is_part else None
+    """The unknown that another one is some bits of. None if it is none."""
+    found = look_of(symbol)
+    return found[0] if found else None
 
 
-def wholes_of(value: Value | None) -> set[Symbol]:
-    """The unknowns that a value is made of some bytes of."""
-    found = (whole_of(symbol) for symbol, _ in value.terms) if value else ()
-    return {symbol for symbol in found if symbol is not None}
+def _moved(symbol: Symbol, look: Look) -> Value:
+    """An unknown with what a look adds to it."""
+    return Value(look.more).plus(unknown(symbol).times(look.way))
 
 
 def signed(number: int, size: int) -> int:
@@ -92,16 +106,45 @@ def multiplied(one: tuple[int, int], other: tuple[int, int], *, is_same: bool) -
 
 def halves(name: str, one: tuple[int, int], other: tuple[int, int]) -> dict[str, Range]:
     """{register: the ends of what a product of 64 bits leaves there}. `mul` takes both for numbers without a sign."""
-    if not _is_told(one, other):
-        return {}
+    is_told = _is_told(one, other)
     if name == "mul":
-        one, other = (
-            ends if ends[0] >= 0 else (ends[0] + _ALL, ends[1] + _ALL) if ends[1] < 0 else (0, _ALL - 1)
-            for ends in (one, other)
-        )
+        one, other = _unsigned(one), _unsigned(other)
     ends = [first * second for first, second in product(one, other)]
-    found = {"eax": _told(ends), "edx": _told([end >> 32 for end in ends])}
+    found = {"eax": _told(ends) if is_told else None, "edx": _told([end >> 32 for end in ends])}
+    if not is_told and not _is_near(found["edx"]):
+        return {}
     return {register: known for register, known in found.items() if known is not None}
+
+
+def divided(name: str, one: tuple[int, int], by: tuple[int, int]) -> dict[str, Range]:
+    """{register: the ends of what a division leaves there}. The rest has the sign of what is divided. `div` takes both
+    for numbers without a sign."""
+    if name == "div":
+        one, by = _unsigned(one), _unsigned(by)
+    # On either side of 0, by which nothing is divided, the greatest parts are those of the ends.
+    sides = [side for side in ((by[0], min(by[1], -1)), (max(by[0], 1), by[1])) if side[0] <= side[1]]
+    if not sides:
+        return {}
+    most = max(abs(end) for side in sides for end in side) - 1
+    rest = Range(-min(most, max(-one[0], 0)), min(most, max(one[1], 0)))
+    signs = [(abs(end), 1 if end >= 0 else -1) for end in one]
+    parts = [size // abs(each) * (sign if each > 0 else -sign) for size, sign in signs for side in sides for each in side]
+    part, is_any = Range(min(parts), max(parts)), one in ((_LEAST, _MOST), (0, _ALL - 1))
+    found = {"edx": rest if rest.most < _MOST and rest.least > _LEAST else None}
+    found["eax"] = part if part.most < _MOST and (not is_any or _is_near(part)) else None
+    return {register: known for register, known in found.items() if known is not None}
+
+
+def _unsigned(ends: tuple[int, int]) -> tuple[int, int]:
+    """The same ends of a number that is taken for one without a sign."""
+    if ends[0] >= 0:
+        return ends
+    return (ends[0] + _ALL, ends[1] + _ALL) if ends[1] < 0 else (0, _ALL - 1)
+
+
+def _is_near(ends: Range | None) -> bool:
+    """Whether what is made of any number at all is less than a program is long: else that tells nothing."""
+    return ends is not None and -FAR < ends.least and ends.most < FAR
 
 
 def shifted(name: str, one: tuple[int, int], by: tuple[int, int]) -> Range | None:
@@ -109,6 +152,9 @@ def shifted(name: str, one: tuple[int, int], by: tuple[int, int]) -> Range | Non
     by = by if 0 <= by[0] and by[1] < 32 else (0, 31)
     if name == "shr" and one[0] < 0:
         return Range(0, (_ALL - 1) >> by[0]) if by[0] else None
+    if one[0] >= 0 and name != "shl":
+        least, most = one[0] >> by[1], one[1] >> by[0]
+        return Range(least, most if one[1] < _MOST or most < FAR else None)
     if not _is_told(one) and (name != "sar" or _MOST >> by[0] >= FAR):
         return None
     return _told([end << each if name == "shl" else end >> each for end, each in product(one, by)])
@@ -130,8 +176,7 @@ class Parts:
         self._written: dict[Symbol, tuple[int, int, Value]] = {}
         self._signs: dict[Symbol, Value] = {}  # {what `cdq` made: the value whose sign that is}
         self.forgotten: set[Symbol] = set()  # what the stack was known to hold, but nobody knows any more
-        # What had its upper bytes asked for, or some compared, or only some written: what that tells of the whole is not
-        # followed.
+        # What was asked for together with bytes of what stands beside it: what that tells of either is not followed.
         self.split: set[Symbol] = set()
         # {what the stack held behind a call or a write that may have changed it: what that was before, on any way}
         self.shared_with: dict[Symbol, set[Value]] = {}
@@ -177,43 +222,77 @@ class Parts:
         (least, most), ends = self._ends_of(value, state), signed_range(size)
         if ends.least <= least and most <= ends.most:
             return value
-        symbol = value.terms[0][0]
-        if value == unknown(symbol):
-            return self._part(symbol, 0, size, state)
+        look = part_look(0, size)
+        if value == unknown(value.terms[0][0]):
+            return self.looked(value, look, state.bits)
         # The low bytes of a sum are the sum of the low bytes, as long as that does not wrap.
         found: Value | None = Value(signed(value.const, size))
         for symbol, factor in value.terms:
-            own = self._part(symbol, 0, size, state)
+            own = self.looked(unknown(symbol), look, state.bits)
             scaled = own and own.times(factor)
             found = found and scaled and found.plus(scaled)
         least, most = self._ends_of(found, state)
-        return found if ends.least <= least and most <= ends.most else None
+        return found if found and ends.least <= least and most <= ends.most else self.looked(value, look, state.bits)
 
     def part(self, value: Value | None, at: int, size: int, state: State) -> Value | None:
         """The same of the bytes that stand so many behind the first."""
         if not at or value is None or value.base:
             return None if at else self.low(value, size, state)
-        self.split |= {symbol for symbol, _ in value.terms}
         least, most = (end >> 8 * at for end in self._ends_of(value, state))
         if least == most or not value.terms:
             return Value(signed(value.const >> 8 * at if not value.terms else least, size))
-        symbol = value.terms[0][0]
-        return self._part(symbol, at, size, state) if value == unknown(symbol) else None
+        return self.looked(value, part_look(at, size), state.bits)
 
-    def _part(self, symbol: Symbol, at: int, size: int, state: State) -> Value | None:
-        """Some bytes of an unknown, by the name that they have wherever they are asked for."""
+    def looked(self, value: Value | None, look: Look, bits: Bits = _NONE) -> Value | None:
+        """Some bits of a value, by the name that they have wherever they are asked for. None if there is none."""
+        if value is None or value.base or look == Look():
+            return None if value is None or value.base else value
+        if not value.terms:
+            return Value(number_of(look, value.const))
+        (symbol, factor), *others = value.terms
+        by = abs(factor).bit_length() - 1
+        if others or abs(factor) != 1 << by or value.const & abs(factor) - 1 or look.by < by:
+            return None
+        look = Look(look.mask >> by, look.by - by, look.top, value.const >> by & (1 << 32) - 1, 1 if factor > 0 else -1)
+        while (inner := look_of(symbol) or bits.get(symbol)) and (whole := over(look, inner[1])):
+            symbol, look = inner[0], whole
+        if symbol in self._written and not look.more and look.way > 0:
+            ahead, own, known = self._written[symbol]
+            if not look.mask & ~part_look(ahead, own).mask and look.by >= 8 * ahead:
+                look = Look(look.mask >> 8 * ahead, look.by - 8 * ahead, look.top)
+                return known if look == part_look(0, own) else self.looked(known, look, bits)
         if symbol[0] in (START, COUNT) or is_frame(unknown(symbol)):
             return None
-        if symbol in self._written:
-            ahead, own, value = self._written[symbol]
-            if ahead <= at and at + size <= ahead + own:
-                return self.part(value, at - ahead, size, state)
-        if (inner := whole_of(symbol)) is not None:
-            ahead, own = next(where for where, name in _PART.items() if name == symbol[2][0])
-            return self._part(inner, ahead + at, size, state) if at + size <= own else None
-        found = "made", symbol[1], (_PART[at, size], symbol)
-        self.signed[found] = signed_range(size)
-        return unknown(found)
+        return unknown(self._named(symbol, look)) if look.mask else Value()
+
+    def _named(self, symbol: Symbol, look: Look) -> Symbol:
+        name = next((name for name, one in _LOOK_OF.items() if one == look), None)
+        found = "made", symbol[1], (name, symbol) if name else (_LOOK, symbol, look)
+        least, most = ends_of(look)
+        if name or -FAR < least and most < FAR:
+            self.signed[found] = Range(least, most)
+        return found
+
+    def spread(self, ranges: Mapping[Terms, Range], bits: Bits) -> dict[Terms, Range] | None:
+        """The ranges once all that is told of some bits of an unknown is told of whatever else has them. None if that
+        can't be."""
+        found: dict[Terms, Range] | None = dict(ranges)
+        for made, (root, look) in bits.items():
+            own, name = ((made, 1),), self.looked(_moved(root, look), look._replace(more=0, way=1))
+            if own in ranges and name and found is not None:
+                found = learned(found, name, ranges[own])
+        for key, known in list(found.items()) if found is not None else ():
+            if len(key) > 1 or key[0][1] != 1 or (seen := look_of(key[0][0])) is None:
+                continue
+            root, look = seen
+            found = found if found is None else spread(found, _moved(root, look), look._replace(more=0, way=1), known)
+            for made, (other, own) in bits.items() if found is not None else ():
+                is_in = other == root and own[3:] == look[3:] and not look.mask & ~own.mask and look.by >= own.by
+                if is_in and found is not None:
+                    inner = Look(look.mask >> own.by, look.by - own.by, look.top)
+                    name = unknown(made) if look == own else self.looked(unknown(made), inner)
+                    found = learned(found, name, known) if name else found
+        return found
 
     def _note(
         self, made: Symbol, lookup: tuple[int, Value] | None, chosen: Value | None, bits: Range | None,
