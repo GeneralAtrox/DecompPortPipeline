@@ -317,13 +317,14 @@ D:\DecompilePipeline\
 │   ├── m68k_runner.py           # The C of the harness: the program around the candidates
 │   ├── m68k_msvc.py             # Finds Visual C++ and runs its compiler and linker, at most two at the same time
 │   ├── m68k_object.py           # Reads a candidate's object before it is linked: no host function, no kept variable, no ROM dump, no promise in words only
+│   ├── m68k_names.py            # What a name in a candidate means where it stands: a type, a constant or a variable
 │   ├── m68k_reach.py            # Probes: which branches of a candidate no vector comes to; mutants of the routine and its helpers
 │   ├── m68k_harness.py          # One compiler, one linker and one program for a candidate and its mutants, and all vectors run in it
 │   ├── m68k_verify.py           # `verify_m68k_routine`: lint, spec, and Mode C for every entry of a routine
-│   ├── m68k_plants.py           # 29 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
+│   ├── m68k_plants.py           # 31 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
 │   ├── m68k_plant_controls.py   # The four routines that it must accept: machine code, spec and C
 │   ├── m68k_plant_escapes.py    # Four of the fault classes: C that hides from the lint what it does, and longs across a boundary
-│   ├── m68k_plant_gate.py       # Eleven more, and right C that is close to them and must be accepted
+│   ├── m68k_plant_gate.py       # Thirteen more, and right C that is close to them and must be accepted
 │   ├── m68k_plant_code.py       # Small routines for the other faults, and how a cartridge is made of them
 │   ├── sh_plants.py             # 48 faults that `dp.py sh2-verify --plant` must refuse, and the 21 files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data

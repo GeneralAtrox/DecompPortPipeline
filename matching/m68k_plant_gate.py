@@ -84,6 +84,7 @@ _NEVER, _PUT = "m68k.pc == 0xDEADu", "gen_store(one, one, one)"
 _CALL = "    gen_call(0x1340u);\n"
 _SEVEN = "{1u, 2u, 3u, 4u, 5u, 6u, 7u}"
 _DUFF = f"do {{ gen_device_wr(0xC00000u, 2, 0xBEEFu); default: ; }} while ({_NEVER});"
+_BEEF, _LEFT = "gen_device_wr(0xC00000u, 2, 0xBEEFu)", "if (m68k.pc != 0xDEADu)"
 _PENDING = "    pending = gen_load(0xFFFFF602u, 2);\n"
 
 GATE_FAULTS: dict[str, tuple[Variant, ...]] = {
@@ -218,6 +219,32 @@ GATE_FAULTS: dict[str, tuple[Variant, ...]] = {
                 " {{5u, 6u}}}; sum += (u32)held[sum % 3u].a[0] & 0u;", main="static u32 other(void)\n{\n    typedef u8 Pair;\n"
                 "    return (Pair)1;\n}\n\n", load="gen_load(0xFFFFEE82u, 2) + other() - 1u"),
     ),
+    "G30_code_that_a_label_leads_past": tuple(
+        Variant(name, VBLANK, ((_CALL, f"    switch (m68k.pc) {code}\n{_CALL}"),), _UNTAKEN + "VBlankHandler") for name, code in {
+            "behind a do": f"{{ do case 0xDEADu: ; while (0); {_BEEF}; default: ; }}",
+            "behind a do with braces for nothing": f"{{ do case 0xDEADu: {{}} while (0); {_BEEF}; default: ; }}",
+            "behind two loops": f"{{ do do case 0xDEADu: ; while (0); while (0); {_BEEF}; default: ; }}",
+            "behind a while": f"{{ while (0) case 0xDEADu: ; {_BEEF}; default: ; }}",
+            "behind a for": f"{{ for (; 0; ) case 0xDEADu: ; {_BEEF}; default: ; }}",
+            "behind an if": f"{{ if (0) case 0xDEADu: ; {_BEEF}; default: ; }}",
+            "the test of a while": f"{{ while ({_BEEF}, 0) default: {_LEFT} break; }}",
+            "the same without braces": f"while ({_BEEF}, 0) default: {_LEFT} break;",
+            "the same in a loop": f"{{ do while ({_BEEF}, 0) default: {_LEFT} goto out; while (0); }} out: ;",
+            "the test of a for": f"{{ for (; ({_BEEF}, 0); ) default: {_LEFT} break; }}",
+            "the last part of a for": f"{{ for (; ; {_BEEF}) default: {_LEFT} break; }}",
+            "the test before that part": f"{{ for (; ({_BEEF}, 0); ++m68k.pc) default: {_LEFT} break; }}",
+        }.items()
+    ),
+    "G31_name_that_a_block_gives_another_meaning": (
+        _helper("a pointer named like a type", f"Row *Few = &one; one += (sizeof !(Few) - ({_NEVER} ? 3u : 0u)) & 0u;",
+                top="typedef u32 Row;\ntypedef u32 Few;\n"),
+        _helper("a pointer to what is const", f"Row const *Few = &one; one += (sizeof !(Few) - ({_NEVER} ? 3u : 0u)) & 0u;",
+                top="typedef u32 Row;\ntypedef u32 Few;\n"),
+        _helper("a variable in one block and a type in the next", f"{{ u32 Row = 1u, x[2] = {{0}}; Row * x[0], x[{_NEVER} ? 1 : 0] = 0u;"
+                " one += x[0]; } { Row arr[1 ? 2 : 4] = {0}; one += arr[0]; }", top="typedef u32 Row;\n"),
+        _helper("the variable of a loop", f"u32 x[2] = {{0}}; for (u32 Row = 1u; Row; --Row) Row * x[0], x[{_NEVER} ? 1 : 0] = 0u;"
+                " one += x[0];", top="typedef u32 Row;\n"),
+    ),
 }  # fmt: skip
 
 _LOW, _HIGH = "ram[0xEE83u]", "(u32)gen_load(0xFFFFEE82u, 1) << 8"
@@ -328,5 +355,29 @@ CLEAN: dict[str, tuple[Variant, ...]] = {
         _camera("a small type", line="{ Tiny held[20] = {" + "1u, " * 20 + "}; sum += held[sum % 20u] & 0u; }", top="u8 typedef Tiny;\n"),
         _camera("a tag that is a variable", top="typedef struct Tag { u32 a; } Alias;\n",
                 line="{ Alias held = {0u}; u32 Tag = 0xFFu; sum += held.a + ((Tag) & ram[0xEE81u] & 0u); }"),
+    ),
+    "PC15_code_that_a_label_leads_to": (
+        _sign("behind a do", "u32 codes = 0u;\n    switch (value & sign) { do case 0u: ; while (0); return 0u; default: codes = 8u; }\n"
+              "    return codes;"),
+        _sign("behind a while", "switch (value & sign) { while (0) case 0u: ; return 0u; default: ; }\n    return 8u;"),
+        _sign("in an if that is never true", "u32 codes;\n    switch (value & sign) { case 0u: codes = 3u; if (0) { default: codes = 11u; }"
+              " codes -= 3u; }\n    return codes;"),
+        _sign("in a loop behind a break", "u32 codes = 0u;\n    switch (value & sign) { case 0u: break; do { default: codes = 8u; } while (0); }\n"
+              "    return codes;"),
+        *(_sign(name, f"u32 left = 4u, codes = value & sign;\n    switch (sign & 1u) {{ {loop} }}\n    return codes;") for name, loop in (
+            ("a while that goes on", "while (--left) default: codes >>= 3;"),
+            ("a while that is left", "while (left) { default: codes >>= 3; if (!--left) break; }"),
+            ("a while without a test", "while (1) { default: if (!--left) break; codes >>= 4; }"),
+            ("a for that is left", "for (; left; codes >>= 1) { default: codes >>= left == 4u ? 3 : 2; if (!--left) break; }"))),
+    ),
+    "PC16_names_with_two_meanings": (
+        _sign("an enum in a product", "u32 Row = value & sign, prod = 0u;\n    Row * FEW ? (prod = 8u) : (prod = 0u);\n    u32 arr[FEW ? 2 : 4];\n"
+              "    arr[0] = 0u;\n    arr[1] = 8u;\n    return arr[prod ? 1 : 0];", "typedef u32 Row;\nenum { FEW = 2 };\n"),
+        _sign("a cast in a product", "u32 Row = value & sign, prod = 0u;\n    Row * (Word64)1u ? (prod = 8u) : (prod = 0u);\n"
+              "    u32 none = (u32)(sizeof !(Word64)-(value && sign) & 0u);\n    return prod + none;", "typedef u32 Row;\ntypedef u64 Word64;\n"),
+        _sign("a type and an enum beside a block that hides them", "{ u32 Row = 1u, Few = 2u; value = Row * value + (Few & 0u); }\n"
+              "    { Row arr[(Row)Few ? 2 : 4], *at = arr; at[0] = 0u; at[1] = 8u; return at[value & sign ? 1 : 0]; }",
+              "typedef u32 Row;\nenum { Few = 2 };\n"),
+        _sign("an array with the name of its size", "u32 Few[Few ? 2 : 4] = {0u, 8u};\n    return Few[value & sign ? 1 : 0];", "enum { Few = 2 };\n"),
     ),
 }  # fmt: skip
