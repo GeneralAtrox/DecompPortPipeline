@@ -12,18 +12,28 @@ from typing import Any, Mapping
 from compilers.sh2_drivers import find_compiler, staged
 from compilers.sh2_matrix import Anchor
 from core.cleanroom import assert_clean_room_path
-from formats import BinaryImage, FormatError, load_flat_image
+from formats import BinaryImage, FormatError, ObjectUnit, load_flat_image
 from formats.flat_image import parse_range
 from matching.multi_ver import CompileError, CompilerUnavailable
 from matching.sh_standin import StandinError, verify_with_standins
 from matching.sh_verify import ShFunction, ShReport, ShTu, verify_sh_tu
-from projects.sh2_lint import INTRINSICS_HEADER, LintFinding, lint_object, lint_sources, read_folder
+from projects.sh2_lint import (
+    INTRINSICS_HEADER,
+    LintFinding,
+    Workspace,
+    lint_externals,
+    lint_object,
+    lint_sources,
+    read_folder,
+    read_workspace,
+)
 
-_SECTION_KEYS = {"rodata_va": ".rodata", "data_va": ".data", "bss_va": ".bss"}
+_SECTIONS = ("rodata", "data", "bss")  # each with `_va`, and `_size` or `_end`
+_SECTION_KEYS = {f"{name}_{what}" for name in _SECTIONS for what in ("va", "size", "end")}
 _IMAGE_KEYS = {"image", "base_va", "gaps", "segments", "image_sha256", "arch"}
 _KEYS = _IMAGE_KEYS | {"schema_version", "compiler", "symbols", "include", "src", "pinned_headers",
                        "units"}  # fmt: skip
-_UNIT_KEYS = {"source", "va_start", "va_end", "functions", "places", "bss_size", "fill", "compiled",
+_UNIT_KEYS = {"source", "va_start", "va_end", "functions", "places", "fill", "compiled",
               *_SECTION_KEYS}  # fmt: skip
 _HEX = re.compile(r"(?:0x)?[0-9A-Fa-f]{1,8}")
 
@@ -87,10 +97,10 @@ def read_document(path: Path) -> Any:
         raise ManifestError(f"{path}: {error}") from error
 
 
-def _object(value: Any, keys: set[str], what: str) -> dict[str, Any]:
+def _object(value: Any, keys: set[str] | None, what: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ManifestError(f"{what} is no JSON object")
-    if unknown := sorted(set(value) - keys):
+    if keys is not None and (unknown := sorted(set(value) - keys)):
         raise ManifestError(f"{what} has the unknown key {', '.join(unknown)}")
     return value
 
@@ -144,6 +154,34 @@ def load_image(row: Mapping[str, Any], root: Path) -> BinaryImage:
     return image
 
 
+def _sections(row: Mapping[str, Any], source: str) -> tuple[dict[str, int], dict[str, int]]:
+    """The address and the size of each section, which must both be given: a section that came out
+    too short would pass otherwise, since what it has may be right."""
+    places, sizes = {}, {}
+    for name in _SECTIONS:
+        va, size, end = (row.get(f"{name}_{what}") for what in ("va", "size", "end"))
+        if va is None:
+            if end is not None or size is not None and name != "bss":
+                raise ManifestError(f"{source} has a size for .{name}, but no {name}_va")
+            if size is not None:
+                sizes[f".{name}"] = address(size, f"{name}_size")
+            continue
+        places[f".{name}"] = address(va, f"{name}_va")
+        if (size is None) == (end is None):
+            raise ManifestError(f"{source}: {name}_va needs either {name}_size or {name}_end")
+        found = address(size, f"{name}_size") if end is None else address(end, f"{name}_end")
+        sizes[f".{name}"] = found - (0 if end is None else places[f".{name}"])
+    for name, entry in _object(row.get("places", {}), None, f"`places` of {source}").items():
+        entry = _object(entry, {"va", "size"}, f"section {name} of {source}")
+        if name in places or name in {f".{known}" for known in _SECTIONS}:
+            raise ManifestError(f"{source}: {name} belongs into {name.strip('.')}_va, not into `places`")
+        places[name] = address(_need(entry, "va", f"section {name}"), name)
+        sizes[name] = address(_need(entry, "size", f"section {name}"), f"the size of {name}")
+    if wrong := sorted(name for name, size in sizes.items() if size < 0):
+        raise ManifestError(f"{source}: {', '.join(wrong)} ends before it starts")
+    return places, sizes
+
+
 def _unit(row: Any, sources: Mapping[str, bytes], src: str) -> Unit:
     row = _object(row, _UNIT_KEYS, "a unit")
     source = str(_need(row, "source", "a unit"))
@@ -156,13 +194,12 @@ def _unit(row: Any, sources: Mapping[str, bytes], src: str) -> Unit:
         size = address(entry.get("size", 0), "size")
         name_ = str(_need(entry, "name", source))
         functions.append(ShFunction(name_, address(entry.get("va"), f"va of {name_}"), size))
-    places = {str(name): address(va, name) for name, va in dict(row.get("places", {})).items()}
-    places |= {section: address(row[key], key) for key, section in _SECTION_KEYS.items() if key in row}
+    places, sizes = _sections(row, source)
     tu = ShTu(
         address(row.get("va_start"), "va_start"), address(row.get("va_end"), "va_end"),
-        tuple(functions), places,
-        address(row["bss_size"], "bss_size") if "bss_size" in row else None,
+        tuple(functions), places, sizes.pop(".bss", None),
         address(row["fill"], "fill") if "fill" in row else None,
+        rodata_size=sizes.pop(".rodata", None), data_size=sizes.pop(".data", None), sizes=sizes,
     )  # fmt: skip
     every = tuple(function.name for function in functions)
     compiled = _names(row.get("compiled", list(every)), "compiled")
@@ -217,6 +254,7 @@ def read_anchors(path: str | Path) -> tuple[list[Anchor], dict[str, int], dict[s
 def verify_manifest(manifest: Manifest) -> tuple[tuple[LintFinding, ...], list[UnitResult]]:
     """What is wrong in the text of the files, and each unit compiled and compared with the game."""
     findings = lint_sources(manifest.headers, manifest.sources, manifest.pins)
+    space = read_workspace(manifest.headers, manifest.sources)
     compiler, reason = find_compiler(manifest.compiler_id)
     if compiler is None:
         raise CompilerUnavailable(reason)
@@ -225,16 +263,17 @@ def verify_manifest(manifest: Manifest) -> tuple[tuple[LintFinding, ...], list[U
         for unit in manifest.units:
             try:
                 made = stage.compile(manifest.sources[unit.source], manifest.flags, manifest.headers)
-                results.append(_judge(manifest, unit, made.unit()))
+                results.append(_judge(manifest, unit, made.unit(), space))
             except (CompileError, FormatError, StandinError) as error:
                 results.append(UnitResult(unit.source, error=str(error)))
     return findings, results
 
 
-def _judge(manifest: Manifest, unit: Unit, made: Any) -> UnitResult:
+def _judge(manifest: Manifest, unit: Unit, made: ObjectUnit, space: Workspace) -> UnitResult:
+    foreign = lint_externals(made, space, unit.source)
     names = {function.name for function in unit.tu.functions}
     if set(unit.compiled) == names:
         report = verify_sh_tu(made, manifest.image, unit.tu, manifest.symbols)
-        return UnitResult(unit.source, report, findings=lint_object(made, unit.tu))
+        return UnitResult(unit.source, report, findings=(*lint_object(made, unit.tu), *foreign))
     report = verify_with_standins(made, manifest.image, unit.tu, manifest.symbols, unit.compiled)
-    return UnitResult(unit.source, report)
+    return UnitResult(unit.source, report, findings=foreign)

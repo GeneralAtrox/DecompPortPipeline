@@ -3,6 +3,7 @@
 SHC 5.0 keeps the paths that it hands to its stages in a buffer of about 128 characters and fails
 with `3320 (F)` when they do not fit. The GNU driver finds its stages by a prefix, not by where it
 is. So all files of a compiler are copied into one short folder, and it is given relative names.
+Its own headers go there too, into a folder that is searched behind the game's.
 Only compilers are started here, never what they make.
 """
 from __future__ import annotations
@@ -20,6 +21,7 @@ from typing import Iterator, Mapping, Sequence
 
 from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry, load_registry
+from core.cleanroom import assert_clean_room_path
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats import FormatError, ObjectUnit
 from formats.elf import MAGIC as ELF_MAGIC, parse_elf_object
@@ -32,7 +34,9 @@ DEFAULT_ROOTS = (Path("C:/Tools/sh2-compilers"), Path("C:/Projects/Phangrade"))
 FAMILIES = ("shc", "gnu_sh")
 FIXED_FLAGS = {"shc": ("-cpu=sh2", "-endian=big"), "gnu_sh": ("-m2", "-mb")}
 MAX_FOLDER = 32
-_TOOLS, _HEADERS, _SCRATCH = "b", "i", "t"
+_TOOLS, _HEADERS, _SYSTEM, _SCRATCH = "b", "i", "h", "t"
+# From a folder that has the headers of a whole kit too, only what belongs to the compiler
+_FROM_KIT = {"Include": ("machine.h", "mathf.h")}
 _SOURCE, _OBJECT = "work.c", "work.obj"
 _FLAG = re.compile(r"-[A-Za-z][A-Za-z0-9_=,.+-]*")
 # Flags that name other files, or that change which file or language is compiled.
@@ -50,6 +54,7 @@ class Sh2Compiler:
     family: str
     files: tuple[Path, ...]  # the program to start first; a later file replaces one of its name
     stamp: str = ""
+    headers: tuple[tuple[str, Path], ...] = ()  # its own, by the name in `#include <...>`
 
 
 @dataclass(frozen=True)
@@ -92,11 +97,28 @@ def find_compiler(
     spec = CATALOGUE[compiler_id]
     if spec.family not in FAMILIES:
         raise KeyError(f"{compiler_id} is not a SuperH compiler")
-    resolved = (registry or sh2_registry()).resolve(compiler_id)
+    registry = registry or sh2_registry()
+    resolved = registry.resolve(compiler_id)
     if resolved.kind != "local" or resolved.toolchain is None:
         return None, resolved.reason or f"{compiler_id} is only available as {resolved.kind}"
     files = resolved.toolchain.binaries
-    return Sh2Compiler(compiler_id, spec.family, tuple(files), compiler_identity_stamp(files)), ""
+    bases = (Path(files[0]).parent, *registry.roots)
+    headers = _own_headers([Path(base) / folder for folder in spec.headers for base in bases])
+    stamp = compiler_identity_stamp(files)
+    return Sh2Compiler(compiler_id, spec.family, tuple(files), stamp, headers), ""
+
+
+def _own_headers(folders: Sequence[Path]) -> tuple[tuple[str, Path], ...]:
+    """The headers in those of `folders` that are there; of two with one name, the first."""
+    found: dict[str, Path] = {}
+    for folder in folders:
+        if folder.is_dir():
+            assert_clean_room_path(folder)
+            wanted = _FROM_KIT.get(folder.name)
+            for path in sorted(folder.rglob("*.h") if wanted is None else map(folder.joinpath, wanted)):
+                if path.is_file():
+                    found.setdefault(path.relative_to(folder).as_posix(), path)
+    return tuple(sorted(found.items()))
 
 
 def installed_compilers(
@@ -174,8 +196,9 @@ class Stage:
     def _command(self, flags: Sequence[str]) -> list[str]:
         program = str(self.folder / _TOOLS / self.compiler.files[0].name)
         if self.compiler.family == "shc":
-            return [program, _SOURCE, *flags, f"-object={_OBJECT}"]
-        return [program, "-c", _SOURCE, "-o", _OBJECT, f"-I{_HEADERS}", *flags]
+            return [program, _SOURCE, *flags, f"-include={_HEADERS},{_SYSTEM}", f"-object={_OBJECT}"]
+        own = ["-isystem", _SYSTEM]  # behind -I, so that a header of the game goes first
+        return [program, "-c", _SOURCE, "-o", _OBJECT, f"-I{_HEADERS}", *own, *flags]
 
     def environment(self) -> dict[str, str]:
         """Only what the compiler needs, so that nothing of this machine changes its code."""
@@ -221,6 +244,11 @@ def staged(compiler: Sh2Compiler, timeout_s: float = 60.0) -> Iterator[Stage]:
         tools.mkdir()
         for source in compiler.files:
             shutil.copyfile(source, tools / source.name)
+        (folder / _SYSTEM).mkdir()
+        for name, source in compiler.headers:
+            path = folder / _SYSTEM / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, path)
         yield Stage(compiler, folder, timeout_s)
 
 

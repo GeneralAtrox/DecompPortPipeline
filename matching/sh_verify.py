@@ -46,7 +46,10 @@ class ShFunction(NamedTuple):
 class ShTu:
     """Where the game has one source file. `places` maps the names of its sections, such as
     `.data`, to addresses; the code goes to `va_start`. `bss_size` is checked if it is given.
-    `fill` is what the linker put into the gaps of the code, if not what the object says."""
+    `fill` is what the linker put into the gaps of the code, if not what the object says.
+
+    Every section with bytes needs its size too, or a shorter one would pass: that of `.rodata` and
+    `.data` as `rodata_size` and `data_size`, that of a section with another name in `sizes`."""
 
     va_start: int
     va_end: int
@@ -54,6 +57,14 @@ class ShTu:
     places: Mapping[str, int] = field(default_factory=dict)
     bss_size: int | None = None
     fill: int | None = None
+    rodata_size: int | None = None
+    data_size: int | None = None
+    sizes: Mapping[str, int] = field(default_factory=dict)
+
+    def size_of(self, section: str) -> int | None:
+        known = {".rodata": self.rodata_size, ".data": self.data_size}
+        size = known.get(section)
+        return self.sizes.get(section) if size is None else size
 
     def __post_init__(self) -> None:
         starts = [function.va for function in self.functions]
@@ -131,7 +142,7 @@ def verify_sh_tu(
     code = [section for section in unit.sections if section.executable and section.size]
     if len(code) != 1:
         return failed(LAYOUT, f"the object has {len(code)} sections with code instead of one")
-    linked = link(_filled(unit, tu.fill), {**tu.places, code[0].name: tu.va_start}, symbols)
+    linked = link(filled(unit, tu.fill), {**tu.places, code[0].name: tu.va_start}, symbols)
     text = linked.sections[code[0].name]
     issues = [ShIssue(RELOC, error.address, error.text) for error in linked.errors]
     issues += _layout(linked, tu, symbols)
@@ -191,7 +202,7 @@ def _mapped(
     )
 
 
-def _filled(unit: ObjectUnit, fill: int | None) -> ObjectUnit:
+def filled(unit: ObjectUnit, fill: int | None) -> ObjectUnit:
     """`unit` with `fill` in the gaps that its file leaves to the linker."""
     if fill is None or not isinstance(unit, ShObjectUnit) or not unit.holes:
         return unit
@@ -220,6 +231,13 @@ def _layout(linked: LinkedObject, tu: ShTu, symbols: Mapping[str, int]) -> list[
         if first.end > second.va:
             text = f"{second.section.name} begins inside {first.section.name}"
             found.append(ShIssue(LAYOUT, second.va, text))
+    for place in placed:
+        section, wanted = place.section, tu.size_of(place.section.name)
+        if section.executable or section.bss or section.size == wanted:
+            continue
+        text = f"{section.name} has {section.size:#x} bytes, "
+        text += "but no size is given for it" if wanted is None else f"not {wanted:#x}"
+        found.append(ShIssue(LAYOUT, place.va, text))
     if tu.bss_size is not None:
         size = sum(section.size for section in linked.unit.sections if section.bss)
         if size != tu.bss_size:

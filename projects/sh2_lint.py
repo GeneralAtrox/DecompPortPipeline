@@ -8,13 +8,26 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from core.cleanroom import assert_clean_room_path
 from formats import ObjectUnit
 from matching.sh_verify import UNMAPPED, ShTu, unmapped_in
-from projects.sh2_c_text import CText, Token, read_c
+from projects.sh2_c_text import CText, Directive, Token, read_c
+from projects.sh2_compiler_names import COMPILER_HEADERS, COMPILER_TYPES, header_names, is_runtime
+from projects.sh2_declared import (
+    TYPE_WORDS,
+    Names,
+    file_level,
+    foreign_names,
+    opened,
+    tags,
+    typedefs,
+    without_attributes,
+)
+from projects.sh2_macros import MacroError, Macros, expansions, macros_of
 
 DUPLICATE_TYPE = "ERR_LINT_DUPLICATE_TYPE"
 LOCAL_EXTERN = "ERR_LINT_LOCAL_EXTERN"
@@ -23,17 +36,10 @@ INTRINSIC_HASH = "ERR_LINT_INTRINSIC_HASH_MISMATCH"
 UNKNOWN_INCLUDE = "ERR_LINT_UNKNOWN_INCLUDE"
 UNREADABLE = "ERR_LINT_UNREADABLE_SOURCE"
 INTRINSICS_HEADER = "sh2_gcc_intrinsics.h"
-# Headers that come with the compilers. They have built-in functions, and no code of a game.
-COMPILER_HEADERS = frozenset(
-    ("machine.h", "smachine.h", "umachine.h", "stddef.h", "stdarg.h", "limits.h", "float.h",
-     "string.h", "stdlib.h", "math.h", "mathf.h", "setjmp.h")
-)  # fmt: skip
-_ASM = re.compile(r"_*asm_*")
-_ASM_PRAGMAS = {"asm", "endasm", "inline_asm"}
+# `asm`, `__asm__` and SHC's `_builtin_asm`, and its pragmas `asm`, `endasm`, `inline_asm`, `inl_asm`
+_ASM = re.compile(r"_*(?:builtin_+)?asm_*")
+_ASM_PRAGMAS = re.compile(r"_*(?:end|inline_?|inl_?|builtin_)?asm_*", re.I)
 _RAW = re.compile(r"(?:[248]?byte|word|long|short|int|ascii|asciz|data|set|org|section|align)", re.I)
-_TYPE_WORDS = ("struct", "union", "enum")
-_NOT_A_TYPE = {"return", "else", "case", "goto", "sizeof", "do", "if", "while", "for", "switch"}
-_BASE_TYPES = {"void", "char", "short", "int", "long", "float", "double", "signed", "unsigned"}
 _ONE_INSTRUCTION = re.compile(
     r"(?:stc(?:\.l)?|ldc(?:\.l)?|tas\.b|trapa|sleep)(?:[ \t]+[A-Za-z0-9_%#@,+\- \t]+)?", re.I
 )
@@ -58,10 +64,14 @@ def lint_sources(
     pins, found = dict(pins or {}), []
     for name in sorted(set(pins) - {INTRINSICS_HEADER}):
         found.append(LintFinding(INTRINSIC_HASH, name, 1, f"only {INTRINSICS_HEADER} can be pinned"))
-    files = [(read_c(name, headers[name]), True) for name in sorted(headers)]
-    files += [(read_c(name, sources[name]), False) for name in sorted(sources)]
+    space = read_workspace(headers, sources)
+    found += space.problems
+    files = [(text, True) for text in space.headers.values()]
+    files += [(text, False) for text in space.sources.values()]
     seen: dict[tuple[str, str], str] = {}
-    macros = _extern_macros(text for text, _ in files)
+    externs = _extern_macros(text for text, _ in files)
+    shared_macros = macros_of(space.headers.values())
+    known = {name.text for text, _ in files for name in _plain_tags(text.tokens)}
     for text, is_header in files:
         path = text.path
         found += [LintFinding(UNREADABLE, path, line, what) for line, what in text.problems]
@@ -70,9 +80,12 @@ def lint_sources(
         else:
             found += _assembler(text)
         found += _includes(text, headers)
-        found += _types(text, seen)
-        if not is_header:
-            found += _local_externs(text, macros)
+        try:
+            macros = shared_macros if is_header else space.macros(path)
+            found += _types(text, macros, known, seen)
+            found += [] if is_header else _local_externs(text, space, externs)
+        except MacroError as error:
+            found.append(LintFinding(UNREADABLE, path, 1, str(error)))
     if INTRINSICS_HEADER in pins:
         found.append(LintFinding(INTRINSIC_HASH, INTRINSICS_HEADER, 1, "the pinned header is missing"))
     return tuple(sorted(set(found), key=lambda f: (f.path, f.line, f.code)))
@@ -105,8 +118,9 @@ def _assembler(text: CText) -> list[LintFinding]:
     found = []
     for directive in text.directives:
         words = [token.text for token in directive.tokens]
-        if directive.name == "pragma" and _ASM_PRAGMAS & {word.lower() for word in words[:1]}:
-            found.append(finding(directive.line, f"#pragma {words[0]}"))
+        if directive.name == "pragma":
+            named = [word for word in words if _ASM_PRAGMAS.fullmatch(word)]
+            found += [finding(directive.line, f"#pragma {word}") for word in named]
         if directive.name == "define" and "##" in words:
             found.append(finding(directive.line, "`##` can put `asm` together where no check sees it"))
         if directive.name == "assert" or directive.name == "ident":
@@ -135,7 +149,7 @@ def _pinned(text: CText, content: bytes, sha256: str) -> list[LintFinding]:
         for directive in text.directives
         if any(_ASM.fullmatch(t.text) for t in directive.tokens) or directive.name == "pragma"
     ]
-    for statement, body in _file_level(text.tokens):
+    for statement, body in file_level(text.tokens):
         words = [token.text for token in statement]
         if body is None:
             if any(_ASM.fullmatch(word) for word in words):
@@ -167,7 +181,15 @@ def _is_one_instruction(tokens: Sequence[Token]) -> bool:
     return bool(_ONE_INSTRUCTION.fullmatch("".join(parts).strip()))
 
 
-# Includes, types and declarations
+# Includes and types
+
+
+def _header_of(directive: Directive) -> tuple[str, bool]:
+    """The name in an `#include`, or "" for a macro, and whether it stands in `<>`."""
+    first = directive.tokens[0] if directive.tokens else None
+    if first and first.text == "<" and directive.tokens[-1].text == ">":
+        return "".join(token.text for token in directive.tokens[1:-1]), True
+    return (first.text[1:-1] if first and first.kind == "text" else ""), False
 
 
 def _includes(text: CText, headers: Mapping[str, bytes]) -> Iterator[LintFinding]:
@@ -175,30 +197,41 @@ def _includes(text: CText, headers: Mapping[str, bytes]) -> Iterator[LintFinding
     for directive in text.directives:
         if directive.name not in ("include", "include_next", "import"):
             continue
-        first = directive.tokens[0] if directive.tokens else None
-        name = first.text[1:-1] if first and first.kind == "text" else ""
-        is_system = bool(first and first.text == "<" and directive.tokens[-1].text == ">")
-        if is_system:
-            name = "".join(token.text for token in directive.tokens[1:-1])
+        name, is_system = _header_of(directive)
         if directive.name != "include" or not (name in headers or is_system and name in COMPILER_HEADERS):
             what = f"#{directive.name} {name or 'of a macro'} is no header of this game"
             yield LintFinding(UNKNOWN_INCLUDE, text.path, directive.line, what)
 
 
-def _types(text: CText, seen: dict[tuple[str, str], str]) -> Iterator[LintFinding]:
-    tokens = _without_attributes(text.tokens)
-    defined = [("tag", token) for token in _tags(tokens)]
-    defined += [("typedef", token) for token in _typedefs(tokens)]
-    for space, token in sorted(defined, key=lambda item: item[1].line):
-        here = f"{text.path}:{token.line}"
-        first = seen.setdefault((space, token.text), here)
-        if first is not here:
-            what = f"{space} {token.text} is defined at {first} already"
-            yield LintFinding(DUPLICATE_TYPE, text.path, token.line, what)
+def _plain_tags(tokens: Sequence[Token]) -> Iterator[Token]:
+    for word, name, brace in zip(tokens, tokens[1:], tokens[2:]):
+        if word.text in TYPE_WORDS and name.kind == "name" and brace.text == "{":
+            yield name
+
+
+def _types(
+    text: CText, macros: Macros, known: set[str], seen: dict[tuple[str, str], str]
+) -> Iterator[LintFinding]:
+    """Types that are defined twice. `known` are the tags that are certainly no macros."""
+    given: dict[tuple[str, str], str] = {}
+    for count, expanded in enumerate(expansions(text.tokens, macros)):
+        tokens = without_attributes(expanded)
+        defined = [("tag", token) for token in tags(tokens, known)]
+        defined += [("typedef", token) for token in typedefs(tokens)]
+        mine: set[tuple[str, str]] = set()
+        for space, token in sorted(defined, key=lambda item: item[1].line):
+            key, here = (space, token.text), f"{text.path}:{token.line}"
+            first = seen.get(key) or (given.get(key) if key in mine else None)
+            if first:
+                what = f"{space} {token.text} is defined at {first} already"
+                yield LintFinding(DUPLICATE_TYPE, text.path, token.line, what)
+            mine.add(key)
+            given.setdefault(key, here)
+    seen.update(given)
     for directive in text.directives:
         words = [token.text for token in directive.tokens]
         opens = any(
-            word in _TYPE_WORDS and ("{" in words[at + 1 : at + 3] or at + 1 == len(words))
+            word in TYPE_WORDS and (at + 1 == len(words) or opened(directive.tokens, at) is not None)
             for at, word in enumerate(words)
         )
         if directive.name == "define" and ("typedef" in words[1:] or opens):
@@ -206,63 +239,48 @@ def _types(text: CText, seen: dict[tuple[str, str], str]) -> Iterator[LintFindin
             yield LintFinding(DUPLICATE_TYPE, text.path, directive.line, what)
 
 
-def _without_attributes(tokens: Sequence[Token]) -> list[Token]:
-    """`tokens` without `__attribute__((...))`, which may stand in front of any name."""
-    kept, depth, is_attribute = [], 0, False
-    for token in tokens:
-        if token.text in ("__attribute__", "__attribute"):
-            is_attribute, depth = True, 0
-        elif is_attribute:
-            depth += (token.text == "(") - (token.text == ")")
-            is_attribute = depth > 0
-        else:
-            kept.append(token)
-    return kept
+# Names of other files
 
 
-def _tags(tokens: Sequence[Token]) -> Iterator[Token]:
-    for word, name, brace in zip(tokens, tokens[1:], tokens[2:]):
-        if word.text in _TYPE_WORDS and name.kind == "name" and brace.text == "{":
-            yield name
+@dataclass(frozen=True)
+class Workspace:
+    """The files of a game and what their headers declare, read once for all of the checks."""
+
+    headers: Mapping[str, CText]
+    sources: Mapping[str, CText]
+    shared: Names
+    problems: tuple[LintFinding, ...] = ()
+
+    def included(self, name: str) -> set[str]:
+        """The headers that the source file `name` includes, also by way of others."""
+        found, waiting = set(), [self.sources[name]]
+        while waiting:
+            for directive in waiting.pop().directives:
+                header, _ = _header_of(directive) if directive.name == "include" else ("", False)
+                if header and header not in found:
+                    found.add(header)
+                    waiting += [self.headers[header]] if header in self.headers else []
+        return found
+
+    def macros(self, name: str) -> Macros:
+        """The macros that the source file `name` can use."""
+        files = [self.headers[header] for header in sorted(self.included(name)) if header in self.headers]
+        return macros_of([*files, self.sources[name]])
 
 
-def _typedefs(tokens: Sequence[Token]) -> Iterator[Token]:
-    for at, token in enumerate(tokens):
-        if token.text != "typedef":
-            continue
-        depth, declarator = 0, []
-        for part in tokens[at + 1 :]:
-            depth += part.text in ("(", "[", "{")
-            if depth == 0 and part.text in (",", ";"):
-                if name := _declared(declarator):
-                    yield name
-                declarator = []
-                if part.text == ";":
-                    break
-            else:
-                declarator.append(part)
-            depth -= part.text in (")", "]", "}")
-
-
-def _declared(tokens: Sequence[Token]) -> Token | None:
-    """The name that a declarator gives: `x` in `int x[2]`, `int (*x)(int)` and `T *const x`."""
-    plain, depth = [], 0
-    for token in tokens:
-        depth += token.text == "{"
-        if not depth:
-            plain.append(token)
-        depth -= token.text == "}"
-    name = None
-    for token, after in zip(plain, [*plain[1:], None]):
-        if token.kind == "name":
-            name = token
-        elif token.text == "[" or token.text == "(" and not (after and after.text in ("*", "(")):
-            return name
-        elif token.text == ")" and name is not None:
-            return name
-        elif token.text == "(":
-            name = None
-    return name
+def read_workspace(headers: Mapping[str, bytes], sources: Mapping[str, bytes]) -> Workspace:
+    texts = {name: read_c(name, headers[name]) for name in sorted(headers)}
+    shared, problems = Names(types=set(COMPILER_TYPES)), []
+    macros = macros_of(texts.values())
+    # Twice, because a declaration may use a type of a header that comes later in this order.
+    for text in (*texts.values(), *texts.values()):
+        try:
+            for tokens in expansions(text.tokens, macros):
+                shared.add(without_attributes(tokens))
+        except MacroError as error:
+            problems.append(LintFinding(UNREADABLE, text.path, 1, str(error)))
+    read = {name: read_c(name, sources[name]) for name in sorted(sources)}
+    return Workspace(texts, read, shared, tuple(problems))
 
 
 def _extern_macros(files: Iterable[CText]) -> set[str]:
@@ -279,68 +297,24 @@ def _extern_macros(files: Iterable[CText]) -> set[str]:
     return found
 
 
-def _local_externs(text: CText, macros: set[str]) -> Iterator[LintFinding]:
+def _local_externs(text: CText, space: Workspace, externs: set[str]) -> Iterator[LintFinding]:
     rows = [text.tokens, *(d.tokens for d in text.directives if d.name == "define")]
     for token in (token for row in rows for token in row):
-        if token.text in macros and token.kind == "name":
+        if token.text in externs and token.kind == "name":
             yield LintFinding(LOCAL_EXTERN, text.path, token.line, f"`{token.text}` in a source file")
-    parts = _file_level(_without_attributes(text.tokens))
-    own = {name.text for head, body in parts if body is not None if (name := _called(head))}
-    for statement, body in parts:
-        name = _called(statement)
-        is_prototype = name and body is None and statement[-1].text == ")"
-        if is_prototype and name.text not in own and statement[0].text != "typedef":
-            what = f"{name.text} is declared here, but defined in another file"
+    usable = header_names(space.included(text.path) - set(space.headers))
+    for tokens in expansions(text.tokens, space.macros(text.path)):
+        for name, what in foreign_names(tokens, space.shared, usable):
             yield LintFinding(LOCAL_EXTERN, text.path, name.line, what)
-        plain = [t for t in body or () if t.text != "*"]
-        for first, second, third in zip(plain, plain[1:], plain[2:]):
-            if first.kind != "name" or second.kind != "name" or third.text != "(":
-                continue
-            is_product = first.text not in _BASE_TYPES and _has_star(body or (), first)
-            if first.text not in _NOT_A_TYPE and second.text not in own and not is_product:
-                what = f"{second.text} is declared inside a function"
-                yield LintFinding(LOCAL_EXTERN, text.path, second.line, what)
 
 
-def _has_star(body: Sequence[Token], token: Token) -> bool:
-    """Whether a `*` follows `token`: `a * f(b)` multiplies, and `int *f(int)` declares."""
-    return any(this is token and after.text == "*" for this, after in zip(body, body[1:]))
-
-
-def _called(statement: Sequence[Token]) -> Token | None:
-    """The function that a statement at file level declares or defines: the name before the first
-    parenthesis, unless a value is given before that."""
-    for token, after, third in zip(statement, statement[1:], [*statement[2:], None]):
-        if token.text == "=":
-            return None
-        if token.kind == "name" and after.text == "(" and not (third and third.text == "*"):
-            return token
-    return None
-
-
-def _file_level(tokens: Sequence[Token]) -> list[tuple[list[Token], list[Token] | None]]:
-    """Each statement outside functions without its `;`, and each function with its body."""
-    found: list[tuple[list[Token], list[Token] | None]] = []
-    statement, head, body, depth = [], [], [], 0
-    for token in tokens:
-        if depth:
-            depth += (token.text == "{") - (token.text == "}")
-            body.append(token)
-            if depth == 0 and _called(head) and head[-1].text != "=":
-                found.append((head, body))
-                statement = []
-            elif depth == 0:
-                statement = [*head, *body]  # a type or an initial value; its `;` follows
-        elif token.text == "{":
-            head, body, depth = statement, [token], 1
-            if not statement:  # K&R: the types of the parameters stood between, each with a `;`
-                named = [at for at, (part, block) in enumerate(found) if block is None and _called(part)]
-                if named:
-                    head = found[named[-1]][0]
-                    del found[named[-1] :]
-        elif token.text == ";":
-            found += [(statement, None)] if statement else []
-            statement = []
-        else:
-            statement.append(token)
-    return [*found, (statement, None)] if statement else found
+def lint_externals(unit: ObjectUnit, space: Workspace, source: str) -> tuple[LintFinding, ...]:
+    """Names that the compiled file takes from other files, and that no shared header declares.
+    The object has them however the source brought them about."""
+    known = space.shared.functions | space.shared.variables
+    known |= header_names(space.included(source) - set(space.headers))
+    return tuple(
+        LintFinding(LOCAL_EXTERN, source, 0, f"the object needs {name}, which no shared header declares")
+        for name in sorted({s.name for s in unit.symbols if s.storage_class == "undefined" and s.name})
+        if name not in known and not is_runtime(name, unit.format_name)
+    )

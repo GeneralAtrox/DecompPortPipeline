@@ -133,6 +133,8 @@ def _verify(args: argparse.Namespace) -> int:
         print(f"{result.status} {result.source}{size}")
         if report and report.standins:
             print(f"  not compiled, taken from the game: {', '.join(report.standins)}")
+        for note in report.notes if report else ():
+            print(f"  note: {note}")
         errors = [result.error] if result.error else []
         errors += [str(issue) for issue in (report.issues if report else ())]
         errors += [str(finding) for finding in result.findings]
@@ -153,6 +155,7 @@ def _unit_json(result) -> dict:
         "lint": [finding._asdict() for finding in result.findings],
         "checked_bytes": report.checked_bytes if report else 0,
         "standins": list(report.standins) if report else [],
+        "notes": list(report.notes) if report else [],
         "issues": [issue._asdict() for issue in report.issues] if report else [],
         "functions": {name: report.function_verified(name) for name in names},
     }

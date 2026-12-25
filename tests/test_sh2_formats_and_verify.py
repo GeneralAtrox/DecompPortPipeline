@@ -156,8 +156,8 @@ def test_adapter_masks_and_padding():
 
 def test_every_plant_is_rejected_and_no_control():
     result = sh_plants.run_sh_plants()
-    assert (result.report.planted, result.report.rejected) == (13, 13), result.as_json()["survived"]
-    assert (result.report.controls, result.report.refused_controls) == (4, ())
+    assert (result.report.planted, result.report.rejected) == (21, 21), result.as_json()["survived"]
+    assert (result.report.controls, result.report.refused_controls) == (7, ())
     assert result.passed
 
 
@@ -328,7 +328,7 @@ def workspace(request, tmp_path):
         "units": [{
             "source": "src/a.c", "va_start": TEXT_VA, "va_end": linked.sections[".text"].end,
             "functions": [{"name": name, "va": own[name]} for name in ("first", "second")],
-            "data_va": places[DATA],
+            "data_va": places[DATA], "data_size": linked.sections[DATA].end - places[DATA],
         }],
     }  # fmt: skip
     (tmp_path / "manifest.json").write_text(json.dumps(row))
@@ -344,6 +344,7 @@ def test_manifest_with_a_real_compiler(workspace, capsys):
         ("b * 300", "b * 301", "ERR_SH_"), ("0x12345;", "0x12346;", "ERR_SH_POOL32_VALUE_MISMATCH"),
         ("return 23", "return 24", "ERR_SH_OPCODE_MISMATCH"), ("work(7)", "work(8)", "ERR_SH_"),
         ("0x12345678", "0x12345679", "ERR_SH_SECTION_LAYOUT_MISMATCH"),
+        ("kept[4] = {1, 2, 3, 0x12345678}", "kept[2] = {1, 2}", "ERR_SH_SECTION_LAYOUT_MISMATCH"),
         ("int first", "static int spare(int a) { return a / 3; }\nint (*use)(int) = spare;\nint first",
          "ERR_SH_TU_SIZE_MISMATCH"),
         ("int first", "extern int more;\nint first", LOCAL_EXTERN),
@@ -355,14 +356,16 @@ def test_manifest_with_a_real_compiler(workspace, capsys):
         assert code in capsys.readouterr().out, new
     source.write_text(SOURCE.split("int second")[0])
     row = json.loads(path.read_text())
-    row["units"][0]["compiled"] = ["first"]
+    row["units"][0].update(compiled=["first"], fill=9)  # `fill`: the linker aligns `second`
     path.write_text(json.dumps(row))
     assert dp.main([*run, "--json"]) == 4
     unit = json.loads(capsys.readouterr().out)["units"][0]
     assert unit["functions"] == {"first": True, "second": False} and unit["standins"] == ["second"]
-    path.write_text(json.dumps({**row, "extra": 1}))
-    with pytest.raises(ManifestError):
-        load_manifest(path)
+    size = row["units"][0].pop("data_size")
+    for wrong in ({**row, "data_size": size}, row):  # an unknown key, and no size for the data
+        path.write_text(json.dumps(wrong))
+        with pytest.raises(ManifestError):
+            load_manifest(path)
     assert dp.main(run) == 2
 
 
@@ -387,7 +390,7 @@ def test_matrix_finds_the_flags_and_lists_the_open_ones(name, family):
 
 def test_command_line(capsys):
     assert dp.main(["sh2-verify", "--plant"]) == 0
-    assert "13/13 faults rejected, 0/4 controls refused" in capsys.readouterr().out
+    assert "21/21 faults rejected, 0/7 controls refused" in capsys.readouterr().out
     assert dp.main(["sh2-probe", "--image", "missing.bin", "--base", "06000000"]) == 2
     with pytest.raises(SystemExit):
         dp.main(["sh2-verify"])

@@ -8,14 +8,14 @@ from __future__ import annotations
 
 import struct
 from dataclasses import replace
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from arch.sh import KINDS
 from core.schema import RelocSite
 from formats.base import READ_ONLY_NAMES, FormatError, SectionView, StorageClass, SymbolDef, take
 from formats.elf_sh import MARK_KINDS, SH_ARCHES, in_place, marks_of
 from formats.object_unit import with_sizes, with_unique_names
-from formats.sh_unit import ShObjectUnit, c_names, holds_data, signed
+from formats.sh_unit import ShObjectUnit, c_names, damage_is_format_error, holds_data, signed
 
 _MAGICS = {b"\x05\x00": ">", b"\x50\x05": "<"}
 _HEADER, _SECTION_SIZE, _SYMBOL_SIZE = 20, 40, 18
@@ -77,14 +77,32 @@ class _Reader:
         self.headers = [
             _Header(*layout.unpack_from(data, at + _SECTION_SIZE * i)) for i in range(count)
         ]
+        self.tables_at = at + _SECTION_SIZE * count
         self.strings_at = self.symbols_at + _SYMBOL_SIZE * self.symbol_count
+        if self.symbol_count and self.symbols_at < self.tables_at:
+            raise FormatError(f"SH-COFF symbols at {self.symbols_at:#x} are inside the headers")
+        self.strings_end = self.strings_at
+        if self.symbols_at and len(data) > self.strings_at:
+            size = int.from_bytes(take(data, self.strings_at, 4, "string table"), self.order)
+            take(data, self.strings_at, size, "string table")
+            self.strings_end += size
+
+    @property
+    def order(self) -> Literal["big", "little"]:
+        return "big" if self.endian == ">" else "little"
+
+    def content(self, offset: int, size: int, what: str) -> bytes:
+        """`size` bytes that a section header places, which cannot be the headers themselves."""
+        if size and offset < self.tables_at:
+            raise FormatError(f"{what} at {offset:#x} is inside the headers")
+        return take(self.data, offset, size, what)
 
     def name(self, raw: bytes) -> str:
         zero, offset = struct.unpack(f"{self.endian}II", raw)
         if zero == 0 and offset:
             start = self.strings_at + offset
-            end = self.data.find(b"\0", start)
-            if end < 0:
+            end = self.data.find(b"\0", start, self.strings_end)
+            if offset < 4 or end < 0:
                 raise FormatError(f"SH-COFF name at {start:#x} has no end")
             raw = self.data[start:end]
         return raw.rstrip(b"\0").decode("latin-1")
@@ -95,7 +113,7 @@ class _Reader:
             name, bss = self.name(header.name), bool(header.flags & _BSS)
             if not header.flags & (_TEXT | _DATA | _BSS) or name.startswith(_NOT_LOADED):
                 continue
-            data = b"" if bss else take(self.data, header.data_at, header.size, f"section {name}")
+            data = b"" if bss else self.content(header.data_at, header.size, f"section {name}")
             is_code = bool(header.flags & _TEXT) and name not in READ_ONLY_NAMES
             views[index] = SectionView(
                 index, name, 0, header.size, 0 if bss else header.data_at, data,
@@ -143,7 +161,11 @@ class _Reader:
         starts = [len(self.data), self.symbols_at or len(self.data)]
         for other in self.headers:
             starts += [at for at in (other.data_at, other.relocs_at, other.lines_at) if at]
-        room = min(at for at in starts if at > header.relocs_at) - header.relocs_at
+        behind = [at for at in starts if at > header.relocs_at]
+        if header.relocs_at < self.tables_at or not behind:
+            name = self.name(header.name)
+            raise FormatError(f"relocations of {name} at {header.relocs_at:#x} are not in the file")
+        room = min(behind) - header.relocs_at
         for size, layout in ((16, "IIiH2s"), (12, "IIHH"), (10, "IIH")):
             if size * header.reloc_count > room:
                 continue
@@ -162,6 +184,7 @@ class _Reader:
         )
 
 
+@damage_is_format_error("SH-COFF")
 def parse_sh_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -> ShObjectUnit:
     if not is_sh_coff(data):
         raise FormatError("not a SuperH COFF object")

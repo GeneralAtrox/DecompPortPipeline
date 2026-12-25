@@ -13,7 +13,7 @@ from typing import Iterator, NamedTuple
 from core.schema import RelocSite
 from formats.base import FormatError, SectionView, SymbolDef
 from formats.object_unit import with_sizes, with_unique_names
-from formats.sh_unit import Mark, ShObjectUnit, c_names, holds_data, signed
+from formats.sh_unit import Mark, ShObjectUnit, c_names, damage_is_format_error, holds_data, signed
 
 _LAST, _HEADER, _UNIT, _MODULE = 0x80, 0x00, 0x04, 0x06
 _SECTION, _EXTERNS, _EXPORTS, _SELECT, _DATA, _RELOC, _END = 0x08, 0x0C, 0x14, 0x1A, 0x1C, 0x20, 0x7F
@@ -26,7 +26,7 @@ _KNOWN = {
     "P": (".text", True, False), "C": (".rodata", True, False),
     "D": (".data", False, False), "B": (".bss", False, True),
 }  # fmt: skip
-_MAX_SECTION = 1 << 24
+_MAX_SECTION, _MAX_CODE = 1 << 24, 1 << 21  # more than any file for these machines has
 
 _OP_SEC_REF, _OP_EXT_REF, _OP_CONST, _OP_SIZEOF, _OP_STARTOF = 0x00, 0x02, 0x03, 0x04, 0x05
 _OP_ADD, _OP_SUB, _OP_MUL, _OP_NEG, _OP_SHIFT, _OP_CHECK = 0x20, 0x21, 0x22, 0x24, 0x25, 0x28
@@ -147,7 +147,10 @@ def evaluate(expression: bytes, sizes: list[int]) -> Value:
         elif op == _OP_CONST:
             stack.append(Value(reader.number(reader.number(1)), {}))
         elif op == _OP_SIZEOF:
-            stack.append(Value(sizes[reader.number(2)], {}))
+            index = reader.number(2)
+            if index >= len(sizes):
+                raise FormatError(f"SYSROF expression takes the size of the missing section {index}")
+            stack.append(Value(sizes[index], {}))
         elif op in (_OP_ADD, _OP_SUB):
             right, left = pop(), pop()
             stack.append(_combine(left, right, 1 if op == _OP_ADD else -1))
@@ -180,6 +183,8 @@ class _Object:
         for kind, body in _runs(data):
             reader = _Reader(body)
             if kind == _UNIT:
+                if not body:
+                    raise FormatError("SYSROF unit header is empty")
                 self.little = bool(body[0] & _LITTLE)
                 if not body.endswith(b"\x02SH"):
                     raise FormatError("SYSROF object is not for a SuperH processor")
@@ -218,7 +223,8 @@ class _Object:
         size, alignment, attributes = reader.number(4), reader.number(4), reader.number(1)
         reader.take(2)
         name = reader.text()
-        if size > _MAX_SECTION or not alignment or alignment & alignment - 1:
+        limit = _MAX_SECTION if attributes & _IS_DATA else _MAX_CODE
+        if size > limit or not alignment or alignment & alignment - 1:
             raise FormatError(f"SYSROF section {name} has the size {size} and alignment {alignment}")
         if any(section.name == name for section in self.sections):
             raise FormatError(f"SYSROF section {name} is there twice")
@@ -307,6 +313,7 @@ def _resolve(
     return RelocSite(offset, f"SYSROF_DIR{width}", "", known[number], signed(constant, 32))
 
 
+@damage_is_format_error("SYSROF")
 def parse_sysrof_object(data: bytes, binary_id: str = "", build_id: str = "") -> ShObjectUnit:
     unit = _Object(data)
     arch = "sh4_le" if unit.little else "sh2_be"

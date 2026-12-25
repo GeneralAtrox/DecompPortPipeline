@@ -2,10 +2,13 @@
 names as C spells them."""
 from __future__ import annotations
 
+import functools
+import struct
 from dataclasses import dataclass, field
-from typing import Iterable, Literal, Mapping, NamedTuple
+from typing import Callable, Iterable, Literal, Mapping, NamedTuple, TypeVar
 
 from arch.sh import KINDS
+from formats.base import FormatError
 from formats.object_unit import ObjectUnit
 
 MarkKind = Literal["code", "data", "switch8", "switch16", "switch32"]
@@ -35,6 +38,28 @@ class ShObjectUnit(ObjectUnit):
 
     marks: Mapping[int, tuple[Mark, ...]] = field(default_factory=dict)
     holes: Mapping[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+
+
+T = TypeVar("T")
+_DAMAGE = (struct.error, IndexError, KeyError, ValueError, OverflowError, MemoryError)
+
+
+def damage_is_format_error(what: str) -> Callable[[Callable[..., T]], Callable[..., T]]:
+    """Whatever else a damaged file makes a reader raise, callers see FormatError."""
+
+    def decorate(parse: Callable[..., T]) -> Callable[..., T]:
+        @functools.wraps(parse)
+        def wrapper(*args, **kwargs) -> T:
+            try:
+                return parse(*args, **kwargs)
+            except FormatError:
+                raise
+            except _DAMAGE as error:
+                raise FormatError(f"damaged {what} file: {error!r}") from error
+
+        return wrapper
+
+    return decorate
 
 
 def signed(value: int, bits: int) -> int:

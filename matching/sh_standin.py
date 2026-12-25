@@ -2,27 +2,36 @@
 
 A function's constants may stand behind a later function of the file and be shared with it. So the
 functions that are missing get stand-ins: the game's own bytes, with symbols where a constant is a
-known address. The compiled functions are laid over them, and each of their loads is led to the
-constant that the game's load reads. The constant itself comes from the compiled object, so a wrong
-one is still found. Stand-ins prove nothing, and the report names them.
+known address. The compiled functions are laid over them. A load of a constant behind its function is
+led to the constant that the game's load reads, since the missing functions decide where that is.
+The constant itself comes from the compiled object, so a wrong one is still found. All else in a
+compiled function's place comes from the object and stays where it is: code, the constants between
+it, and padding. Where the object has nothing, that is an error and not filled in from the game.
+Stand-ins prove nothing, and the report names them.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from typing import Collection, Mapping
 
-from arch.sh_code import pool_load
+from arch.sh import KINDS
+from arch.sh_code import PoolLoad, pool_load
 from core.schema import RelocSite
 from formats import BinaryImage, ObjectUnit, SectionView, SymbolDef
 from formats.sh_unit import ShObjectUnit
 from matching.sh_link import LinkedObject, LinkedSection, link
 from matching.sh_pool import CodeMap, build_sh_code_map
 from matching.sh_verify import (
+    LAYOUT,
+    OPCODE,
+    PADDING,
+    SIZE,
     UNMAPPED,
     ShFunction,
     ShIssue,
     ShReport,
     ShTu,
+    filled,
     unmapped_code,
     verify_sh_tu,
 )
@@ -53,15 +62,52 @@ class _Canvas:
             self.sites[offset] = replace(site, offset=offset)
 
 
+@dataclass
+class _Game:
+    """What the game has in the file's place, read with all of the file's functions as entries."""
+
+    data: bytes
+    code_map: CodeMap
+    borrowed: set[int]  # bytes of constants and tables that the stand-ins read
+
+    @classmethod
+    def read(cls, image: BinaryImage, tu: ShTu, endian: str, compiled: Collection[str]) -> _Game:
+        data = image.read_va(tu.va_start, tu.va_end - tu.va_start)
+        code_map = build_sh_code_map(data, tu.va_start, endian, [f.va for f in tu.functions])
+        # A stand-in may jump into a compiled function; what is read there is not its own.
+        own = [(f.va, end) for f, end in _with_ends(tu) if f.name in compiled]
+        borrowed: set[int] = set()
+        for reach in code_map.reaches.values():
+            spans = [(ref.insn, ref.address, ref.address + ref.width) for ref in reach.refs]
+            spans += [(table.jump, table.address, table.end) for table in reach.tables]
+            for reader, first, stop in spans:
+                if not any(start <= reader < end for start, end in own):
+                    borrowed.update(range(first, stop))
+        return cls(data, code_map, borrowed)
+
+
+def _with_ends(tu: ShTu) -> list[tuple[ShFunction, int]]:
+    return list(zip(tu.functions, [*(f.va for f in tu.functions[1:]), tu.va_end]))
+
+
+def _padding(code_map: CodeMap, first: int, end: int) -> int:
+    """How many bytes of padding there are from `first` on."""
+    at = first
+    while at < min(end, code_map.end) and code_map.kind_at(at) == "PAD":
+        at += 2
+    return at - first
+
+
 def compose(
     unit: ObjectUnit,
     image: BinaryImage,
     tu: ShTu,
     symbols: Mapping[str, int],
     compiled: Collection[str],
-) -> tuple[ObjectUnit, list[ShIssue]]:
-    """An object of the whole file in which only the functions `compiled` come from `unit`, and
-    what else `unit` has that the file does not list."""
+) -> tuple[ObjectUnit, list[ShIssue], list[str]]:
+    """An object of the whole file in which only the functions `compiled` come from `unit`; what is
+    wrong with their length, or not listed in the file; and what was not compared."""
+    unit = filled(unit, tu.fill)
     code = [section for section in unit.sections if section.executable and section.size]
     if len(code) != 1:
         raise StandinError(f"the object has {len(code)} sections with code instead of one")
@@ -77,53 +123,150 @@ def compose(
     code_map = build_sh_code_map(text.data, 0, linked.endian, entries, data=data)
     small = ShTu(0, text.section.size, tuple(ShFunction(entries[at].name, at) for at in sorted(entries)))
     extra = unmapped_code(linked, code_map, small)
-    canvas = _Canvas(tu, bytearray(image.read_va(tu.va_start, tu.va_end - tu.va_start)))
-    ends = [*(function.va for function in tu.functions[1:]), tu.va_end]
-    for function, end in zip(tu.functions, ends):
-        if function.name in compiled:
-            _lay(canvas, linked, text, code_map, function, end, entries)
+    issues, notes = [ShIssue(UNMAPPED, tu.va_start, issue.text) for issue in extra], []
+    game = _Game.read(image, tu, linked.endian, compiled)
+    canvas = _Canvas(tu, bytearray(game.data))
+    laid = [
+        _Laying(canvas, game, linked, text, code_map, function, end, entries)
+        for function, end in _with_ends(tu)
+        if function.name in compiled
+    ]
+    for one in laid:
+        one.lay()
+    for one in laid:  # after all of them: a constant may stand behind another compiled function
+        wrong, unknown = one.check_length()
+        issues += wrong
+        notes += unknown
     starts = [function.va for function in tu.functions if function.name not in compiled]
     _name_addresses(canvas, linked.endian, starts, symbols)
-    return _as_unit(unit, code[0], canvas, ends), extra
+    return _as_unit(unit, code[0], canvas, [end for _, end in _with_ends(tu)]), issues, notes
 
 
-def _lay(
-    canvas: _Canvas, linked: LinkedObject, text: LinkedSection, code_map: CodeMap,
-    function: ShFunction, end: int, entries: Mapping[int, ShFunction],
-) -> None:  # fmt: skip
-    offset = next(at for at, other in entries.items() if other == function)
-    reach, shift = code_map.reaches[offset], function.va - offset
-    order = linked.unit.endianness
-    raw = text.section.data
-    sites = {site.offset: site for site in linked.unit.relocs_by_section.get(text.section.index, ())}
+class _Laying:
+    """One compiled function on its way into the file. Everything up to its last instruction keeps
+    its distance from the function's start, and so do the constants between the instructions. Only
+    constants behind them may be elsewhere in the game, where missing functions use them too."""
 
-    def moved(at: int, size: int, to: int) -> None:
-        site = sites.get(at)
-        if site and site.target_name == text.section.name:
-            site = _inside(site, shift, reach.code, entries, canvas.tu)
-        canvas.put(to, raw[at : at + size], site)
+    def __init__(
+        self, canvas: _Canvas, game: _Game, linked: LinkedObject, text: LinkedSection,
+        code_map: CodeMap, function: ShFunction, end: int, entries: Mapping[int, ShFunction],
+    ) -> None:  # fmt: skip
+        self.canvas, self.game, self.code_map, self.function = canvas, game, code_map, function
+        self.end, self.entries, self.text = end, entries, text
+        self.offset = next(at for at, other in entries.items() if other == function)
+        self.reach, self.shift = code_map.reaches[self.offset], function.va - self.offset
+        self.order = linked.unit.endianness
+        sites = linked.unit.relocs_by_section.get(text.section.index, ())
+        self.sites = {site.offset: site for site in sites}
+        self.stop = max(self.reach.code) + 2
+        behind = [at for at in code_map.reaches if at >= self.stop]
+        self.limit = min(behind, default=text.section.size)
+        self.beside = {at for at, other in entries.items() if other.va - at == self.shift}
+        self.code = {at for entry in self.beside for at in code_map.reaches[entry].code}
+        # Loads of constants behind the code: the instruction, what it reads and what the game's does
+        self.far: dict[int, tuple[PoolLoad, PoolLoad]] = {}
+        for at in sorted(self.reach.code):
+            if not function.va <= at + self.shift < end:
+                raise StandinError(f"{function.name} is longer than its place in the game")
+            ours, theirs = code_map.word_at(at), game.code_map.word_at(at + self.shift)
+            load, target = pool_load(ours, at), pool_load(theirs, at + self.shift)
+            if load is None or load.width == 0 or load.address < self.stop:
+                continue
+            if target and theirs >> 8 == ours >> 8 and target.address >= self.stop + self.shift:
+                self.far[at] = load, target  # otherwise it differs, which the verifier reports
+        self.is_alone = self._is_alone()
 
-    for at in sorted(reach.code):
-        if not function.va <= at + shift < end:
-            raise StandinError(f"{function.name} is longer than its place in the game")
-        ours = code_map.word_at(at)
-        load = pool_load(ours, at)
-        if load is None or load.width == 0:
-            moved(at, 2, at + shift)
-            continue
-        place = at + shift - canvas.tu.va_start
-        theirs = int.from_bytes(canvas.content[place : place + 2], order)
-        target = pool_load(theirs, at + shift)
-        same = target is not None and theirs >> 8 == ours >> 8
-        canvas.put(at + shift, (theirs if same else ours).to_bytes(2, order))
-        if same:  # otherwise the instruction differs, which the verifier reports
-            moved(load.address, load.width, target.address)
-    for table in reach.tables:
-        for at in range(table.address, table.end, table.width):
-            moved(at, table.width, at + shift)
-    used = [at for at in range(offset, max(reach.code), 2) if code_map.kind_at(at) == "PAD"]
-    for at in used:
-        moved(at, 2, at + shift)
+    def _is_alone(self) -> bool:
+        """Whether no missing function can have changed what follows the code. Then the constants
+        must be in the same places as in the game too."""
+        users = {
+            entry for entry, reach in self.code_map.reaches.items()
+            if any(self.stop <= ref.address < self.limit for ref in reach.refs)
+        }  # fmt: skip
+        return (
+            self.shift % 4 == 0
+            and self.game.borrowed.isdisjoint(range(self.stop + self.shift, self.end))
+            and all(ours.address < self.limit for ours, _ in self.far.values())
+            and all(theirs.address < self.end for _, theirs in self.far.values())
+            and users <= {self.offset, *self.beside}
+        )
+
+    def _move(self, at: int, size: int, to: int) -> None:
+        site = self.sites.get(at)
+        if site and site.target_name == self.text.section.name:
+            site = _inside(site, self.shift, self.code, self.entries, self.canvas.tu)
+        self.canvas.put(to, self.text.section.data[at : at + size], site)
+
+    def _copy(self, first: int, stop: int) -> None:
+        """Bytes of the object, at the same distance from the function's start."""
+        at = first
+        while at < stop:
+            size = KINDS[self.sites[at].kind][1] if at in self.sites else 1
+            if at in self.far and not self.is_alone:
+                size, word = 2, self.game.code_map.word_at(at + self.shift)
+                self.canvas.put(at + self.shift, word.to_bytes(2, self.order))
+            else:
+                self._move(at, size, at + self.shift)
+            at += size
+
+    def lay(self) -> None:
+        self._copy(self.offset, self.stop)
+        if self.is_alone:
+            self._copy(self.stop, min(self.limit, self.end - self.shift))
+            return
+        for table in self.reach.tables:
+            if table.address >= self.stop:
+                self._copy(table.address, table.end)
+        for ours, theirs in self.far.values():
+            self._move(ours.address, ours.width, theirs.address)
+        self._copy(self.stop, self.stop + min(self._paddings()))
+
+    def _paddings(self) -> tuple[int, int]:
+        """The bytes of padding right behind the code, in the object and in the game."""
+        theirs = _padding(self.game.code_map, self.stop + self.shift, self.end)
+        return _padding(self.code_map, self.stop, self.limit), theirs
+
+    def check_length(self) -> tuple[list[ShIssue], list[str]]:
+        """Where the object has more or less than the game. What it lacks is never taken from the
+        game: at most `fill` says what the linker put behind the object's end."""
+        name, first, issues = self.function.name, self.stop + self.shift, []
+        ours, theirs = self._paddings()
+        # The assembler fills up to a multiple of four, so it depends on where the function starts.
+        is_turned = self.shift % 4 != 0 and ours + theirs == 2
+        # The halfword before the constants may hold a missing function's short constant in the game.
+        is_used = ours == 2 and first % 4 == 2 and {first, first + 1} <= self.game.borrowed
+        if ours > theirs and not is_turned and not is_used:
+            text = f"{name} has {ours:#x} bytes of padding, not {theirs:#x}"
+            issues.append(ShIssue(PADDING, first + theirs, text, (name,)))
+        if self.is_alone and self.limit + self.shift > self.end:
+            text = f"{name} has {self.limit + self.shift - self.end:#x} bytes too many behind its code"
+            issues.append(ShIssue(SIZE, self.end - 2, text, (name,)))
+        fill = None if self.canvas.tu.fill is None else self.canvas.tu.fill.to_bytes(2, self.order)
+        can_fill = is_turned or self.limit == self.text.section.size
+        lacking: dict[str, list[int]] = {}
+        unknown = []
+        for at in range(self.function.va, self.end):
+            if at in self.canvas.owner or at in self.game.borrowed:
+                continue
+            kind = self.game.code_map.kind_at(at)
+            is_needed = kind != "PAD" or at < first + theirs or self.is_alone
+            if kind == "PAD" and fill and (can_fill or not is_needed):
+                self.canvas.put(at, fill[at % 2 : at % 2 + 1])
+            elif is_needed:
+                code = {"PAD": PADDING, "CODE": OPCODE, "UNKNOWN": OPCODE}.get(kind, LAYOUT)
+                lacking.setdefault(code, []).append(at)
+            else:
+                unknown.append(at)
+        for code, places in lacking.items():
+            text = f"the object lacks {len(places):#x} bytes that the game has from here on"
+            if code == PADDING and can_fill:
+                text += "; `fill` can say what the linker put there"
+            issues.append(ShIssue(code, places[0], text, (name,)))
+        text = f"{len(unknown):#x} bytes of padding between the constants behind {name} were not compared"
+        notes = [f"{unknown[0]:#x}: {text}"] if unknown else []
+        if is_used:
+            notes.append(f"{first:#x}: a constant of another function is where {name} has padding")
+        return issues, notes
 
 
 def _inside(
@@ -193,8 +336,7 @@ def verify_with_standins(
     standins = tuple(f.name for f in tu.functions if f.name not in compiled)
     if not standins or unit.arch != image.arch:
         return verify_sh_tu(unit, image, tu, symbols)
-    whole, extra = compose(unit, image, tu, symbols, compiled)
+    whole, wrong, notes = compose(unit, image, tu, symbols, compiled)
     known = {**{function.name: function.va for function in tu.functions}, **symbols}
     report = verify_sh_tu(whole, image, tu, known, standins=standins)
-    moved = tuple(ShIssue(UNMAPPED, tu.va_start, issue.text) for issue in extra)
-    return replace(report, issues=(*report.issues, *moved))
+    return replace(report, issues=(*report.issues, *wrong), notes=(*report.notes, *notes))

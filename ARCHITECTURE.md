@@ -212,7 +212,7 @@ D:\DecompilePipeline\
 │   ├── msvc_modern.py            # MSVC 7.0/7.1 -> VS2026, Xbox XDK, Xenon XDK, Intel C++ 5.0.1
 │   ├── mwcc.py                   # Metrowerks CodeWarrior (GC/Wii/NDS/PS2/Mac PEF) + pragma/pool probes
 │   ├── gnu_llvm.py               # PsyQ, IDO, EE-GCC, SNC, ARMCC/RVCT, GCC 2.95-15, Clang/Orbis/NX
-│   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 on C text, all of their files in one short folder
+│   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 on C text, all of their files and own headers in one short folder
 │   ├── sh2_probe.py             # Stage A: who compiled each 64 KiB of an SH-2 image, from its prologues, pools, switches and padding
 │   ├── sh2_matrix.py            # Stage B: known functions compiled with every compiler and flag; `locked` only with five kinds exact
 │   ├── sh2_report.py            # `compiler_probe.json` and `COMPILER_PROBE.md`, written into the game's workspace
@@ -294,7 +294,9 @@ D:\DecompilePipeline\
 │   ├── sh_standin.py            # Checks some functions of a file, with the game's own bytes for the others; never proof of the file
 │   ├── sh_function.py           # How near one function is to the game's while names may stand for any address; only for the probe
 │   ├── sh_fixtures.py           # Four small SuperH objects made by hand in SYSROF, ELF and COFF, and what a game has for them
-│   ├── sh_plants.py             # 13 faults that `dp.py sh2-verify --plant` must refuse, and the four files that it must accept
+│   ├── sh_plants.py             # 21 faults that `dp.py sh2-verify --plant` must refuse, and the seven files that it must accept
+│   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data
+│   ├── sh_outcomes.py           # What a checker made of a SuperH plant, and whether that is the refusal that was wanted
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
 │   ├── rewrites_alias.py         # Pointer casts kept in a typed local, and references that stand for a parameter
@@ -436,8 +438,11 @@ D:\DecompilePipeline\
 │   ├── mwcc.py                  # SDK sources and dtk units through the real mwcceppc
 │   ├── holdout.py               # What both proving grounds share: the draw, stubs, scripts and the scan for project names
 │   ├── sh2_c_text.py           # C files of an SH-2 game as tokens, and whatever could make a compiler read them otherwise
-│   ├── sh2_lint.py             # Each type once, no `extern` or assembler in sources, one pinned header of single instructions, no unlisted function
-│   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses; compiles and checks each file
+│   ├── sh2_macros.py           # Expands the macros of those tokens, once for each way in which a macro is defined
+│   ├── sh2_declared.py         # Which types and names C89 declarations give, and which names a file uses that are not its own
+│   ├── sh2_compiler_names.py   # Headers, types and runtime helpers that SHC and GNU C bring along
+│   ├── sh2_lint.py             # Each type once, names of other files only in headers, no assembler but one pinned header, no unlisted function
+│   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses and sizes; compiles and checks each file
 │   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)
 │   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them
 │   ├── skies_relink.py          # Its retail DOL split by dtk and linked again by mwldeppc, in a temp folder
@@ -480,6 +485,7 @@ D:\DecompilePipeline\
     ├── test_sandbox_and_orch.py
     ├── test_schema.py
     ├── test_sh2_formats_and_verify.py
+    ├── test_sh2_review.py
     ├── test_short_temp.py
     ├── test_sizes_and_reqs.py
     ├── test_slicing_plants.py

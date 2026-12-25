@@ -1,19 +1,30 @@
 """Faults in compiled SuperH files and in their C, each of which must be refused with its own error.
 
 A fault counts as refused only if every variant of it gives the expected errors where they belong.
-Four correct files must be accepted, or a checker that refuses everything would pass.
+Correct files must be accepted, or a checker that refuses everything would pass.
 """
 from __future__ import annotations
 
-import hashlib
 from dataclasses import dataclass, replace
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Mapping
 
 from formats import FormatError
 from formats.elf import parse_elf_object
 from formats.sysrof import parse_sysrof_object
 from matching import sh_fixtures as fx
-from matching.sh_fixtures import BSS, DATA, TEXT_VA, Content, Fixture, Reloc, patched, words
+from matching.sh_fixtures import BSS, DATA, Content, Fixture, Reloc, patched, words
+from matching.sh_outcomes import (
+    ACTOR,
+    SOURCE,
+    STATE,
+    Outcome,
+    changed,
+    judged,
+    lint,
+    linted,
+    with_content,
+)
+from matching.sh_review_plants import REVIEW_CONTROLS, REVIEW_FAULTS
 from matching.sh_standin import verify_with_standins
 from matching.sh_verify import (
     ENDIAN,
@@ -36,22 +47,8 @@ from projects.sh2_lint import (
     INTRINSIC_HASH,
     INTRINSICS_HEADER,
     lint_object,
-    lint_sources,
 )
 from symbols.plant_report import PlantReport, judge_plants
-
-
-@dataclass(frozen=True)
-class Outcome:
-    """One variant of a fault. `missing` names what was expected and did not come."""
-
-    variant: str
-    codes: tuple[str, ...]
-    missing: tuple[str, ...] = ()
-
-    @property
-    def refused(self) -> bool:
-        return bool(self.codes) and not self.missing
 
 
 @dataclass(frozen=True)
@@ -83,39 +80,12 @@ class ShPlantResult:
         }
 
 
-def _judged(
-    variant: str, report: ShReport, *codes: str, at: int | None = None, users: Iterable[str] = ()
-) -> Outcome:
-    """`at` is the offset where the first of `codes` must be, `users` who must be named there."""
-    missing = [code for code in codes if code not in report.codes]
-    if at is not None:
-        there = [i for i in report.issues if i.code == codes[0] and i.va == TEXT_VA + at]
-        if not there:
-            missing.append(f"{codes[0]} at {TEXT_VA + at:#x}")
-        named = {name for issue in there for name in issue.functions}
-        missing += [f"{codes[0]} for {name}" for name in users if name not in named]
-        missing += [f"{name} is still verified" for name in users if report.function_verified(name)]
-    if report.verified:
-        missing.append("the file is still verified")
-    return Outcome(variant, tuple(sorted(report.codes)), tuple(missing))
-
-
-def _changed(fixture: Fixture, changes: Mapping[int, bytes]) -> ShReport:
-    """The verdict on the object with other bytes at some offsets of its code."""
-    content = replace(fixture.content, code=patched(fixture.content.code, changes))
-    return replace(fixture, content=content).verify()
-
-
-def _with(fixture: Fixture, **changes: object) -> ShReport:
-    return replace(fixture, content=replace(fixture.content, **changes)).verify()
-
-
 def _retargeted(fixture: Fixture, offset: int, name: str, addend: int) -> ShReport:
     relocs = tuple(
         Reloc(offset, name, addend) if reloc.offset == offset else reloc
         for reloc in fixture.content.relocs
     )
-    return _with(fixture, relocs=relocs)
+    return with_content(fixture, relocs=relocs)
 
 
 # Faults in the compiled file
@@ -124,23 +94,23 @@ def _retargeted(fixture: Fixture, offset: int, name: str, addend: int) -> ShRepo
 def _mutated_opcode() -> list[Outcome]:
     switch, leaf = fx.shc_switch(), fx.shc_leaf()
     return [
-        _judged("cmp/hi for cmp/hs", _changed(switch, {6: words("3412")}), OPCODE, at=6),
-        _judged("another register", _changed(leaf, {0x0E: words("2132")}), OPCODE, at=0x0E),
-        _judged("one more to add", _changed(fx.gnu_loop(), {0x12: words("70FE")}), OPCODE, at=0x12),
+        judged("cmp/hi for cmp/hs", changed(switch, {6: words("3412")}), OPCODE, at=6),
+        judged("another register", changed(leaf, {0x0E: words("2132")}), OPCODE, at=0x0E),
+        judged("one more to add", changed(fx.gnu_loop(), {0x12: words("70FE")}), OPCODE, at=0x12),
     ]
 
 
 def _wrong_const32() -> list[Outcome]:
-    return [_judged("plus one", _changed(fx.shc_leaf(), {0x18: words("00012346")}), POOL32, at=0x18)]
+    return [judged("plus one", changed(fx.shc_leaf(), {0x18: words("00012346")}), POOL32, at=0x18)]
 
 
 def _wrong_const16() -> list[Outcome]:
     leaf = fx.shc_leaf()
     # A reader that rounds a `mov.w` down to four bytes takes the constant at 0x10 for that at 0x12.
-    rounded = _changed(leaf, {0x12: leaf.content.code[0x10:0x12]})
+    rounded = changed(leaf, {0x12: leaf.content.code[0x10:0x12]})
     return [
-        _judged("plus one", _changed(leaf, {0x12: words("012D")}), POOL16, at=0x12),
-        _judged("rounded to four bytes", rounded, POOL16, at=0x12),
+        judged("plus one", changed(leaf, {0x12: words("012D")}), POOL16, at=0x12),
+        judged("rounded to four bytes", rounded, POOL16, at=0x12),
     ]
 
 
@@ -148,22 +118,22 @@ def _swapped_slot() -> list[Outcome]:
     leaf, loop = fx.shc_leaf(), fx.gnu_loop()
     codes = (OPCODE, ILLEGAL_SLOT)
     return [
-        _judged("rts and its slot", _changed(leaf, {0x0C: words("2122 000B")}), OPCODE, at=0x0C),
-        _judged("bf/s and its slot", _changed(loop, {0x16: words("2102 8FF6")}), *codes, at=0x16),
-        _judged("mov.l @(d,pc) in a slot", _changed(leaf, {0x0E: words("D102")}), *codes, at=0x0E),
+        judged("rts and its slot", changed(leaf, {0x0C: words("2122 000B")}), OPCODE, at=0x0C),
+        judged("bf/s and its slot", changed(loop, {0x16: words("2102 8FF6")}), *codes, at=0x16),
+        judged("mov.l @(d,pc) in a slot", changed(leaf, {0x0E: words("D102")}), *codes, at=0x0E),
     ]
 
 
 def _wrong_target() -> list[Outcome]:
     leaf, loop, pair = fx.shc_leaf(), fx.gnu_loop(), fx.coff_pair()
     return [
-        _judged("SYSROF symbol", _retargeted(leaf, 0x14, "gb", 0), RELOC, at=0x14),
-        _judged("SYSROF addend", _retargeted(leaf, 0x14, "ga", 4), RELOC, at=0x14),
-        _judged("ELF symbol", _retargeted(loop, 0x24, "other", 0), RELOC, at=0x24),
-        _judged("ELF addend", _retargeted(loop, 0x24, "work", 4), RELOC, at=0x24),
-        _judged("COFF symbol", _retargeted(pair, 0x1C, "h", 0), RELOC, at=0x1C),
-        _judged("COFF addend", _retargeted(pair, 0x1C, "g_first", 4), RELOC, at=0x1C),
-        _judged("unknown symbol", _retargeted(leaf, 0x14, "nowhere", 0), RELOC, at=0x14),
+        judged("SYSROF symbol", _retargeted(leaf, 0x14, "gb", 0), RELOC, at=0x14),
+        judged("SYSROF addend", _retargeted(leaf, 0x14, "ga", 4), RELOC, at=0x14),
+        judged("ELF symbol", _retargeted(loop, 0x24, "other", 0), RELOC, at=0x24),
+        judged("ELF addend", _retargeted(loop, 0x24, "work", 4), RELOC, at=0x24),
+        judged("COFF symbol", _retargeted(pair, 0x1C, "h", 0), RELOC, at=0x1C),
+        judged("COFF addend", _retargeted(pair, 0x1C, "g_first", 4), RELOC, at=0x1C),
+        judged("unknown symbol", _retargeted(leaf, 0x14, "nowhere", 0), RELOC, at=0x14),
     ]
 
 
@@ -177,7 +147,7 @@ def _shifted_base() -> list[Outcome]:
             places = {**fixture.tu.places, section: fixture.tu.places[section] + 4}
             report = fixture.verify(tu=replace(fixture.tu, places=places))
             codes = (RELOC, LAYOUT) if section == DATA else (RELOC,)
-            found.append(_judged(f"{name} {section}", report, *codes, at=slot))
+            found.append(judged(f"{name} {section}", report, *codes, at=slot))
     return found
 
 
@@ -185,13 +155,13 @@ def _wrong_entry() -> list[Outcome]:
     switch = fx.shc_switch()
     cases = list(switch.content.cases)
     cases[2] = cases[2]._replace(target=cases[2].target + 2)
-    found = [_judged("in the relocation", _with(switch, cases=tuple(cases)), JUMPTABLE, at=0x1C)]
+    found = [judged("in the relocation", with_content(switch, cases=tuple(cases)), JUMPTABLE, at=0x1C)]
     plain = replace(switch.content, code=switch.retail, cases=())  # as SHC 5 writes it
     solid = replace(switch, content=plain)
     if not solid.verify().verified:
         found.append(Outcome("the table as constants", (), ("the unchanged file is refused",)))
-    report = _changed(solid, {0x22: words("0022")})
-    return [*found, _judged("in the bytes", report, JUMPTABLE, at=0x22)]
+    report = changed(solid, {0x22: words("0022")})
+    return [*found, judged("in the bytes", report, JUMPTABLE, at=0x22)]
 
 
 def _wrong_endian() -> list[Outcome]:
@@ -201,21 +171,21 @@ def _wrong_endian() -> list[Outcome]:
     plain = replace(switch, content=Content(switch.retail, {"choose": 0}))
     leaf_code = swap_halfwords(leaf.content.code)
     return [
-        _judged("little-endian ELF", loop.verify(little), ENDIAN),
-        _judged("swapped halfwords", _with(plain, code=swap_halfwords(switch.retail)), ENDIAN, at=0),
-        _judged("swapped, with relocations", _with(leaf, code=leaf_code), ENDIAN, at=0),
+        judged("little-endian ELF", loop.verify(little), ENDIAN),
+        judged("swapped halfwords", with_content(plain, code=swap_halfwords(switch.retail)), ENDIAN, at=0),
+        judged("swapped, with relocations", with_content(leaf, code=leaf_code), ENDIAN, at=0),
     ]
 
 
 def _shared_pool() -> list[Outcome]:
     pair = fx.coff_pair()
-    both = _changed(pair, {fx.SHARED_AT: words("13572469")})
+    both = changed(pair, {fx.SHARED_AT: words("13572469")})
     first = verify_with_standins(
         fx.coff_first_alone(0x13572469), pair.image, pair.tu, pair.symbols, ["fn_1"]
     )
     return [
-        _judged("in the whole file", both, POOL32, at=fx.SHARED_AT, users=("fn_1", "fn_2")),
-        _judged("with fn_1 alone", first, POOL32, at=fx.SHARED_AT, users=("fn_1",)),
+        judged("in the whole file", both, POOL32, at=fx.SHARED_AT, users=("fn_1", "fn_2")),
+        judged("with fn_1 alone", first, POOL32, at=fx.SHARED_AT, users=("fn_1",)),
     ]
 
 
@@ -232,9 +202,9 @@ def _extra_function() -> list[Outcome]:
         marks = (*content.marks, *([(size, "CODE")] if content.marks else []))
         changed = replace(content, code=content.code + extra, functions=functions, marks=marks)
         unit = replace(fixture, content=changed).unit
-        found.append(_judged(variant, fixture.verify(unit), UNMAPPED, SIZE, at=size))
+        found.append(judged(variant, fixture.verify(unit), UNMAPPED, SIZE, at=size))
         codes = {finding.code for finding in lint_object(unit, fixture.tu)}
-        found.append(_linted(f"{variant}, by the linter", codes, UNMAPPED))
+        found.append(linted(f"{variant}, by the linter", codes, UNMAPPED))
     return found
 
 
@@ -246,45 +216,32 @@ def _wrong_padding() -> list[Outcome]:
         content=replace(pair.content, holes=((at, at + 2),), marks=()),
     )  # fmt: skip
     return [
-        _judged("nop for zero", _changed(pair, {at: words("0009")}), PADDING, at=at),
-        _judged("zero for nop", nop.verify(), PADDING, at=at),
-        _judged("a gap that SHC's linker fills", hole.verify(), PADDING, at=at),
+        judged("nop for zero", changed(pair, {at: words("0009")}), PADDING, at=at),
+        judged("zero for nop", nop.verify(), PADDING, at=at),
+        judged("a gap that SHC's linker fills", hole.verify(), PADDING, at=at),
     ]
 
 
 # Faults in the C
 
-_ACTOR = b"typedef struct Actor { int x; int y; } Actor;\n"
-_STATE = b"enum State { OFF, ON };\n"
-_SOURCE = b'#include "game.h"\nint leaf(Actor *a)\n{\n  return a->x;\n}\n'
 _INTRINSICS = (
     b"static __inline__ int get_sr(void)\n{\n  int r;\n"
     b'  __asm__ volatile ("stc sr,%0" : "=r" (r));\n  return r;\n}\n'
 )
 
 
-def _lint(headers: dict[str, bytes], source: bytes = _SOURCE, pin: bytes | None = None) -> set[str]:
-    headers = {"game.h": _ACTOR + _STATE, **headers}
-    pins = {} if pin is None else {INTRINSICS_HEADER: hashlib.sha256(pin).hexdigest()}
-    return {finding.code for finding in lint_sources(headers, {"src/tu.c": source}, pins)}
-
-
-def _linted(variant: str, codes: set[str], *wanted: str) -> Outcome:
-    return Outcome(variant, tuple(sorted(codes)), tuple(code for code in wanted if code not in codes))
-
-
 def _duplicate_type() -> list[Outcome]:
     return [
-        _linted("struct in two headers", _lint({"b.h": _ACTOR}), DUPLICATE_TYPE),
-        _linted("enum in two headers", _lint({"b.h": _STATE}), DUPLICATE_TYPE),
-        _linted("struct in the source", _lint({}, _SOURCE + _ACTOR), DUPLICATE_TYPE),
-        _linted("another typedef", _lint({"b.h": b"typedef int Actor;\n"}), DUPLICATE_TYPE),
+        linted("struct in two headers", lint({"b.h": ACTOR}), DUPLICATE_TYPE),
+        linted("enum in two headers", lint({"b.h": STATE}), DUPLICATE_TYPE),
+        linted("struct in the source", lint({}, SOURCE + ACTOR), DUPLICATE_TYPE),
+        linted("another typedef", lint({"b.h": b"typedef int Actor;\n"}), DUPLICATE_TYPE),
     ]
 
 
 def _inline_asm() -> list[Outcome]:
     found = [
-        _linted(text, _lint({}, _SOURCE + text.encode()), INLINE_ASM)
+        linted(text, lint({}, SOURCE + text.encode()), INLINE_ASM)
         for text in (
             'void f(void) { __asm("nop"); }', 'void f(void) { asm("nop"); }',
             'void f(void) { a\\\nsm("nop"); }', "#pragma asm\n nop\n#pragma endasm\n",
@@ -295,9 +252,9 @@ def _inline_asm() -> list[Outcome]:
     name = INTRINSICS_HEADER
     return [
         *found,
-        _linted("changed header", _lint({name: changed}, pin=_INTRINSICS), INTRINSIC_HASH),
-        _linted("two instructions, pinned", _lint({name: changed}, pin=changed), INLINE_ASM),
-        _linted("header without a pin", _lint({name: _INTRINSICS}), INLINE_ASM),
+        linted("changed header", lint({name: changed}, pin=_INTRINSICS), INTRINSIC_HASH),
+        linted("two instructions, pinned", lint({name: changed}, pin=changed), INLINE_ASM),
+        linted("header without a pin", lint({name: _INTRINSICS}), INLINE_ASM),
     ]
 
 
@@ -315,6 +272,7 @@ FAULTS: dict[str, Callable[[], list[Outcome]]] = {
     "unmapped_extra_function": _extra_function,
     "bogus_inline_asm": _inline_asm,
     "padding_kind_mismatch": _wrong_padding,
+    **REVIEW_FAULTS,
 }
 
 
@@ -325,7 +283,7 @@ def _errors(fixture: Fixture) -> list[str]:
     report = fixture.verify()
     found = [str(issue) for issue in report.issues]
     found += [f"{finding.code}: {finding.text}" for finding in lint_object(fixture.unit, fixture.tu)]
-    found += sorted(_lint({}) | _lint({INTRINSICS_HEADER: _INTRINSICS}, pin=_INTRINSICS))
+    found += sorted(lint({}) | lint({INTRINSICS_HEADER: _INTRINSICS}, pin=_INTRINSICS))
     return found if found or report.is_whole_file else ["the file is not verified"]
 
 
@@ -345,6 +303,7 @@ CONTROLS: dict[str, Callable[[], list[str]]] = {
     "shc_sysrof_macsave_switch": lambda: _errors(fx.shc_switch()),
     "gnu_elf32_sh_loop": lambda: _errors(fx.gnu_loop()),
     "sh_coff_shared_pool_standin": _pair_errors,
+    **REVIEW_CONTROLS,
 }
 
 

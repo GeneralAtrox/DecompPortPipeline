@@ -30,6 +30,7 @@ class Token(NamedTuple):
     kind: str  # "name", "number", "text", "char" or "mark"
     text: str
     line: int
+    is_joined: bool = False  # nothing stands between it and the token before
 
 
 class Directive(NamedTuple):
@@ -91,6 +92,7 @@ def _line(starts: list[tuple[int, int]], at: int) -> int:
 def _rows(text: str, starts: list[tuple[int, int]], found: CText) -> Iterator[list[Token]]:
     """The tokens of each line that has any."""
     row: list[Token] = []
+    end = -1
     for match in _TOKEN.finditer(text):
         kind, word, line = match.lastgroup or "mark", match[0], _line(starts, match.start())
         if kind == "end":
@@ -102,7 +104,8 @@ def _rows(text: str, starts: list[tuple[int, int]], found: CText) -> Iterator[li
             if "/*" in word or _line(starts, match.end() - 1) != line:
                 found.problems.append(Problem(line, "a `//` comment that C89 reads as code"))
         elif kind != "skip":
-            row.append(Token(kind, word, line))
+            row.append(Token(kind, word, line, match.start() == end))
+            end = match.end()
     if row:
         yield row
 

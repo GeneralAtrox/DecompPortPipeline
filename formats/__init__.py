@@ -50,7 +50,7 @@ def _parse(
         raise XexUnsupportedError(f"{source}: {error}", error.metadata) from error
     except FormatError as error:
         raise FormatError(f"{source}: {error}") from error
-    except (struct.error, IndexError, KeyError, ELFError, PEFormatError) as error:
+    except (struct.error, IndexError, KeyError, ValueError, OverflowError, ELFError, PEFormatError) as error:
         raise FormatError(f"{source}: damaged file: {error!r}") from error
 
 

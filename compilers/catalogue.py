@@ -1,7 +1,7 @@
 """The period compilers that the pipeline knows by name."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from compilers.clues import Family
 
@@ -19,6 +19,14 @@ _KATANA_R10 = (
     "SegaSDK/dreamcast-docs-master/SDK/EXES/INSTALL KATANA SDK/INPUT/R10.1_000518/Utl/Dev"
 )
 _KATANA_R9 = "SegaSDK_work/r9/src"
+# Folders with the headers of a compiler, below its own folder or else below the root of all. No
+# SHC but that of the Katana kit is kept with its headers, and those have been the same since 3.0.
+_KATANA = f"Tools/DreamCast/{_KATANA_R10.removesuffix('/Utl/Dev')}"
+_SHC_HEADERS = ("include", f"{_KATANA}/Include/SHC", f"{_KATANA}/Include")
+_GNU_SH_HEADERS = ("include", *(
+    f"Tools/DreamCast/{_KATANA_R10}/Gnu/{folder}"
+    for folder in ("lib/gcc-lib/sh-elf/2.9-SYSDEV-sh4p2_final-990407/include", "sh-elf/include")
+))  # fmt: skip
 
 
 def _katana_gcc(gnu: str, version: str) -> tuple[str, ...]:
@@ -32,7 +40,8 @@ def _katana_gcc(gnu: str, version: str) -> tuple[str, ...]:
 class ToolchainSpec:
     """`binaries` are all the files that shape the generated code, the program to start first.
     `places` are the folders that projects keep the compiler in, below their compiler root.
-    `decomp_me` is the site's name for the compiler, as far as known; check it before use."""
+    `decomp_me` is the site's name for the compiler, as far as known; check it before use.
+    `headers` are the folders that its own headers may be in, the first one first."""
 
     compiler_id: str
     family: Family
@@ -40,6 +49,7 @@ class ToolchainSpec:
     binaries: tuple[str, ...]
     places: tuple[str, ...] = ()
     decomp_me: str | None = None
+    headers: tuple[str, ...] = ()
 
 
 _SPECS = (
@@ -104,4 +114,7 @@ _SPECS = (
     ToolchainSpec("gnu_sh_2.9_991007", "gnu_sh", "GCC 2.9-SYSDEV-sh4p2_final-991007 for sh-elf",
                   _katana_gcc(f"{_KATANA_R9}/UtlDevGnu", "991007"), ("Tools/DreamCast",)),
 )  # fmt: skip
-CATALOGUE = {spec.compiler_id: spec for spec in _SPECS}
+_HEADERS = {"shc": _SHC_HEADERS, "gnu_sh": _GNU_SH_HEADERS}
+CATALOGUE = {
+    spec.compiler_id: replace(spec, headers=_HEADERS.get(spec.family, ())) for spec in _SPECS
+}

@@ -264,7 +264,8 @@ def shc_leaf() -> Fixture:
     relocs = (Reloc(0x14, "ga"), Reloc(0x1C, DATA, 4), Reloc(0x20, BSS))
     addresses = {0x14: 0x06050010, 0x1C: DATA_VA + 4, 0x20: BSS_VA}
     content = Content(code, {"leaf": 0}, relocs, words("11223344 55667788"), 8)
-    tu = ShTu(TEXT_VA, TEXT_VA + 0x24, (ShFunction("leaf", TEXT_VA),), {DATA: DATA_VA, BSS: BSS_VA}, 8)
+    places = {DATA: DATA_VA, BSS: BSS_VA}
+    tu = ShTu(TEXT_VA, TEXT_VA + 0x24, (ShFunction("leaf", TEXT_VA),), places, 8, data_size=8)
     symbols = {"ga": 0x06050010, "gb": 0x06050020}
     return Fixture(content, write_sysrof, parse_sysrof_object, _addresses(code, addresses), tu, symbols)
 
@@ -299,7 +300,8 @@ def gnu_loop() -> Fixture:
     )  # fmt: skip
     addresses = {0x24: 0x06050100, 0x28: BSS_VA + 4, 0x2C: DATA_VA}
     content = Content(code, {"loop": 0}, relocs, words("DEADBEEF"), 8, marks=marks)
-    tu = ShTu(TEXT_VA, TEXT_VA + 0x30, (ShFunction("loop", TEXT_VA),), {DATA: DATA_VA, BSS: BSS_VA}, 8)
+    places = {DATA: DATA_VA, BSS: BSS_VA}
+    tu = ShTu(TEXT_VA, TEXT_VA + 0x30, (ShFunction("loop", TEXT_VA),), places, 8, data_size=4)
     symbols = {"work": 0x06050100, "other": 0x06050200}
     return Fixture(content, write_elf, parse_elf_object, _addresses(code, addresses), tu, symbols)
 

@@ -135,21 +135,31 @@ class DispatchTracker:
     - GCC 2.6, 2.7: `mova T,r0; mov.w @(r0,r1),r1; add r1,r0; jmp @r0`, counted from the table;
       a table too far for `mova` has its address in a literal pool
     - either: `mov.l @(r0,r1),r1; jmp @r1`, a table of addresses
+
+    A function that is called may change r0 to r7, and what was compared before says nothing after.
     """
 
     def __init__(self, read: Reader) -> None:
         self._read, self._held, self._bound = read, {}, None
+        self._slot: int | None = None  # the delay slot of the last call, which runs before it
 
     def copy(self) -> DispatchTracker:
         """For the other way that a conditional branch may go."""
         other = DispatchTracker(self._read)
-        other._held, other._bound = dict(self._held), self._bound
+        other._held, other._bound, other._slot = dict(self._held), self._bound, self._slot
         return other
+
+    def _call(self) -> None:
+        self._held = {number: held for number, held in self._held.items() if number > 7}
+        self._bound = None
 
     def step(self, pc: int, word: int) -> Dispatch | None:
         branch = branch_of(word, pc)
         if branch:
             held = self._held.get(branch.register)
+            if branch.is_call:
+                self._call()
+                self._slot = pc + 2
             if branch.kind not in ("braf", "jmp"):
                 return None
             bound, self._held, self._bound = self._bound, {}, None
@@ -169,6 +179,8 @@ class DispatchTracker:
             self._held.pop(changed, None)
             if found:
                 self._held[changed] = found
+        if pc == self._slot:
+            self._call()
         return None
 
     def _result(self, pc: int, word: int, left: _Held | None, right: _Held | None) -> _Held | None:
@@ -254,7 +266,7 @@ def sweep(code: bytes, base: int, endian: str, data: Sequence[int] = ()) -> Swee
             place = load.address - base
             found.data.update(range(place & ~1, place + load.width, 2))
         if dispatch := tracker.step(base + offset, word):
-            if table := read_table(dispatch, read, base + offset, base + len(code)):
+            if table := read_table(dispatch, read, base, base + len(code)):
                 found.tables.append(table)
                 found.data.update(range(table.address - base & ~1, table.end - base, 2))
     return found
