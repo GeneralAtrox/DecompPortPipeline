@@ -10,7 +10,6 @@ import re
 from projects.bw1_mac_source import Decl, Source, match_close
 from projects.bw1_mac_types import split_args
 
-_QUALIFIER = re.compile(r"((?:[A-Za-z_]\w*\s*(?:<[^<>;(){}]*>\s*)?::\s*)+|::\s*)$")
 _MEMBER = re.compile(r"(\w*)\s*(?:\.|->)\s*$")
 _SIZEOF = re.compile(r"\bsizeof\s*\(?\s*$")
 _KEYWORDS = r"(?:return|else|if|while|for|do|switch|case|goto|new|delete|throw|sizeof|not|and|or|operator)"
@@ -19,7 +18,11 @@ _TYPE = rf"(?!{_KEYWORDS}\b){_WORD}(?: {_WORD})*(?: ?[*&](?!&) ?(?:const\b)?)*"
 _DECLARES = re.compile(rf"{_TYPE}|{_TYPE} ?\b[A-Za-z_]\w*\b(?! ?::).*, ?(?:[*&] ?)*")  # `int NAME`, `int a = 1, *NAME`
 _LABEL = re.compile(r"(?:case\b.*?(?<!:)|\w+ ?):(?!:) ?")
 _AS_TYPE = re.compile(r"\s*(?:::|[*&]+\s*[)>,])|\s+[A-Za-z_]")  # `NAME::x`, `(NAME*)`, `NAME x`
-_POINTER_TO = re.compile(r"\s*[*&]+\s*\w+\s*[;=,(]")  # `NAME* x;`, where a statement starts
+_POINTER = r"\s*(?:(?:\*|&(?!&))\s*)+[A-Za-z_]\w*\s*"
+_POINTER_TO = re.compile(rf"{_POINTER}(?:[;,(]|=(?!=))")  # `NAME* x;`, where a statement starts
+_POINTER_IF = re.compile(rf"{_POINTER}=(?!=)")  # `if (NAME* x = y)`: a condition declares nothing without a value
+_LAST_WORD = re.compile(r"\b[A-Za-z_]\w*$")
+_NO_ARGUMENTS = re.compile(r"[;{}?=]|\|\||&&(?!\s*(?:[>,]|$))")  # `a < b && c > ::NAME` compares
 _GROUP = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\}")
 _MARKERS = re.compile("[\x01-\x03]")
 
@@ -38,6 +41,39 @@ def _parameters(caller: Decl) -> tuple[str, int]:
 def _is_parameter(caller: Decl, name: str) -> bool:
     word = re.compile(rf"\b{name}\b")
     return any(word.search(re.sub(r"\[[^\]]*\]", " ", one.split("=")[0])) for one in split_args(_parameters(caller)[0]))
+
+
+def _opening(text: str) -> int:
+    """Where the `>` or `)` at the end of a text was opened, or -1. In round brackets, `<` and `>` only compare."""
+    open_ = {")": "(", "]": "[", ">": "<"}
+    closers: list[str] = []
+    for at in range(len(text) - 1, -1, -1):
+        token = text[at]
+        if token in ")]" or token == ">" and closers[-1:] in ([], [">"]):
+            closers.append(token)
+        elif token in "([" or token == "<" and closers[-1] == ">":
+            if open_[closers.pop()] != token:
+                return -1
+            if not closers:
+                return at
+    return -1
+
+
+def _qualifier(text: str) -> tuple[str, ...] | None:
+    """The scopes named by the `A::B<C<D> >::` that a text ends with: () for the global `::`, None if they can't be read."""
+    names: tuple[str, ...] = ()
+    while (text := text.rstrip()).endswith("::"):
+        text = text[:-2].rstrip()
+        closer, at = text[-1:], _opening(text) if text.endswith((">", ")")) else len(text)
+        if closer == ">" and (at < 0 or _NO_ARGUMENTS.search(_statement(text[at + 1:-1]))):
+            return names  # `a > ::NAME`
+        word = _LAST_WORD.search(text[:max(at, 0)].rstrip())
+        if closer == ")":  # `(float)::NAME` and `if (a) ::NAME = b`, or else a macro
+            return names if at >= 0 and (not word or re.fullmatch(_KEYWORDS, word[0])) else None
+        if not word or re.fullmatch(_KEYWORDS, word[0]):
+            return names
+        names, text = (word[0], *names), text[:word.start()]
+    return names
 
 
 def _statement(text: str) -> str:
@@ -77,14 +113,16 @@ def _is_variable(body: str, at: int, name: str) -> bool:
         else:
             after = body[m.end():m.end() + 80]
             before = _statement(body[top.start:m.start()])
-            assigns = top.keyword not in ("if", "while", "switch") or re.match(r"\s*=(?!=)", after)
+            condition = top.keyword in ("if", "while", "switch")
+            assigns = not condition or re.match(r"\s*=(?!=)", after)
             if top.declares and assigns and _DECLARES.fullmatch(before):
                 if m.start() == at:
                     return False
                 if not re.match(r"extern\b", before):
                     next(one for one in reversed(blocks) if one.bracket == "{").hides = True
             elif m.start() == at:
-                kind = _AS_TYPE.match(after) or top.declares and not before and _POINTER_TO.match(after)
+                pointer = _POINTER_IF if condition else _POINTER_TO
+                kind = _AS_TYPE.match(after) or top.declares and not before and pointer.match(after)
                 return not kind and not any(one.hides for one in blocks)
     return False
 
@@ -104,9 +142,9 @@ def is_data_use(source: Source, at: int, caller: Decl, name: str, own: tuple[str
         return False
     if found:
         return True
-    if found := _QUALIFIER.search(before):
-        given = tuple(one for one in re.findall(r"\w+", re.sub(r"<[^<>]*>", "", found[1])) if not re.fullmatch(_KEYWORDS, one))
-        return own[len(own) - len(given):] == given if given else not own
+    if before.rstrip().endswith("::"):
+        given = _qualifier(source.text[start:at])
+        return given is not None and (own[len(own) - len(given):] == given if given else not own)
     nearest = max((one for one in scopes if inside[:len(one)] == one), key=len, default=None)
     if nearest != own or not own and inside and not same_file and len(scopes) > 1:
         return False  # a member of the caller's class, or perhaps one that it inherits

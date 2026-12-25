@@ -87,8 +87,21 @@ def _data_faults() -> dict[str, bool]:
         "factor in an initialiser": _data_user("\tfloat all[] = {x * Tolerance, x};\n\treturn all[0];", params="float x"),
         "after the block of a local": _data_user("\t{\n\t\tfloat Tolerance = 1.0f;\n\t}\n\treturn Tolerance;"),
         "past a local of the same name": _data_user("\tfloat Tolerance = 1.0f;\n\treturn ::Tolerance;"),
+        "&& a call in if": _data_user("\tif (Tolerance && Check(x)) return 1;\n\treturn 0;"),
+        "&& a comparison in if": _data_user("\tif (Tolerance && x == 1.0f) return 1;\n\treturn 0;"),
+        "product compared in if": _data_user("\tif (Tolerance * x == 1.0f) return 1;\n\treturn 0;"),
+        "factor of a call in if": _data_user("\tif (Tolerance * Check(x) > 1.0f) return 1;\n\treturn 0;"),
+        "mask of a call in switch": _data_user("\tswitch (Tolerance & Flags(x)) {}\n\treturn 0;"),
+        "&& a call in while": _data_user("\twhile (Tolerance && Step()) {}\n\treturn 0;"),
+        "product compared in for": _data_user("\tfor (Tolerance * x == 1.0f; x < 4;) {}\n\treturn 0;"),
+        "product compared in a statement": _data_user("\tTolerance * x == 1.0f;\n\treturn 0;"),
+        "&& a call in a statement": _data_user("\tTolerance && Check(x);\n\treturn 0;"),
+        "global, qualified": _data_user("\treturn ::Tolerance;"),
+        "global, after a comparison": _data_user("\treturn x < 4 && x > ::Tolerance;"),
+        "global, after a cast": _data_user("\treturn (long)::Tolerance;"),
         "class static, bare": _data_user("\treturn MinRolls;", **static),
         "class static, qualified": _data_user("\treturn Die::MinRolls;", **static),
+        "class static, of a nested template": _data_user("\treturn Die<Box<int> >::MinRolls;", **static),
     }
     return {f"null data used on Mac: {name}": "Die::GetRotations(" not in why or "check what" not in why for name, why in uses.items()}
 
@@ -112,10 +125,21 @@ def _data_controls() -> dict[str, bool]:
         "parameter": _data_user(use, params="float Tolerance"),
         "member of an object": _data_user("\treturn die->Tolerance + die.Tolerance + this->Tolerance;", params="Die& die"),
         "static of another class": _data_user("\treturn Ball::Tolerance;"),
+        "static of a nested template": _data_user("\treturn Foo<Bar<int> >::Tolerance;"),
+        "static of a nested template, closed by >>": _data_user("\treturn Foo<Bar<int>>::Tolerance;"),
+        "static of a deeper template": _data_user("\treturn Foo<A<B<int>, 2>, (3 > 2)>::Tolerance;"),
+        "static of a nested template, from ::": _data_user("\treturn ::Foo<Bar<int> >::Tolerance;"),
+        "static of a nested template in a class": _data_user("\treturn Outer::Inner<A<B> >::Tolerance;"),
+        "static of a class that a macro names": _data_user("\treturn CLASS(Foo)::Tolerance;"),
+        "pointer declared in if": _data_user("\tif (Tolerance* p = Get()) return 1;\n\treturn 0;"),
+        "reference declared in while": _data_user("\twhile (Tolerance& r = Next()) {}\n\treturn 0;"),
+        "pointer declared in for": _data_user("\tfor (Tolerance* p = Get(); p; p++) {}\n\treturn 0;"),
+        "reference to a pointer declared": _data_user("\tTolerance*& r = Next();\n\treturn 0;"),
         "type of that name": _data_user("\tstruct Tolerance limit;\n\treturn Find((Tolerance*)limit);"),
         "size only": _data_user("\treturn sizeof(Tolerance);"),
         "member of the class": _data_user(use, before="class Die\n{\n\tfloat Tolerance;\n};\n"),
         "class static of another object": _data_user("\treturn ball->MinRolls + Ball::MinRolls;", **static),
+        "class static of another nested template": _data_user("\treturn Foo<Die<int> >::MinRolls + ::MinRolls;", **static),
     }
     return {f"null data not shown to be used on Mac: {name}": not why for name, why in uses.items()}
 
