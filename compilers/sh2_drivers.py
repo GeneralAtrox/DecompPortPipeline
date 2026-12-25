@@ -1,0 +1,236 @@
+"""Run Hitachi's SHC and GNU C for SuperH on C text, in a short temporary folder.
+
+SHC 5.0 keeps the paths that it hands to its stages in a buffer of about 128 characters and fails
+with `3320 (F)` when they do not fit. The GNU driver finds its stages by a prefix, not by where it
+is. So all files of a compiler are copied into one short folder, and it is given relative names.
+Only compilers are started here, never what they make.
+"""
+from __future__ import annotations
+
+import itertools
+import os
+import re
+import shutil
+import subprocess
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path, PurePosixPath
+from typing import Iterator, Mapping, Sequence
+
+from compilers.catalogue import CATALOGUE
+from compilers.registry import CompilerRegistry, load_registry
+from core.stamp import compiler_identity_stamp, short_temp_dir
+from formats import FormatError, ObjectUnit
+from formats.elf import MAGIC as ELF_MAGIC, parse_elf_object
+from formats.sh_coff import is_sh_coff, parse_sh_coff_object
+from formats.sysrof import is_sysrof, parse_sysrof_object
+from matching.multi_ver import CompileError, CompilerUnavailable
+
+# Where the compilers are when no configuration names a folder.
+DEFAULT_ROOTS = (Path("C:/Tools/sh2-compilers"), Path("C:/Projects/Phangrade"))
+FAMILIES = ("shc", "gnu_sh")
+FIXED_FLAGS = {"shc": ("-cpu=sh2", "-endian=big"), "gnu_sh": ("-m2", "-mb")}
+MAX_FOLDER = 32
+_TOOLS, _HEADERS, _SCRATCH = "b", "i", "t"
+_SOURCE, _OBJECT = "work.c", "work.obj"
+_FLAG = re.compile(r"-[A-Za-z][A-Za-z0-9_=,.+-]*")
+# Flags that name other files, or that change which file or language is compiled.
+_REFUSED_FLAG = re.compile(
+    r"-(?:o|object|ob|sub|subcommand|listfile|l|c|S|E|P|M\w*|B.*|I.*|x.*|save-temps|pipe|specs.*"
+    r"|include|imacros|i[a-z]+prefix|isystem|Wa,.*|Wp,.*|v|preprocessor|code=.*)(?:=.*)?"
+)
+_HEADER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,30}")
+_counter = itertools.count()
+
+
+@dataclass(frozen=True)
+class Sh2Compiler:
+    compiler_id: str
+    family: str
+    files: tuple[Path, ...]  # the program to start first; a later file replaces one of its name
+    stamp: str = ""
+
+
+@dataclass(frozen=True)
+class Compiled:
+    data: bytes
+    log: str
+    command: tuple[str, ...]
+    compiler_id: str = ""
+
+    def unit(self, binary_id: str = "", build_id: str = "") -> ObjectUnit:
+        return parse_sh_object(self.data, binary_id, build_id)
+
+
+def parse_sh_object(data: bytes, binary_id: str = "", build_id: str = "") -> ObjectUnit:
+    """An object in one of the three formats of SuperH compilers."""
+    for matches, parse in (
+        (data.startswith(ELF_MAGIC), parse_elf_object),
+        (is_sysrof(data), parse_sysrof_object),
+        (is_sh_coff(data), parse_sh_coff_object),
+    ):
+        if matches:
+            return parse(data, binary_id, build_id)
+    raise FormatError("not an object of a SuperH compiler")
+
+
+def sh2_compiler_ids() -> list[str]:
+    return [name for name, spec in CATALOGUE.items() if spec.family in FAMILIES]
+
+
+def sh2_registry(workspace: str | os.PathLike[str] | None = None) -> CompilerRegistry:
+    """The registry of this machine, which also looks in the folders above."""
+    found = load_registry(workspace)
+    return CompilerRegistry(found.compilers, (*found.roots, *DEFAULT_ROOTS), found.wrapper)
+
+
+def find_compiler(
+    compiler_id: str, registry: CompilerRegistry | None = None
+) -> tuple[Sh2Compiler | None, str]:
+    """The compiler, or None and the reason. Raises KeyError for an unknown name."""
+    spec = CATALOGUE[compiler_id]
+    if spec.family not in FAMILIES:
+        raise KeyError(f"{compiler_id} is not a SuperH compiler")
+    resolved = (registry or sh2_registry()).resolve(compiler_id)
+    if resolved.kind != "local" or resolved.toolchain is None:
+        return None, resolved.reason or f"{compiler_id} is only available as {resolved.kind}"
+    files = resolved.toolchain.binaries
+    return Sh2Compiler(compiler_id, spec.family, tuple(files), compiler_identity_stamp(files)), ""
+
+
+def installed_compilers(
+    registry: CompilerRegistry | None = None,
+) -> tuple[list[Sh2Compiler], dict[str, str]]:
+    """Every SuperH compiler that can run here, and why the others cannot."""
+    registry, found, missing = registry or sh2_registry(), [], {}
+    for name in sh2_compiler_ids():
+        compiler, reason = find_compiler(name, registry)
+        if compiler:
+            found.append(compiler)
+        else:
+            missing[name] = reason
+    return found, missing
+
+
+def check_flags(flags: Sequence[str]) -> None:
+    """Flags may only choose how code is made: none names a file or a folder."""
+    for flag in flags:
+        if not _FLAG.fullmatch(flag) or _REFUSED_FLAG.fullmatch(flag):
+            raise ValueError(f"flag {flag!r} is not allowed for a SuperH compiler")
+
+
+@dataclass
+class Stage:
+    """A compiler with its files in place, for one compile after another."""
+
+    compiler: Sh2Compiler
+    folder: Path
+    timeout_s: float = 60.0
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def compile(
+        self,
+        source: str | bytes,
+        flags: Sequence[str] = (),
+        headers: Mapping[str, str | bytes] | None = None,
+        *,
+        fixed: Sequence[str] | None = None,
+    ) -> Compiled:
+        """`headers` are by the name in `#include`. `fixed` replaces the flags for the SH-2.
+
+        Raises CompileError with the messages, or CompilerUnavailable if the compiler fails."""
+        fixed = FIXED_FLAGS[self.compiler.family] if fixed is None else tuple(fixed)
+        check_flags([*fixed, *flags])
+        with self._lock:
+            self._write(source, headers or {})
+            command = self._command([*fixed, *flags])
+            code, log = self._run(command)
+            made = self.folder / _OBJECT
+            if code or not made.is_file():
+                raise CompileError(f"{self.compiler.compiler_id}: exit code {code}: {log}", log)
+            return Compiled(made.read_bytes(), log, tuple(command[1:]), self.compiler.compiler_id)
+
+    def _write(self, source: str | bytes, headers: Mapping[str, str | bytes]) -> None:
+        for name in (_HEADERS, _SCRATCH):
+            shutil.rmtree(self.folder / name, ignore_errors=True)
+            (self.folder / name).mkdir()
+        (self.folder / _OBJECT).unlink(missing_ok=True)
+        (self.folder / _SOURCE).write_bytes(self._text(source))
+        for name, content in headers.items():
+            parts = PurePosixPath(name).parts
+            if not parts or not all(_HEADER_NAME.fullmatch(part) for part in parts):
+                raise ValueError(f"{name!r} is not a plain relative header name")
+            path = self.folder / _HEADERS / Path(*parts)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(self._text(content))
+
+    def _text(self, text: str | bytes) -> bytes:
+        """SHC reads lines as Windows ends them; the programs of Cygwin do not."""
+        data = text if isinstance(text, bytes) else text.encode("utf-8")
+        data = data.replace(b"\r\n", b"\n")
+        return data.replace(b"\n", b"\r\n") if self.compiler.family == "shc" else data
+
+    def _command(self, flags: Sequence[str]) -> list[str]:
+        program = str(self.folder / _TOOLS / self.compiler.files[0].name)
+        if self.compiler.family == "shc":
+            return [program, _SOURCE, *flags, f"-object={_OBJECT}"]
+        return [program, "-c", _SOURCE, "-o", _OBJECT, f"-I{_HEADERS}", *flags]
+
+    def environment(self) -> dict[str, str]:
+        """Only what the compiler needs, so that nothing of this machine changes its code."""
+        tools, scratch = str(self.folder / _TOOLS), str(self.folder / _SCRATCH)
+        found = {name: os.environ[name] for name in ("SystemRoot", "windir") if name in os.environ}
+        found |= {"PATH": tools, "TEMP": scratch, "TMP": scratch}
+        if self.compiler.family == "shc":
+            return found | {
+                "SHC_LIB": tools, "SHC_INC": str(self.folder / _HEADERS), "SHC_TMP": scratch
+            }  # fmt: skip
+        return found | {"TMPDIR": _SCRATCH, "GCC_EXEC_PREFIX": tools + os.sep}
+
+    def _run(self, command: list[str]) -> tuple[int, str]:
+        path = self.folder / _SCRATCH / "log.txt"
+        name = self.compiler.compiler_id
+        with open(path, "wb") as output:  # a pipe would stay open in stages that outlive a timeout
+            try:
+                done = subprocess.run(
+                    command,
+                    cwd=self.folder,
+                    env=self.environment(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    timeout=self.timeout_s,
+                    shell=False,
+                )
+            except subprocess.TimeoutExpired:
+                raise CompilerUnavailable(f"{name}: no result after {self.timeout_s:g} s") from None
+            except OSError as error:
+                raise CompilerUnavailable(f"{name} cannot start: {error}") from error
+        return done.returncode, path.read_bytes().decode("latin-1").strip()[-2000:]
+
+
+@contextmanager
+def staged(compiler: Sh2Compiler, timeout_s: float = 60.0) -> Iterator[Stage]:
+    """`compiler` in a folder of its own, which is deleted afterwards."""
+    key = f"sh2-{compiler.compiler_id}-{os.getpid()}-{next(_counter)}"
+    with short_temp_dir(key) as folder:
+        tools = folder / _TOOLS
+        if len(str(tools)) >= MAX_FOLDER:
+            raise CompilerUnavailable(f"{tools} is too long for SHC")
+        tools.mkdir()
+        for source in compiler.files:
+            shutil.copyfile(source, tools / source.name)
+        yield Stage(compiler, folder, timeout_s)
+
+
+def compile_once(
+    compiler: Sh2Compiler,
+    source: str | bytes,
+    flags: Sequence[str] = (),
+    headers: Mapping[str, str | bytes] | None = None,
+    *,
+    fixed: Sequence[str] | None = None,
+) -> Compiled:
+    with staged(compiler) as stage:
+        return stage.compile(source, flags, headers, fixed=fixed)

@@ -1,0 +1,211 @@
+"""SuperH COFF objects of the older GNU tools (`sh-coff`, `sh-hms`): no PE, and big-endian for SH-2.
+
+A relocation takes 16 bytes here: address, symbol, a value of its own, type, and the letters "SC".
+Other builds of the assembler wrote it in 12 or 10 bytes, so the space that a section's table takes
+decides. A field already has its symbol's value in it where the object defines that symbol.
+"""
+from __future__ import annotations
+
+import struct
+from dataclasses import replace
+from typing import NamedTuple
+
+from arch.sh import KINDS
+from core.schema import RelocSite
+from formats.base import READ_ONLY_NAMES, FormatError, SectionView, StorageClass, SymbolDef, take
+from formats.elf_sh import MARK_KINDS, SH_ARCHES, in_place, marks_of
+from formats.object_unit import with_sizes, with_unique_names
+from formats.sh_unit import ShObjectUnit, c_names, holds_data, signed
+
+_MAGICS = {b"\x05\x00": ">", b"\x50\x05": "<"}
+_HEADER, _SECTION_SIZE, _SYMBOL_SIZE = 20, 40, 18
+_LINKED = 0x0002  # F_EXEC
+_TEXT, _DATA, _BSS = 0x20, 0x40, 0x80
+_NOT_LOADED = (".comment", ".stab", ".debug")
+_EXTERNAL, _STATIC, _LABEL = 2, 3, 6
+_ABSOLUTE = -1
+_FUNCTION_TYPE = 0x20
+_NO_SYMBOL = 0xFFFFFFFF
+# From the numbers of BFD's coff/sh.h
+_TYPES = {
+    9: "R_SH_PCDISP8BY4", 10: "R_SH_PCDISP8BY2", 11: "R_SH_PCDISP8", 12: "R_SH_PCDISP",
+    14: "R_SH_IMM32", 16: "R_SH_IMM8", 22: "R_SH_PCRELIMM8BY2", 23: "R_SH_PCRELIMM8BY4",
+    24: "R_SH_IMM16", 25: "R_SH_SWITCH16", 26: "R_SH_SWITCH32", 27: "R_SH_USES", 28: "R_SH_COUNT",
+    29: "R_SH_ALIGN", 30: "R_SH_CODE", 31: "R_SH_DATA", 32: "R_SH_LABEL", 33: "R_SH_SWITCH8",
+}  # fmt: skip
+
+
+class _Header(NamedTuple):
+    name: bytes
+    physical: int
+    va: int
+    size: int
+    data_at: int
+    relocs_at: int
+    lines_at: int
+    reloc_count: int
+    line_count: int
+    flags: int
+
+
+class _Reloc(NamedTuple):
+    va: int
+    symbol: int
+    type: int
+
+
+def is_sh_coff(data: bytes) -> bool:
+    """Checked by the file's layout too, because two bytes say little."""
+    endian = _MAGICS.get(data[:2])
+    if endian is None or len(data) < _HEADER:
+        return False
+    _, sections, _, symbols_at, symbols, optional, _ = struct.unpack_from(f"{endian}HHIIIHH", data)
+    end = _HEADER + optional + _SECTION_SIZE * sections
+    return 0 < sections and end <= len(data) and symbols_at + _SYMBOL_SIZE * symbols <= len(data)
+
+
+class _Reader:
+    def __init__(self, data: bytes) -> None:
+        self.data, self.endian = data, _MAGICS[data[:2]]
+        _, count, _, self.symbols_at, self.symbol_count, optional, flags = struct.unpack_from(
+            f"{self.endian}HHIIIHH", data
+        )
+        if flags & _LINKED:
+            raise FormatError("a linked SH-COFF file, not an object")
+        layout = struct.Struct(f"{self.endian}8sIIIIIIHHI")
+        at = _HEADER + optional
+        self.headers = [
+            _Header(*layout.unpack_from(data, at + _SECTION_SIZE * i)) for i in range(count)
+        ]
+        self.strings_at = self.symbols_at + _SYMBOL_SIZE * self.symbol_count
+
+    def name(self, raw: bytes) -> str:
+        zero, offset = struct.unpack(f"{self.endian}II", raw)
+        if zero == 0 and offset:
+            start = self.strings_at + offset
+            end = self.data.find(b"\0", start)
+            if end < 0:
+                raise FormatError(f"SH-COFF name at {start:#x} has no end")
+            raw = self.data[start:end]
+        return raw.rstrip(b"\0").decode("latin-1")
+
+    def sections(self) -> dict[int, SectionView]:
+        views = {}
+        for index, header in enumerate(self.headers, 1):
+            name, bss = self.name(header.name), bool(header.flags & _BSS)
+            if not header.flags & (_TEXT | _DATA | _BSS) or name.startswith(_NOT_LOADED):
+                continue
+            data = b"" if bss else take(self.data, header.data_at, header.size, f"section {name}")
+            is_code = bool(header.flags & _TEXT) and name not in READ_ONLY_NAMES
+            views[index] = SectionView(
+                index, name, 0, header.size, 0 if bss else header.data_at, data,
+                executable=is_code, readonly=name in READ_ONLY_NAMES, bss=bss,
+            )  # fmt: skip
+        return views
+
+    def symbols(self, sections: dict[int, SectionView]) -> tuple[dict[int, SymbolDef], dict[int, int]]:
+        """Symbols by index without file names and debug information, and what each has as value."""
+        layout = struct.Struct(f"{self.endian}8sIhHBB")
+        symbols, values, index = {}, {}, 0
+        while index < self.symbol_count:
+            at = self.symbols_at + _SYMBOL_SIZE * index
+            raw, value, number, kind, storage, extra = layout.unpack_from(self.data, at)
+            this, index = index, index + 1 + extra
+            if storage not in (_EXTERNAL, _STATIC, _LABEL) or number < _ABSOLUTE:
+                continue
+            section, name = sections.get(number), self.name(raw)
+            if section is None and number > 0:
+                continue
+            how: StorageClass = "external" if storage == _EXTERNAL else "static"
+            if section is None:
+                how = "absolute" if number else "common" if value else "undefined"
+            elif storage == _STATIC and name == section.name:
+                how = "section"
+            values[this] = value
+            offset = value - self.headers[number - 1].va if section else value
+            if section and not 0 <= offset <= section.size:
+                raise FormatError(f"SH-COFF symbol {name} is outside {section.name}")
+            # Without -g functions have no type, but only they have a C name in code.
+            is_function = bool(
+                section and section.executable and how != "section"
+                and (kind & 0x30 == _FUNCTION_TYPE or name.startswith("_"))
+            )  # fmt: skip
+            symbols[this] = SymbolDef(
+                name, section.name if section else None, number if section else None,
+                offset, offset, 0, how, is_function,
+            )  # fmt: skip
+        return symbols, values
+
+    def relocs(self, index: int) -> list[_Reloc]:
+        header = self.headers[index - 1]
+        if not header.reloc_count:
+            return []
+        starts = [len(self.data), self.symbols_at or len(self.data)]
+        for other in self.headers:
+            starts += [at for at in (other.data_at, other.relocs_at, other.lines_at) if at]
+        room = min(at for at in starts if at > header.relocs_at) - header.relocs_at
+        for size, layout in ((16, "IIiH2s"), (12, "IIHH"), (10, "IIH")):
+            if size * header.reloc_count > room:
+                continue
+            table = take(self.data, header.relocs_at, size * header.reloc_count, "relocations")
+            rows = list(struct.iter_unpack(self.endian + layout, table))
+            found = [_Reloc(row[0], row[1], row[3] if size == 16 else row[2]) for row in rows]
+            if all(self._is_sound(reloc, header) for reloc in found):
+                return found
+        raise FormatError(f"relocations of {self.name(header.name)} have an unknown layout or type")
+
+    def _is_sound(self, reloc: _Reloc, header: _Header) -> bool:
+        return (
+            reloc.type in _TYPES
+            and header.va <= reloc.va <= header.va + header.size
+            and (reloc.symbol < self.symbol_count or reloc.symbol == _NO_SYMBOL)
+        )
+
+
+def parse_sh_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -> ShObjectUnit:
+    if not is_sh_coff(data):
+        raise FormatError("not a SuperH COFF object")
+    reader = _Reader(data)
+    endianness = "big" if reader.endian == ">" else "little"
+    arch = SH_ARCHES[endianness]
+    sections = reader.sections()
+    symbols, values = reader.symbols(sections)
+    markers, rows, fields = [], [], {}
+    for index, section in sections.items():
+        for va, symbol, number in reader.relocs(index):
+            offset, kind = va - reader.headers[index - 1].va, _TYPES[number]
+            if kind in MARK_KINDS:
+                markers.append((index, offset, kind))
+                continue
+            if kind not in KINDS:
+                raise FormatError(f"SuperH relocation {kind} at {offset:#x} is not supported")
+            if symbol not in symbols:
+                raise FormatError(f"{section.name}+{offset:#x} refers to missing symbol {symbol}")
+            rows.append((index, offset, kind, symbol))
+            if holds_data(kind):
+                fields.setdefault(index, []).append(offset)
+    fields = {index: sorted(offsets) for index, offsets in fields.items()}
+    named = with_unique_names(with_sizes(symbols, sections, arch, fields))
+    names = c_names(symbol.name for symbol in named.values())
+    sites: dict[int, list[RelocSite]] = {}
+    for index, offset, kind, number in rows:
+        symbol = named[number]
+        if not holds_data(kind) and symbol.section_index == index:
+            continue  # GNU as has filled this in; it is recorded for the relaxing linker
+        if KINDS[kind][0] == "pool":
+            raise FormatError(f"load at {offset:#x} reads another section's constant")
+        addend = in_place(kind, sections[index].data, offset, reader.endian)
+        if holds_data(kind):
+            addend -= values[number] if symbol.section_index is not None else 0
+        else:
+            addend -= 4  # BFD takes a branch to an unknown symbol from the instruction itself
+        state = "extern" if symbol.storage_class in ("undefined", "common") else "defined"
+        state = "absolute" if symbol.storage_class == "absolute" else state
+        site = RelocSite(offset, kind, state, names[symbol.name], signed(addend, 32))
+        sites.setdefault(index, []).append(site)
+    return ShObjectUnit(
+        "sh_coff", arch, endianness, tuple(sections.values()),
+        tuple(replace(symbol, name=names[symbol.name]) for symbol in named.values()),
+        {i: tuple(sorted(found, key=lambda site: site.offset)) for i, found in sites.items()},
+        build_id, binary_id, marks=marks_of(markers),
+    )  # fmt: skip

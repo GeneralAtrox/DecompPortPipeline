@@ -28,6 +28,7 @@ from formats.base import (
     take,
 )
 from formats.elf_addends import implicit_addends
+from formats.elf_sh import SH_ARCHES, SH_KINDS, SH_MARKERS, data_offsets, sh_object, sh_rows
 from formats.object_unit import ObjectUnit, with_sizes, with_unique_names
 
 MAGIC = b"\x7fELF"
@@ -39,6 +40,7 @@ _MACHINES = {
     20: ("ppc", enums.ENUM_RELOC_TYPE_PPC),
     21: ("ppc", enums.ENUM_RELOC_TYPE_PPC64),
     40: ("arm", enums.ENUM_RELOC_TYPE_ARM),
+    42: ("sh", SH_KINDS),
     62: ("x86", enums.ENUM_RELOC_TYPE_x64),
     183: ("arm", enums.ENUM_RELOC_TYPE_AARCH64),
 }
@@ -112,6 +114,7 @@ class _ElfReader:
         self.headers = self._section_headers(data)
         self._data, self._read = data, read
         self._contents: dict[int, bytes] = {}
+        self.markers: list[tuple[int, int, str]] = []  # of SuperH: section, offset, kind
 
     def _machine(self, data: bytes) -> tuple[str, dict[int, str]]:
         (number,) = struct.unpack_from(f"{self.endian}H", data, 18)
@@ -120,6 +123,8 @@ class _ElfReader:
         family, names = _MACHINES[number]
         suffix = "" if family == "x86" else "_le" if self.elf.little_endian else "_be"
         kinds = {value: name for name, value in names.items() if isinstance(value, int)}
+        if family == "sh":
+            return SH_ARCHES[self.endianness], kinds
         return f"{family}_{self.elf.elfclass}{suffix}", kinds
 
     def _section_headers(self, data: bytes) -> list[SectionHeader]:
@@ -231,6 +236,9 @@ class _ElfReader:
                 continue
             if number not in self.kinds:
                 raise FormatError(f"unknown {self.arch} relocation type {number} at {offset:#x}")
+            if self.kinds[number] in SH_MARKERS:
+                self.markers.append((self.headers[table].info, offset, self.kinds[number]))
+                continue
             found.append((offset, self.kinds[number], info >> shift, *(addend or (None,))))
         return found
 
@@ -241,6 +249,8 @@ class _ElfReader:
         relative to the end of the field.
         """
         rows = [(va - section.va, *rest) for va, *rest in rows]
+        if self.arch in SH_ARCHES.values():
+            return sh_rows(rows, section.data, self.endian, self.header.e_type == "ET_REL")
         if rows and rows[0][3] is None:
             places = [row[:3] for row in rows]
             addends = implicit_addends(self.arch, self.endian, section.data, places)
@@ -263,7 +273,7 @@ def parse_elf_object(data: bytes, binary_id: str = "", build_id: str = "") -> Ob
     for table in reader.tables(_SHT_RELA, _SHT_REL):
         if target := sections.get(reader.headers[table].info):  # the others are debug information
             rows.append((target, reader.relocs(table)))
-            fields.setdefault(target.index, []).extend(row[0] for row in rows[-1][1])
+            fields.setdefault(target.index, []).extend(data_offsets(rows[-1][1]))
     fields = {index: sorted(offsets) for index, offsets in fields.items()}
     symbols = with_unique_names(with_sizes(symbols, sections, reader.arch, fields))
     relocs: dict[int, list[RelocSite]] = {}
@@ -276,7 +286,7 @@ def parse_elf_object(data: bytes, binary_id: str = "", build_id: str = "") -> Ob
             state = symbol.storage_class if symbol.section_index is None else "defined"
             state = "extern" if state in ("undefined", "common") else state
             sites.append(RelocSite(offset, kind, state, symbol.name, addend))
-    return ObjectUnit(
+    unit = ObjectUnit(
         format_name="elf",
         arch=reader.arch,
         endianness=reader.endianness,
@@ -289,6 +299,7 @@ def parse_elf_object(data: bytes, binary_id: str = "", build_id: str = "") -> Ob
         build_id=build_id,
         binary_id=binary_id,
     )
+    return sh_object(unit, reader.markers) if unit.arch in SH_ARCHES.values() else unit
 
 
 def parse_elf_archive(data: bytes, binary_id: str = "", build_id: str = "") -> list[ObjectUnit]:

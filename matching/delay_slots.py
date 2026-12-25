@@ -1,11 +1,15 @@
 """Delay slots of MIPS and SuperH: the instruction after a branch runs before the jump is made.
 
 A store there reads like code that is never reached, and a draft that leaves it out does not match.
+On SuperH some instructions may not stand there at all, and no compiler puts them there.
 """
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
+from typing import Literal
+
+from arch.sh_code import branch_of, pool_load
 
 DELAY_SLOT_STYLE = (
     "MIPS/SH-4 delay slot: the instruction after a branch executes before the jump takes effect."
@@ -63,3 +67,42 @@ def delay_slot_warning(family: str, disassembly: Sequence[str]) -> list[str]:
         listed += f" and {len(places) - MAX_PLACES} more"
     likely = " (after a branch-likely, `...l`, only if it is taken)" if is_any_likely else ""
     return [f"delay-slot stores run before the jump just above them{likely}, so they are live: {listed}"]
+
+
+SlotUse = Literal["delayed", "undelayed", "none"]
+
+
+def sh_slot_use(word: int) -> SlotUse:
+    """Whether the SuperH instruction `word` jumps, and if so whether the next one runs first.
+    `bt`, `bf` and `trapa` have no delay slot."""
+    if word >> 8 == 0xC3:
+        return "undelayed"
+    branch = branch_of(word, 0)
+    return "none" if branch is None else "delayed" if branch.delayed else "undelayed"
+
+
+def sh_illegal_in_slot(word: int) -> str | None:
+    """Why the SuperH instruction `word` may not be in a delay slot, or None. A jump there raises
+    an exception, and a PC-relative address counts from where the branch goes."""
+    if word >> 8 == 0xC3:
+        return "trapa"
+    if branch := branch_of(word, 0):
+        return f"the branch {branch.kind}"
+    load = pool_load(word, 0)
+    return f"the PC-relative {load.kind}" if load else None
+
+
+def sh_illegal_slots(
+    code: Iterable[int], word_at: Callable[[int], int]
+) -> list[tuple[int, str]]:
+    """The delay slots among the instruction addresses `code` that have something illegal in them,
+    or that are missing because the code ends."""
+    addresses, found = set(code), []
+    for address in sorted(addresses):
+        if sh_slot_use(word_at(address)) != "delayed":
+            continue
+        if address + 2 not in addresses:
+            found.append((address + 2, "nothing, because the code ends"))
+        elif reason := sh_illegal_in_slot(word_at(address + 2)):
+            found.append((address + 2, reason))
+    return found

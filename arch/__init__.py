@@ -9,6 +9,7 @@ from arch.base import (
     PcRelField as PcRelField,
 )
 from arch.ppc import PpcAdapter
+from arch.sh import ShAdapter
 from arch.x86 import X86Adapter
 
 _ADAPTERS: dict[str, ArchAdapter] = {
@@ -20,6 +21,8 @@ _ADAPTERS: dict[str, ArchAdapter] = {
         PpcAdapter(64),
         PpcAdapter(32, "gekko"),
         PpcAdapter(32, "xenon"),
+        ShAdapter("sh2_be"),
+        ShAdapter("sh4_le"),
     )
 }
 

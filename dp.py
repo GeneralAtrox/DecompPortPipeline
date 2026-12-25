@@ -15,6 +15,7 @@ from core.config import load_config
 from core.serve import add_serve_command, run_serve
 from core.stamp import short_temp_dir
 from core.wave_cli import add_permute_command, add_wave_command, run_permute, run_wave
+from projects.sh2_cli import add_sh2_commands, run_sh2
 
 REPO = Path(__file__).resolve().parent
 MIN_PYTHON = (3, 12)
@@ -298,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
     wave = add_wave_command(commands)
     audit = add_audit_command(commands)
     serve = add_serve_command(commands)
+    sh2 = add_sh2_commands(commands)
     for name, summary in STUBS.items():
         commands.add_parser(name, help=f"{summary} (not implemented yet)")
 
@@ -319,6 +321,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_audit(args, audit)
     if args.command == "serve":
         return run_serve(args, serve)
+    if args.command in sh2:
+        return run_sh2(args, sh2)
     if args.command == "verify":
         if args.plant:
             return run_plants(args.json)

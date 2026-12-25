@@ -1,4 +1,5 @@
-"""Binary loaders. `load_object`, `load_archive` and `load_binary` recognise the format.
+"""Binary loaders. `load_object`, `load_archive` and `load_binary` recognise the format; the caller
+of `load_flat_image` says what the file is.
 
 Files are only ever read, and never from a clean-room repository.
 """
@@ -21,9 +22,12 @@ from formats.base import (
     SymbolDef as SymbolDef,
 )
 from formats.elf import MAGIC as ELF_MAGIC, parse_elf_archive, parse_elf_image, parse_elf_object
+from formats.flat_image import FlatSpec as FlatSpec, load_flat_image as load_flat_image
 from formats.nintendo import is_dol, is_rel, is_rpx, parse_dol, parse_rel, parse_rpx
 from formats.object_unit import ObjectUnit as ObjectUnit
 from formats.pe_coff import parse_coff_object, parse_lib, parse_pe
+from formats.sh_coff import is_sh_coff, parse_sh_coff_object
+from formats.sysrof import is_sysrof, parse_sysrof_object
 from formats.xbox_xbe_xex import (
     XexUnsupportedError as XexUnsupportedError,
     is_xbe,
@@ -53,7 +57,11 @@ def _parse(
 def _object_parser(data: bytes) -> Callable[..., ObjectUnit]:
     if data.startswith((ARCHIVE_MAGIC, THIN_MAGIC)):
         raise FormatError("an archive holds many objects; use load_archive")
-    return parse_elf_object if data.startswith(ELF_MAGIC) else parse_coff_object
+    if data.startswith(ELF_MAGIC):
+        return parse_elf_object
+    if is_sysrof(data):
+        return parse_sysrof_object
+    return parse_sh_coff_object if is_sh_coff(data) else parse_coff_object
 
 
 def _archive_parser(data: bytes) -> Callable[..., list[ObjectUnit]]:
@@ -82,7 +90,7 @@ def _binary_parser(data: bytes) -> Callable[..., BinaryImage]:
 
 
 def load_object(path: str | os.PathLike[str], build_id: str = "") -> ObjectUnit:
-    """One COFF or ELF object file."""
+    """One COFF, ELF or SYSROF object file."""
     return _parse(path, build_id, _object_parser)
 
 

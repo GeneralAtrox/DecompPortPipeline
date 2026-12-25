@@ -8,7 +8,9 @@ from typing import Iterable, Literal
 from core.codec import Record, require
 from core.schema import Mode
 
-Family = Literal["msvc", "msvc_xbox", "msvc_xenon", "icc", "mwcc", "mac_mwcc", "unknown"]
+Family = Literal[
+    "msvc", "msvc_xbox", "msvc_xenon", "icc", "mwcc", "mac_mwcc", "shc", "gnu_sh", "unknown"
+]
 
 
 @dataclass(frozen=True, slots=True)

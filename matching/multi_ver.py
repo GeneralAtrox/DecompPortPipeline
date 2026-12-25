@@ -30,7 +30,7 @@ from formats import FormatError, load_object
 from matching.fast_verify import VerifyReport, verify_slice
 
 REPO = Path(__file__).resolve().parent.parent
-COMPILERS = frozenset({"cl.exe", "icl.exe", "mwcceppc.exe"})
+COMPILERS = frozenset({"cl.exe", "icl.exe", "mwcceppc.exe", "shc.exe", "gcc.exe"})
 WRAPPERS = frozenset({"wibo", "wibo.exe", "wine", "wine64"})  # they run the program they are given
 GAME_FOLDER = "orig"
 # Variables that change what a compiler does without being in the verdict's key.

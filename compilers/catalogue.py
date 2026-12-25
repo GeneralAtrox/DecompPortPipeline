@@ -7,6 +7,25 @@ from compilers.clues import Family
 
 _MSVC = ("cl.exe", "c1.dll", "c1xx.dll", "c2.dll")
 _MWCC = ("mwcceppc.exe",)
+# Hitachi's driver starts one program per stage and reads its messages from the files beside it.
+_SHC_STAGES = ("shcmdl.exe", "shcpep.exe", "shcgen.exe", "shcasm.exe")
+_SHC = (
+    "shc.exe", "shcfrt.exe", "shcpp.exe", "shcppfrt.exe", "shcprep.exe", "shcprm.exe",
+    "shctil.exe", "shcerr.msg", "shcerr.off", "shchlp.msg", "shcpperr.msg", "shcpperr.off",
+    "shcpphlp.msg",
+)  # fmt: skip
+_SH_GCC = ("gcc.exe", "cc1.exe", "cpp.exe", "as.exe")
+_KATANA_R10 = (
+    "SegaSDK/dreamcast-docs-master/SDK/EXES/INSTALL KATANA SDK/INPUT/R10.1_000518/Utl/Dev"
+)
+_KATANA_R9 = "SegaSDK_work/r9/src"
+
+
+def _katana_gcc(gnu: str, version: str) -> tuple[str, ...]:
+    """The R9 kit lacks the Cygwin library that its programs need, so both take that of R10."""
+    stages = f"{gnu}/lib/gcc-lib/sh-elf/2.9-SYSDEV-sh4p2_final-{version}"
+    return (f"{gnu}/Bin/gcc.exe", f"{stages}/cc1.exe", f"{stages}/cpp.exe", f"{gnu}/Bin/as.exe",
+            f"{_KATANA_R10}/Gnu/Bin/cygwin1.dll")  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -62,5 +81,27 @@ _SPECS = (
                   ("GC/2.7",), "mwcc_247_108"),
     ToolchainSpec("mwcc_4.1.0", "mwcc", "CodeWarrior GC 3.0a3, build 51213", _MWCC,
                   ("GC/3.0a3",), "mwcc_41_51213"),
+    # SuperH. `compilers.sh2_drivers` puts all the files of one into a single short folder.
+    ToolchainSpec("shc_3.0", "shc", "Hitachi SHC 3.0", _SHC + _SHC_STAGES, ("shc-3.0",)),
+    ToolchainSpec("shc_4.0", "shc", "Hitachi SHC 4.0", _SHC + _SHC_STAGES, ("shc-4.0",)),
+    ToolchainSpec("shc_4.1", "shc", "Hitachi SHC 4.1", _SHC + _SHC_STAGES, ("shc-4.1",)),
+    ToolchainSpec("shc_5.0_r26", "shc", "Hitachi SHC 5.0 release 26, 1996",
+                  _SHC + tuple(f"original/{name}" for name in _SHC_STAGES),
+                  ("shc-5.0-r26", "External/sfIII-cps3-decomp/bin")),
+    ToolchainSpec("shc_5.0_r26_configurable", "shc",
+                  "SHC 5.0 release 26 with stages rebuilt to take code generation switches",
+                  _SHC + _SHC_STAGES, ("shc-5.0-r26-configurable", "External/sfIII-cps3-decomp/bin")),
+    ToolchainSpec("shc_5.1_r04", "shc", "Hitachi SHC 5.1 release 4, 1998", _SHC + _SHC_STAGES,
+                  ("shc-5.1-r04", f"Tools/DreamCast/{_KATANA_R9}/UtlDevHitachi")),
+    ToolchainSpec("shc_5.1_r11", "shc", "Hitachi SHC 5.1 release 11, 1999", _SHC + _SHC_STAGES,
+                  ("shc-5.1-r11", f"Tools/DreamCast/{_KATANA_R10}/Hitachi")),
+    ToolchainSpec("gnu_sh_2.6.3", "gnu_sh", "Cygnus GCC 2.6.3 for sh-coff or sh-hms, 1995",
+                  _SH_GCC, ("cygnus-2.6.3", "gcc-2.6.3")),
+    ToolchainSpec("gnu_sh_2.7_96q3", "gnu_sh", "Cygnus GCC 2.7-96Q3 for sh-coff, 1996", _SH_GCC,
+                  ("cygnus-2.7-96q3",)),
+    ToolchainSpec("gnu_sh_2.9_990407", "gnu_sh", "GCC 2.9-SYSDEV-sh4p2_final-990407 for sh-elf",
+                  _katana_gcc(f"{_KATANA_R10}/Gnu", "990407"), ("Tools/DreamCast",)),
+    ToolchainSpec("gnu_sh_2.9_991007", "gnu_sh", "GCC 2.9-SYSDEV-sh4p2_final-991007 for sh-elf",
+                  _katana_gcc(f"{_KATANA_R9}/UtlDevGnu", "991007"), ("Tools/DreamCast",)),
 )  # fmt: skip
 CATALOGUE = {spec.compiler_id: spec for spec in _SPECS}

@@ -51,7 +51,7 @@ D:\DecompilePipeline\
 ├── config.json                   # Default model, token, attempt, worker & RAM-brake settings
 ├── config.local.json             # Git-ignored local paths (zword, ghidra, llvm, compilers, short_tmp)
 ├── machines.local.json           # Distributed hosts (local, Laptop2, MAGNUS)
-├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve
+├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify
 │
 ├── core/
 │   ├── codec.py                  # Strict JSON decoding (duplicate/unknown keys, BOM, exact types) into typed records
@@ -186,6 +186,11 @@ D:\DecompilePipeline\
 │   ├── xbox_xbe_xex.py           # Original Xbox .xbe & Xbox 360 .xex / Xenon PE
 │   ├── elf.py                    # 32/64-bit LE/BE ELF, .o/.a, PS2 EE, PS3 PPU/SPU, PSP PRX, Linux, Android
 │   ├── elf_addends.py            # Addends that SHT_REL keeps in the relocated field (x86, MIPS, ARM)
+│   ├── elf_sh.py                # SuperH relocations in ELF: GNU as' hints for relaxation become marks, addends come out of the field
+│   ├── sh_unit.py               # `ShObjectUnit`: which bytes are data, switch entries, gaps for the linker, and names as in C
+│   ├── sysrof.py                # Hitachi SYSROF objects of SHC and asmsh, with the postfix expressions of their relocations
+│   ├── sh_coff.py               # SuperH COFF objects of older GNU tools (magic 0x0500), with relocations of 16, 12 or 10 bytes
+│   ├── flat_image.py            # A console's memory without a header: base address, byte order and gaps come from the caller
 │   ├── nintendo.py               # GC/Wii .dol/.rel/.rso/.sel, Wii U .rpx, 3DS .axf/.cro, Switch .nro/.nso
 │   ├── apple.py                  # Classic PowerPC Mac PEF (loader/traceback symbols) & thin/fat Mach-O
 │   └── legacy.py                 # PS1 PsyQ .cpe/.exe, DOS MZ/LE/NE, Dreamcast/Saturn flat/ABS images
@@ -196,6 +201,8 @@ D:\DecompilePipeline\
 │   ├── ppc.py                    # Gekko/Broadway, Xenon VMX128, Cell PPU, Mac PPC PEF (TOC/r2/r13 SDA)
 │   ├── mips.py                   # VR4300, R3000A, R5900 EE MMI/VU0, Allegrex (HI16/LO16/GP/delay slots)
 │   ├── arm.py                    # ARM7/9/v6K/v7 (ARM+Thumb interwork) & AArch64 (ADRP/ADD pairs)
+│   ├── sh.py                    # `ShAdapter` for `sh2_be` and `sh4_le`: relocation fields, frames of SHC and GNU C, padding
+│   ├── sh_code.py               # SuperH branches, PC-relative loads and the forms of switch dispatch that compilers make
 │   └── superh_m68k.py            # SH-2, SH-4 (mova/literal pools/FPSCR), 680x0, Cell SPU
 │
 ├── compilers/
@@ -205,6 +212,10 @@ D:\DecompilePipeline\
 │   ├── msvc_modern.py            # MSVC 7.0/7.1 -> VS2026, Xbox XDK, Xenon XDK, Intel C++ 5.0.1
 │   ├── mwcc.py                   # Metrowerks CodeWarrior (GC/Wii/NDS/PS2/Mac PEF) + pragma/pool probes
 │   ├── gnu_llvm.py               # PsyQ, IDO, EE-GCC, SNC, ARMCC/RVCT, GCC 2.95-15, Clang/Orbis/NX
+│   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 on C text, all of their files in one short folder
+│   ├── sh2_probe.py             # Stage A: who compiled each 64 KiB of an SH-2 image, from its prologues, pools, switches and padding
+│   ├── sh2_matrix.py            # Stage B: known functions compiled with every compiler and flag; `locked` only with five kinds exact
+│   ├── sh2_report.py            # `compiler_probe.json` and `COMPILER_PROBE.md`, written into the game's workspace
 │   └── watcom_borland.py         # Watcom C/C++, Borland C++, Delphi
 │
 ├── symbols/
@@ -276,7 +287,14 @@ D:\DecompilePipeline\
 │   ├── broker_plants.py          # Faults that the broker, dossier and RAM brake must refuse
 │   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
 │   ├── dossier.py                # Compact <12 KB unit/function packet builder for workers & reviewers
-│   ├── delay_slots.py            # Stores in the delay slots of MIPS and SuperH, which a dossier warns of
+│   ├── delay_slots.py            # Stores in the delay slots of MIPS and SuperH, which a dossier warns of, and what SuperH forbids there
+│   ├── sh_pool.py               # Which halfword of SuperH code is an instruction, a constant, a switch entry or padding, and who uses it
+│   ├── sh_link.py               # Puts a SuperH object at its addresses and works out every relocation
+│   ├── sh_verify.py             # Byte-exact check of a whole SuperH file: code, constants, tables, padding, data; nothing is masked
+│   ├── sh_standin.py            # Checks some functions of a file, with the game's own bytes for the others; never proof of the file
+│   ├── sh_function.py           # How near one function is to the game's while names may stand for any address; only for the probe
+│   ├── sh_fixtures.py           # Four small SuperH objects made by hand in SYSROF, ELF and COFF, and what a game has for them
+│   ├── sh_plants.py             # 13 faults that `dp.py sh2-verify --plant` must refuse, and the four files that it must accept
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
 │   ├── rewrites_alias.py         # Pointer casts kept in a typed local, and references that stand for a parameter
@@ -417,6 +435,10 @@ D:\DecompilePipeline\
 │   ├── worker_adapter.py        # Subtier 6C's worker: a model or a script, with four tools, a budget and a sandbox
 │   ├── mwcc.py                  # SDK sources and dtk units through the real mwcceppc
 │   ├── holdout.py               # What both proving grounds share: the draw, stubs, scripts and the scan for project names
+│   ├── sh2_c_text.py           # C files of an SH-2 game as tokens, and whatever could make a compiler read them otherwise
+│   ├── sh2_lint.py             # Each type once, no `extern` or assembler in sources, one pinned header of single instructions, no unlisted function
+│   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses; compiles and checks each file
+│   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)
 │   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them
 │   ├── skies_relink.py          # Its retail DOL split by dtk and linked again by mwldeppc, in a temp folder
 │   ├── skies_behaviour.py       # Ground B's Mode C: retail functions against the same written anew
@@ -457,6 +479,7 @@ D:\DecompilePipeline\
     ├── test_reference_proof_plants.py
     ├── test_sandbox_and_orch.py
     ├── test_schema.py
+    ├── test_sh2_formats_and_verify.py
     ├── test_short_temp.py
     ├── test_sizes_and_reqs.py
     ├── test_slicing_plants.py
