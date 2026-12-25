@@ -61,7 +61,7 @@ def _size_errors() -> list[str]:
         _beside_bss(16, BSS_VA + 16, 4, 24, {BSS: 16}), _beside_bss(16, BSS_VA + 32, 4, 24),
         *(storage(kind, (6, 8), 14, own, FIRST + 10, alignment=2) for kind in FORMATS),
         *(storage(kind, (3, 2), 5, {"second": 2}, FIRST + 3, alignment=1) for kind in FORMATS),
-        *(storage(kind, (1, 8), 12, {"first": 1, **own}, FIRST + 4) for kind in FORMATS),
+        *(storage(kind, (1, 8), 9, {"first": 1, **own}, FIRST + 4) for kind in FORMATS),
     ]  # fmt: skip
     found = [str(issue) for report in reports for issue in report.issues]
     return found if found or all(r.is_whole_file for r in reports) else ["a file is not verified"]
@@ -240,8 +240,10 @@ def _extra_functions() -> list[Outcome]:
 
 def _dead_end_errors() -> list[str]:
     found = []
-    for end in (_UNUSED, "7F04 4F16 4F26 000B 6EF6", f"{_UNUSED} 0009"):
-        report, codes = _behind_goto(f"{_RETURNS} {end}")
+    saves = "2FE6 4F22 4F12 7FFC"
+    rows = (_RETURNS, _UNUSED), (_RETURNS, f"{_UNUSED} 0009"), (f"{saves} {_RETURNS}", "7F04 4F16 4F26 000B 6EF6")
+    for code, end in rows:
+        report, codes = _behind_goto(f"{code} {end}")
         found += [str(issue) for issue in report.issues] + sorted(codes)
     return found
 

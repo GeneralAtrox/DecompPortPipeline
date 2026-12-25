@@ -6,7 +6,7 @@ differs and which functions use it, since two functions may share one constant.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Collection, Mapping, NamedTuple
 
 from arch.sh import KINDS
@@ -14,7 +14,7 @@ from arch.sh_insns import NOP, halfwords
 from formats import BinaryImage, FormatError, ObjectUnit, SymbolDef
 from formats.sh_unit import SWITCH_WIDTHS, ShObjectUnit, holds_data
 from matching.delay_slots import sh_illegal_slots
-from matching.sh_link import LinkedObject, LinkedSection, link
+from matching.sh_link import LinkedObject, LinkedSection, filled, link
 from matching.sh_pool import CodeMap, build_sh_code_map
 from matching.sh_storage import storage_errors
 
@@ -46,8 +46,8 @@ class ShFunction(NamedTuple):
 @dataclass(frozen=True)
 class ShTu:
     """Where the game has one source file. `places` maps the names of its sections, such as
-    `.data`, to addresses; the code goes to `va_start`. `bss_size` is the room for `.bss` and
-    common symbols, and settles the size of one; the others must be in `symbol_sizes`.
+    `.data`, to addresses; the code goes to `va_start`. `bss_size` counts the bytes of `.bss` and
+    common symbols, not those between them, and settles one size; `symbol_sizes` has the others.
     `fill` is what the linker put into the gaps of the code, if not what the object says.
 
     Every section with bytes needs its size too, or a shorter one would pass: that of `.rodata` and
@@ -186,9 +186,15 @@ def verify_sh_tu(
 
 
 def unmapped_in(unit: ObjectUnit, tu: ShTu) -> list[ShIssue]:
-    """The functions of an object that the file does not list, without looking at the game."""
+    """The functions of an object that the file does not list, without looking at the game. Data may
+    have the address of one, so all sections are linked, at made-up places where `tu` has none."""
     code = [section for section in unit.sections if section.executable and section.size]
-    linked = link(unit, {section.name: tu.va_start for section in code[:1]}, {})
+    places = {**tu.places, **{section.name: tu.va_start for section in code[:1]}}
+    free = max([tu.va_end, *tu.places.values()]) + sum(section.size for section in unit.sections)
+    for section in unit.sections:
+        if section.name not in places and not section.executable:
+            places[section.name], free = free, free + section.size
+    linked = link(unit, places, {})
     if len(code) != 1:
         return [ShIssue(LAYOUT, tu.va_start, f"{len(code)} sections with code instead of one")]
     return unmapped_code(linked, _mapped(linked, linked.sections[code[0].name], tu)[0], tu)
@@ -203,20 +209,6 @@ def _mapped(
         build_sh_code_map(text.data, text.va, linked.endian, entries, data=marked, padding=padding),
         wrong,
     )
-
-
-def filled(unit: ObjectUnit, fill: int | None) -> ObjectUnit:
-    """`unit` with `fill` in the gaps that its file leaves to the linker."""
-    if fill is None or not isinstance(unit, ShObjectUnit) or not unit.holes:
-        return unit
-    sections = []
-    for section in unit.sections:
-        content = bytearray(section.data)
-        for first, stop in unit.holes.get(section.index, ()) if section.executable else ():
-            filler = fill.to_bytes(2, unit.endianness) * (stop - first)
-            content[first:stop] = filler[first % 2 :][: stop - first]
-        sections.append(replace(section, data=bytes(content)))
-    return replace(unit, sections=tuple(sections))
 
 
 def _layout(linked: LinkedObject, tu: ShTu, symbols: Mapping[str, int]) -> list[ShIssue]:

@@ -4,24 +4,21 @@ The faults themselves are plants of `dp.py sh2-verify --plant`; this needs the c
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
 
-import dp
 from arch.sh_code import sweep
-from compilers.sh2_drivers import compile_once, find_compiler
 from formats import FormatError, load_flat_image, parse_elf_object
 from formats.sysrof import parse_sysrof_object
-from matching.sh_fixtures import BSS, BSS_VA, DATA, DATA_VA, TEXT_VA
-from matching.sh_link import link
+from matching.sh_fixtures import BSS_VA, DATA_VA, TEXT_VA
 from matching.sh_pool import build_sh_code_map
 from matching.sh_review_plants import damaged, damaged_sysrof
 from matching.sh_verify import LAYOUT
 from projects.sh2_c_text import read_c
 from projects.sh2_lint import LOCAL_EXTERN, lint_externals, read_workspace
 from projects.sh2_splits import per_branch
+from tests.sh2_workspace import compiled, judge  # noqa: F401
 
 ROBOPIT = Path("C:/Projects/Phangrade/Integrations/SegaSaturn/Robopit/research/ws-main/binary/image.bin")
 SWITCH = """int g;
@@ -39,13 +36,6 @@ again:
 """
 
 
-def compiler(name: str):
-    found, reason = find_compiler(name)
-    if found is None:
-        pytest.skip(reason)
-    return found
-
-
 @pytest.mark.parametrize(
     ("name", "header"),
     [
@@ -56,11 +46,11 @@ def compiler(name: str):
 )  # fmt: skip
 def test_the_compilers_own_headers_are_there(name, header):
     source = f"#include <{header}>\nint f(void) {{ return 0; }}\n"
-    assert compile_once(compiler(name), source).unit().symbols
+    assert compiled(name, source).unit().symbols
 
 
 def test_a_case_further_up_is_part_of_the_switch():
-    unit = compile_once(compiler("gnu_sh_2.9_990407"), SWITCH, ["-O2"]).unit()
+    unit = compiled("gnu_sh_2.9_990407", SWITCH, ["-O2"]).unit()
     code = next(section for section in unit.sections if section.executable)
     tables = sweep(code.data, TEXT_VA, ">").tables
     assert [len(table.targets) for table in tables] == [7]
@@ -81,7 +71,7 @@ def test_a_switch_of_the_game_has_all_of_its_cases():
 )
 def test_damaged_files_of_the_compilers_are_format_errors(name, read, damage):
     refused = 0
-    for data in damage(compile_once(compiler(name), SWITCH).data):
+    for data in damage(compiled(name, SWITCH).data):
         try:
             read(data)
         except FormatError:
@@ -92,7 +82,7 @@ def test_damaged_files_of_the_compilers_are_format_errors(name, read, damage):
 @pytest.mark.parametrize("name", ["shc_5.1_r11", "gnu_sh_2.9_990407"])
 def test_the_object_shows_names_that_no_header_declares(name):
     source = "int known(int); int hidden(int);\nint f(int a) { return known(a) / 7 + hidden(a) % a; }\n"
-    unit = compile_once(compiler(name), source).unit()
+    unit = compiled(name, source).unit()
     space = read_workspace({"game.h": b"int known(int);\n"}, {"a.c": b'#include "game.h"\n'})
     found = lint_externals(unit, space, "a.c")
     assert [finding.code for finding in found] == [LOCAL_EXTERN] and "hidden" in found[0].text
@@ -107,40 +97,6 @@ SIZED = {"first": {"va": BSS_VA, "size": 16}, "second": BSS_VA + 0x10}
 SCRATCHES, PAIRS = "extern int scratch[];\n", "extern int first[], second[];\n"
 AT = {"scratch": BSS_VA}
 BOTH = {"first": BSS_VA, "second": BSS_VA + 0x10}
-
-
-@pytest.fixture
-def judge(tmp_path, capsys):
-    """Compile `game` as the game has it, and give the exit code and the output for `source`."""
-
-    def run(name: str, header: str, game: str, source: str, symbols: dict, **unit: object):
-        game, source = (f'#include "game.h"\n{text}' for text in (game, source))
-        made = compile_once(compiler(name), game, headers={"game.h": header}).unit()
-        code = next(section.name for section in made.sections if section.executable)
-        addresses = {key: va["va"] if isinstance(va, dict) else va for key, va in symbols.items()}
-        linked = link(made, {code: TEXT_VA, DATA: DATA_VA, BSS: BSS_VA}, addresses)
-        assert not linked.errors
-        for folder, file, text in (("src", "a.c", source), ("include", "game.h", header)):
-            (tmp_path / folder).mkdir()
-            (tmp_path / folder / file).write_text(text)
-        image = linked.sections[code].data
-        if DATA in linked.sections and (data := linked.sections[DATA].data):
-            image = image.ljust(DATA_VA - TEXT_VA, b"\0") + data
-            unit = {"data_va": DATA_VA, "data_size": len(data), **unit}
-        (tmp_path / "image.bin").write_bytes(image)
-        row = {
-            "source": "src/a.c", "va_start": TEXT_VA, "va_end": linked.sections[code].end,
-            "functions": [{"name": "f", "va": TEXT_VA}], **unit,
-        }  # fmt: skip
-        manifest = {
-            "image": "image.bin", "base_va": f"{TEXT_VA:08x}", "compiler": {"id": name},
-            "symbols": symbols, "units": [row],
-        }  # fmt: skip
-        (tmp_path / "manifest.json").write_text(json.dumps(manifest))
-        exit_code = dp.main(["sh2-verify", "--manifest", str(tmp_path / "manifest.json")])
-        return exit_code, capsys.readouterr().out
-
-    return run
 
 
 @pytest.mark.parametrize(
@@ -201,7 +157,7 @@ def test_an_alignment_hides_no_wrong_size(judge, game, source, distance, size):
 def test_a_size_in_front_of_an_alignment_is_accepted_where_it_is_given(judge, game, size, distance):
     symbols = {"first": {"va": BSS_VA, "size": size}, "second": BSS_VA + distance}
     header = f"extern {game.split('[')[0]}[]; extern int second[];\n"
-    code, out = judge(GNU, header, near(game), near(game), symbols, bss_size=distance + 8)
+    code, out = judge(GNU, header, near(game), near(game), symbols, bss_size=size + 8)
     assert code == 0, out
 
 
@@ -296,7 +252,7 @@ def both_ways(code: bytes, base: int, entries: list[int]) -> list[list[int]]:
 def test_every_case_of_a_compiled_switch_is_found(name, value, first, last):
     cases = "".join(f"case {i}: g = b * {7 * i + 3}; h(g); break;\n" for i in range(first, last + 1))
     source = f"extern int g; int h(int);\nint f(int a, int b) {{ switch ({value}) {{\n{cases}}} return g; }}\n"
-    unit = compile_once(compiler(name), source, ["-O2"] if name == GNU else []).unit()
+    unit = compiled(name, source, ["-O2"] if name == GNU else []).unit()
     code = next(section for section in unit.sections if section.executable)
     assert both_ways(code.data, TEXT_VA, [TEXT_VA]) == [[last - first + 1]] * 2
 
@@ -389,7 +345,7 @@ SWITCHES = [LOOP, *(AROUND.replace("VALUE", v) for v in ("a & 15", "(unsigned ch
 def test_casts_and_limited_switches_are_accepted(judge, name, source):
     code, out = judge(name, "int work(int);\n", source, source, {})
     assert code == 0, out
-    unit = compile_once(compiler(name), source, ["-O2"] if name == GNU else []).unit()
+    unit = compiled(name, source, ["-O2"] if name == GNU else []).unit()
     text = next(section for section in unit.sections if section.executable)
     assert both_ways(text.data, TEXT_VA, [TEXT_VA]) == ([[], []] if source == CASTS else [[16], [16]])
 

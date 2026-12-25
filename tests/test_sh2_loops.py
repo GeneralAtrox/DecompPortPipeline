@@ -4,8 +4,8 @@ from __future__ import annotations
 import pytest
 
 from arch.sh_code import sweep
-from compilers.sh2_drivers import compile_once, find_compiler
 from matching.sh_pool import build_sh_code_map
+from tests.sh2_workspace import compiled
 
 GNU = "gnu_sh_2.9_990407"
 
@@ -39,10 +39,7 @@ out: return a * c + b[4]; }
 
 @pytest.mark.parametrize(("source", "size"), [(ENTERED_BELOW, 10), (COMPARED_IN_A_SLOT, 17), (MULTIPLIED, 14)])
 def test_a_switch_in_a_loop_has_its_size(source, size):
-    compiler, reason = find_compiler(GNU)
-    if compiler is None:
-        pytest.skip(reason)
-    unit = compile_once(compiler, source, ["-O2"]).unit()
+    unit = compiled(GNU, source, ["-O2"]).unit()
     code = next(section.data for section in unit.sections if section.executable)
     reaches = build_sh_code_map(code, 0, ">", [0]).reaches.values()
     tables = [table for reach in reaches for table in reach.tables]

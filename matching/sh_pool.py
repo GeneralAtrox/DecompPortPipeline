@@ -7,17 +7,16 @@ reads is that table, and nothing else is taken for either.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass, field
-from typing import Iterable, Literal, Mapping, NamedTuple, Sequence
+from dataclasses import dataclass
+from typing import Iterable, Literal, Mapping, Sequence
 
 from arch.sh_code import CodeText, Reach, follow
-from arch.sh_insns import NOP, RTS, branch_of, pool_load
+from arch.sh_insns import NOP, pool_load
+from matching.sh_frames import LONGEST_PADDING, is_unused_end
 
 Kind = Literal[
     "CODE", "POOL16", "POOL32", "JUMPTABLE8", "JUMPTABLE16", "JUMPTABLE32", "PAD", "UNKNOWN"
 ]
-_LONGEST_PADDING = 32
-_RESTORES = {0x4F06, 0x4F16, 0x4F26}  # lds.l @r15+ to mach, macl and pr
 
 
 @dataclass(frozen=True)
@@ -62,24 +61,22 @@ class CodeMap:
                 found.append((at, at + 2))
         return found
 
+    def read(self, address: int, width: int) -> int | None:
+        """Two or four bytes at an even address, or None outside of the code."""
+        first = (address - self.base) // 2
+        if address % 2 or not 0 <= first <= len(self.words) - width // 2:
+            return None
+        words = self.words[first : first + width // 2]
+        return int("".join(f"{word:04x}" for word in words[:: 1 if self.endian == ">" else -1]), 16)
+
     def is_dead_end(self, entry: int, first: int, stop: int) -> bool:
-        """Whether the unused halfwords from `first` to `stop` are the end of the function at
-        `entry`. SHC writes one more `rts` behind a function that returns before its last `goto`.
-        A function that never returns gets none, so such an `rts` would be another function's."""
-        code = self.reaches[entry].code
-        last = branch_of(self.word_at(first - 4), first - 4) if first - 4 in code else None
-        if last is None or last.kind not in ("bra", "jmp", "braf") or first - 4 in self.reaches[entry].slots:
-            return False
-        words = [self.word_at(address) for address in range(first, stop, 2)]
-        while words and _restores(words[0]):
-            words.pop(0)
-        is_end = words[:1] == [RTS] and len(words) > 1 and (words[1] == NOP or _restores(words[1]))
-        return is_end and set(words[2:]) <= {0, NOP} and any(self.word_at(at) == RTS for at in code)
-
-
-def _restores(word: int) -> bool:
-    """Whether an instruction only gives back what the start of a function put on the stack."""
-    return word in _RESTORES or word & 0xF0FF == 0x60F6 or word >> 8 == 0x7F and not word & 0x80
+        """Whether the unused halfwords from `first` to `stop` are the end of the function at `entry`
+        and padding behind it. SHC may put constants in front of that end, too."""
+        words = self.words[(first - self.base) // 2 : (stop - self.base) // 2]
+        slot = first - 2
+        while slot > entry and self.kind_at(slot) not in ("CODE", "UNKNOWN"):
+            slot -= 2
+        return is_unused_end(self.reaches[entry], slot - 2, first, words, self.read)
 
 
 def effective_address(word: int, pc: int) -> int:
@@ -162,6 +159,6 @@ def _find_padding(words: Sequence[int], base: int, kinds: dict[int, Kind]) -> No
         while stop < len(words) and base + 2 * stop not in kinds:
             stop += 1
         run = words[index:stop]
-        if run and 2 * len(run) < _LONGEST_PADDING and set(run) <= {0, NOP}:
+        if run and 2 * len(run) < LONGEST_PADDING and set(run) <= {0, NOP}:
             kinds.update({base + 2 * at: "PAD" for at in range(index, stop)})
         index = stop + 1

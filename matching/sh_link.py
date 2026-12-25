@@ -6,13 +6,14 @@ read. So nothing is left out of the comparison: a relocation is resolved or it i
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Mapping, NamedTuple
 
 from arch.sh import KINDS
 from arch.sh_insns import sign_extend
 from core.schema import RelocSite
 from formats import ObjectUnit, SectionView
+from formats.sh_unit import ShObjectUnit
 
 
 class LinkError(NamedTuple):
@@ -62,6 +63,20 @@ class LinkedObject:
             for symbol in self.unit.symbols
             if symbol.section in self.sections and symbol.storage_class != "section"
         }
+
+
+def filled(unit: ObjectUnit, fill: int | None) -> ObjectUnit:
+    """`unit` with `fill` in the gaps that its file leaves to the linker."""
+    if fill is None or not isinstance(unit, ShObjectUnit) or not unit.holes:
+        return unit
+    sections = []
+    for section in unit.sections:
+        content = bytearray(section.data)
+        for first, stop in unit.holes.get(section.index, ()) if section.executable else ():
+            filler = fill.to_bytes(2, unit.endianness) * (stop - first)
+            content[first:stop] = filler[first % 2 :][: stop - first]
+        sections.append(replace(section, data=bytes(content)))
+    return replace(unit, sections=tuple(sections))
 
 
 Resolver = Callable[[RelocSite], "int | None"]

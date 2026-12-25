@@ -22,6 +22,7 @@ from typing import Iterator, Mapping, Sequence
 from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry, load_registry
 from core.cleanroom import assert_clean_room_path
+from core.process_tree import ProcessTree
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats import FormatError, ObjectUnit
 from formats.elf import MAGIC as ELF_MAGIC, parse_elf_object
@@ -212,25 +213,36 @@ class Stage:
         return found | {"TMPDIR": _SCRATCH, "GCC_EXEC_PREFIX": tools + os.sep}
 
     def _run(self, command: list[str]) -> tuple[int, str]:
+        """The exit code and the messages. After a timeout the stages end too, not only the driver
+        that started them: they would keep the folder open."""
         path = self.folder / _SCRATCH / "log.txt"
         name = self.compiler.compiler_id
-        with open(path, "wb") as output:  # a pipe would stay open in stages that outlive a timeout
+        with open(path, "wb") as output:  # a pipe would stay open in stages that outlive the driver
             try:
-                done = subprocess.run(
+                process = subprocess.Popen(
                     command,
                     cwd=self.folder,
                     env=self.environment(),
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.STDOUT,
-                    timeout=self.timeout_s,
                     shell=False,
                 )
-            except subprocess.TimeoutExpired:
-                raise CompilerUnavailable(f"{name}: no result after {self.timeout_s:g} s") from None
             except OSError as error:
                 raise CompilerUnavailable(f"{name} cannot start: {error}") from error
-        return done.returncode, path.read_bytes().decode("latin-1").strip()[-2000:]
+            tree = ProcessTree(process, self.folder)
+            try:
+                code = process.wait(timeout=self.timeout_s)
+            except BaseException as error:
+                left = tree.kill()
+                if not isinstance(error, subprocess.TimeoutExpired):
+                    raise
+                text = f"{name}: no result after {self.timeout_s:g} s"
+                text += f", and processes {left} did not end" if left else ""
+                raise CompilerUnavailable(text) from None
+            finally:
+                tree.close()
+        return code, path.read_bytes().decode("latin-1").strip()[-2000:]
 
 
 @contextmanager

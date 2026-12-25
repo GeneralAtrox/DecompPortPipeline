@@ -10,7 +10,8 @@ import pytest
 import dp
 from arch import get_adapter
 from arch.sh_insns import pool_load
-from compilers.sh2_drivers import check_flags, compile_once, find_compiler
+from compilers import sh2_matrix
+from compilers.sh2_drivers import check_flags, staged
 from compilers.sh2_matrix import AXES, Anchor, run_matrix
 from compilers.sh2_probe import probe_image
 from compilers.sh2_report import probe_document, write_reports
@@ -26,19 +27,14 @@ from matching.sh_link import link
 from matching.sh_pool import build_sh_code_map
 from matching.sh_standin import StandinError, verify_with_standins
 from matching.sh_verify import JUMPTABLE, PADDING, ShReport
+from projects import sh2_manifest
 from projects.sh2_lint import (
     DUPLICATE_TYPE, INLINE_ASM, LOCAL_EXTERN, UNKNOWN_INCLUDE, UNREADABLE, lint_sources,
 )  # fmt: skip
 from projects.sh2_manifest import ManifestError, load_image, load_manifest
+from tests.sh2_workspace import LIMIT_S, compiled, compiler, same_folder, stage_of
 
 INSTALLED = ("shc_5.0_r26", "shc_5.1_r11", "gnu_sh_2.9_990407")
-
-
-def compiler(name: str):
-    found, reason = find_compiler(name)
-    if found is None:
-        pytest.skip(reason)
-    return found
 
 
 @pytest.mark.parametrize(
@@ -156,8 +152,8 @@ def test_adapter_masks_and_padding():
 
 def test_every_plant_is_rejected_and_no_control():
     result = sh_plants.run_sh_plants()
-    assert (result.report.planted, result.report.rejected) == (39, 39), result.as_json()["survived"]
-    assert (result.report.controls, result.report.refused_controls) == (17, ())
+    assert (result.report.planted, result.report.rejected) == (45, 45), result.as_json()["survived"]
+    assert (result.report.controls, result.report.refused_controls) == (20, ())
     assert result.passed
 
 
@@ -169,7 +165,7 @@ def test_the_gate_fails_for_a_check_that_accepts_or_refuses_everything(monkeypat
     survived = sh_plants.run_sh_plants().report.survived
     assert {"mutated_sh2_opcode", "wrong_pool_const32", "endianness_mismatch"} <= set(survived)
     monkeypatch.setattr(fx, "verify_sh_tu", lambda *a, **k: ShReport((), ()))
-    assert len(sh_plants.run_sh_plants().report.refused_controls) == 7
+    assert len(sh_plants.run_sh_plants().report.refused_controls) == 8
 
 
 def test_every_changed_byte_of_the_game_is_noticed():
@@ -307,7 +303,7 @@ int second(int a)
 @pytest.fixture(params=INSTALLED)
 def workspace(request, tmp_path):
     """A game of one file, linked here from what the compiler makes, and its manifest."""
-    made = compile_once(compiler(request.param), SOURCE, headers={"game.h": HEADER}).unit()
+    made = stage_of(request.param).compile(SOURCE, headers={"game.h": HEADER}).unit()
     names = sorted({s.name for s in made.symbols if s.storage_class == "undefined" and s.name})
     symbols = {name: 0x06050000 + 0x10 * at for at, name in enumerate(names)}
     places = {".text": TEXT_VA, DATA: fx.DATA_VA + 0x400}
@@ -335,7 +331,8 @@ def workspace(request, tmp_path):
     return tmp_path
 
 
-def test_manifest_with_a_real_compiler(workspace, capsys):
+def test_manifest_with_a_real_compiler(workspace, capsys, monkeypatch):
+    monkeypatch.setattr(sh2_manifest, "staged", same_folder)
     path = workspace / "manifest.json"
     run = ["sh2-verify", "--manifest", str(path)]
     assert dp.main(run) == 0, capsys.readouterr().out
@@ -370,12 +367,13 @@ def test_manifest_with_a_real_compiler(workspace, capsys):
 
 
 @pytest.mark.parametrize(("name", "family"), [(INSTALLED[0], "shc"), (INSTALLED[2], "gnu_sh")])
-def test_matrix_finds_the_flags_and_lists_the_open_ones(name, family):
+def test_matrix_finds_the_flags_and_lists_the_open_ones(name, family, monkeypatch):
+    monkeypatch.setattr(sh2_matrix, "staged", lambda found: staged(found, LIMIT_S))
     source = "int triple(int a)\n{\n  int i, s = 0;\n  for (i = 0; i < a; i++) s += i * 77777;\n  return s;\n}\n"
     found = compiler(name)
     axes = {family: AXES[family][:2]}
     wanted = axes[family][0].options[1]
-    unit = compile_once(found, source, wanted).unit()
+    unit = compiled(name, source, wanted).unit()
     image = parse_flat_image(next(s.data for s in unit.sections if s.executable), FlatSpec(TEXT_VA))
     result = run_matrix(image, [Anchor("triple", TEXT_VA, "loop_branch", source)], [found], axes=axes)
     assert result.best.exact == 1 and result.best.vector.choice[0] == 1
@@ -390,7 +388,7 @@ def test_matrix_finds_the_flags_and_lists_the_open_ones(name, family):
 
 def test_command_line(capsys):
     assert dp.main(["sh2-verify", "--plant"]) == 0
-    assert "39/39 faults rejected, 0/17 controls refused" in capsys.readouterr().out
+    assert "45/45 faults rejected, 0/20 controls refused" in capsys.readouterr().out
     assert dp.main(["sh2-probe", "--image", "missing.bin", "--base", "06000000"]) == 2
     with pytest.raises(SystemExit):
         dp.main(["sh2-verify"])

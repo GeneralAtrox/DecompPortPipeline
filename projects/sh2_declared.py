@@ -76,11 +76,14 @@ def text_at(tokens: Sequence[Token], at: int) -> str:
 
 def opened(tokens: Sequence[Token], at: int) -> list[Token] | None:
     """The names between the `struct` at `at` and its `{`, or None if it opens none. Any name but
-    the tag is a macro: `struct PACKED Actor {`. `struct Actor f(int a) {` begins a function."""
+    the tag is a macro: `struct PACKED Actor {`. `struct Actor f(int a) {` begins a function, and so
+    does `struct Actor (f)(int a) {`."""
     names, at = [], at + 1
+    first = at + 1
     while at < len(tokens):
         if tokens[at].text == "{":
-            return names if len(names) < 2 or tokens[at - 1].text != ")" else None
+            is_function = len(names) > 1 or bool(names) and _is_function(tokens[first:at])
+            return None if is_function and tokens[at - 1].text == ")" else names
         if tokens[at].text == "(":
             at = behind(tokens, at)
         elif tokens[at].kind == "name":
@@ -89,6 +92,23 @@ def opened(tokens: Sequence[Token], at: int) -> list[Token] | None:
         else:
             return None
     return None
+
+
+def _is_function(brackets: Sequence[Token]) -> bool:
+    """Whether what stands behind `struct Actor` declares a function: `(f)(int a)`, `(*f(int a))(int)`
+    or `(f(int a))`. Else it belongs to a macro or an attribute, as in `struct ALIGNED(4) {`."""
+    if text_at(brackets, 0) != "(":
+        return False
+    if behind(brackets, 0) < len(brackets):
+        return True
+    at = 1
+    while text_at(brackets, at) in ("(", "*", *QUALIFIERS):
+        at += 1
+    is_name = at < len(brackets) and brackets[at].kind == "name"
+    at += 1
+    while text_at(brackets, at) == ")":
+        at += 1
+    return is_name and text_at(brackets, at) == "(" and brackets[at + 1].kind != "number"
 
 
 def tags(tokens: Sequence[Token], known: Collection[str] = ()) -> Iterator[Token]:

@@ -17,7 +17,8 @@ from matching.sh_review_plants import GAME, of_c
 from matching.sh_verify import LAYOUT
 from projects.sh2_lint import LOCAL_EXTERN
 
-# Common symbols: `second` is `int second[2];` at the next multiple of four behind `first`
+# Common symbols: `second` is `int second[2];` at the next multiple of four behind `first`. The room
+# counts no bytes between them, except where a fault is that it was measured from end to end.
 
 
 def _hidden_sizes() -> list[Outcome]:
@@ -28,7 +29,7 @@ def _hidden_sizes() -> list[Outcome]:
             ("short[4] for short[3]", (8, 8), 16, {}, 8, 4),
             ("char[8] for short[3], and for int[2]", (8, 8), 16, {}, 8, 1),
             ("short[3], its size given", (6, 8), 16, {"first": 8}, 8, 4),
-            ("char[11] for int[2]", (1, 11), 12, {"first": 1}, 4, 1),
+            ("char[11] for int[2]", (1, 11), 9, {"first": 1}, 4, 1),
         ):  # fmt: skip
             report = storage(kind, sizes, room, own, FIRST + distance, alignment=alignment)
             found.append(judged(f"{kind}, {name}", report, LAYOUT))
@@ -37,8 +38,8 @@ def _hidden_sizes() -> list[Outcome]:
 
 def _size_errors() -> list[str]:
     rows: list[tuple[tuple[int, int], int | None, Mapping[str, int], int, int]] = [
-        ((8, 8), 16, {"first": 8}, 8, 4), ((6, 8), 16, {"first": 6}, 8, 4), ((4, 8), 12, {"first": 4}, 4, 4),
-        ((1, 8), 12, {"first": 1}, 4, 4),
+        ((8, 8), 16, {"first": 8}, 8, 4), ((6, 8), 14, {"first": 6}, 8, 4), ((4, 8), 12, {"first": 4}, 4, 4),
+        ((1, 8), 9, {"first": 1}, 4, 4),
         ((3, 2), 5, {"first": 3}, 3, 1), ((3, 2), None, {"first": 3, "second": 2}, 5, 1),
         ((3, 2), 5, {"first": 3, "second": 2}, 5, 1),
     ]  # fmt: skip

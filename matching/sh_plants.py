@@ -13,6 +13,7 @@ from formats.elf import parse_elf_object
 from formats.sysrof import parse_sysrof_object
 from matching import sh_fixtures as fx
 from matching.sh_fixtures import BSS, DATA, Content, Fixture, Reloc, patched, words
+from matching.sh_closing_plants import CLOSING_CONTROLS, CLOSING_FAULTS
 from matching.sh_confirm_plants import CONFIRM_CONTROLS, CONFIRM_FAULTS
 from matching.sh_gate_plants import GATE_CONTROLS, GATE_FAULTS
 from matching.sh_outcomes import (
@@ -279,6 +280,7 @@ FAULTS: dict[str, Callable[[], list[Outcome]]] = {
     **GATE_FAULTS,
     **CONFIRM_FAULTS,
     **RECHECK_FAULTS,
+    **CLOSING_FAULTS,
 }
 
 
@@ -313,6 +315,7 @@ CONTROLS: dict[str, Callable[[], list[str]]] = {
     **GATE_CONTROLS,
     **CONFIRM_CONTROLS,
     **RECHECK_CONTROLS,
+    **CLOSING_CONTROLS,
 }
 
 

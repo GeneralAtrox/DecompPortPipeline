@@ -5,7 +5,7 @@ This is no compiler: text that does not parse is read as values, so that no call
 """
 from __future__ import annotations
 
-from typing import Iterator, Sequence
+from typing import Sequence
 
 from projects.sh2_branches import Given
 from projects.sh2_c_text import Token
@@ -13,7 +13,6 @@ from projects.sh2_compiler_names import is_built_in
 from projects.sh2_declared import (
     BASE_TYPES,
     KEYWORDS,
-    OPEN,
     QUALIFIERS,
     TYPE_WORDS,
     TYPEOF,
@@ -21,33 +20,20 @@ from projects.sh2_declared import (
     opened,
     text_at,
 )
+from projects.sh2_operators import (
+    behind_operator,
+    colon,
+    inside,
+    is_member,
+    operator_at,
+    pieces,
+    text_kind,
+)
 from projects.sh2_scopes import PLAIN, SOME_VALUE, UNKNOWN, Scope, Shapes, as_value, pointed, result
 
 FILE, BLOCK, PARAMETER = "declared here, but defined in another file", "declared inside a function", ""
 _WITH_CONDITION = ("if", "while", "switch", "for")
 _SIZES = ("sizeof", "__alignof__", "__alignof")
-_LONG_OPERATORS = {"==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "->", "++", "--", "+=", "-=", "*=",
-                   "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}  # fmt: skip
-_BEFORE_OPERAND = ("(", "*", "&", "+", "-", "!", "~")
-
-
-def inside(tokens: Sequence[Token], at: int) -> Sequence[Token]:
-    """What the bracket that opens at `at` holds."""
-    end = behind(tokens, at)
-    is_closed = end - at > 1 and tokens[end - 1].text == {"(": ")", "[": "]", "{": "}"}[tokens[at].text]
-    return tokens[at + 1 : end - is_closed]
-
-
-def pieces(tokens: Sequence[Token], mark: str) -> Iterator[Sequence[Token]]:
-    """`tokens` between each `mark` that is in no bracket."""
-    start = at = 0
-    while at < len(tokens):
-        if tokens[at].text == mark:
-            yield tokens[start:at]
-            start = at + 1
-        at = behind(tokens, at) if tokens[at].text in OPEN else at + 1
-    if start < len(tokens):
-        yield tokens[start:]
 
 
 class Reader:
@@ -98,7 +84,7 @@ class Reader:
     def _is_called(self, tokens: Sequence[Token], at: int, scope: Scope) -> bool:
         """Whether the name at `at` is called, as `name(1)` or as `(name)(1)`, and is no member."""
         before, after = at - 1, at + 1
-        if _is_member(tokens, at):
+        if is_member(tokens, at):
             return False
         while before >= 0 and tokens[before].text == "(" and text_at(tokens, after) == ")":
             before, after = before - 1, after + 1
@@ -129,7 +115,7 @@ class Reader:
         while at < len(tokens):
             shapes, end = self._operand(tokens, at, scope)
             found, is_one = (shapes if at == 0 else found | shapes), end >= len(tokens) and at == 0
-            at = _behind_operator(tokens, end)
+            at = behind_operator(tokens, end)
         return found if is_one else as_value(found)
 
     def _operand(self, tokens: Sequence[Token], at: int, scope: Scope) -> tuple[Shapes, int]:
@@ -141,17 +127,27 @@ class Reader:
                 return pointed(shapes), end
             return Shapes(f"*{s}" for s in shapes) if text == "&" else as_value(shapes | PLAIN), end
         if text in _SIZES:
-            is_type = after == "(" and self._is_type(tokens, at + 2, scope)[0]
-            return PLAIN, behind(tokens, at + 1) if is_type else self._operand(tokens, at + 1, scope)[1]
+            is_type, is_other = self._is_type(tokens, at + 2, scope) if after == "(" else (False, True)
+            if not is_type:
+                return PLAIN, self._operand(tokens, at + 1, scope)[1]
+            end = behind(tokens, at + 1)
+            return PLAIN, self._behind_value(tokens, end, PLAIN, scope)[1] if is_other else end
         if at >= len(tokens) or tokens[at].kind == "mark" and text != "(":
             return PLAIN, at + 1
         end = at + 1
+        is_type, is_other = self._is_type(tokens, at + 1, scope) if text == "(" else (False, True)
         if text == "(" and after == "{":
             shapes, end = SOME_VALUE, behind(tokens, at)
-        elif text == "(" and self._is_type(tokens, at + 1, scope)[0]:
+        elif is_type:
             shapes, end = self._type_name(inside(tokens, at), scope), behind(tokens, at)
             if text_at(tokens, end) != "{":  # what is cast does not matter
-                return shapes, self._operand(tokens, end, scope)[1]
+                others, far = self._operand(tokens, end, scope)
+                if not is_other:
+                    return shapes, far
+                value, end = self._shape(inside(tokens, at), scope), behind(tokens, at)
+                value, end = self._behind_value(tokens, end, value, scope)
+                # `(P)[0]`, or `(P) + x`, where `P` is a type in one branch of `#if` and none in another
+                return shapes | (as_value(value | others) if end < far else value), max(end, far)
             end = behind(tokens, end)
         elif text == "(":
             shapes, end = self._shape(inside(tokens, at), scope), behind(tokens, at)
@@ -160,14 +156,24 @@ class Reader:
             shapes = Shapes().union(*(m.shapes if m else UNKNOWN for m in meanings))
         else:
             shapes = Shapes({"["}) if tokens[at].kind == "text" else PLAIN
+        return self._behind_value(tokens, end, shapes, scope)
+
+    def _behind_value(
+        self, tokens: Sequence[Token], end: int, shapes: Shapes, scope: Scope
+    ) -> tuple[Shapes, int]:
+        """What `[0]`, `(1)`, `.x`, `->x`, `++` and `--` from `end` on make of a value."""
         while end < len(tokens):
-            text, is_arrow = tokens[end].text, _operator(tokens, end) == "->"
-            if text == "[" or text == "(":
-                shapes, end = pointed(shapes) if text == "[" else result(shapes), behind(tokens, end)
+            text, is_arrow = tokens[end].text, operator_at(tokens, end) == "->"
+            if text == "[":
+                if not all(shapes) and (index := self._shape(inside(tokens, end), scope) - PLAIN):
+                    shapes = (shapes | index) - PLAIN  # `0[p]` is `p[0]`
+                shapes, end = pointed(shapes), behind(tokens, end)
+            elif text == "(":
+                shapes, end = result(shapes), behind(tokens, end)
             elif text == "." or is_arrow:
                 end += 2 + is_arrow
                 shapes = Shapes(self._members.get(text_at(tokens, end - 1), SOME_VALUE))
-            elif _operator(tokens, end) in ("++", "--"):
+            elif operator_at(tokens, end) in ("++", "--"):
                 shapes, end = as_value(shapes), end + 2
             else:
                 break
@@ -327,7 +333,7 @@ class Reader:
                 self.expression(inside(tokens, at + 1), scope)
                 at = behind(tokens, at + 1)
             elif text == "case":
-                end = _colon(tokens, at)
+                end = colon(tokens, at)
                 self.expression(tokens[at:end], scope)
                 at = end + 1
             elif tokens[at].kind == "name" and after == ":":
@@ -347,48 +353,3 @@ class Reader:
             if not is_other:
                 return
         self.expression(tokens, scope)
-
-
-def text_kind(tokens: Sequence[Token], at: int) -> str:
-    return tokens[at].kind if at < len(tokens) else ""
-
-
-def _colon(tokens: Sequence[Token], at: int) -> int:
-    """Where the `:` of the `case` at `at` is, behind any that belong to a `?`."""
-    asked = 0
-    while at < len(tokens):
-        if tokens[at].text == ":" and not asked:
-            break
-        asked += (tokens[at].text == "?") - (tokens[at].text == ":")
-        at = behind(tokens, at) if tokens[at].text in OPEN else at + 1
-    return at
-
-
-def _is_member(tokens: Sequence[Token], at: int) -> bool:
-    """Whether `.` or `->` stands in front of `at`. `a-->b` is `a-- > b`."""
-    at -= 1
-    if at < 1 or tokens[at].text != ">" or not tokens[at].is_joined:
-        return at >= 0 and tokens[at].text == "."
-    first = at
-    while first > 0 and tokens[first - 1].text == "-" and tokens[first].is_joined:
-        first -= 1
-    return (at - first) % 2 == 1
-
-
-def _operator(tokens: Sequence[Token], at: int) -> str:
-    """The longest operator that begins at `at`. Each of its marks is a token here."""
-    text = text_at(tokens, at)
-    for token in tokens[at + 1 : at + 3]:
-        if not token.is_joined or text + token.text not in _LONG_OPERATORS:
-            break
-        text += token.text
-    return text
-
-
-def _behind_operator(tokens: Sequence[Token], at: int) -> int:
-    """Where the operand behind the operator at `at` begins."""
-    if text_kind(tokens, at) == "mark":
-        at += len(_operator(tokens, at)) // len(tokens[at].text)
-    while text_kind(tokens, at) == "mark" and tokens[at].text not in _BEFORE_OPERAND:
-        at += 1  # `a ? : b`, or something that is no C
-    return at
