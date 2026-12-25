@@ -187,7 +187,7 @@ def plants(programs):
 
 
 def test_every_planted_fault_is_refused_for_the_right_reason(plants):
-    assert plants.report.planted == len(FAULTS) == 39
+    assert plants.report.planted == len(FAULTS) == 41
     assert not plants.report.survived, plants.as_json()
     for outcomes in plants.faults.values():
         assert outcomes and all(outcome.refused for outcome in outcomes)

@@ -139,7 +139,7 @@ _BIG_LOOPS = {
 }  # fmt: skip
 
 
-class _Unit:
+class Unit:
     """Sources with several functions, and the original that the linker makes of one of them."""
 
     def __init__(self, stage: Stage, is_ltcg: bool, source: str) -> None:
@@ -170,7 +170,7 @@ def _without_next(text: str) -> str:
 
 
 def _neighbours(stage: Stage, is_ltcg: bool, where: str) -> Iterator[Row]:
-    made = partial(_Unit, stage, is_ltcg)
+    made = partial(Unit, stage, is_ltcg)
     passed, outside, below = ("".join(texts.values()) for texts in (_PASSED, _OUTSIDE, _BELOW))
     unit = made(_A + _B + passed + _KEEP_A + _KEEP_B)
     changed = unit.compile(_A + _B.replace("{ 5,", "{ 0xDEADBEEF,") + passed + _KEEP_A + _KEEP_B)
@@ -204,7 +204,7 @@ def _neighbours(stage: Stage, is_ltcg: bool, where: str) -> Iterator[Row]:
 
 def _far_places(stage: Stage, is_ltcg: bool, where: str) -> Iterator[Row]:
     behind, below = "".join(_FAR.values()), "".join(_FAR_BELOW.values())
-    unit = _Unit(stage, is_ltcg, _BIG_A + _BIG_B + behind + below + _KEEP_A + _KEEP_B)
+    unit = Unit(stage, is_ltcg, _BIG_A + _BIG_B + behind + below + _KEEP_A + _KEEP_B)
     if unit.names["s_b"] != unit.names["s_a"] + 0x10000:
         raise ValueError("the linker has put the static variables elsewhere")
     only_a, only_b = unit.compile(_BIG_A + behind + _KEEP_A), unit.compile(_BIG_B + below + _KEEP_B)
@@ -215,7 +215,7 @@ def _far_places(stage: Stage, is_ltcg: bool, where: str) -> Iterator[Row]:
     for variant, place in _TABLES.items():
         text = _IN_CONSTANTS.replace("@", place)
         variables = _B + _A if "before" in variant else _A + _B
-        unit = _Unit(stage, is_ltcg, variables + text + _KEEP_A + _KEEP_B)
+        unit = Unit(stage, is_ltcg, variables + text + _KEEP_A + _KEEP_B)
         found = unit.judge(unit.compile(_A + text + _KEEP_A), "?pointed@@YAHH@Z").kinds
         yield "F38", f"{variant}, {where}", {WORD, ADDRESS}, found
 
@@ -223,15 +223,15 @@ def _far_places(stage: Stage, is_ltcg: bool, where: str) -> Iterator[Row]:
 def _beside_foreign(stage: Stage, is_ltcg: bool) -> dict[str, list[Verdict]]:
     loops, passed = "".join(_LOOPS.values()), "".join(_PASSED.values())
     first, last = "int g_first[3] = { 7, 7, 7 };\n", "int g_last[4] = { 9, 9, 9, 9 };\n"
-    unit = _Unit(stage, is_ltcg, first + _A + last + loops + _KEEP_A)
+    unit = Unit(stage, is_ltcg, first + _A + last + loops + _KEEP_A)
     code = unit.compile(_A + loops + _KEEP_A)
     found = {"C16": [unit.judge(code, name) for name in _LOOPS]}
     loops = "".join(_BIG_LOOPS.values())
-    unit = _Unit(stage, is_ltcg, first + _BIG_A + last + loops + _KEEP_A)
+    unit = Unit(stage, is_ltcg, first + _BIG_A + last + loops + _KEEP_A)
     code = unit.compile(_BIG_A + loops + _KEEP_A)
     found["C19"] = [unit.judge(code, name) for name in _BIG_LOOPS]
     source = _A + _B + passed + _KEEP_A + _KEEP_B
-    unit = _Unit(stage, is_ltcg, source)
+    unit = Unit(stage, is_ltcg, source)
     code = unit.compile(source)
     return found | {"C17": [unit.judge(code, name) for name in _PASSED]}
 

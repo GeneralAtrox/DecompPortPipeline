@@ -49,6 +49,7 @@ _NO_SOURCE = frozenset({19, 83, 339, 371, 598, 854})
 _MILLICODE = re.compile(r"_*(save|rest)(?:gprlr|gpr|fpr|vmx)_\d+")
 _LOADS, _STORES_D = frozenset({*range(32, 36), *range(40, 44), 46, *range(48, 52), 58}), frozenset({
     *range(36, 40), 44, 45, 47, *range(52, 56), 62})  # fmt: skip
+_WITH_R0 = frozenset({7, 8, 10, 11, 12, 13})  # where a register 0 is r0; in an address it is the number 0
 _UPDATES = frozenset({33, 35, 37, 39, 41, 43, 45, 49, 51, 53, 55})
 
 
@@ -174,7 +175,7 @@ class _Follower:
             self._branch(index, word, state)
             return
         made: dict[int, _Facts] = {}
-        based = state.get(ra, NOWHERE) if ra else frozenset()
+        based = state.get(ra, NOWHERE) if ra or opcode in _WITH_R0 else _SET
         if index == self._index:
             made[rd] = frozenset({_LIMIT})
         elif index in self._own:
@@ -182,7 +183,7 @@ class _Follower:
         elif moved := copied_register(word):
             made[moved[0]] = state.get(moved[1], NOWHERE)
         elif opcode in (12, 13, 14, 15):
-            made[rd] = self._moved(based, signed(word & 0xFFFF, 16) << 16 * (opcode == 15)) if ra else _SET
+            made[rd] = self._moved(based, signed(word & 0xFFFF, 16) << 16 * (opcode == 15))
         elif opcode in (10, 11):
             self._compared(based, NOWHERE)
         elif opcode in _LOADS or opcode in _STORES_D:
@@ -190,7 +191,7 @@ class _Follower:
         elif opcode == 31:
             self._extended(word, state, made)
         elif opcode == 4 and word & 3 == 3 and not word & 0x30:
-            self._reached(based | state.get(rb, NOWHERE))
+            self._reached(based | state.get(rb, NOWHERE), bool(ra))
         elif opcode in (20, 21, 23, 30):
             source = state.get(rd, NOWHERE)
             whole = opcode == 21 and word & 0xFFFE == 0x3E or opcode == 30 and word & 0xFFFE == 0x20
@@ -235,9 +236,10 @@ class _Follower:
             if one & _TOLD and not (other and other <= _RELATED | {_DISTANCE}):
                 self._has_strangers = True
 
-    def _reached(self, facts: _Facts) -> None:
-        """An address is made of these registers, and something is there."""
-        self._refuse(facts, _TRACKED - _ADDRESSES if self._is_before else _TRACKED)
+    def _reached(self, facts: _Facts, is_sum: bool) -> None:
+        """An address is made of these registers, and something is there. Without a sum it is what one
+        of them holds, and nothing brings that into the variable."""
+        self._refuse(facts, _TRACKED - _ADDRESSES if self._is_before and is_sum else _TRACKED)
 
     def _memory(self, word: int, state: _State, based: _Facts, made: dict[int, _Facts]) -> None:
         opcode, rd, ra = word >> 26, word >> 21 & 31, word >> 16 & 31
@@ -266,9 +268,10 @@ class _Follower:
         rd, ra, rb, extended = word >> 21 & 31, word >> 16 & 31, word >> 11 & 31, word >> 1 & 0x3FF
         source, first, second = (state.get(place, NOWHERE) for place in (rd, ra, rb))
         if extended in _REACHES:
+            first = first if ra else _SET
             if extended in _STORES_X:
                 self._refuse(source, _TOLD)
-            self._reached(second | first if ra else second)
+            self._reached(first | second, bool(ra))
             if _OWN in first | second or self._is_before and (first | second) & _ADDRESSES:
                 made[ra] = frozenset({_OWN})
         elif extended in (0, 32, 4, 68):

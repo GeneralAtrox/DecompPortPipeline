@@ -13,7 +13,7 @@ from arch.ppc_vmx128 import is_vector
 from modes.lint_text import Finding, blanked, joined, line_of
 from modes.mode_a_lint import LintPolicy, LintReport, lint_source
 from projects.x360_reach import TextTooLarge, vector_uses
-from projects.x360_text import UnreadableText
+from projects.x360_text import UnreadableText, without_loose_joints
 
 DUPLICATE_TYPE, RAW_BYTES = "duplicate_header_type", "raw-bytes"
 FORCED, PLACEHOLDER, UNREADABLE = "forced-intrinsic", "placeholder-name", "unreadable-text"
@@ -111,4 +111,6 @@ def lint_x360(
     text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str = "", flags: Sequence[str] = ()
 ) -> LintReport:
     """Judge one source for the function that it is to match."""
+    text = without_loose_joints(text)
+    shared = {own: without_loose_joints(header) for own, header in shared.items()}
     return lint_source(text, path, x360_policy(shared, words, name, flags), beside=shared.values())

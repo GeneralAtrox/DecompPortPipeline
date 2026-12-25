@@ -212,23 +212,28 @@ class Places:
         return found
 
     def _follow_indexed(self, bases: Mapping[int, Place], numbers: Mapping[int, frozenset[int]]) -> None:
-        """The same for an index that is a number, such as the 16 of `lvx v0, r11, r10`."""
+        """The same for an index that is a number, such as the 16 of `lvx v0, r11, r10`. A first
+        register 0 is not r0 but the number 0, as in `lvx v0, 0, r11`; a second one is r0."""
         words, is_code = self._words, self._is_code
         uses = {i: word for i, word in enumerate(words) if is_code[i] and _indexed(word) is not None}
-        if not uses or not numbers:
+        if not uses:
             return
 
         def held(origins: Set[int], shift: int) -> dict[int, frozenset[int]]:
-            return self._held(origins, {index: word >> shift & 31 for index, word in uses.items()}, is_partial=True)
+            registers = {index: word >> shift & 31 for index, word in uses.items() if shift == 11 or word >> 16 & 31}
+            return self._held(origins, registers, is_partial=True)
 
-        places, counts = (held(bases.keys(), 16), held(bases.keys(), 11)), (held(numbers.keys(), 11), held(numbers.keys(), 16))
+        first, second = ((held(bases.keys(), shift), held(numbers.keys(), shift)) for shift in (16, 11))
         for index, word in uses.items():
-            for place, count in zip(places, counts):
-                distances = {own for number in count[index] for own in numbers[number]}
-                pairs = {(bases[origin], distance) for origin in place[index] for distance in distances}
+            for (places, _), (_, counts) in ((first, second), (second, first)):
+                origins = places.get(index, frozenset())
+                distances = {own for number in counts.get(index, ()) for own in numbers[number]}
+                if index not in counts:  # the first register is the number 0
+                    distances = {0}
+                pairs = {(bases[origin], distance) for origin in origins for distance in distances}
                 wrong = [pair for pair in pairs if not self._touches(*pair, _indexed(word))]
                 # Of several addresses with several numbers not every pair has to be possible.
-                if len(wrong) == len(pairs) or min(len(place[index]), len(distances)) == 1:
+                if len(wrong) == len(pairs) or min(len(origins), len(distances)) == 1:
                     for (target, address), distance in sorted(wrong, key=lambda pair: (pair[0][1], pair[1])):
                         self._outside(target, distance, address, index, _VECTOR)
 
