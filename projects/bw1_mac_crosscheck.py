@@ -21,6 +21,7 @@ ERROR (exit 1):
                  header declares, if configure.py has the file as Matching. Never where the Windows binary calls it
   inline-marked-null   `null` on an inline function that a function with a Mac address calls
 REVIEW (exit 0, or 1 with --strict):
+  missing-slot   an address comment without a Mac slot that the change did not edit, on a declaration that it did
   false-null     the same, where only the name agrees: another template instance, or parameters that do not fit
   unparsed       `null`/`inlined` on something this script cannot name: check it by hand
   moved          `null`/`inlined`, but a similarly named class or function on Mac is still unclaimed
@@ -30,11 +31,12 @@ REVIEW (exit 0, or 1 with --strict):
                  function that nothing in the sources uses, where that binary is absent or the function is inline
   inline-marked-null   `null` on an inline function that the Windows binary calls
   unjustified-null     `null` on a function that a function with a Mac address calls; without the Windows binary also
-                 one that nothing in the sources calls although 1.00, linked with /OPT:REF, kept it
+                 one that nothing in the sources calls although 1.00, linked with /OPT:REF, kept it. Also `null` on
+                 data that a function with a Mac address uses, unless that build folded the constant into its code
   callees        functions the Mac body calls and ours does not name, and the reverse
   untouched      the same faults on lines of a touched file that the change did not edit: never fail; the first few
                  of the unit's own header are listed, the rest counted (-v lists all)
-CHECKLIST        names Mac cannot confirm (`null` functions, new #defines): list them in the PR description
+CHECKLIST        names Mac cannot confirm (`null` functions and data, new #defines): list them in the PR description
 
   python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout    # working tree vs merge-base(origin/main)
   python C:/path/to/pipeline/projects/bw1_mac_crosscheck.py --base origin/main

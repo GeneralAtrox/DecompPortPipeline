@@ -64,6 +64,110 @@ def _called(comment: str, body: str, caller: str = "01000000", guard: str = "") 
     }
 
 
+def _data_user(body: str, *, params: str = "", before: str = "", comment: str = "BW1WCI 00906bb4 BW1MCI119 null",
+               caller: str = "01633410", declared: str = "const float Tolerance = 0.8f;", path: str = "src/Black/Die.cpp") -> str:
+    """Why a wave refers a `null` on data to a function that uses it, as PR #2281's Die::GetRotationsFromAngle did, or ''."""
+    files = {
+        "src/Black/Die.h": f"class Die\n{{\npublic:\n\t// BW1WCI 00528f00 BW1MCI119 {caller}\n\tlong GetRotations({params});\n}};\n",
+        path: f"{before}// {comment}\n{declared}\nlong Die::GetRotations({params})\n{{\n{body}\n}}\n",
+    }
+    found = [f for fs in check_wave_mac_annotations(files).values() for f in fs if "has a Mac address and uses it" in f.text]
+    if any((f.rule, f.severity) != ("unjustified_null", "review") for f in found) or "unjustified_null" in _lint_wave_bans(files):
+        return "not a review"
+    return found[0].text if found else ""
+
+
+def _data_faults() -> dict[str, bool]:
+    """`null` on data that a function with a Mac address uses: each is a review that names the function."""
+    static = {"comment": "BW1WCI 00906bb8 BW1MCI119 null", "declared": "const int Die::MinRolls = 4;"}
+    uses = {
+        "read": _data_user("\treturn 1.0f - Tolerance;"),
+        "table": _data_user("\treturn Values[1][2];", declared="const long Values[4][4] = {\n\t{1, 5, 6, 2},\n};"),
+        "factor, not a pointer": _data_user("\tfloat low = 2.0f, high = low * Tolerance;\n\treturn high;"),
+        "factor in an initialiser": _data_user("\tfloat all[] = {x * Tolerance, x};\n\treturn all[0];", params="float x"),
+        "after the block of a local": _data_user("\t{\n\t\tfloat Tolerance = 1.0f;\n\t}\n\treturn Tolerance;"),
+        "past a local of the same name": _data_user("\tfloat Tolerance = 1.0f;\n\treturn ::Tolerance;"),
+        "&& a call in if": _data_user("\tif (Tolerance && Check(x)) return 1;\n\treturn 0;"),
+        "&& a comparison in if": _data_user("\tif (Tolerance && x == 1.0f) return 1;\n\treturn 0;"),
+        "product compared in if": _data_user("\tif (Tolerance * x == 1.0f) return 1;\n\treturn 0;"),
+        "factor of a call in if": _data_user("\tif (Tolerance * Check(x) > 1.0f) return 1;\n\treturn 0;"),
+        "mask of a call in switch": _data_user("\tswitch (Tolerance & Flags(x)) {}\n\treturn 0;"),
+        "&& a call in while": _data_user("\twhile (Tolerance && Step()) {}\n\treturn 0;"),
+        "product compared in for": _data_user("\tfor (Tolerance * x == 1.0f; x < 4;) {}\n\treturn 0;"),
+        "product compared in a statement": _data_user("\tTolerance * x == 1.0f;\n\treturn 0;"),
+        "&& a call in a statement": _data_user("\tTolerance && Check(x);\n\treturn 0;"),
+        "global, qualified": _data_user("\treturn ::Tolerance;"),
+        "global, after a comparison": _data_user("\treturn x < 4 && x > ::Tolerance;"),
+        "global, after a comparison in a ternary": _data_user("\treturn cond ? x < f(1) : y > ::Tolerance;"),
+        "global, after a comparison of two numbers": _data_user("\treturn 1 < 2 && x > ::Tolerance;"),
+        "global, after a shift and a comparison": _data_user("\treturn x << 2 > ::Tolerance;"),
+        "global, after a comparison alone": _data_user("\treturn x > ::Tolerance;"),
+        "after a pointer to const of that type": _data_user("\tconst Tolerance* p = Get();\n\treturn Tolerance;"),
+        "after a reference to const of that type": _data_user("\tstatic const Tolerance& r = Get();\n\treturn Tolerance;"),
+        "after an object of that struct": _data_user("\tstruct Tolerance limit;\n\treturn Tolerance;"),
+        "after a pointer to const in if": _data_user("\tif (const Tolerance* p = Get()) return 1;\n\treturn Tolerance;"),
+        "global, after a cast": _data_user("\treturn (long)::Tolerance;"),
+        "class static, bare": _data_user("\treturn MinRolls;", **static),
+        "class static, qualified": _data_user("\treturn Die::MinRolls;", **static),
+        "class static, of a nested template": _data_user("\treturn Die<Box<int> >::MinRolls;", **static),
+        "class static, of a template with <": _data_user("\treturn Die<1 < 2>::MinRolls;", **static),
+        "class static, of a template with <<": _data_user("\treturn x < Die<1 << 4>::MinRolls;", **static),
+    }
+    return {f"null data used on Mac: {name}": "Die::GetRotations(" not in why or "check what" not in why for name, why in uses.items()}
+
+
+def _data_controls() -> dict[str, bool]:
+    """`null` on data that no function with a Mac address is shown to use."""
+    use = "\treturn Tolerance;"
+    static = {"comment": "BW1WCI 00906bb8 BW1MCI119 null", "declared": "const int Die::MinRolls = 4;"}
+    uses = {
+        "unused": _data_user("\treturn 0;"),
+        "in a comment and a string": _data_user('\t// Tolerance\n\treturn Find("Tolerance");'),
+        "caller is null too": _data_user(use, caller="null"),
+        "caller is inlined": _data_user(use, caller="inlined"),
+        "data under _WIN32": _data_user(use, before="#ifdef _WIN32\n", declared="const float Tolerance = 0.8f;\n#endif"),
+        "use under _WIN32": _data_user("#ifdef _WIN32\n\tFind(Tolerance);\n#endif\n\treturn 0;"),
+        "Windows-only file": _data_user(use, path="src/Win32/Die.cpp"),
+        "data of a DLL": _data_user(use, comment="BW1WCI 10008c70 BW1MCI119 null"),
+        "local variable": _data_user("\tfloat Tolerance = 1.0f;\n\treturn Tolerance;"),
+        "second local of a statement": _data_user("\tfloat low = Find(1, 2), *Tolerance;\n\treturn *Tolerance;"),
+        "loop variable": _data_user("\tfor (int Tolerance = 0; Tolerance < 4; Tolerance++) {}\n\treturn 0;"),
+        "parameter": _data_user(use, params="float Tolerance"),
+        "member of an object": _data_user("\treturn die->Tolerance + die.Tolerance + this->Tolerance;", params="Die& die"),
+        "static of another class": _data_user("\treturn Ball::Tolerance;"),
+        "static of a nested template": _data_user("\treturn Foo<Bar<int> >::Tolerance;"),
+        "static of a nested template, closed by >>": _data_user("\treturn Foo<Bar<int>>::Tolerance;"),
+        "static of a deeper template": _data_user("\treturn Foo<A<B<int>, 2>, (3 > 2)>::Tolerance;"),
+        "static of a nested template, from ::": _data_user("\treturn ::Foo<Bar<int> >::Tolerance;"),
+        "static of a nested template in a class": _data_user("\treturn Outer::Inner<A<B> >::Tolerance;"),
+        "static of a template with <": _data_user("\treturn Foo<1 < 2>::Tolerance;"),
+        "static of a template with <=": _data_user("\treturn Foo<1 <= 2>::Tolerance;"),
+        "static of a template with <<": _data_user("\treturn Foo<1 << 4>::Tolerance;"),
+        "static of a template with >>": _data_user("\treturn Foo<16 >> 2>::Tolerance;"),
+        "static of a template with < in a class": _data_user("\treturn Outer::Inner<1 < 2>::Tolerance;"),
+        "static of a template with < in a template": _data_user("\treturn Foo<Bar<1 < 2> >::Tolerance;"),
+        "static of a template with sizeof and <": _data_user("\treturn Foo<sizeof(int) < 8>::Tolerance;"),
+        "static of a template of two types": _data_user("\treturn Map<int, float>::Tolerance + Map<A<1>, B>::Tolerance;"),
+        "static of a template of sizeof and a number": _data_user("\treturn Foo<sizeof(int), 2>::Tolerance;"),
+        "static of a class that a macro names": _data_user("\treturn CLASS(Foo)::Tolerance;"),
+        "pointer declared in if": _data_user("\tif (Tolerance* p = Get()) return 1;\n\treturn 0;"),
+        "reference declared in while": _data_user("\twhile (Tolerance& r = Next()) {}\n\treturn 0;"),
+        "pointer to const declared in if": _data_user("\tif (const Tolerance* p = Get()) return 1;\n\treturn 0;"),
+        "pointer to a struct declared in if": _data_user("\tif (struct Tolerance* p = Get()) return 1;\n\treturn 0;"),
+        "reference to const declared in while": _data_user("\twhile (const Tolerance& r = Next()) {}\n\treturn 0;"),
+        "pointer to const declared": _data_user("\tconst Tolerance* p = Get();\n\treturn 0;"),
+        "const local variable": _data_user("\tconst float Tolerance = 1.0f;\n\treturn Tolerance;"),
+        "pointer declared in for": _data_user("\tfor (Tolerance* p = Get(); p; p++) {}\n\treturn 0;"),
+        "reference to a pointer declared": _data_user("\tTolerance*& r = Next();\n\treturn 0;"),
+        "type of that name": _data_user("\tstruct Tolerance limit;\n\treturn Find((Tolerance*)limit);"),
+        "size only": _data_user("\treturn sizeof(Tolerance);"),
+        "member of the class": _data_user(use, before="class Die\n{\n\tfloat Tolerance;\n};\n"),
+        "class static of another object": _data_user("\treturn ball->MinRolls + Ball::MinRolls;", **static),
+        "class static of another nested template": _data_user("\treturn Foo<Die<int> >::MinRolls + ::MinRolls;", **static),
+    }
+    return {f"null data not shown to be used on Mac: {name}": not why for name, why in uses.items()}
+
+
 def _certain_faults() -> dict[str, bool]:
     """What the changed files prove by themselves: a ban, not a review."""
     static = "// BW1W120 00401000 BW1M119 inlined\nstatic void Unused() {}\n"
@@ -233,4 +337,4 @@ def run_bw1_mac_null_plants() -> PlantReport:
             {_HDR: new_hdr}, before={_HDR: old_hdr}
         ),
     }
-    return judge_plants(faults | _certain_faults(), controls | _uncertain_controls())
+    return judge_plants(faults | _certain_faults() | _data_faults(), controls | _uncertain_controls() | _data_controls())
