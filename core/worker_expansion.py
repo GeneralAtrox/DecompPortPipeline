@@ -22,7 +22,7 @@ from core.c_phases import joined_text
 from core.header_escape import include_folders, shown_folders
 from core.header_opened import PREPROCESS, marked_path, preprocessed
 from core.object_audit import extra_definition
-from core.source_definitions import own_definition
+from core.source_definitions import is_public, own_definition
 from core.unit_lines import aligned
 from core.unit_lock import Parts, changed_unit, was_left_out
 from core.windows_names import names_stream, usual_path
@@ -247,7 +247,9 @@ def expansion_refusal(
         return f"its macros become {why}"
     if unit is None:
         return None
-    left_out = None if before is None else was_left_out(lambda: before, parts, symbol)
+    left_out = None if before is None else was_left_out(
+        lambda: before, parts, symbol, is_public=is_public(unit, symbol)
+    )  # fmt: skip
     extra = baseline_unit and extra_definition(unit, symbol, baseline_unit, left_out, is_proven)
     extra = extra or own_definition(
         unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline,
@@ -255,5 +257,7 @@ def expansion_refusal(
     )  # fmt: skip
     if extra:
         return f"the source also defines {extra}"
-    changed = None if before is None else changed_unit(parts, before, symbol, policy)
+    if before is None:
+        return None
+    changed = changed_unit(parts, before, symbol, policy, is_public=is_public(unit, symbol))
     return f"the source changes more than its function: {changed}" if changed else None

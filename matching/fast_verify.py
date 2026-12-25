@@ -141,7 +141,8 @@ def _compare_references(
             s for s in theirs if compiled.adapter.reloc_field(s.kind, s.offset)[0] in arrived
         ]
         target_place = moved.__getitem__
-    comparer = RelocComparer(target.adapter, compiled.adapter)
+    functions = target.record, compiled.record
+    comparer = RelocComparer(target.adapter, compiled.adapter, functions)
     for one, other, reason in comparer.compare(ours, theirs, target_place):
         found.add(reason, one and one.offset, other and other.offset)
 
@@ -301,7 +302,8 @@ def _shifted_view(
     ]  # fmt: skip
     alignment.target.record = dataclasses.replace(target.record, relocs=tuple(sites))
     notes, differing = [], set()
-    comparer = RelocComparer(target.adapter, compiled.adapter)
+    functions = target.record, compiled.record
+    comparer = RelocComparer(target.adapter, compiled.adapter, functions)
     paired = [counterparts[place] for place in sorted(map(target.field_start, sites))]
     problems = [
         (one or other, reason) for one, other, reason in comparer.compare(sites, paired)

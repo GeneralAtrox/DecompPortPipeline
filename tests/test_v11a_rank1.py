@@ -21,6 +21,16 @@ from core.lock_plants import CONTROLS as LOCK_CONTROLS
 from core.lock_plants import FAULTS as LOCK_FAULTS
 from core.lock_plants import LOCAL_CONTROLS, LOCAL_FAULTS
 from core.orch_types import FunctionTask
+from core.overload_array import ARRAY
+from core.overload_bound import BOUND
+from core.overload_cases import UNITS as OVERLOADED
+from core.overload_heads import HEADED
+from core.overload_hidden import HIDDEN
+from core.overload_loose import LOOSE
+from core.overload_member import MEMBER
+from core.overload_special import SPECIAL
+from core.overload_templates import TEMPLATED
+from core.overload_tied import TIED
 from core.worker_policy import STRICT, SourcePolicy
 from matching import rewrites_data, rewrites_flow
 from matching.cxx_types import TypedFunction
@@ -98,13 +108,22 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
     faults, controls = inline_plants(work)
     report = judge_plants(faults, controls)
     assert report.passed, (report.survived, report.refused_controls)
-    for compiler in (MSVC, GC):
-        assert {f"{compiler}: {what}" for what in HELPERS} <= faults.keys()
+    for index, compiler in enumerate((MSVC, GC)):
+        helpers = {f"{compiler}: {what}" for what, one in HELPERS.items() if compiler in one.compilers}
+        assert helpers <= faults.keys()
         wanted = {f"{compiler}: {what}" for what, one in CONTROLS.items() if compiler in one.compilers}
         assert wanted <= controls.keys()
         for told in ("", ", from the texts"):
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_FAULTS} <= faults.keys()
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_CONTROLS} <= controls.keys()
+            wanted = {
+                f"an overload changed: {compiler}: {what}{told}"
+                for what, unit in (
+                    OVERLOADED | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE | TIED | MEMBER | ARRAY
+                ).items()
+                if unit.symbols[index]
+            }  # fmt: skip
+            assert wanted <= faults.keys()
         for whats, checks in ((LOCAL_FAULTS, faults), (LOCAL_CONTROLS, controls)):
             told = {f"{compiler}: a unit with {what}, where local ones are allowed" for what in whats}
             assert told <= checks.keys()

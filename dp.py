@@ -147,6 +147,8 @@ def run_plants(as_json: bool) -> int:
         print(f"SURVIVED {name}")
     for name in result["correct_answers_refused"]:
         print(f"REFUSED correct answer: {name}")
+    if not result["codewarriors"]:
+        print("no mwcceppc.exe is installed, so none of its jump tables were planted")
     print(
         f"verify --plant {'ok' if result['passed'] else 'FAIL'}: "
         f"{result['rejected']} of {result['planted']} faults rejected, "

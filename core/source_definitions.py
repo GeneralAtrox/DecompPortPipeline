@@ -25,7 +25,8 @@ from operator import and_
 from typing import NamedTuple
 
 from core.c_phases import code_readings
-from core.definition_scan import _DIRECTIVE, HEADER, OWN, Definition, definitions
+from core.definition_scan import _DIRECTIVE, _behind_type, HEADER, OWN, Definition, definitions
+from core.overloads import _NO_MARKS, Target, has_name
 from core.symbol_scopes import Path, SymbolName, operator_name, symbol_names
 from core.unit_text import Body, blanked, bodies, marked, words
 from formats import ObjectUnit
@@ -35,41 +36,20 @@ _INSTANCE = re.compile(r"\btemplate\b(?!\s*<)")
 _CLASS_TABLE = re.compile(r"\b(?:__vt|__RTTI)(?:__\w*)?\b")  # as CodeWarrior names them
 _WEAK = re.compile(r"\b_*weak_*\b")
 _CALLED = operator_name("()")
-_NO_MARKS = bytes.maketrans(b"\x01\x02", b"  ")
 
 
-def is_same(written: Path, symbol: Path) -> bool:
-    """Whether the name in a text is that of a symbol. None fits any one name, and any number of
-    scopes at the start."""
-    if written[0] is None:
-        written = written[1:]
-        symbol = symbol[-len(written) :]
-    if symbol[0] is None:
-        symbol = symbol[1:]
-        written = written[-len(symbol) :]
-    return len(written) == len(symbol) and all(
-        a is None or b is None or a == b for a, b in zip(written, symbol)
-    )
-
-
-def has_name(found: Iterable[Definition], names: Iterable[SymbolName], is_function: bool) -> bool:
-    """Whether one of the definitions is that of a symbol, or of the function that it is part of."""
-    names = list(names)
-    return any(
-        is_same(one.path, name.within or name.path)
-        for one in found
-        for name in names
-        if one.is_variable == (name.is_start or not is_function and name.within is None)
-    )
-
-
-def _without_target(own: list[Definition], target: tuple[SymbolName, ...]) -> list[Definition]:
+def _without_target(
+    own: list[Definition], target: tuple[SymbolName, ...], is_public: bool
+) -> list[Definition]:
     """The source's definitions but for the one of the function that was asked for. A second one of
-    that name is another overload, and a template may have more instances than one."""
-    for index, one in enumerate(own):
-        if not one.is_template and has_name([one], target, True):
-            return own[:index] + own[index + 1 :]
-    return own
+    that name is another overload, and a template may have more instances than one. Which of them is
+    the target can't be told, so one that other files can see is never left out for a local one, unless
+    the target `is_public`: then it is no local one itself, and any second one that is seen stays."""
+    fits = [one for one in own if not one.is_template and has_name([one], target, True)]
+    if not fits:
+        return own
+    index = own.index(next((one for one in fits if one.is_local != is_public), fits[0]))
+    return own[:index] + own[index + 1 :]
 
 
 def _is_from_no_text(symbol: SymbolDef, names: tuple[SymbolName, ...]) -> bool:
@@ -119,21 +99,6 @@ def _is_comparator(one: Definition, code: str, shared: list[Definition]) -> bool
     )
 
 
-def _is_local(one: Definition, code: str) -> bool:
-    """Whether no other file can see the function: it is in a namespace without a name, in a class
-    inside a function, or `static` and in no class. In doubt it is not."""
-    *scopes, name = one.path
-    if "" in scopes or len(scopes) > 1 and scopes[0] is None:
-        return True
-    is_in_class = any(
-        scope is None or re.search(rf"\b(?:struct|class|union)\s+{scope}\b", code)
-        for scope in scopes
-    )
-    spelled = re.sub(r"^operator(?=\W)", r"operator\\s*", re.escape(_shown((name,))))
-    heads = re.findall(rf"[^;{{}}]*\b{spelled}\s*\([^;{{}}]*\{{", code)
-    return not is_in_class and bool(heads) and all(re.search(r"\bstatic\b", h) for h in heads)
-
-
 def _shown(path: Path) -> str:
     """A path as a source writes it."""
     words = []
@@ -154,18 +119,20 @@ class _Known(NamedTuple):
     weak: int = 0
 
 
-def _without_known(code: str, known: Counter[Body]) -> tuple[str, list[Body]]:
-    """The text without the functions that it had before, and those that are new or changed."""
+def _without_known(code: str, known: Counter[Body], target: Target) -> str:
+    """The text without the functions that it had before, and without the target."""
     code = _DIRECTIVE.sub("", code)
-    left, kept, new, last = Counter(known), [], [], 0
+    left, kept, last = Counter(known), [], 0
+    left[target.among(body for body, *_ in bodies(code))] += 1
     for body, start, end in bodies(code):
+        if _behind_type(blanked(body.text.partition("{")[0])) is not None:
+            continue  # an enumeration, which the head of a function may go on behind
         left[body] -= 1
         if left[body] < 0:
-            new.append(body)
             continue
         kept += [code[last:start], *re.findall(f"[{OWN}{HEADER}]", code[start:end])]
         last = end
-    return "".join(kept) + code[last:], new
+    return "".join(kept) + code[last:]
 
 
 def _special(code: str) -> Iterator[tuple[str, str]]:
@@ -196,28 +163,27 @@ def _known_of(parts: tuple[tuple[bool, bytes], ...]) -> _Known:
 
 
 def _new_definitions(
-    code: str, owned: list[Definition], known: _Known, target: tuple[SymbolName, ...], is_public: bool
+    code: str, owned: list[Definition], known: _Known, target: Target
 ) -> list[Definition]:
-    """What the source defines itself that it did not before, but for the target. A target that
-    `is_public` is no `static` or inline function: such a one is an overload of it."""
+    """What the source defines itself that it did not before, but for the target. If it can't be told
+    which of several overloads that is, each that has changed counts."""
     added = Counter(owned) - known.names
-    overloads = [one for one in added if has_name([one], target, True)]
-    if overloads and any(has_name([one], target, True) for one in known.names):
-        return overloads
-    rest, changed = _without_known(code, known.bodies)
     found = [
-        one for one in definitions(blanked(rest))
+        one for one in definitions(blanked(_without_known(code, known.bodies, target)))
         if one.is_own and not (one.is_variable or one.is_unclear)
     ]  # fmt: skip
-    if not is_public or not all(body.is_hidden for body in changed):
-        found = _without_target(found, target)
-    return found + [one for one in added if one.is_variable]
+    # Where the target was there before, one more of its name is an overload, never the target.
+    is_known = target.among(known.bodies) is not None
+    return found + [
+        one for one in added
+        if one.is_variable or is_known and one not in found and has_name([one], target.names, True)
+    ]  # fmt: skip
 
 
 # --- the audit --------------------------------------------------------------------------------
 
 
-def _is_public(unit: ObjectUnit, name: str) -> bool:
+def is_public(unit: ObjectUnit, name: str) -> bool:
     """Whether the function is one that other files call, and of which there is one copy."""
     symbol = unit.symbol(name)
     home = next((s for s in unit.sections if s.index == symbol.section_index), None)
@@ -241,7 +207,8 @@ def own_definition(
     function was filled in: what that defines may stay, word for word."""
     parts, known = _clean(parts), _Known()
     if baseline_parts is not None:
-        known = _known_of(_clean(baseline_parts))
+        baseline_parts = _clean(baseline_parts)
+        known = _known_of(baseline_parts)
     sections = {section.index: section for section in unit.sections}
     loose = [
         symbol
@@ -268,15 +235,16 @@ def own_definition(
     for code, found in zip(codes, readings):
         others = [d for d in found if d.is_own]
         if baseline_parts is None:
-            others = _without_target(others, target)
+            others = _without_target(others, target, is_public(unit, name))
         else:
-            others = _new_definitions(code, others, known, target, _is_public(unit, name))
+            function = Target(name, baseline_parts, is_public(unit, name))
+            others = _new_definitions(code, others, known, function)
         code = _own_text(blanked(code))
         passed = [one for one in others if _is_comparator(one, code, shared)]
         comparators += passed
         owns.append([one for one in others if one not in passed])
         for one in owns[-1]:
-            if not one.is_variable and not (allow_tu_local_inline and _is_local(one, code)):
+            if not one.is_variable and not (allow_tu_local_inline and one.is_local):
                 return f"another function, inlined or not: {_shown(one.path)}"
             if one.is_variable and baseline_parts is not None:
                 return f"a variable of which the linker takes any copy: {_shown(one.path)}"

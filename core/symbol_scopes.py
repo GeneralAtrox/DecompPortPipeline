@@ -27,7 +27,7 @@ _MSVC_MADE = re.compile(r"\?\?_[7-9A-TW-Z_]")  # tables, literals, type records,
 _MSVC_ASSIGNS = re.compile(r"[A-Z][EFI]*[A-D][A-Z]A[EFI]*A[TUV](.+)(?:A|\$\$Q)[EFI]*[AB][TUV]\1@Z$")
 _MWCC_THUNK = re.compile(r"@(?:\d+@)+")
 _MWCC_LOCAL = re.compile(r"(\w+)\$localstatic\d+\$(.+)")
-_MWCC_CONVERSION = re.compile(r"__op[CVPR]*(?:[US]?[a-z]|\d+\D.*|[QFA]\d?.*)")
+_MWCC_CONVERSION = re.compile(r"__op[CVPR]*(?:[US]?[a-z](?:<.*>)?|\d+\D.*|[QFAM]\d?.*)")
 _MWCC_REST = re.compile(r"(?:C?V?F[^_].*)?")
 
 
@@ -203,6 +203,12 @@ class _Reader:
             self._type()
         elif code == "$" and self._takes("0"):
             self._number()
+        elif code == "$" and self._takes("$C") and self._next() in "ABCD":  # `const int`
+            self._type()
+        elif code == "$" and self._takes("$B"):  # an array
+            self._type()
+        elif code == "$" and self._takes("$A"):  # a function
+            self._pointed()
         else:
             raise _Unreadable(self.text)
 
@@ -211,11 +217,16 @@ class _Reader:
             self.at += 1
         if self._takes("6"):
             self._function()
+        elif self._takes("8@@"):  # with a `const` behind it, and of no class
+            self._next()
+            self._function()
         elif self._takes("8"):
             self._scopes()
             self._next()
             self._function()
-        elif self._next() in "ABCD":
+        elif (code := self._next()) in "ABCDQRST":
+            if code in "QRST":  # to a member that is no function
+                self._scopes()
             self._type()
         else:
             raise _Unreadable(self.text)
@@ -267,23 +278,30 @@ def _mwcc_scopes(text: str) -> tuple[Path, str] | None:
     return tuple(found), text[at:]
 
 
-def _mwcc_name(symbol: str) -> SymbolName | None:
-    if local := _MWCC_LOCAL.fullmatch(symbol):
-        inside = _mwcc_name(local[2]) or SymbolName((local[2],))
-        return SymbolName((*inside.path, local[1]), inside.path)
+def _mwcc_split(symbol: str) -> tuple[int, Path, str] | None:
+    """Where the `__` behind the function's own name is, its scopes, and what is behind them."""
     at = 2 if symbol.startswith("__") else 1
     while at < len(symbol):
         if symbol[at] == "<":
             at = _over_arguments(symbol, at)
             continue
         if symbol.startswith("__", at) and (found := _mwcc_scopes(symbol[at + 2 :])):
-            scopes, rest = found
-            if (scopes or rest) and _MWCC_REST.fullmatch(rest):
-                written = symbol[at + 2 : len(symbol) - len(rest)]
-                is_same = rest in (f"FRC{written}", f"FR{written}")  # it takes its own class
-                return _mwcc_own(symbol[:at], scopes, is_same)
+            if any(found) and _MWCC_REST.fullmatch(found[1]):
+                return at, *found
         at += 1
     return None
+
+
+def _mwcc_name(symbol: str) -> SymbolName | None:
+    if local := _MWCC_LOCAL.fullmatch(symbol):
+        inside = _mwcc_name(local[2]) or SymbolName((local[2],))
+        return SymbolName((*inside.path, local[1]), inside.path)
+    if not (found := _mwcc_split(symbol)):
+        return None
+    at, scopes, rest = found
+    written = symbol[at + 2 : len(symbol) - len(rest)]
+    is_same = rest in (f"FRC{written}", f"FR{written}")  # it takes its own class
+    return _mwcc_own(symbol[:at], scopes, is_same)
 
 
 def _mwcc_own(text: str, scopes: Path, takes_itself: bool) -> SymbolName:

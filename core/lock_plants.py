@@ -299,6 +299,12 @@ LOCAL_FAULTS |= {
     f"a new `{text}`": _LOCKED.replace(_HOLE, f"{text}\nint f(int a) {{ return v[q(a)]; }}\n")
     for text in ("static int v[] = {1, 2};", "static const int v[2] = {1, 2};")
 }
+_ENUM = 'extern "C" inline enum E { Z = 5 }'
+_WITH_ENUM = _LOCKED.replace(_HOLE, f"namespace {{ {_ENUM}; }}\n{_HOLE}")
+_ON_ENUM = "a new helper behind an `enum` that was there"
+LOCAL_FAULTS[_ON_ENUM] = _WITH_ENUM.replace(f"{_ENUM};", f"{_ENUM} h(int x) {{ return (E)(x ^ Z); }};").replace(
+    _HOLE, "int f(int a) { return h(a) + q(a); }\n"
+)  # fmt: skip
 _HELPER = "inline int my_helper(int x) { return x * 5; }"
 _USES_HELPER = "int f(int a) {\nreturn my_helper(a) + q(a);\n}\n"
 # Variables of which a linker takes any copy, in the forms that these compilers take or refuse.
@@ -383,6 +389,7 @@ def lock_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, C
         for units, checks in ((LOCAL_FAULTS, faults), (LOCAL_CONTROLS, controls)):
             for what, unit in units.items():
                 before = _numbered_between("", _HOLE) if "number" in what else _LOCKED
+                before = _WITH_ENUM if what == _ON_ENUM else before
                 why = refusal(compiler, unit, before, policy=_LOCAL)
                 told = f"{compiler}: a unit with {what}, where local ones are allowed"
                 checks[told] = _is_taken(compiler, what, why)

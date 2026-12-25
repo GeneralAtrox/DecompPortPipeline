@@ -11,16 +11,13 @@ from collections.abc import Iterable, Iterator
 from typing import NamedTuple
 
 from core.c_phases import code_readings, shifted
-from core.definition_scan import _read, _scope_of, HEADER, OWN
+from core.definition_scan import _scope_of, HEADER, OWN
+from core.head_tokens import _read
 
 _SHIFTED = re.compile("[\ue000-\ue0ff]+")
 _VALUES = re.compile(r"=\s*(\{)")
-# `(*done)(int)`, a parameter that points to a function. Its name is that of no function.
-_POINTER = re.compile(r"(\(\s*(?:\w+\s+|\w+\s*::\s*)*[*&]\s*(?:const\b\s*)?)(\w+)(\s*\)\s*\()")
 _STOP = re.compile(f"[;{{}}{HEADER}]")
 _BRACE = re.compile(r"[{}]")
-_NOT_PUBLIC = re.compile(r"\b(?:static|_*(?:force)?inline_*)\b")
-_IN_CLASS = re.compile(r"\b(?:class|struct|union)\b")
 # Blanks between a word and a sign mean nothing. Those before a literal are left, as in `L "a"`.
 _IDLE = re.compile(r"(?<=\w) (?=[^\w\s\"])|(?<=[^\w\s\"]) (?=\w)")
 
@@ -43,8 +40,7 @@ def words(text: str) -> str:
 
 def _plain_heads(code: str) -> str:
     """The text without what only looks like a function's head: `T(1), {` among the values of an
-    array, and the names of parameters that point to functions. The marks in it stay, and what is
-    taken out is `shifted`."""
+    array. The marks in it stay, and what is taken out is `shifted`."""
     kept, at = [], 0
     while found := _VALUES.search(code, at):
         depth, end = 0, found.start(1)
@@ -57,7 +53,7 @@ def _plain_heads(code: str) -> str:
         values = "".join(re.findall(f"[{OWN}{HEADER}]", text)) + shifted(words(text))
         kept += [code[at : found.start(1)], f"0{values}" if is_whole else "{"]
         at = end + 1 if is_whole else found.end()
-    return _POINTER.sub(lambda m: f"{m[1]}{shifted(m[2])}{m[3]}", "".join(kept) + code[at:])
+    return "".join(kept) + code[at:]
 
 
 def marked(parts: Iterable[tuple[bool, bytes]]) -> list[str]:
@@ -71,12 +67,6 @@ class Body(NamedTuple):
 
     scopes: str
     text: str
-
-    @property
-    def is_hidden(self) -> bool:
-        """Whether its head keeps it from being a function that every file can call."""
-        head = self.text.partition("{")[0]
-        return bool(_NOT_PUBLIC.search(head) or _IN_CLASS.search(self.scopes))
 
 
 def bodies(code: str, *, has_statements: bool = False) -> Iterator[tuple[Body, int, int]]:

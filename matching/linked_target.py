@@ -23,6 +23,7 @@ from formats.base import (
     SectionView,
     address_site,
 )
+from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.reloc_compare import is_real_name, stated_address, without_local_index
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
@@ -112,10 +113,14 @@ class LinkedTarget:
         if unknown := self._sections.keys() - READ_ONLY_NAMES - WRITABLE_NAMES:
             raise FormatError(f"not known whether {sorted(unknown)} are read-only")
         defined = [symbol for symbol in image.symbols if symbol.section_index is not None]
-        self._size_of = {symbol.name: symbol.size for symbol in defined}
+        # By place, as each file may have its own `@14`. A size of 0 tells nothing.
+        self._sizes_at: dict[int, set[tuple[str, int]]] = defaultdict(set)
+        self._wrap = (1 << (64 if "_64" in image.arch else 32)) - 1
         self._vas_of: dict[str, set[int]] = defaultdict(set)  # local names may come up repeatedly
         for symbol in defined:
             self._vas_of[symbol.name].add(symbol.va)
+            if symbol.size:
+                self._sizes_at[symbol.va].add((symbol.name, symbol.size))
         for name, known in (symbols or {}).items():
             self._vas_of[name] = {known} if isinstance(known, int) else set(known)
         self._name_at: dict[int, str] = {}
@@ -138,7 +143,7 @@ class LinkedTarget:
         """
         name = compiled.symbol_id
         va = self._address_of(name) if va is None else va
-        size = size or self._size_of.get(name)
+        size = size or self._size_at(name, va)
         if va is None or not size:
             missing = "address" if va is None else "size"
             raise FormatError(f"the {missing} of {name} in {self.image.binary_id} is not known")
@@ -151,6 +156,12 @@ class LinkedTarget:
         if len(vas) > 1:
             raise FormatError(f"{name} is at {len(vas)} addresses; say which one is meant")
         return next(iter(vas), stated_address(name))
+
+    def _size_at(self, name: str, va: int | None) -> int | None:
+        """The size of the function at an address, if the image's symbols agree on it."""
+        known = self._sizes_at.get(va, ())
+        sizes = {size for one, size in known if one == name} or {size for _, size in known}
+        return sizes.pop() if len(sizes) == 1 else None
 
     def _recorded(self, va: int, size: int) -> dict[int, RelocSite]:
         """The image's own relocations of a range, by where the field starts.
@@ -185,10 +196,38 @@ class LinkedTarget:
                 name = strays[site.offset]
                 found.append(RelocSite(site.offset, site.kind, "address", name))
                 continue
-            small_data = site.kind == SMALL_DATA_KIND
-            register = small_data_register(code, start) if small_data else None
-            found.append(self._describe(site, address, span, symbol_id, register))
+            register = small_data_register(code, start) if site.kind == SMALL_DATA_KIND else None
+            made = self._describe(site, address, span, symbol_id, register)
+            if made.target_const_bytes and is_code_table(site, len(span)):
+                others = {
+                    (addresses[one.offset] - one.addend & self._wrap) + size for one in sites
+                    if one.offset in addresses and one.target_name != site.target_name
+                    for size in (0, len(one.target_const_bytes or b""))
+                }  # fmt: skip
+                base, size = address - site.addend & self._wrap, len(made.target_const_bytes)
+                if not self._is_whole_table(base, size, span, others):
+                    made = dataclasses.replace(made, target_const_bytes_b64=None, target_relocs=())
+            found.append(made)
         return found
+
+    def _is_whole_table(self, base: int, size: int, span: range, others: Collection[int]) -> bool:
+        """`others` are where begins and ends what else the function refers to."""
+        edges = {place for start, length in self._sections.values() for place in (start, start + length)}
+        edges.update(others, self._name_at, self._sizes_at)
+        edges.update(va + one & self._wrap for va, known in self._sizes_at.items() for _, one in known)
+        is_cut = is_cut_from(base, size, self._sizes_at, self._wrap)
+        return not is_cut and is_whole_table(base, size, span, edges, self._pointer_at)
+
+    def _pointer_at(self, va: int) -> int:
+        """The address that a word of data holds; -1 where there is none."""
+        section = self._section(va, ENTRY)
+        if section is None or section.bss:
+            return -1
+        if self.image.format_name == "rel":
+            record = self._recorded(va, ENTRY).get(0)
+            address = record and stated_address(record.target_name)
+            return -1 if address is None else address + record.addend & self._wrap
+        return int.from_bytes(section.read(va - section.va, ENTRY), self.image.endianness)
 
     def _addresses(
         self, code: bytes, va: int, sites: Sequence[RelocSite], recorded: Mapping[int, RelocSite]
@@ -205,7 +244,7 @@ class LinkedTarget:
             if start in recorded:
                 address = stated_address(recorded[start].target_name)
                 if address is not None:
-                    found[site.offset] = address + recorded[start].addend
+                    found[site.offset] = address + recorded[start].addend & self._wrap
             elif start in targets:
                 found[site.offset] = targets[start]
             elif self.image.format_name == "rel":
@@ -217,7 +256,7 @@ class LinkedTarget:
             elif site.kind == SMALL_DATA_KIND:
                 base = self._bases.get(small_data_register(code, start))
                 if base is not None:
-                    found[site.offset] = base + _signed16(field & 0xFFFF)
+                    found[site.offset] = base + _signed16(field & 0xFFFF) & self._wrap
             elif site.kind in _ABSOLUTE:
                 found[site.offset] = field
         for name in highs.keys() & lows.keys():
@@ -241,20 +280,16 @@ class LinkedTarget:
                 site.offset, site.kind, "self", symbol_id, address - span.start,
                 has_vector_twin=self._has_vector_twin(symbol_id, span.start),
             )  # fmt: skip
-        base = address - site.addend & (1 << (64 if "_64" in self.image.arch else 32)) - 1
+        base = address - site.addend & self._wrap
         section = self._section(base, len(site.target_const_bytes or b""))
         storage = self._storage(site, base, section, register)
         # Each file has its own copy of a `static` constant, and symbols.txt may not list them all.
         has_copies = site.is_local and storage == "const"
         name = self._name(base, site.target_name, by_content=has_copies)
         plain = RelocSite(
-            site.offset,
-            site.kind,
-            storage,
-            name,
-            site.addend,
+            site.offset, site.kind, storage, name, site.addend,
             has_vector_twin=self._has_vector_twin(without_local_index(name), base),
-        )
+        )  # fmt: skip
         if section is None or section.bss or not site.target_const_bytes:
             return plain
         if not has_copies and self._is_elsewhere(site.target_name, base):
@@ -363,17 +398,17 @@ def _join_halves(
     """Addresses of one symbol that instructions load in two halves.
 
     Each low half is joined to the closest high half before it. A high half is accepted only if
-    it fits the address found that way.
+    it fits the address found that way. Only 32-bit code does this.
     """
     found, bases = {}, set()
     for site, low in lows:
         before = [item for item in highs if item[0].offset < site.offset]
         high_site, high = before[-1] if before else highs[0]
-        address = (high << 16) + (_signed16(low) if _HIGH[high_site.kind] else low)
+        address = (high << 16) + (_signed16(low) if _HIGH[high_site.kind] else low) & 0xFFFFFFFF
         found[site.offset] = address
-        bases.add(address - site.addend)
+        bases.add(address - site.addend & 0xFFFFFFFF)
     for site, high in highs:
         for base in bases:
             if (base + site.addend + _HIGH[site.kind]) >> 16 & 0xFFFF == high:
-                found[site.offset] = base + site.addend
+                found[site.offset] = base + site.addend & 0xFFFFFFFF
     return found

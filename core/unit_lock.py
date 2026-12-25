@@ -19,10 +19,11 @@ from functools import lru_cache
 from typing import NamedTuple
 
 from core.c_phases import _BLANK, _SHARP, code_readings, shifted
-from core.definition_scan import _DIRECTIVE, _functions, _is_body, _read, _variables, HEADER, OWN
-from core.definition_scan import definitions
-from core.source_definitions import has_name, is_same
-from core.symbol_scopes import Path, SymbolName, symbol_names
+from core.declarators import _functions, _variables
+from core.definition_scan import _DIRECTIVE, _is_body, HEADER, OWN
+from core.head_tokens import _is_unclear, _read
+from core.overloads import Target, is_same
+from core.symbol_scopes import Path, symbol_names
 from core.unit_text import Body, blanked, bodies, readable, words
 from core.worker_policy import STRICT, TUNING_PRAGMAS, SourcePolicy
 from formats.base import SymbolDef
@@ -40,11 +41,11 @@ _SHOWN = re.compile(r"(#include <[0-9a-f]{8})[0-9a-f]{56}>")
 
 
 class _Reading(NamedTuple):
-    """One reading of a unit: its whole text, and the text without each function that may be the one
-    that was asked for."""
+    """One reading of a unit: its whole text, and the text without the function that was asked for.
+    None if that is not there, or if it can't be told from an overload."""
 
     whole: str
-    cuts: tuple[str, ...]
+    cut: str | None
 
 
 def _unit_text(parts: Iterable[tuple[bool, bytes]]) -> bytes:
@@ -69,21 +70,6 @@ def _aside(line: str, policy: SourcePolicy) -> str:
     return f"{shifted(words(readable(line)))};"
 
 
-def _is_target(body: Body, target: tuple[SymbolName, ...]) -> bool:
-    head = blanked(body.text.partition("{")[0])
-    scopes = f"{blanked(body.scopes)} {{ " if body.scopes else ""
-    text = f"{scopes}{head}{{}}{'}' * scopes.count('{')}"
-    return has_name([one for one in definitions(text) if not one.is_variable], target, True)
-
-
-def _names_class(body: Body, target: tuple[SymbolName, ...]) -> bool:
-    """Whether the text names the class of the function. A name behind one that is not known, such
-    as `W::m`, may be that of any class."""
-    text = f"{body.scopes} {body.text.partition('{')[0]}"
-    owners = [name.path[-2] for name in target if len(name.path) > 1 and name.path[-2]]
-    return any(re.search(rf"\b{re.escape(owner)}\b", text) for owner in owners)
-
-
 def _inner_directives(text: str) -> str:
     """The pragmas and headers in the function's own text, which count for all that follows it."""
     kept = [*_PUT_ASIDE.findall(text)]
@@ -93,14 +79,13 @@ def _inner_directives(text: str) -> str:
     return "".join(kept)
 
 
-def _reading(code: str, target: tuple[SymbolName, ...]) -> _Reading:
-    found = [one for one in bodies(code) if _is_target(one[0], target)]
-    found = [one for one in found if _names_class(one[0], target)] or found
-    cuts = (
-        words(f"{code[:start]} {_CUT}{_inner_directives(code[start:end])} {code[end:]}")
-        for _, start, end in found
-    )
-    return _Reading(words(code), tuple(cuts))
+def _reading(code: str, target: Target) -> _Reading:
+    places = {body: (start, end) for body, start, end in bodies(code)}
+    cut = None
+    if chosen := target.among(places):
+        start, end = places[chosen]
+        cut = words(f"{code[:start]} {_CUT}{_inner_directives(code[start:end])} {code[end:]}")
+    return _Reading(words(code), cut)
 
 
 def _codes(parts: Iterable[tuple[bool, bytes]], policy: SourcePolicy = STRICT) -> list[str]:
@@ -110,11 +95,14 @@ def _codes(parts: Iterable[tuple[bool, bytes]], policy: SourcePolicy = STRICT) -
 
 
 @lru_cache(maxsize=16)
-def _readings_before(parts: Parts, name: str, policy: SourcePolicy) -> tuple[_Reading, ...]:
+def _readings_before(
+    parts: Parts, name: str, policy: SourcePolicy, is_public: bool
+) -> tuple[_Reading, ...]:
     codes = _codes(parts, policy)
     if policy.allow_tu_local_inline:
         codes = list(map(_without_empty, codes))
-    return tuple(_reading(code, symbol_names(name)) for code in codes)
+    target = Target(name, parts, is_public)
+    return tuple(_reading(code, target) for code in codes)
 
 
 def _known_bodies(before: Parts, policy: SourcePolicy) -> set[Body]:
@@ -122,16 +110,18 @@ def _known_bodies(before: Parts, policy: SourcePolicy) -> set[Body]:
 
 
 def _new_functions(
-    code: str, known: set[Body], target: tuple[SymbolName, ...]
+    code: str, known: set[Body], target: Target
 ) -> Iterator[tuple[Body, int, int]]:
     """The functions that the text did not have before, but for the target."""
-    for body, start, end in bodies(code):
+    found = list(bodies(code))
+    chosen = target.among(body for body, *_ in found)
+    for body, start, end in found:
         is_function = _is_body(blanked(body.text.partition("{")[0]), 0)
-        if is_function and body not in known and not _is_target(body, target):
+        if is_function and body not in known and body != chosen:
             yield body, start, end
 
 
-def _without_new(code: str, known: set[Body], target: tuple[SymbolName, ...]) -> str:
+def _without_new(code: str, known: set[Body], target: Target) -> str:
     kept, last = [], 0
     for _, start, end in _new_functions(code, known, target):
         kept.append(code[last:start])
@@ -150,15 +140,15 @@ def _without_empty(code: str) -> str:
 def _is_kept(now: _Reading, before: _Reading) -> bool:
     if now.whole == before.whole:
         return True
-    if not before.cuts:  # the function was not there at all
-        return any(words(cut.replace(_CUT, " ")) == before.whole for cut in now.cuts)
-    return not set(now.cuts).isdisjoint(before.cuts)
+    if before.cut is None:  # the function was not there at all
+        return now.cut is not None and words(now.cut.replace(_CUT, " ")) == before.whole
+    return now.cut == before.cut
 
 
 def _difference(now: _Reading, before: _Reading) -> str:
     """The first statement that is another one, as the source writes it."""
     new, old = (
-        [one.strip() for one in _STATEMENT.findall((reading.cuts or (reading.whole,))[0])]
+        [one.strip() for one in _STATEMENT.findall(reading.cut or reading.whole)]
         for reading in (now, before)
     )
     at = next((i for i, (a, b) in enumerate(zip(new, old)) if a != b), min(len(new), len(old)))
@@ -168,12 +158,14 @@ def _difference(now: _Reading, before: _Reading) -> str:
 
 
 def changed_unit(
-    parts: Iterable[tuple[bool, bytes]], before: Parts, name: str, policy: SourcePolicy = STRICT
-) -> str | None:
+    parts: Iterable[tuple[bool, bytes]], before: Parts, name: str, policy: SourcePolicy = STRICT,
+    *, is_public: bool = False,
+) -> str | None:  # fmt: skip
     """What a unit has otherwise than `before` outside of its function `name`, or None. Both are
-    what the preprocessor makes of the texts, and each part says whether it is the source's own."""
-    target, codes = symbol_names(name), _codes(parts, policy)
-    old = _readings_before(before, name, policy)
+    what the preprocessor makes of the texts, and each part says whether it is the source's own.
+    `is_public` is what the object says of the function."""
+    target, codes = Target(name, before, is_public), _codes(parts, policy)
+    old = _readings_before(before, name, policy, is_public)
     if policy.allow_tu_local_inline:  # `source_definitions` tells which of the new ones may stay
         known = _known_bodies(before, policy)
         codes = [_without_new(code, known, target) for code in codes]
@@ -224,25 +216,27 @@ def _namespaces(scopes: str) -> Path | None:
     return tuple(found)
 
 
-def _added_names(parts: Parts, before: Parts, target: str) -> set[str | None]:
+def _added_names(parts: Parts, before: Parts, target: str, is_public: bool) -> set[str | None]:
     """The last names of the functions that the source did not have `before`. None is among them if
     that of one can't be told."""
     known, names = _known_bodies(before, STRICT), set()
+    function = Target(target, before, is_public)
     for code in _codes(parts):
-        for body, *_ in _new_functions(code, known, symbol_names(target)):
+        for body, *_ in _new_functions(code, known, function):
             head = blanked(body.text.partition("{")[0])
-            paths = [p for has_shifts in (False, True) for p in _functions(_read(head, has_shifts)[0])]
+            paths = [] if _is_unclear(head, True) else [*_functions(_read(head)[0])]
             names.update(path[-1] for path in paths or [(None,)])
     return names
 
 
 def was_left_out(
-    before: Callable[[], Parts], now: Parts | None = None, target: str = ""
-) -> Callable[[SymbolDef], bool]:
+    before: Callable[[], Parts], now: Parts | None = None, target: str = "", *,
+    is_public: bool = False,
+) -> Callable[[SymbolDef], bool]:  # fmt: skip
     """Tells of a symbol whether it is a variable or a function of the file alone that the source or
     a header of it had `before`. That it is still the same there is told by `changed_unit`. A name
     does not tell one overload from another, so with the source as it is `now` none counts of which
-    that has a new one beside its function `target`."""
+    that has a new one beside its function `target`, which other files can call if it `is_public`."""
     added: list[set[str | None]] = []
 
     def is_known(symbol: SymbolDef) -> bool:
@@ -256,7 +250,7 @@ def was_left_out(
         ):  # fmt: skip
             return False
         if now is not None and not added:
-            added.append(_added_names(now, before(), target))
+            added.append(_added_names(now, before(), target, is_public))
         return not added or added[0].isdisjoint({None, *(name.path[-1] for name in names)})
 
     return is_known
