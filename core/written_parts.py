@@ -5,16 +5,16 @@ from __future__ import annotations
 
 from core.declarators import _parameter_name, _to_member
 from core.head_tokens import _SPECIFIERS, _TAGS, Angles, Tokens, _close, _cut, _is_name, doubtful
-from core.open_types import _is_partial, _words, parameter
+from core.open_types import _words, parameter
 from core.symbol_scopes import Path
 from core.symbol_types import (
-    UNTOLD, Type, array, as_parameter, is_free_of_cv, of_codewarrior, qualified, taken, without_member_cv,
+    UNTOLD, Type, array, as_parameter, of_codewarrior, qualified, taken, without_member_cv,
 )  # fmt: skip
 from core.tied_types import bare
 from core.written_heads import BASIC, CV, SKIPPED, basic, split
-from core.written_names import OWN, VALUE, Lookup, Names, _are_values, _is_dependent, _path, one_of, size
+from core.written_names import OWN, VALUE, Names, _are_values, _path, one_of, size
 from core.written_numbers import KEEPS, keeps
-from core.written_scopes import Declared
+from core.written_places import Placed, is_worded_at_end
 
 # Ahead of a name that is looked up in the class of an object first, or that can only be that of a type or of a
 # template there, whatever hides it elsewhere: how `Angles` reads that needs no more to be known.
@@ -23,7 +23,7 @@ _WHOLE = {"int", "wide"}  # what a parameter is that changes no number of anothe
 _LARGEST = 256  # of the parts of the arguments of a template: a type may double in each of many steps
 
 
-class Parts(Lookup):
+class Parts(Placed):
     """Reads the types that a text writes."""
 
     def _base(self, tokens: Tokens) -> tuple[Type, int]:
@@ -42,8 +42,9 @@ class Parts(Lookup):
                 names, is_global, at = self._names(tokens, at)
                 if names:
                     named = tokens[ahead:at]
-                    found = self._named(names, is_global, is_tagged)
-                    base = self._instance(found.pop()) if len(found) == 1 else ("?", names)
+                    if not self.is_form or (base := self._late(names, is_global, named)) is None:
+                        found = self._named(names, is_global, is_tagged)
+                        base = self._instance(found.pop()) if len(found) == 1 else ("?", names)
                 continue
             elif token not in SKIPPED and token != "::":
                 break
@@ -54,110 +55,13 @@ class Parts(Lookup):
                 base = "?", ((word, None),)  # a `bool` from before there was one
         return self._qualified(tuple(qualifiers), base, named), at
 
-    def _qualified(self, words: tuple[str, ...], inner: Type, named: Tokens) -> Type:
-        """The type with more qualifiers. MSVC drops those of a function and of a reference (C++98 8.3.2/1).
-        CodeWarrior keeps those of a function, and those of a reference if what is `named` is one only for the
-        arguments of a template around, as in `typedef X<const T> P;`. An open type is one of which this isn't
-        told."""
-        if not words or not is_free_of_cv(inner):
-            return qualified(words, inner)
-        if self.is_msvc:
-            return inner
-        is_kept = (inner[2] if inner[0] == "Q" else inner)[0] == "F" or self._is_for_arguments(named)
-        return ("?", ((None, None),)) if is_kept is None else qualified(words, inner, is_kept)
-
-    def _is_for_arguments(self, tokens: Tokens) -> bool | None:
-        """Whether what tokens name depends on a parameter of a template around, whatever its argument is; None if
-        that can't be told."""
-        around = tuple((name, None) for name, _ in self.scope or ())
-        if not self.own and not any(arguments for _, arguments in self.scope or ()):
-            return False
-        with self._at(around, self.place, {name: self.marks.get(name) for name in self.own}):
-            return self._depends(tokens)
-
-    def _depends(self, tokens: Tokens) -> bool | None:
-        """The same where no parameter around has an argument. `U` does if `typedef typename L<T>::U U;` says so,
-        though any `L` has an `int&` for that."""
-        start = next((at for at, one in enumerate(tokens) if one == "::" or _is_name(one)), len(tokens))
-        names, is_global, _ = self._names(tokens, start)
-        return bool(names) and BASIC.isdisjoint(tokens[:start]) and self._depends_on(names, is_global)
-
-    def _depends_on(self, names: Names, is_global: bool) -> bool | None:
-        """The same of a name with its scopes. What is in a scope that depends on a parameter does so too. The class
-        around does not, but by which names CodeWarrior GC 2.6 knows that `_instance` tells."""
-        around, (*owner, (name, arguments)) = _path(self.scope or ()), names
-        if not owner and not is_global and arguments is None:
-            if name in self.own:
-                return True
-            found = (self._depends_in(self.scope[:end], name) for end in range(len(around), 0, -1))
-            return next((is_so for is_said, is_so in found if is_said), False)
-        if any(self._is_varied(self.scope[:end]) for end in range(1, len(around) + 1)):
-            return None
-        if owner and (is_so := self._depends_on(tuple(owner), is_global)) is not False:
-            return is_so
-        named = names if arguments is not None else tuple(owner)
-        found = self._named(named, is_global) if named else set()
-        scope = next(iter(found))[1] if len(found) == 1 and next(iter(found))[0] == "C" else ()
-        if arguments is not None:
-            if scope and self._instance(("C", scope))[1][-1][1] == OWN:
-                return False
-            return _is_partial(arguments) or self._is_of_template(scope) or (None if _is_dependent(names) else False)
-        if not scope:
-            return None if owner else False
-        bare = tuple((one, None if _is_dependent(((one, given),)) else given) for one, given in scope)
-        return self._depends_in(bare, name, True)[1]
-
-    def _is_of_template(self, owner: Names) -> bool:
-        """Whether a class is an instance that a class template has inside, of which nothing is told: what that
-        has depends on this one's arguments, whatever its own are."""
-        ends = [at for at, (_, arguments) in enumerate(owner, 1) if arguments is not None]
-        return bool(ends) and any(
-            owner[at - 1][1] in (None, OWN) and _path(owner[:at]) in self.templates for at in range(1, ends[-1])
-        )
-
-    def _depends_in(self, owner: Names, name: str, is_whole: bool = False) -> tuple[bool, bool | None]:
-        """Whether a scope says a name, and the same of it there. What a class that the scope is made from says
-        hides a parameter, but not if that class depends on one (C++98 14.6.1/7, 14.6.2/3)."""
-        path, is_varied = _path(owner), self._is_varied(owner)
-        if says := self._says(name, path, is_whole, False):
-            return True, None if is_varied else self._is_said_for(owner, says)
-        for base in self.bases.of("", path):
-            if not self._is_before(base.place, is_whole):
-                continue
-            with self._at(owner, base.place):
-                is_so = self._depends([*base.base])
-            told = self._told("", base, owner)
-            if is_so and not is_whole:
-                continue
-            if is_varied or is_so is not False or told is None or told[0] != "C":
-                return True, None
-            if found := self._members(told[1], name, True)[0]:
-                return True, None if any(map(_is_partial, found)) else False
-        return (True, owner[-1][1] is None) if not is_whole and self.listed.of(name, path) else (False, False)
-
-    def _is_said_for(self, owner: Names, says: list[Declared]) -> bool | None:
-        """The same of the name that these declare in the scope `owner`."""
-        found = set()
-        for one in says:
-            if (key := (one, owner)) not in self.dependent:
-                self.dependent[key] = None  # what leads to itself is not told
-                if one.kind == "other" and (self.declared("int", [*one.tail]) or "?")[0] in ("F", "R"):
-                    self.dependent[key] = False  # it is a reference or a function itself, whatever is told of that
-                elif one.kind in ("other", "using"):
-                    with self._at(owner, one.place):
-                        self.dependent[key] = self._depends([*one.base])
-                elif one.kind in ("class", "space"):
-                    self.dependent[key] = False
-            found.add(self.dependent[key])
-        return found.pop() if len(found) == 1 else None if found else False
-
     def _instance(self, one: Type) -> Type:
         """The type with the arguments that a template has in the scopes around, where it is written without them:
         `X` in `X<int>` is that. If there are none, they may be any, but in a class whose own arguments are not
         told they are its `OWN`. CodeWarrior GC 2.6 takes `J<T, V>` for the class around too, if that is the
         innermost one, these are its parameters as they stand and none are written for a class around that."""
         if one is None or one[0] != "C":
-            return one
+            return ("T", self._instance(one[1]), one[2]) if one is not None and one[0] == "T" else one
         names, around, is_around = [], self.scope or (), True
         for end, (name, arguments) in enumerate(one[1], 1):
             path = _path(one[1][:end])
@@ -185,8 +89,9 @@ class Parts(Lookup):
         while at < len(tokens) and _is_name(tokens[at]):
             name, arguments, at = tokens[at], None, at + 1
             if tokens[at : at + 1] == ["<"] and (end := _close(tokens, at)):
-                takes = self._taken((*found, (name, None)), is_global)
-                arguments, at = self.arguments(*takes, tokens[at + 1 : end]), end + 1
+                with self._as_form(False):
+                    takes = self._taken((*found, (name, None)), is_global)
+                    arguments, at = self.arguments(*takes, tokens[at + 1 : end]), end + 1
             found.append((name, arguments))
             if tokens[at : at + 1] != ["::"] or tokens[at + 1 : at + 2] == ["*"]:
                 break
@@ -260,12 +165,15 @@ class Parts(Lookup):
     def type(self, tokens: Tokens, is_alone: bool = False) -> Type:
         """That which tokens write. One that `is_alone` declares nothing."""
         base, at = self._base(tokens)
-        return self.declared(base, tokens[at:], is_alone, tokens[:at])
+        return self._placed(self.declared(base, tokens[at:], is_alone, tokens[:at]), tokens[:at], tokens[at:])
 
-    def declared(self, base: Type, tokens: Tokens, is_alone: bool = False, named: Tokens | None = None) -> Type:
+    def declared(self, base: Type, tokens: Tokens, is_alone: bool = False, named: Tokens | None = None,
+                 is_worded: bool | None = None, is_given: bool = False) -> Type:  # fmt: skip
         """What a declarator makes of the type ahead of it, that is what is `named`; None if this can't be read, or
-        if it has a name though it `is_alone`."""
-        at = 0
+        if it has a name though it `is_alone`. In `const int (*(*a)(int))(char)` one function gives another, and
+        CodeWarrior GC 2.6 has the `const` at one of them, not at the `int`: if what is ahead of all `is_worded` so,
+        what a function gives that `is_given` by another one is not told."""
+        at, ahead = 0, base
         while base is not None and at < len(tokens):
             if (member := _to_member(tokens, at)) is not None:
                 base, at = self._member(tokens[at:member], base, named), member
@@ -298,21 +206,30 @@ class Parts(Lookup):
             if end is None:
                 return None
             is_array, inside = rest[0] == "[", rest[1:end]
-            behind.append(("A", self._length(inside)) if is_array else ("F", self.parameters(inside, True)))
+            with self._as_form(False):
+                behind.append(("A", inside) if is_array else ("F", self.parameters(inside, True)))
             rest = rest[end + 1 :]
         words = tuple(told for kind, told in behind if kind == "Q")  # those of the function that is a member
         for kind, told in reversed(behind):
             if kind == "A":
-                base = array(told, base)
+                base = self._array(told, base)
             elif kind == "F":
+                base = UNTOLD if is_worded and is_given else base
                 base = qualified(words, ("F", base, told) if self.is_msvc else of_codewarrior(base, told))
-        return base if inner is None else self.declared(base, inner, is_alone, None if behind or named is None else [])
+        if inner is None:
+            return base
+        is_given = is_given or any(kind == "F" for kind, _ in behind)
+        if is_worded is None:
+            is_worded = not self.is_msvc and (not {*CV}.isdisjoint(named or ()) or is_worded_at_end(ahead))
+        named = None if behind or named is None else []
+        return self.declared(base, inner, is_alone, named, is_worded, is_given)
 
     def _member(self, tokens: Tokens, inner: Type, named: Tokens | None) -> Type:
         """A pointer to a member of the class that tokens name. That of a `const` one is not told, as CodeWarrior
         GC 2.6 tells it from that of the class."""
         names, is_global, _ = self._names(tokens, 0)
-        one = self._instance(one_of(self._named(names, is_global), names))
+        with self._as_form(False):
+            one = self._instance(one_of(self._named(names, is_global), names))
         return "M", None if one[0] == "Q" else one, inner if self.is_msvc else self.hidden(inner, named)
 
     def hidden(self, inner: Type, named: Tokens | None) -> Type:
@@ -345,9 +262,12 @@ class Parts(Lookup):
         tokens = tokens[:-1] if tokens[-1:] == [","] else tokens
         for one in (_cut(one, "=") for one in split(tokens)) if tokens else ():
             base, at = self._base(one)
-            told = as_parameter(made := self.declared(base, one[at:], named=one[:at]))
-            is_kept = is_inside and not self.is_msvc and made is not None and made == base
-            if is_kept and (bare(base)[0] == "A" or not _words(base).issubset(one[:at])):
+            made = self.declared(base, one[at:], named=one[:at])
+            made = made if isinstance(made, str) else self._placed(made, one[:at], one[at:], True)
+            is_kept = is_inside and not self.is_msvc and made is not None
+            # Of a pointer `of_codewarrior` drops the qualifiers, but not for a `T` that is this.
+            told = made if is_kept and bare(made)[0] in ("M", "P") else as_parameter(made)
+            if is_kept and made == base and (bare(base)[0] == "A" or not _words(base).issubset(one[:at])):
                 told = told if self._is_for_arguments(one[:at]) is False else None
             ahead.append(told if self.is_msvc or is_inside else without_member_cv(told))
             if (name := _parameter_name(one[at:])) and name not in self.taken:

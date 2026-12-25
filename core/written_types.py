@@ -17,7 +17,7 @@ from core.head_tokens import Tokens, _class_name, _close, _cut, _outside, _read
 from core.open_types import bind_all, open_lists, parameter
 from core.special_types import is_for, matched, open_special
 from core.symbol_scopes import Path
-from core.symbol_types import Signature, Type, taken, without_member_cv
+from core.symbol_types import Signature, Type, as_parameter, taken, without_member_cv
 from core.written_heads import (
     CV, base_end, head_key, listed_places, lists_ahead, own_name, parameters, split,
 )  # fmt: skip
@@ -153,7 +153,7 @@ class Types(Parts):
             if given is None or written is None and path not in self.templates:
                 continue
             told: defaultdict[str | None, set[Type]] = defaultdict(set)
-            bind_all(matched(written, given), given, told)
+            bind_all(matched(written, given), given, told, self.is_msvc)
             for one, types in told.items():
                 if self._is_listed(listed, path, one):
                     found[one] |= types
@@ -282,7 +282,7 @@ class Types(Parts):
             while one[:1] == ["("] and one[-1:] == [")"]:
                 one = one[1:-1]
             if one == [name]:
-                return base[2] if self.is_msvc else (*map(without_member_cv, taken(base)),)
+                return base[2] if self.is_msvc else (*(without_member_cv(as_parameter(one)) for one in taken(base)),)
         return None
 
     def _heads(self, tokens: Tokens, scope: str | None) -> Iterator[Head]:

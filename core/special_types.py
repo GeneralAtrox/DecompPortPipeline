@@ -9,9 +9,10 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from itertools import combinations
 
 from core.open_types import (
-    Arguments, _inward, _is_open, _words, bind_all, held, inside, is_dependent, length, open_arguments, parameter,
+    Arguments, _inward, _is_open, _words, bind_all, held, innermost, inside, is_dependent, is_kept_for, length,
+    open_arguments, parameter, told_words, without_words, words_of,
 )  # fmt: skip
-from core.symbol_types import Type, as_parameter, function, is_free_of_cv, qualified, taken
+from core.symbol_types import Type, as_parameter, function, qualified, taken
 from core.tied_types import are_others, are_torn, bare
 
 Told = dict[tuple, object]
@@ -27,6 +28,8 @@ def _matched(one: Type, given: Type) -> Type:
     if one is None or given is None or _is_open(one):
         return one
     one, given = _inward(one), _inward(given)
+    if one[0] == "A" and _is_open(given):  # what all pointers in it lead to has those of a `const U`
+        return innermost(tuple(_words(given)), without_words(one, _QUALIFIED, False), None)
     words, one, other = _words(one if bare(one)[0] in ("M", "P") else given), bare(one), bare(given)
     if isinstance(one, tuple) and one[0] == other[0]:
         if one[0] == "A":
@@ -77,12 +80,12 @@ def is_for(some: Arguments | None, given: Arguments | None, is_own: Callable[[st
     parts, found = [part for one in some for part in _open_parts(one)], defaultdict(set)
     if any(one is None or one[0] == "N" or len(one[1]) != 1 or not is_own(one[1][0][0]) for one in parts):
         return False
-    bind_all(some := matched(some, given), given, found)
+    bind_all(some := matched(some, given), given, found, is_msvc)
     is_bound = all(len(types := found.get(one[1][0][0], ())) == 1 and None not in types for one in parts)
     return is_bound and open_arguments(some, given, is_msvc) == len(parts)
 
 
-def _tell(one: Type, at: tuple, found: Told, is_loose: bool | None = None) -> None:
+def _tell(one: Type, at: tuple, found: Told, is_msvc: bool, is_loose: bool | None = None) -> None:
     """What two types surely are others by if they have it at the same place and it differs. Every part of a type
     has its own place: of `X<char[4]>` that it is an `X`, that this has an array, of 4, and of `char`. A number
     and a type are not told apart by it, as either may be misread, so a number is at no place of a type. One that
@@ -106,21 +109,24 @@ def _tell(one: Type, at: tuple, found: Told, is_loose: bool | None = None) -> No
         return
     if not is_loose or kind[0] in ("M", "P"):
         found[*at, "Q"] = one[1] if one[0] == "Q" else ""
-        _tell_words(one, at, found)
+        _tell_words(one, at, found, is_msvc)
     found[at] = kind if isinstance(kind, str) else kind[0]
     if kind[0] in ("M", "P", "R"):
-        _tell_all(kind[:0:-1], at, found, is_loose)
+        _tell_all(kind[:0:-1], at, found, is_msvc, is_loose)
         if kind[0] == "M" and is_loose is False:
             _untell_chain(kind, at, found, False)
     elif kind[0] == "A":
         if length(kind) is None or not is_loose:
-            _tell(("N", kind[1]) if length(kind) is not None else kind[1], (*at, "A"), found)
-        _tell(kind[2], (*at, 0), found, is_loose)
+            _tell(("N", kind[1]) if length(kind) is not None else kind[1], (*at, "A"), found, is_msvc)
+        _tell(kind[2], (*at, 0), found, is_msvc, is_loose)
     elif kind[0] == "F":
-        _tell(kind[1], (*at, 0), found, is_loose)
+        _tell(kind[1], (*at, 0), found, is_msvc, is_loose)
         if kind[2] is not None:
             found[*at, "F"] = len(kind[2])
-            _tell_all(some := (*map(as_parameter, taken(kind)),), (*at, 1), found, is_loose)
+            _tell_all(some := (*map(as_parameter, taken(kind)),), (*at, 1), found, is_msvc, is_loose)
+            for index, one in enumerate(taken(kind)) if some != taken(kind) else ():
+                if is_kept_for(one, is_msvc):
+                    found.pop((*at, 1, index, "="))
             for index, one in enumerate(some) if is_loose is False else ():
                 if one is not None and one[0] == "M":
                     _untell_chain(one, (*at, 1, index), found, True)
@@ -128,7 +134,7 @@ def _tell(one: Type, at: tuple, found: Told, is_loose: bool | None = None) -> No
         found[*at, "C"] = kind[1][-1][0]
         is_loose = is_loose and is_dependent(kind)
         for depth, (_, arguments) in enumerate(kind[1][::-1]):
-            _tell_all(arguments or (), (*at, depth), found, is_loose)
+            _tell_all(arguments or (), (*at, depth), found, is_msvc, is_loose)
 
 
 def _untell_chain(one: Type, at: tuple, found: Told, is_taken: bool) -> None:
@@ -141,17 +147,15 @@ def _untell_chain(one: Type, at: tuple, found: Told, is_taken: bool) -> None:
                 found.pop((*at, word), None)
 
 
-def _tell_words(one: Type, at: tuple, found: Told) -> None:
-    """Which qualifiers a type has that an open `const T` may have at its place: an array has those of what it
-    holds, and of a function or a reference none is told."""
-    one = held(one)
-    if one is not None and one[0] != "N" and not _is_open(one) and not is_free_of_cv(one):
-        found.update(((*at, word), word in _words(one)) for word in ("const", "volatile"))
+def _tell_words(one: Type, at: tuple, found: Told, is_msvc: bool) -> None:
+    """Which qualifiers a type has that an open `const T` may have at its place."""
+    if (told := told_words(one, is_msvc)) is not None:
+        found.update(((*at, word), word in told) for word in ("const", "volatile"))
 
 
-def _tell_all(arguments: Iterable[Type], at: tuple, found: Told, is_loose: bool | None = None) -> Told:
+def _tell_all(arguments: Iterable[Type], at: tuple, found: Told, is_msvc: bool, is_loose: bool | None = None) -> Told:
     for index, one in enumerate(arguments):
-        _tell(one, (*at, index), found, is_loose)
+        _tell(one, (*at, index), found, is_msvc, is_loose)
     return found
 
 
@@ -186,7 +190,7 @@ class Specials:
         for number, some in enumerate(lists):
             found: Told = {}
             for index, one in enumerate(some or ()):
-                _tell(one, (index,), found, None if is_msvc else is_dependent(one))
+                _tell(one, (index,), found, is_msvc, None if is_msvc else is_dependent(one))
             for which, places in enumerate(_tied(found).values()):
                 for at, words in places:
                     self.tied[at][which, words] |= 1 << number
@@ -200,7 +204,7 @@ class Specials:
 
     def likely(self, arguments: Arguments) -> Iterator[int]:
         """The numbers of those that nothing is told of by which they differ from these."""
-        found, told = (1 << len(self.lists)) - 1, _tell_all(arguments, (), {})
+        found, told = (1 << len(self.lists)) - 1, _tell_all(arguments, (), {}, self.is_msvc)
         misread = [0, 0]  # as a number, and as a type: if it is but one of these, that may be so
         for at, value in told.items():
             if found and at[-1] not in _ASIDE and (known := self.told.get(at)):
@@ -226,8 +230,8 @@ class Specials:
         seen: defaultdict[int, defaultdict[Type, int]] = defaultdict(lambda: defaultdict(int))
         for at, one in told.items():
             for (which, words), those in self.tied.get(at[:-1], {}).items() if at[-1] == "=" else ():
-                if words <= _words(one):
-                    seen[which][qualified(tuple(_words(one) - words), bare(one), True) if words else one] |= those
+                if not words or words <= words_of(one, self.is_msvc):
+                    seen[which][without_words(one, words, self.is_msvc) if words else one] |= those
         torn = 0
         for types in seen.values():
             for (one, those), (other, more) in combinations([*types.items()][:_MOST], 2):

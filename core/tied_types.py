@@ -11,7 +11,8 @@ from collections.abc import Iterable, Iterator
 from itertools import zip_longest
 
 from core.open_types import (
-    Arguments, _inward, _words, inside, is_dependent, open_led_to, open_types, parameter,
+    Arguments, _inward, _words, inside, is_dependent, is_kept_for, open_led_to, open_types, parameter, without_words,
+    words_of,
 )  # fmt: skip
 from core.symbol_types import Type, as_parameter, function, qualified, taken, unchained
 
@@ -19,8 +20,9 @@ CV = "const", "volatile"
 GIVEN, ASKED = 0, 1  # of which list a type is
 # How a type tells what a parameter is: as it stands, but for `loosened`, also but for its own qualifiers, or also but
 # for those of `unchained`. LED_TO is but for what `open_led_to` does not mind. AS_WRITTEN stands beside LOOSE while an
-# argument of a specialization that depends on a parameter is compared: in its pointers to members all counts.
-STRICT, LOOSE, BARE, UNCHAINED, LED_TO, AS_WRITTEN = 0, 1, 3, 7, 8, 16
+# argument of a specialization that depends on a parameter is compared: in its pointers to members all counts. IN_ARRAY
+# is but for the qualifiers that CodeWarrior GC 2.6 takes for those of the array around, see `open_types.words_of`.
+STRICT, LOOSE, BARE, UNCHAINED, LED_TO, AS_WRITTEN, IN_ARRAY = 0, 1, 3, 7, 8, 16, 32
 _MOST = 16  # of what is told of one parameter: beyond that nothing more is
 Both = tuple[int, int]  # the lists that two types are of
 Loose = tuple[int, int]  # for each of them, how the other one tells what its parameters are
@@ -64,12 +66,6 @@ def _loosened_all(some: Arguments | None, others: Arguments | None) -> Arguments
     return some and (*map(loosened, some, others), *(loosened(one, one) for one in some[len(others) :]))
 
 
-def _without_own_cv(one: Type) -> Type:
-    """An array has the qualifiers of what it holds."""
-    one = one if one is None else bare(_inward(one))
-    return (*one[:2], _without_own_cv(one[2])) if one is not None and one[0] == "A" else one
-
-
 def _parts(one: Type) -> Iterator[tuple]:
     """The parameters that a type has inside. It is none of them itself."""
     for part in inside(bare(one)) if one is not None else ():
@@ -106,10 +102,15 @@ class _Ties:
         some, others = (loosened(one, two), loosened(two, one)) if how & LOOSE else (one, two)
         if how & BARE == BARE:
             is_bare = how & UNCHAINED != UNCHAINED
-            one, two, some, others = map(_without_own_cv if is_bare else unchained, (one, two, some, others))
+            one, two, some, others = map(self._without_own_cv if is_bare else unchained, (one, two, some, others))
+        if how & IN_ARRAY:
+            one, two, some, others = (without_words(kind, CV, False, True) for kind in (one, two, some, others))
         if are_others(some, others, self.is_msvc, bool(how & LED_TO)):
             return False
         return self.fit(one, two, (of_one, of_two), (how & ~AS_WRITTEN,) * 2)
+
+    def _without_own_cv(self, one: Type) -> Type:
+        return without_words(one, CV, self.is_msvc)
 
     def _join(self, own: Own, other: Own) -> bool:
         own, other = self._first(own), self._first(other)
@@ -135,6 +136,8 @@ class _Ties:
             return True
         if one[0] != "A":  # only of an array the qualifiers are those of what is in it
             loose = tuple(how if how & UNCHAINED == UNCHAINED else how & ~BARE | how & LOOSE for how in loose)
+        elif not self.is_msvc:
+            loose = tuple(how & ~BARE | how & LOOSE | IN_ARRAY if how & UNCHAINED == BARE else how for how in loose)
         if one[0] in ("C", "F"):
             loose = tuple(how & (LOOSE | AS_WRITTEN) for how in loose)
         if one[0] == "C":
@@ -164,30 +167,33 @@ class _Ties:
         is_changed = any(side == ASKED and _is_changed(bare(some)) for (side, _), some in ((own, one), (other, two)))
         if len(kinds) > 1 or is_changed or _words(one) and _words(two):
             return True
-        if _words(two) or loose[0] & LED_TO and not _words(one):
-            return self._is(own, (two, other[0], loose[0]))
+        in_array = (loose[0] | loose[1]) & IN_ARRAY
+        if _words(two) or (loose[0] & LED_TO or in_array) and not _words(one):
+            return self._is(own, (two, other[0], loose[0] | in_array))
         return self._is(other, (one, own[0], loose[1])) if _words(one) else self._join(own, other)
 
     def _stands_for(self, own: Own, written: Type, told: Type, side: int, how: int) -> bool:
         """The same of a parameter that is `written`, with its qualifiers, where the other type is `told`."""
-        words, others = _words(written), _words(told)
+        words = _words(written)
         if (bare(written)[0] == "N") != (bare(told)[0] == "N") or own[0] == ASKED and _is_changed(bare(written)):
             return True  # one of them is misread, or the number is another one
         if words and own[0] == ASKED:  # it may have them itself too
             how |= BARE
-        elif not words <= others:
+        elif words and not words <= words_of(told, self.is_msvc):
             return True
         elif words:
-            told = qualified(tuple(others - words), bare(told), True)
+            told = without_words(told, words, self.is_msvc)
         return self._is(own, (told, side, how))
 
     def _fit_taken(self, some: Arguments | None, others: Arguments | None, both: Both, loose: Loose) -> bool:
         """The same of what two functions take. What is asked for may lose a qualifier there, or be an array. Of a
         pointer to a member that is asked for no qualifiers count, unless the other function depends on a parameter."""
         most = STRICT if self.is_msvc else UNCHAINED
-        for pair in zip(map(as_parameter, some or ()), map(as_parameter, others or ())):
+        for written in zip(some or (), others or ()):
+            pair = tuple(map(as_parameter, written))
+            is_kept = pair != written and any(is_kept_for(one, self.is_msvc) for one in written)
             is_lost = any(
-                side == ASKED and one is not None and parameter(bare(one)) for side, one in zip(both, pair)
+                (is_kept or side == ASKED) and one is not None and parameter(bare(one)) for side, one in zip(both, pair)
             )  # fmt: skip
             hows = loose
             if None not in pair and pair[0][0] == pair[1][0] == "M":

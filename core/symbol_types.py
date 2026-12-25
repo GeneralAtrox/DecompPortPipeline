@@ -110,7 +110,10 @@ def taken(one: Type) -> Arguments | None:
 def of_codewarrior(result: Type, some: Arguments, is_symbol: bool = False) -> Type:
     """The type of a function in another one. For CodeWarrior GC 2.6 `void (int S::*)` and `void (const int S::*)`
     are one, but a `T` in what these take is what is written. The symbol of both is the same: it doesn't tell that."""
-    counted = tuple(unchained(one) if one is not None and one[0] == "M" else one for one in some)
+    counted = tuple(
+        one if one is None or one[0] not in ("M", "Q") else unchained(one) if one[0] == "M" or one[2][0] == "M"
+        else as_parameter(one) for one in some
+    )  # fmt: skip
     return function(result, counted, (*map(_with_any_cv, some),) if is_symbol else some)
 
 

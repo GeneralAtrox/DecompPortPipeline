@@ -9,7 +9,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 
 from core.head_tokens import Tokens
-from core.open_types import is_dependent
+from core.open_types import is_around, is_dependent
 from core.special_types import Specials
 from core.symbol_scopes import Path
 from core.symbol_types import Type
@@ -67,7 +67,7 @@ class Lookup(Declarations):
         tells what becomes of a `const` that a reference or a function has."""
         super().__init__(codes)
         self.is_msvc = is_msvc
-        self.known: dict[tuple[Declared, Names, bool], Type] = {}
+        self.known: dict[tuple[Declared, Names, bool, bool], Type] = {}
         self.dependent: dict[tuple[Declared, Names], bool | None] = {}
         self.reaches: dict[Path, frozenset[Path] | None] = {}
         self.specials: dict[str, Specials] = {}
@@ -77,6 +77,7 @@ class Lookup(Declarations):
         self.head: tuple[Place, ...] = ()
         self.taken: set[str] = set()
         self.own: Mapping[str, Type] = {}
+        self.is_given = self.is_form = False  # whether arguments of a specialization, or forms of `Placed`, are read
         self.marks: dict[str, Type] = {}  # which parameter of a class around a function each of its own is
         self._declare_tagged()
 
@@ -89,16 +90,20 @@ class Lookup(Declarations):
     def declared(self, base: Type, tokens: Tokens, is_alone: bool = False, named: Tokens | None = None) -> Type:
         raise NotImplementedError
 
+    def _placed(self, made: Type, base: Tokens, tail: Tokens, is_taken: bool = False) -> Type:
+        raise NotImplementedError
+
     @contextmanager
     def _at(self, scope: Names | None, place: Place | None = None,
-            own: Mapping[str, Type] | None = None) -> Iterator[None]:  # fmt: skip
+            own: Mapping[str, Type] | None = None, is_given: bool = False) -> Iterator[None]:  # fmt: skip
         with self.lock:
-            before = self.scope, self.place, self.taken, self.own
+            before = self.scope, self.place, self.taken, self.own, self.is_given, self.is_form
             self.scope, self.place, self.taken, self.own = scope, place, set(), own or {}
+            self.is_given, self.is_form = is_given, False
             try:
                 yield
             finally:
-                self.scope, self.place, self.taken, self.own = before
+                self.scope, self.place, self.taken, self.own, self.is_given, self.is_form = before
 
     def _told(self, name: str, one: Declared, owner: Names, has_values: bool = False) -> Type:
         """What a declaration in the scope `owner` says of a name. One that leads to itself, or too
@@ -107,17 +112,19 @@ class Lookup(Declarations):
         if one.kind in ("open", "maybe", "parameter"):
             arguments = owner[-1][1] or () if owner and owner[-1][1] != OWN else ()
             if one.kind == "parameter" and one.index is not None and one.index < len(arguments):
-                return arguments[one.index]
+                return self._marked(arguments[one.index])
             is_own = one.kind == "parameter" and not arguments  # else it is what the template has for that
-            return ("?", ((name, None),), one.scope) if is_own else ("?", ((name, None),))
+            return self._marked(("?", ((name, None),), one.scope)) if is_own else ("?", ((name, None),))
         if one.kind == "template":
             return TEMPLATE
-        if (key := (one, owner, has_values and one.kind == "using")) not in self.known:
+        is_form = self.is_form and bool(name) and is_around(owner, self.scope or ())
+        if (key := (one, owner, has_values and one.kind == "using", is_form)) not in self.known:
             self.known[key] = VALUE if one.kind == "value" else ("?", ((name, None),))
             self.instances += any(arguments is not None for _, arguments in owner)
             self.depth += 1
             if self.depth <= _MOST and self.instances <= _MOST_INSTANCES:
                 with self._at(owner, one.place):
+                    self.is_form = is_form
                     if one.kind == "value":
                         self.known[key] = self._reckoned(one)
                     elif one.kind == "using":
@@ -126,9 +133,14 @@ class Lookup(Declarations):
                         self.known[key] = one_of(found, ((name, None),))
                     else:
                         base, tail = [*one.base], [*one.tail]
-                        self.known[key] = self.declared(self._base(base)[0], tail, named=base)
+                        made = self.declared(self._base(base)[0], tail, named=base)
+                        self.known[key] = self._placed(made, base, tail)
             self.depth -= 1
         return self.known[key]
+
+    def _marked(self, one: Type) -> Type:
+        """What a parameter stands for, as such in a form."""
+        return ("T", one, True) if self.is_form and one is not None else one
 
     def _reckoned(self, one: Declared) -> Type:
         """The number that an enumerator stands for."""
@@ -264,7 +276,7 @@ class Lookup(Declarations):
     def _lookup(self, name: str, has_values: bool = False) -> set[Type]:
         """What a name without its scopes may be."""
         if name in self.own:
-            return {("?", ((name, None),), ()) if (told := self.own[name]) is None else told}
+            return {self._marked(("?", ((name, None),), ()) if (told := self.own[name]) is None else told)}
         found: set[Type] = set()
         for end in range(len(self.scope), -1, -1) if self.scope is not None else ():
             here, is_own = self._members(self.scope[:end], name, has_values=has_values)
@@ -307,7 +319,7 @@ class Lookup(Declarations):
 
     def _given(self, one: Varied, place: Place) -> tuple | None:
         _, scope, given, own = one
-        with self._at(tuple((around, None) for around in scope), place, dict.fromkeys(own)):
+        with self._at(tuple((around, None) for around in scope), place, dict.fromkeys(own), True):
             return None if given is None else self._names([*given], 0)[0][-1][1]
 
     def _is_hiding(self, name: str, scope: Names) -> bool:

@@ -113,6 +113,7 @@ D:\DecompilePipeline\
 │   ├── symbol_types.py           # The parameters and template arguments behind a decorated symbol
 │   ├── written_types.py          # The signature of a function that an expanded text writes, its typedefs followed
 │   ├── written_parts.py          # Each type and list of arguments in it, and what qualifies them
+│   ├── written_places.py         # Where the qualifiers of an array stand, which CodeWarrior and a template's parameters move
 │   ├── written_scopes.py         # What an expanded text declares, and in which namespace or class
 │   ├── written_heads.py          # What the head of one declaration says: its names, and what a template takes
 │   ├── written_names.py          # Which of those a name means, and what an instance of a template has
@@ -143,6 +144,7 @@ D:\DecompilePipeline\
 │   ├── overload_loose.py         # More of both kinds, where CodeWarrior GC 2.6 takes more or other than C++ says
 │   ├── overload_tied.py          # More of both kinds, where one parameter of a template stands at several places
 │   ├── overload_member.py        # More of both kinds, with pointers to members and to member functions
+│   ├── overload_array.py         # More of both kinds, with qualified arrays of pointers
 │   ├── line_end_plants.py        # Text behind a lone carriage return, and `#line`s whose file a macro tells, to reject
 │   ├── lock_plants.py            # Changes to a whole unit beside its one function that no object shows, to reject
 │   ├── baseline_plants.py        # What is remembered of a unit from before: raced for, failed or mixed up, to reject

@@ -21,6 +21,7 @@ from core.lock_plants import CONTROLS as LOCK_CONTROLS
 from core.lock_plants import FAULTS as LOCK_FAULTS
 from core.lock_plants import LOCAL_CONTROLS, LOCAL_FAULTS
 from core.orch_types import FunctionTask
+from core.overload_array import ARRAY
 from core.overload_bound import BOUND
 from core.overload_cases import UNITS as OVERLOADED
 from core.overload_heads import HEADED
@@ -118,7 +119,7 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
             wanted = {
                 f"an overload changed: {compiler}: {what}{told}"
                 for what, unit in (
-                    OVERLOADED | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE | TIED | MEMBER
+                    OVERLOADED | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE | TIED | MEMBER | ARRAY
                 ).items()
                 if unit.symbols[index]
             }  # fmt: skip

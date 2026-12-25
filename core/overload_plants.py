@@ -5,8 +5,8 @@ into its callers, and that it is `inline` may only be said by a declaration of i
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
 texts alone, with symbols that these compilers gave, and a long text may take no more steps to read
 than its length asks for. The cases are in `overload_cases`, `overload_hidden`, `overload_heads`,
-`overload_picks`, `overload_templates`, `overload_special`, `overload_bound`, `overload_loose`, `overload_tied`
-and `overload_member`.
+`overload_picks`, `overload_templates`, `overload_special`, `overload_bound`, `overload_loose`, `overload_tied`,
+`overload_member` and `overload_array`.
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from pathlib import Path
 
 from core.definition_scan import definitions
 from core.head_tokens import _conversion, _head_once, _is_unclear, _read, _read_once, _template_lists
+from core.overload_array import ARRAY, ARRAY_FOR, ASKED_OF_ARRAY, OF_ARRAY
 from core.overload_bound import ASKED_FOR, BOUND, OF_BOUND
 from core.overload_cases import KNOWN, UNITS
 from core.overload_heads import (
@@ -44,7 +45,7 @@ def _unit_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, 
     faults: Checks = {}
     controls: Checks = {}
     for (what, unit), (index, compiler), has_object in product(
-        (UNITS | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE | TIED | MEMBER).items(),
+        (UNITS | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE | TIED | MEMBER | ARRAY).items(),
         enumerate(compilers), (True, False),
     ):
         if not unit.symbols[index]:
@@ -190,9 +191,9 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     }  # fmt: skip
     controls |= {
         f"which functions the symbols mean in `{own}`": wanted == {one: _picked(own, one) for one in wanted}
-        for own, wanted in (*OF_TEMPLATES, *OF_SPECIAL, *OF_BOUND, *OF_LOOSE, *OF_TIED, *OF_MEMBER)
+        for own, wanted in (*OF_TEMPLATES, *OF_SPECIAL, *OF_BOUND, *OF_LOOSE, *OF_TIED, *OF_MEMBER, *OF_ARRAY)
     }  # fmt: skip
-    for some, given, is_told in (*OF_ASKED, *ASKED_OF):
+    for some, given, is_told in (*OF_ASKED, *ASKED_OF, *ASKED_OF_ARRAY):
         is_other = "'float'" in _said(*asked(some, given))
         (controls if is_told else faults)[f"`{given}` is told to be no `{some}`"] = is_other
     controls |= {
@@ -207,7 +208,7 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
         f"what many of `{one[2]}` mean is told slowly beside many of `{one[1]}`":
         _asked_steps(*one, 320) > most * _asked_steps(*one, 40) for most, one in (
             *((8, (*one, "int f({})")) for one in (*ASKED_FOR, *SHAPED)),
-            *((8, one) for one in (*TIED_FOR, *MEMBER_FOR)),
+            *((8, one) for one in (*TIED_FOR, *MEMBER_FOR, *ARRAY_FOR)),
             *((9, (*one, "int f({})")) for one in GROWING),
         )
     }  # fmt: skip

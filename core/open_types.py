@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 
-from core.symbol_types import Arguments, Type, as_parameter, is_free_of_cv, qualified, taken
+from core.symbol_types import UNTOLD, Arguments, Type, array, as_parameter, is_free_of_cv, qualified, taken
 
 
 def _is_open(one: Type) -> bool:
@@ -24,11 +24,76 @@ def _words(one: Type) -> set[str]:
     return set(one[1].split()) if one is not None and one[0] == "Q" else set()
 
 
+def _bare(one: Type) -> Type:
+    return one[2] if one[0] == "Q" else one
+
+
+def _behind(one: Type, ways: Iterable[str]) -> Type:
+    """What a type leads to, if what is behind each of these is looked for: arrays, pointers and those to members."""
+    while one is not None and _bare(one := _inward(one))[0] in ways:
+        one = _bare(one)[-1]
+    return one
+
+
 def held(one: Type) -> Type:
     """What an array holds, or each array in it, with the qualifiers of all of them. Any other type is that itself."""
-    while one is not None and (one := _inward(one))[0] == "A":
-        one = one[2]
-    return one
+    return _behind(one, "A")
+
+
+def _ways(one: Type, is_msvc: bool) -> tuple[str, ...]:
+    """Behind what a type has the qualifiers of a `const T`, if `T` is that. An array has them at what it holds
+    (C++98 8.3.4/1), but for CodeWarrior GC 2.6 at what all pointers in it lead to: that of `int*[3]` is a
+    `const int*[3]`, and an `int* const[3]` is none."""
+    if one is None or _bare(one)[0] != "A":
+        return ()
+    return ("A",) if is_msvc else ("A", "M", "P")
+
+
+def words_of(one: Type, is_msvc: bool) -> set[str]:
+    """The qualifiers that a type has as a `const T` has them."""
+    return _words(_behind(one, _ways(one, is_msvc)))
+
+
+def without_words(one: Type, words: Iterable[str], is_msvc: bool, is_in_array: bool = False) -> Type:
+    """A type but for some of those. One that `is_in_array` may be a pointer in one."""
+    return _without(one, frozenset(words), ("A", "M", "P") if is_in_array and not is_msvc else _ways(one, is_msvc))
+
+
+def _without(one: Type, words: frozenset[str], ways: tuple[str, ...]) -> Type:
+    if one is None:
+        return None
+    one = _inward(one)
+    own, kind = _words(one), _bare(one)
+    if kind[0] == "A" and ways:
+        return array(kind[1], _without(kind[2], words, ways))
+    if kind[0] in ways:
+        return qualified(tuple(own), (*kind[:-1], _without(kind[-1], words, ways)))
+    return qualified(tuple(own - words), kind, True)
+
+
+def innermost(words: tuple[str, ...], one: Type, is_form: bool | None = True) -> Type:
+    """An array with more qualifiers, or a pointer in one, as CodeWarrior GC 2.6 has them. What an open type in it
+    leads to is not told, but if this `is_form` that is still to be found out, and if that is None it stays as it is."""
+    if one is None:
+        return None
+    one = _inward(one)
+    own, kind = tuple(_words(one)), _bare(one)
+    if kind[0] in ("A", "L", "M", "P"):
+        inner = innermost(words, kind[-1], is_form)
+        return array(kind[1], inner) if kind[0] == "A" else qualified(own, (*kind[:-1], inner))
+    if kind[0] == "?" and is_form is not False:
+        return one if is_form is None else UNTOLD
+    return qualified((*words, *own), kind, True)
+
+
+def told_words(one: Type, is_msvc: bool) -> set[str] | None:
+    """The same as `words_of`, or None if this isn't told: of a function and a reference some are dropped, but not of
+    a function that an array of pointers leads to."""
+    ways = _ways(one, is_msvc)
+    end = _behind(one, ways)
+    if end is None or _is_open(end) or end[0] == "N" or is_free_of_cv(end) and "P" not in ways:
+        return None
+    return _words(end)
 
 
 def length(one: Type) -> int | None:
@@ -36,13 +101,10 @@ def length(one: Type) -> int | None:
     return one[1] if isinstance(one[1], int) else None
 
 
-def _lacks(one: Type, other: Type) -> bool:
-    """Whether an open type has a qualifier that another one has not, so that this is no `const T`. Those of an
-    array are at what it holds. Of a function and a reference some are dropped, so of these nothing is told."""
-    other = held(other)
-    if not (words := _words(one)) or other is None or _is_open(other) or other[0] == "N" or is_free_of_cv(other):
-        return False
-    return not words <= _words(other)
+def _lacks(one: Type, other: Type, is_msvc: bool) -> bool:
+    """Whether an open type has a qualifier that another one has not, so that this is no `const T`."""
+    words = _words(one)
+    return bool(words) and (told := told_words(other, is_msvc)) is not None and not words <= told
 
 
 def open_types(written: Type, meant: Type, is_msvc: bool) -> int | None:
@@ -53,7 +115,7 @@ def open_types(written: Type, meant: Type, is_msvc: bool) -> int | None:
         return 1
     written, meant = _inward(written), _inward(meant)
     if _is_open(written) or _is_open(meant):
-        return None if _lacks(written, meant) or _lacks(meant, written) else 1
+        return None if _lacks(written, meant, is_msvc) or _lacks(meant, written, is_msvc) else 1
     if (written[0] == "N") != (meant[0] == "N"):  # what the text has as a type may be a number, misread
         return None if written[0] == "N" else 1
     if isinstance(written, str) or isinstance(meant, str) or written[0] != meant[0]:
@@ -96,7 +158,7 @@ def open_led_to(written: Type, meant: Type) -> int | None:
     return total([int(_words(written) != _words(meant)), owners, open_led_to(one[-1], other[-1])])
 
 
-def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None:
+def bind(written: Type, given: Type, found: defaultdict[str, set[Type]], is_msvc: bool) -> None:
     """What each open name in a type stands for if that is the one that is given; None if this isn't told."""
     if not isinstance(written, tuple):
         return
@@ -104,10 +166,10 @@ def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None
         names = written[-1][1] if written[0] == "Q" else written[1]
         if len(names) == 1 and names[0][1] is None:
             words = _words(written)
-            if given is None or not words <= _words(given):
+            if given is None or words and not words <= words_of(given, is_msvc):
                 given = None
             elif words:
-                given = qualified(tuple(_words(given) - words), given[2], True)
+                given = without_words(given, words, is_msvc)
             found[names[0][0]].add(given)
         return
     written, given = _inward(written), _inward(given) if given is not None else None
@@ -115,19 +177,26 @@ def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None
         return
     if written[0] == "C":
         for (_, some), (_, others) in zip(written[1][::-1], given[1][::-1]):
-            bind_all(some, others, found)
+            bind_all(some, others, found, is_msvc)
     elif written[0] == "F":
-        bind(written[1], given[1], found)
-        bind_all(taken(written), taken(given), found)
+        bind(written[1], given[1], found, is_msvc)
+        bind_all(taken(written), taken(given), found, is_msvc)
     elif written[0] == "M":
-        bind_all(written[1:], given[1:], found)
+        bind_all(written[1:], given[1:], found, is_msvc)
     elif written[0] in ("A", "P", "Q", "R"):
-        bind(written[-1], given[-1], found)
+        bind(written[-1], given[-1], found, is_msvc)
 
 
-def bind_all(written: Arguments | None, given: Arguments | None, found: defaultdict[str, set[Type]]) -> None:
+def bind_all(written: Arguments | None, given: Arguments | None, found: defaultdict[str, set[Type]],
+             is_msvc: bool) -> None:  # fmt: skip
     for one, other in zip(written or (), given or ()):
-        bind(one, other, found)
+        bind(one, other, found, is_msvc)
+
+
+def is_kept_for(one: Type, is_msvc: bool) -> bool:
+    """Whether what a function takes loses qualifiers that a `T` for it has in CodeWarrior GC 2.6: `int (*)(T)` is for
+    an `int (*)(int* const)` with an `int* const`."""
+    return not is_msvc and one is not None and one[0] == "Q" and _bare(one)[0] in ("M", "P")
 
 
 def total(counts: list[int | None]) -> int | None:
@@ -171,6 +240,11 @@ def parameter(one: Type) -> tuple | None:
 def _is_partial(one: Type) -> bool:
     is_one = isinstance(one, tuple) and (one[:1] == ("?",) or one[:1] == ("N",) and parameter(one) is not None)
     return is_one or isinstance(one, tuple) and any(map(_is_partial, one))
+
+
+def is_around(owner: tuple, scope: tuple) -> bool:
+    """Whether the class with these names is around a scope, or in one that is, for the same arguments."""
+    return owner[: len(scope)] == scope[: len(owner)] and all(one is None for _, one in owner[len(scope) :])
 
 
 def inside(one: Type) -> Iterable[Type]:
