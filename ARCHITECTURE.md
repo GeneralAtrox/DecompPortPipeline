@@ -329,10 +329,10 @@ D:\DecompilePipeline\
 │   ├── x360_verify.py           # Byte-exact check of one Xbox 360 function: code, linked fields, tables, literals, unwind record
 │   ├── x360_source.py           # Judges a source file: how it is written, what else it defines, and the code it gives
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 35 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 18 correct inputs it must accept
+│   ├── x360_plants.py           # The 38 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 19 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
-│   ├── x360_confirm_plants.py  # Seven more, from the third confirmation: neighbours passed beside floats, vectors and returned structures, places outside a variable, five ways past the reader of the source
+│   ├── x360_confirm_plants.py  # Ten more, from the third and fourth confirmation: neighbours passed beside floats, vectors and returned structures, places outside a variable, also 32 KiB away or outside every section, six ways past the reader of the source
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter

@@ -11,10 +11,12 @@ from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from modes.lint_text import Word, blanked, joined, line_of, views, words_of
+from modes.lint_text import Word, blanked, comments, joined, line_of, views, words_of
 from projects.x360_macros import Expander, Macros, TextTooLarge, flag_macros
 
 _INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b[ \t]*(.*)$", re.M)
+_BLANKS = str.maketrans("\v\f", "  ")  # to the compiler, also in a directive
+_DIRECTIVE = re.compile(r"[ \t]*(?:#|%:)")
 _QUOTED = re.compile(r"[\"<]([^\">]+)[\">]")
 _CONDITION = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b", re.M)
 _OTHER_LETTER = re.compile(r"\\u([0-9A-Fa-f]{4})|([^\x00-\x7f])")
@@ -137,8 +139,35 @@ def unread_headers(text: str, path: str, headers: Mapping[str, str], compiled: I
 
 def _read(content: str) -> tuple[str, str]:
     """A file with its lines joined, and its code alone: without comments and what literals hold."""
-    full = _OTHER_LETTER.sub(lambda m: f"_u{(m[1] or f'{ord(m[2]):04x}').lower()}_", joined(content + "\n"))
+    text = _on_one_line(joined(content.translate(_BLANKS) + "\n"))
+    full = _OTHER_LETTER.sub(lambda m: f"_u{(m[1] or f'{ord(m[2]):04x}').lower()}_", text)
     return full, re.sub("%:|<%|%>", lambda m: _DIGRAPHS[m[0]], blanked(full))
+
+
+def _on_one_line(text: str) -> str:
+    """The text with each directive on one line, also where a comment in it goes on over several: to
+    the compiler a comment is a blank. Every line after the directive keeps its number."""
+    code, found, at, taken = blanked(text), [], 0, 0
+
+    def add(end: int) -> None:
+        nonlocal taken
+        line_end = code.find("\n", at, end) if taken else -1
+        if line_end < 0:
+            found.append(text[at:end])
+            return
+        found.append(text[at:line_end] + "\n" * taken + text[line_end:end])
+        taken = 0
+
+    for start, comment in comments(text):
+        if "\n" not in comment:
+            continue
+        add(start)
+        at = start
+        if taken or _DIRECTIVE.match(code, code.rfind("\n", 0, start) + 1, start):
+            found.append(" ")
+            at, taken = start + len(comment), taken + comment.count("\n")
+    add(len(text))
+    return "".join(found)
 
 
 def _plain(name: str) -> str:

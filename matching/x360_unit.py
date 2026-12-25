@@ -14,12 +14,11 @@ from compilers.x360_stand_ins import LEAD, SECTION as STAND_INS, SOURCE
 from core.schema import RelocSite
 from formats.base import FormatError, SectionView, SymbolDef
 from formats.coff_ppc import ADDR32, REFHI, REFLO, REFLO_DS, REL14, REL24, DS_OPCODES, split_address
-from formats.coff_debug import declared_variables
 from formats.object_unit import ObjectUnit
 from formats.xenon_pdata import PdataEntry, decode_info
 from formats.xenon_pe import HIGH_ADJUSTED, WORD, base_relocations, parse_xenon_pe
 from matching.x360_code import (
-    POOL, CompiledFunction, DataBlock, Field, Target, trimmed,
+    POOL, CompiledFunction, DataBlock, Field, Target, outside_addresses, private_variables, trimmed,
 )  # fmt: skip
 from matching.x360_flow import signed
 
@@ -30,29 +29,6 @@ _MAP_ROW = re.compile(
 )
 _CONTENT_SIZE = re.compile(r"__(?:real|xmm|vmx)@([0-9a-f]+)")
 _FUNCTION_INFO, _FUNCTION_INFO_SIZE = "__ehfuncinfo$", 36  # what follows it is only alignment
-_TEXT_LITERAL = re.compile(r"\$SG\d+")  # a string, which can be writable
-_TABLE = re.compile(r"\$|__[a-z]\w*\$")  # of the compiler's, such as `__ehfuncinfo$?f@@YAXXZ`
-
-
-def private_variables(unit: ObjectUnit) -> frozenset[str]:
-    """The variables that only this file can name: nothing but the project knows where the original
-    has them. Strings and tables that the compiler made are none: their contents are all they are."""
-    sections = {section.index: section for section in unit.sections}
-    declared = {symbol for symbol, _, _ in declared_variables(unit)}
-    found = set()
-    for symbol in unit.symbols:
-        section = sections.get(symbol.section_index)
-        if section is None or section.executable or symbol.storage_class == "section":
-            continue
-        name = symbol.name
-        if symbol.storage_class == "external":
-            is_private = "?A0x" in name and not name.startswith("??_")
-        else:
-            is_made = _TEXT_LITERAL.match(name) or section.readonly and _TABLE.match(name)
-            is_private = name in declared or not is_made
-        if is_private:
-            found.add(name)
-    return frozenset(found)
 
 
 class ObjectCode:
@@ -215,6 +191,7 @@ class LinkedCode:
         self._relocs = {va: (kind, low) for va, kind, low in base_relocations(self.image)}
         self._sizes = {s.name: s.size for s in plain.symbols if s.section_index is not None}
         self._private = private_variables(plain)
+        self._outside = outside_addresses(plain)
 
     @cached_property
     def functions(self) -> dict[str, int]:
@@ -274,12 +251,35 @@ class LinkedCode:
             found = self.target(target.place[1] + target.offset + distance, own)
         except FormatError:
             return None
-        return None if found.name == target.name else found
+        # What another section has there is not beside it: the linker puts them where it likes.
+        is_other = found.kind == "data" and found.name != target.name and found.place[0] == target.place[0]
+        return found if is_other else None
+
+    def _beyond(self, address: int) -> Target:
+        """An address outside of all sections: of the variable that is closest to it."""
+        rows = [row for row in self.rows if self._sizes.get(row.name) and not row.is_function]
+        if not rows:
+            return Target("name", f"${address:#x}", 0, is_private=True)
+        return self._of(min(rows, key=lambda row: max(row.va - address, address - row.va - self._sizes[row.name])), address)
+
+    def _of(self, row: _MapRow, address: int) -> Target:
+        place = self.image.section_at(row.va).index, row.va
+        return Target("data", row.name, address - row.va, place, is_private=row.name in self._private)
+
+    def _pointed(self, name: str, offset: int, address: int, own: tuple[int, int]) -> Target:
+        """Where an address in a variable leads. The object without /GL tells of which other variable
+        it is made, if it is not in that one."""
+        other, distance = self._outside.get((name, offset), ("", 0))
+        rows = [row for row in self.rows if row.name == other and row.va + distance == address]
+        return self._of(rows[0], address) if len(rows) == 1 else self._target(address, own)
 
     def _target(self, address: int, own: tuple[int, int]) -> Target:
         if own[0] <= address < own[1]:
             return Target("self", "", address - own[0])
-        section = self.image.section_at(address)
+        try:
+            section = self.image.section_at(address)
+        except FormatError:
+            return self._beyond(address)
         index = bisect.bisect_right(self._starts, address) - 1
         row = self.rows[index] if index >= 0 and self._starts[index] >= section.va else None
         if row and section.executable:
@@ -291,9 +291,8 @@ class LinkedCode:
             row = self.rows[bisect.bisect_right(self._starts, last) - 1]
             return Target("name", row.name, address - row.va)
         if row and row.from_unit:
-            offset, place = address - row.va, (section.index, row.va)
-            if offset < (self._sizes.get(row.name) or _stated_size(row.name) or 1):
-                return Target("data", row.name, offset, place, is_private=row.name in self._private)
+            if address - row.va < (self._sizes.get(row.name) or _stated_size(row.name) or 1):
+                return self._of(row, address)
         place = section.index, address
         if row and row.name.startswith(POOL):
             return Target("data", f"{POOL}{address - section.va:#x}", 0, place)
@@ -356,14 +355,13 @@ class LinkedCode:
         for offset in range(0, end - va - 3):
             if self._relocs.get(va + offset, ("", 0))[0] == WORD:
                 (address,) = struct.unpack(">I", self.image.read_va(va + offset, 4))
-                fields.append(Field(offset, ADDR32, self._target(address, extent)))
+                fields.append(Field(offset, ADDR32, self._pointed(target.name, offset, address, extent)))
         return DataBlock(
             self.image.read_va(va, end - va),
             tuple(fields),
             not section.readonly,
             section.bss or va - section.va >= len(section.data),
         )
-
 
     @cached_property
     def _constants(self) -> frozenset[bytes]:

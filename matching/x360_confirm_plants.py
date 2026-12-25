@@ -1,9 +1,11 @@
-"""Faults that the third confirmation of the Xbox 360 verifier found to be accepted, and correct
-inputs beside them.
+"""Faults that the third and fourth confirmation of the Xbox 360 verifier found to be accepted, and
+correct inputs beside them.
 
 F29 and F30: the address of the next static variable that leaves the function in a register nobody
 looked at, and places behind a variable where the source has none. F31 to F35: ways to bring vector
-intrinsics into scalar code that the reader of the source did not follow.
+intrinsics into scalar code that the reader of the source did not follow. F36: directives that a
+comment breaks into lines. F37 and F38: places so far outside that one instruction cannot say it, and
+addresses in constant data that are outside of every section.
 """
 from __future__ import annotations
 
@@ -30,11 +32,15 @@ CONFIRM_FAULTS = {
     "F33": "vector intrinsics on scalar code, in a header by another path",
     "F34": "vector intrinsics on scalar code, where a reference or an assignment makes an object",
     "F35": "vector intrinsics on scalar code, behind a qualified name or in a conversion",
+    "F36": "vector intrinsics on scalar code, by directives with comments of several lines or rare blanks",
+    "F37": "place 32 KiB or more from a static variable, where the source has nothing",
+    "F38": "constant table with an address before or behind all of the unit's variables",
 }
 CONFIRM_CONTROLS = {
     "C16": "loops and indices at both ends of a static array, between variables that the source does not have",
     "C17": "static arrays passed beside floats, vectors and returned structures",
-    "C18": "pointers to a type with vector code, macros of the flags and of branches",
+    "C18": "pointers to a type with vector code, macros of the flags, of branches and with comments",
+    "C19": "loops and places at both ends of a static array of 64 KiB",
 }
 
 # --- F29, F30, C16 and C17: what is beside a static array ---------------------------------------
@@ -86,6 +92,23 @@ _BELOW = {
     "?pass_below@@YAHXZ": "int pass_below() { return sink2(s_b, s_b - 4); }\n",
 }
 _IN_DATA = "int* g_both[2] = { s_a, s_a + 4 };\nint pointed(int i) { return *g_both[i]; }\n"
+_BIG_A, _BIG_B = _A.replace("[4]", "[16384]"), _B.replace("[4]", "[16384]")
+_FAR = {
+    "?big_both@@YAHXZ": "int big_both() { return sink2(s_a, s_a + 16384); }\n",
+    "?big_rw@@YAHXZ": "int big_rw() { return s_a[16384]; }\n",
+    "?big_write@@YAXH@Z": "void big_write(int n) { s_a[1] = n; s_a[16386] = n; }\n",
+    "?big_pass@@YAHXZ": "int big_pass() { return sink2(s_a, s_a + 25000); }\n",
+    "?big_index@@YAHH@Z": "int big_index(int n) { s_a[1] = n; return s_a[n + 16384]; }\n",
+    "?big_pick@@YAHH@Z": "int big_pick(int n) { s_a[1] = n; return s_a[n ? 16384 : 16390]; }\n",
+}
+_FAR_BELOW = {
+    "?big_below@@YAHXZ": "int big_below() { return sink2(s_b, s_b - 16384); }\n",
+    "?big_write_below@@YAXH@Z": "void big_write_below(int n) { s_b[1] = n; s_b[-10000] = n; }\n",
+}
+_TABLES = {"behind": "s_a + 4", "before": "s_a - 1", "far behind": "s_a + 100000", "far before": "s_a - 100000"}
+_IN_CONSTANTS = "int* const g_both[2] = { s_a, @ };\nint pointed(int i) { return *g_both[i]; }\n"
+_BETWEEN = "static int s_c[2] = { 8, 9 };\nint* keep_c() { return s_c; }\nvoid poke_c(int i) { s_c[i] = i; }\n"
+_PAST_NEXT = "int past_next() { return sink2(s_a, s_a + 6); }\n"
 _LINES = "__declspec(align(16)) static float s_v[4] = { 1, 2, 3, 4 };\n"
 _NEXT_LINE = "__declspec(align(16)) static float s_w[4] = { 5, 6, 7, 8 };\nvoid poke_w(int i) { s_w[i] = 1; }\n"
 _ADDED = """__vector4 added() { return __vaddfp(__lvx(s_v, 0), __lvx(s_v, 16)); }
@@ -103,6 +126,15 @@ _LOOPS = {
                          " s_a[0] = t; vec_ret(f, 0); }\n",
     "?then_small@@YAXM@Z": "void then_small(float f) { for (int* p = s_a; p != s_a + 4; ++p) *p *= 3;"
                            " small_ret(f, s_a + 3); }\n",
+}  # fmt: skip
+_BIG_LOOPS = {
+    "?big_up@@YAHXZ": "int big_up() { int t = 0; for (int* p = s_a; p != s_a + 16384; ++p) t += *p; return t; }\n",
+    "?big_down@@YAHXZ": "int big_down() { int t = 0; for (int* p = s_a + 16384; p != s_a;) t = t * 3 + *--p; return t; }\n",
+    "?big_last@@YAXH@Z": "void big_last(int n) { s_a[1] = n; s_a[8192] = n; s_a[16383] = n; }\n",
+    "?big_give@@YAHXZ": "int big_give() { return sink2(s_a + 9000, s_a + 16383); }\n",
+    "?big_near@@YAHH@Z": "int big_near(int i) { return s_a[i - 9000] + s_a[i + 9000]; }\n",
+    "?big_has@@YAHPAH@Z": "int big_has(int* p) { return p >= s_a && p < s_a + 16384; }\n",
+    "?big_halves@@YAHXZ": "int big_halves() { int t = 0; for (int i = 0; i < 8192; ++i) t += s_a[i] * s_a[i + 8192]; return t; }\n",
 }  # fmt: skip
 
 
@@ -164,6 +196,27 @@ def _neighbours(stage: Stage, is_ltcg: bool, where: str) -> Iterator[Row]:
     unit = made(_LINES + _NEXT_LINE + _ADDED)
     found = unit.judge(unit.compile(_LINES + _ADDED), "?added@@YA?AU__vector4@@XZ").kinds
     yield "F30", f"next vector by a constant index, {where}", {ADDRESS}, found
+    unit = made(_A + _BETWEEN + _B + _PAST_NEXT + _KEEP_A + _KEEP_B)
+    found = unit.judge(unit.compile(_A + _BETWEEN + _PAST_NEXT + _KEEP_A), "?past_next@@YAHXZ").kinds
+    yield "F30", f"behind the next variable too, {where}", {ADDRESS}, found
+
+
+def _far_places(stage: Stage, is_ltcg: bool, where: str) -> Iterator[Row]:
+    behind, below = "".join(_FAR.values()), "".join(_FAR_BELOW.values())
+    unit = _Unit(stage, is_ltcg, _BIG_A + _BIG_B + behind + below + _KEEP_A + _KEEP_B)
+    if unit.names["s_b"] != unit.names["s_a"] + 0x10000:
+        raise ValueError("the linker has put the static variables elsewhere")
+    only_a, only_b = unit.compile(_BIG_A + behind + _KEEP_A), unit.compile(_BIG_B + below + _KEEP_B)
+    for code, names, left_out in ((only_a, _FAR, "s_b"), (only_b, _FAR_BELOW, "s_a")):
+        for name in names:
+            for how, unknown in (("", ""), (", unknown", left_out)):
+                yield "F37", f"{name}{how}, {where}", {ADDRESS}, unit.judge(code, name, unknown).kinds
+    for variant, place in _TABLES.items():
+        text = _IN_CONSTANTS.replace("@", place)
+        variables = _B + _A if "before" in variant else _A + _B
+        unit = _Unit(stage, is_ltcg, variables + text + _KEEP_A + _KEEP_B)
+        found = unit.judge(unit.compile(_A + text + _KEEP_A), "?pointed@@YAHH@Z").kinds
+        yield "F38", f"{variant}, {where}", {WORD, ADDRESS}, found
 
 
 def _beside_foreign(stage: Stage, is_ltcg: bool) -> dict[str, list[Verdict]]:
@@ -172,6 +225,10 @@ def _beside_foreign(stage: Stage, is_ltcg: bool) -> dict[str, list[Verdict]]:
     unit = _Unit(stage, is_ltcg, first + _A + last + loops + _KEEP_A)
     code = unit.compile(_A + loops + _KEEP_A)
     found = {"C16": [unit.judge(code, name) for name in _LOOPS]}
+    loops = "".join(_BIG_LOOPS.values())
+    unit = _Unit(stage, is_ltcg, first + _BIG_A + last + loops + _KEEP_A)
+    code = unit.compile(_BIG_A + loops + _KEEP_A)
+    found["C19"] = [unit.judge(code, name) for name in _BIG_LOOPS]
     source = _A + _B + passed + _KEEP_A + _KEEP_B
     unit = _Unit(stage, is_ltcg, source)
     code = unit.compile(source)
@@ -184,10 +241,11 @@ def _compiled(compiler_id: str, is_ltcg: bool) -> tuple[list[Row], dict[str, lis
         raise CompilerUnavailable(f"{compiler_id}: {reason}")
     with staged(compiler) as stage:
         where = f"{compiler_id}, {'/LTCG' if is_ltcg else 'object'}"
-        return list(_neighbours(stage, is_ltcg, where)), _beside_foreign(stage, is_ltcg)
+        rows = [*_neighbours(stage, is_ltcg, where), *_far_places(stage, is_ltcg, where)]
+        return rows, _beside_foreign(stage, is_ltcg)
 
 
-# --- F31 to F35 and C18: vector intrinsics on scalar code ---------------------------------------
+# --- F31 to F36 and C18: vector intrinsics on scalar code ---------------------------------------
 
 _LOAD = "*(__vector4*)this = MY_LVX(this, 16);"
 _BY_FLAGS = {
@@ -244,6 +302,27 @@ _QUALIFIED = {
         f"int* begin() {{ {FORCE} return v; }} int* end() {{ return v + 2; }} }};\n",
         "R r; r.p = this; for each (int x in r) found += x;"),
 }  # fmt: skip
+_EMIT, _INCLUDE = "PASTE(__em, it)(0x60000000);", '#include "local_vmx.h"'
+_OTHER = "#define MY_LVX(p, at) *(__vector4*)p\n"
+_BROKEN = {  # (before the function, in it)
+    "behind define": ("#define /*\n*/ PASTE(a, b) a##b\n", _EMIT),
+    "behind the sharp": ("#/*\n*/define PASTE(a, b) a##b\n", _EMIT),
+    "before the body": ("#define PASTE(a, b) /*\n*/ a##b\n", _EMIT),
+    "among parameters": ("#define PASTE(a, /*\n\n*/ b) a##b\n", _EMIT),
+    "everywhere": ("/*\n*/ /* 1\n */ # /*\n*/ /* 2 */ def\\\nine /*\n*/ PASTE(a, b) /*\n\n*/ a##b // /*\n", _EMIT),
+    "in undef": (f"{_OTHER}#/*\n*/undef /*\n*/ MY_LVX\n#define /*\n*/ MY_LVX __lvx\n", _LOAD),
+    "before what is no undef": ("#define MY_LVX __lvx\n#define UNUSED /*\n*/ #undef MY_LVX\n", _LOAD),
+    "in a branch": (f"#/*\n*/if /*\n*/ 0\n{_OTHER}#/*\n*/else\n#define MY_LVX /*\n*/ __lvx\n#/*\n*/endif\n", _LOAD),
+    "form feed": ("#\fdefine PASTE(a, b) a##b\n", _EMIT),
+    "vertical tab": ("#define\vPASTE(a, b) a##b\n", _EMIT),
+}  # fmt: skip
+_BROKEN_HEADERS = {  # (instead of the `#include`, the header, in the function)
+    "alias in a header": (_INCLUDE, "#define /*\n*/ MY_LVX __lvx\n", _LOAD),
+    "sharp of an include": ('#/*\n*/include "local_vmx.h"', _SMUGGLE, "smuggle(this);"),
+    "name of an include": ('#include /*\n*/ "local_vmx.h"', _SMUGGLE, "smuggle(this);"),
+    "undef and include": ('#/*\n*/undef MY_LVX\n#/*\n*/include "local_vmx.h"', "#define /*\n*/ MY_LVX __lvx\n", _LOAD),
+}
+_COMMENTED = "#define /*\n*/ TWICE(a) /*\n*/ ((a) + (a))\n#define /*\n*/ UNUSED __lvx\n#/*\n*/undef UNUSED\n"
 _POINTED = f"""#ifndef LOCAL_VMX_H
 #define LOCAL_VMX_H
 #ifdef FAST
@@ -278,6 +357,12 @@ def _smuggled(programs: Mapping[str, Program]) -> Iterator[Row]:
         for name, cases in (("F34", _OBJECTS), ("F35", _QUALIFIED)):
             for variant, (header, inside) in cases.items():
                 yield name, variant, {FORCED}, judged("", inside, header)
+        for variant, (before, inside) in _BROKEN.items():
+            yield "F36", variant, {FORCED}, judged(before, inside)
+        for variant, (include, header, inside) in _BROKEN_HEADERS.items():
+            changes = with_code(scalar, "", inside, header)
+            changes["source"] = changes["source"].replace(_INCLUDE, include)
+            yield "F36", variant, {FORCED}, check_source(stage, dataclasses.replace(request, **changes)).kinds
 
 
 def confirm_controls(programs: Mapping[str, Program]) -> dict[str, tuple[Verdict, ...]]:
@@ -286,7 +371,9 @@ def confirm_controls(programs: Mapping[str, Program]) -> dict[str, tuple[Verdict
     flags = (*scalar.request.flags, "/DLEVEL=2", "/DNDEBUG", "/DUNUSED=__lvx")
     changes = with_code(scalar, "extern Actor* g_actor;\n", inside, _POINTED)
     with staged(scalar.compiler) as stage:
-        return {"C18": (check_source(stage, dataclasses.replace(scalar.request, **changes, flags=flags)),)}
+        pointed = check_source(stage, dataclasses.replace(scalar.request, **changes, flags=flags))
+        changes = with_code(scalar, _COMMENTED, "(void)TWICE(1);")
+        return {"C18": (pointed, check_source(stage, dataclasses.replace(scalar.request, **changes)))}
 
 
 CONFIRM_GROUPS = (_smuggled,)

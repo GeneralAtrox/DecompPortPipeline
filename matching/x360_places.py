@@ -16,12 +16,15 @@ from matching.x360_escape import BOUNDS, ESCAPES, Routine, use_of
 from matching.x360_flow import signed, upper_halves
 from matching.x360_unit import CompiledCode
 
-ADDI = 14
+ADDI, _ADDIS, _ROTATE, _ORI, _ORIS = 14, 15, 21, 24, 25
+_MAKES = frozenset({ADDI, _ADDIS})
+_ADD, _SUBTRACT, _CARRY = 266, 40, 136  # of two registers; the last one of one and itself gives 0 or -1
+_MOST_NUMBERS = 64  # that one register is followed with
 _LWA, _VECTOR = (58, 2), 16
 _READS = {32: 4, 34: 1, 40: 2, 42: 2, 48: 4, 50: 8, 58: 8}  # bytes that an opcode reads
 _WIDTHS = {**dict.fromkeys((32, 33, 36, 37, 48, 49, 52, 53), 4), **dict.fromkeys((34, 35, 38, 39), 1),
            **dict.fromkeys(range(40, 46), 2), **dict.fromkeys((50, 51, 54, 55, 58, 62), 8)}  # fmt: skip
-_BASED = frozenset({ADDI, *range(32, 56), *DS_OPCODES})  # with a register and a displacement
+_BASED = frozenset({*_MAKES, *range(32, 56), *DS_OPCODES})  # with a register and a displacement
 # Those that add two registers. The last two kinds use the bytes around the address: all 16 of its
 # line, or those of the line before it, of which there can be none.
 _LINE, _BEFORE = "line", "before"
@@ -43,7 +46,7 @@ def bytes_read(word: int) -> int:
     opcode = word >> 26
     if (opcode, word & 3) == _LWA:
         return 4
-    return _VECTOR if opcode == ADDI else _READS.get(opcode, 0)
+    return _VECTOR if opcode in _MAKES else _READS.get(opcode, 0)
 
 
 def _width(word: int) -> int:
@@ -57,6 +60,22 @@ def _indexed(word: int) -> int | str | None:
     if word >> 26 == 31:
         return _INDEXED.get(word >> 1 & 0x3FF)
     return _INDEXED_128.get(word & 0x7F3) if word >> 26 == 4 else None
+
+
+def _number(before: int, word: int) -> int:
+    """What `addi`, `addis`, `ori`, `oris` or `rlwinm` makes of a number, as an address counts it."""
+    opcode, low = word >> 26, word & 0xFFFF
+    if opcode in _MAKES:
+        made = before + (signed(low, 16) << 16 * (opcode == _ADDIS))
+    elif opcode in (_ORI, _ORIS):
+        made = before | low << 16 * (opcode == _ORIS)
+    else:
+        shift, first, last = word >> 11 & 31, word >> 6 & 31, word >> 1 & 31
+        inner = ((1 << 32 - first) - 1) ^ ((1 << 31 - last) - 1)
+        mask = inner if first <= last else ~inner
+        value = before & 0xFFFFFFFF
+        made = (value << shift | value >> 32 - shift) & mask
+    return signed(made & 0xFFFFFFFF, 32)
 
 
 class Places:
@@ -100,7 +119,7 @@ class Places:
     def _outside(self, target: Target, distance: int, address: int, index: int, used: int | None = None) -> None:
         """The original has something other than `target` so far from it: what the unit has there."""
         used = bytes_read(self._words[index]) if used is None else used
-        if other := self._code.beside(target, distance, self._function):
+        if other := self._binder.beside(target, distance):
             self._binder.lead(ADDRESS, other, address + distance, 4 * index, used)
             return
         label = replace(target, offset=target.offset + distance).label
@@ -114,25 +133,28 @@ class Places:
         """Check the variables that code reaches by their distance from another one, which it does
         without a relocation. `bases` are the instructions that make an address."""
         words, is_code, first = self._words, self._is_code, bases.keys()
+        numbers = self._numbers(linked)
         uses = {
             index: word >> 16 & 31 for index, word in enumerate(words)
             if is_code[index] and index not in linked and word >> 26 in _BASED and word >> 16 & 31
         }  # fmt: skip
-        made = {index: base for index, base in uses.items() if words[index] >> 26 == ADDI}
+        steps = {index: (base, _number(0, words[index])) for index, base in uses.items() if words[index] >> 26 in _MAKES}
+        steps |= self._sums(numbers)
+        made = {index: base for index, (base, _) in steps.items()}
         while made:
             pairs = upper_halves(words, is_code, bases, made, self._entries, self._jumps)
             found = {}
             for index, origins in pairs.items():
                 places = {bases[origin] for origin in origins}
                 if len(places) == 1:
-                    (target, address), distance = places.pop(), signed(words[index] & 0xFFFF, 16)
+                    (target, address), distance = places.pop(), steps[index][1]
                     found[index] = replace(target, offset=target.offset + distance), address + distance
                     del made[index]
             if not found:
                 break
             bases = bases | found
-        self.check_limits(bases, first | uses.keys() & bases.keys())
-        used = {index: base for index, base in uses.items() if words[index] >> 26 != ADDI}
+        self.check_limits(bases, first | steps.keys() & bases.keys())
+        used = {index: base for index, base in uses.items() if index not in steps}
         # A pointer that a loop moves is where it was made at least once, so that place counts too.
         pairs = upper_halves(words, is_code, bases, used, self._entries, self._jumps, is_partial=True)
         for index, origins in pairs.items():
@@ -141,30 +163,72 @@ class Places:
             for target, address in {bases[origin] for origin in origins}:
                 if not self._is_in(target, distance, _width(word)):
                     self._outside(target, distance, address, index)
-        self._follow_indexed(bases)
+        self._follow_indexed(bases, numbers)
 
-    def _follow_indexed(self, bases: Mapping[int, Place]) -> None:
+    def _held(self, origins: Set[int], registers: Mapping[int, int], is_partial: bool = False) -> dict[int, frozenset[int]]:
+        return upper_halves(self._words, self._is_code, origins, registers, self._entries, self._jumps, is_partial)
+
+    def _numbers(self, linked: Set[int]) -> dict[int, frozenset[int]]:
+        """The numbers that an instruction can make, for each that makes nothing else: `li`, `lis`,
+        and what follows them to make one that is too large for either."""
+        found, later = {}, {}
+        for index, word in enumerate(self._words):
+            opcode, base = word >> 26, word >> 16 & 31
+            if not self._is_code[index] or index in linked:
+                continue
+            if opcode in _MAKES and not base:
+                found[index] = frozenset({_number(0, word)})
+            elif opcode == 31 and word >> 1 & 0x1FF == _CARRY and base == word >> 11 & 31:
+                found[index] = frozenset({0, -1})  # how 16.00 chooses between two numbers
+            elif opcode in (*_MAKES, _ORI, _ORIS, _ROTATE):
+                later[index] = base if opcode in _MAKES else word >> 21 & 31
+        while found and later:
+            more = {
+                index: frozenset(_number(own, self._words[index]) for origin in origins for own in found[origin])
+                for index, origins in self._held(found.keys(), later).items() if origins
+            }  # fmt: skip
+            found |= {index: values for index, values in more.items() if len(values) <= _MOST_NUMBERS}
+            later = {index: base for index, base in later.items() if index not in more}
+            if not more:
+                break
+        return found
+
+    def _sums(self, numbers: Mapping[int, frozenset[int]]) -> dict[int, tuple[int, int]]:
+        """(the other register, what is added to it) of each `add` and `subf` with a number."""
+        kinds = {
+            index: word >> 1 & 0x1FF for index, word in enumerate(self._words)
+            if self._is_code[index] and word >> 26 == 31 and word >> 1 & 0x1FF in (_ADD, _SUBTRACT)
+        }  # fmt: skip
+        if not kinds or not numbers:
+            return {}
+        found = {}
+        for shift, other in ((16, 11), (11, 16)):
+            held = self._held(numbers.keys(), {index: self._words[index] >> shift & 31 for index in kinds})
+            for index, origins in held.items():
+                values = {own for origin in origins for own in numbers[origin]}
+                if len(values) == 1 and (kinds[index] == _ADD or shift == 16):  # `subf` takes the first one off
+                    value = values.pop()
+                    found[index] = self._words[index] >> other & 31, value if kinds[index] == _ADD else -value
+        return found
+
+    def _follow_indexed(self, bases: Mapping[int, Place], numbers: Mapping[int, frozenset[int]]) -> None:
         """The same for an index that is a number, such as the 16 of `lvx v0, r11, r10`."""
         words, is_code = self._words, self._is_code
         uses = {i: word for i, word in enumerate(words) if is_code[i] and _indexed(word) is not None}
-        numbers = {i for i, word in enumerate(words) if is_code[i] and word >> 26 == ADDI and not word >> 16 & 31}
         if not uses or not numbers:
             return
 
         def held(origins: Set[int], shift: int) -> dict[int, frozenset[int]]:
-            registers = {index: word >> shift & 31 for index, word in uses.items()}
-            return upper_halves(words, is_code, origins, registers, self._entries, self._jumps, is_partial=True)
+            return self._held(origins, {index: word >> shift & 31 for index, word in uses.items()}, is_partial=True)
 
-        places, counts = (held(bases.keys(), 16), held(bases.keys(), 11)), (held(numbers, 11), held(numbers, 16))
+        places, counts = (held(bases.keys(), 16), held(bases.keys(), 11)), (held(numbers.keys(), 11), held(numbers.keys(), 16))
         for index, word in uses.items():
             for place, count in zip(places, counts):
-                pairs = {
-                    (bases[origin], signed(words[number] & 0xFFFF, 16))
-                    for origin in place[index] for number in count[index]
-                }  # fmt: skip
+                distances = {own for number in count[index] for own in numbers[number]}
+                pairs = {(bases[origin], distance) for origin in place[index] for distance in distances}
                 wrong = [pair for pair in pairs if not self._touches(*pair, _indexed(word))]
                 # Of several addresses with several numbers not every pair has to be possible.
-                if len(wrong) == len(pairs) or min(len(place[index]), len(count[index])) == 1:
+                if len(wrong) == len(pairs) or min(len(place[index]), len(distances)) == 1:
                     for (target, address), distance in sorted(wrong, key=lambda pair: (pair[0][1], pair[1])):
                         self._outside(target, distance, address, index, _VECTOR)
 
@@ -199,7 +263,7 @@ class Places:
 
         is_before = target.offset < 0
         if is_before:
-            other = self._code.beside(target, 0, self._function)
+            other = self._binder.beside(target)
             is_start = other.offset == 0 if other else self._is_named(target, address)
         use = use_of(routine, index, own, is_inside, is_before and not is_start)
         if use in (ESCAPES, BOUNDS):

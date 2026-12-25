@@ -6,11 +6,17 @@ import re
 from dataclasses import dataclass
 from typing import Iterable
 
+from formats.coff_debug import declared_variables
+from formats.coff_ppc import ADDR32
+from formats.object_unit import ObjectUnit
 from formats.xenon_pdata import PdataEntry
 
 POOL = "__pool@"  # where the linker's code generator puts constants together
 _LITERAL = re.compile(rf"__(?:real|xmm|vmx)@|\?\?_C@|{POOL}")
 _ANONYMOUS = re.compile(r"\$|__[a-z]\w*\$")  # `$SG123`, `__ehfuncinfo$?f@@YAXXZ`
+
+_TEXT_LITERAL = re.compile(r"\$SG\d+")  # a string, which can be writable
+_TABLE = re.compile(r"\$|__[a-z]\w*\$")  # of the compiler's, such as `__ehfuncinfo$?f@@YAXXZ`
 
 
 def is_literal(name: str) -> bool:
@@ -80,3 +86,37 @@ def trimmed(code: bytes, fields: Iterable[Field]) -> int:
     while end - 4 >= last and not any(code[end - 4 : end]):
         end -= 4
     return end
+
+
+def private_variables(unit: ObjectUnit) -> frozenset[str]:
+    """The variables that only this file can name: nothing but the project knows where the original
+    has them. Strings and tables that the compiler made are none: their contents are all they are."""
+    sections = {section.index: section for section in unit.sections}
+    declared = {symbol for symbol, _, _ in declared_variables(unit)}
+    found = set()
+    for symbol in unit.symbols:
+        section = sections.get(symbol.section_index)
+        if section is None or section.executable or symbol.storage_class == "section":
+            continue
+        name = symbol.name
+        if symbol.storage_class == "external":
+            is_private = "?A0x" in name and not name.startswith("??_")
+        else:
+            is_made = _TEXT_LITERAL.match(name) or section.readonly and _TABLE.match(name)
+            is_private = name in declared or not is_made
+        if is_private:
+            found.add(name)
+    return frozenset(found)
+
+
+def outside_addresses(unit: ObjectUnit) -> dict[tuple[str, int], tuple[str, int]]:
+    """{(variable, place in it): (another one, distance)} of the addresses in data that are made from
+    a variable of the unit and are not in it."""
+    variables = [s for s in unit.symbols if s.section_index is not None and s.storage_class != "section" and s.size]
+    by_name, found = {symbol.name: symbol for symbol in variables}, {}
+    for holder in variables:
+        for site in unit.relocs_by_section.get(holder.section_index, ()):
+            other, at = by_name.get(site.target_name), site.offset - holder.offset
+            if site.kind == ADDR32 and other and 0 <= at < holder.size and not 0 <= site.addend < other.size:
+                found[holder.name, at] = other.name, site.addend
+    return found

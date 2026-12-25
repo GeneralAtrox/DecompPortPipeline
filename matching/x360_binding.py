@@ -132,6 +132,12 @@ class Binder:
             self._sizes[target.name] = len(self._code.block(target, self._function).data)
         return self._sizes[target.name]
 
+    def beside(self, target: Target, distance: int = 0) -> Target | None:
+        """What the unit has at a distance from a variable, if that is in another one of its own."""
+        other = self._code.beside(target, distance, self._function)
+        size = self.size_of(other) if other else None
+        return other if size is None or 0 <= other.offset < size else None
+
     def lead(self, kind: str, target: Target, address: int, offset: int, used: int = 0) -> None:
         """The original leads to `address` where the compiled code leads to `target`. `kind` is
         what to report otherwise, and `used` how many bytes an instruction reads there."""
@@ -277,7 +283,7 @@ class Binder:
             size = self.size_of(own)
             if size is not None and not 0 <= own.offset < size:  # an address in data is one of something
                 self.lead(WORD, own, address, offset)
-                beside = self._code.beside(own, 0, self._function)
+                beside = self.beside(own)
                 if beside is None:
                     self.report(WORD, offset, f"{own.label} is outside {own.name}, and the source has nothing there")
                 own = beside or own

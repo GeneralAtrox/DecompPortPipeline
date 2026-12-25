@@ -190,7 +190,7 @@ def upper_halves(
         for register in written_registers(word):
             state.pop(register, None)
         if index in highs:
-            state[word >> 21 & 31] = frozenset({index})
+            state[word >> (16 if opcode in _TO_RA else 21) & 31] = frozenset({index})
         elif copied:
             state[target] = copied
         if 1 in written_registers(word):  # another frame
