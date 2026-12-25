@@ -1,6 +1,7 @@
 """`dp.py m68k-verify --plant`: wrong C that the MC68000 judge has to refuse, and right C that it must not.
 
-Each fault is one of the routines of `m68k_plant_controls` or `m68k_plant_code` with a small change.
+Each fault is one of the routines of `m68k_plant_controls` or `m68k_plant_code` with a small change;
+those of `m68k_plant_escapes` hide what they do.
 It counts as rejected only when the judge gives the reason that belongs to it.
 """
 from __future__ import annotations
@@ -10,34 +11,14 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from matching.m68k_msvc import Toolset, installed_toolset
-from matching.m68k_plant_code import BASE, BYTE_STACK, CAMERA, LONG_SUB, POINTER, Routine
+from matching.m68k_plant_code import BASE, BYTE_STACK, CAMERA, LONG_SUB, POINTER, Routine, Variant
 from matching.m68k_plant_controls import CONTROLS, SPRITES, STRIP, VBLANK, WAVE
+from matching.m68k_plant_escapes import ESCAPES
 from matching.m68k_vectors import synthesize_m68k_vectors
-from matching.m68k_verify import M68kVerifyReport, verify_m68k_routine
+from matching.m68k_verify import M68kVerifyReport, judge_compiled, verify_m68k_routine
 from symbols.plant_report import PlantReport, judge_plants
 
 _AT_ONCE = 2
-
-
-@dataclass(frozen=True)
-class Variant:
-    """`changes` turn the right C into the wrong one. `wanted` has to be found in what the judge says,
-    and `unwanted` must not."""
-
-    name: str
-    routine: Routine
-    changes: tuple[tuple[str, str], ...]
-    wanted: str
-    unwanted: str = ""
-
-    @property
-    def source(self) -> str:
-        source = self.routine.source
-        for old, new in self.changes:
-            if source.count(old) != 1:
-                raise ValueError(f"{self.name}: {old!r} is there {source.count(old)} times")
-            source = source.replace(old, new)
-        return source
 
 
 @dataclass(frozen=True)
@@ -197,6 +178,7 @@ FAULTS: dict[str, tuple[Variant, ...]] = {
                 ((_STORE_SUM, "    if (m68k.d[5] == 0x12345678u) sum = 7u;\n" + _STORE_SUM),),
                 "wrong versions would pass too", "vectors differ"),
     ),
+    **ESCAPES,
 }  # fmt: skip
 
 
@@ -231,16 +213,17 @@ def run_planted_self_test(tools: Toolset | None = None) -> M68kPlantResult:
     """Raises CompilerUnavailable: without a compiler nothing is proven."""
     tools = tools or installed_toolset()
 
-    def judged(routine: Routine, source: str) -> M68kVerifyReport:
-        return verify_m68k_routine(routine.rom, routine.spec, source, tools=tools)
+    def judged(routine: Routine) -> M68kVerifyReport:
+        return verify_m68k_routine(routine.rom, routine.spec, routine.source, tools=tools)
 
     def tried(variant: Variant) -> Outcome:
-        found = judged(variant.routine, variant.source)
+        judge = judge_compiled if variant.is_compiled_only else verify_m68k_routine
+        found = judge(variant.routine.rom, variant.spec, variant.source, tools=tools)
         return Outcome(variant, found.accepted, tuple(found.texts))
 
     variants = [variant for each in FAULTS.values() for variant in each]
     with ThreadPoolExecutor(_AT_ONCE) as pool:
-        controls = pool.map(lambda one: judged(one, one.source), CONTROLS.values())
+        controls = pool.map(judged, CONTROLS.values())
         outcomes = iter(list(pool.map(tried, variants)))
         faults = {name: tuple(next(outcomes) for _ in each) for name, each in FAULTS.items()}
         known = dict(zip(CONTROLS, controls))

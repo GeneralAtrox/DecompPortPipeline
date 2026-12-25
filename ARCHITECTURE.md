@@ -314,11 +314,13 @@ D:\DecompilePipeline\
 │   ├── m68k_vectors.py          # 48 dev and 48 hidden inputs for each entry, and the machine that each starts with
 │   ├── m68k_trace.py            # What is compared of a run, with registers that only pass through told apart
 │   ├── m68k_runner.py           # The C of the harness: the kit's `gen_native.h` and the program around the candidates
-│   ├── m68k_msvc.py             # Finds Visual C++ and runs it, at most two at the same time
-│   ├── m68k_harness.py          # Compiles candidates and mutants into one program and runs all vectors in it
+│   ├── m68k_msvc.py             # Finds Visual C++ and runs its compiler and linker, at most two at the same time
+│   ├── m68k_object.py           # Reads a candidate's object before it is linked: no host function, no kept variable, no promise in words only
+│   ├── m68k_harness.py          # One compiler, one linker and one program for a candidate and its mutants, and all vectors run in it
 │   ├── m68k_verify.py           # `verify_m68k_routine`: lint, spec, and Mode C for every entry of a routine
-│   ├── m68k_plants.py           # 14 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
+│   ├── m68k_plants.py           # 18 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
 │   ├── m68k_plant_controls.py   # The four routines that it must accept: machine code, spec and C
+│   ├── m68k_plant_escapes.py    # Four of the fault classes: C that hides from the lint what it does, and longs across a boundary
 │   ├── m68k_plant_code.py       # Small routines for the other faults, and how a cartridge is made of them
 │   ├── sh_plants.py             # 48 faults that `dp.py sh2-verify --plant` must refuse, and the 21 files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data
@@ -480,6 +482,8 @@ D:\DecompilePipeline\
 │   ├── sh2_lint.py             # Each type once, names of other files only in headers, no assembler but one pinned header, no unlisted function
 │   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses and sizes; compiles and checks each file
 │   ├── m68k_lint.py            # What the C of a Mega Drive routine must not hold: host pointers, ROM dumps, foreign calls, missing observers
+│   ├── m68k_macros.py          # That C with every macro replaced by what it stands for, and macros that may not be
+│   ├── m68k_words.py           # Its rules on single words: pointers into host memory, variables that outlive a call
 │   ├── m68k_manifest.py        # The kit's manifest against a routine's spec: lengths, budgets, overlaps
 │   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
 │   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)

@@ -15,8 +15,12 @@ from formats import FormatError, load_binary
 from formats.md_rom import parse_md_rom
 from matching.m68k_bus import Fault, MdBus
 from matching.m68k_cpu import M68kCpu
-from matching.m68k_plant_code import BASE, LEAVES, cartridge
+from matching.m68k_plant_code import BASE, LEAVES, Routine, cartridge
+from matching.m68k_harness import Harness
+from matching.m68k_msvc import installed_toolset
 from matching.m68k_plant_controls import CONTROLS, SPRITES, VBLANK
+from matching.m68k_verify import FILLS, M68kOriginal
+from matching.multi_ver import CompilerUnavailable
 
 SEMANTICS = Path("C:/Tools/zword/tests/fixtures/m68k/semantics.txt")
 RAM, STACK, BACK = 0xFFFF9000, 0xFFFFFE00, 0x00FF0000
@@ -262,3 +266,45 @@ def test_the_interpreter_agrees_with_zwords_fixture():
         assert bytes(bus.ram[window & 0xFFFF :][:48]) == struct.pack(">12I", *longs), line
         count += 1
     assert count > 3000
+
+
+# --- the harness's memory is that of the interpreter
+
+ACCESSES = [  # address, size, how a load ends, how a store ends; None where nothing is wrong
+    (0xFFFFFFFE, 4, None, "write to read-only ROM at 0x000000"),
+    (0x003FFFFE, 4, "access to 0x400000, where the console has nothing", "write to read-only ROM at 0x3ffffe"),
+    (0x00400000, 2, "access to 0x400000, where the console has nothing", "access to 0x400000, where the console has nothing"),
+    (0x009FFFFE, 4, "access to 0x9ffffe, where the console has nothing", "access to 0x9ffffe, where the console has nothing"),
+    (0x00E0FFFE, 4, None, None),
+    (0x00FFFFFF, 1, None, None),
+    (0x00FFFFFF, 2, "address error: word/long access at odd address 0xffffff",
+     "address error: word/long access at odd address 0xffffff"),
+    (0x003FFFFF, 4, "address error: word/long access at odd address 0x3fffff",
+     "address error: word/long access at odd address 0x3fffff"),
+]  # fmt: skip
+
+
+def test_a_long_across_a_boundary_is_two_words_for_the_interpreter_and_the_harness(work):
+    try:
+        tools = installed_toolset()
+    except CompilerUnavailable as error:
+        pytest.skip(str(error))
+    move = {1: "1", 2: "3", 4: "2"}
+    facts = {"live_in_regs": [{"reg": "d0"}], "cycles_min": 16, "cycles_max": 100}
+    originals: dict[str, tuple[M68kOriginal, str | None]] = {}  # by the C that does the same
+    for address, size, *ends in ACCESSES:
+        codes = f"{move[size]}039 {address:08x}", f"{move[size]}3c0 {address:08x}"  # to d0, and from it
+        lines = f"m68k.d[0] = gen_load({address:#x}u, {size});", f"gen_store({address:#x}u, {size}, m68k.d[0]);"
+        for code, line, wanted in zip(codes, lines, ends):
+            source = f'#include "gen_native.h"\n\nvoid Cross(void)\n{{\n    {line}\n}}\n'
+            routine = Routine("Cross", f"{code} | move\n4E75 | rts", facts, source)
+            originals[source] = M68kOriginal(routine.rom, routine.spec, BASE), wanted
+    first = next(iter(originals.values()))[0]
+    starts = [(BASE, start) for fill in FILLS for start in first.starts[fill]]
+    harness = Harness(work, tools, routine.rom, starts, "Cross")
+    harness.load(None, originals)  # all in one program, since they start alike
+    for source, (original, wanted) in originals.items():
+        runs, seen = [run for fill in FILLS for run in original.runs[fill]], harness[source]
+        assert {run.fault for run in runs} == {one.fault for one in seen} == {wanted}, source
+        if wanted is None and "gen_load" in source and ", 4" in source:
+            assert [run.registers[0] for run in runs] == [one.registers[0] for one in seen]

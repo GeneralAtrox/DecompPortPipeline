@@ -10,13 +10,15 @@ import pytest
 
 import dp
 from core.codec import SchemaError
+from matching import m68k_harness
 from matching.m68k_msvc import installed_toolset
 from matching.m68k_plant_code import BASE, CAMERA, LEAVES
 from matching.m68k_plant_controls import CONTROLS, SPRITES, VBLANK, WAVE
+from matching.m68k_plant_escapes import ESCAPES
 from matching.m68k_plants import FAULTS, run_planted_self_test
 from matching.m68k_spec import parse_spec
 from matching.m68k_vectors import start_of, synthesize_m68k_vectors
-from matching.m68k_verify import spec_problems, verify_m68k_routine
+from matching.m68k_verify import judge_compiled, spec_problems, verify_m68k_routine
 from matching.multi_ver import CompilerUnavailable
 from projects.m68k_lint import lint_m68k_source
 from projects.m68k_manifest import check_manifest
@@ -64,9 +66,9 @@ def test_the_other_routines_of_the_faults_are_right_as_they_are(compiler, routin
 
 
 @pytest.mark.plant
-def test_the_plants_are_fourteen_and_four(planted):
+def test_the_plants_are_eighteen_and_four(planted):
     report = planted.report
-    assert (report.planted, report.rejected, report.controls) == (14, 14, 4)
+    assert (report.planted, report.rejected, report.controls) == (18, 18, 4)
     assert report.refused_controls == () and planted.as_json()["passed"] is True
 
 
@@ -98,6 +100,55 @@ def test_a_candidate_that_hangs_or_crashes_is_only_wrong(compiler, line, text):
     spec = replace(CAMERA.spec, cycles_fixed=None, cycles_min=52, cycles_max=60) if "charge" in line else CAMERA.spec
     found = verify_m68k_routine(CAMERA.rom, spec, source, tools=compiler)
     assert not found.accepted and text in "\n".join(found.texts), found.texts
+
+
+# --- one build, and the audit between its compiler and its linker
+
+
+@pytest.fixture
+def started(monkeypatch):
+    """The tools and programs that the harness starts, in order."""
+    names = []
+    for name in ("run_compiler", "run_linker"):
+        real = getattr(m68k_harness, name)
+        monkeypatch.setattr(m68k_harness, name, lambda *a, _real=real, _name=name: names.append(_name) or _real(*a))
+    answer = m68k_harness.Harness._answer
+    monkeypatch.setattr(m68k_harness.Harness, "_answer", lambda *a: names.append("run") or answer(*a))
+    return names
+
+
+@pytest.mark.parametrize("routine", [CAMERA, VBLANK], ids=lambda one: one.name)
+def test_a_verdict_takes_one_compiler_one_linker_and_one_program(compiler, planted, started, routine):
+    found = verify_m68k_routine(routine.rom, routine.spec, routine.source, tools=compiler)
+    assert found.accepted and started == ["run_compiler", "run_linker", "run"]
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("variant", [one for one in ESCAPES["G16_host_call_or_kept_state"] if one.is_compiled_only],
+                         ids=lambda one: one.name)  # fmt: skip
+def test_what_the_audit_refuses_is_never_linked(compiler, planted, started, variant):
+    found = judge_compiled(variant.routine.rom, variant.spec, variant.source, tools=compiler)
+    assert not found.accepted and re.search(variant.wanted, "\n".join(found.texts)), found.texts
+    assert started == ["run_compiler"]
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "switch (sum & 7u) { case 0: m68k.d[1] += 0u; break; case 1: sum += gen_load(0u, 1) & 0u; break;"
+        " case 2: gen_store(0xFFFF0000u, 1, gen_load(0xFFFF0000u, 1)); break; case 3: sum += 0u; break;"
+        " case 4: sum ^= gen_load(4u, 2) & 0u; break; case 5: sum |= gen_load(8u, 2) & 0u; break; default: break; }",
+        "{ static const u16 rows[] = {0, 0, 0, 1}; sum += rows[sum & 1u]; }",
+        "{ u32 kept[80] = {0}; kept[sum & 63u] = 1u; sum += kept[64u + (sum & 7u)]; }",
+        "{ u8 kept[8192]; u32 i; for (i = 0; i < 8192u; ++i) kept[i] = ram[i]; sum += kept[sum & 0x1FFFu] & 0u; }",
+        "{ u32 i; for (i = 0; i < 64u; ++i) ram[0x100u + i] = (u8)(ram[0x100u + i] + 0u); }",
+    ],
+)
+def test_what_the_compiler_adds_by_itself_is_no_fault(compiler, line):
+    source = CAMERA.source.replace("    set_word(&m68k.d[0], sum);\n", f"    {line}\n    set_word(&m68k.d[0], sum);\n")
+    assert bans(CAMERA, source) == ""
+    found = "\n".join(verify_m68k_routine(CAMERA.rom, CAMERA.spec, source, tools=compiler).texts)
+    assert not re.search("cannot run|no verdict|vectors differ", found), found
 
 
 # --- vectors
@@ -140,6 +191,17 @@ def test_the_vectors_are_the_same_each_time_and_junk_the_unused_halves():
         ("put_cell(next_offset() + m68k.d[1]);", "u32 var_4 = next_offset(); put_cell(var_4);", "var_4"),
         ("gen_observe(0x416u);", "gen_observe(0x416u); gen_observe(0x41Au);", "0x41a.* is no observer"),
         ("gen_observe(0x416u);", "gen_device_wr(0xC00004u, 2, 0u); gen_observe(0x416u);", "SpriteCull_DEVICE is not"),
+        ("static void put_cell", "typedef void Any;\nstatic void put_cell", "without a type"),
+        ("static void put_cell", "static u32 kept[sizeof(const u32)];\nstatic void put_cell", "a variable outside"),
+        ("static void put_cell", "const u16 seen[] = {1};\nstatic void put_cell", "make it static"),
+        ("static void put_cell", "static u32 f();\nstatic void put_cell", "without its parameters"),
+        ("static void put_cell", "/* 0x0 */ #pragma once\nstatic void put_cell", "pragma"),
+        ("static void put_cell", "#define A 1 \\ \nstatic u32 kept;\nstatic void put_cell", "blanks behind it"),
+        ("static void put_cell", "#define gen_observe(at)\nstatic void put_cell", "a meaning already"),
+        ("static void put_cell", "#define F(x) x\nstatic void put_cell", "^$"),
+        ("    gen_store(m68k.a[6], 2, value);", "    (exit)(0);", "does not name it"),
+        ("    gen_store(m68k.a[6], 2, value);", "    { u32 static kept; kept++; }", "outlives its function"),
+        ("    gen_store(m68k.a[6], 2, value);", "    { static const u32 a = 1u, *p; p = &a; }", "outlives its function"),
     ],
 )
 def test_the_lint_bans(old, new, text):
@@ -153,6 +215,11 @@ def test_the_lint_lets_correct_routines_through():
         assert bans(routine, routine.source) == "", routine.name
     small = "static const u16 heights[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};\n"
     source = SPRITES.source.replace("static void put_cell", small + "static void put_cell")
+    assert bans(SPRITES, source) == ""
+    macros = "#define SEEN 0x416u\n#define WIDE(x) ((u32)(s32)(s16)(x))\n#define DROP(x) do { (x) -= 2u; } while (0)\n"
+    source = SPRITES.source.replace("static u32 next_offset", macros + "static u32 next_offset")
+    source = source.replace("gen_observe(0x416u)", "gen_observe(SEEN)").replace("m68k.a[6] -= 2u", "DROP(m68k.a[6])")
+    source = source.replace("m68k.a[6], 2, value", "m68k.a[6], 2, WIDE(value & ram[0]) | (value)")
     assert bans(SPRITES, source) == ""
 
 
@@ -198,6 +265,15 @@ def test_an_input_that_the_spec_does_not_name_gives_no_verdict(compiler):
     blind = replace(CAMERA.spec, ram_inputs=CAMERA.spec.ram_inputs[:1])
     found = verify_m68k_routine(CAMERA.rom, blind, CAMERA.source, tools=compiler)
     assert not found.accepted and "the original reads what the spec does not declare" in found.texts[0]
+
+
+@pytest.mark.plant
+def test_no_more_devices_are_scripted_than_the_runner_has_room_for():
+    rows = [{"addr": 0xA00000 + 2 * number, "ready": [0]} for number in range(63)]
+    good = {"symbol": "CameraSum", "entries": [BASE], "span_va": BASE, "span_bytes": 14, "cycles_fixed": 52}
+    assert len(parse_spec(good | {"mmio_scripts": rows[:62]}).mmio_scripts) == 62
+    with pytest.raises(SchemaError, match="at most 62"):
+        parse_spec(good | {"mmio_scripts": rows})
 
 
 def manifest(**changes) -> dict:

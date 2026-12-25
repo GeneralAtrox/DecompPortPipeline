@@ -35,9 +35,13 @@ class Toolset:
     libraries: tuple[Path, ...]
 
     @functools.cached_property
+    def linker(self) -> Path:
+        return vet_tool(self.compiler.with_name("link.exe"), frozenset({"link.exe"}), (VISUAL_STUDIO,))
+
+    @functools.cached_property
     def stamp(self) -> str:
         tools = self.compiler.parent
-        return compiler_identity_stamp([self.compiler, tools / "c1.dll", tools / "c2.dll"])
+        return compiler_identity_stamp([self.compiler, self.linker, tools / "c1.dll", tools / "c2.dll"])
 
 
 def _version(path: Path) -> tuple[int, ...]:
@@ -50,7 +54,7 @@ def installed_toolset() -> Toolset:
     tools = VISUAL_STUDIO.glob("*/*/VC/Tools/MSVC/*")
     for version in sorted(tools, key=_version, reverse=True):
         compiler, runtime = version / "bin/Hostx64/x64/cl.exe", version / "lib/x64"
-        if not (compiler.is_file() and (runtime / "libcmt.lib").is_file()):
+        if not all(one.is_file() for one in (compiler, compiler.with_name("link.exe"), runtime / "libcmt.lib")):
             continue
         for kit in sorted(WINDOWS_KITS.glob("10.*"), key=_version, reverse=True):
             parts = kit / "um/x64", kit / "ucrt/x64"
@@ -82,8 +86,20 @@ def _slots(count: int) -> Iterator[None]:
 
 def run_compiler(tools: Toolset, folder: Path, arguments: Sequence[str]) -> tuple[int, str]:
     """The exit code and the messages. After a timeout all that the compiler started ends too."""
+    return _run(tools, tools.compiler, folder, arguments)
+
+
+def run_linker(tools: Toolset, folder: Path, program: str, objects: Sequence[str]) -> tuple[int, str]:
+    """`cl.exe` does no more for it than to start it. A program that runs once needs no folding of
+    equal functions and no search for unused ones."""
+    paths = [f"/LIBPATH:{path}" for path in tools.libraries]
+    orders = ["/NOLOGO", f"/OUT:{program}", "/INCREMENTAL:NO", "/MANIFEST:NO", "/OPT:NOREF,NOICF"]
+    return _run(tools, tools.linker, folder, [*orders, *paths, *objects, "kernel32.lib"])
+
+
+def _run(tools: Toolset, tool: Path, folder: Path, arguments: Sequence[str]) -> tuple[int, str]:
     log = folder / "log.txt"
-    command = [str(tools.compiler), *arguments]
+    command = [str(tool), *arguments]
     many = any(argument.startswith("/MP") for argument in arguments)
     with _slots(WORKERS if many else 1), open(log, "wb") as output:
         try:
@@ -92,7 +108,7 @@ def run_compiler(tools: Toolset, folder: Path, arguments: Sequence[str]) -> tupl
                 stdout=output, stderr=subprocess.STDOUT, shell=False,
             )  # fmt: skip
         except OSError as error:
-            raise CompilerUnavailable(f"cl.exe cannot start: {error}") from error
+            raise CompilerUnavailable(f"{tool.name} cannot start: {error}") from error
         tree = ProcessTree(process, folder)
         try:
             code = process.wait(timeout=COMPILE_LIMIT_S)
@@ -100,12 +116,7 @@ def run_compiler(tools: Toolset, folder: Path, arguments: Sequence[str]) -> tupl
             tree.kill()
             if not isinstance(error, subprocess.TimeoutExpired):
                 raise
-            raise CompilerUnavailable(f"cl.exe: no result after {COMPILE_LIMIT_S:g} s") from None
+            raise CompilerUnavailable(f"{tool.name}: no result after {COMPILE_LIMIT_S:g} s") from None
         finally:
             tree.close()
     return code, log.read_bytes().decode("latin-1").strip()
-
-
-def link_arguments(tools: Toolset, program: str, objects: Sequence[str]) -> list[str]:
-    paths = [f"/LIBPATH:{path}" for path in tools.libraries]
-    return [*objects, f"/Fe:{program}", "/link", "/INCREMENTAL:NO", *paths, "kernel32.lib"]

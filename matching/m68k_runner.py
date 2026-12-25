@@ -144,16 +144,18 @@ static u32 checked(u32 a, int size)
     return a;
 }
 
+/* The bus of the MC68000 is 16 bits wide: a long is two words, and each has a place of its own on the 24 address
+   lines. So the second one may be behind the end of a region, or at 0. `m68k_bus` does the same. */
 u32 gen_load(u32 a, int size)
 {
     u32 value = 0;
     a = checked(a, size);
-    for (int i = 0; i < size; ++i) {
-        u32 one = (a + (u32)i) & 0xffffff, byte = 0;
-        if (one >= 0xe00000) byte = ram[one & 0xffff];
-        else if (one < ROM_LIMIT) byte = rom[one];
-        else stop(one < 0xa00000 ? NOTHING_THERE : DEVICE_AS_MEMORY, a);
-        value = value << 8 | byte;
+    for (int done = 0; done < size; done += 2) {
+        u32 one = (a + (u32)done) & 0xffffff;
+        const u8 *from = ram + (one & 0xffff);
+        if (one < ROM_LIMIT) from = rom + one;
+        else if (one < 0xe00000) stop(one < 0xa00000 ? NOTHING_THERE : DEVICE_AS_MEMORY, one);
+        value = size == 1 ? from[0] : value << 16 | (u32)from[0] << 8 | from[1];
     }
     return value;
 }
@@ -161,8 +163,13 @@ u32 gen_load(u32 a, int size)
 void gen_store(u32 a, int size, u32 value)
 {
     a = checked(a, size);
-    if (a < 0xe00000) stop(a < ROM_LIMIT ? READ_ONLY : a < 0xa00000 ? NOTHING_THERE : DEVICE_AS_MEMORY, a);
-    for (int i = 0; i < size; ++i) ram[(a + (u32)i) & 0xffff] = (u8)(value >> 8 * (size - 1 - i));
+    for (int done = 0; done < size; done += 2) {
+        u32 one = (a + (u32)done) & 0xffffff;
+        if (one < 0xe00000) stop(one < ROM_LIMIT ? READ_ONLY : one < 0xa00000 ? NOTHING_THERE : DEVICE_AS_MEMORY, one);
+        u32 part = size == 4 && !done ? value >> 16 : value;
+        if (size > 1) ram[one & 0xffff] = (u8)(part >> 8);
+        ram[(one & 0xffff) + (size > 1)] = (u8)part;
+    }
 }
 
 static u32 scripted(u32 word)

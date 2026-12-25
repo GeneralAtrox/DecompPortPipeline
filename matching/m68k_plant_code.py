@@ -6,7 +6,7 @@ that carry two things, loops with two ends, several entries, and saves that go b
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from matching.m68k_spec import M68kRoutineSpec, parse_spec
@@ -38,6 +38,33 @@ class Routine:
     @property
     def rom(self) -> bytes:
         return cartridge([(BASE, b"".join(code for code, _ in self.rows)), *self.data])
+
+
+@dataclass(frozen=True)
+class Variant:
+    """`changes` turn the right C into the wrong one. `wanted` has to be found in what the judge says,
+    and `unwanted` must not. `facts` change the spec. The lint does not see one that `is_compiled_only`."""
+
+    name: str
+    routine: Routine
+    changes: tuple[tuple[str, str], ...]
+    wanted: str
+    unwanted: str = ""
+    facts: dict[str, Any] = field(default_factory=dict)
+    is_compiled_only: bool = False
+
+    @property
+    def spec(self) -> M68kRoutineSpec:
+        return replace(self.routine.spec, **self.facts)
+
+    @property
+    def source(self) -> str:
+        source = self.routine.source
+        for old, new in self.changes:
+            if source.count(old) != 1:
+                raise ValueError(f"{self.name}: {old!r} is there {source.count(old)} times")
+            source = source.replace(old, new)
+        return source
 
 
 def cartridge(pieces: list[tuple[int, bytes]], size: int = IMAGE_SIZE) -> bytes:

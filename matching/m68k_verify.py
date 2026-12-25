@@ -18,8 +18,10 @@ from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
 from formats.base import FormatError
 from formats.md_rom import parse_md_rom
+from matching.cxx_source import SourceError
 from matching.m68k_harness import Harness
 from matching.m68k_msvc import Toolset, installed_toolset
+from matching.m68k_object import CHARGE, DEVICE, OBSERVER, Promise
 from matching.m68k_spec import M68kRoutineSpec
 from matching.m68k_trace import Original, Reader, Reading, explained
 from matching.m68k_vectors import start_of, synthesize_m68k_vectors
@@ -106,7 +108,9 @@ class M68kOracleBackend:
     def candidate(self, source: str, vectors: Sequence[Vector], fill: Fill) -> list[Trace]:
         if source in self._ahead:  # a mutant: those that come after it are built with it
             at = self._ahead.index(source) // self.max_mutants * self.max_mutants
-            self.harness.load(self._ahead[at : at + self.max_mutants], strict=False)
+            self.harness.load(None, self._ahead[at : at + self.max_mutants])
+        elif source not in self.harness:
+            self.harness.load(source, self._first_mutants(source))
         results, original = self.harness[source], self.original
         offset = self.first + self.fills.index(fill) * len(self._places)
         found = []
@@ -115,6 +119,14 @@ class M68kOracleBackend:
             start, reading = original.starts[fill][number], original.readings[number]
             found.append(original.reader.trace(results[offset + number], start, reading))
         return found
+
+    def _first_mutants(self, source: str) -> list[str]:
+        """Those that the judge will try first, to be built with the candidate."""
+        try:
+            found = draw(c_mutants(source, self.original.spec.symbol), self.seed)
+        except SourceError:  # the compiler will say what is wrong with it
+            return []
+        return [mutant.source for mutant in found[: self.max_mutants]]
 
     def mutants(self, source: str) -> Sequence[Mutant]:
         found = c_mutants(source, self.original.spec.symbol)
@@ -234,6 +246,15 @@ def _judge_all(
     )  # fmt: skip
 
 
+def promises_of(spec: M68kRoutineSpec) -> list[Promise]:
+    """What the manifest says of the routine, for the kit's functions that its object reaches."""
+    return [
+        (DEVICE, spec.device, f"{spec.symbol}_DEVICE is"),
+        (CHARGE, spec.cycles_fixed is None, "ranged cycles are"),
+        (OBSERVER, bool(spec.observer_pcs), "observers are"),
+    ]
+
+
 def verify_m68k_routine(
     rom_image: bytes, spec: M68kRoutineSpec, source: str, *,
     manifest_peers: Iterable[tuple[str, int, int]] = (), equivalents: Sequence[EquivalentTag] = (),
@@ -250,6 +271,20 @@ def verify_m68k_routine(
     findings += peer_problems(spec, manifest_peers) + spec_problems(rom_image, spec)
     if findings:
         return M68kVerifyReport(spec.symbol, tuple(findings))
+    return judge_compiled(
+        rom_image, spec, source, equivalents=equivalents, seed=seed, max_mutants=max_mutants, tools=tools,
+        root=root, began=began,
+    )  # fmt: skip
+
+
+def judge_compiled(
+    rom_image: bytes, spec: M68kRoutineSpec, source: str, *, equivalents: Sequence[EquivalentTag] = (),
+    seed: int = 1, max_mutants: int = MAX_MUTANTS, tools: Toolset | None = None,
+    root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT, began: float | None = None,
+) -> M68kVerifyReport:  # fmt: skip
+    """The judgement without the lint. It is no verdict on a source: the self-test comes here, to see
+    that what a lint might miss is refused by its object, before it runs."""
+    began = time.perf_counter() if began is None else began
     tools = tools or installed_toolset()
     originals = [M68kOriginal(rom_image, spec, entry) for entry in spec.entries]
     starts = [(one.entry, start) for one in originals for fill in FILLS for start in one.starts[fill]]
@@ -257,7 +292,7 @@ def verify_m68k_routine(
     with short_temp_dir(f"m68k-c|{os.getpid()}|{next(_counter)}", root) as folder:
         harness = Harness(
             folder, tools, rom_image, starts, spec.symbol, spec.defines, visible,
-            max_events=2 * max(one.most_events for one in originals) + 64,
+            max_events=2 * max(one.most_events for one in originals) + 64, promises=promises_of(spec),
         )  # fmt: skip
         each = len(FILLS) * len(originals[0].vectors)
         backends = [

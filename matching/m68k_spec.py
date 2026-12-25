@@ -18,6 +18,7 @@ NUMBER = {name: number for number, name in enumerate(REGISTERS)}
 FIELD_CLOCKS = 262 * 488  # of the shorter television field: the kit accepts no routine that is longer
 RETURN_CLOCKS = 16
 FIRST_CODE = 0x200
+MOST_POLLED = 62  # words of devices: the runner has room for 64, and two answer without a script
 _SIZES = (1, 2, 4)
 _HEX = re.compile(r"-?0[xX][0-9a-fA-F]+")
 
@@ -186,6 +187,7 @@ class M68kRoutineSpec(Record):
         require(len(set(read)) == len(read), "a register is given twice")
         polled = [script.addr for script in self.mmio_scripts]
         require(len(set(polled)) == len(polled), "a device's word is given twice")
+        require(len(polled) <= MOST_POLLED, f"{len(polled)} words of devices, and at most {MOST_POLLED} can be scripted")
         for name in ("observer_regs", "live_out_regs", "preserved_regs"):
             _registers(getattr(self, name), name)
         for name in ("live_in_ccr_mask", "live_out_ccr_mask"):

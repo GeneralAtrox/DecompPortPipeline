@@ -2,6 +2,10 @@
 
 Everything happens in one folder that the caller deletes. The program that runs there holds the
 harness and the candidates only. The cartridge goes to it as data over a pipe, and on no disk.
+
+A candidate and its mutants are compiled together, linked together and run together, which takes one
+compiler, one linker and one program for a verdict. Between the compiler and the linker every object
+is read: what needs a function of the host, or keeps a variable, is never linked and so never runs.
 """
 from __future__ import annotations
 
@@ -9,14 +13,16 @@ import hashlib
 import re
 import subprocess
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Hashable, Iterable, Mapping, Sequence
 
-from formats import load_object
-from matching.m68k_bus import MMIO_READ, MMIO_WRITE
+from formats import ObjectUnit, load_object
+from matching.m68k_bus import MMIO_READ, MMIO_WRITE, ROM_LIMIT
 from matching.m68k_cpu import CALL, OBSERVE
-from matching.m68k_msvc import FLAGS, STRICT, WORKERS, Toolset, link_arguments, run_compiler
+from matching.m68k_msvc import FLAGS, STRICT, WORKERS, Toolset, run_compiler, run_linker
+from matching.m68k_object import Promise, object_problems
 from matching.m68k_runner import HEADER, RUNNER
 from matching.m68k_trace import Moment, Run
 from matching.m68k_vectors import JUNK_RAM, OTHER_SP, ZERO_RAM, Start
@@ -26,6 +32,7 @@ from modes.mode_c_oracle import CandidateError, OracleError
 RUN_LIMIT_S = 60.0
 _HUNG = 3  # the program's exit code when one run took too long
 _HEAD, _FIRST_EVENT = 6, 25
+_READERS = 8
 _NEVER_ENDS = "no end: the run took too long"
 _TEXTS = {
     1: "address error: word/long access at odd address {0:#08x}",
@@ -42,6 +49,11 @@ _TEXTS = {
 }
 _KINDS = {1: OBSERVE, 2: CALL, 3: MMIO_READ, 4: MMIO_WRITE}
 _runner_object: dict[str, bytes] = {}  # by the compiler's stamp
+_CANDIDATE, _MUTANT = "candidate.c", "mutant.c"  # what the compiler calls them in its messages
+_TOLD = re.compile(rf"{re.escape(_CANDIDATE)}(?:\(\d+(?:,\d+)?\))?\s*:.*\b(?:error|warning) ")
+# Mutants are made by a machine, and a warning about one says nothing. Those of the code generator
+# (4700 and up) do not go by the level that `push` sets.
+_NO_WARNINGS = f"#pragma warning(push, 0)\n#pragma warning(disable: {' '.join(map(str, range(4700, 4800)))})"
 
 
 def _padded(data: bytes) -> bytes:
@@ -108,6 +120,8 @@ class Results:
         return self._count
 
     def __getitem__(self, number: int) -> Run:
+        if not 0 <= number < self._count:
+            raise IndexError(number)
         if number not in self._known:
             found = Run(fault=_NEVER_ENDS)
             if number < len(self._places):
@@ -129,74 +143,86 @@ class Harness:
     defines: Mapping[str, int] = field(default_factory=dict)
     visible: Sequence[tuple[int, int]] = ((0, 0x10000),)  # (offset in RAM, size)
     max_events: int = 1024
+    promises: Sequence[Promise] = ()  # what the candidate has to reach, and its mutants need not
     _input: tuple[bytes, bytes] = field(init=False, repr=False)
     _known: dict[str, Results | CandidateError] = field(default_factory=dict, repr=False)
-    _objects: dict[str, Path] = field(default_factory=dict, repr=False)
+    _units: dict[str, tuple[str, ObjectUnit]] = field(default_factory=dict, repr=False)  # name and object
     _batches: int = 0
 
     def __post_init__(self) -> None:
         ranges = [number for one in self.visible for number in one]
+        self.rom = self.rom[:ROM_LIMIT]  # what is behind it has no place in the console's memory
         body = _words(*ranges) + b"".join(_record(start, entry) for entry, start in self.starts)
         self._input = body, _padded(ZERO_RAM + JUNK_RAM) + _padded(self.rom)
         (self.folder / "gen_native.h").write_text(HEADER, encoding="ascii")
         (self.folder / "native_c.h").write_text('#include "gen_native.h"\n', encoding="ascii")
 
+    def __contains__(self, source: str) -> bool:
+        return source in self._known
+
     def __getitem__(self, source: str) -> Results:
-        """Raises CandidateError for one that does not compile."""
+        """Raises CandidateError for one that does not compile, or whose object holds what it must not."""
         if source not in self._known:
-            self.load([source])
+            self.load(source)
         found = self._known[source]
         if isinstance(found, CandidateError):
             raise found
         return found
 
-    def load(self, sources: Iterable[str], *, strict: bool = True) -> None:
-        """Compile and run what is not known yet, as one program. Mutants are not `strict`: they are
-        made by a machine, and a warning about one says nothing."""
-        new = [source for source in dict.fromkeys(sources) if source not in self._known]
+    def load(self, candidate: str | None, mutants: Iterable[str] = ()) -> None:
+        """Compile, audit, link and run what is not known yet, as one program. The compiler's warnings
+        refuse a candidate. If that one is refused or never ends, nothing is said of the mutants."""
+        named = [(source, source == candidate) for source in dict.fromkeys([candidate, *mutants]) if source is not None]
+        new = [(source, is_own) for source, is_own in named if source not in self._known]
         if not new:
             return
         self._batches += 1
         names = [f"v{self._batches}_{number}" for number in range(len(new))]
-        for name, source in zip(names, new):
-            (self.folder / f"{name}.c").write_text(self._text(source, name), encoding="utf-8", newline="\n")
+        for name, (source, is_own) in zip(names, new):
+            text = self._text(source, name, is_own=is_own)
+            (self.folder / f"{name}.c").write_text(text, encoding="utf-8", newline="\n")
         table = f"t{self._batches}"
-        symbols = [self._renamed(self.symbol, name) for name in names]
-        built = self._compile(names, table, symbols, strict=strict)
-        whole = [(name, source) for name, source in zip(names, new) if name in built]
-        for name, source in zip(names, new):
-            if name not in built:
-                self._known[source] = CandidateError(self._messages(name))
+        self._table(table, names)
+        log = self._compile([table, *names])
+        self._read(dict(zip(names, (source for source, _ in new))))
+        whole = []
+        for name, (source, is_own) in zip(names, new):
+            if problem := self._audited(name, source, log, is_own=is_own):
+                self._known[source] = CandidateError(problem)
+                if is_own:
+                    return
+            else:
+                whole.append((name, source))
         if not whole:
             return
-        if len(whole) < len(new):  # the table names some that do not exist, so there is no program
-            table += "b"
-            self._table(table, [self._renamed(self.symbol, name) for name, _ in whole])
-            parts = [*FLAGS, f"{table}.c", *(f"{name}.obj" for name, _ in whole)]
-            self._must(run_compiler(self.tools, self.folder, [*parts, *self._linked(table)]))
-        program = f"{table}.exe"
-        self._objects |= {source: self.folder / f"{name}.obj" for name, source in whole}
-        self._execute(self.folder / program, [source for _, source in whole])
+        if len(whole) < len(new):  # the table names some that must not be there
+            self._table(table, [name for name, _ in whole])
+            self._must(run_compiler(self.tools, self.folder, [*FLAGS, "/c", f"{table}.c"]))
+        objects = [f"{name}.obj" for name in ("runner", table, *(name for name, _ in whole))]
+        self._must(run_linker(self.tools, self.folder, f"{table}.exe", objects))
+        self._execute(self.folder / f"{table}.exe", [source for _, source in whole], candidate)
 
     @staticmethod
     def _renamed(function: str, name: str) -> str:
         return f"{function}_{name}"
 
-    def _text(self, source: str, name: str) -> str:
-        """The candidate with its notes before it, and with names of its own for its functions."""
+    def _text(self, source: str, name: str, *, is_own: bool) -> str:
+        """The source with its notes before it, and with names of its own for its functions."""
         own = {one.name for view in views(blanked(joined(source))) for one in functions(view)}
-        lines = [f"#define {key} {value}" for key, value in self.defines.items()]
+        lines = [] if is_own else [_NO_WARNINGS]
+        lines += [f"#define {key} {value}" for key, value in self.defines.items()]
         lines += [f"#define {one} {self._renamed(one, name)}" for one in sorted(own | {self.symbol})]
-        return "\n".join([*lines, '#line 1 "candidate.c"', source, ""])
+        return "\n".join([*lines, f'#line 1 "{_CANDIDATE if is_own else _MUTANT}"', source, ""])
 
-    def _table(self, table: str, symbols: Sequence[str]) -> None:
+    def _table(self, table: str, names: Sequence[str]) -> None:
+        symbols = [self._renamed(self.symbol, name) for name in names]
         lines = [f"void {symbol}(void);" for symbol in symbols]
         lines.append(f"extern void (*const variants[])(void);\nvoid (*const variants[])(void) = {{{', '.join(symbols)}}};")
         lines.append(f"extern const unsigned variant_count;\nconst unsigned variant_count = {len(symbols)};\n")
         (self.folder / f"{table}.c").write_text("\n".join(lines), encoding="ascii")
 
-    def _compile(self, names: Sequence[str], table: str, symbols: Sequence[str], *, strict: bool) -> set[str]:
-        """Which of the candidates became objects. The program is there if all did."""
+    def _compile(self, names: Sequence[str]) -> str:
+        """Only objects are made. One that is missing did not compile; the answer has the reasons."""
         runner = self.folder / "runner.obj"
         if not runner.is_file():
             if known := _runner_object.get(self.tools.stamp):
@@ -207,24 +233,33 @@ class Harness:
                     self.tools, self.folder, [*FLAGS, *STRICT, "/c", "/Forunner.obj", "dp_m68k_runner.c"]
                 ))  # fmt: skip
                 _runner_object[self.tools.stamp] = runner.read_bytes()
-        self._table(table, symbols)
-        level = STRICT if strict else ("/w",)
         many = (f"/MP{WORKERS}",) if len(names) > WORKERS else ()
-        sources = f"{table}.c", *(f"{name}.c" for name in names)
-        command = [*FLAGS, *level, *many, *sources, *self._linked(table)]
-        code, self._log = run_compiler(self.tools, self.folder, command)
-        built = {name for name in names if (self.folder / f"{name}.obj").is_file()}
-        if code and len(built) == len(names):
-            raise OracleError(f"the harness does not compile: {self._log[-400:]}")
-        return built
+        sources = [f"{name}.c" for name in names]
+        code, log = run_compiler(self.tools, self.folder, [*FLAGS, *STRICT, *many, "/c", *sources])
+        if code and all((self.folder / f"{name}.obj").is_file() for name in names):
+            raise OracleError(f"the harness does not compile: {log[-400:]}")
+        return log
 
-    def _linked(self, table: str) -> list[str]:
-        return link_arguments(self.tools, f"{table}.exe", ["runner.obj"])
+    def _audited(self, name: str, source: str, log: str, *, is_own: bool) -> str | None:
+        """Why this one must not be linked. It has not run, and will not."""
+        if source not in self._units:
+            return self._messages(name, log)
+        promises = self.promises if is_own else ()
+        problems = object_problems(self._units[source][1], self._renamed(self.symbol, name), f"_{name}", source, promises)
+        return "; ".join(problems) or None
 
-    def _messages(self, name: str) -> str:
-        """The compiler's words, with the candidate's own names in them."""
-        lines = [line for line in self._log.splitlines() if ": error " in line or ": warning " in line]
-        text = ("\n".join(lines) or self._log).replace(f"{self.folder}\\", "")
+    def _read(self, sources: Mapping[str, str]) -> None:
+        """The objects that were made. The first look at a new file waits for the virus scanner, which
+        takes many at once."""
+        paths = {name: self.folder / f"{name}.obj" for name in sources}
+        made = [name for name, path in paths.items() if path.is_file()]
+        with ThreadPoolExecutor(_READERS) as pool:
+            for name, unit in zip(made, pool.map(lambda name: load_object(paths[name]), made)):
+                self._units[sources[name]] = name, unit
+
+    def _messages(self, name: str, log: str) -> str:
+        """The compiler's words on the candidate, with its own names in them."""
+        text = ("\n".join(filter(_TOLD.search, log.splitlines())) or log).replace(f"{self.folder}\\", "")
         return re.sub(rf"_{name}\b", "", text)[:600]
 
     @staticmethod
@@ -232,7 +267,7 @@ class Harness:
         if done[0]:
             raise OracleError(f"the harness does not build: {done[1][-600:]}")
 
-    def _execute(self, program: Path, sources: Sequence[str]) -> None:
+    def _execute(self, program: Path, sources: Sequence[str], candidate: str | None) -> None:
         first, count = 0, len(self.starts)
         while first < len(sources):
             code, answer = self._answer(program, first)
@@ -248,6 +283,8 @@ class Harness:
                 own = places[number * count : (number + 1) * count]
                 self._known[sources[first + number]] = Results(words, own, count)
             first += done + (code == _HUNG)
+            if code == _HUNG and sources[first - 1] == candidate:
+                return  # it is wrong already, and its mutants would take as long
 
     def _answer(self, program: Path, first: int) -> tuple[int, bytes]:
         body, end = self._input
@@ -264,8 +301,7 @@ class Harness:
 
     def identity(self, source: str) -> Hashable | None:
         """The machine code of a candidate: what it is made of beside the names."""
-        unit = load_object(self._objects[source])
-        name = self._objects[source].stem
+        name, unit = self._units[source]
         digest = hashlib.sha256()
         for section in unit.sections:
             if section.name.startswith((".debug", ".drectve", ".chks64", ".llvm")):

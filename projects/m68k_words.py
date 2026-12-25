@@ -1,0 +1,240 @@
+"""What the words of a Mega Drive routine must not say: a pointer into the host's memory, or a variable
+that outlives a call.
+
+The text that is read here has no macros left. A rule asks for what little the kit needs, and refuses
+the rest: `ram[...]` and `rom[...]` are bytes and nothing else, no cast makes a pointer, and a call
+names its function.
+"""
+from __future__ import annotations
+
+import re
+from typing import Iterator
+
+from modes.lint_text import CONTROL, Word, closing, words_of
+
+Found = Iterator[tuple[int, str, str]]  # the offset, the rule and the text
+_QUALIFIERS = frozenset({"const", "volatile", "restrict"})
+_BARE = frozenset("void char short int long signed unsigned float double u8 s8 u16 s16 u32 s32 u64 s64 M68k".split())
+_TAGS = frozenset({"struct", "enum", "union"})
+_ASSIGNS = frozenset("= += -= *= /= %= &= |= ^= <<= >>= ++ --".split())
+_VALUE = re.compile(r"[\w$.'\"]+")
+_NO_VALUE = CONTROL | {"case", "goto"}
+_NAME = re.compile(r"[A-Za-z_]\w*")
+_BANNED = {
+    "union": "a union, which shows the host's byte order",
+    "extern": "extern",
+    "volatile": "volatile, which nothing of the console's memory needs here",
+    "typeof": "typeof, which hides a type",
+    "asm": "assembler of the host",
+    "float": "a floating-point number, which the MC68000 does not have",
+    "double": "a floating-point number, which the MC68000 does not have",
+}
+_CAST = "raw host pointer cast"
+_ARRAYS = ("ram", "rom")
+
+
+def _openers(words: list[Word]) -> dict[int, int]:
+    """For each closing bracket the place of the one that it closes."""
+    found, pending = {}, []
+    for at, word in enumerate(words):
+        if word.text in ("(", "[", "{"):
+            pending.append(at)
+        elif word.text in (")", "]", "}") and pending:
+            found[at] = pending.pop()
+    return found
+
+
+def _types(words: list[Word]) -> frozenset[str]:
+    """The names of types, also those that the text defines."""
+    own = set()
+    for at, word in enumerate(words):
+        if word.text == "typedef":
+            own |= set(filter(_NAME.fullmatch, _bare([one.text for one in words[at + 1 : _end(words, at)]])))
+    return _BARE | own - _QUALIFIERS - _TAGS
+
+
+def _end(words: list[Word], at: int) -> int:
+    """The place of the semicolon that ends the declaration at `at`."""
+    while at < len(words) and words[at].text != ";":
+        at = closing(words, at) if words[at].text in ("(", "[", "{") else at
+        at += 1
+    return min(at, len(words))
+
+
+def memory_faults(code: str) -> Found:
+    words = words_of(code)
+    texts, openers, types = [word.text for word in words], _openers(words), _types(words)
+    texts += [""] * 3
+    for at, word in enumerate(words):
+        text = word.text
+        before = texts[at - 1] if at else ""
+        rule = None
+        if text in _BANNED:
+            rule = _BANNED[text]
+        elif text in _ARRAYS and before not in (".", "->"):
+            rule = _of_array(words, texts, openers, at, types)
+        elif text == "*":
+            behind = at + 1
+            while texts[behind] in _QUALIFIERS:
+                behind += 1
+            if texts[behind] in (")", "["):
+                rule = _CAST
+        elif text == "void":
+            behind = at + 1
+            while texts[behind] in _QUALIFIERS:
+                behind += 1
+            if texts[behind] != ")" and not (_NAME.fullmatch(texts[behind]) and texts[behind + 1] == "("):
+                rule = "a pointer without a type"
+        elif text == "typedef":
+            if _has_pointer(words[at : _end(words, at)]):
+                rule = "a type that is a pointer"
+        elif text == "(" and before in (")", "]") and not _is_cast_or_control(texts, openers, at - 1, types):
+            rule = "a pointer to a function, or a call that does not name it"
+        elif text == "m68k" and texts[at + 1] != "." or text == "m68k" and texts[at + 2] in ("cyc", "ipl", "stopped"):
+            rule = "the kit's own state"
+        if rule:
+            yield word.start, "m68k-memory", f"{rule}: {' '.join(texts[max(at - 3, 0) : at + 5]).strip()}"
+
+
+def _of_array(words: list[Word], texts: list[str], openers: dict[int, int], at: int, types: frozenset[str]) -> str | None:
+    """`ram` or `rom` at `at`: only a byte of it may be used, and one of `rom` only read."""
+    name, into = texts[at], f"{_CAST} into ram[] or rom[]"
+    if texts[at + 1] != "[":
+        return into
+    first, last = at - 1, closing(words, at + 1) + 1
+    while first >= 0 and texts[first] == "(" and _is_group(texts, first):
+        first -= 1
+        last += texts[min(last, len(words))] == ")"
+    before = texts[first] if first >= 0 else ""
+    if before == "&" and not _is_value(texts, openers, first - 1, types):
+        return into
+    if name == "rom" and (before in ("++", "--") or texts[min(last, len(words))] in _ASSIGNS):
+        return "a write to rom[]"
+    return None
+
+
+def _is_group(texts: list[str], at: int) -> bool:
+    """Whether the parenthesis at `at` only holds a value together, and is not that of a call."""
+    before = texts[at - 1] if at else ""
+    return not _NAME.fullmatch(before) or before in ("return", "sizeof", "case")
+
+
+def _is_value(texts: list[str], openers: dict[int, int], at: int, types: frozenset[str]) -> bool:
+    """Whether a value ends at `at`, so that `&` behind it joins two of them."""
+    if at < 0:
+        return False
+    if texts[at] == ")":
+        inside = texts[openers.get(at, at) + 1 : at]
+        return not all(one in types | _QUALIFIERS | _TAGS or one == "*" for one in inside) and not _of_tag(inside)
+    return texts[at] == "]" or bool(_VALUE.fullmatch(texts[at])) and texts[at] not in _NO_VALUE
+
+
+def _of_tag(inside: list[str]) -> bool:
+    return bool(inside) and inside[0] in _TAGS
+
+
+def _is_cast_or_control(texts: list[str], openers: dict[int, int], close: int, types: frozenset[str]) -> bool:
+    """Whether what closes at `close` is a cast, or the condition of an `if` and the like."""
+    if texts[close] != ")" or close not in openers:
+        return False
+    first = openers[close]
+    inside = texts[first + 1 : close]
+    if first and texts[first - 1] in ("if", "while", "for", "switch"):
+        return True
+    if first and _NAME.fullmatch(texts[first - 1]) and texts[first - 1] not in ("return", "case", "else", "do"):
+        return False
+    return bool(inside) and all(one in types | _QUALIFIERS for one in inside)
+
+
+def _has_pointer(words: list[Word]) -> bool:
+    depth = 0
+    for word in words:
+        depth += (word.text == "{") - (word.text == "}")
+        if not depth and word.text in ("*", "("):
+            return True
+    return False
+
+
+# --- state ------------------------------------------------------------------------------------
+
+
+def _bare(texts: list[str]) -> list[str]:
+    """The words outside of all brackets. Of each group its opening bracket stays."""
+    kept, depth = [], 0
+    for text in texts:
+        if text in (")", "]", "}"):
+            depth -= 1
+        elif not depth:
+            kept.append(text)
+        if text in ("(", "[", "{"):
+            depth += 1
+    return kept
+
+
+def _declared(words: list[Word]) -> Iterator[tuple[int, list[str], bool]]:
+    """(offset, words, is a function's body) of all that stands outside of functions."""
+    at = 0
+    while at < len(words):
+        first = at
+        while at < len(words) and words[at].text != ";":
+            if words[at].text == "{" and at > first and words[at - 1].text == ")":
+                break
+            at = closing(words, at) if words[at].text in ("(", "[", "{") else at
+            at += 1
+        part = [word.text for word in words[first:at]]
+        is_body = at < len(words) and words[at].text == "{"
+        if part:
+            yield words[first].start, part, is_body
+        at = closing(words, at) + 1 if is_body else at + 1
+
+
+def _is_constant(texts: list[str]) -> bool:
+    """A declaration up to its first value: `const` has to be said of the variable itself."""
+    head = texts[: texts.index("=")] if "=" in texts else texts
+    others = {word for comma, word in zip(texts, texts[1:]) if comma == ","}
+    return "const" in head and not {"*", "("} & (set(head) | others)
+
+
+def state_faults(code: str, own: set[str]) -> Found:
+    """All state is the console's, or a loaded one would not bring it back."""
+    words = words_of(code)
+    for start, texts, is_body in _declared(words):
+        bare = _bare(texts)
+        head = bare[: bare.index("=")] if "=" in bare else bare
+        shown = " ".join(head)[:80]
+        if texts[0] == "typedef" or not is_body and _is_only_a_type(bare):
+            continue
+        if "(" in head:
+            name = head[head.index("(") - 1] if head.index("(") else "("
+            if name not in own:
+                yield start, "m68k-call", f"{name} is declared, but not in this file"
+            if "," in head or "=" in bare or not is_body and texts[-1] != ")":
+                yield start, "m68k-state", f"more than one thing is declared: {shown}"
+            elif not is_body and texts[-2] == "(":
+                yield start, "m68k-call", f"{name} is declared without its parameters: write (void)"
+        elif not _is_constant(bare):
+            yield start, "m68k-state", f"a variable outside of functions: {shown}"
+        elif "static" not in head:
+            yield start, "m68k-state", f"a table that other files can see, so make it static: {shown}"
+    yield from _kept_in_functions(words)
+
+
+def _is_only_a_type(bare: list[str]) -> bool:
+    """`enum { ... }`, `struct Name { ... }` or `struct Name`, and no variable behind it."""
+    if not bare or bare[0] not in _TAGS:
+        return False
+    rest = bare[2:] if len(bare) > 1 and _NAME.fullmatch(bare[1]) else bare[1:]
+    return rest in ([], ["{"])
+
+
+def _kept_in_functions(words: list[Word]) -> Found:
+    depth = 0
+    for at, word in enumerate(words):
+        depth += (word.text == "{") - (word.text == "}")
+        if word.text != "static" or not depth:
+            continue
+        first = at
+        while first and words[first - 1].text not in (";", "{", "}", ":", "(", ")"):
+            first -= 1
+        if not _is_constant(_bare([one.text for one in words[first : _end(words, at)]])):
+            yield word.start, "m68k-state", "a variable that outlives its function"
