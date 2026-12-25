@@ -17,7 +17,7 @@ from projects.msvc_names import CDECL, convention, stack_bytes
 from projects.msvc_few import MIXES, STEPS, STRINGS, Few
 from projects.msvc_looks import mask_look
 from projects.msvc_state import ENDLESS, REGISTERS, WHOLE, State, is_frame, is_stack, whole, writes
-from projects.msvc_values import Value, unknown
+from projects.msvc_values import Range, Value, unknown
 
 _LOST_IN_CALLS = ("eax", "ecx", "edx")
 # What makes room on the stack for as many bytes as `eax` says. Those with a number align its end as well.
@@ -56,6 +56,8 @@ class Steps(Few):
         if name == "xor":
             is_same = ops[0].type == ops[1].type == X86_OP_REG and ops[0].reg == ops[1].reg
             return Value() if is_same and ops[0].size == 4 else None
+        if name == "or":
+            return self._bits_set(one, self._read(one, ops[0], state), state) if ops[0].size == 4 else None
         if name == "imul" and len(ops) >= 2:
             one_factor, other = (self._read(one, op, state) for op in ops[-2:])
             if one_factor and other and not other.terms and not other.base:
@@ -119,7 +121,10 @@ class Steps(Few):
             if value and other and not other.base:
                 least, most = self._ends_of(other, state)
                 if most - least < _FEW:
-                    return Test(value, least, up_to=most, is_turned=is_turned)
+                    is_low = not least and not most & most + 1 and len(other.terms) == 1 and other.terms[0][1] == 1
+                    asked = state.near().get(other.terms, Range()).most  # by a comparison
+                    is_of_bits = is_low and not other.const and (asked is None or asked > most)
+                    return Test(value, least, up_to=most, is_turned=is_turned, is_of_bits=is_of_bits)
         return None
 
     def _assign(self, one: capstone.CsInsn, state: State) -> None:

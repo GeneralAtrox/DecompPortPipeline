@@ -34,11 +34,11 @@ class Told(Counts):
         """Whether anything is told that is further away than any program is long: see `msvc_ranges`."""
         if any(self.bits_of(symbol, is_near=True) != known for symbol, known in self.exact.items()):
             return True
-        return any(state.far for state in self._states())
+        return any(state.far or state.loose for state in self._states())
 
     def told_bits(self, state: State, *, is_near: bool = True) -> State:
         """What is held, with the ends of each unknown that has fewer bits than a register, or is a mask."""
-        ranges = nearer(state.ranges, state.far) if is_near else state.ranges
+        ranges = state.near() if is_near else state.ranges
         found = self.spread(ranges, state.bits, is_near=is_near)
         found = self.with_bits(ranges if found is None else found, is_near=is_near)
         told = self._told_on_all(found, state.bits, is_near=is_near)
@@ -49,7 +49,7 @@ class Told(Counts):
         contradict each other."""
         found: dict[Terms, Range] | None = ranges
         for _ in range(_MOST_TOLD):
-            if not any(len(key) > 1 for key in found):
+            if not any(len(key) > 1 or key[0][1] != 1 for key in found):
                 break
             was, found = found, apart(found)
             if found is None or found == was:

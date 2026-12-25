@@ -9,11 +9,11 @@ import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_looks import Look, mask_look, part_look, shift_look
-from projects.msvc_operands import Operands
 from projects.msvc_parts import UNTOLD, Told, look_of, signed, signed_range
 from projects.msvc_ranges import carried, divided, halves, mixed, multiplied, shifted
+from projects.msvc_rows import LowRows, range_of
 from projects.msvc_state import WHOLE, State, is_stack
-from projects.msvc_values import Range, Symbol, Value, unknown
+from projects.msvc_values import Range, Symbol, Value, told_of, unknown
 
 # What is moved down by no more bits may still be further from any variable than a program is long, on both sides: that
 # tells no more of an index than nothing does.
@@ -37,7 +37,7 @@ class Written(NamedTuple):
     ahead: Range | None = None
 
 
-class Few(Operands):
+class Few(LowRows):
     def _chosen(self, one: capstone.CsInsn, state: State) -> Value | None:
         """What an `and` with a mask leaves as it is or makes 0. This is how `a ? b : 0` is done without a jump."""
         if one.mnemonic != "and" or one.operands[0].size != 4:
@@ -160,7 +160,7 @@ class Few(Operands):
             seen = look_of(key[0][0]) if len(key) == 1 and key[0][1] == 1 else None
             if seen and seen[0] == written.was and seen[1][3:] == (0, 1) and not seen[1].mask & field:
                 if (own := self.looked(unknown(made), seen[1])) is not None and own.terms:
-                    state.ranges[own.terms] = known
+                    state.ranges = told_of(state.ranges, own.terms, known) or {**state.ranges, own.terms: known}
                     if key in state.far:
                         state.far[own.terms] = state.far[key]
 
@@ -184,6 +184,8 @@ class Few(Operands):
         field, end = part_look(at, size).mask, 256 ** (at + size)
         if was is None or was.base:
             return Written(None, UNTOLD, at, size)
+        if (made := self._bits_set(one, was, state, at)) is not None:
+            return Written(made, UNTOLD, at, size)
         if not was.terms:
             rest = signed(was.const & ~field, 4)
             if not low[1].terms and not low[1].base:
@@ -212,18 +214,31 @@ class Few(Operands):
         those behind them were a number until now, and are another one now, that is what was moved."""
         (first, last), (least, most), by = self._ends_of(was, state), low, 8 * found.at
         above, full, is_last = first >> by, (1 << 8 * found.size) - 1, found.at + found.size == 4
-        if above != last >> by:
-            exact = Range(least << by, (most << by) + (1 << by) - 1) if is_last else found.bits[1]
-            return found._replace(bits=(found.bits[0], exact))
-        if least == most:
+        if least == most and above == last >> by:
             now = signed(least, found.size) if is_last else above & ~full | least & full
             return found._replace(value=was.plus(Value(now - above << by)))
-        ahead = Range(first - (above << by), last - (above << by))
+        ahead = range_of(self._low_rows(was, by, state))
         if not is_last:
-            low, high = (least, most) if least >= 0 else (0, full)
-            least, most = above & ~full | low, above & ~full | high
-        exact = Range((least << by) + ahead.least, (most << by) + ahead.most)
-        return found._replace(bits=(found.bits[0], exact), ahead=ahead)
+            least, most = (0, full) if least < 0 <= most else (least & full, most & full)
+        exact = self._put_above((first, last), (least, most), ahead, found)
+        near = found.bits[0]
+        if near is not None:
+            left = self._put_above(self._ends_of(was, state, is_near=True), (least, most), ahead, found)
+            near = left._replace(
+                least=None if near.least is None else left.least, most=None if near.most is None else left.most
+            )
+        is_told = ahead != Range(0, (1 << by) - 1)
+        return found._replace(bits=(near, exact), ahead=ahead if is_told else None)
+
+    @staticmethod
+    def _put_above(ends: tuple[int, int], low: tuple[int, int], ahead: Range, found: Written) -> Range:
+        """The ends of what had these once its bytes from `low` on are written, with what stays `ahead` of them. What is
+        behind them stays as well, if there is anything."""
+        by, end = 8 * found.at, 8 * (found.at + found.size)
+        first, last = (0, 0) if end == 32 else (one >> end << end for one in ends)
+        first, last = first + (low[0] << by), last + (low[1] << by)
+        barred = ((one + first, other + first) for one, other in ahead.barred if first == last)
+        return Range(first + ahead.least, last + ahead.most, frozenset(barred))
 
     @staticmethod
     def _was_empty(one: capstone.CsInsn, state: State) -> bool:

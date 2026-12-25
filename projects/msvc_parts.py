@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from functools import lru_cache
 
-from projects.msvc_looks import FAR, Look, ends_of, in_common, nearer, number_of, over, part_look, spread
+from projects.msvc_looks import FAR, Look, ends_of, in_common, number_of, over, part_look, spread
 from projects.msvc_ranges import LEAST, MOST
 from projects.msvc_state import State, is_frame
 from projects.msvc_values import (
@@ -124,7 +124,7 @@ class Parts:
         """The least and the most of a value, which are those of 32 bits if nothing else is told."""
         if value is None or value.base:
             return LEAST, MOST
-        ranges = nearer(state.ranges, state.far) if is_near else state.ranges
+        ranges = state.near() if is_near else state.ranges
         ranges = self.with_bits(ranges, value.terms, is_near=is_near)
         least, most = least_of(ranges, value), most_of(ranges, value)
         least, most = LEAST if least is None else least, MOST if most is None else most

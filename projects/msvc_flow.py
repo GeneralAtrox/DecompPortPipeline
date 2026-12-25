@@ -18,11 +18,11 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from arch.base import DecoderPool
 from core.schema import RelocSite
-from projects.msvc_jumps import OTHERWISE, Test, told
+from projects.msvc_jumps import OTHERWISE, Test, left_loose, told
 from projects.msvc_locals import Locals
 from projects.msvc_looks import opened, together
 from projects.msvc_names import CDECL, Returned, convention, is_long_shift, registers_given, stack_bytes
-from projects.msvc_state import REGISTERS, Place, State, is_frame, lost_on, seen_on
+from projects.msvc_state import REGISTERS, Place, State, is_frame, loose_on, lost_on, seen_on
 from projects.msvc_steps import Steps, is_prolog, is_room
 from projects.msvc_values import MEET, Value, either, least_of, most_of, narrowed, unknown
 from projects.msvc_width import is_rest_used
@@ -253,7 +253,8 @@ class Flow(Steps):
         lost = lost_on(states, held)
         bits = {made: own for made, own in states[0].bits.items() if all(one.bits.get(made) == own for one in states)}
         far = together(ranges, *((one.ranges, one.far) for one in states))
-        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared, lost, bits, far)
+        loose = loose_on(states, ranges)
+        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared, lost, bits, far, loose)
         for place in met:
             found.forget((MEET, head, place))
         found.settle(is_framed=self.is_framed(found))
@@ -267,13 +268,16 @@ class Flow(Steps):
         """The comparison that the flags are of where ways meet: each of them has compared what then is in the same
         place with the same number."""
         tests = [one.tested for one in states]
-        if None in tests or len({replace(one, value=Value(), also=()) for one in tests}) > 1 or tests[0].kind == "place":
+        if None in tests or tests[0].kind == "place":
+            return None
+        if len({replace(one, value=Value(), also=(), is_of_bits=False) for one in tests}) > 1:
             return None
         same = [
             met[place] for place in sorted(met, key=repr)
             if all(one.held.get(place) == test.value for one, test in zip(states, tests))
         ]  # fmt: skip
-        return replace(tests[0], value=same[0], also=tuple(same[1:])) if same else None
+        is_of_bits = all(one.is_of_bits for one in tests)
+        return replace(tests[0], value=same[0], also=tuple(same[1:]), is_of_bits=is_of_bits) if same else None
 
     def block(self, head: int) -> Iterator[capstone.CsInsn]:
         for one in self._all[self._at[head] :]:
@@ -318,15 +322,17 @@ class Flow(Steps):
         if target == after:
             return [(after, state)]
         ways = (target, last.mnemonic), (after, OTHERWISE.get(last.mnemonic, ""))
-        return self._told_all([(to, told(state.ranges, state.tested, jump)) for to, jump in ways], state)
+        return self._told_all([(to, told(state.ranges, state.tested, jump), jump) for to, jump in ways], state)
 
-    def _told_all(self, ways: list[tuple[int, dict | None]], state: State) -> list[tuple[int, State]]:
-        """The ways that may be taken, with all that is told on them of any bits of an unknown."""
+    def _told_all(self, ways: list[tuple[int, dict | None, str]], state: State) -> list[tuple[int, State]]:
+        """The ways that may be taken, by which jump, with all that is told on them of any bits of an unknown."""
         found = []
-        for to, ranges in ways:
+        for to, ranges, jump in ways:
             if ranges is not None and (known := self.spread(ranges, state.bits)) is not None:
                 found.append((to, state.copy(known)))
                 found[-1][1].far = together(known, (ranges, state.far), (known, opened(ranges, known)))
+                loose = left_loose(state.ranges, state.loose, state.tested, jump, ranges) if jump else state.loose
+                found[-1][1].loose = dict(loose)
         return found
 
     def is_tail(self, one: capstone.CsInsn) -> bool:
@@ -367,7 +373,7 @@ class Flow(Steps):
             if entry < len(targets):
                 rows[targets[entry]].append(number)
         return self._told_all(
-            [(target, narrowed(state.ranges, index, min(own), max(own))) for target, own in rows.items()], state
+            [(target, narrowed(state.ranges, index, min(own), max(own)), "") for target, own in rows.items()], state
         )
 
     @staticmethod

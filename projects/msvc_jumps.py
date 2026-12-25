@@ -1,10 +1,11 @@
 """What a comparison and the jump behind it tell of the two sides."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
 
-from projects.msvc_values import START, Range, Ranges, Terms, Value, narrowed, start_of, without
+from projects.msvc_values import START, Range, Ranges, Terms, Value, narrowed, start_of, unknown, without
 
 OTHERWISE = {"jl": "jge", "jge": "jl", "jle": "jg", "jg": "jle", "jne": "je", "je": "jne",
               "jb": "jae", "jae": "jb", "jbe": "ja", "ja": "jbe", "js": "jns", "jns": "js"}  # fmt: skip
@@ -21,7 +22,7 @@ _SIGNS = {"js": "jl", "jns": "jge"}  # only of what is compared with 0
 # No variable of a program is in the first or the last 64 KB of the 2 GB that it has for itself. Only a place that is
 # no further from one is known to be in them as well.
 _KEPT_FREE = 1 << 16
-_MOST = (1 << 31) - 1
+_ANY, _NEVER = Range(), 1 << 32  # what is told of nothing, and what no number of 32 bits is
 # The only instructions that may stand between a comparison and its jump. All others change the flags, use
 # them for something else, or are not known not to.
 _KEEPS_FLAGS = frozenset("""
@@ -38,7 +39,8 @@ def keeps_flags(mnemonic: str) -> bool:
 class Test:
     """The last comparison: of a value with a number, of a `place` with one in the same variable, where both
     are counted from its start, or whether a `result` was 0. `also` are values that are the same number. With `up_to` it
-    was compared with any of the numbers from the one to the other, and that stood first if `is_turned`."""
+    was compared with any of the numbers from the one to the other, and that stood first if `is_turned`. `is_of_bits`:
+    these are all that some lowest bits can be, and nothing else tells of them."""
 
     value: Value
     number: int
@@ -46,6 +48,7 @@ class Test:
     also: tuple[Value, ...] = ()
     up_to: int | None = None
     is_turned: bool = False
+    is_of_bits: bool = False
 
     def is_of_start(self) -> bool:
         """Whether it hangs on where a variable is, so that numbers tell nothing of it: what is no pointer less a
@@ -81,6 +84,27 @@ def told(ranges: Ranges, test: Test | None, jump: str) -> dict[Terms, Range] | N
     return known
 
 
+def left_loose(
+    ranges: Ranges, loose: Mapping[Terms, int], test: Test | None, jump: str, known: Ranges
+) -> dict[Terms, int]:  # fmt: skip
+    """The `loose` ones of `State` where a jump is taken behind which this is `known`: each that is told by nothing but
+    the bits of what is the same. A comparison that asks for the very same number makes it an end as any other."""
+    is_new = test is not None and test.is_of_bits and jump == "je"
+    if not loose and not is_new:
+        return {}
+    bare = {key: one._replace(most=None) if one.most == loose.get(key, _NEVER) else one for key, one in ranges.items()}
+    sure = told(bare, replace(test, is_of_bits=False) if test else None, jump) or {}
+    found = {} if is_new else {
+        key: most for key, most in loose.items()
+        if known.get(key, _ANY).most == most and sure.get(key, _ANY).most != most
+    }  # fmt: skip
+    for value in (test.value, *test.also) if is_new else ():
+        was = bare.get(value.terms, _ANY).most
+        if len(value.terms) == 1 and value == unknown(value.terms[0][0]) and (was is None or was > test.up_to):
+            found |= {value.terms: test.up_to} if known.get(value.terms, _ANY).most == test.up_to else {}
+    return found
+
+
 def _told_of_one(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | None:
     value, number = test.value, test.number
     if test.is_of_start():
@@ -106,17 +130,13 @@ def _told_of_one(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | 
 
 def _told_by_ends(ranges: Ranges, test: Test, most: int, jump: str) -> dict[Terms, Range] | None:
     """The same of a comparison with a number of which only the least and the most are known: what is the same as that
-    has these ends as well. All that some lowest bits can be are no ends that anybody has asked for, though: what is the
-    same as these is none of the others, of which the last ones are left out, as they would make ends of it again."""
-    if jump == "je" and not test.number and not most & most + 1:
-        found = without(ranges, test.value, most + 1, _MOST - 1)
-        return found if found is None else without(found, test.value, -_MOST, -1)
+    has these ends as well."""
     if jump == "je":
         return narrowed(ranges, test.value, test.number, most)
     if test.number != most and jump not in _SIGNED and (jump not in _UNSIGNED or test.number < 0):
         return dict(ranges)
     number = most if jump in ("jl", "jle", "jb", "jbe") else test.number
-    return _told_of_one(ranges, replace(test, number=number, up_to=None, is_turned=False), jump)
+    return _told_of_one(ranges, replace(test, number=number, up_to=None, is_turned=False, is_of_bits=False), jump)
 
 
 def _told_unsigned(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | None:

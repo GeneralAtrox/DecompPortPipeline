@@ -149,11 +149,12 @@ def shifted(name: str, one: Ends, by: Ends, *, is_near: bool = False) -> Range |
 
 
 def apart(ranges: Ranges) -> dict[Terms, Range] | None:
-    """The ranges with what each sum tells of any unknown in it by the ends of all others. None if they contradict each
-    other. How often a loop goes round is a number of any size: only the least of it is told if the sum may wrap."""
+    """The ranges with what each sum, or multiple, tells of any unknown in it by the ends of all others. None if they
+    contradict each other. How often a loop goes round is a number of any size: only the least of it is told if the sum
+    may wrap."""
     found: dict[Terms, Range] | None = dict(ranges)
     for key, known in ranges.items():
-        if len(key) < 2:
+        if len(key) < 2 and key[0][1] == 1:
             continue
         kinds = {symbol[0] for symbol, _ in key}
         if START in kinds or kinds == {COUNT}:

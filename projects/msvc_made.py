@@ -170,13 +170,13 @@ class Made:
                 if name in state.held]  # fmt: skip
 
     def _loaded(self, one: capstone.CsInsn) -> Node:
-        """What an instruction reads. A float that is read from memory is one already, whoever has put it there, but not
-        if it is read from a variable whose name says that it is something else."""
+        """What an instruction reads. A float that is read from memory is one already, whoever has put it there, if it is
+        read from a variable whose name says so. By a pointer, or from the stack, it may be all that was put there."""
         is_float = one.mnemonic[0] == "f" and not one.mnemonic.startswith("fi")
         site = self._flow.named(one)
-        if is_float and site is not None:
+        if is_float:
             is_moved = any(op.type == X86_OP_MEM and op.mem.index + op.mem.base for op in one.operands)
-            is_float = not may_be_address(site.target_name, is_row=is_moved or bool(site.addend))
+            is_float = site is not None and not may_be_address(site.target_name, is_row=is_moved or bool(site.addend))
         self._next["loaded", one.address].add(("read", one.address))
         return "loaded" if is_float else "read", one.address
 

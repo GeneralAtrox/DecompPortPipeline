@@ -14,8 +14,8 @@ import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_REG_FS
 
 from projects.msvc_jumps import Test
-from projects.msvc_looks import Ends, Look
-from projects.msvc_values import Range, Symbol, Terms, Value
+from projects.msvc_looks import Ends, Look, nearer
+from projects.msvc_values import Range, Ranges, Symbol, Terms, Value
 
 REGISTERS = ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp")
 WHOLE = {part: f"e{name}x" for name in "abcd" for part in (f"{name}l", f"{name}h", f"{name}x")} | {
@@ -55,7 +55,8 @@ class State:
     `shared` are the variables whose address was taken on some way: who has it may write to them. `lost` is what places
     held that they may have written to since then, by what each way tells. `bits` are the unknowns that are only some bits
     of another one: (that one, which). `far` are the ends in the `ranges` that only some bits tell and that are further
-    away than any program is long: no index is judged by them."""
+    away than any program is long: no index is judged by them. `loose` is the most of each unknown that is only told by
+    how few bits something has that is the same: see `near`."""
 
     held: dict[Place, Value]
     ranges: dict[Terms, Range] = field(default_factory=dict)
@@ -68,12 +69,20 @@ class State:
     lost: dict[Place, frozenset[Value]] = field(default_factory=dict)
     bits: dict[Symbol, tuple[Symbol, Look]] = field(default_factory=dict)
     far: dict[Terms, Ends] = field(default_factory=dict)
+    loose: dict[Terms, int] = field(default_factory=dict)
+
+    def near(self) -> Ranges:
+        """The ranges as an index is judged by them: without the ends that are too `far` away, and without a `loose`
+        most. That an index is the same as some 4 bits does not tell that it gets to 15. All that is made of it, or
+        added to it, still has the ends that these bits have."""
+        loose = {key: (self.far.get(key, (None, None))[0], most) for key, most in self.loose.items()}
+        return nearer(self.ranges, {**self.far, **loose})
 
     def copy(self, ranges: dict[Terms, Range] | None = None) -> State:
         ranges = dict(self.ranges) if ranges is None else ranges
         return State(
             dict(self.held), ranges, self.pushed, self.tested, self.is_taken, self.private, dict(self.seen), self.shared,
-            dict(self.lost), dict(self.bits), dict(self.far),
+            dict(self.lost), dict(self.bits), dict(self.far), dict(self.loose),
         )  # fmt: skip
 
     def forget(self, symbol: Symbol) -> None:
@@ -81,6 +90,7 @@ class State:
         for key in [key for key in self.ranges if any(symbol in (one, *_inner(one)) for one, _ in key)]:
             del self.ranges[key]
             self.far.pop(key, None)
+            self.loose.pop(key, None)
         for key in [key for key, (root, _) in self.bits.items() if symbol in (key, root, *_inner(root))]:
             del self.bits[key]
 
@@ -202,6 +212,17 @@ class State:
                 is_other = isinstance(place, str) or bool(place.base) or not (self.is_taken or is_frame(place))
             if not is_other:
                 del self.held[place]
+
+
+def loose_on(states: Sequence[State], ranges: Ranges) -> dict[Terms, int]:
+    """The `loose` ones of what is known where some ways meet: those that no way tells in another manner."""
+    found: dict[Terms, int] = {}
+    for key in {key for one in states for key in one.loose} & ranges.keys():
+        most = ranges[key].most
+        same = [one for one in states if most is not None and one.ranges.get(key, Range()).most == most]
+        if same and all(one.loose.get(key) == most for one in same):
+            found[key] = most
+    return found
 
 
 def seen_on(states: Sequence[State]) -> dict[Place, str]:

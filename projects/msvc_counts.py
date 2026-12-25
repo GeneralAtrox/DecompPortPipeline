@@ -57,12 +57,13 @@ class Counts(Loops):
         }
 
     def _is_refuted(self, state: State) -> bool:
-        """Whether what is known on a way contradicts what bits an unknown has."""
-        some = [(key, known) for key, known in state.ranges.items() if len(key) == 1 and key[0][1] == 1]
-        return any(
-            (bits := self.bits_of(key[0][0])) is not None and told_of({key: known}, key, bits) is None
-            for key, known in some
-        )
+        """Whether what is known on a way, of an unknown, a multiple or a sum, contradicts what bits any of it has."""
+        every = dict.fromkeys(symbol for key in state.ranges for symbol, _ in key)
+        ends = {((one, 1),): bits for one in every if (bits := self.bits_of(one)) is not None}
+        if any(told_of(state.ranges, key, bits) is None for key, bits in ends.items()):
+            return True
+        is_open = any(len(key) > 1 or key[0][1] != 1 for key in state.ranges)
+        return is_open and apart(self.with_bits(state.ranges, tuple((one, 1) for one in every))) is None
 
     def _count(self) -> None:
         self._unreached: set[int] = set()  # the states that contradict themselves
@@ -273,6 +274,8 @@ class Counts(Loops):
                 for place, value in state.held.items()
             }
             state.ranges, state.far = {}, {}
+            loose = [(self.put(Value(0, key), numbers), most) for key, most in state.loose.items()]
+            state.loose = {one.terms: most for one, most in loose if one.terms and one == unknown(one.terms[0][0])}
             for key, own in ranges.items():
                 value = Value(0, key) if is_count(key) else self.put(Value(0, key), numbers)
                 if key in state.ranges or value != Value(0, key) or (left := fitted(key, own)) is None:

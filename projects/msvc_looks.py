@@ -115,6 +115,17 @@ def last_of(look: Look, number: int) -> int | None:
     return (_ALL & ~first_match(_ALL & ~(number + sign), _ALL & ~others, _ALL & ~others)) - sign
 
 
+def numbers_of_few(look: Look) -> list[int] | None:
+    """All numbers that a look can give, if it only has few bits."""
+    if look.mask.bit_count() > _FEW:
+        return None
+    found, one = [], next_of(look, ends_of(look)[0])
+    while one is not None:
+        found.append(one)
+        one = next_of(look, one + 1)
+    return found
+
+
 def over(outer: Look, inner: Look) -> Look | None:
     """A look at what another one gave, as a look at the number itself. None if it is none."""
     own, top = outer.mask, inner.top
@@ -166,13 +177,8 @@ class Fact(NamedTuple):
 
     def left(self) -> list[int] | None:
         """All numbers that it may still give, if only few bits are looked at."""
-        if self.look.mask.bit_count() > _FEW:
-            return None
-        found, one = [], next_of(self.look, ends_of(self.look)[0])
-        while one is not None:
-            found += [] if self.known.is_none_of(one, one) else [one]
-            one = next_of(self.look, one + 1)
-        return found
+        every = numbers_of_few(self.look)
+        return None if every is None else [one for one in every if not self.known.is_none_of(one, one)]
 
 
 def _may_be(least: int, most: int, look: Look, mask: int, bits: int) -> bool:

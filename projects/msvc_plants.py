@@ -31,6 +31,7 @@ from projects.msvc_lost_plants import lost_cases
 from projects.msvc_open_plants import open_cases
 from projects.msvc_regain_plants import regain_cases
 from projects.msvc_rest_plants import rest_cases
+from projects.msvc_row_plants import row_cases
 from projects.msvc_side_plants import side_cases
 from projects.msvc_sign_plants import sign_cases
 from projects.msvc_slip_plants import slip_cases
@@ -231,6 +232,7 @@ def run_msvc_plants() -> PlantReport | None:
             slot_cases(folder / "slot"), carry_cases(folder / "carry"),
             look_cases(folder / "look"), turn_cases(folder / "turn"),
             far_cases(folder / "far"), step_cases(folder / "step"),
+            row_cases(folder / "rows"),
         ]  # fmt: skip
     faults = {name: survived for some, _ in found for name, survived in some.items()}
     return judge_plants(faults, {name: ok for _, some in found for name, ok in some.items()})
