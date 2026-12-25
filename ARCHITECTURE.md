@@ -276,6 +276,8 @@ D:\DecompilePipeline\
 │
 ├── matching/
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
+│   ├── linked_target.py          # Linked-image target slice builder & relocation resolver for .dol/.rel/.exe/.xbe
+│   ├── linked_addrs.py           # Small-data base discovery (PPC r2/r13) & 32-bit high/low relocation half joiner
 │   ├── jump_tables.py            # Which `@N` objects of CodeWarrior are the jump tables of a function's own `switch`es
 │   ├── ppc_flow.py               # What each PowerPC instruction writes, and which values reach a place along the branches
 │   ├── ppc_frame.py              # Whether a PowerPC function still has its caller's address where a `blr` takes it from

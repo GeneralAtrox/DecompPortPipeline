@@ -8,7 +8,6 @@ from __future__ import annotations
 import base64
 import bisect
 import dataclasses
-import struct
 from collections import defaultdict
 from typing import Callable, Collection, Mapping, Sequence
 
@@ -24,18 +23,22 @@ from formats.base import (
     address_site,
 )
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
+from matching.linked_addrs import (
+    HIGH_HALF as _HIGH,
+    SMALL_DATA_REGISTERS,
+    join_halves as _join_halves,
+    signed16 as _signed16,
+    small_data_bases as _small_data_bases,
+)
 from matching.reloc_compare import is_real_name, stated_address, without_local_index
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
-SMALL_DATA_REGISTERS = (2, 13)  # .sdata2 and .sdata
 _ABSOLUTE = frozenset(
     "IMAGE_REL_I386_DIR32 R_386_32 IMAGE_REL_AMD64_ADDR32 IMAGE_REL_AMD64_ADDR64 "
     "R_X86_64_64 R_X86_64_32 R_X86_64_32S R_PPC_ADDR32 R_PPC_UADDR32 R_PPC64_ADDR64".split()
 )
-_HIGH = {"R_PPC_ADDR16_HA": 0x8000, "R_PPC_ADDR16_HI": 0}  # what is added before the shift
 _LOW = "R_PPC_ADDR16_LO"
 _UNKNOWN = "unresolved"
-_START_UP_BYTES = 32
 # Offsets in the thread's block, which `fs` leads to. The C run-time defines the names, and no map
 # lists them.
 _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
@@ -44,44 +47,6 @@ _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
 def small_data_register(code: bytes, offset: int) -> int:
     """rA of the instruction word at `offset`."""
     return code[(offset & ~3) + 1] & 31
-
-
-def _signed16(value: int) -> int:
-    return value - 0x10000 if value & 0x8000 else value
-
-
-def _register_loads(image: BinaryImage, register: int) -> dict[int, int]:
-    """{address: value} of each `lis rN` directly followed by `addi rN, rN` or `ori rN, rN`."""
-    lis = struct.pack(">H", 15 << 10 | register << 5)
-    lows = {opcode << 10 | register << 5 | register: opcode for opcode in (14, 24)}
-    found = {}
-    for section in image.sections:
-        at = section.data.find(lis) if section.executable else -1
-        while at >= 0:
-            if at % 4 == 0 and at + 8 <= len(section.data):
-                high, following, low = struct.unpack_from(">3H", section.data, at + 2)
-                if following in lows:
-                    low = _signed16(low) if lows[following] == 14 else low
-                    found[section.va + at] = (high << 16) + low & 0xFFFFFFFF
-            at = section.data.find(lis, at + 1)
-    return found
-
-
-def _small_data_bases(image: BinaryImage) -> dict[int, int]:
-    """The addresses that start-up code puts in r2 and r13, left out where that is not certain.
-
-    Start-up code loads the two together. Elsewhere r2 may be an ordinary register.
-    """
-    r2, r13 = (_register_loads(image, register) for register in SMALL_DATA_REGISTERS)
-    pairs = {
-        (value2, value13)
-        for at13, value13 in r13.items()
-        for at2, value2 in r2.items()
-        if abs(at13 - at2) <= _START_UP_BYTES
-    }
-    if len(pairs) == 1:
-        return dict(zip(SMALL_DATA_REGISTERS, pairs.pop()))
-    return {13: value for value in set(r13.values())} if len(set(r13.values())) == 1 else {}
 
 
 class LinkedTarget:
@@ -390,25 +355,3 @@ class LinkedTarget:
         if len(self._vas_of.get(found, ())) == 1:
             return found
         return plain if by_content and not is_real_name(name) else f"{found}#{address}"
-
-
-def _join_halves(
-    highs: list[tuple[RelocSite, int]], lows: list[tuple[RelocSite, int]]
-) -> dict[int, int]:
-    """Addresses of one symbol that instructions load in two halves.
-
-    Each low half is joined to the closest high half before it. A high half is accepted only if
-    it fits the address found that way. Only 32-bit code does this.
-    """
-    found, bases = {}, set()
-    for site, low in lows:
-        before = [item for item in highs if item[0].offset < site.offset]
-        high_site, high = before[-1] if before else highs[0]
-        address = (high << 16) + (_signed16(low) if _HIGH[high_site.kind] else low) & 0xFFFFFFFF
-        found[site.offset] = address
-        bases.add(address - site.addend & 0xFFFFFFFF)
-    for site, high in highs:
-        for base in bases:
-            if (base + site.addend + _HIGH[site.kind]) >> 16 & 0xFFFF == high:
-                found[site.offset] = base + site.addend & 0xFFFFFFFF
-    return found
