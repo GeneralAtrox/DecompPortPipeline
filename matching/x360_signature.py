@@ -2,6 +2,11 @@
 
 Every argument takes one of eight places. Place `n` is register r3 + n, and a floating-point
 argument leaves that register unused.
+
+A structure is returned in r3, or in vr1, or where the caller says in a place before all others.
+Which of these it is depends on its size, on its constructors, and on whether a method returns it:
+even `__vector4` has the hidden place there, and where a source has a type of its own by that name.
+A name tells none of this, so the registers are those of both ways.
 """
 from __future__ import annotations
 
@@ -16,22 +21,21 @@ _CONVENTIONS, _QUALIFIERS, _MODIFIERS = frozenset("ABCDEFGHIJKLM"), frozenset("A
 
 @dataclass(frozen=True)
 class Signature:
-    arguments: tuple[str, ...]  # `this` and the place for a structure that is returned count too
+    arguments: tuple[str, ...]  # `this` too, but not the place for a structure that is returned
     returns: str
 
     @property
     def registers(self) -> frozenset[int]:
         """The general registers that can hold an argument. A structure can take several places, so
         whatever follows one can be anywhere."""
-        if STRUCTURE in self.arguments:
-            first = self.arguments.index(STRUCTURE)
-            known = self.registers_of(self.arguments[:first])
-            return known | frozenset(range(3 + first, 3 + PLACES))
-        return self.registers_of(self.arguments)
+        found = self.registers_of(self.arguments)
+        return found | self.registers_of((WHOLE, *self.arguments)) if self.returns == STRUCTURE else found
 
     @staticmethod
     def registers_of(arguments: tuple[str, ...]) -> frozenset[int]:
-        return frozenset(3 + at for at, kind in enumerate(arguments[:PLACES]) if kind != FLOAT)
+        first = arguments.index(STRUCTURE) if STRUCTURE in arguments else PLACES
+        known = frozenset(3 + at for at, kind in enumerate(arguments[:PLACES]) if kind != FLOAT)
+        return known | frozenset(range(3 + first, 3 + PLACES))
 
 
 class _Unreadable(Exception):
@@ -187,6 +191,4 @@ def signature_of(name: str) -> Signature | None:
         return None
     if reader.at != len(name):
         return None
-    if found.returns == STRUCTURE:
-        before.append(WHOLE)
     return Signature((*before, *found.arguments), found.returns)

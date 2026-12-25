@@ -21,6 +21,7 @@ _TYPE = re.compile(r"\b(?:struct|class|union|enum)\s+(?:__declspec\s*\([^;{]*?\)
 _TYPEDEF = re.compile(r"\btypedef\b[^;{}]*(?:\{[^{}]*\})?[^;{}]*?([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*;")
 _MEMORY = r"__(?:lv|stv)\w+|XM(?:Load|Store)\w+"
 _ARITHMETIC = r"__v(?!a_|ector|oid|olatile|irtual|alue)[a-z]\w*|XM(?:Vector|Matrix|Quaternion|Plane|Color)\w+"
+_BY_NUMBER = r"_?_?emit(?:__)?|_?_?asm(?:__)?"  # what every source must not have, here behind a macro
 _ARRAY = re.compile(r"\[[^\]]*\]\s*=\s*\{([^{}]*)\}")
 _HEX = re.compile(r"\b0[xX]([0-9a-fA-F]{8})[uUlL]*\b")
 _NAMES = re.compile(
@@ -70,40 +71,41 @@ def _families(words: Sequence[int]) -> tuple[bool, bool]:
 
 
 def _intrinsics(
-    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str
+    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str, flags: Sequence[str]
 ) -> Iterator[Finding]:
     """Vector intrinsics that the original cannot have had. In a function of the source that has
     nothing to do with the one that is judged they are for review: that one may be a vector
     function. Of a header only what the judged one can get counts."""
     has_moves, has_work = _families(words)
     patterns = [names for names, is_there in ((_MEMORY, has_moves), (_ARITHMETIC, has_work)) if not is_there]
-    if not patterns:
-        return
-    wanted = re.compile(rf"\b(?:{'|'.join(patterns)})\b")
+    wanted = re.compile(rf"\b(?:{'|'.join([*patterns, _BY_NUMBER])})\b")
     try:
-        for use in vector_uses(text, path, shared, name, wanted):
+        for use in vector_uses(text, path, shared, name, wanted, flags):
             where = f"{use.name} in {use.header}" if use.header else use.name
             why = f"{where}: the original has no such instruction"
             yield Finding(FORCED, use.line, why, "ban" if use.is_reached else "review")
-    except TextTooLarge as error:
+    except (TextTooLarge, RecursionError) as error:
         yield Finding(FORCED, 1, f"cannot tell which intrinsics it has: {error}")
 
 
-def x360_policy(shared: Mapping[str, str], words: Sequence[int], name: str) -> LintPolicy:
-    """`shared` are the project's headers, `words` the original function called `name`."""
+def x360_policy(
+    shared: Mapping[str, str], words: Sequence[int], name: str, flags: Sequence[str] = ()
+) -> LintPolicy:
+    """`shared` are the project's headers, `words` the original function called `name`, and `flags`
+    those of the compiler, which can define macros."""
 
     def check(text: str, path: str) -> Iterable[Finding]:
         others = {own: header for own, header in shared.items() if own != path}
         yield from _duplicates(text, others)
         yield from _hidden_code(text)
         yield from _placeholders(text)
-        yield from _intrinsics(text, path, others, words, name)
+        yield from _intrinsics(text, path, others, words, name, flags)
 
     return LintPolicy(extra_checks=(check,))
 
 
 def lint_x360(
-    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str = ""
+    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str = "", flags: Sequence[str] = ()
 ) -> LintReport:
     """Judge one source for the function that it is to match."""
-    return lint_source(text, path, x360_policy(shared, words, name), beside=shared.values())
+    return lint_source(text, path, x360_policy(shared, words, name, flags), beside=shared.values())

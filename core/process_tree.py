@@ -6,7 +6,9 @@ ran, and by the folder of their own that their command lines name.
 
 On Windows the first process is also put in a job that ends with its last handle, so the tree does
 not outlive this process even if that is killed. The job is an extra: where Windows refuses it, and
-for what was started before the process was in it, the search above is what ends the tree.
+for what was started before the process was in it, the search above is what ends the tree. A process
+that is started with `SUSPENDED` and let go by `ProcessTree.resume` is in the job before it does
+anything.
 """
 from __future__ import annotations
 
@@ -20,6 +22,7 @@ from pathlib import Path
 import psutil
 
 KILL_LIMIT_S = 15.0
+SUSPENDED = 0x4 if sys.platform == "win32" else 0  # a creation flag
 _CLOCK_SLACK_S = 2.0
 _GONE = (psutil.NoSuchProcess, psutil.AccessDenied, OSError)
 _KILL_ON_JOB_CLOSE = 0x2000
@@ -91,6 +94,13 @@ class ProcessTree:
         self._known: dict[int, psutil.Process] = {}
         self._job = _job_for(process.pid)
         self.note()
+
+    def resume(self) -> None:
+        """Let a process run that was started with `SUSPENDED`. Raises OSError if it cannot be."""
+        try:
+            psutil.Process(self.process.pid).resume()
+        except psutil.Error as error:
+            raise OSError(f"cannot resume {self.process.pid}: {error}") from error
 
     def note(self) -> None:
         """Remember who runs below the first process, and below those known before."""

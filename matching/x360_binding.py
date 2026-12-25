@@ -111,6 +111,7 @@ class Binder:
         self._fallbacks: dict[str, str] = {}
         self._contents: deque[tuple[Target, int, int, int]] = deque()
         self._spans: dict[str, tuple[int, int, int]] = {}  # (start, end, offset of the first use)
+        self._sizes: dict[str, int] = {}
 
     def report(self, kind: str, offset: int, message: str) -> None:
         self.problems.append(Problem(kind, offset - self._function.entry, message))
@@ -121,6 +122,15 @@ class Binder:
             return self._start + target.offset
         base = self._bound.get(target.name, self.known.address(target.name))
         return None if base is None else base + target.offset
+
+    def size_of(self, target: Target) -> int | None:
+        """How long a variable of the unit is; None for what the unit only knows by name, and for a
+        pool of constants, which has no end."""
+        if target.kind != "data" or target.name.startswith(POOL):
+            return None
+        if target.name not in self._sizes:
+            self._sizes[target.name] = len(self._code.block(target, self._function).data)
+        return self._sizes[target.name]
 
     def lead(self, kind: str, target: Target, address: int, offset: int, used: int = 0) -> None:
         """The original leads to `address` where the compiled code leads to `target`. `kind` is
@@ -263,8 +273,15 @@ class Binder:
             return
         for place in block.fields:
             (address,) = struct.unpack_from(">I", original, place.offset)
-            before = len(self.problems)
-            self.lead(WORD, place.target, address, offset)
+            before, own = len(self.problems), place.target
+            size = self.size_of(own)
+            if size is not None and not 0 <= own.offset < size:  # an address in data is one of something
+                self.lead(WORD, own, address, offset)
+                beside = self._code.beside(own, 0, self._function)
+                if beside is None:
+                    self.report(WORD, offset, f"{own.label} is outside {own.name}, and the source has nothing there")
+                own = beside or own
+            self.lead(WORD, own, address, offset)
             if len(self.problems) > before:
                 last = self.problems[-1]
                 message = f"{target.name}+{place.offset:#x}: {last.message}"

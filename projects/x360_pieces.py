@@ -11,16 +11,11 @@ from dataclasses import dataclass, field
 from functools import cached_property
 
 from modes.lint_text import Word, closing
+from projects.x360_used import CLASS, NAME, Used, angle, hidden_names, statement_end
 
-NAME = re.compile(r"[A-Za-z_$][\w$]*")
-SCOPE, POINTER, OBJECT, VALUE = 1, 1, 2, 3  # how far a type is used where it is named
-_CLASS = frozenset({"class", "struct", "union", "enum", "__interface"})
 _ACCESS = frozenset({"public", "private", "protected"})
 _BESIDE = frozenset({"__declspec", "_declspec", "__attribute__", "__pragma", "throw", "__align"})
 _LOCAL = re.compile(r"static|\w*inline\w*|template", re.I)
-_NO_TYPE = frozenset(
-    "return else case goto throw new delete sizeof do typedef using operator typename friend if while".split()
-)
 _BLOCKS = {"(": ")", "[": "]", "{": "}"}
 
 
@@ -40,128 +35,26 @@ class Piece:
 
     @cached_property
     def used(self) -> Used:
-        hidden = _hidden(self.words, self.head, self.spans[-1].stop) if self.kind == "function" else {}
+        hidden = hidden_names(self.words, self.head, self.spans[-1].stop) if self.kind == "function" else {}
         found = Used()
         for span in self.spans:
             for at in span:
                 text = self.words[at].text
                 is_member = at > span.start and self.words[at - 1].text in (".", "->")
-                if not is_member and any(at in area for area in hidden.get(text, ())):
+                if not is_member and text in hidden and not self._is_qualified(at) and any(
+                    at in area for area in hidden[text]
+                ):  # fmt: skip
                     continue
                 if at in self.head and text in self.names and self.kind == "function":
                     continue
                 found.add(self.words, at, span, is_member)
         return found
 
-
-@dataclass(eq=False)
-class Used:
-    names: set[str] = field(default_factory=set)  # not those behind `.` and `->`
-    members: set[str] = field(default_factory=set)
-    signs: set[str] = field(default_factory=set)
-    types: dict[str, int] = field(default_factory=dict)  # {name: how far it would be used as a type}
-    is_followed: bool = False  # something that a pointer leads to is used
-
-    def add(self, words: Sequence[Word], at: int, span: range, is_member: bool) -> None:
-        text = words[at].text
-        if not NAME.fullmatch(text):
-            self.signs.add(text)
-            before = words[at - 1].text if at > span.start else ""
-            is_operand = NAME.fullmatch(before) and before != "return" or before in (")", "]")
-            if text == "*" and not is_operand and (cast := _cast(words, at + 1, span.stop)):
-                self.types[cast] = max(OBJECT, self.types.get(cast, 0))
-            else:
-                self.is_followed |= text == "[" or text == "*" and not is_operand
-            return
-        (self.members if is_member else self.names).add(text)
-        after = at + 1
-        if after < span.stop and words[after].text == "<":
-            after = angle(words, after, span.stop)
-        while after < span.stop and words[after].text in ("const", "volatile", "__restrict"):
-            after += 1
-        sign = words[after].text if after < span.stop else ""
-        level = {"*": POINTER, "::": SCOPE, "&": OBJECT}.get(sign, VALUE)
-        self.types[text] = max(level, self.types.get(text, 0))
-
-
-def _cast(words: Sequence[Word], at: int, end: int) -> str:
-    """`Abode` of `(Abode*)`, "" for anything else."""
-    close = closing(words, at) if at < end and words[at].text == "(" else end
-    if close < end and words[close - 1].text == "*":
-        inside = [word.text for word in words[at + 1 : close - 1] if word.text not in ("const", "volatile", "::")]
-        if inside and all(NAME.fullmatch(text) for text in inside):
-            return inside[-1]
-    return ""
-
-
-def angle(words: Sequence[Word], at: int, end: int) -> int:
-    """What follows the `<...>` that begins at `at`; the next word if it does not close."""
-    depth, index = 0, at
-    while index < end:
-        text = words[index].text
-        if text in "([":
-            index = closing(words, index)
-        elif text in ("{", "}", ";"):
-            break
-        depth += (text == "<") - (text == ">") - 2 * (text == ">>")
-        index += 1
-        if depth <= 0:
-            return index
-    return at + 1
-
-
-def _hidden(words: Sequence[Word], head: range, end: int) -> dict[str, list[range]]:
-    """Where a name is that of a parameter or a local variable, from its declaration on."""
-    found: dict[str, list[range]] = {}
-    blocks, loops = [end], {}
-    for at in range(head.start, end):
-        text = words[at].text
-        while len(blocks) > 1 and at >= blocks[-1]:
-            blocks.pop()
-        if at >= head.stop and text == "{":
-            blocks.append(closing(words, at))
-        if text == "for" and words[at + 1].text == "(":
-            close = closing(words, at + 1)
-            loops[at + 2] = _statement_end(words, close + 1, end)
-        if not NAME.fullmatch(text) or not head.start < at < end - 1:
-            continue
-        if words[at + 1].text not in ("=", ";", ",", ")", "["):
-            continue
-        start = _type_start(words, at)
-        if start is None:
-            continue
-        before = words[start - 1].text if start else ""
-        if at in head:
-            if before in ("(", ","):
-                found.setdefault(text, []).append(range(at, end))
-        elif start in loops:
-            found.setdefault(text, []).append(range(at, loops[start]))
-        elif before in (";", "{", "}"):
-            found.setdefault(text, []).append(range(at, blocks[-1]))
-    return found
-
-
-def _type_start(words: Sequence[Word], at: int) -> int | None:
-    """Where the type in `type name` or `type* name` begins."""
-    index, count = at - 1, 0
-    while index >= 0 and words[index].text in ("*", "&", "const"):
-        index -= 1
-    while index >= 0 and NAME.fullmatch(words[index].text):
-        if words[index].text in _NO_TYPE:
-            return None
-        index, count = index - 1, count + 1
-    return index + 1 if count else None
-
-
-def _statement_end(words: Sequence[Word], at: int, end: int) -> int:
-    while at < end:
-        text = words[at].text
-        if text == "{":
-            return closing(words, at)
-        if text == ";":
-            return at
-        at = closing(words, at) + 1 if text in "([" else at + 1
-    return end
+    def _is_qualified(self, at: int) -> bool:
+        """Whether a word is a name that no parameter or local variable can hide: one with `::` on
+        either side, or that of a type in `struct Abode`."""
+        before = self.words[at - 1].text if at else ""
+        return before == "::" or before in CLASS or at + 1 < len(self.words) and self.words[at + 1].text == "::"
 
 
 def pieces_of(words: Sequence[Word]) -> list[Piece]:
@@ -204,7 +97,7 @@ class _Cutter:
                 else:
                     stop = close + 1
                     while stop < end and words[stop].text == "catch":
-                        brace = _statement_end(words, stop + 1, end)
+                        brace = statement_end(words, stop + 1, end)
                         stop = min(brace + 1, end)
                     self._declared(start, at, min(stop, end), around, is_hidden)
                     at = stop
@@ -237,14 +130,14 @@ class _Cutter:
             (at for at, text in texts if text == "(" and self._words[at - 1].text not in _BESIDE), brace
         )
         bases = next((at for at, text in texts if text == ":"), brace)
-        if _CLASS & set(plain) and (opening == brace or bases < opening):
+        if CLASS & set(plain) and (opening == brace or bases < opening):
             return "type"
         return "scope" if opening == brace else "function"
 
     def _type(self, start: int, brace: int, close: int, end: int, around: Piece | None, is_hidden: bool) -> int:
         """A type with its members, and what is declared with it. Returns what follows."""
         words = self._words
-        key = next(at for at in self._level(start, brace) if words[at].text in _CLASS)
+        key = next(at for at in self._level(start, brace) if words[at].text in CLASS)
         colon = next((at for at in self._level(key, brace) if words[at].text == ":"), brace)
         name, at = "", key + 1
         while at < colon:
@@ -254,7 +147,7 @@ class _Cutter:
             elif text == "<":
                 at = angle(words, at, colon)
             else:
-                if NAME.fullmatch(text) and text not in _BESIDE | _CLASS | {"sealed", "abstract"}:
+                if NAME.fullmatch(text) and text not in _BESIDE | CLASS | {"sealed", "abstract"}:
                     name = text
                 at += 1
         stop = next((at for at in self._level(close + 1, end) if words[at].text == ";"), end)
@@ -297,7 +190,7 @@ class _Cutter:
             if "static" not in texts:
                 return
             kind, names = "variable", self._variables(start, stop)
-        elif _CLASS & set(texts) and len([text for text in texts if NAME.fullmatch(text)]) == 2:
+        elif CLASS & set(texts) and len([text for text in texts if NAME.fullmatch(text)]) == 2:
             return
         else:
             kind, names = "variable", self._variables(start, stop) | self._inner(level)
@@ -320,7 +213,8 @@ class _Cutter:
         while index < stop and words[index].text != "(":
             index += 1
         sign = "".join(word.text for word in words[at + 1 : index])
-        is_type = NAME.match(sign) and not sign.startswith(("new", "delete"))
+        first = next((word.text for word in words[at + 1 : index] if word.text != "::"), "")
+        is_type = NAME.match(first) and first not in ("new", "delete")
         own.operator = "type" if is_type else sign
         own.names = frozenset({"operator"})
         own.owner = own.owner or self._qualifier(at, own.head.start)

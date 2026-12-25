@@ -25,7 +25,7 @@ from compilers.registry import CompilerRegistry, load_registry
 from compilers.x360_stand_ins import SOURCE as _STAND_INS, stand_in_object
 from compilers.x360_statics import with_static_variables
 from core.cleanroom import assert_clean_room_path
-from core.process_tree import ProcessTree
+from core.process_tree import SUSPENDED, ProcessTree
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats.coff_object import parse_coff_object
 from formats.coff_ppc import LTCG_MAGIC
@@ -37,8 +37,9 @@ from matching.multi_ver import CompileError, CompilerUnavailable
 FAMILY = "msvc_xenon"
 # Where the compilers and the development kits are when no configuration names a folder.
 DEFAULT_ROOTS = (Path("C:/Tools/decomp/compilers-20251118-x"), Path("C:/Projects/Phangrade"))
-FIXED_FLAGS = ("/nologo", "/c", "/Z7", "/D_XBOX")  # the kit's headers stop without _XBOX
-_HEADERS = "i"
+FIXED_FLAGS = ("/nologo", "/c", "/Z7", "/showIncludes", "/D_XBOX")  # the kit's headers stop without _XBOX
+_HEADERS, _SOURCES = "i", "s"  # apart, so that `#include` only finds a header by its own name
+_INCLUDED = re.compile(r"^Note: including file:[ \t]*(.*?)[ \t]*\r?(?:\n|\Z)", re.M)
 _UNIT, _MAP, _DLL, _PDB = "unit", "out.map", "out.dll", "out.pdb"
 _FLAG = re.compile(
     r"/(?:O[12xdstiygb][0-9a-z-]*|G[A-Za-z][0-9A-Za-z-]*|fp:(?:fast|precise|strict|except-?)"
@@ -77,6 +78,7 @@ class Compiled:
     log: str
     command: tuple[str, ...]
     compiler_id: str = ""
+    headers: frozenset[str] = frozenset()  # those of the project that the compiler has read
 
     @property
     def is_ltcg(self) -> bool:
@@ -278,13 +280,29 @@ class Stage:
         name = f"{_UNIT}.{'c' if is_c else 'cpp'}"
         made = self.folder / f"{_UNIT}.obj"
         made.unlink(missing_ok=True)
-        (self.folder / name).write_bytes(_text(source))
-        command = [*FIXED_FLAGS, *flags, f"/I{_HEADERS}", f"/Fo{made.name}", name]
-        code, log = self._run("cl.exe", command)
+        folder = self.folder / _SOURCES
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_bytes(_text(source))
+        command = [*FIXED_FLAGS, *flags, f"/I..\\{_HEADERS}", f"/Fo..\\{made.name}", name]
+        code, log = self._run("cl.exe", command, folder)
+        read, log = self._headers_read(log, folder), _INCLUDED.sub("", log)
         if code or not made.is_file():
             compiler = self.compiler.compiler_id
             raise CompileError(f"{compiler}: exit code {code}: {log[-2000:]}", log)
-        return Compiled(made.read_bytes(), log, tuple(command), self.compiler.compiler_id)
+        return Compiled(made.read_bytes(), log, tuple(command), self.compiler.compiler_id, read)
+
+    def _headers_read(self, log: str, folder: Path) -> frozenset[str]:
+        """The project's headers that the compiler names. Raises CompileError for a file that is
+        neither one of these nor the kit's: nobody has looked at it."""
+        own, found = (self.folder / _HEADERS).resolve(), set()
+        kit = [path.resolve() for path in self.compiler.includes]
+        for name in dict.fromkeys(_INCLUDED.findall(log)):
+            path = (folder / name).resolve()
+            if path.is_relative_to(own):
+                found.add(path.relative_to(own).as_posix())
+            elif not any(path.is_relative_to(place) for place in kit):
+                raise CompileError(f"{name} is no header of the project or of the development kit", log)
+        return frozenset(found)
 
     def _write(self, headers: Mapping[str, str | bytes]) -> None:
         shutil.rmtree(self.folder / _HEADERS, ignore_errors=True)
@@ -310,24 +328,26 @@ class Stage:
             "_MSPDBSRV_ENDPOINT_": self.folder.name,
         }
 
-    def _run(self, program: str, arguments: Sequence[str]) -> tuple[int, str]:
+    def _run(self, program: str, arguments: Sequence[str], folder: Path | None = None) -> tuple[int, str]:
         """The exit code and the messages. Whatever the program started ends with it."""
         path, name = self.folder / "log.txt", f"{self.compiler.compiler_id} {program}"
         with open(path, "wb") as output:  # a pipe would stay open in a server that outlives it
             try:
                 process = subprocess.Popen(
                     [str(self.compiler.folder / program), *arguments],
-                    cwd=self.folder,
+                    cwd=folder or self.folder,
                     env=self.environment(),
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.STDOUT,
                     shell=False,
+                    creationflags=SUSPENDED,  # the linker can start a server at once
                 )
             except OSError as error:
                 raise CompilerUnavailable(f"{name} cannot start: {error}") from error
             tree = ProcessTree(process, self.folder)
             try:
+                tree.resume()
                 code = process.wait(timeout=self.timeout_s)
             except BaseException as error:
                 tree.kill()

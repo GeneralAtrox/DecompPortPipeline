@@ -194,7 +194,8 @@ class _Follower:
         elif opcode in (20, 21, 23, 30):
             source = state.get(rd, NOWHERE)
             whole = opcode == 21 and word & 0xFFFE == 0x3E or opcode == 30 and word & 0xFFFE == 0x20
-            made[ra] = source if whole else self._shifted(source | based if opcode == 20 else source)
+            is_put_in = opcode == 20 or opcode == 30 and word >> 2 & 7 == 3  # beside bits that stay
+            made[ra] = source if whole else self._shifted(source | based if is_put_in else source)
         elif opcode in (7, 8):
             made[rd] = self._shifted(based) if opcode == 7 else self._mixed(based, frozenset())
         elif opcode in range(24, 30):
@@ -250,11 +251,12 @@ class _Follower:
             if opcode == 32:
                 made[rd] = state.get(SLOT + at, _SET)
             elif opcode == LOAD_WIDE and not word & 3:
-                made[rd] = state.get(WIDE + at, _SET)
+                halves = state.get(SLOT + at, _SET) | state.get(SLOT + at + 4, _SET)  # two stores can fill it
+                made[rd] = state.get(WIDE + at, halves)
             elif opcode in STORES:
                 put_aside(state, word)
             return
-        if not self._is_inside(signed(at, 16)):
+        if not self._is_inside(signed(at, 16)):  # of what is only partly in it the check of places tells
             self._refuse(based, {_LIMIT})
         self._refuse(based, _TRACKED - {_LIMIT})
         if opcode in _UPDATES or is_wide and word & 3 == 1:
@@ -345,12 +347,16 @@ class _Follower:
             for place in (*written_registers(word), *range(_FLOATS, _FLOATS + 14)):
                 state.pop(place, None)
             state[3] = _SET
+            returned = signature_of(callee or "")
+            if returned is None or returned.returns == FLOAT:  # a structure of one float is in r3
+                state[_FLOATS + 1] = _SET
 
     def _passed(self, callee: str, state: _State) -> tuple[list[int], list[int]]:
         """The registers with the arguments of a call, and those that may have some. If the name does
         not tell, they are those from r3 on that have been given a value; one can be left out for
-        each floating-point argument. What the caller was given can be passed on in its place, so
-        beyond a register that may hold such a thing nothing is sure."""
+        each floating-point argument; a vector takes no place. What the caller was given can be
+        passed on in its place, and so can what has no value at all, so beyond a register that may
+        hold such a thing nothing is sure."""
         if found := signature_of(callee):
             return sorted(found.registers), []
         passed, perhaps, floats, is_sure = [], [], _FLOATS + 1, True
@@ -360,8 +366,6 @@ class _Follower:
                 (passed if is_sure else perhaps).append(register)
             elif number - _PERHAPS:
                 floats += 1
-            elif _GIVEN in facts | number:
-                is_sure = False
             else:
-                break
+                is_sure = False
         return passed, perhaps

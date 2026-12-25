@@ -325,12 +325,14 @@ D:\DecompilePipeline\
 │   ├── x360_code.py             # What compiled Xbox 360 code is made of: functions, relocated fields, where they lead, data
 │   ├── x360_unit.py             # Compiled Xbox 360 code in one form, from an object or from a DLL of the linker
 │   ├── x360_binding.py          # Which address of the game each name stands for: one address a name, one name an address, literals by content, no two in one place; a static variable needs a name of the project
+│   ├── x360_places.py           # Which variable each address reaches: outside its own bytes there has to be another one, and only a limit that is compared may lie there
 │   ├── x360_verify.py           # Byte-exact check of one Xbox 360 function: code, linked fields, tables, literals, unwind record
 │   ├── x360_source.py           # Judges a source file: how it is written, what else it defines, and the code it gives
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 28 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 15 correct inputs it must accept
+│   ├── x360_plants.py           # The 35 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 18 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
+│   ├── x360_confirm_plants.py  # Seven more, from the third confirmation: neighbours passed beside floats, vectors and returned structures, places outside a variable, five ways past the reader of the source
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
@@ -486,8 +488,10 @@ D:\DecompilePipeline\
 │   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses and sizes; compiles and checks each file
 │   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)
 │   ├── x360_lint.py             # What the source of an Xbox 360 function must not have; the headers and vector intrinsics of the kit are allowed
-│   ├── x360_text.py            # An Xbox 360 source with the project's headers in it and its macros replaced
+│   ├── x360_text.py            # An Xbox 360 source with the project's headers in it, found as the compiler finds them, and each way that its macros can read
+│   ├── x360_macros.py           # The macros of an Xbox 360 source and its flags in the order in which they change, with one choice for each `#if`
 │   ├── x360_pieces.py          # C++ text cut into functions, types and variables, with what each one names
+│   ├── x360_used.py             # What a piece of C++ text uses: names, members, operators, and types with how far each is used
 │   ├── x360_reach.py           # Which vector intrinsics of a source or its headers one function can get
 │   ├── x360_cli.py              # `dp.py x360-probe` and `dp.py x360-verify` (`--plant`)
 │   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them

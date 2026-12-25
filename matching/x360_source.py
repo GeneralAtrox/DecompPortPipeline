@@ -13,7 +13,8 @@ from formats.xenon_pe import SymbolOverlay, XenonImage
 from matching.x360_binding import KnownNames, Problem
 from matching.x360_unit import LinkedCode, ObjectCode
 from matching.x360_verify import MISMATCH, REFUSED, Verdict, verify_function
-from projects.x360_lint import lint_x360
+from projects.x360_lint import FORCED, lint_x360
+from projects.x360_text import unread_headers
 
 EXTRA_FUNCTION = "unexpected_tu_function"
 _COMPILER_MADE = ("??__E", "??__F", "??_G", "??_E", "$")
@@ -77,7 +78,7 @@ def check_source(stage: Stage, request: SourceRequest) -> Verdict:
         raise ValueError(f"{va:#x}+{size:#x} is not a function of the program")
     known = KnownNames(image, request.known)
     words = struct.unpack(f">{size // 4}I", image.read_va(va, size))
-    bans = lint_x360(request.source, request.path, request.headers, words, request.name).bans
+    bans = lint_x360(request.source, request.path, request.headers, words, request.name, request.flags).bans
     if bans:
         problems = tuple(Problem(ban.rule, ban.line, ban.text) for ban in bans)
         return Verdict(REFUSED, request.name, va, size, problems)
@@ -85,10 +86,14 @@ def check_source(stage: Stage, request: SourceRequest) -> Verdict:
     if request.ltcg:
         linked = stage.compile_ltcg_harness(request.source, request.flags, request.headers, is_c=is_c)
         unit = linked.plain.unit()
-        code = LinkedCode(linked.dll, linked.map_text, unit)
+        code, compiled = LinkedCode(linked.dll, linked.map_text, unit), linked.plain
     else:
-        unit = stage.compile(request.source, request.flags, request.headers, is_c=is_c).unit()
+        compiled = stage.compile(request.source, request.flags, request.headers, is_c=is_c)
+        unit = compiled.unit()
         code = ObjectCode(unit)
+    if unread := unread_headers(request.source, request.path, request.headers, compiled.headers):
+        why = f"the compiler has read {', '.join(unread)}, which was not judged"
+        return Verdict(REFUSED, request.name, va, size, (Problem(FORCED, 0, why),))
     name = target_name(unit, request, known)
     verdict = verify_function(code, name, image, va, size, known)
     extra = extra_functions(unit, name, known, "unit.c" if is_c else "unit.cpp")

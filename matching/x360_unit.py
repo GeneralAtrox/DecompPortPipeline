@@ -304,7 +304,7 @@ class LinkedCode:
             left = [name for name, _, _ in self._statics if name in self._private]
             if len(left) == 1 and lost == self._sizes[left[0]] <= 4:  # there is nothing else that it can be
                 return Target("data", left[0], 0, place, is_private=True)
-        is_private = bool(lost) or not section.readonly and not self._fitting(data, is_private=False)
+        is_private = bool(lost) or not self._fitting(data, is_private=False)
         return Target("data", f"${section.name}+{address - section.va:#x}", 0, place, is_private=is_private)
 
     def _room(self, section: SectionView, va: int) -> int:

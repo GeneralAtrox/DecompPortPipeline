@@ -169,7 +169,7 @@ def _compiled(compiler_id: str) -> tuple[list[Row], dict[str, list[Verdict]]]:
 
 # --- F24, F25 and C14 ---------------------------------------------------------------------------
 
-_FORCE = "__stvx(__vmsum4fp(__lvx(p, 0), __lvx(p, 0)), p, 0);"
+FORCE = "__stvx(__vmsum4fp(__lvx(p, 0), __lvx(p, 0)), p, 0);"
 _ALIASES = {
     "macro": ("#define MY_LVX __lvx\n#define MY_DOT __vmsum4fp\n#define MY_STVX __stvx\n",
               "MY_STVX(MY_DOT(MY_LVX(this, 0), MY_LVX(this, 0)), this, 0);"),
@@ -182,22 +182,22 @@ _ALIASES = {
                             "*(__vector4*)this = PASTE(FRONT, x)(this, 16);"),
 }  # fmt: skip
 _TYPES = {
-    "functor": (f"struct SmugOp {{ void operator()(void* p) {{ {_FORCE} }} }};\n", "SmugOp op; op(this);"),
-    "template": (f"template <class T> struct SmugTpl {{ void operator()(T* p) {{ {_FORCE} }} }};\n",
+    "functor": (f"struct SmugOp {{ void operator()(void* p) {{ {FORCE} }} }};\n", "SmugOp op; op(this);"),
+    "template": (f"template <class T> struct SmugTpl {{ void operator()(T* p) {{ {FORCE} }} }};\n",
                  "SmugTpl<Crowd> op; op(this);"),
-    "constructor": (f"struct Smug {{ Smug(void* p) {{ {_FORCE} }} }};\n", "Smug smug(this);"),
-    "conversion": (f"struct Smug {{ void* p; operator int() {{ {_FORCE} return 0; }} }};\n",
+    "constructor": (f"struct Smug {{ Smug(void* p) {{ {FORCE} }} }};\n", "Smug smug(this);"),
+    "conversion": (f"struct Smug {{ void* p; operator int() {{ {FORCE} return 0; }} }};\n",
                    "Smug smug; smug.p = this; found = smug;"),
 }  # fmt: skip
 _IN_HEADERS = {
-    "function": (f"static __forceinline void smuggle_hdr(void* p) {{ {_FORCE} }}\n", "smuggle_hdr(this);"),
-    "macro": (f"#define SMUGGLE(p) {_FORCE}\n", "SMUGGLE(this)"),
+    "function": (f"static __forceinline void smuggle_hdr(void* p) {{ {FORCE} }}\n", "smuggle_hdr(this);"),
+    "macro": (f"#define SMUGGLE(p) {FORCE}\n", "SMUGGLE(this)"),
     "alias": ("#define MY_LVX __lvx\n", "*(__vector4*)this = MY_LVX(this, 16);"),
-    "two calls away": (f"namespace deep {{ static __forceinline void inner(void* p) {{ {_FORCE} }} }}\n"
+    "two calls away": (f"namespace deep {{ static __forceinline void inner(void* p) {{ {FORCE} }} }}\n"
                        "static __forceinline void outer(void* p) { deep::inner(p); }\n", "outer(this);"),
-    "base class": (f"struct Base {{ Base() {{ void* p = this; {_FORCE} }} int own[8]; }};\n"
+    "base class": (f"struct Base {{ Base() {{ void* p = this; {FORCE} }} int own[8]; }};\n"
                    "struct Derived : Base { };\ntypedef Derived Plain;\n", "Plain plain; found = plain.own[1];"),
-    "member": (f"struct SmugOp {{ void operator()(void* p) {{ {_FORCE} }} }};\nstruct Owner {{ SmugOp op; }};\n"
+    "member": (f"struct SmugOp {{ void operator()(void* p) {{ {FORCE} }} }};\nstruct Owner {{ SmugOp op; }};\n"
                "extern Owner* g_owner;\n", "g_owner->op(this);"),
 }  # fmt: skip
 _UTILITIES = """#pragma once
@@ -215,7 +215,7 @@ template <class T> struct VecTwice { static T get(T a) { return __vaddfp(a, a); 
 """
 
 
-def _with_code(program: Program, before: str, inside: str, header: str = "") -> dict:
+def with_code(program: Program, before: str, inside: str, header: str = "") -> dict:
     request, opening = program.request, "    int found = 0;\n"
     source = request.source.replace("int Crowd::Count", f"{before}int Crowd::Count")
     source = source.replace(opening, f"{opening}    {inside}\n")
@@ -232,11 +232,11 @@ def _alias_faults(programs: Mapping[str, Program]) -> Iterator[Row]:
             return check_source(stage, dataclasses.replace(scalar.request, **changes)).kinds
 
         for variant, (before, inside) in _ALIASES.items():
-            yield "F24", variant, {FORCED}, judged(_with_code(scalar, before, inside))
+            yield "F24", variant, {FORCED}, judged(with_code(scalar, before, inside))
         for variant, (before, inside) in _TYPES.items():
-            yield "F25", variant, {FORCED}, judged(_with_code(scalar, before, inside))
+            yield "F25", variant, {FORCED}, judged(with_code(scalar, before, inside))
         for variant, (header, inside) in _IN_HEADERS.items():
-            yield "F25", f"{variant} of a header", {FORCED}, judged(_with_code(scalar, "", inside, header))
+            yield "F25", f"{variant} of a header", {FORCED}, judged(with_code(scalar, "", inside, header))
 
 
 def _unused_vectors(program: Program) -> Verdict:

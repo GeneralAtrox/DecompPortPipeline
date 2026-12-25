@@ -9,9 +9,11 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
-from modes.lint_text import Word
-from projects.x360_pieces import OBJECT, POINTER, VALUE, Piece, Used, pieces_of
-from projects.x360_text import TextTooLarge, macros_of, readings, with_headers
+from modes.lint_text import Word, line_of, words_of
+from projects.x360_macros import TextTooLarge, definitions, flag_macros
+from projects.x360_pieces import Piece, pieces_of
+from projects.x360_text import readings, with_headers
+from projects.x360_used import OBJECT, POINTER, VALUE, Used
 
 _DECORATED = re.compile(r"\?\?(?:_[GE]|([01]))(?:\?\$)?(\w+)@|\?(?:\?\$)?(\w+)@")
 
@@ -32,15 +34,17 @@ def simple_name(name: str) -> str:
 
 
 def vector_uses(
-    text: str, path: str, shared: Mapping[str, str], name: str, wanted: re.Pattern[str]
+    text: str, path: str, shared: Mapping[str, str], name: str, wanted: re.Pattern[str], flags: Sequence[str] = ()
 ) -> Iterator[Use]:
     """Every use of a name that `wanted` matches: all those of the source, and of the headers those
-    that the function called `name` can get. Raises TextTooLarge."""
+    that the function called `name` can get. `flags` can define macros too. Raises TextTooLarge."""
     whole = with_headers(text, path, {own: header for own, header in shared.items() if own != path})
-    if not wanted.search(whole.code) and "##" not in whole.code.replace("# ", "#"):
+    given = {text for macros in flag_macros(flags).values() for macro in macros if macro for text in macro.body}
+    is_there = wanted.search(whole.code) or any(map(wanted.fullmatch, given))
+    if not is_there and "##" not in whole.code.replace("# ", "#"):
         return
     found: dict[tuple[str, int, str], bool] = {}
-    for words in readings(whole, wanted):
+    for words in readings(whole, wanted, flags):
         places = [at for at, word in enumerate(words) if wanted.fullmatch(word.text)]
         if not places:
             continue
@@ -60,9 +64,8 @@ def vector_uses(
 
 def _defined(code: str, wanted: re.Pattern[str]) -> Iterator[tuple[str, int]]:
     """The intrinsics in the macros of a source, for one that nothing uses."""
-    for number, line in enumerate(code.split("\n"), 1):
-        for rows in macros_of(line).values():
-            yield from ((text, number) for macro in rows if macro for text in macro.body if wanted.fullmatch(text))
+    for at, macro in definitions(code):
+        yield from ((text, line_of(code, at)) for text in macro.body if wanted.fullmatch(text))
 
 
 def _reached(words: Sequence[Word], name: str, is_own) -> list[range]:
@@ -79,6 +82,8 @@ class _Reach:
         self._members: set[str] = set()
         self._signs: set[str] = set()
         self._types: dict[str, int] = {}
+        self._declared: set[tuple[str, str, int]] = set()
+        self._assigned: dict[str, int] = {}
         self._is_followed = False
         self.reached: list[Piece] = []
         own = [piece for piece in pieces if piece.spans[0] and is_own(piece.spans[0].start) or
@@ -116,6 +121,9 @@ class _Reach:
         self._names |= used.names
         self._members |= used.members
         self._signs |= used.signs
+        self._declared |= used.declared
+        for name, count in used.assigned:
+            self._assigned[name] = max(count, self._assigned.get(name, 0))
         if piece.kind != "type":
             self._is_followed |= used.is_followed
             self._use(used, VALUE)
@@ -133,6 +141,9 @@ class _Reach:
     def _spread(self) -> bool:
         """A type is used as far as the one that it is a part of, which is at least an object."""
         has_more = False
+        for name, kind, count in self._declared:
+            if self._assigned.get(name, -1) >= count and kind in self._known and self._types.get(kind, 0) < VALUE:
+                self._types[kind], has_more = VALUE, True
         for piece in self.reached:
             if piece.kind == "type":
                 level = max(self._level(piece), POINTER)
@@ -164,7 +175,9 @@ class _Reach:
             return True
         if operator.startswith(("new", "delete")):
             return operator[:3] == "new" and "new" in self._names or "delete" in self._names
-        return (operator[0] if operator in ("()", "[]") else operator) in self._signs
+        if operator in ("()", "[]"):
+            return operator[0] in self._signs
+        return all(word.text in self._signs for word in words_of(operator))  # `->*` is two words
 
     def _has_operand(self, piece: Piece) -> bool:
         """Whether there can be something for an operator to work on."""
