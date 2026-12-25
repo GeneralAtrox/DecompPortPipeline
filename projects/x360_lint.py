@@ -13,9 +13,10 @@ from arch.ppc_vmx128 import is_vector
 from modes.lint_text import Finding, blanked, joined, line_of
 from modes.mode_a_lint import LintPolicy, LintReport, lint_source
 from projects.x360_reach import TextTooLarge, vector_uses
+from projects.x360_text import UnreadableText
 
 DUPLICATE_TYPE, RAW_BYTES = "duplicate_header_type", "raw-bytes"
-FORCED, PLACEHOLDER = "forced-intrinsic", "placeholder-name"
+FORCED, PLACEHOLDER, UNREADABLE = "forced-intrinsic", "placeholder-name", "unreadable-text"
 
 _TYPE = re.compile(r"\b(?:struct|class|union|enum)\s+(?:__declspec\s*\([^;{]*?\)\s*)?([A-Za-z_]\w*)\s*(?::[^;{]*)?\{")
 _TYPEDEF = re.compile(r"\btypedef\b[^;{}]*(?:\{[^{}]*\})?[^;{}]*?([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*;")
@@ -84,6 +85,8 @@ def _intrinsics(
             where = f"{use.name} in {use.header}" if use.header else use.name
             why = f"{where}: the original has no such instruction"
             yield Finding(FORCED, use.line, why, "ban" if use.is_reached else "review")
+    except UnreadableText as error:
+        yield Finding(UNREADABLE, error.line, str(error))
     except (TextTooLarge, RecursionError) as error:
         yield Finding(FORCED, 1, f"cannot tell which intrinsics it has: {error}")
 

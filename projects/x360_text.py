@@ -11,6 +11,7 @@ from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from core.c_phases import control_byte, lone_return
 from modes.lint_text import Word, blanked, comments, joined, line_of, views, words_of
 from projects.x360_macros import Expander, Macros, TextTooLarge, flag_macros
 
@@ -27,6 +28,14 @@ _GUARD = re.compile(
 )
 _MOST_WORDS, _MOST_TEXT, _DEEPEST = 1_000_000, 32_000_000, 32
 _STAGED = re.compile(r"^(?:.*/)?i/")  # how the folder that the compiler gets can be said
+
+
+class UnreadableText(ValueError):
+    """A file that the compiler can read in another way than this module. `line` is in the source."""
+
+    def __init__(self, why: str, line: int) -> None:
+        super().__init__(why)
+        self.line = line
 
 
 @dataclass
@@ -75,7 +84,8 @@ def _guard(name: str, code: str, all_code: str) -> str:
 
 def with_headers(text: str, path: str, headers: Mapping[str, str]) -> Whole:
     """`headers` are by the name in `#include`. One that is not among them is the kit's. Raises
-    TextTooLarge for headers without end, as one is that includes itself and is not guarded."""
+    TextTooLarge for headers without end, as one is that includes itself and is not guarded, and
+    UnreadableText for a file of these with a character that the compiler skips."""
     known = {_plain(name): name for name in headers}
     codes = {name: _read(content) for name, content in ((path, text), *headers.items())}
     all_code = "\n".join(code for _, code in codes.values())
@@ -101,6 +111,9 @@ def with_headers(text: str, path: str, headers: Mapping[str, str]) -> Whole:
 
     def read(own: str, around: tuple[str, ...], is_sure: bool) -> None:
         """`is_sure` is where no `#if` can leave the file out, so that it is not read again."""
+        if fault := _unreadable(text if own == path else headers[own]):
+            line, why = fault
+            raise UnreadableText(why, line) if own == path else UnreadableText(f"{own}:{line}: {why}", 1)
         (full, code), at = codes[own], 0
         least = guards.get(own, "") not in ("", "pragma")
         around = (*around, own)
@@ -135,6 +148,21 @@ def unread_headers(text: str, path: str, headers: Mapping[str, str], compiled: I
     except TextTooLarge as error:
         return [str(error)]
     return sorted(name for name in compiled if _plain(name) not in found)
+
+
+def _unreadable(content: str) -> tuple[int, str] | None:
+    """(line, why) of the first character that MSVC skips, so that it hides a directive or a name: a
+    zero byte anywhere, a carriage return alone around a `#`, a byte-order mark at the start. No
+    source needs any of them."""
+
+    def why(text: str) -> str | None:
+        data = text.encode("utf-8", "replace")
+        return control_byte(data) or lone_return(data) or ("a byte-order mark: save it without" if "\ufeff" in text else None)
+
+    if not why(content):
+        return None
+    lines = content.replace("\r\n", "\n").split("\n")  # a carriage return that is left is alone
+    return next((number, said) for number, line in enumerate(lines, 1) if (said := why(line)))
 
 
 def _read(content: str) -> tuple[str, str]:

@@ -138,8 +138,13 @@ def _headers(folders: list[str]) -> dict[str, str]:
         for path in sorted(root.rglob("*")):
             if path.suffix.lower() in (".h", ".hpp", ".inl", ".hxx") and path.is_file():
                 name = path.relative_to(root).as_posix()
-                found.setdefault(name, path.read_text(encoding="utf-8", errors="replace"))
+                found.setdefault(name, _text(path))
     return found
+
+
+def _text(path: Path) -> str:
+    """With every carriage return, which `read_text` would replace before the lint can see it."""
+    return path.read_bytes().decode("utf-8", "replace")
 
 
 def _verify(args: argparse.Namespace) -> int:
@@ -158,7 +163,7 @@ def _verify(args: argparse.Namespace) -> int:
     if compiler is None:
         raise ValueError(f"{args.compiler}: {reason}")
     request = SourceRequest(
-        image, va, size, source.read_text(encoding="utf-8", errors="replace"), args.flags.split(),
+        image, va, size, _text(source), args.flags.split(),
         _headers(args.include), read_overlays(args.symbols), args.name, source.name, args.ltcg,
     )  # fmt: skip
     with staged(compiler) as stage:

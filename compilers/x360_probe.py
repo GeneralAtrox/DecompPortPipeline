@@ -65,9 +65,10 @@ def read_anchor_file(path: str | Path, game: str = "") -> tuple[list[tuple[int, 
         va, size = int(str(row["va"]), 16), int(row.get("size") or 0)
         targets.append((va, size))
         if "source" in row:
-            text = (path.parent / row["source"]).read_text(encoding="utf-8")
+            # As bytes, since `read_text` would replace a carriage return that the lint refuses.
+            text = (path.parent / row["source"]).read_bytes().decode("utf-8")
             headers = {
-                name: (path.parent / own).read_text(encoding="utf-8")
+                name: (path.parent / own).read_bytes().decode("utf-8")
                 for name, own in (row.get("headers") or {}).items()
             }
             anchors.append(Anchor(row["name"], va, size, text, headers, Path(row["source"]).name))

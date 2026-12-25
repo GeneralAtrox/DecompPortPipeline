@@ -5,7 +5,7 @@ F29 and F30: the address of the next static variable that leaves the function in
 looked at, and places behind a variable where the source has none. F31 to F35: ways to bring vector
 intrinsics into scalar code that the reader of the source did not follow. F36: directives that a
 comment breaks into lines. F37 and F38: places so far outside that one instruction cannot say it, and
-addresses in constant data that are outside of every section.
+addresses in constant data that are outside of every section. F39: characters that the compiler skips.
 """
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ from formats.xenon_pe import SymbolOverlay, XenonImage, parse_xenon_pe
 from matching.multi_ver import CompilerUnavailable
 from matching.x360_binding import ADDRESS, CONTENT, WORD, KnownNames
 from matching.x360_gate_plants import FORCE, Row, with_code
-from matching.x360_programs import NEW, OLD, Program, map_names
+from matching.x360_programs import NEW, OLD, RECIPES, Program, build, map_names
 from matching.x360_source import check_source
 from matching.x360_unit import CompiledCode, LinkedCode, ObjectCode
 from matching.x360_verify import Verdict, verify_function
-from projects.x360_lint import FORCED
+from projects.x360_lint import FORCED, UNREADABLE
 
 CONFIRM_FAULTS = {
     "F29": "next static variable passed beside a float, a vector or the place of a returned structure",
@@ -35,6 +35,7 @@ CONFIRM_FAULTS = {
     "F36": "vector intrinsics on scalar code, by directives with comments of several lines or rare blanks",
     "F37": "place 32 KiB or more from a static variable, where the source has nothing",
     "F38": "constant table with an address before or behind all of the unit's variables",
+    "F39": "emitted opcode that the original has too, hidden by a zero byte, a lone carriage return or a byte-order mark",
 }
 CONFIRM_CONTROLS = {
     "C16": "loops and indices at both ends of a static array, between variables that the source does not have",
@@ -322,6 +323,15 @@ _BROKEN_HEADERS = {  # (instead of the `#include`, the header, in the function)
     "name of an include": ('#include /*\n*/ "local_vmx.h"', _SMUGGLE, "smuggle(this);"),
     "undef and include": ('#/*\n*/undef MY_LVX\n#/*\n*/include "local_vmx.h"', "#define /*\n*/ MY_LVX __lvx\n", _LOAD),
 }
+_UNSEEN = {  # (at the start of the source or of a header, in the function)
+    "zero byte before the sharp": ("\0#define PASTE(a, b) a##b\n", _EMIT),
+    "zero byte in define": ("#def\0ine PASTE(a, b) a##b\n", _EMIT),
+    "zero byte in a name": ("#define HIDDEN __em\0it\n", "HIDDEN(0x60000000);"),
+    "return before the sharp": ("\n\r#define PASTE(a, b) a##b\n", _EMIT),
+    "return behind the sharp": ("\n#\rdefine PASTE(a, b) a##b\n", _EMIT),
+    "return behind define": ("\n#define\rPASTE(a, b) a##b\n", _EMIT),
+    "byte-order mark": ("\ufeff#define PASTE(a, b) a##b\n", _EMIT),
+}
 _COMMENTED = "#define /*\n*/ TWICE(a) /*\n*/ ((a) + (a))\n#define /*\n*/ UNUSED __lvx\n#/*\n*/undef UNUSED\n"
 _POINTED = f"""#ifndef LOCAL_VMX_H
 #define LOCAL_VMX_H
@@ -363,6 +373,12 @@ def _smuggled(programs: Mapping[str, Program]) -> Iterator[Row]:
             changes = with_code(scalar, "", inside, header)
             changes["source"] = changes["source"].replace(_INCLUDE, include)
             yield "F36", variant, {FORCED}, check_source(stage, dataclasses.replace(request, **changes)).kinds
+        for variant, (text, inside) in _UNSEEN.items():
+            for where, header in (("source", ""), ("header", text)):
+                changes = with_code(scalar, "", inside, header)
+                changes["source"] = ("" if header else text) + changes["source"]
+                made = build(stage, dataclasses.replace(RECIPES["C01"], **changes, before=""))
+                yield "F39", f"{variant}, {where}", {UNREADABLE}, check_source(stage, made.request).kinds
 
 
 def confirm_controls(programs: Mapping[str, Program]) -> dict[str, tuple[Verdict, ...]]:
