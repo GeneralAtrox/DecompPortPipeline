@@ -142,6 +142,7 @@ D:\DecompilePipeline\
 │   ├── overload_bound.py         # More of both kinds, where the symbol tells what the parameters of a template stand for
 │   ├── overload_loose.py         # More of both kinds, where CodeWarrior GC 2.6 takes more or other than C++ says
 │   ├── overload_tied.py          # More of both kinds, where one parameter of a template stands at several places
+│   ├── overload_member.py        # More of both kinds, with pointers to members and to member functions
 │   ├── line_end_plants.py        # Text behind a lone carriage return, and `#line`s whose file a macro tells, to reject
 │   ├── lock_plants.py            # Changes to a whole unit beside its one function that no object shows, to reject
 │   ├── baseline_plants.py        # What is remembered of a unit from before: raced for, failed or mixed up, to reject

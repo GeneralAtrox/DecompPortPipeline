@@ -7,7 +7,9 @@ from core.declarators import _parameter_name, _to_member
 from core.head_tokens import _SPECIFIERS, _TAGS, Angles, Tokens, _close, _cut, _is_name, doubtful
 from core.open_types import _is_partial, _words, parameter
 from core.symbol_scopes import Path
-from core.symbol_types import Type, array, as_parameter, is_free_of_cv, qualified, without_member_cv
+from core.symbol_types import (
+    UNTOLD, Type, array, as_parameter, is_free_of_cv, of_codewarrior, qualified, taken, without_member_cv,
+)  # fmt: skip
 from core.tied_types import bare
 from core.written_heads import BASIC, CV, SKIPPED, basic, split
 from core.written_names import OWN, VALUE, Lookup, Names, _are_values, _is_dependent, _path, one_of, size
@@ -258,15 +260,15 @@ class Parts(Lookup):
     def type(self, tokens: Tokens, is_alone: bool = False) -> Type:
         """That which tokens write. One that `is_alone` declares nothing."""
         base, at = self._base(tokens)
-        return self.declared(base, tokens[at:], is_alone)
+        return self.declared(base, tokens[at:], is_alone, tokens[:at])
 
-    def declared(self, base: Type, tokens: Tokens, is_alone: bool = False) -> Type:
-        """What a declarator makes of the type ahead of it; None if this can't be read, or if it has a
-        name though it `is_alone`."""
+    def declared(self, base: Type, tokens: Tokens, is_alone: bool = False, named: Tokens | None = None) -> Type:
+        """What a declarator makes of the type ahead of it, that is what is `named`; None if this can't be read, or
+        if it has a name though it `is_alone`."""
         at = 0
         while base is not None and at < len(tokens):
             if (member := _to_member(tokens, at)) is not None:
-                base, at = self._member(tokens[at:member], base), member
+                base, at = self._member(tokens[at:member], base, named), member
             elif tokens[at] in ("*", "&"):
                 base = "P" if tokens[at] == "*" else "R", base
             elif tokens[at] in CV:
@@ -300,16 +302,31 @@ class Parts(Lookup):
             rest = rest[end + 1 :]
         words = tuple(told for kind, told in behind if kind == "Q")  # those of the function that is a member
         for kind, told in reversed(behind):
-            if kind != "Q":
-                base = array(told, base) if kind == "A" else qualified(words, ("F", base, told))
-        return base if inner is None else self.declared(base, inner, is_alone)
+            if kind == "A":
+                base = array(told, base)
+            elif kind == "F":
+                base = qualified(words, ("F", base, told) if self.is_msvc else of_codewarrior(base, told))
+        return base if inner is None else self.declared(base, inner, is_alone, None if behind or named is None else [])
 
-    def _member(self, tokens: Tokens, inner: Type) -> Type:
+    def _member(self, tokens: Tokens, inner: Type, named: Tokens | None) -> Type:
         """A pointer to a member of the class that tokens name. That of a `const` one is not told, as CodeWarrior
         GC 2.6 tells it from that of the class."""
         names, is_global, _ = self._names(tokens, 0)
         one = self._instance(one_of(self._named(names, is_global), names))
-        return "M", None if one[0] == "Q" else one, inner
+        return "M", None if one[0] == "Q" else one, inner if self.is_msvc else self.hidden(inner, named)
+
+    def hidden(self, inner: Type, named: Tokens | None) -> Type:
+        """What a pointer to a member leads to. CodeWarrior GC 2.6 has a member function take two more pointers ahead
+        of all others: a `const void*`, and `this`, which has the qualifiers behind the function. Those of a `const
+        Fn` stay its own. If what is `named` depends on a parameter of a template it takes none of the two, though it
+        is a function. Of `Fn (S::*a)`, where nothing is named, it has them once or twice: that is not told."""
+        if inner is None or (kind := bare(inner))[0] != "F":
+            return inner
+        if named is not None and (is_so := self._is_for_arguments(named) if named else None) is not False:
+            return inner if is_so else UNTOLD
+        own, words = ((), tuple(_words(inner))) if named is None else (tuple(_words(inner)), ())
+        ahead = ("P", ("Q", "const", "void")), ("P", qualified(words, "void"))
+        return qualified(own, of_codewarrior(kind[1], (*ahead, *taken(kind))), True)
 
     def _length(self, tokens: Tokens) -> int | Type:
         """That of an array, or the parameter of a template that it is."""
@@ -328,11 +345,11 @@ class Parts(Lookup):
         tokens = tokens[:-1] if tokens[-1:] == [","] else tokens
         for one in (_cut(one, "=") for one in split(tokens)) if tokens else ():
             base, at = self._base(one)
-            told = as_parameter(made := self.declared(base, one[at:]))
+            told = as_parameter(made := self.declared(base, one[at:], named=one[:at]))
             is_kept = is_inside and not self.is_msvc and made is not None and made == base
             if is_kept and (bare(base)[0] == "A" or not _words(base).issubset(one[:at])):
                 told = told if self._is_for_arguments(one[:at]) is False else None
-            ahead.append(told if self.is_msvc else without_member_cv(told))
+            ahead.append(told if self.is_msvc or is_inside else without_member_cv(told))
             if (name := _parameter_name(one[at:])) and name not in self.taken:
                 self.taken.add(name)
                 names.append(name)

@@ -6,9 +6,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 
-from core.symbol_types import Type, as_parameter, is_free_of_cv, qualified
-
-Arguments = tuple[Type, ...]
+from core.symbol_types import Arguments, Type, as_parameter, is_free_of_cv, qualified, taken
 
 
 def _is_open(one: Type) -> bool:
@@ -55,7 +53,7 @@ def open_types(written: Type, meant: Type) -> int | None:
     if isinstance(written, str) or isinstance(meant, str) or written[0] != meant[0]:
         return 0 if written == meant else None
     if written[0] == "M":
-        return total([*map(open_types, written[1:], meant[1:])])
+        return total([open_types(written[1], meant[1]), _open_led_to(written[2], meant[2])])
     if written[0] == "C":
         return _open_names(written[1], meant[1])
     if written[0] == "F":
@@ -69,6 +67,22 @@ def open_types(written: Type, meant: Type) -> int | None:
     if written[1] != meant[1] and written[0] in ("N", "Q"):
         return None
     return 0 if written[0] == "N" else open_types(written[-1], meant[-1])
+
+
+def _open_led_to(written: Type, meant: Type) -> int | None:
+    """The same of what two pointers to a member lead to. Whether such a pointer or array of pointers has other
+    qualifiers CodeWarrior GC 2.6 does not mind, though its symbols tell: `int* S::*` is an `int* const S::*`."""
+    if written is None or meant is None:
+        return 1
+    written, meant = _inward(written), _inward(meant)
+    one, other = (kind[2] if kind[0] == "Q" else kind for kind in (written, meant))
+    if one[0] != other[0] or one[0] not in ("A", "M", "P"):
+        return open_types(written, meant)
+    if one[0] == "A":
+        held = _open_led_to(one[2], other[2])
+        return total([open_types((*one[:2], "int"), (*other[:2], "int")), held])
+    owners = open_types(one[1], other[1]) if one[0] == "M" else 0
+    return total([int(_words(written) != _words(meant)), owners, _open_led_to(one[-1], other[-1])])
 
 
 def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None:
@@ -93,7 +107,7 @@ def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None
             bind_all(some, others, found)
     elif written[0] == "F":
         bind(written[1], given[1], found)
-        bind_all(written[2], given[2], found)
+        bind_all(taken(written), taken(given), found)
     elif written[0] == "M":
         bind_all(written[1:], given[1:], found)
     elif written[0] in ("A", "P", "Q", "R"):
@@ -154,7 +168,7 @@ def inside(one: Type) -> Iterable[Type]:
     if one[0] == "C":
         return [argument for _, arguments in one[1] for argument in arguments or ()]
     if one[0] == "F":
-        return one[1], *(one[2] or ())
+        return one[1], *(taken(one) or ())
     if one[0] == "M":
         return one[1:]
     return one[-1:] if one[0] in ("A", "P", "Q", "R") else ()

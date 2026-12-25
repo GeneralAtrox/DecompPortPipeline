@@ -86,7 +86,7 @@ class Lookup(Declarations):
     def _names(self, tokens: Tokens, at: int) -> tuple[Names, bool, int]:
         raise NotImplementedError
 
-    def declared(self, base: Type, tokens: Tokens) -> Type:
+    def declared(self, base: Type, tokens: Tokens, is_alone: bool = False, named: Tokens | None = None) -> Type:
         raise NotImplementedError
 
     @contextmanager
@@ -125,7 +125,8 @@ class Lookup(Declarations):
                         found = self._named(names, is_global, has_values=has_values) if names else set()
                         self.known[key] = one_of(found, ((name, None),))
                     else:
-                        self.known[key] = self.declared(self._base([*one.base])[0], [*one.tail])
+                        base, tail = [*one.base], [*one.tail]
+                        self.known[key] = self.declared(self._base(base)[0], tail, named=base)
             self.depth -= 1
         return self.known[key]
 
@@ -301,7 +302,7 @@ class Lookup(Declarations):
         if name not in self.specials:
             self.specials[name] = Specials([None])  # what leads to itself is not told
             sources = [*self.varied[name].items()]
-            self.specials[name] = Specials([self._given(*one) for one in sources], sources)
+            self.specials[name] = Specials([self._given(*one) for one in sources], sources, self.is_msvc)
         return self.specials[name]
 
     def _given(self, one: Varied, place: Place) -> tuple | None:

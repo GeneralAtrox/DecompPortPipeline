@@ -4,8 +4,8 @@ of several functions of one name in a source is the symbol's own.
 
 A type is a word such as `int`, or a tuple: ("P", type) a pointer, ("R", type) a reference, ("Q",
 "const", type) with its qualifiers, ("A", length, type) an array, ("F", result, parameters) a
-function, ("N", 5) a number, or ("N", None) if it isn't known which, ("M", class, type) a pointer to a member
-of a class, ("C", names) a class or an enumeration, each name with the arguments of its template or None.
+function, see `function`, ("N", 5) a number, or ("N", None) if it isn't known which, ("M", class, type) a pointer
+to a member of a class, ("C", names) a class or an enumeration, each name with the arguments of its template or None.
 None is a type that can't be read. ("?", names) is one that a text names, and of which it does not tell what it is.
 Of a parameter of a template it tells that it is one: ("?", names, path) for a type and ("N", None, names, path,
 is_whole) for a number, see `open_types.parameter`. `path` is the class that has the parameter, empty for one that
@@ -22,6 +22,8 @@ from core.symbol_scopes import (
 )  # fmt: skip
 
 Type = str | tuple | None
+Arguments = tuple[Type, ...]
+UNTOLD = "?", ((None, None),)  # any type, of which not even a name is told
 _MSVC_BASIC = dict(zip(
     "C D E F G H I J K M N O X _N _J _K _W".split(),
     "signed char,char,unsigned char,short,unsigned short,int,unsigned int,long,unsigned long,float,"
@@ -87,11 +89,50 @@ def without_member_cv(one: Type) -> Type:
 def _without_last_cv(one: Type) -> Type:
     bare = one if one is None else _unqualified(one)
     if bare is None or bare[0] not in ("?", "A", "M", "P"):
-        return one if bare is not None and bare[0] == "F" else bare
+        return bare
     if bare[0] == "?":  # what it is tells which qualifiers there are
-        return "?", ((None, None),)
+        return UNTOLD
     inner = *bare[:-1], _without_last_cv(bare[-1])
     return (*one[:2], inner) if one[0] == "Q" and bare[0] != "A" else inner
+
+
+def function(result: Type, counted: Arguments | None, written: Arguments | None) -> Type:
+    """The type of a function that takes what is `written`, of which only what is `counted` tells it from others.
+    That stands ahead, and the other behind it if it is not the same, for the parameters of templates in it."""
+    return ("F", result, counted) if counted == written else ("F", result, counted, written)
+
+
+def taken(one: Type) -> Arguments | None:
+    """What a function is written to take."""
+    return one[-1] if len(one) > 3 else one[2]
+
+
+def of_codewarrior(result: Type, some: Arguments, is_symbol: bool = False) -> Type:
+    """The type of a function in another one. For CodeWarrior GC 2.6 `void (int S::*)` and `void (const int S::*)`
+    are one, but a `T` in what these take is what is written. The symbol of both is the same: it doesn't tell that."""
+    counted = tuple(unchained(one) if one is not None and one[0] == "M" else one for one in some)
+    return function(result, counted, (*map(_with_any_cv, some),) if is_symbol else some)
+
+
+def unchained(one: Type) -> Type:
+    """A type without the qualifiers of all pointers and arrays, and of what these lead to."""
+    bare = one if one is None else _unqualified(one)
+    if bare is None or bare[0] not in ("A", "M", "P"):
+        return UNTOLD if bare is not None and bare[0] == "?" else bare
+    return *bare[:-1], unchained(bare[-1])
+
+
+def _with_any_cv(one: Type) -> Type:
+    """What a function takes, where that which a pointer to a member leads to may have more qualifiers."""
+    return _open_ended(one) if one is not None and one[0] == "M" else one
+
+
+def _open_ended(one: Type) -> Type:
+    bare = one if one is None else _unqualified(one)
+    if bare is None or bare[0] not in ("A", "M", "P"):
+        return UNTOLD
+    inner = *bare[:-1], _open_ended(bare[-1])
+    return (*one[:2], inner) if one[0] == "Q" else inner
 
 
 def as_parameter(one: Type) -> Type:
@@ -266,16 +307,9 @@ class _Short:
             return array(int(found[1]), self.type())
         if self._matches("F"):
             parameters = self.parameters()
-            return "F", self.type() if self._matches("_") else None, parameters
-        if self._matches("M"):  # to a member
-            owner, inner = ("C", self.names()), self.type()
-            if inner is None or inner[0] != "F":
-                return "M", owner, inner
-            if len(inner[2]) < 2 or inner[2][1][0] != "P":
-                raise _Unreadable(self.text)
-            (_, this), taken = inner[2][1], inner[2][2:]  # what is behind `this` is what it is written to take
-            words = tuple(this[1].split()) if this[0] == "Q" else ()
-            return "M", owner, qualified(words, ("F", inner[1], taken))
+            return of_codewarrior(self.type() if self._matches("_") else None, parameters, True)
+        if self._matches("M"):  # to a member, and of a function with what `Parts.hidden` tells
+            return "M", ("C", self.names()), self.type()
         return "C", self.names()
 
     def parameters(self) -> tuple[Type, ...]:

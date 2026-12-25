@@ -12,7 +12,7 @@ from core.open_types import (
     Arguments, _inward, _is_open, _words, bind_all, inside, is_dependent, length, open_arguments, open_types,
     parameter,
 )  # fmt: skip
-from core.symbol_types import Type, as_parameter, is_free_of_cv, qualified
+from core.symbol_types import Type, as_parameter, function, is_free_of_cv, qualified, taken
 from core.tied_types import are_torn, bare
 
 Told = dict[tuple, object]
@@ -35,7 +35,8 @@ def _matched(one: Type, given: Type) -> Type:
         elif one[0] in ("M", "P", "R"):
             one = one[0], *_matched_all(one[1:], other[1:])
         elif one[0] == "F" and one[2] is not None and other[2] is not None:
-            one = "F", _matched(one[1], other[1]), _matched_all(one[2], other[2])
+            lists = _matched_all(one[2], other[2]), _matched_all(taken(one), taken(other))
+            one = function(_matched(one[1], other[1]), *lists)
         elif one[0] == "C" and is_dependent(one):
             pairs = [*zip(one[1][::-1], other[1][::-1])][::-1]
             names = ((name, some and _matched_all(some, others or ())) for (name, some), (_, others) in pairs)
@@ -82,11 +83,12 @@ def is_for(some: Arguments | None, given: Arguments | None, is_own: Callable[[st
     return is_bound and open_arguments(some, given) == len(parts)
 
 
-def _tell(one: Type, at: tuple, found: Told, is_loose: bool = False) -> None:
+def _tell(one: Type, at: tuple, found: Told, is_loose: bool | None = None) -> None:
     """What two types surely are others by if they have it at the same place and it differs. Every part of a type
     has its own place: of `X<char[4]>` that it is an `X`, that this has an array, of 4, and of `char`. A number
     and a type are not told apart by it, as either may be misread, so a number is at no place of a type. One that
-    `is_loose` is in an argument that depends on a parameter: then what does not count is not told. Behind a `#` is
+    `is_loose` is in an argument that depends on a parameter: then what does not count is not told. Of what is asked
+    for that is None, and of all for MSVC 6.5: then all is told, whatever counts for the other type. Behind a `#` is
     whether it is a number, behind a `T` which parameter it is, with its qualifiers, and else the type behind a `=`."""
     if one is None:
         return
@@ -109,6 +111,8 @@ def _tell(one: Type, at: tuple, found: Told, is_loose: bool = False) -> None:
     found[at] = kind if isinstance(kind, str) else kind[0]
     if kind[0] in ("M", "P", "R"):
         _tell_all(kind[:0:-1], at, found, is_loose)
+        if kind[0] == "M" and is_loose is False:
+            _untell_chain(kind, at, found, False)
     elif kind[0] == "A":
         if length(kind) is None or not is_loose:
             _tell(("N", kind[1]) if length(kind) is not None else kind[1], (*at, "A"), found)
@@ -117,12 +121,28 @@ def _tell(one: Type, at: tuple, found: Told, is_loose: bool = False) -> None:
         _tell(kind[1], (*at, 0), found, is_loose)
         if kind[2] is not None:
             found[*at, "F"] = len(kind[2])
-            _tell_all(map(as_parameter, kind[2]), (*at, 1), found, is_loose)
+            _tell_all(some := (*map(as_parameter, taken(kind)),), (*at, 1), found, is_loose)
+            for index, one in enumerate(some) if is_loose is False else ():
+                if one is not None and one[0] == "M":
+                    _untell_chain(one, (*at, 1, index), found, True)
     elif kind[0] == "C":
         found[*at, "C"] = kind[1][-1][0]
         is_loose = is_loose and is_dependent(kind)
         for depth, (_, arguments) in enumerate(kind[1][::-1]):
             _tell_all(arguments or (), (*at, depth), found, is_loose)
+
+
+def _untell_chain(one: Type, at: tuple, found: Told, is_taken: bool) -> None:
+    """The qualifiers of the pointers that one to a member leads to do not count, see `open_types`, nor, if that
+    `is_taken` by a function, those of what they lead to, see `of_codewarrior`."""
+    while one is not None and bare(one)[0] in ("A", "M", "P"):
+        held = one = _inward(bare(one)[-1]) if bare(one)[-1] is not None else None
+        at = *at, 0
+        while held is not None and held[0] == "A":
+            held = held[2]
+        if is_taken or held is not None and bare(held)[0] in ("M", "P"):
+            for word in _QUALIFIED:
+                found.pop((*at, word), None)
 
 
 def _tell_words(one: Type, at: tuple, found: Told) -> None:
@@ -134,7 +154,7 @@ def _tell_words(one: Type, at: tuple, found: Told) -> None:
         found.update(((*at, word), word in _words(one)) for word in ("const", "volatile"))
 
 
-def _tell_all(arguments: Iterable[Type], at: tuple, found: Told, is_loose: bool = False) -> Told:
+def _tell_all(arguments: Iterable[Type], at: tuple, found: Told, is_loose: bool | None = None) -> Told:
     for index, one in enumerate(arguments):
         _tell(one, (*at, index), found, is_loose)
     return found
@@ -158,7 +178,7 @@ class Specials:
     What one parameter stands for at several places is compared in the same way, for one in the specializations and
     for one in what is asked for. Else each of them would have to be looked at for each that asks."""
 
-    def __init__(self, lists: list[Arguments | None], sources: Sequence = ()) -> None:
+    def __init__(self, lists: list[Arguments | None], sources: Sequence = (), is_msvc: bool = False) -> None:
         self.lists, self.sources = lists, sources
         self.told: defaultdict[tuple, int] = defaultdict(int)
         self.alike: defaultdict[tuple, defaultdict[object, int]] = defaultdict(lambda: defaultdict(int))
@@ -171,7 +191,7 @@ class Specials:
         for number, some in enumerate(lists):
             found: Told = {}
             for index, one in enumerate(some or ()):
-                _tell(one, (index,), found, is_dependent(one))
+                _tell(one, (index,), found, None if is_msvc else is_dependent(one))
             for which, places in enumerate(_tied(found).values()):
                 for at, words in places:
                     self.tied[at][which, words] |= 1 << number

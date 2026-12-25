@@ -26,6 +26,7 @@ from core.overload_cases import UNITS as OVERLOADED
 from core.overload_heads import HEADED
 from core.overload_hidden import HIDDEN
 from core.overload_loose import LOOSE
+from core.overload_member import MEMBER
 from core.overload_special import SPECIAL
 from core.overload_templates import TEMPLATED
 from core.overload_tied import TIED
@@ -116,7 +117,9 @@ def test_no_helper_passes_that_leaves_nothing_in_the_object(work):
             assert {f"{compiler}: a unit with {what}{told}" for what in LOCK_CONTROLS} <= controls.keys()
             wanted = {
                 f"an overload changed: {compiler}: {what}{told}"
-                for what, unit in (OVERLOADED | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE | TIED).items()
+                for what, unit in (
+                    OVERLOADED | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE | TIED | MEMBER
+                ).items()
                 if unit.symbols[index]
             }  # fmt: skip
             assert wanted <= faults.keys()
