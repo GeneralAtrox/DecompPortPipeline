@@ -1,6 +1,8 @@
 """Unit and planted-fault tests for the BW1 Mac `null`-vs-`inlined` enforcement gate."""
 from __future__ import annotations
 
+import struct
+
 import pytest
 
 from modes.mode_a_lint import UnitManifest, lint_change, lint_source
@@ -13,6 +15,8 @@ from projects.bw1_mac_null import (
     lint_bw1_mac_null,
 )
 from projects.bw1_mac_null_plants import run_bw1_mac_null_plants
+from projects.bw1_mac_pe import Image, WindowsImages, Xrefs
+from tests.bw1_mac_fixtures import PROGRAM, windows_program
 
 
 @pytest.mark.plant
@@ -136,3 +140,30 @@ def test_real_bw1_version_130_guards_pass():
     findings = lint_bw1_mac_null(path.read_text(encoding="utf-8", errors="replace"), "src/Black/ControlHand.h")
     # Line 91 is inside #ifdef VERSION_BW1W130 and must NOT be flagged.
     assert all(f.line != 91 for f in findings)
+
+
+def read_program(work, data):
+    """The Windows image of a checkout whose program holds these bytes."""
+    (work / PROGRAM).parent.mkdir(parents=True, exist_ok=True)
+    (work / PROGRAM).write_bytes(data)
+    return WindowsImages(work).image("BW1W120", None)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("size", [0x400, 0x700, 0x1400, -1])
+def test_plant_a_truncated_program_is_no_evidence(work, size):
+    """Cut before .text, inside it ahead of the only call, before .rdata, and by its last byte."""
+    whole = windows_program({0x738410: 0x738300})
+    assert Xrefs(read_program(work, whole), 0x738300).used
+    with pytest.raises(ValueError, match="truncated PE section"):
+        Image(whole[:size])
+    assert not Xrefs(read_program(work, whole[:size]), 0x738300).present
+
+
+@pytest.mark.parametrize("raw", [0, 0xFFFFFFFF])  # where an empty section begins says nothing
+def test_an_empty_code_section_is_read(work, raw):
+    data = bytearray(windows_program({0x738410: 0x738300}))
+    struct.pack_into("<8s4I12xI", data, data.index(b".rdata"), b".empty", 0, 0x500000 - 0x400000, 0, raw, 0x60000020)
+    image = read_program(work, bytes(data))
+    assert image is not None and image.code == [(0x738000, 0x739000)] and not image.in_code(0x500000)
+    assert image.calls == {0x738300: [0x738410]}

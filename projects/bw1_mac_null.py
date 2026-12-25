@@ -265,7 +265,8 @@ def _null(source: Source, line: int, win: dict[str, str], build: str, d: Decl | 
     rule = "inline_marked_null" if inline else "unjustified_null"
     in_dll = any(_HEX.fullmatch(value) and int(value, 16) >= DLL_BASE for value in win.values())  # Mac has no copy of most of them
     if d and d.kind == "function" and not in_dll and (caller := corpus.live_caller(d, build)):
-        yield Finding(rule, line, f"{build} null on {d}, but {caller} has a Mac address and calls it: use `inlined` or a Mac address")
+        yield Finding(rule, line, f"{build} null on {d}, but {caller} has a Mac address and calls it: use `inlined` or a Mac address",
+                      "ban" if inline else "review")  # as R6a and R7c of `bw1_mac_usage.py`
     elif inline:
         yield Finding(rule, line, f"{build} null on {d or 'an inline declaration'}: `inlined` if anything on Mac calls it", "review")
     else:
@@ -278,9 +279,9 @@ def _inlined(source: Source, line: int, build: str, d: Decl, corpus: Corpus, alo
     headers = [o for s, o in corpus.named(d) if is_header(s.path) and not o.scope]
     if not is_header(source.path) and not d.scope and not headers:
         if use_word(d) and not any(True for _ in source.uses(d)):
-            sure = not alone or bool(re.search(r"\bstatic\b", d.head))  # else a header that is not here may declare it
+            sure = bool(re.search(r"\bstatic\b", d.head))  # else a file that is not here may declare and call it
             yield Finding("inlined_without_use", line, f"{build} inlined on {d}, which its own file never uses"
-                          + ("" if sure else " and no header may declare"), "ban" if sure else "review")
+                          + ("" if sure else ": `null`, unless a file outside the change does"), "ban" if sure else "review")
     elif not alone and not corpus.is_used(d):
         yield Finding("inlined_without_use", line, f"{build} inlined on {d} has no call or reference site in the wave", "review")
 
@@ -309,7 +310,7 @@ def _read(path: str, text: str) -> tuple[Source, str]:
 
 
 def lint_bw1_mac_null(text: str, path: str = "work.cpp") -> tuple[Finding, ...]:
-    """What one file shows by itself. A header may be missing, so only a `static` can be refused as unused."""
+    """What one file shows by itself. Another file may use the rest, so only a `static` can be refused as unused."""
     source, whole = _read(path, text)
     return _judge(source, whole, Corpus([source]), alone=True)
 

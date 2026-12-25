@@ -29,6 +29,12 @@ def _bans(files: dict[str, str]) -> frozenset[str]:
     return frozenset(f.rule for fs in found.values() for f in fs if f.severity == "ban")
 
 
+def _only_review(files: dict[str, str], rule: str, why: str) -> bool:
+    """Whether the wave shows this one finding, for this reason, and Mode A refuses nothing for the rule."""
+    found = [f for fs in check_wave_mac_annotations(files).values() for f in fs]
+    return [(f.rule, f.severity) for f in found] == [(rule, "review")] and why in found[0].text and rule not in _lint_wave_bans(files)
+
+
 def _lint_wave_bans(files: dict[str, str], before: dict[str, str] | None = None) -> frozenset[str]:
     policy = Bw1Adapter().lint_policy()
     reports = lint_change(files, _MANIFEST, policy, before)
@@ -71,7 +77,6 @@ def _certain_faults() -> dict[str, bool]:
         "purecall on a body is a ban": "inline_marked_null" not in _bans(
             {_HDR: "class A {\n    // BW1W120 purecall BW1M119 null\n    virtual void F() {}\n};\n"}),
         "null inline function that a Mac function calls is a ban": "inline_marked_null" not in _bans(_called("BW1W120 inlined BW1M119 null", " {}")),
-        "null function that a Mac function calls is a ban": "unjustified_null" not in _bans(_called("BW1W120 00402000 BW1M119 null", ";")),
         "unused static marked inlined is a ban": "inlined_without_use" not in _bans({_CPP: static}),
         "unused static marked inlined is a ban without its wave": not any(
             f.rule == "inlined_without_use" and f.severity == "ban" for f in lint_bw1_mac_null(static, _CPP)),
@@ -87,6 +92,10 @@ def _uncertain_controls() -> dict[str, bool]:
         "#2397 null is a review": _wave_rules(_TOTEM) == {"unjustified_null"},
         "#2397 inlined is a review, not a ban": _wave_rules(_totem("null", "inlined")) == {"inlined_without_use"}
         and not _bans(_totem("null", "inlined")),
+        "null function that a Mac function calls is a review": _only_review(
+            _called("BW1W120 00402000 BW1M119 null", ";"), "unjustified_null", "has a Mac address and calls it"),
+        "unused inlined function that is not static is a review": _only_review(
+            {_CPP: "// BW1W120 00401000 BW1M119 inlined\nvoid Helper() {}\n"}, "inlined_without_use", "unless a file outside the change does"),
         "null function whose only caller is null too": not _bans(_called("BW1W120 00402000 BW1M119 null", ";", "null")),
         "null function called under VERSION_BW1W130": not _bans(_called("BW1W120 00402000 BW1M119 null", ";", guard="VERSION_BW1W130")),
         "null function with another overload": not _bans(overload),

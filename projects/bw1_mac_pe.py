@@ -31,8 +31,10 @@ class Image:
         for at in range(table, table + 40 * count, 40):
             name, _, rva, raw_size, raw = struct.unpack_from("<8s4I", data, at)
             flags = struct.unpack_from("<I", data, at + 36)[0]
+            if raw_size and raw + raw_size > len(data):  # what is cut off could hold a caller
+                raise ValueError("truncated PE section")
             self.sections.append((self.base + rva, data[raw:raw + raw_size], bool(flags & _CODE) or name.startswith(b".text"), name.rstrip(b"\0")))
-        self.code = [(start, start + len(text)) for start, text, is_code, _ in self.sections if is_code]
+        self.code = [(start, start + len(text)) for start, text, is_code, _ in self.sections if is_code and text]
         self.exports = self._exports()
         entry = struct.unpack_from("<I", data, optional + 16)[0]
         if entry:
