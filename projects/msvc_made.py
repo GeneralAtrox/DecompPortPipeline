@@ -11,8 +11,9 @@ from collections.abc import Callable, Collection, Hashable, Iterable, Iterator, 
 import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG
 
+from projects.msvc_given import Leads, Open, all_lead, open_to
 from projects.msvc_loops import Loops
-from projects.msvc_names import is_of_floats, may_be_address, returned_by
+from projects.msvc_names import may_be_address, returned_by
 from projects.msvc_parts import whole_of
 from projects.msvc_state import REGISTERS, WHOLE, State, is_stack, writes
 from projects.msvc_uses import data_of, given_to, is_cleared
@@ -28,9 +29,9 @@ FLAGS = ("flags", "flags ahead")  # what is no address that was made of another 
 
 
 class Made:
-    """`sizes` are those of the unit's own variables."""
+    """`sizes` are those of the unit's own variables, and `leads` tells whether one has a pointer in it."""
 
-    def __init__(self, flow: Loops, sizes: Mapping[str, int]) -> None:
+    def __init__(self, flow: Loops, sizes: Mapping[str, int], leads: Leads = all_lead) -> None:
         self._flow, self._sizes = flow, sizes
         self._next: dict[Node, set[Node]] = defaultdict(set)  # {any: what was made of it}
         self._values: dict[Node, set[Value]] = defaultdict(set)  # {an instruction: the values that went into it}
@@ -49,8 +50,10 @@ class Made:
         self._gets: dict[int, list[tuple[int, Node]]] = defaultdict(list)
         self._puts: dict[int, list[tuple[int, Node]]] = defaultdict(list)
         self._floats: dict[int, str] = {}  # {what reads a variable that is a float by its name: that variable}
-        # (an instruction that puts no float into memory, or calls, the variable it writes or none if that is not known)
+        # (an instruction that puts no float into memory, the variable it writes or none if that is not known)
         self._others: list[tuple[Node, str]] = []
+        self._float_makers: list[Node] = []  # whatever leaves a float in a register, but calls
+        self._opened: list[tuple[Node, Open]] = []  # (a call, what it was given to write by)
         self._taken = self._addresses()
         for head in sorted(flow.entry):
             flags: Node = ("flags ahead", head)
@@ -63,7 +66,7 @@ class Made:
         self._heads = [*self._behind]
         self._link_slots()
         self._link_calls()
-        self._link_floats()
+        self._link_floats(leads)
         self._back = self._given_back()
         for node, values in self._values.items():
             for symbol in {symbol for value in values for symbol, _ in value.terms}:
@@ -102,15 +105,16 @@ class Made:
         self._values[here].update(values)
         if name.startswith(_READS_FLAGS):
             self._next[flags].add(here)
-        if is_float or is_call:
+        if is_call:
+            self._next[here].add(("float of", one.address))
+        elif is_float:
             self._next[FLOATS].add(here)
-            self._next[here].add(("float of", one.address) if is_call else FLOATS)
-        if is_float:
+            self._next[here].add(FLOATS)
             self._next[_FLOAT_BACK].add(here)
+            self._float_makers.append(here)
         if is_call:
             self._calls.add(here)
-            if any(self._is_of_floats(symbol) for value in values for symbol, _ in value.terms):
-                self._others.append((here, ""))
+            self._opened.append((here, open_to(self._flow, one, state)))
             self._writers |= {here} if state.is_taken else set()
         if is_call or name == "push":
             self._shown.update(values)
@@ -260,9 +264,19 @@ class Made:
         """What a function was given it may put where others find it: whatever is read there behind it."""
         for call in self._calls:
             self._next[call] |= {read for at, read in self._shared.items() if self._is_behind(call[1], at)}
+            for maker in self._float_makers:
+                if self._is_behind(maker[1], call[1]):
+                    self._next[maker].add(call)
 
-    def _link_floats(self) -> None:
-        """What is no float and is put into a variable that is one, or may be, is what is read there behind it."""
+    def _link_floats(self, leads: Leads) -> None:
+        """What is no float and is put into a variable that is one, or may be, is what is read there behind it. A function
+        that has a pointer to follow may put there what it was given, or what others were given or have left ahead of it."""
+        writers = [*self._calls, *dict.fromkeys(node for node, _ in self._others)]
+        for call, given in self._opened if self._floats else ():
+            reads = [("read", at) for at in self._floats if self._is_behind(call[1], at)]
+            for node in writers if reads and given.leads_on(leads) else ():
+                if node == call or self._is_behind(node[1], call[1]):
+                    self._next[node].update(reads)
         for at, name in self._floats.items():
             for node, own in self._others:
                 if own in (name, "") and self._is_behind(node[1], at):
@@ -276,11 +290,6 @@ class Made:
                 site = self._flow.named(one) if one.mnemonic == "lea" else self._flow.number_site(one)
                 found |= {site.target_name} if site is not None and one.mnemonic != "cmp" else set()
         return found
-
-    @staticmethod
-    def _is_of_floats(symbol: Symbol) -> bool:
-        """Whether an unknown was read from a variable that is a pointer to floats: whoever is given it may write one."""
-        return symbol[0] == "made" and isinstance(symbol[2], Value) and is_of_floats(symbol[2].base)
 
     def _ways_behind(self) -> dict[int, set[int]]:
         """{block: all that a way leads to from it}"""

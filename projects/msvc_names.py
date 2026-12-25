@@ -14,19 +14,19 @@ from typing import NamedTuple
 
 CDECL, PASCAL, THISCALL, STDCALL, FASTCALL = "cdecl", "pascal", "thiscall", "stdcall", "fastcall"
 _CONVENTIONS = dict(zip("ABCDEFGHIJ", (each for each in (CDECL, PASCAL, THISCALL, STDCALL, FASTCALL) for _ in "12")))
-_QUALIFIERS = r"[EFGHI]*[A-D]"  # of what a member function or a pointer is given
-_NUMBER = r"\??(?:\d|[A-P]+@)"
+QUALIFIERS = r"[EFGHI]*[A-D]"  # of what a member function or a pointer is given
+NUMBER = r"\??(?:\d|[A-P]+@)"
 # What the compiler calls for numbers of 64 bits. The names do not tell that the first ones take 16 bytes off
 # the stack. The others are given theirs in registers.
 _LONG_MATHS = re.compile(r"__a(?:ll|ull)(?:mul|div|rem|dvrm)")
 _LONG_SHIFTS = re.compile(r"__a(?:ll|ull)sh[lr]")
 _DIVIDES = re.compile(r"__adj_f\w+")  # around a fault of a processor, in ways of their own
 # A variable that is a `float` or a `double`, or a row of these or a pointer to some.
-_FLOATS = re.compile(rf".*@[0-4]([PQ][AB](?:Y{_NUMBER}+)?)?[MNO][A-D]", re.DOTALL)
+_FLOATS = re.compile(rf".*@[0-4]([PQ][AB](?:Y{NUMBER}+)?)?[MNO][A-D]", re.DOTALL)
 _IN_REGISTERS = 2  # so many arguments of a `__fastcall` function are, `this` among them
 
 
-class _UnreadableError(Exception):
+class UnreadableError(Exception):
     """A name of a kind that is not known here."""
 
 
@@ -59,7 +59,7 @@ _PLAIN = {**dict.fromkeys("CDEFGHIJK", _WORD), "M": _FLOAT, "N": _DOUBLE, "O": _
 _PLAIN |= {**dict.fromkeys(("_N", "_W", "_S", "_U", "_Q", "$$T"), _WORD), "_J": _Type(8), "_K": _Type(8)}
 _WIDTHS = {**dict.fromkeys("XMNO", 0), "_J": 8, "_K": 8}
 _WIDTHS |= {**dict.fromkeys(("C", "D", "E", "_N"), 1), **dict.fromkeys(("F", "G", "_W"), 2)}
-_BYTES = {**_WIDTHS, "M": 4, "N": 8, "O": 8}  # of a variable in memory, but for those that have 4
+BYTES = {**_WIDTHS, "M": 4, "N": 8, "O": 8}  # of a variable in memory, but for those that have 4
 _PLAIN |= {name: _PLAIN[name]._replace(width=width) for name, width in _WIDTHS.items()}
 
 
@@ -95,12 +95,12 @@ class _Function:
             yield found, most - left
 
 
-class _Reader:
+class NameReader:
     def __init__(self, text: str) -> None:
         self._text, self._at = text, 0
         self._seen: list[_Type] = []  # the arguments that a digit may stand for
 
-    def _has(self, pattern: str) -> str | None:
+    def has(self, pattern: str) -> str | None:
         """What stands next, if it is of this kind. It is then read."""
         found = re.compile(pattern, re.DOTALL).match(self._text, self._at)
         if found is None:
@@ -108,65 +108,65 @@ class _Reader:
         self._at = found.end()
         return found[0]
 
-    def _take(self, pattern: str) -> str:
-        found = self._has(pattern)
+    def take(self, pattern: str) -> str:
+        found = self.has(pattern)
         if found is None:
-            raise _UnreadableError(f"{self._text}: {pattern} at {self._at}")
+            raise UnreadableError(f"{self._text}: {pattern} at {self._at}")
         return found
 
     # --- names -----------------------------------------------------------------------------------
 
     def numbers(self) -> None:
         """Reads the name of an array of numbers. That of a pointer to some is the same."""
-        self._take(r"\?")
-        self._qualified()
-        self._take(rf"[0-4][PQ]{_QUALIFIERS}")
-        for _ in range(self._count()) if self._has("Y") else ():
-            self._take(_NUMBER)
-        self._take(rf"(?:[C-KMN]|_[JKNW]){_QUALIFIERS}\Z")
+        self.take(r"\?")
+        self.qualified()
+        self.take(rf"[0-4][PQ]{QUALIFIERS}")
+        for _ in range(self.count()) if self.has("Y") else ():
+            self.take(NUMBER)
+        self.take(rf"(?:[C-KMN]|_[JKNW]){QUALIFIERS}\Z")
 
     def function(self) -> _Function:
         """What the name of a function says, if nothing in it is left unread."""
-        self._take(r"\?")
-        self._qualified()
+        self.take(r"\?")
+        self.qualified()
         kind, is_member = self._kind()
         result, given = self._signature()
-        self._take(r"\Z")
+        self.take(r"\Z")
         return _Function(kind, is_member, result, given)
 
-    def _qualified(self) -> None:
+    def qualified(self) -> None:
         self._name()
-        while not self._has("@"):
-            if self._has(rf"\?{_NUMBER}(?=\?)"):  # what is within a function
-                self._take(r"\?")
+        while not self.has("@"):
+            if self.has(rf"\?{NUMBER}(?=\?)"):  # what is within a function
+                self.take(r"\?")
                 self._symbol()
-            elif not self._has(r"\?(?!\$)[^@]*@"):  # an unnamed namespace, whose path may have spaces
+            elif not self.has(r"\?(?!\$)[^@]*@"):  # an unnamed namespace, whose path may have spaces
                 self._name()
 
     def _name(self) -> None:
-        if self._has(r"\?\$"):
+        if self.has(r"\?\$"):
             self._name()
             outer, self._seen = self._seen, []
-            while not self._has("@"):
+            while not self.has("@"):
                 self._argument()
             self._seen = outer
-        elif self._has(r"\?__[EF](?=\?)"):  # what sets up a variable that a class has, or clears it away
+        elif self.has(r"\?__[EF](?=\?)"):  # what sets up a variable that a class has, or clears it away
             self._symbol()
-            self._take("@")
-        elif self._has(r"\?__[EFK]"):  # the same for any other, or an operator behind a literal
-            self._take(r"[^@?]+@")
-        elif self._has(r"\?__[A-DG-JLM]"):
+            self.take("@")
+        elif self.has(r"\?__[EFK]"):  # the same for any other, or an operator behind a literal
+            self.take(r"[^@?]+@")
+        elif self.has(r"\?__[A-DG-JLM]"):
             return
-        elif not self._has(r"\d|\?(?:_[A-BD-QS-Z\d]|[A-Z\d])"):  # one from before, or an operator
-            self._take(r"[^@?]+@")
+        elif not self.has(r"\d|\?(?:_[A-BD-QS-Z\d]|[A-Z\d])"):  # one from before, or an operator
+            self.take(r"[^@?]+@")
 
     def _symbol(self) -> None:
         """A whole name, of a function or a variable."""
-        self._take(r"\?")
-        self._qualified()
-        if self._has("[0-4]"):
+        self.take(r"\?")
+        self.qualified()
+        if self.has("[0-4]"):
             self._type()
-            self._take(_QUALIFIERS)
+            self.take(QUALIFIERS)
         else:
             self._kind()
             self._signature()
@@ -175,108 +175,94 @@ class _Reader:
     def _kind(self) -> tuple[str, bool]:
         """(the letter of how a function takes its arguments, whether it has a `this`)"""
         is_member = True
-        self._has(r"\$\$J\d")
-        if self._has(r"\$[0-5]"):  # by a table, for a base class that is `virtual`
-            self._take(_NUMBER * 2 + _QUALIFIERS)
-        elif self._has("[YZ]"):
+        self.has(r"\$\$J\d")
+        if self.has(r"\$[0-5]"):  # by a table, for a base class that is `virtual`
+            self.take(NUMBER * 2 + QUALIFIERS)
+        elif self.has("[YZ]"):
             is_member = False
         else:
-            place = (ord(self._take("[A-X]")) - ord("A")) % 8
+            place = (ord(self.take("[A-X]")) - ord("A")) % 8
             if place in (6, 7):  # by a table, for another base class
-                self._take(_NUMBER)
+                self.take(NUMBER)
             if is_member := place not in (2, 3):  # `static` members have no `this`
-                self._take(_QUALIFIERS)
-        return self._take("[A-Z]"), is_member
-
-    def row(self) -> tuple[list[int], int | str]:
-        """(how many elements each row in an array has, the bytes of one of these or its class) of a variable. A pointer to
-        some has the same name."""
-        self._take(r"\?")
-        self._qualified()
-        self._take(rf"[0-4][PQ]{_QUALIFIERS}")
-        rows = [self._count() for _ in range(self._count())] if self._has("Y") else []
-        if self._has("[TUV]"):
-            start = self._at
-            self._qualified()
-            return rows, "::".join(reversed(self._text[start : self._at].strip("@").split("@")))
-        kind = self._take(r"[C-KMNO]|_[JKNW]|[PQ]|W[0-7]")
-        return rows, _BYTES.get(kind, 4)
+                self.take(QUALIFIERS)
+        return self.take("[A-Z]"), is_member
 
     # --- types -----------------------------------------------------------------------------------
 
     def _signature(self) -> tuple[_Type, tuple[_Type, ...] | None]:
         """(what a function gives back, its arguments or None if it takes any number of them)"""
-        result = _ADDRESS if self._has("@") else self._type()  # a constructor gives back its object's address
+        result = _ADDRESS if self.has("@") else self._type()  # a constructor gives back its object's address
         given: list[_Type] | None = []
-        if not self._has("X"):
-            while (end := self._has("[@Z]")) is None:
+        if not self.has("X"):
+            while (end := self.has("[@Z]")) is None:
                 start = self._at
                 given.append(self._type())
                 if self._at - start > 1 and len(self._seen) < 10:
                     self._seen.append(given[-1])
             given = given if end == "@" else None
-        self._take("Z|_E")
+        self.take("Z|_E")
         return result, None if given is None else tuple(given)
 
     def _argument(self) -> None:
         """One of a template's."""
-        if self._has(r"\$1"):
+        if self.has(r"\$1"):
             self._symbol()
-        elif not self._has(rf"\$0{_NUMBER}|\$\$\$?[VZ]"):
+        elif not self.has(rf"\$0{NUMBER}|\$\$\$?[VZ]"):
             self._type()
 
     def _type(self) -> _Type:
-        if digit := self._has(r"\d"):
+        if digit := self.has(r"\d"):
             return self._seen[int(digit)] if int(digit) < len(self._seen) else _UNKNOWN
-        if name := self._has(r"[C-KM-OX]|_[A-Z]|\$\$T"):
+        if name := self.has(r"[C-KM-OX]|_[A-Z]|\$\$T"):
             return _PLAIN.get(name, _UNKNOWN)
-        if self._has("[TUV]"):
-            self._qualified()
+        if self.has("[TUV]"):
+            self.qualified()
             return _Type(is_object=True)
-        if self._has("W[0-7]"):
-            self._qualified()
+        if self.has("W[0-7]"):
+            self.qualified()
             return _WORD
-        if self._has(rf"\?{_QUALIFIERS}|\$\$C{_QUALIFIERS}|\$\$B"):
+        if self.has(rf"\?{QUALIFIERS}|\$\$C{QUALIFIERS}|\$\$B"):
             return self._type()
-        if self._has("Y"):
-            for _ in range(self._count()):
-                self._take(_NUMBER)
+        if self.has("Y"):
+            for _ in range(self.count()):
+                self.take(NUMBER)
             self._type()
             return _UNKNOWN
-        if self._has(r"\$\$A6"):
+        if self.has(r"\$\$A6"):
             self._function_type()
             return _UNKNOWN
-        self._take(r"[ABP-S]|\$\$[QR]")
+        self.take(r"[ABP-S]|\$\$[QR]")
         return self._pointed()
 
-    def _count(self) -> int:
+    def count(self) -> int:
         """How many numbers there are of an array."""
-        count = self._take(_NUMBER)
+        count = self.take(NUMBER)
         if count.startswith("?"):
-            raise _UnreadableError(f"{self._text}: an array of {count} sizes")
+            raise UnreadableError(f"{self._text}: an array of {count} sizes")
         return int(count) + 1 if count.isdigit() else int(count[:-1].translate(_DIGITS), 16)
 
     def _pointed(self) -> _Type:
         """An address, but for one of a member, which has a size that only its class tells."""
-        if self._has("[EFI]*6"):
+        if self.has("[EFI]*6"):
             self._function_type()
-        elif self._has("[EFI]*8"):
-            self._qualified()
-            self._take(_QUALIFIERS)
+        elif self.has("[EFI]*8"):
+            self.qualified()
+            self.take(QUALIFIERS)
             self._function_type()
             return _UNKNOWN
         else:
-            is_member = bool(self._has("[EFI]*[Q-T]"))
+            is_member = bool(self.has("[EFI]*[Q-T]"))
             if is_member:
-                self._qualified()
+                self.qualified()
             else:
-                self._take("[EFI]*[A-D]")
+                self.take("[EFI]*[A-D]")
             self._type()
             return _UNKNOWN if is_member else _ADDRESS
         return _ADDRESS
 
     def _function_type(self) -> None:
-        self._take("[A-Z]")
+        self.take("[A-Z]")
         self._signature()
 
 
@@ -287,8 +273,8 @@ _DIGITS = str.maketrans("ABCDEFGHIJKLMNOP", "0123456789abcdef")
 def _read(name: str) -> _Function | None:
     """What a C++ name says of a function. None for all others."""
     try:
-        return _Reader(name.removeprefix("__imp_")).function()
-    except (_UnreadableError, RecursionError):
+        return NameReader(name.removeprefix("__imp_")).function()
+    except (UnreadableError, RecursionError):
         return None
 
 
@@ -326,6 +312,27 @@ def stack_bytes(name: str) -> tuple[int, ...]:
 
 
 @lru_cache(maxsize=65536)
+def places_given(name: str) -> tuple[tuple[str | int, bool], ...] | None:
+    """(the register, or how many bytes behind the first one on the stack, whether it may be an address) of each argument
+    of a function, `this` among them. None if its name does not tell where all of them are."""
+    found, how = _read(name) if name.startswith("?") else None, convention(name)
+    if found is None or how is None or found.given is None or found.result.is_object:
+        return None
+    left = ["ecx", "edx"] if how == FASTCALL else ["ecx"] if how == THISCALL else []
+    places: list[tuple[str | int, bool]] = [(left.pop(0) if left else 0, True)] if found.is_member else []
+    at = 4 if places and places[0][0] == 0 else 0
+    for one in found.given:
+        if one.size is None:
+            return None
+        if one.fits and left and how == FASTCALL:
+            places.append((left.pop(0), one.is_address))
+        else:
+            places.append((at, one.is_address))
+            at += one.size
+    return tuple(places)
+
+
+@lru_cache(maxsize=65536)
 def registers_given(name: str) -> int:
     """In how many of `ecx` and `edx` a function is given anything, at most."""
     name, how = name.removeprefix("__imp_"), convention(name)
@@ -340,20 +347,10 @@ def registers_given(name: str) -> int:
 def is_of_numbers(name: str) -> bool:
     """Whether a variable is an array of numbers by its name, or a pointer to some."""
     try:
-        _Reader(name).numbers()
-    except (_UnreadableError, RecursionError):
+        NameReader(name).numbers()
+    except (UnreadableError, RecursionError):
         return False
     return True
-
-
-@lru_cache(maxsize=65536)
-def row_of(name: str) -> tuple[list[int], int | str] | None:
-    """(how many elements each row in an array has, the bytes of one of these or the class that it is) as the name of a
-    variable says, or None if it does not."""
-    try:
-        return _Reader(name).row()
-    except (_UnreadableError, RecursionError):
-        return None
 
 
 def may_be_address(name: str, *, is_row: bool) -> bool:
@@ -364,12 +361,6 @@ def may_be_address(name: str, *, is_row: bool) -> bool:
         return False
     found = _FLOATS.fullmatch(name)
     return found is None or bool(found[1]) and not is_row
-
-
-def is_of_floats(name: str) -> bool:
-    """Whether a variable is a pointer to some `float` or `double` by its name, or a row of these."""
-    found = _FLOATS.fullmatch(name)
-    return found is not None and bool(found[1])
 
 
 def returned_by(name: str) -> Returned:

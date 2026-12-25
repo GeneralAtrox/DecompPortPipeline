@@ -160,6 +160,9 @@ class ObjectUnit:
     relocs_by_section: Mapping[int, tuple[RelocSite, ...]]
     build_id: str = ""
     binary_id: str = ""
+    # {section of records for a debugger: {where it says an address: which one of `symbols` that is}}. These are no
+    # references of the program, so they are in no slice.
+    debug_places: Mapping[int, Mapping[int, int]] = field(default_factory=dict)
 
     @cached_property
     def _section_by_index(self) -> dict[int, SectionView]:

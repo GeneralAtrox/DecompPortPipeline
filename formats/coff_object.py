@@ -29,6 +29,7 @@ _KINDS = {
 
 _CNT_CODE, _CNT_UNINITIALIZED, _LNK_INFO, _LNK_REMOVE = 0x20, 0x80, 0x200, 0x800
 _LNK_COMDAT, _MANY_RELOCS = 0x1000, 0x01000000
+_DEBUG_SYMBOLS = ".debug$S"
 _DISCARDABLE, _EXECUTE, _WRITE = 0x02000000, 0x20000000, 0x80000000
 _ASSOCIATIVE = 5
 _ANY, _SAME_SIZE, _LARGEST = 2, 3, 6
@@ -116,6 +117,7 @@ def parse_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -> O
         relocs_by_section=relocs,
         build_id=build_id,
         binary_id=binary_id,
+        debug_places=_debug_places(data, raw_sections, list(symbols)),
     )
 
 
@@ -240,6 +242,22 @@ def _symbol_def(
         is_comdat=bool(section and section.is_comdat),
         is_weak=weak,
     )
+
+
+def _debug_places(
+    data: bytes, sections: dict[int, _RawSection], order: list[int]
+) -> dict[int, dict[int, int]]:
+    """Which symbols the records for a debugger are of. None of a section whose relocations are damaged."""
+    places, found = {index: place for place, index in enumerate(order)}, {}
+    for index, raw in sections.items():
+        if raw.name != _DEBUG_SYMBOLS or not raw.reloc_count:
+            continue
+        try:
+            rows = _reloc_rows(data, raw)
+        except FormatError:
+            continue
+        found[index] = {offset: places[symbol] for offset, symbol, _ in rows if symbol in places}
+    return found
 
 
 def _reloc_rows(data: bytes, raw: _RawSection) -> list[tuple[int, int, int]]:

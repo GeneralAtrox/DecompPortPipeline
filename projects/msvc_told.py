@@ -14,8 +14,8 @@ from projects.msvc_ends import summands
 from projects.msvc_locals import Locals
 from projects.msvc_looks import Fact, Look, in_common, nearer, opened, part_look
 from projects.msvc_parts import Bits, look_of, whole_of
-from projects.msvc_ranges import apart
 from projects.msvc_state import State
+from projects.msvc_sums import apart
 from projects.msvc_values import MEET, Range, Ranges, Symbol, Terms, Value, learned, least_of, most_of, told_of
 
 _MOST_TOLD = 4  # rounds in which one number may tell of another
@@ -72,8 +72,9 @@ class Told(Counts):
                 found += [Fact(symbol, look, known)] if root == symbol else []
                 if own is not None and root == own[0] and (told := in_common(look, known, own[1])):
                     found.append(Fact(symbol, *told))
-        for at, size, own in self.written_in(symbol):
-            found.append(Fact(symbol, part_look(at, size), Range(least_of(ranges, own), most_of(ranges, own))))
+        for part in self.written_in(symbol):
+            told = part.known(Range(least_of(ranges, part.value), most_of(ranges, part.value)))
+            found.append(Fact(symbol, part_look(part.at, part.size), told))
         return tuple(found)
 
     # --- what nobody knows any more --------------------------------------------------------------

@@ -16,6 +16,7 @@ from core.schema import RelocSite
 from projects.msvc_back import Back
 from projects.msvc_counts import COUNT, count_of
 from projects.msvc_flow import MEET
+from projects.msvc_given import Leads, all_lead
 from projects.msvc_led import are_columns, is_lifted, is_within_as_told, led_out, loose_end
 from projects.msvc_loops import Origins
 from projects.msvc_made import Node
@@ -37,8 +38,8 @@ class _Walk:
 
 
 class Reach:
-    def __init__(self, flow: Spans, sizes: Mapping[str, int]) -> None:
-        self._flow, self._sizes = flow, sizes
+    def __init__(self, flow: Spans, sizes: Mapping[str, int], leads: Leads = all_lead) -> None:
+        self._flow, self._sizes, self._leads = flow, sizes, leads
         self._kept: dict[str, bool] = {}
 
     def proven(self, odd: Sequence[RelocSite]) -> set[int]:
@@ -272,7 +273,7 @@ class Reach:
 
     @cached_property
     def _made(self) -> Back:
-        return Back(self._flow, self._sizes)
+        return Back(self._flow, self._sizes, self._leads)
 
     def led_out(self) -> set[int]:
         return led_out(self._flow, self._sizes, self._uses)

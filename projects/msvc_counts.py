@@ -15,8 +15,8 @@ from projects.msvc_locals import Locals
 from projects.msvc_looks import FAR, nearer, opened, together
 from projects.msvc_loops import Loops
 from projects.msvc_parts import look_of
-from projects.msvc_ranges import settled
 from projects.msvc_state import Place, State
+from projects.msvc_sums import are_refuted, settled
 from projects.msvc_values import (
     COUNT, Range, Symbol, Terms, Value, fitted, folded, learned, least_of, shared, told_of, unknown,
 )  # fmt: skip
@@ -63,7 +63,7 @@ class Counts(Loops):
         if any(told_of(state.ranges, key, bits) is None for key, bits in ends.items()):
             return True
         is_open = any(len(key) > 1 or key[0][1] != 1 for key in state.ranges)
-        return is_open and settled(self.with_bits(state.ranges, tuple((one, 1) for one in every))) is None
+        return is_open and are_refuted(self.with_bits(state.ranges, tuple((one, 1) for one in every)))
 
     def _count(self) -> None:
         self._unreached: set[int] = set()  # the states that contradict themselves

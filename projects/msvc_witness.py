@@ -60,7 +60,7 @@ class UnitTarget:
         public = {one.name for one in unit.symbols if one.storage_class == "external" and one.section}
         unclaimed = {name: vas for name, vas in names.whole.own.get("", {}).items() if name in public}
         self._own = {**unclaimed, **names.own}
-        self._bounds = VariableBounds(unit, self._listed, self._locals, self._rows)
+        self._bounds = VariableBounds(unit, self._listed, self._locals, self._rows, self._leads)
         self._said_by_map = list(self._by_map())
         self._lock = threading.RLock()  # what one thread asks for first, the others wait for
         self._linked: dict[frozenset, LinkedTarget] = {}
@@ -92,11 +92,15 @@ class UnitTarget:
 
     @cached_property
     def _types(self) -> RowTypes:
-        return RowTypes(self._again(types_job)[0])
+        return RowTypes(self._again(types_job)[0], self._raw)
 
     def _rows(self, name: str, at: int) -> frozenset[int]:
         with self._lock:
             return self._types.steps(name, at)
+
+    def _leads(self, name: str) -> bool:
+        with self._lock:
+            return self._types.leads(name)
 
     def _by_map(self) -> Iterator[_Place]:
         for name, symbol in self._variables.items():

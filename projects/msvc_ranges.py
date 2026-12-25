@@ -7,21 +7,20 @@ all that an index is judged by which may still be in its array: no function that
 it. """
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from itertools import product
-from math import gcd
 from operator import and_, or_, xor
 
 from projects.msvc_looks import FAR
-from projects.msvc_values import COUNT, START, Range, Ranges, Symbol, Terms, told_of
+from projects.msvc_values import Range
 
 _MIXED = {"and": and_, "or": or_, "xor": xor}
-_MOST_ROUNDS = 8  # in which one sum may tell of another
 _FEW = 256  # pairs of numbers, which are then gone through
 LEAST, MOST = -(1 << 31), (1 << 31) - 1
 _ALL = 1 << 32
-_ANY = Range()
 Ends = tuple[int, int]
+Rows = list[tuple[int, int]]  # (first, last) of each, in their order and apart from each other
+_MOST_ROWS = 64
 
 
 def mixed(name: str, one: Ends, other: Ends, *, is_near: bool = False) -> Range | None:
@@ -147,79 +146,49 @@ def shifted(name: str, one: Ends, by: Ends, *, is_near: bool = False) -> Range |
     return _told([end << each if name == "shl" else end >> each for end, each in product(one, by)])
 
 
-# --- what a sum tells of what is in it ------------------------------------------------------------------
+# --- rows of numbers --------------------------------------------------------------------------------------
 
 
-def settled(ranges: Ranges, *, is_plain: bool = False) -> dict[Terms, Range] | None:
-    """The same as `apart`, asked again as long as that tells more: what one sum leaves of an unknown tells of others."""
-    found: dict[Terms, Range] | None = dict(ranges)
-    for _ in range(_MOST_ROUNDS):
-        was, found = found, apart(found, is_plain=is_plain)
-        if found is None or found == was:
-            break
-    return found
+def rows_in(known: Range | None) -> Rows:
+    """All numbers of 32 bits that something may be of which this is known."""
+    if known is None:
+        return [(LEAST, MOST)]
+    at, last = LEAST if known.least is None else known.least, MOST if known.most is None else known.most
+    found = []
+    for first, end in sorted(known.barred):
+        if at < first <= last:
+            found.append((at, first - 1))
+        at = max(at, end + 1)
+    return found + ([(at, last)] if at <= last else [])
 
 
-def _in_steps(known: Range, step: int) -> Range | None:
-    """What is left of something with two ends that is always so many times a whole number. None if that is nothing."""
-    left: Range | None = known
-    while left is not None:
-        least, most = -(-left.least // step) * step, left.most // step * step
-        if least > most:
-            return None
-        if (least, most) == left[:2]:
-            break
-        left = Range(least, most, left.barred).trimmed()
-    return left
+def range_of(rows: Rows) -> Range:
+    """The same as ends, and what is barred in between."""
+    gaps = ((one[1] + 1, other[0] - 1) for one, other in zip(rows, rows[1:]))
+    return Range(rows[0][0], rows[-1][1], frozenset(gaps))
 
 
-def apart(ranges: Ranges, *, is_plain: bool = False) -> dict[Terms, Range] | None:
-    """The ranges with what each sum, or multiple, tells of any unknown in it by the ends of all others. None if they
-    contradict each other. How often a loop goes round is a number of any size: only the least of it is told if the sum
-    may wrap. `is_plain`: a multiple of one unknown is taken for one that does not, which only speaks against a value."""
-    found: dict[Terms, Range] | None = dict(ranges)
-    for key, known in ranges.items():
-        if len(key) < 2 and key[0][1] == 1:
-            continue
-        kinds = {symbol[0] for symbol, _ in key}
-        if START in kinds or kinds == {COUNT}:
-            continue
-        low, high = LEAST if known.least is None else known.least, MOST if known.most is None else known.most
-        ends = [_ends_in(found, symbol, own) for symbol, own in key]
-        is_exact = None not in ends and LEAST <= sum(one[0] for one in ends) and sum(one[1] for one in ends) <= MOST
-        if is_exact:  # it does not wrap, and what is barred may leave less of what it can be
-            low, high = max(low, sum(one[0] for one in ends)), min(high, sum(one[1] for one in ends))
-        is_exact = is_exact or is_plain and len(key) == 1
-        step = gcd(*(own for _, own in key))  # what may wrap is still as often even as all in it are
-        left = Range(low, high, known.barred).trimmed() if low <= high else None
-        if left is None or (left := _in_steps(left, step if is_exact else step & -step)) is None:
-            return None
-        low, high = left.least, left.most
-        for at, (symbol, own) in enumerate(key):
-            others = ends[:at] + ends[at + 1 :]
-            if None in others:
-                continue
-            first, last = low - sum(one[1] for one in others), high - sum(one[0] for one in others)
-            if is_exact or symbol[0] != COUNT and abs(own) == 1 and LEAST <= first and last <= MOST:
-                first, last = (first, last) if own > 0 else (-last, -first)
-                left = Range(-(-first // abs(own)), last // abs(own))
-            elif symbol[0] == COUNT and (first if own > 0 else -last) > 0:
-                left = Range(-(-(first if own > 0 else -last) // abs(own)))
-            else:
-                continue
-            found = told_of(found, ((symbol, 1),), left)
-            if found is None:
-                return None
-            ends[at] = _ends_in(found, symbol, own)
-    return found
+def joined_rows(rows: Iterable[tuple[int, int]]) -> Rows:
+    """Rows in their order, with one in the place of those that touch. Of too many only the ends are left."""
+    found: Rows = []
+    for first, last in sorted(rows):
+        if found and first <= found[-1][1] + 1:
+            found[-1] = found[-1][0], max(found[-1][1], last)
+        else:
+            found.append((first, last))
+    return found if len(found) <= _MOST_ROWS else [(found[0][0], found[-1][1])]
 
 
-def _ends_in(ranges: Ranges, symbol: Symbol, factor: int) -> Ends | None:
-    """The ends of what an unknown adds to a sum. None if it has no most."""
-    least, most, _ = ranges.get(((symbol, 1),), _ANY)
-    if symbol[0] == COUNT:
-        least = least or 0
-        if most is None:
-            return None
-    ends = (LEAST if least is None else least) * factor, (MOST if most is None else most) * factor
-    return min(ends), max(ends)
+def either_of(one: Range | None, other: Range | None) -> Range | None:
+    """What is known of something that is as one of the two says: any number that neither of them has is barred. None if it
+    may be any."""
+    if one is None or other is None:
+        return None
+    if one == other:
+        return one
+    found = range_of(joined_rows([*rows_in(one), *rows_in(other)]) or [(LEAST, MOST)])
+    found = found._replace(
+        least=None if None in (one.least, other.least) else found.least,
+        most=None if None in (one.most, other.most) else found.most,
+    )
+    return None if found == Range() else found

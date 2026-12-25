@@ -6,11 +6,12 @@ that `movsx` loads later on. It hangs on nothing but the value, wherever that is
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Iterator, Mapping
 from functools import lru_cache
+from typing import NamedTuple
 
 from projects.msvc_looks import FAR, Look, ends_of, in_common, number_of, over, part_look, spread
-from projects.msvc_ranges import LEAST, MOST
+from projects.msvc_ranges import LEAST, MOST, either_of
 from projects.msvc_state import State, is_frame
 from projects.msvc_values import (
     COUNT, START, Range, Symbol, Terms, Value, learned, least_of, most_of, told_of, unknown,
@@ -61,16 +62,29 @@ def signed_range(size: int) -> Range:
     return Range(-(1 << 8 * size - 1), (1 << 8 * size - 1) - 1)
 
 
-def _either(one: Range | None, other: Range | None) -> Range | None:
-    """The ends of what may have those of either. None if it may be any."""
-    if one is None or other is None:
-        return None
-    found = Range(_of_both(min, one.least, other.least), _of_both(max, one.most, other.most))
-    return None if found == Range() else found
+class Part(NamedTuple):
+    """Bytes of an unknown that were written: how many stand ahead of them, how many they are, and the value that was
+    written there, as a number with a sign. `less` of its first bytes were written over since, or, if not `is_last`, some
+    behind these."""
 
+    at: int
+    size: int
+    value: Value
+    less: int = 0
+    is_last: bool = True
 
-def _of_both(which: Callable[[int, int], int], one: int | None, other: int | None) -> int | None:
-    return None if one is None or other is None else which(one, other)
+    def known(self, whole: Range) -> Range:
+        """The ends of these bytes, as a number with a sign, by those of the value. None of what may have both signs."""
+        if not self.less and self.is_last:
+            return whole
+        if None in whole[:2]:
+            return Range()
+        least, most, size = whole.least >> 8 * self.less, whole.most >> 8 * self.less, 1 << 8 * self.size
+        if self.is_last:
+            return Range(least, most)
+        least, most, is_one = least % size, most % size, least // size == most // size
+        is_one = is_one and (most < size // 2 or least >= size // 2)
+        return Range(signed(least, self.size), signed(most, self.size)) if is_one else Range()
 
 
 class Parts:
@@ -175,27 +189,38 @@ class Parts:
         look = Look(look.mask >> by, look.by - by, look.top, value.const >> by & (1 << 32) - 1, 1 if factor > 0 else -1)
         while (inner := look_of(symbol) or bits.get(symbol)) and (whole := over(look, inner[1])):
             symbol, look = inner[0], whole
-        for ahead, own, known in self.written_in(symbol) if not look.more and look.way > 0 else ():
-            if not look.mask & ~part_look(ahead, own).mask and look.by >= 8 * ahead:
-                look = Look(look.mask >> 8 * ahead, look.by - 8 * ahead, look.top)
-                return known if look == part_look(0, own) else self.looked(known, look, bits)
+        for part in self.written_in(symbol) if not look.more and look.way > 0 else ():
+            if not look.mask & ~part_look(part.at, part.size).mask and look.by >= 8 * part.at:
+                own = Look(look.mask >> 8 * part.at, look.by - 8 * part.at, look.top)
+                if own == part_look(0, part.size) and not part.less and part.is_last:
+                    return part.value
+                own = Look(own.mask << 8 * part.less, own.by + 8 * part.less, own.top)
+                found = self.looked(part.value, own, bits)
+                if found is not None or not part.less and part.is_last:
+                    return found
         if symbol[0] in (START, COUNT) or is_frame(unknown(symbol)):
             return None
         return unknown(self._named(symbol, look)) if look.mask else Value()
 
-    def written_in(self, symbol: Symbol | None) -> Iterator[tuple[int, int, Value]]:
-        """(bytes ahead of it, its own, what it is) of each part of an unknown that was written, the last one first.
-        Of a number that a later one was written into, the bytes that this left are told."""
+    def written_in(self, symbol: Symbol | None) -> Iterator[Part]:
+        """Each part of an unknown that was written, the last one first. Of one that a later one was written into, the
+        bytes that this left are told."""
         left, seen = {0, 1, 2, 3}, set()
         while symbol in self._written and symbol not in seen:
             seen.add(symbol)
             at, size, value = self._written[symbol]
-            whole = {*range(at, at + size)}
-            if whole <= left:
-                yield at, size, value
-            elif not value.terms and not value.base:
-                yield from ((one, 1, Value(signed(value.const >> 8 * (one - at), 1))) for one in sorted(whole & left))
-            left -= whole
+            kept = sorted({*range(at, at + size)} & left)
+            is_number = not value.terms and not value.base
+            for first in (one for one in kept if is_number or one - 1 not in kept):
+                last = first if is_number else next(one for one in kept if one >= first and one + 1 not in kept)
+                if len(kept) == size:
+                    yield Part(at, size, value)
+                    break
+                if is_number:
+                    yield Part(first, 1, Value(signed(value.const >> 8 * (first - at), 1)))
+                elif not value.base:
+                    yield Part(first, last - first + 1, value, first - at, last + 1 == at + size)
+            left -= {*kept}
             symbol = self._beneath.get(symbol)
 
     def _named(self, symbol: Symbol, look: Look) -> Symbol:
@@ -254,7 +279,7 @@ class Parts:
         self.small.pop(made, None)
         self.near_ends.pop(made, None)
         self.exact.pop(made, None)
-        near, exact = (own if before is None else _either(own, before) for own, before in zip(bits, was))
+        near, exact = (own if before is None else either_of(own, before) for own, before in zip(bits, was))
         for own, wide in zip((near, exact), self._wide):
             if own is None or own == Range():
                 wide.add(made)

@@ -6,6 +6,7 @@ length-prefixed names, and the current ones (VC 7 on) 32-bit indices and zero-en
 from __future__ import annotations
 
 import struct
+from collections.abc import Iterator
 
 from formats.base import c_string, take
 from symbols.debug_model import DebugField, DebugFormatError, DebugType
@@ -39,6 +40,10 @@ _NUMERIC = {
     0x8000: "<b", 0x8001: "<h", 0x8002: "<H", 0x8003: "<i", 0x8004: "<I", 0x8009: "<q",
     0x800A: "<Q",
 }  # fmt: skip
+# What a pointer to a member takes in 32 bits, {how it says it is: bytes}, and by the bases of its class if it does not
+# say, as MSVC 5 and 6 never do: with one at most, with several and with a `virtual` one.
+_TO_MEMBERS = {1: 4, 2: 4, 3: 8, 4: 12, 5: 4, 6: 8, 7: 12, 8: 16}
+_TO_DATA, _TO_FUNCTIONS = (4, 4, 8), (4, 8, 12)
 _MAX_DEPTH = 24
 _FORWARD = 0x80
 
@@ -63,6 +68,19 @@ def name_at(data: bytes, at: int, prefixed: bool) -> tuple[str, int]:
     length = take(data, at, 1, "name length")[0]
     raw = take(data, at + 1, length, "CodeView name")
     return raw.decode("utf-8", "surrogateescape"), at + 1 + length
+
+
+def records_in(data: bytes, at: int) -> Iterator[tuple[int, int, bytes]]:
+    """(where it starts, kind, what is in it) of each record from a place on. One that is not whole is an error, as
+    nobody knows what the ones behind it are."""
+    while at + 4 <= len(data):
+        length, kind = struct.unpack_from("<HH", data, at)
+        if length < 2:
+            raise DebugFormatError(f"the record at {at:#x} has no kind")
+        yield at, kind, take(data, at + 4, length - 2, "a record")
+        at += 2 + length
+    if any(data[at:]):
+        raise DebugFormatError(f"the record at {at:#x} is cut short")
 
 
 class TypeTable:
@@ -145,8 +163,10 @@ class TypeTable:
                 attributes, under = struct.unpack_from("<HH", body)
             else:
                 under, attributes = struct.unpack_from("<II", body)
-            wide = attributes & 0x1F == 0x0C
-            return f"{self.describe(under, depth + 1)[0]} *", 8 if wide else 4
+            size = 8 if attributes & 0x1F == 0x0C else 4
+            if leaf == 0x1002 and attributes >> 5 & 7 in (2, 3):
+                size = self._to_member(attributes, body, size)
+            return f"{self.describe(under, depth + 1)[0]} *", size
         if leaf in _MODIFIERS:
             if leaf == 0x0001:
                 flags, under = struct.unpack_from("<HH", body)
@@ -168,6 +188,35 @@ class TypeTable:
             name, size = self.describe(under, depth + 1)
             return f"{name} : {length}", size
         return f"type_{index:#x}", 0
+
+    def _to_member(self, attributes: int, body: bytes, word: int) -> int:
+        """How long a pointer to a member is, or 0 if nothing tells."""
+        if told := attributes >> 13 & 0x3F:
+            return told
+        owner, kind = struct.unpack_from("<IH", body, 8)
+        if word == 4 and kind in _TO_MEMBERS:
+            return _TO_MEMBERS[kind]
+        return self.member_pointer(owner, is_function=attributes >> 5 & 7 == 3) if word == 4 and not kind else 0
+
+    def member_pointer(self, owner: int, *, is_function: bool) -> int:
+        """How long a pointer to a member of a class is in 32 bits as its bases make it, or 0 if they are not known.
+        A `#pragma pointers_to_members` or `/vmg` that makes them all longer is in no record."""
+        found = self._inheritance(owner)
+        return 0 if found is None else (_TO_FUNCTIONS if is_function else _TO_DATA)[found]
+
+    def _inheritance(self, index: int, depth: int = 0) -> int | None:
+        """Whether a class has one base at most (0), several or one that is not at its start (1), or a `virtual` one (2),
+        itself or by a base."""
+        record = self.aggregate(self.resolve(index))
+        if record is None or record[0] == "enum" or record[3] & _FORWARD or depth > _MAX_DEPTH:
+            return None
+        bases = [one for one in self.members(record[4], record[6], set()) if one[0] == "base"]
+        below = [self._inheritance(under, depth + 1) for _, _, under, _ in bases]
+        if None in below:
+            return None
+        if 2 in below or any(offset < 0 for *_, offset in bases):
+            return 2
+        return int(len(bases) > 1 or 1 in below or any(offset for *_, offset in bases))
 
     def members(self, index: int, layout: str, seen: set[int]):
         """Yield ("field" | "base" | "enum", name, type index, value) from a field list."""

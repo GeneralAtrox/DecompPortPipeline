@@ -227,6 +227,19 @@ def is_possible(facts: Iterable[Fact], least: int, most: int) -> bool:
     return _is_any_left(every, least, most)
 
 
+def _numbers_left(facts: Sequence[Fact]) -> list[int]:
+    """All that an unknown may be for what is told of it, if its own ends leave only few numbers. Else nothing."""
+    own = [fact.known for fact in facts if fact.look == Look()]
+    least = max((one.least for one in own if one.least is not None), default=None)
+    most = min((one.most for one in own if one.most is not None), default=None)
+    if None in (least, most) or most - least >= _MOST_TRIED:
+        return []
+    return [
+        one for one in range(least, most + 1)
+        if not any(fact.known.is_none_of(*(number_of(fact.look, one),) * 2) for fact in facts)
+    ]  # fmt: skip
+
+
 def may_be_in(value: Value, facts: Sequence[Fact], last: int) -> bool:
     """Whether the one unknown in an address may be such that this is one of a variable, whose last one is given, for
     all that is told of its bits. Of others nothing is told."""
@@ -236,6 +249,8 @@ def may_be_in(value: Value, facts: Sequence[Fact], last: int) -> bool:
     factor = value.terms[0][1]
     first, end = (-value.const, last - value.const)[:: 1 if factor > 0 else -1]
     least, most, barred = -(-first // factor), end // factor, frozenset()
+    if (some := _numbers_left(facts)) and least <= some[0] and some[-1] <= most:
+        return True
     for fact in facts:
         if fact.look == Look():
             least = least if fact.known.least is None else max(least, fact.known.least)

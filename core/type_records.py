@@ -8,13 +8,14 @@ from __future__ import annotations
 import re
 import struct
 from collections.abc import Iterator, Sequence
+from functools import cached_property
 
 from core.type_facts import SIZE, TABLE, Fact, TypeFacts
 from formats.base import FormatError
 from formats.object_unit import ObjectUnit
 from matching.multi_ver import CompileError
 from symbols.debug_model import DebugFormatError
-from symbols.pdb_types import TypeTable, name_at, numeric
+from symbols.pdb_types import TypeTable, name_at, numeric, records_in
 
 _SECTION = ".debug$T"
 _ACCESS = ("", "private", "protected", "public")
@@ -23,6 +24,7 @@ _COMPILER_MADE = 0x100
 _UNNAMED = re.compile(r"(?:^|::)(?:__unnamed|<unnamed[^>]*>|<anonymous[^>]*>)$")
 _POINTER_MARKS = {0: "*", 1: "&", 2: "::*", 3: "::*", 4: "&&"}
 _MAX_DEPTH = 24
+_FORWARD = 0x80  # only the name of a class, which another record defines
 
 
 def record_source(names: Sequence[str]) -> str:
@@ -55,11 +57,8 @@ class RecordReader:
         self.table = TypeTable(b"")
         self.roots: dict[str, str] = {}
         self.classes: dict[str, dict[str, Fact]] = {}
-        at, index = 4, 0x1000  # behind the signature
-        while at + 4 <= len(data):
-            (length, leaf) = struct.unpack_from("<HH", data, at)
-            self.table.records[index] = leaf, data[at + 4 : at + 2 + length]
-            at, index = at + 2 + length, index + 1
+        for index, (_, leaf, body) in enumerate(records_in(data, 4), 0x1000):  # behind the signature
+            self.table.records[index] = leaf, body
         self._probes = {a[1]: i for i in self.table.records if (a := self.table.aggregate(i))}
 
     def add_root(self, name: str, probe: str) -> None:
@@ -178,22 +177,80 @@ class RecordReader:
         parts = [self._whole(row[2], depth + 1) for row in rows if row[0] in ("field", "base")]
         return [part for found in parts for part in found]
 
-    def rows_at(self, index: int, at: int, depth: int = 0) -> Iterator[int]:
-        """How long the elements are of each array in something of this type that has the byte `at` in its first one."""
+    def rows_at(self, index: int, at: int, depth: int = 0) -> frozenset[int]:
+        """How long the elements are of each array in something of this type that has the byte `at` in its first one. Of
+        the members of a union only what all with an array there agree in is known. A type that is not whole, or whose
+        size nobody tells, is an error."""
         leaf, body = self.table.records.get(index, (0, b""))
-        if depth > _MAX_DEPTH or at < 0:
-            return
+        if depth > _MAX_DEPTH:
+            raise ValueError("a type that is nested too deep")
+        if at < 0:
+            return frozenset()
         if leaf == 0x1001:  # `const`
-            yield from self.rows_at(struct.unpack_from("<I", body)[0], at, depth + 1)
-        elif leaf in (0x1003, 0x1503):
-            (under,) = struct.unpack_from("<I", body)
-            size = self.table.describe(under)[1]
-            yield from [size] if at < size else []
-            yield from self.rows_at(under, at % size, depth + 1) if size else ()
-        elif (record := self.table.aggregate(index)) and record[0] != "enum":
-            for what, _, under, value, _ in self._walk(self.table.resolve(index)):
-                if what in ("field", "base") and value <= at < value + self.table.describe(under)[1]:
-                    yield from self.rows_at(under, at - value, depth + 1)
+            return self.rows_at(struct.unpack_from("<I", body)[0], at, depth + 1)
+        if leaf in (0x1003, 0x1503):
+            under, counted = struct.unpack_from("<II", body)
+            whole, end = numeric(body, 8)
+            name_at(body, end, leaf == 0x1003)
+            size = self.size_of(under)
+            if not self.size_of(counted) or not size or whole % size:
+                raise ValueError(f"an array of {whole} bytes with elements of {size}")
+            return self.rows_at(under, at % size, depth + 1) | ({size} if at < size else set())
+        if not (record := self.table.aggregate(index)) or record[0] == "enum":
+            return frozenset()
+        told = [
+            self.rows_at(under, at - value, depth + 1)
+            for what, _, under, value, _ in self._walk(self.defined(index))
+            if what in ("field", "base") and value <= at < value + self.size_of(under)
+        ]  # fmt: skip
+        return frozenset.intersection(*found) if (found := [one for one in told if one]) else frozenset()
+
+    def has_pointer(self, index: int, depth: int = 0) -> bool:
+        """Whether something of a type is a pointer, or has one in it, but for those that the compiler puts there."""
+        leaf, body = self.table.records.get(index, (0, b""))
+        if index < 0x1000:
+            return bool(index >> 8)
+        if depth > _MAX_DEPTH:
+            raise ValueError("a type that is nested too deep")
+        if leaf in (0x1001, 0x1003, 0x1503, 0x1205):  # `const`, an array, a bit field
+            return self.has_pointer(struct.unpack_from("<I", body)[0], depth + 1)
+        if not (record := self.table.aggregate(index)):
+            return True
+        parts = (one for one in self._walk(self.defined(index)) if one[0] in ("field", "base", "virtual base"))
+        return record[0] != "enum" and any(self.has_pointer(one[2], depth + 1) for one in parts)
+
+    def defined(self, index: int) -> int:
+        """The definition of a class. That there is none, or several that are not the same, is an error."""
+        record = self.table.aggregate(index)
+        if not record or not record[3] & _FORWARD:
+            return index
+        return self.named(record[1])[0]
+
+    def named(self, name: str) -> list[int]:
+        """All definitions of a class of this name, which have to be the same."""
+        found = [index for index, one in self.definitions.items() if one[1] == name]
+        if len({(one[0], one[2], self.table.records.get(one[4])) for one in map(self.definitions.get, found)}) != 1:
+            raise ValueError(f"{len(found)} definitions of {name}")
+        return found
+
+    @cached_property
+    def definitions(self) -> dict[int, tuple]:
+        """{each class or enum that is defined: what its record says}"""
+        every = ((index, self.table.aggregate(index)) for index in self.table.records)
+        return {index: one for index, one in every if one and not one[3] & _FORWARD}
+
+    def size_of(self, index: int, depth: int = 0) -> int:
+        """The bytes that something of a type takes, which only an array may have none of."""
+        leaf, body = self.table.records.get(index, (0, b""))
+        if leaf == 0x1001 and depth <= _MAX_DEPTH:
+            return self.size_of(struct.unpack_from("<I", body)[0], depth + 1)
+        if leaf == 0x1002 and struct.unpack_from("<I", body, 4)[0] >> 5 & 7 in (2, 3):  # to a member
+            self.defined(struct.unpack_from("<I", body, 8)[0])
+        record = self.table.aggregate(index)
+        size = self.table.describe(self.defined(index) if record else index)[1]
+        if size <= 0 and leaf not in (0x1003, 0x1503):
+            raise ValueError(f"a type without a size: {index:#x}")
+        return size
 
     # --- types as text ------------------------------------------------------------------------
 
