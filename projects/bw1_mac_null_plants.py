@@ -41,7 +41,8 @@ def _lint_wave_bans(files: dict[str, str], before: dict[str, str] | None = None)
     return frozenset(b.rule for r in reports.values() for b in r.bans)
 
 
-# PR #2397: nothing calls it in any build, so `null` is right. Only the Windows binary can show that.
+# PR #2397: no build calls it directly, and `null` is right. The changed files can't show that, nor can the lack of a
+# call alone: a function that its callers contain has an uncalled body too. So neither word is ever refused.
 _TOTEM = {
     "src/Black/TotemStatue.h": "class TotemStatue\n{\npublic:\n\t// BW1W120 00738240 BW1M119 null\n\tbool32_t HasNonNeutralPlayer();\n"
                                "\t// BW1W120 00738260 BW1M119 0154e950\n\tfloat GetWorshipSpeed();\n};\n",

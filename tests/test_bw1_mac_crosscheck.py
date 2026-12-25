@@ -23,7 +23,7 @@ from projects.bw1_layout import BW1_ROOT
 from projects.bw1_mac_symbols import MAC_BINARY, code_base
 from tests.bw1_mac_fixtures import (
     CERTAIN, CERTAIN_RIGHT, DECLARED, FALSE_LABELS, FALSIFIED, GUARD, LEGITIMATE, PLACEHOLDER, PROGRAM, SYMBOLS, TOTEM,
-    TOTEM_SYMBOLS, UNIT, totem, windows_program,
+    TOTEM_SYMBOLS, UNCALLED, UNIT, only_neutral, totem, windows_program,
 )  # fmt: skip
 
 SCRIPT = BUNDLED["mac-crosscheck.py"]
@@ -306,14 +306,10 @@ def with_totem(small: Path, program: bool) -> Path:
 
 
 @pytest.mark.plant
-@pytest.mark.parametrize("word, program, level, code, strict", [
-    ("inlined", True, "ERROR", 1, 1),
-    ("inlined", False, "REVIEW", 0, 1),
-    ("null", True, None, 0, 0),
-    ("null", False, None, 0, 0),
-])  # fmt: skip
-def test_plant_a_function_that_nothing_calls(small, word, program, level, code, strict):
-    """PR #2397: HasNonNeutralPlayer has no reference in any Windows build, so Mac's linker dropped it."""
+@pytest.mark.parametrize("program", [True, False])
+@pytest.mark.parametrize("word, level, strict", [("inlined", "REVIEW", 1), ("null", None, 0)])
+def test_plant_a_function_that_nothing_calls(small, word, program, level, strict):
+    """PR #2397: no Windows build refers to HasNonNeutralPlayer. `null` passes; `inlined` is a doubt, not an error."""
     with_totem(small, program)
     edit(small, totem(neutral=word, helper="0154e100"))
     done, _ = check(small, "--no-callees")
@@ -322,13 +318,19 @@ def test_plant_a_function_that_nothing_calls(small, word, program, level, code, 
     assert ("SKIPPED: Windows PE xref check of" in done.stdout) is not program
     assert ("Mac null  TotemStatue::HasNonNeutralPlayer()" in done.stdout) is (word == "null")
     write(small, TOTEM, only_neutral(word))
-    assert check(small, "--no-callees")[0].returncode == code
-    assert check(small, "--no-callees", "--strict")[0].returncode == strict
+    runs = [check(small, "--no-callees", *flags)[0] for flags in ([], ["--strict"])]
+    assert [done.returncode for done in runs] == [0, strict] and f" 0 error(s), {strict} review item(s)" in runs[0].stdout
 
 
-def only_neutral(word: str) -> str:
-    """The header without its other functions: their Mac addresses are in no symbols.txt here."""
-    return "\n".join([*totem(neutral=word)[TOTEM].split("\n")[:4], "};", ""])
+@pytest.mark.plant
+@pytest.mark.parametrize("files, level, why", UNCALLED.values(), ids=UNCALLED)
+def test_plant_an_uncalled_windows_body_is_no_proof_of_null(small, files, level, why):
+    with_totem(small, True)
+    edit(small, files)
+    done, _ = check(small, "--no-callees")
+    kinds = {one: {kind for kind, _, _ in listed(done.stdout, one)} for one in ("ERROR", "REVIEW")}
+    assert [one for one in kinds if "inlined-without-use" in kinds[one]] == ([level] if level else []), done.stdout
+    assert why in done.stdout
 
 
 @pytest.mark.plant
@@ -391,6 +393,7 @@ def test_plant_the_real_tree_and_the_checkouts_own_script(work):
     errors = listed(new.stdout, "ERROR")
     assert ("data-inlined", "src/Black/PSysFireball.cpp", 34) in errors
     assert {("inline-marked-null", "src/Black/Base.cpp", line) for line in (106, 108, 137)} <= errors
-    assert {("inlined-without-use", "src/Black/Abode.h", 356), ("inlined-without-use", "src/Black/Climate.h", 185)} <= errors
+    assert {("inlined-without-use", "src/Black/Abode.h", 356), ("inlined-without-use", "src/Black/Climate.h", 185)} <= listed(new.stdout, "REVIEW")
+    assert {path for kind, path, _ in errors if kind == "inlined-without-use"} <= {"src/Lionhead/LH3DLib/development/Font.cpp"}
     seconds = float(re.search(r"\((\d+\.\d+)s\)\s*$", new.stdout)[1])
     assert "whole tree" in new.stdout and seconds < WHOLE_TREE_S

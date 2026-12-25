@@ -1,8 +1,10 @@
 """`null` or `inlined`: once Mac has no such symbol, whether anything uses the item tells which one is right.
 
 A function that something on Mac calls, but that has no address there, was `inlined`; one that nothing calls was
-dropped by the linker and is `null`. The Windows binary knows every caller, those not decompiled yet included, so
-it decides where it is present. The rules R1 to R7c are named where they are applied.
+dropped by the linker and is `null`. The Windows binary knows every direct call, those of functions not decompiled yet
+included. A caller that contains the function has no such call, though, and leaves an uncalled body behind in a build
+linked without /OPT:REF: so a call there justifies `inlined`, but the lack of one is a review, never an error.
+The rules R1 to R7c are named where they are applied.
 """
 from __future__ import annotations
 
@@ -27,6 +29,7 @@ _ADDRESS = re.compile(r"[0-9a-f]{8}")
 _PLACEHOLDER = re.compile(r"_?(?:fn|lbl|data)_")
 _MAC_CLASS = re.compile(r"__(?:Q\d)?(\d+)(?=[A-Za-z_])")
 _ABSENT_WORD = re.compile(r"BW1M(?:CI)?119 (?:null|inlined)")
+_UNIT = re.compile(r"^[^#\n]*Object\(\s*(Matching|NonMatching|Equivalent),\s*\"([^\"]+)\"", re.M)  # of configure.py
 
 
 class TreeCorpus(Corpus):
@@ -103,6 +106,7 @@ class NullInlinedChecks:
         self.corpus = TreeCorpus(self)
         self.images = WindowsImages(self.repo, self.main)
         self.live_windows = set()  # (Windows version, address) of every comment that also gives a Mac address
+        self.finished = None  # the files that configure.py lists as Matching only
         self.skipped_pe, self.classes = {}, {}  # skipped_pe: (file, line) -> what was looked for
 
     def missing_binaries(self):
@@ -162,23 +166,26 @@ class NullInlinedChecks:
             if excluded:
                 report("error", "inlined-on-excluded", "that build does not compile it: `null`")  # R2
             else:
-                self.check_inlined(source, line, d, win, waddr, inline, edited, report)
+                self.check_inlined(source, line, d, version, win, waddr, inline, edited, report)
         elif not excluded and not (_ADDRESS.fullmatch(waddr) and int(waddr, 16) >= DLL_BASE):
             classes = self.mac_classes(version)
             if d.scope and classes is not None and not {base_name(d.scope[0]), ALIASES.get(base_name(d.scope[0]))} & classes:
                 return  # R5: Mac has nothing of the class
             self.check_null(source, line, d, version, win, waddr, inline, edited, report)
 
-    def check_inlined(self, source, line, d, win, waddr, inline, edited, report):
-        if self.is_dead_local(source, d):
-            report("error", "inlined-without-use", "its own file never uses it: `null`")  # R3
-            return
+    def check_inlined(self, source, line, d, version, win, waddr, inline, edited, report):
         refs = self.look_up(source, line, d, win, waddr, edited)
         if refs and (refs.used or refs.is_dll_export):
             return
-        if refs and not inline:
-            if not self.is_used_on_mac_only(d):
-                report("error", "inlined-without-use", f"nothing in {win} refers to it, so nothing on Mac contained it: `null`")  # R4
+        if self.is_dead_local(source, d, refs):
+            report("error", "inlined-without-use", "its own file never uses it: `null`")  # R3
+        elif refs and not inline:
+            if self.is_used_on_mac_only(d) or self.corpus.live_caller(d, version):
+                return
+            sources = ("the sources only show that something of its name is used" if self.corpus.is_used(d)
+                       else "no decompiled source calls it")
+            report("review", "inlined-without-use", f"nothing in {win} calls its body directly and {sources}: check whether its "  # R4
+                   "byte pattern was inlined elsewhere before choosing `inlined` or `null`")
         elif not self.corpus.is_used(d) and not self.is_bare_checkout(d, waddr):
             report("review", "inlined-without-use", "nothing in the sources uses it: `null`, unless a function yet to be decompiled does")  # R4b
 
@@ -205,12 +212,25 @@ class NullInlinedChecks:
 
     # -- what the rules ask
 
-    def is_dead_local(self, source, d):
-        """Whether d can only be used by its own .cpp file, which does not."""
+    def is_finished(self, path):
+        """Whether configure.py says that all of a .cpp file is decompiled."""
+        if self.finished is None:
+            units = {"Matching": set(), "NonMatching": set(), "Equivalent": set()}
+            for state, name in _UNIT.findall(self.tree.text("configure.py")):
+                units[state].add("src/" + name)
+            self.finished = units["Matching"] - units["NonMatching"] - units["Equivalent"]
+        return path in self.finished
+
+    def is_dead_local(self, source, d, refs):
+        """Whether d can only be used by its own .cpp file, which does not.
+
+        Without `static` that takes a finished file, and a Windows binary without a call from any other file."""
         if is_header(source.path) or d.scope or not use_word(d) or any(True for _ in source.uses(d)):
             return False
         if re.search(r"\bstatic\b", d.head):
             return True
+        if refs is None or not self.is_finished(source.path):
+            return False
         return not any(is_header(s.path) and not o.scope for s, o in self.corpus.named(d)) and not self.corpus.is_used(d)
 
     def is_used_on_mac_only(self, d):

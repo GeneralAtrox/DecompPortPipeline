@@ -199,6 +199,11 @@ def totem(neutral: str = "null", helper: str = "inlined") -> dict[str, str]:
     return {TOTEM: header, UNIT: unit}
 
 
+def only_neutral(word: str) -> str:
+    """The header without its other functions: their Mac addresses are in no symbols.txt here."""
+    return "\n".join([*totem(neutral=word)[TOTEM].split("\n")[:4], "};", ""])
+
+
 def windows_program(calls: dict[int, int], stored: tuple[int, ...] = ()) -> bytes:
     """A PE32 file that is only good for reading: `calls` are {place: target} in .text, `stored` the words of .rdata."""
     base, code, size = 0x400000, 0x738000, 0x1000
@@ -222,13 +227,28 @@ GUARD_H = "class Guard\n{{\n\t// BW1W120 00401000 BW1M119 01000000\n\tvoid Calle
 CERTAIN = {
     "data-inlined": {UNIT: "// BW1W120 00935910 BW1M119 inlined\nstatic const float RadiusScale = 1.0f;\n"},
     "inlined-on-excluded": {UNIT: "#ifdef VERSION_BW1W130\n// BW1W130 00738300 BW1M119 inlined\nvoid Glove() {}\n#endif\nvoid Use() { Glove(); }\n"},
-    "inlined-without-use": {UNIT: "// BW1W120 00738300 BW1M119 inlined\nstatic void Unused() {}\n"},
+    "inlined-without-use": {UNIT: "// BW1W120 00738340 BW1M119 inlined\nstatic void Unused() {}\n"},
     "inline-marked-null": {"src/Black/Guard.h": GUARD_H.format("null"), "src/Black/Guard.cpp": "void Guard::Caller()\n{\n\tHelped();\n}\n"},
 }
 # The same places, with the word that is right.
 CERTAIN_RIGHT = {
     "data-inlined": {UNIT: "// BW1W120 00935910 BW1M119 null\nstatic const float RadiusScale = 1.0f;\n"},
     "inlined-on-excluded": {UNIT: "#ifdef VERSION_BW1W130\n// BW1W130 00738300 BW1M119 null\nvoid Glove() {}\n#endif\nvoid Use() { Glove(); }\n"},
-    "inlined-without-use": {UNIT: "// BW1W120 00738300 BW1M119 inlined\nstatic void Used() {}\nvoid Use() { Used(); }\n"},
+    "inlined-without-use": {UNIT: "// BW1W120 00738340 BW1M119 inlined\nstatic void Used() {}\nvoid Use() { Used(); }\n"},
     "inline-marked-null": {**CERTAIN["inline-marked-null"], "src/Black/Guard.h": GUARD_H.format("inlined")},
+}
+
+_CALLS_IT = "uint32_t {}()\n{{\n\treturn HasNonNeutralPlayer();\n}}\n"
+_LOCAL = "// BW1W120 {} BW1M119 inlined\nint Local(int value);\nint Local(int value)\n{{\n\treturn value;\n}}\n"
+_UNIT_IS = "    GameCodeObject({}, \"Black/TotemStatue.cpp\"),\n"
+# What is marked `inlined` without a use that is certain -> (files, level of `inlined-without-use`, part of its text).
+# The Windows binary calls 00738300, but neither 00738240 nor 00738340.
+UNCALLED = {
+    "nothing calls it": (totem("inlined"), "REVIEW", "check whether its byte pattern was inlined elsewhere"),
+    "a live caller contains it": ({**totem("inlined"), UNIT: _CALLS_IT.format("TotemStatue::Process")}, None, ""),
+    "a caller not known to be on Mac": ({**totem("inlined"), UNIT: _CALLS_IT.format("TotemStatue::Other")}, "REVIEW", "something of its name is used"),
+    "local, finished file": ({UNIT: _LOCAL.format("00738340"), "configure.py": _UNIT_IS.format("Matching")}, "ERROR", "its own file never uses it"),
+    "local, unfinished file": ({UNIT: _LOCAL.format("00738340"), "configure.py": _UNIT_IS.format("NonMatching")}, "REVIEW", "no decompiled source calls it"),
+    "local, called on Windows": ({UNIT: _LOCAL.format("00738300"), "configure.py": _UNIT_IS.format("Matching")}, None, ""),
+    "static, called on Windows": ({UNIT: _LOCAL.format("00738300").replace("int Local", "static int Local")}, None, ""),
 }

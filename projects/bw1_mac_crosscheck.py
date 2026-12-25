@@ -17,14 +17,17 @@ ERROR (exit 1):
                  a template instance or a C function that only shares the name is told apart by its signature.
   data-inlined   `inlined` on data: only a function can be inlined
   inlined-on-excluded  `inlined` where that Mac build has no such code: an `#if`, a Windows-only file, a pure virtual
-  inlined-without-use  `inlined` on a function that nothing calls, in the Windows binary or in its own .cpp file
+  inlined-without-use  `inlined` on a function of a single .cpp file that never uses it: a `static` one, or one that no
+                 header declares, if configure.py has the file as Matching. Never where the Windows binary calls it
   inline-marked-null   `null` on an inline function that a function with a Mac address calls
 REVIEW (exit 0, or 1 with --strict):
   false-null     the same, where only the name agrees: another template instance, or parameters that do not fit
   unparsed       `null`/`inlined` on something this script cannot name: check it by hand
   moved          `null`/`inlined`, but a similarly named class or function on Mac is still unclaimed
   signature      a type this script cannot resolve, or `uint32_t`/`int32_t`/... where Mac has a `long`
-  inlined-without-use  no use in the sources, where the Windows binary is absent or says nothing of inline copies
+  inlined-without-use  `inlined`, but the Windows binary never calls the function's body directly. That is no proof of
+                 `null`: its callers may contain it. Look for its byte pattern in them before choosing. Also a
+                 function that nothing in the sources uses, where that binary is absent or the function is inline
   inline-marked-null   `null` on an inline function that the Windows binary calls
   unjustified-null     `null` on a function that a function with a Mac address calls; without the Windows binary also
                  one that nothing in the sources calls although 1.00, linked with /OPT:REF, kept it
