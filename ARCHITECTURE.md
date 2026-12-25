@@ -298,12 +298,12 @@ D:\DecompilePipeline\
 │   ├── sh_standin.py            # Checks some functions of a file, with the game's own bytes for the others; never proof of the file
 │   ├── sh_function.py           # How near one function is to the game's while names may stand for any address; only for the probe
 │   ├── sh_fixtures.py           # Four small SuperH objects made by hand in SYSROF, ELF and COFF, and what a game has for them
-│   ├── sh_plants.py             # 45 faults that `dp.py sh2-verify --plant` must refuse, and the 20 files that it must accept
+│   ├── sh_plants.py             # 48 faults that `dp.py sh2-verify --plant` must refuse, and the 21 files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data
 │   ├── sh_gate_plants.py        # Five more, from its second gate: common symbols, other branches of `#if`, `({ ... })`, foreign switch bounds
 │   ├── sh_confirm_plants.py     # Six more, from its third gate: sizes behind an alignment, calls outside functions, divided statements, `__typeof__`, limits of other values
 │   ├── sh_recheck_plants.py     # Seven more, from its fourth gate: sizes in front of a known one, names behind types, casts and operators, switches cut short, extra functions
-│   ├── sh_closing_plants.py     # Six more, from its fifth gate: variables that are not there or beside foreign ones, `0[p]`, types in another branch, ends that undo no start
+│   ├── sh_closing_plants.py     # Nine more, from its fifth and sixth gates: variables that are not there or beside foreign ones, `0[p]`, `(q - q)[p]`, types in another branch, ends that undo no start or load a value
 │   ├── sh_outcomes.py           # What a checker made of a SuperH plant, and whether that is the refusal that was wanted
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter

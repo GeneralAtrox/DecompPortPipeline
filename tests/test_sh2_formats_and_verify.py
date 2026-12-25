@@ -152,8 +152,8 @@ def test_adapter_masks_and_padding():
 
 def test_every_plant_is_rejected_and_no_control():
     result = sh_plants.run_sh_plants()
-    assert (result.report.planted, result.report.rejected) == (45, 45), result.as_json()["survived"]
-    assert (result.report.controls, result.report.refused_controls) == (20, ())
+    assert (result.report.planted, result.report.rejected) == (48, 48), result.as_json()["survived"]
+    assert (result.report.controls, result.report.refused_controls) == (21, ())
     assert result.passed
 
 
@@ -388,7 +388,7 @@ def test_matrix_finds_the_flags_and_lists_the_open_ones(name, family, monkeypatc
 
 def test_command_line(capsys):
     assert dp.main(["sh2-verify", "--plant"]) == 0
-    assert "45/45 faults rejected, 0/20 controls refused" in capsys.readouterr().out
+    assert "48/48 faults rejected, 0/21 controls refused" in capsys.readouterr().out
     assert dp.main(["sh2-probe", "--image", "missing.bin", "--base", "06000000"]) == 2
     with pytest.raises(SystemExit):
         dp.main(["sh2-verify"])

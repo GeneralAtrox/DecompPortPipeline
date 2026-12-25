@@ -8,6 +8,8 @@ from projects.sh2_declared import OPEN, behind, text_at
 
 _LONG_OPERATORS = {"==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "->", "++", "--", "+=", "-=", "*=",
                    "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}  # fmt: skip
+# What these give is a number, also of two pointers
+NUMBER_OPERATORS = {"-", "==", "!=", "<", "<=", ">", ">=", "&&", "||"}
 _BEFORE_OPERAND = ("(", "*", "&", "+", "-", "!", "~")
 
 

@@ -1,4 +1,4 @@
-"""What the fifth gate of the SuperH checker found, on files that the real compilers make."""
+"""What the fifth and sixth gates of the SuperH checker found, on files that the real compilers make."""
 from __future__ import annotations
 
 import subprocess
@@ -12,11 +12,12 @@ import pytest
 from compilers.sh2_drivers import Sh2Compiler, Stage
 from formats.flat_image import FlatSpec, parse_flat_image
 from matching.multi_ver import CompilerUnavailable
-from matching.sh_fixtures import BSS_VA, TEXT_VA
+from matching.sh_fixtures import BSS_VA, TEXT_VA, words
 from matching.sh_link import link
+from matching.sh_pool import build_sh_code_map
 from matching.sh_verify import LAYOUT, UNMAPPED, ShFunction, ShTu, verify_sh_tu
 from projects.sh2_lint import DUPLICATE_TYPE, LOCAL_EXTERN, lint_object
-from tests.sh2_workspace import compiled, judge  # noqa: F401
+from tests.sh2_workspace import compiled, judge, stage_of  # noqa: F401
 
 GNU, SHC = "gnu_sh_2.9_990407", ("shc_5.1_r11", "shc_5.0_r26")
 ALL = (*SHC, GNU)
@@ -86,6 +87,37 @@ def test_no_subscript_hides_a_function(judge, source, unit):
     assert code == 1 and LOCAL_EXTERN in out and out.count("ERR_") == out.count(LOCAL_EXTERN)
 
 
+def of_value(value: str) -> str:
+    return f"""{TYPE}#ifdef NEVER
+typedef int P;
+typedef int work;
+#else
+int P(int a) {{ return a; }}
+#endif
+int f(int a) {{ F *p[1]; int *q = 0; __typeof__({value}) hidden; return a + (int)sizeof(hidden); }}
+"""
+
+
+NUMBERS = ["q - q", "q == q", "q != q", "q < q", "q && q", "((int *)0) - ((int *)0)"]
+OF_FUNCTIONS = [*(f"*({number})[p]" for number in NUMBERS), "(P)", "((P))", "(work)", "((work))", "(0, (P))"]
+OF_OTHERS = ["(q - q)[p]", "q - q", "(P) + 0", "&(P)", "(work) == p[0]", "((P), a)"]
+
+
+@pytest.mark.parametrize(
+    ("value", "is_function"), [*((v, True) for v in OF_FUNCTIONS), *((v, False) for v in OF_OTHERS)]
+)
+def test_only_a_value_that_is_a_function_declares_one(judge, value, is_function):
+    """The compiler says what each is: only a function has the size 1."""
+    source, header = of_value(value), "int work(int);\n"
+    unit = stage_of(GNU).compile(f'#include "game.h"\n{source}', ["-O2"], {"game.h": header}).unit()
+    code = next(section.data for section in unit.sections if section.executable)
+    assert (b"\x74\x01" in code[-8:] or b"\x70\x01" in code[-8:]) == is_function  # add #1
+    second = next(s.offset for s in unit.symbols if s.name == "f")
+    functions = [{"name": "P", "va": TEXT_VA}, {"name": "f", "va": TEXT_VA + second}]
+    result, out = judge(GNU, header, source, source, {}, ["-O2"], functions=functions)
+    assert (result, LOCAL_EXTERN in out, out.count("ERR_")) == ((1, True, 1) if is_function else (0, False, 0)), out
+
+
 PAIR = """struct Pair { int a; };
 struct Pair (pair_of)(int a) { struct Pair s; s.a = a; return s; }
 """
@@ -146,7 +178,7 @@ def ends(name: str, source: str, more: bytes = b"") -> tuple[set[str], set[str]]
 
 
 @pytest.mark.parametrize("name", SHC)
-@pytest.mark.parametrize("source", [FOUND, SAVED, LARGE, APART])
+@pytest.mark.parametrize("source", [FOUND, SAVED, LARGE, LARGE.replace("100", "9000"), APART])
 def test_the_unused_end_of_a_function_is_accepted(name, source):
     assert ends(name, source) == (set(), set())
 
@@ -154,6 +186,27 @@ def test_the_unused_end_of_a_function_is_accepted(name, source):
 @pytest.mark.parametrize("name", SHC)
 def test_a_function_behind_that_end_is_found(name):
     assert ends(name, FOUND, bytes.fromhex("000B0009")) == ({UNMAPPED}, {UNMAPPED})
+
+
+LEAF = "D004 2008 8B01 000B 0009 AFF9 0009 {} 000B 0009 12345678"
+FRAMED = "7FF8 D006 2008 8B02 7F08 000B 0009 AFF7 0009 {} 000B 0009 0009 12345678"
+SIZED = "D105 3F18 E007 D104 3F1C 000B 0009 {} 000B 0009 00008CA4"
+
+
+@pytest.mark.parametrize(
+    ("code", "is_end"),
+    [
+        *((LEAF.format(load), False) for load in ("D001", "DF01", "C701")),
+        *((FRAMED.format(f"{load} 7F08"), False) for load in ("D002", "DF02", "C702")),
+        (SIZED.format("D002 D101 3F1C"), False), (SIZED.format("D102 D101 3F1C"), False),
+        (SIZED.format("D102 3F1C 0009").replace("0009 000B 0009 0000", "000B 0009 0009 0000"), True),
+    ],
+)  # fmt: skip
+def test_a_function_that_loads_a_constant_is_no_end(code, is_end):
+    """It has a constant of the function in front of it, but not as a number for r15."""
+    code_map = build_sh_code_map(words(code), TEXT_VA, ">", [TEXT_VA])
+    [(first, stop)] = code_map.unreached()
+    assert code_map.is_dead_end(TEXT_VA, first, stop) == is_end
 
 
 # Compilers that take too long

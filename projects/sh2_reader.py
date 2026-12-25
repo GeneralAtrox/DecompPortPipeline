@@ -21,6 +21,7 @@ from projects.sh2_declared import (
     text_at,
 )
 from projects.sh2_operators import (
+    NUMBER_OPERATORS,
     behind_operator,
     colon,
     inside,
@@ -110,16 +111,23 @@ class Reader:
         return name.text not in KEYWORDS and None in scope.find(name.text, name.branch)
 
     def _shape(self, tokens: Sequence[Token], scope: Scope) -> Shapes:
-        """What a value is. With an operator in it, it is what one of its parts is."""
+        """What a value is. With an operator in it, it is what one of its parts is, or a number. Only
+        what stands behind the last comma counts, and that stays a function if it is one."""
+        *_, tokens = (), *pieces(tokens, ",")
         found, at, is_one = PLAIN, 0, True
         while at < len(tokens):
             shapes, end = self._operand(tokens, at, scope)
             found, is_one = (shapes if at == 0 else found | shapes), end >= len(tokens) and at == 0
+            if operator_at(tokens, end) in NUMBER_OPERATORS:
+                found |= PLAIN
             at = behind_operator(tokens, end)
         return found if is_one else as_value(found)
 
     def _operand(self, tokens: Sequence[Token], at: int, scope: Scope) -> tuple[Shapes, int]:
-        """The shape of the part at `at` that no operator divides, and where it ends."""
+        """The shape of the part at `at` that no operator divides, and where it ends: not behind the
+        last token, so that a caller can tell whether there is a part at all."""
+        if at >= len(tokens):
+            return PLAIN, len(tokens)
         text, after = text_at(tokens, at), text_at(tokens, at + 1)
         if text in ("*", "&", "+", "-", "!", "~"):
             shapes, end = self._operand(tokens, at + 1, scope)
@@ -132,7 +140,7 @@ class Reader:
                 return PLAIN, self._operand(tokens, at + 1, scope)[1]
             end = behind(tokens, at + 1)
             return PLAIN, self._behind_value(tokens, end, PLAIN, scope)[1] if is_other else end
-        if at >= len(tokens) or tokens[at].kind == "mark" and text != "(":
+        if tokens[at].kind == "mark" and text != "(":
             return PLAIN, at + 1
         end = at + 1
         is_type, is_other = self._is_type(tokens, at + 1, scope) if text == "(" else (False, True)
@@ -146,8 +154,8 @@ class Reader:
                     return shapes, far
                 value, end = self._shape(inside(tokens, at), scope), behind(tokens, at)
                 value, end = self._behind_value(tokens, end, value, scope)
-                # `(P)[0]`, or `(P) + x`, where `P` is a type in one branch of `#if` and none in another
-                return shapes | (as_value(value | others) if end < far else value), max(end, far)
+                # `(P)[0]`, or `(P) && x`, where `P` is a type in one branch of `#if` and none in another
+                return shapes | (as_value(value | others | PLAIN) if end < far else value), max(end, far)
             end = behind(tokens, end)
         elif text == "(":
             shapes, end = self._shape(inside(tokens, at), scope), behind(tokens, at)

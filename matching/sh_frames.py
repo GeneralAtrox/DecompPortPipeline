@@ -73,7 +73,8 @@ def is_unused_end(reach: Reach, before: int, first: int, words: Sequence[int], r
     """Whether `words`, which nothing reaches at `first`, are the end of the function in front of
     them, whose last instruction but for a delay slot is at `before`. That jumps or returns. An end
     that undoes nothing could be a function of its own, so it counts only behind a jump, and only if
-    the function returns somewhere else."""
+    the function returns somewhere else. A number that is loaded must be for r15: else the code
+    gives back a value, as a function does."""
     if before not in reach.code or before + 2 not in reach.slots or RTS not in words[:-1]:
         return False
     last, at = branch_of(read(before, 2) or 0, before), words.index(RTS)
@@ -82,16 +83,23 @@ def is_unused_end(reach: Reach, before: int, first: int, words: Sequence[int], r
         return False
     if not any(read(pc, 2) == RTS for pc in reach.code):
         return False
-    known = {ref.address for ref in reach.refs}
+    known = {(ref.address, ref.width) for ref in reach.refs}
     stack, size, restores = _Stack(read), 0, []
+    loaded: set[int] = set()  # registers with a number that r15 has not got yet
     for index, word in enumerate([*words[:at], *([slot] if slot != NOP else [])]):
         pc = first + 2 * index
         load, moved = pool_load(word, pc), 0 if restores else stack.moved(word, pc)
-        if moved > 0:
+        if moved > 0 and word >> 8 == 0x7F:
             size += moved
-        elif not restores and load and load.register not in _SAVED and load.address in known:
-            continue  # a number for r15, which the function has too
+        elif moved > 0 and word & 0xF00F == 0x300C and word >> 4 & 15 in loaded:
+            size += moved
+            loaded.remove(word >> 4 & 15)
+        elif (
+            not restores and load and load.width and load.register not in (*_SAVED, _STACK, *loaded)
+            and (load.address, load.width) in known
+        ):  # fmt: skip
+            loaded.add(load.register)  # a number for r15, which the function has too
         else:
             restores.append(word)
     is_padded = set(behind) <= {0, NOP} and 2 * len(behind) < LONGEST_PADDING
-    return Frame(tuple(restores), size) == frame and is_padded
+    return Frame(tuple(restores), size) == frame and is_padded and not loaded
