@@ -172,6 +172,8 @@ class AbsentChecks:
             if near:
                 self.report("review", "moved", source.path, line,
                             f"{d} says `{version} {word}`; unclaimed on Mac: " + ", ".join(self.show(s) for s in near[:3]), edited)
+        if not level:
+            self.check_null_vs_inlined(source, line, d, version, word, edited)
 
     def unowned(self, version, symbol, address):
         """Whether no comment gives the symbol, or only another one of the same Windows address."""

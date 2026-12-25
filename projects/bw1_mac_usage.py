@@ -1,0 +1,245 @@
+"""`null` or `inlined`: once Mac has no such symbol, whether anything uses the item tells which one is right.
+
+A function that something on Mac calls, but that has no address there, was `inlined`; one that nothing calls was
+dropped by the linker and is `null`. The Windows binary knows every caller, those not decompiled yet included, so
+it decides where it is present. The rules R1 to R7c are named where they are applied.
+"""
+from __future__ import annotations
+
+import re
+
+from projects.bw1_mac_null import (
+    Corpus,
+    is_guarded_for,
+    is_header,
+    is_inline_decl,
+    is_pure_virtual_decl,
+    is_windows_only_path,
+    line_guards,
+)
+from projects.bw1_mac_pe import DLL_BASE, DLLS, WindowsImages, Xrefs
+from projects.bw1_mac_source import IDENTIFIER, use_word
+from projects.bw1_mac_tree import CPP, VENDORED, ours
+from projects.bw1_mac_types import ALIASES, base_name
+
+SMALL = 100  # fewer Mac symbols than this are no real symbols.txt: a class missing there proves nothing
+_ADDRESS = re.compile(r"[0-9a-f]{8}")
+_PLACEHOLDER = re.compile(r"_?(?:fn|lbl|data)_")
+_MAC_CLASS = re.compile(r"__(?:Q\d)?(\d+)(?=[A-Za-z_])")
+_ABSENT_WORD = re.compile(r"BW1M(?:CI)?119 (?:null|inlined)")
+
+
+class TreeCorpus(Corpus):
+    """The whole checkout. A file is only parsed when a word that is asked for is in it."""
+
+    whole = True
+
+    def __init__(self, checker):
+        self.checker, self.paths, self.outside, self.by_name = checker, None, set(), None
+
+    def index(self):
+        """Which files have the words that the null and inlined comments of the touched files are about."""
+        checker, words = self.checker, set()
+        for path in checker.touched:
+            source = checker.source(path)
+            for d in source.decls:
+                if any(_ABSENT_WORD.search(source.lines[n - 1]) for n in d.comments) and (word := use_word(d)):
+                    words.add(word)
+        self.paths = {word: [] for word in words}
+        if checker.args.all:
+            for path in checker.touched:
+                for word in words.intersection(IDENTIFIER.findall(checker.tree.text(path))):
+                    self.paths[word].append(path)
+            self._look_outside(words)
+        else:
+            self._grep(sorted(words))
+
+    def _look_outside(self, words):
+        """The vendored files are not parsed: any mention there is a use."""
+        found = [path for path in self.checker.tree.grep("-l", "-I", "-e", ".", paths=VENDORED) if path.lower().endswith(CPP)]
+        self.checker.tree.load(found)
+        for path in found:
+            self.outside |= words.intersection(IDENTIFIER.findall(self.checker.tree.text(path)))
+
+    def _grep(self, words):
+        for at in range(0, len(words), 200):  # a command line has its limits
+            some = words[at:at + 200]
+            hits = self.checker.tree.grep("-o", "-w", "-I", "-E", "|".join(some))
+            for path, _, word in {hit.rpartition(":") for hit in hits}:
+                if ours(path):
+                    self.paths.setdefault(word, []).append(path)
+                elif path.lower().endswith(CPP):
+                    self.outside.add(word)
+            for word in some:
+                self.paths.setdefault(word, [])
+
+    def having(self, word):
+        if self.paths is None:
+            self.index()
+        if word not in self.paths:
+            self._grep([word])
+        self.checker.tree.load(self.paths[word])
+        return map(self.checker.source, sorted(self.paths[word]))
+
+    def named(self, d):
+        if not self.checker.args.all:
+            return super().named(d)
+        if self.by_name is None:
+            self.by_name = {}
+            for path in self.checker.touched:
+                source = self.checker.source(path)
+                for one in source.decls:
+                    self.by_name.setdefault(one.name, []).append((source, one))
+        return self.by_name.get(d.name, [])
+
+    def is_used(self, d):
+        return super().is_used(d) or use_word(d) in self.outside
+
+
+class NullInlinedChecks:
+    """The part of `Checker` that judges `null` against `inlined` where `check_absent` found no Mac symbol."""
+
+    def start_usage(self):
+        self.corpus = TreeCorpus(self)
+        self.images = WindowsImages(self.repo, self.main)
+        self.live_windows = set()  # (Windows version, address) of every comment that also gives a Mac address
+        self.skipped_pe, self.classes = {}, {}  # skipped_pe: (file, line) -> what was looked for
+
+    def missing_binaries(self):
+        return "no " + ", ".join(sorted(set(self.skipped_pe.values())))
+
+    def mac_classes(self, version):
+        """The outermost class of every Mac symbol, or None if there are too few symbols to tell."""
+        if version not in self.classes:
+            mac, found = self.mac(version), set()
+            for raw in mac.by_raw:
+                for m in _MAC_CLASS.finditer(raw):
+                    found.add(base_name(raw[m.end():m.end() + int(m[1])]))
+            self.classes[version] = found if len(mac.symbols) >= SMALL else None
+        return self.classes[version]
+
+    def xrefs(self, win, address, d):
+        """What refers to a Windows address; `present` is False without a binary that has it."""
+        module = None
+        if address >= DLL_BASE:
+            folders = d.path.split("/")
+            module = next((name for name in DLLS if any(one.startswith(name) for one in folders)), None)
+            if module is None:
+                return Xrefs(None)
+        image = self.images.image(win, module) if win.startswith("BW1W") else None
+        return Xrefs(image, address, self.windows(win).functions.get(module, []) if image else [])
+
+    def look_up(self, source, line, d, win, waddr, edited):
+        """The xrefs of an 8-digit address, else None; a missing binary is noted for the summary."""
+        if not _ADDRESS.fullmatch(waddr):
+            return None
+        found = self.xrefs(win, int(waddr, 16), d)
+        if found.present:
+            return found
+        if edited:
+            self.skipped_pe[source.path, line] = f"orig/{win}/" + ("*.dll" if int(waddr, 16) >= DLL_BASE else "*-decrypted.exe")
+        return None
+
+    def check_null_vs_inlined(self, source, line, d, version, word, edited):
+        m = source.comments[line]
+        win, waddr = m.group("win"), m.group("waddr").lower()
+
+        def report(level, kind, why):
+            self.report(level, kind, source.path, line, f"{d or source.lines[line - 1].strip()} says `{version} {word}`, but {why}", edited)
+
+        if d is None or d.kind == "data":
+            known = self.windows(win).by_address.get(int(waddr, 16), ()) if win.startswith("BW1W") and _ADDRESS.fullmatch(waddr) else ()
+            if word == "inlined" and (d or known and not any(code for _, code in known)):
+                report("error", "data-inlined", "data can't be inlined: a Mac address, or `null`")  # R1
+            return
+        if d.kind != "function":
+            return
+        excluded = (is_guarded_for(line_guards(source)[0][line], version) or is_windows_only_path(source.path)
+                    or is_pure_virtual_decl(d, waddr))
+        inline = is_inline_decl(d, waddr) or any(
+            is_inline_decl(o) for _, o in self.corpus.named(d) if o is not d and o.scope == d.scope and o.params == d.params and o.const == d.const)
+        if word == "inlined":
+            if excluded:
+                report("error", "inlined-on-excluded", "that build does not compile it: `null`")  # R2
+            else:
+                self.check_inlined(source, line, d, win, waddr, inline, edited, report)
+        elif not excluded and not (_ADDRESS.fullmatch(waddr) and int(waddr, 16) >= DLL_BASE):
+            classes = self.mac_classes(version)
+            if d.scope and classes is not None and not {base_name(d.scope[0]), ALIASES.get(base_name(d.scope[0]))} & classes:
+                return  # R5: Mac has nothing of the class
+            self.check_null(source, line, d, version, win, waddr, inline, edited, report)
+
+    def check_inlined(self, source, line, d, win, waddr, inline, edited, report):
+        if self.is_dead_local(source, d):
+            report("error", "inlined-without-use", "its own file never uses it: `null`")  # R3
+            return
+        refs = self.look_up(source, line, d, win, waddr, edited)
+        if refs and (refs.used or refs.is_dll_export):
+            return
+        if refs and not inline:
+            if not self.is_used_on_mac_only(d):
+                report("error", "inlined-without-use", f"nothing in {win} refers to it, so nothing on Mac contained it: `null`")  # R4
+        elif not self.corpus.is_used(d) and not self.is_bare_checkout(d, waddr):
+            report("review", "inlined-without-use", "nothing in the sources uses it: `null`, unless a function yet to be decompiled does")  # R4b
+
+    def check_null(self, source, line, d, version, win, waddr, inline, edited, report):
+        if inline and (caller := self.corpus.live_caller(d, version)):
+            report("error", "inline-marked-null", f"{caller} has a Mac address and calls it: `inlined`")  # R6a
+            return
+        refs = self.look_up(source, line, d, win, waddr, edited)
+        if inline:
+            if refs and refs.rel_callers:
+                report("review", "inline-marked-null", f"{len(refs.rel_callers)} call(s) in {win} reach it: "  # R6b
+                       "`inlined`, unless Mac has none of the callers")
+        elif refs:
+            live = [one for one in dict.fromkeys(refs.rel_callers) if one and (win, f"{one:08x}") in self.live_windows]
+            live = [one for one in live if not self.is_call_excluded(d, version, win, one)]
+            if live:  # else R7a: nothing refers to it, or only what is itself not known to be on Mac
+                report("review", "unjustified-null", "functions with a Mac address call it in "  # R7b
+                       f"{win}: " + ", ".join(f"{one:08x}" for one in live[:3]))
+        elif caller := self.corpus.live_caller(d, version):
+            report("review", "unjustified-null", f"{caller} has a Mac address and calls it: `inlined`")  # R7c
+        elif self.survived_opt_ref(win, waddr) and not self.corpus.is_used(d):
+            report("review", "unjustified-null", "1.00 kept it although its linker dropped what nothing uses: "  # R7c
+                   "a function yet to be decompiled calls it")
+
+    # -- what the rules ask
+
+    def is_dead_local(self, source, d):
+        """Whether d can only be used by its own .cpp file, which does not."""
+        if is_header(source.path) or d.scope or not use_word(d) or any(True for _ in source.uses(d)):
+            return False
+        if re.search(r"\bstatic\b", d.head):
+            return True
+        return not any(is_header(s.path) and not o.scope for s, o in self.corpus.named(d)) and not self.corpus.is_used(d)
+
+    def is_used_on_mac_only(self, d):
+        """Whether an `#ifdef __APPLE__` part uses d, which no Windows binary can show."""
+        word = use_word(d)
+        return word is not None and any(
+            any("__APPLE__" in one for one in line_guards(s)[0][s.line_of(at)]) for s in self.corpus.having(word) for at in s.uses(d))
+
+    def is_bare_checkout(self, d, waddr):
+        """A handful of symbols and no .cpp file for the header: a missing use of an inline function shows nothing."""
+        if waddr != "inlined" or self.args.strict or len(self.mac("BW1M119").symbols) >= SMALL:
+            return False
+        return not is_header(d.path) or not self.tree.text(re.sub(r"\.\w+$", ".cpp", d.path))
+
+    def is_call_excluded(self, d, version, win, address):
+        """Whether the caller's source shows that Mac's version of it does not call d."""
+        if re.search(r"\boperator\s*(?:new|delete)\b", d.head):
+            return True  # the NEW macro passes a file and a line only on Windows
+        word = use_word(d)
+        callers = {(tuple(map(base_name, w.scope)), w.name) for w, code in self.windows(win).at(f"{address:08x}") if code}
+        if not word or not callers:
+            return False
+        sites = [(s, at) for s in self.corpus.having(word) for at in s.uses(d)
+                 if (one := s.enclosing(at)) and (tuple(map(base_name, one.scope)), one.name) in callers]
+        return bool(sites) and all(is_guarded_for(line_guards(s)[0][s.line_of(at)], version) for s, at in sites)
+
+    def survived_opt_ref(self, win, waddr):
+        """Whether 1.00, the one build linked with /OPT:REF, has the function at a Windows address."""
+        if not win.startswith("BW1W") or not _ADDRESS.fullmatch(waddr):
+            return False
+        names = {raw for raw, _ in self.windows(win).by_address.get(int(waddr, 16), ()) if not _PLACEHOLDER.match(raw)}
+        return win == "BW1W100" or not names.isdisjoint(self.windows("BW1W100").raw)

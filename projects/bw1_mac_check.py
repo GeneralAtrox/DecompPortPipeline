@@ -11,9 +11,10 @@ from projects.bw1_mac_source import MAC_OF, MAC_SLOT, WORDS, Source
 from projects.bw1_mac_symbols import Mac
 from projects.bw1_mac_tree import HEADER_KINDS, ours, strip_line_comment
 from projects.bw1_mac_types import base_name, same_scope
+from projects.bw1_mac_usage import NullInlinedChecks
 
 
-class Checker(AbsentChecks, CalleeChecks):
+class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks):
     def __init__(self, repo, tree, touched, args, main):
         self.repo, self.tree, self.touched, self.args, self.main = repo, tree, touched, args, main
         self.errors, self.reviews, self.untouched, self.checklist = [], [], [], []
@@ -22,6 +23,7 @@ class Checker(AbsentChecks, CalleeChecks):
         self.win_of = {"BW1M119": "BW1W120", "BW1MCI119": "BW1WCI"}
         self.typedefs, self.claimed_by = set(), defaultdict(dict)
         self.skipped_callees = 0
+        self.start_usage()
 
     def source(self, path):
         if path not in self.sources:
@@ -174,6 +176,8 @@ class Checker(AbsentChecks, CalleeChecks):
                 load.result()
             for hit in grep.result():
                 m = re.match(r"(?:BW1W\S+ (\S+) )?(BW1M\S+) (\S+)(?: \((.*)\))?", hit)
+                if m.group(1):
+                    self.live_windows.add((hit.split(" ", 1)[0], m.group(1)))
                 key = m.group(4) if m.group(4) in self.mac("BW1M119").modules or m.group(2) != "BW1M119" else None, int(m.group(3), 16)
                 self.claimed_by[m.group(2)].setdefault(key, set()).add(m.group(1))
             for hit in typedefs.result():

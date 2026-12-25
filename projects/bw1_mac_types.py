@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 BUILTIN = {"void", "bool", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "wchar_t", "__int64"}
 TYPEDEFS = {
@@ -159,10 +160,14 @@ def base_name(name):
     return name.split("<", 1)[0]
 
 
+@lru_cache(maxsize=None)
+def scope_key(scope):
+    return re.sub("_+", "_", "_".join(ALIASES.get(base_name(p), base_name(p)) for p in scope))
+
+
 def same_scope(ours, mac):
     """Class names compared without template arguments; CodeWarrior sees some nested classes as Outer_Inner."""
-    ours, mac = ([ALIASES.get(base_name(p), base_name(p)) for p in scope] for scope in (ours, mac))
-    return ours == mac or re.sub("_+", "_", "_".join(ours)) == re.sub("_+", "_", "_".join(mac))
+    return scope_key(tuple(ours)) == scope_key(tuple(mac))
 
 
 def type_name(name):

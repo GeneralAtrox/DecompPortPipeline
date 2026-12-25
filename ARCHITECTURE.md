@@ -262,6 +262,8 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_crosscheck.py    # Its Mac cross-check by command line, which `bw1_gates.py` runs where the checkout has none of its own
 │   ├── bw1_mac_check.py         # Every address comment, declaration and body that a change touches, against the Mac symbols
 │   ├── bw1_mac_absent.py        # Whether a `null` or `inlined` is false: which Mac symbols could be the same item
+│   ├── bw1_mac_usage.py         # Whether such an item should say `null` or `inlined`: what calls it, in the Windows binary and in the sources
+│   ├── bw1_mac_pe.py            # What refers to an address of the Windows programs and DLLs, read as data
 │   ├── bw1_mac_callees.py       # What the Mac body of a function calls against what ours names
 │   ├── bw1_mac_source.py        # Declarations, bodies and address comments of one C++ file, without a compiler
 │   ├── bw1_mac_symbols.py       # What the Windows and Mac symbols.txt name at each address
@@ -269,7 +271,7 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_pef.py           # The Mac executable's PEF containers as data: code and imports
 │   ├── bw1_mac_tree.py          # Files of a checkout on disk or at a revision, and the lines a change edits
 │   ├── bw1_comments.py          # The comments that it writes itself, by their whole form
-│   ├── bw1_mac_null.py          # Fail-closed BW1 Mac `null`-vs-`inlined` gate (inline/unguarded `null` and dead `inlined` checks)
+│   ├── bw1_mac_null.py          # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `bw1_mac_usage.py`
 │   ├── bw1_mac_null_plants.py   # Planted faults and positive controls for `bw1_mac_null.py`, wired into `dp.py audit --plant`
 │   ├── bw1_relink.py            # Its five Windows builds linked again in a temp folder, against 25 SHA-1s
 │   ├── bw1_judges.py            # Ground A before the real Mode A and Mode B judges

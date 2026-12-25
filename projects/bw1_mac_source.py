@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import bisect
 import re
+from functools import cached_property
 
 from projects.bw1_mac_types import (
     FIXED,
@@ -49,7 +50,7 @@ class Decl:
     """A declaration or definition. kind is function, data or other."""
 
     __slots__ = ("path", "start", "head_end", "end", "scope", "name", "params", "const", "kind", "body", "init", "head",
-                 "comments", "virtual", "template", "fixed", "tparams", "c_linkage")
+                 "comments", "virtual", "template", "fixed", "tparams", "c_linkage", "offset")
 
     def qualified(self):
         return "::".join((*self.scope, self.name))
@@ -60,6 +61,23 @@ class Decl:
         name = next((f"operator {op}" if op[0].isalpha() else f"operator{op}" for op, mangled in OPERATORS.items() if mangled == self.name), name)
         params = "(" + ", ".join(self.params) + ")" if self.params is not None else ""
         return "::".join((*self.scope, name)) + params + (" const" if self.const else "")
+
+
+def use_word(d):
+    """The identifier that a use of d has to spell: its class for a constructor, None for an operator."""
+    if d.name in ("__ct", "__dt"):
+        return base_name(d.scope[-1]) if d.scope else None
+    return d.name if re.fullmatch(r"[A-Za-z_]\w*", d.name) and not re.search(r"\boperator\b", d.head) else None
+
+
+def word_offsets(text, word):
+    """Where a whole word stands. `str.find` is many times faster than a pattern that starts with `\\b`."""
+    at = text.find(word)
+    while at >= 0:
+        end = at + len(word)
+        if not (at and (text[at - 1].isalnum() or text[at - 1] == "_")) and not (text[end:end + 1].isalnum() or text[end:end + 1] == "_"):
+            yield at
+        at = text.find(word, end)
 
 
 def match_close(text, at, open_, close):
@@ -147,6 +165,10 @@ def parse_decl(head, scope):
     return ("data", (*scope, *parts[:-1]), parts[-1], None, False, False, template, ())
 
 
+IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+\w+(?:\([^)]*\))?((?:\\\n|[^\n])*)", re.M)
+
+
 def template_params(head):
     """The parameter names of the `template <...>` headers in a statement head."""
     names = set()
@@ -180,11 +202,58 @@ class Source:
                 m = COMMENT.match(line)
                 if m:
                     self.comments[number] = m
-        self.decls = []
+        self.decls, self.guards = [], None  # guards: for `bw1_mac_null.line_guards`
         self.scan()
 
     def line_of(self, offset):
         return bisect.bisect_right(self.starts, offset)
+
+    # -- where a name is used
+
+    @cached_property
+    def macros(self):
+        """[(offset, body)] of each #define, which `text` blanks."""
+        return [(m.start(1), m[1]) for m in DEFINE.finditer("\n".join(self.lines)) if m[1].strip()]
+
+    @cached_property
+    def declared(self):
+        """{name: decls of this file}"""
+        found = {}
+        for d in self.decls:
+            found.setdefault(d.name, []).append(d)
+        return found
+
+    @cached_property
+    def bodies(self):
+        return sorted((d.offset + len(d.head), d.offset + len(d.head) + len(d.body), d) for d in self.decls if d.body)
+
+    def enclosing(self, offset):
+        """The function whose body or initialiser list holds an offset, or None."""
+        at = bisect.bisect_right(self.bodies, offset, key=lambda body: body[2].offset) - 1
+        return self.bodies[at][2] if at >= 0 and offset < self.bodies[at][1] else None
+
+    def uses(self, d):
+        """Offsets where the name of d stands, other than as the name that a declaration gives.
+
+        A constructor or destructor is used wherever its class is named as a type."""
+        special = d.name in ("__ct", "__dt")
+        word = use_word(d)
+        if word is None:
+            return
+        own = set()
+        for other in self.declared.get(d.name, ()):
+            pattern = rf"\b{re.escape(word)}\b" + (r"(?=\s*\()" if other.kind == "function" else "")
+            if m := re.search(pattern, other.head):
+                own.add(other.offset + m.start())
+        for at in word_offsets(self.text, word):
+            if at in own or special and (
+                    self.text[at - 1:at] == "~" or re.match(r"\s*::", self.text[at + len(word):at + len(word) + 20])
+                    or re.search(r"\b(?:class|struct)\s+(?:[A-Z][A-Z_0-9]+\s+)?$", self.text[max(0, at - 60):at])):
+                continue
+            yield at
+        for start, body in self.macros:
+            for at in word_offsets(body, word):
+                yield start + at
 
     def add(self, start, head_end, end, scope, body, orphan_from, tparams=frozenset(), c_linkage=False):
         first = start
@@ -213,7 +282,7 @@ class Source:
         d = Decl()
         d.path, d.start, d.head_end, d.end = self.path, self.line_of(first), self.line_of(head_end), self.line_of(end)
         d.kind, d.scope, d.name, d.params, d.const, d.virtual, d.template, d.fixed = parsed
-        d.head, d.body, d.comments = head, body, sorted(comment_lines)
+        d.head, d.body, d.comments, d.offset = head, body, sorted(comment_lines), first
         d.tparams = tparams | template_params(head)
         d.c_linkage = c_linkage or self.path.lower().endswith(".c") or bool(re.search(r"\bextern\s*\"", self.text[start:head_end]))
         self.decls.append(d)

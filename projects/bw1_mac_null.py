@@ -1,27 +1,33 @@
-"""Deterministic, fail-closed BW1 Mac `null`-vs-`inlined` enforcement gate.
+"""Repo-less BW1 Mac `null`-vs-`inlined` gate, and the rules it shares with `bw1_mac_usage.py`.
 
-Enforces Sandman's BW1 rule for `// BW1W... BW1M...` annotations:
-  - `<8-hex-addr>`: standalone symbol/body exists in the Mac binary.
-  - `inlined`: no standalone body in the Mac binary, and used/inlined at call sites in C++.
-  - `null`: ONLY when the item cannot exist in that Mac build (Windows-only/post-Mac `#if`
-    guard, Windows-only path, or pure virtual `purecall`).
+Sandman's rule for `// BW1W... BW1M...` annotations:
+  - `<8-hex-addr>`: a standalone symbol exists in the Mac binary.
+  - `inlined`: a function with no body of its own on Mac, whose callers there contain it.
+  - `null`: the item is not in that Mac build at all.
+
+Whether Mac's linker dropped an unused function can't be told from the changed files alone. So a `ban` is only
+what they prove by themselves; the rest is a `review`, which `bw1_mac_crosscheck.py` settles with the whole tree.
 """
 from __future__ import annotations
 
 import ast
 import operator
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import PurePosixPath
-from typing import NamedTuple
 
-from modes.lint_text import Finding, blanked, comments, joined, line_of
+from modes.lint_text import Finding, comments, joined, line_of
+from projects.bw1_mac_pe import DLL_BASE
+from projects.bw1_mac_source import FUNCTION, Decl, Source, use_word
+from projects.bw1_mac_types import base_name
 
 HEADERS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
 _SLOT = re.compile(r"\b(BW1(?:W(?:\d{3}|CI)|M(?:\d{3}|CI119))):?\s+(0x[0-9a-fA-F]{1,8}|[0-9a-fA-F]{8}|null|inlined|purecall)\b")
+_HEX = re.compile(r"(?:0x)?[0-9a-fA-F]{1,8}")
+_INCLUDE_GUARD = re.compile(r"!\s*defined\s*\(?\s*\w*(?:_H_{0,2}|_HPP|_INCLUDED\w*)\s*\)?", re.IGNORECASE)
+_NOT_A_TYPE = re.compile(r"\b(?:return|else|case|new|and|or|not|throw|do)$|&&$|\*\s*$|&$")
 _PP = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 _INLINE_KW = re.compile(r"\b(?:inline|__inline|__forceinline)\b")
-_NON_SPACE = re.compile(r"\S")
 _WIN_PATH_CAMEL = re.compile(
     r"(?<![A-Za-z])(?:Win32|Win64|WinMain|WinSock|Windows|DirectX|Direct3D|DirectDraw"
     r"|DirectSound|DirectInput|D3D\d*|DDraw|DSound|DInput|LHDLL|LHWin)(?![a-z])"
@@ -30,14 +36,8 @@ _WIN_PATH_SEG = frozenset("win32 win64 winmain winsock windows directx direct3d 
 _WIN_MACROS = frozenset("_WIN32 WIN32 _WIN64 WIN64 _WINDOWS WINDOWS __WIN32__ __WINDOWS__ _MSC_VER TARGET_LHDLL USE_WINDOWS_MESSAGEBOX __RADWIN__ __RADNT__".split())
 _MAC_MACROS = frozenset("__APPLE__ MACOS _MACOS TARGET_OS_MAC __MACOS__ __MWERKS__ __RADMAC__ __RADMACOSX__".split())
 _VERSION_INDEX = {"VERSION_BW1W100": 0, "VERSION_BW1W110": 1, "VERSION_BW1W120": 2, "VERSION_BW1W130": 3, "VERSION_BW1WCI": 4}
-_NON_FUNC = re.compile(r"^\s*(?:typedef|using|friend|class|struct|union|enum|namespace|static_assert)\b")
-_DECLSPEC = re.compile(r"__?declspec\s*\([^)]*\)")
-_FN_NAME = re.compile(r"(?:operator\s*(?:\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|[^\s\w(]{1,3}|[A-Za-z_][\w:*& ]+?)|~?\s*[A-Za-z_]\w*)\s*$")
 _AST_OPS = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
-_CALL_PREFIX_BAD = frozenset("return delete new throw goto case else do".split())
 _DEFINED = re.compile(r"\bdefined\s*\(\s*([A-Za-z_]\w*)\s*\)|\bdefined\s+([A-Za-z_]\w*)")
-_DeclInfo = NamedTuple("_DeclInfo", [("start", int), ("end", int), ("line", int), ("is_func", bool), ("is_inline", bool), ("is_pure_virtual", bool), ("fn_name", str | None), ("enclosing_class", str | None)])
-_Annotation = NamedTuple("_Annotation", [("line", int), ("win_slots", tuple[tuple[str, str], ...]), ("mac_slots", tuple[tuple[str, str], ...]), ("guards", tuple[str, ...]), ("decl", _DeclInfo | None)])
 
 
 def is_windows_only_path(path: str) -> bool:
@@ -81,12 +81,22 @@ def _eval_pp(expr: str, version: int) -> bool | None:
     return walk(root)
 
 
-def _is_guarded_for(guards: tuple[str, ...], mac_build: str) -> bool:
-    versions = (4,) if "CI" in mac_build else (0, 1)
-    return any(all(_eval_pp(expr, v) is False for v in versions) for expr in guards)
+def _versions(mac_build: str) -> tuple[int, ...]:
+    return (4,) if "CI" in mac_build else (0, 1)
 
 
-def _guards_by_line(whole: str) -> tuple[list[tuple[str, ...]], set[int]]:
+def is_guarded_for(guards: tuple[str, ...], mac_build: str) -> bool:
+    """Whether some `#if` around a line keeps it out of `mac_build`."""
+    return any(all(_eval_pp(expr, v) is False for v in _versions(mac_build)) for expr in guards)
+
+
+def is_compiled_for(guards: tuple[str, ...], mac_build: str) -> bool:
+    """Whether every `#if` around a line is known to let it into `mac_build`."""
+    return all(_INCLUDE_GUARD.fullmatch(expr.strip()) or all(_eval_pp(expr, v) is True for v in _versions(mac_build)) for expr in guards)
+
+
+def guards_by_line(whole: str) -> tuple[list[tuple[str, ...]], set[int]]:
+    """([the `#if` conditions around each line, from line 1], the lines of `#elif`, `#else` and `#endif`)"""
     lines = whole.split("\n")
     guards: list[tuple[str, ...]] = [()] * (len(lines) + 1)
     breaks, stack = set(), []
@@ -113,188 +123,204 @@ def _guards_by_line(whole: str) -> tuple[list[tuple[str, ...]], set[int]]:
     return guards, breaks
 
 
-def _blank_pp_lines(code: str, keep_defines: bool = False) -> str:
-    return "\n".join(
-        ln if not ln.lstrip().startswith("#") else (
-            " " * len(m[1]) + ln[len(m[1]) :]
-            if keep_defines and (m := re.match(r"^([ \t]*#[ \t]*define[ \t]+[A-Za-z_]\w*(?:\([^)]*\))?)", ln))
-            else " " * len(ln)
-        )
-        for ln in code.split("\n")
+def line_guards(source: Source) -> tuple[list[tuple[str, ...]], set[int]]:
+    if source.guards is None:
+        source.guards = guards_by_line("\n".join(source.lines))
+    return source.guards
+
+
+def slots(line: str) -> list[tuple[str, str]]:
+    """[(build, address or word)] of an address comment."""
+    return _SLOT.findall(line)
+
+
+def is_header(path: str) -> bool:
+    return PurePosixPath(path.replace("\\", "/")).suffix.lower() in HEADERS
+
+
+def is_out_of_class(d: Decl) -> bool:
+    """Whether d is written `Class::Name(...)`."""
+    found = FUNCTION.search(d.head)
+    return bool(found) and "::" in found["name"]
+
+
+def is_inline_decl(d: Decl, waddr: str = "") -> bool:
+    """Whether a declaration by itself says that callers may contain the function."""
+    return (
+        waddr == "inlined" or bool(_INLINE_KW.search(d.head)) or d.template or bool(d.tparams)
+        or d.body is not None and (is_header(d.path) or bool(d.scope) and not is_out_of_class(d))
     )
 
 
-def _brace_spans(code_no_pp: str) -> list[tuple[int, int, str | None]]:
-    spans, stack, stmt_start = [], [], 0
-    for m in re.finditer(r"[{};:]", code_no_pp):
-        ch, pos = m[0], m.start()
-        if ch == "{":
-            head = _DECLSPEC.sub(" ", code_no_pp[stmt_start:pos])
-            cls = None
-            if "(" not in head and "=" not in head:
-                cm = re.search(r"\b(?:class|struct|union)\s+([A-Za-z_]\w*)\b", head)
-                cls = cm[1] if cm else ("<anon>" if re.search(r"\b(?:class|struct|union)\s*$", head) else None)
-            stack.append((pos, cls))
-        elif ch == "}" and stack:
-            open_off, cls = stack.pop()
-            spans.append((open_off, pos, cls))
-        if ch in "{};" or (ch == ":" and re.search(r"\b(?:public|private|protected)\s*$", code_no_pp[stmt_start:pos])):
-            stmt_start = pos + 1
-    return spans
+def is_pure_virtual_decl(d: Decl, waddr: str = "") -> bool:
+    return d.kind == "function" and d.body is None and (waddr == "purecall" or bool(re.search(r"=\s*0\s*$", d.head)))
 
 
-def _parse_head(head: str) -> tuple[bool, str | None]:
-    clean = re.sub(r"^\s*(?:(?:public|private|protected)\s*:\s*)+", "", _DECLSPEC.sub(" ", head))
-    if clean.lstrip().startswith("template") and (lt := clean.find("<")) >= 0:
-        depth = 0
-        for idx in range(lt, len(clean)):
-            depth += (clean[idx] == "<") - (clean[idx] == ">")
-            if depth == 0:
-                clean = clean[idx + 1 :]
-                break
-    if _NON_FUNC.match(clean) or (lp := clean.find("(")) < 0:
-        return False, None
-    if re.search(r"\boperator\s*$", clean[:lp]) and (op_call := re.match(r"\(\s*\)\s*\(", clean[lp:])):
-        lp += op_call.end() - 1
-    before_lp, eq = clean[:lp], re.search(r"(?<![=!<>+\-*/&|^%])=(?!=)", clean)
-    if (eq and eq.start() < lp and "operator" not in before_lp) or re.match(r"\s*(?:[A-Za-z_]\w*\s*::\s*)?\*", clean[lp + 1 :]):
-        return False, None
-    if not (m := _FN_NAME.search(before_lp)):
-        return False, None
-    name = re.sub(r"\s+", " ", m[0].strip())
-    if name.startswith("operator ") and (tail := name[9:].strip()) and not tail[0].isalpha():
-        return True, "operator" + tail.replace(" ", "")
-    return True, ("~" + name[1:].strip() if name.startswith("~") else name)
+def _scope(d: Decl) -> tuple[str, ...]:
+    return tuple(base_name(part) for part in d.scope)
 
 
-def _pair_decl(
-    whole: str, code_no_pp: str, end: int, line: int,
-    breaks: set[int], spans: list[tuple[int, int, str | None]], is_header: bool,
-) -> _DeclInfo | None:
-    if not (m := _NON_SPACE.search(code_no_pp, end)) or m[0] == "}":
-        return None
-    start, dline = m.start(), line_of(whole, m.start())
-    if any(line < br < dline for br in breaks):
-        return None
-    paren = bracket = 0
-    dpos, delim = -1, ""
-    for idx in range(start, len(code_no_pp)):
-        ch = code_no_pp[idx]
-        paren += (ch == "(") - (ch == ")" and paren > 0)
-        bracket += (ch == "[") - (ch == "]" and bracket > 0)
-        if paren == 0 and bracket == 0 and ch in ";{}":
-            dpos, delim = idx, ch
-            break
-    if delim not in (";", "{"):
-        return None
-    head = code_no_pp[start:dpos]
-    is_func, fn_name = _parse_head(head)
-    match_span = next((s for s in spans if s[0] == dpos), None) if delim == "{" else None
-    decl_end = (match_span[1] + 1) if match_span else (dpos + 1)
-    inner = [s for s in spans if s[0] < start < s[1]]
-    enclosing = min(inner, key=lambda s: s[1] - s[0])[2] if inner else None
-    is_inline = bool(_INLINE_KW.search(head)) or (delim == "{" and is_func and (enclosing is not None or is_header))
-    return _DeclInfo(start, decl_end, dline, is_func, is_inline, delim == ";" and is_func and bool(re.search(r"=\s*0\s*$", head)), fn_name, enclosing)
+class Corpus:
+    """Some files of the project, and who declares and calls a function in them."""
+
+    whole = False  # whether these are all files, so that a name declared once is that one function's
+
+    def __init__(self, sources: Iterable[Source] = ()):
+        self.sources = tuple(sources)
+
+    def having(self, word: str) -> Iterable[Source]:
+        """The files that contain a word."""
+        return [s for s in self.sources if any(word in line for line in s.lines)]
+
+    def named(self, d: Decl) -> list[tuple[Source, Decl]]:
+        """Every declaration of d's name, in any class."""
+        word = use_word(d)
+        return [(s, o) for s in self.having(word) for o in s.declared.get(d.name, ())] if word else []
+
+    def is_used(self, d: Decl) -> bool:
+        """Whether anything but a declaration spells d's name. Another class's method of that name counts too."""
+        word = use_word(d)
+        return word is None or any(True for s in self.having(word) for _ in s.uses(d))
+
+    def is_mac_live(self, source: Source, d: Decl, mac_build: str) -> bool:
+        """Whether d, or its declaration elsewhere, has an address of its own in `mac_build`."""
+
+        def words(where: Source, one: Decl) -> list[str]:
+            return [v for n in one.comments for build, v in slots(where.lines[n - 1]) if build == mac_build]
+
+        if not (found := words(source, d)):
+            others = [(s, o) for s, o in self.named(d) if o is not d and o.comments and _scope(o) == _scope(d)]
+            same = [(s, o) for s, o in others if (o.params, o.const) == (d.params, d.const)] or others
+            found = words(*same[0]) if len(same) == 1 else []
+        return any(map(_HEX.fullmatch, found))
+
+    def live_caller(self, d: Decl, mac_build: str) -> str:
+        """`Caller() (file:line)` that has a body on Mac and calls d there without an open `#if`, or ''.
+
+        Only what has to be d: the one overload of its name, called by its class or on an object of it."""
+        if use_word(d) != d.name:
+            return ""  # a constructor, a destructor or an operator: its calls do not name it
+        named = [(s, o) for s, o in self.named(d) if o.kind == "function"]
+        ours = [o for _, o in named if _scope(o) == _scope(d)]
+        inside = [o for o in ours if not is_out_of_class(o)] or ours
+        if len({(tuple(o.params or ()), o.const) for o in inside}) > 1 or sum(bool(o.comments) for o in ours) > 1:
+            return ""  # overloads, or two address comments that may contradict each other
+        sole = self.whole and len(ours) == len(named)
+        scopes = {_scope(o) for _, o in named}
+        for source in self.having(d.name):
+            for at in source.uses(d):
+                caller = source.enclosing(at)
+                if caller is None or (caller.name, _scope(caller)) == (d.name, _scope(d)) or not self._calls(source, at, d, caller, sole, scopes):
+                    continue
+                line = source.line_of(at)
+                if is_compiled_for(line_guards(source)[0][line], mac_build) and self.is_mac_live(source, caller, mac_build):
+                    return f"{caller} ({source.path}:{line})"
+        return ""
+
+    @staticmethod
+    def _calls(source: Source, at: int, d: Decl, caller: Decl, sole: bool, scopes: set[tuple[str, ...]]) -> bool:
+        if not re.compile(rf"{d.name}\s*(?:<[^<>;(){{}}]*>\s*)?\(").match(source.text, at):
+            return False
+        before = source.text[max(0, at - 200):at]
+        own = _scope(d)[-1] if d.scope else ""
+        if found := re.search(r"(\w*)(?:<[^<>;(){}]*>)?\s*::\s*$", before):
+            return found[1] == own
+        if found := re.search(r"(\w*)\s*(?:\.|->)\s*$", before):
+            if not own or found[1] == "this":
+                return bool(own) and _scope(caller) == _scope(d)
+            typed = found[1] and re.search(rf"\b{own}\b[\s*&]*(?:const\b\s*)?\b{found[1]}\b", caller.head + caller.body)
+            return sole or bool(typed)
+        if re.search(r"[\w>*&]\s+$|[*&]$", before) and re.search(r"[\w>*&]$", before.rstrip()) and not _NOT_A_TYPE.search(before.rstrip()):
+            return False  # a declaration: `Foo name(...)`
+        if own or _scope(caller) in scopes:  # in a class with a method of that name, the method is meant
+            return _scope(caller) == _scope(d)
+        return sole or d.path == source.path
 
 
-def _scan_annotations(text: str, path: str) -> tuple[str, list[_Annotation]]:
-    whole = joined(text)
-    bare = blanked(whole)
-    code_no_pp = _blank_pp_lines(bare)
-    guards, breaks = _guards_by_line(whole)
-    spans = _brace_spans(code_no_pp)
-    is_header = PurePosixPath(path.replace("\\", "/")).suffix.lower() in HEADERS
-    anns = []
+def _annotations(source: Source, whole: str) -> Iterator[tuple[int, dict[str, str], dict[str, str], Decl | None]]:
+    """(line, Windows slots, Mac slots, declaration) of each address comment with a Mac slot."""
+    attached = {line: d for d in source.decls for line in d.comments}
+    breaks = line_guards(source)[1]
     for offset, comment in comments(whole):
-        slots = _SLOT.findall(comment) if comment.startswith("//") else []
-        mac_slots = tuple((b, v) for b, v in slots if b.startswith("BW1M"))
-        if not mac_slots:
+        found = slots(comment) if comment.startswith("//") else []
+        mac = {build: value for build, value in found if build.startswith("BW1M")}
+        if not mac:
             continue
         line = line_of(whole, offset)
-        decl = _pair_decl(whole, code_no_pp, offset + len(comment), line, breaks, spans, is_header)
-        anns.append(_Annotation(line, tuple((b, v) for b, v in slots if b.startswith("BW1W")), mac_slots, guards[line], decl))
-    return _blank_pp_lines(bare, keep_defines=True), anns
+        d = attached.get(line) or min((one for one in source.decls if one.start > line), key=lambda one: one.start, default=None)
+        if d and (any(line < one < d.start for one in breaks) or line not in d.comments and source.text[
+                source.starts[line]:source.starts[d.start - 1]].strip()):
+            d = None
+        yield line, {build: value for build, value in found if build.startswith("BW1W")}, mac, d
 
 
-def _check_null_rules(ann: _Annotation, path: str) -> list[Finding]:
-    null_macs = [b for b, v in ann.mac_slots if v == "null"]
-    if not null_macs or is_windows_only_path(path):
-        return []
-    win_inlined = any(v == "inlined" for _, v in ann.win_slots)
-    win_pure = any(v == "purecall" for _, v in ann.win_slots)
-    is_inline, is_pure = bool(ann.decl and ann.decl.is_inline), bool(ann.decl and ann.decl.is_pure_virtual)
-    out = []
-    for mb in null_macs:
-        if _is_guarded_for(ann.guards, mb) or (is_pure and win_pure and not is_inline and not win_inlined):
+def _null(source: Source, line: int, win: dict[str, str], build: str, d: Decl | None, corpus: Corpus) -> Iterator[Finding]:
+    pure = "purecall" in win.values()
+    if d and is_pure_virtual_decl(d, "purecall" if pure else ""):
+        return
+    if d and pure and d.body is not None:
+        yield Finding("inline_marked_null", line, f"{build} null on {d}: `purecall`, but it has a body")
+        return
+    inline = "inlined" in win.values() or d is not None and d.kind == "function" and is_inline_decl(d)
+    rule = "inline_marked_null" if inline else "unjustified_null"
+    in_dll = any(_HEX.fullmatch(value) and int(value, 16) >= DLL_BASE for value in win.values())  # Mac has no copy of most of them
+    if d and d.kind == "function" and not in_dll and (caller := corpus.live_caller(d, build)):
+        yield Finding(rule, line, f"{build} null on {d}, but {caller} has a Mac address and calls it: use `inlined` or a Mac address")
+    elif inline:
+        yield Finding(rule, line, f"{build} null on {d or 'an inline declaration'}: `inlined` if anything on Mac calls it", "review")
+    else:
+        yield Finding(rule, line, f"{build} null without a Windows-only or post-Mac guard: right only if Mac's linker dropped it", "review")
+
+
+def _inlined(source: Source, line: int, build: str, d: Decl, corpus: Corpus, alone: bool) -> Iterator[Finding]:
+    if d.kind != "function":
+        return
+    headers = [o for s, o in corpus.named(d) if is_header(s.path) and not o.scope]
+    if not is_header(source.path) and not d.scope and not headers:
+        if use_word(d) and not any(True for _ in source.uses(d)):
+            sure = not alone or bool(re.search(r"\bstatic\b", d.head))  # else a header that is not here may declare it
+            yield Finding("inlined_without_use", line, f"{build} inlined on {d}, which its own file never uses"
+                          + ("" if sure else " and no header may declare"), "ban" if sure else "review")
+    elif not alone and not corpus.is_used(d):
+        yield Finding("inlined_without_use", line, f"{build} inlined on {d} has no call or reference site in the wave", "review")
+
+
+def _judge(source: Source, whole: str, corpus: Corpus, added: set[int] | None = None, alone: bool = False) -> tuple[Finding, ...]:
+    found: list[Finding] = []
+    for line, win, mac, d in _annotations(source, whole):
+        if added is not None and line not in added and (d is None or d.start not in added):
             continue
-        if win_inlined or is_inline:
-            target = (ann.decl.fn_name if ann.decl and ann.decl.fn_name else "inline declaration")
-            out.append(Finding("inline_marked_null", ann.line, f"{mb} null on {target}: use `inlined` or a Mac address"))
-        else:
-            out.append(Finding("unjustified_null", ann.line, f"{mb} null without a Windows-only or post-Mac guard"))
-    return out
-
-
-def lint_bw1_mac_null(text: str, path: str = "work.cpp") -> tuple[Finding, ...]:
-    """Single-file BW1 Mac `null` gate (Rules 1 and 3)."""
-    found = [f for ann in _scan_annotations(text, path)[1] for f in _check_null_rules(ann, path)]
+        for build, value in mac.items():
+            excluded = is_windows_only_path(source.path) or is_guarded_for(line_guards(source)[0][line], build)
+            if value == "null" and not excluded:
+                found += _null(source, line, win, build, d, corpus)
+            elif value == "inlined" and d and d.kind == "data":
+                found.append(Finding("data_marked_inlined", line, f"{build} inlined on {d}: data has an address or is `null`"))
+            elif value == "inlined" and d and (excluded or is_pure_virtual_decl(d, "purecall" if "purecall" in win.values() else "")):
+                found.append(Finding("inlined_on_excluded", line, f"{build} inlined on {d}, which is not compiled there: use `null`"))
+            elif value == "inlined" and d:
+                found += _inlined(source, line, build, d, corpus, alone)
     return tuple(dict.fromkeys(sorted(found, key=lambda one: (one.line, one.rule, one.text))))
 
 
-def _mask_decl_heads(code: str, name: str) -> str:
-    if not re.fullmatch(r"[A-Za-z_]\w*", name):
-        return code
-    pat = re.compile(rf"(?P<lead>^|[;{{}}:])(?P<pre>[ \t]*[^;{{}}()=]*?)\b(?:[A-Za-z_]\w*\s*::\s*)?{re.escape(name)}\s*\([^;{{}}]*\)(?:\s*const)?(?:\s*:\s*[^{{;]+)?(?=\s*[{{;])", re.MULTILINE)
-
-    def repl(m: re.Match[str]) -> str:
-        pre = m.group("pre").strip()
-        first = re.match(r"[A-Za-z_]\w*", pre)
-        if not pre or pre.endswith((".", "->", "::", "!", "~", "+", "-", "/", "%", "|", "^", "?", ",")) or not first or first[0] in _CALL_PREFIX_BAD:
-            return m[0]
-        return m.group("lead") + re.sub(r"[^\n]", " ", m[0][len(m.group("lead")) :])
-
-    return pat.sub(repl, code)
+def _read(path: str, text: str) -> tuple[Source, str]:
+    whole = re.sub(r"\b(BW1[WM]\w+):", r"\1 ", joined(text))
+    return Source(path, whole), whole
 
 
-def _has_call_or_ref(name: str, enclosing: str | None, corpus: list[str]) -> bool:
-    if name.startswith("operator"):
-        op = name[8:].strip()
-        pat = re.compile(rf"\boperator\s*{re.escape(op)}|{re.escape(op)}" if op and not op[0].isalpha() else rf"\boperator\s+{re.escape(op)}\b")
-    elif name.startswith("~"):
-        cls = re.escape(name[1:].strip())
-        pat = re.compile(rf"~\s*{cls}\b|\bdelete\b|\b{cls}\b")
-    elif enclosing and name == enclosing:
-        esc = re.escape(name)
-        pat = re.compile(rf"\b{esc}\s*(?:\(|[A-Za-z_])|\bnew\b[^{{;]*\b{esc}\b")
-    else:
-        esc = re.escape(name)
-        pat = re.compile(rf"\b{esc}\s*(?:<[^;{{}}()]*>)?\s*\(|(?:&|return|=|,|\()\s*(?:[A-Za-z_]\w*\s*::\s*)*{esc}\b")
-    return any(pat.search(buf) for buf in corpus)
+def lint_bw1_mac_null(text: str, path: str = "work.cpp") -> tuple[Finding, ...]:
+    """What one file shows by itself. A header may be missing, so only a `static` can be refused as unused."""
+    source, whole = _read(path, text)
+    return _judge(source, whole, Corpus([source]), alone=True)
 
 
 def check_wave_mac_annotations(
     changed_files: Mapping[str, str], added_lines_by_file: Mapping[str, set[int]] | None = None,
 ) -> dict[str, tuple[Finding, ...]]:
-    """Multi-file BW1 Mac annotation gate (Rules 1, 2, and 3) across a wave's changed files."""
-    scanned = {p: _scan_annotations(text, p) for p, text in changed_files.items()}
-    results: dict[str, list[Finding]] = {p: [] for p in changed_files}
-    for path, (_, anns) in scanned.items():
-        added = None if added_lines_by_file is None else added_lines_by_file.get(path)
-        for ann in anns:
-            dline = ann.decl.line if ann.decl else None
-            if added is not None and ann.line not in added and (dline is None or dline not in added):
-                continue
-            results[path].extend(_check_null_rules(ann, path))
-            inlined_macs = [b for b, v in ann.mac_slots if v == "inlined"]
-            if not (inlined_macs and ann.decl and ann.decl.is_func and ann.decl.fn_name):
-                continue
-            corpus = [
-                _mask_decl_heads(
-                    buf[: ann.decl.start] + re.sub(r"[^\n]", " ", buf[ann.decl.start : ann.decl.end]) + buf[ann.decl.end :] if other == path else buf,
-                    ann.decl.fn_name,
-                )
-                for other, (buf, _) in scanned.items()
-            ]
-            if not _has_call_or_ref(ann.decl.fn_name, ann.decl.enclosing_class, corpus):
-                results[path].extend(Finding("inlined_without_use", ann.line, f"{mb} inlined on {ann.decl.fn_name} has no call or reference site in the wave") for mb in inlined_macs)
-    return {p: tuple(dict.fromkeys(sorted(fs, key=lambda one: (one.line, one.rule, one.text)))) for p, fs in results.items()}
+    """What the changed files of a wave show together. With `added_lines_by_file`, only for the lines it names."""
+    read = {path: _read(path, text) for path, text in changed_files.items()}
+    corpus = Corpus(source for source, _ in read.values())
+    return {
+        path: _judge(source, whole, corpus, None if added_lines_by_file is None else added_lines_by_file.get(path))
+        for path, (source, whole) in read.items()
+    }

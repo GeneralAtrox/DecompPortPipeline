@@ -49,10 +49,14 @@ def test_windows_only_path_classification(path, expected):
 
 def test_bw1_adapter_lint_source_enforces_mac_null_rules():
     policy = get_adapter("bw1_adapter").lint_policy()
-    bad = "// BW1W120 00401000 BW1M119 null\ninline float X() { return x; }\n"
-    report = lint_source(bad, "src/Black/Point.h", policy)
+    doubt = "// BW1W120 00401000 BW1M119 null\ninline float X() { return x; }\n"
+    report = lint_source(doubt, "src/Black/Point.h", policy)
+    assert report.passed and [f.rule for f in report.findings] == ["inline_marked_null"]
+    # A function with a Mac address calls it: that is no doubt any more.
+    bad = doubt + "// BW1W120 00402000 BW1M119 01031900\nfloat Twice() { return 2.0f * X(); }\n"
+    report = lint_source(bad, "src/Black/Point.cpp", policy)
     assert not report.passed
-    assert any(b.rule == "inline_marked_null" for b in report.bans)
+    assert any(b.rule == "inline_marked_null" and "Twice()" in b.text for b in report.bans)
 
     good = "#ifdef VERSION_BW1W130\n// BW1W120 null BW1M119 null\nstatic int GloveCue;\n#endif\n"
     assert lint_source(good, "src/Black/Point.h", policy).passed
@@ -69,7 +73,11 @@ def test_bw1_adapter_lint_change_enforces_rule2_and_diff_scoping():
     cpp_used = "float Read(Point* p) { return p->X(); }\n"
 
     bad_reports = lint_change({"src/Black/Point.h": hdr_dead, "src/Black/Point.cpp": cpp_unused}, manifest, policy)
-    assert any(b.rule == "inlined_without_use" for b in bad_reports["src/Black/Point.h"].bans)
+    found = [f for f in bad_reports["src/Black/Point.h"].findings if f.rule == "inlined_without_use"]
+    assert [f.severity for f in found] == ["review"]  # a file outside the wave may call it
+    local = cpp_unused + "// BW1W120 inlined BW1M119 inlined\nstatic float Unused() { return 0.0f; }\n"
+    local_reports = lint_change({"src/Black/Point.h": hdr_dead, "src/Black/Point.cpp": local}, manifest, policy)
+    assert any(b.rule == "inlined_without_use" for b in local_reports["src/Black/Point.cpp"].bans)
 
     ok_reports = lint_change({"src/Black/Point.h": hdr_dead, "src/Black/Point.cpp": cpp_used}, manifest, policy)
     assert ok_reports["src/Black/Point.h"].passed and ok_reports["src/Black/Point.cpp"].passed

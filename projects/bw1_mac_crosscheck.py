@@ -15,11 +15,19 @@ ERROR (exit 1):
                  symbols.txt or any module's. Looked up by the declaration's class and name and by the name the
                  Windows symbols.txt has at that address, so a placeholder on one side does not hide it. An overload,
                  a template instance or a C function that only shares the name is told apart by its signature.
+  data-inlined   `inlined` on data: only a function can be inlined
+  inlined-on-excluded  `inlined` where that Mac build has no such code: an `#if`, a Windows-only file, a pure virtual
+  inlined-without-use  `inlined` on a function that nothing calls, in the Windows binary or in its own .cpp file
+  inline-marked-null   `null` on an inline function that a function with a Mac address calls
 REVIEW (exit 0, or 1 with --strict):
   false-null     the same, where only the name agrees: another template instance, or parameters that do not fit
   unparsed       `null`/`inlined` on something this script cannot name: check it by hand
   moved          `null`/`inlined`, but a similarly named class or function on Mac is still unclaimed
   signature      a type this script cannot resolve, or `uint32_t`/`int32_t`/... where Mac has a `long`
+  inlined-without-use  no use in the sources, where the Windows binary is absent or says nothing of inline copies
+  inline-marked-null   `null` on an inline function that the Windows binary calls
+  unjustified-null     `null` on a function that a function with a Mac address calls; without the Windows binary also
+                 one that nothing in the sources calls although 1.00, linked with /OPT:REF, kept it
   callees        functions the Mac body calls and ours does not name, and the reverse
   untouched      the same faults on lines of a touched file that the change did not edit: never fail; the first few
                  of the unit's own header are listed, the rest counted (-v lists all)
@@ -31,7 +39,7 @@ CHECKLIST        names Mac cannot confirm (`null` functions, new #defines): list
   python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout --range origin/main..my-branch
   python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout --all --no-callees    # audit the whole tree
 
-Symbols and the Mac binary always come from the checkout on disk (a worktree without orig/ uses the main
+Symbols, the Mac binary and the Windows ones (orig/BW1W*) always come from the checkout on disk (a worktree without orig/ uses the main
 checkout's); with --commit/--range the sources and Windows symbols come from that revision. Virtual calls go through a vtable on
 Mac and are not named there, so an unqualified call of any `virtual` name is never reported as absent.
 """
@@ -125,6 +133,8 @@ def main(argv=None):
             print(f"  {path}:{line}: {kind}: {text}")
     if checker.skipped_callees:
         print(f"SKIPPED: callee check of {checker.skipped_callees} function(s), no Mac binary ({', '.join(MAC_BINARY.values())})")
+    if checker.skipped_pe:
+        print(f"SKIPPED: Windows PE xref check of {len(checker.skipped_pe)} symbol(s) ({checker.missing_binaries()})")
     if checker.checklist:
         print("CHECKLIST for the PR description: names Mac cannot confirm")
         for kind, path, line, text in checker.checklist:

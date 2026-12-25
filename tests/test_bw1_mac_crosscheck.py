@@ -21,12 +21,18 @@ from modes.mode_a_linked import run_tool as run_hook
 from projects.bw1_gates import BUNDLED, run_tool, static_checks, wave_hooks
 from projects.bw1_layout import BW1_ROOT
 from projects.bw1_mac_symbols import MAC_BINARY, code_base
-from tests.bw1_mac_fixtures import DECLARED, FALSE_LABELS, FALSIFIED, GUARD, LEGITIMATE, PLACEHOLDER, SYMBOLS
+from tests.bw1_mac_fixtures import (
+    CERTAIN, CERTAIN_RIGHT, DECLARED, FALSE_LABELS, FALSIFIED, GUARD, LEGITIMATE, PLACEHOLDER, PROGRAM, SYMBOLS, TOTEM,
+    TOTEM_SYMBOLS, UNIT, totem, windows_program,
+)  # fmt: skip
 
 SCRIPT = BUNDLED["mac-crosscheck.py"]
 ORIGINAL = BW1_ROOT / ".work/tools/mac-crosscheck.py"
 FOLDERS = ["config/BW1M119", "config/BW1MCI119", "config/BW1W120", "config/BW1WCI", "src", "include", "tools"]
 CASES = "src/Black/MacCrosscheckCases.h"
+PINNED = "42bc45b53e3b4327706c7ec48a960ec6c4f99637"  # the tree whose faults the last test names
+NEW_KINDS = "data-inlined|inlined-on-excluded|inlined-without-use|inline-marked-null|unjustified-null"
+WHOLE_TREE_S = 15.0
 
 
 def git(repo: Path, *words: str) -> str:
@@ -53,9 +59,13 @@ def check(repo: Path, *flags: str, base: str = "case-base") -> tuple[subprocess.
     """The run, and (kind, file, line) of each error."""
     done = python(repo, SCRIPT, "--repo", repo, "--base", base, *flags)
     assert "Traceback" not in done.stderr, done.stderr
-    block = re.search(r"^ERROR \(.*\n((?:  .*\n)*)", done.stdout, re.MULTILINE)
+    return done, listed(done.stdout, "ERROR")
+
+
+def listed(output: str, level: str) -> set[tuple[str, str, int]]:
+    block = re.search(rf"^{level} \(.*\n((?:  .*\n)*)", output, re.MULTILINE)
     rows = re.findall(r"^  (\S+):(\d+): ([\w-]+): ", block[1] if block else "", re.MULTILINE)
-    return done, {(kind, path, int(line)) for path, line, kind in rows}
+    return {(kind, path, int(line)) for path, line, kind in rows}
 
 
 def symbol_lines(rows: list) -> str:
@@ -87,18 +97,23 @@ def small(work):
     return work
 
 
-@pytest.fixture
-def cloned(work):
+def clone_of(work: Path, ref: str) -> Path:
     """The folders of the real checkout that the check reads, in a clone that shares its objects."""
     if not BW1_ROOT.exists():
         pytest.skip(f"{BW1_ROOT} is not on this machine")
-    ref = git(BW1_ROOT, "--no-optional-locks", "rev-parse", "--verify", "origin/main^{commit}")
     target = work / "clone"
     git(work, "clone", "-q", "--shared", "--no-checkout", str(BW1_ROOT), str(target))
     git(target, "sparse-checkout", "set", *FOLDERS)
     git(target, "checkout", "-q", "--detach", ref)
     git(target, "branch", "-f", "case-base")
     return target
+
+
+@pytest.fixture
+def cloned(work):
+    if not BW1_ROOT.exists():
+        pytest.skip(f"{BW1_ROOT} is not on this machine")
+    return clone_of(work, git(BW1_ROOT, "--no-optional-locks", "rev-parse", "--verify", "origin/main^{commit}"))
 
 
 def labels(text: str) -> set[tuple[str, str, int]]:
@@ -271,12 +286,111 @@ def test_plant_a_bundled_hook_from_elsewhere_is_refused(small):
         assert _hook_command(small, replace(hook, bundled=bundled)) is None
 
 
-def test_same_answer_as_the_checkouts_own_script():
+# --- `null` against `inlined` -------------------------------------------------------------------
+
+
+def edit(repo: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        write(repo, name, text)
+
+
+def with_totem(small: Path, program: bool) -> Path:
+    """`small` with TotemStatue in it, whose Process() calls LiveInlinedHelper in the Windows binary."""
+    for name, rows in TOTEM_SYMBOLS.items():
+        old = (small / name).read_text(encoding="utf-8") if (small / name).is_file() else ""
+        write(small, name, symbol_lines(rows) + old)
+    if program:
+        (small / PROGRAM).parent.mkdir(parents=True)
+        (small / PROGRAM).write_bytes(windows_program({0x738410: 0x738300}))
+    return small
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("word, program, level, code, strict", [
+    ("inlined", True, "ERROR", 1, 1),
+    ("inlined", False, "REVIEW", 0, 1),
+    ("null", True, None, 0, 0),
+    ("null", False, None, 0, 0),
+])  # fmt: skip
+def test_plant_a_function_that_nothing_calls(small, word, program, level, code, strict):
+    """PR #2397: HasNonNeutralPlayer has no reference in any Windows build, so Mac's linker dropped it."""
+    with_totem(small, program)
+    edit(small, totem(neutral=word, helper="0154e100"))
+    done, _ = check(small, "--no-callees")
+    fault = ("inlined-without-use", TOTEM, 3)
+    assert [one for one in ("ERROR", "REVIEW") if fault in listed(done.stdout, one)] == ([level] if level else []), done.stdout
+    assert ("SKIPPED: Windows PE xref check of" in done.stdout) is not program
+    assert ("Mac null  TotemStatue::HasNonNeutralPlayer()" in done.stdout) is (word == "null")
+    write(small, TOTEM, only_neutral(word))
+    assert check(small, "--no-callees")[0].returncode == code
+    assert check(small, "--no-callees", "--strict")[0].returncode == strict
+
+
+def only_neutral(word: str) -> str:
+    """The header without its other functions: their Mac addresses are in no symbols.txt here."""
+    return "\n".join([*totem(neutral=word)[TOTEM].split("\n")[:4], "};", ""])
+
+
+@pytest.mark.plant
+def test_plant_a_helper_that_only_the_windows_binary_calls(small):
+    with_totem(small, True)
+    edit(small, totem())
+    done, _ = check(small, "--no-callees")
+    assert "LiveInlinedHelper() says" not in done.stdout, done.stdout
+    edit(small, totem(helper="null"))  # Process() has a Mac address and calls it
+    assert ("unjustified-null", TOTEM, 5) in listed(check(small, "--no-callees")[0].stdout, "REVIEW")
+    (small / PROGRAM).write_bytes(windows_program({}, (0x738300,)))  # a vtable alone says nothing about Mac
+    assert "LiveInlinedHelper() says" not in check(small, "--no-callees")[0].stdout
+    edit(small, totem())
+    assert "LiveInlinedHelper() says" not in check(small, "--no-callees")[0].stdout
+
+
+@pytest.mark.plant
+def test_plant_what_the_first_release_kept_was_called(small):
+    with_totem(small, False)
+    write(small, "config/BW1W100/symbols.txt", symbol_lines([("?HasNonNeutralPlayer@TotemStatue@@QAEHXZ", 0x006C0000, 0x20)]))
+    edit(small, totem(helper="0154e100"))
+    done, _ = check(small, "--no-callees")
+    assert ("unjustified-null", TOTEM, 3) in listed(done.stdout, "REVIEW"), done.stdout
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("program", [True, False])
+@pytest.mark.parametrize("kind", CERTAIN)
+def test_plant_a_certain_fault_needs_no_windows_binary(small, kind, program):
+    with_totem(small, program)
+    edit(small, CERTAIN[kind])
+    done, errors = check(small, "--no-callees")
+    assert ({one for one, _, _ in errors}, done.returncode) == ({kind}, 1), done.stdout
+    edit(small, CERTAIN_RIGHT[kind])
+    done, errors = check(small, "--no-callees")
+    assert (errors, done.returncode) == (set(), 0), done.stdout
+
+
+@pytest.mark.plant
+def test_plant_the_real_tree_and_the_checkouts_own_script(work):
+    """Every older finding is the same as the checkout's own script gives, and the new ones are there."""
     if not ORIGINAL.is_file():
         pytest.skip(f"{ORIGINAL} is not on this machine")
-    flags = ["--repo", BW1_ROOT, "--all", "--no-callees"]
-    with ThreadPoolExecutor(2) as pool:
-        old, new = pool.map(lambda script: python(BW1_ROOT, script, *flags), (ORIGINAL, SCRIPT))
-    untimed = [re.sub(r"\(\d+\.\d+s\)", "", done.stdout) for done in (old, new)]
-    assert untimed[0] == untimed[1] and "whole tree" in untimed[0]
+    if subprocess.run(["git", "cat-file", "-e", PINNED], cwd=BW1_ROOT, capture_output=True, timeout=60, shell=False).returncode:
+        pytest.skip(f"{BW1_ROOT} does not have {PINNED}")
+    clone = clone_of(work, PINNED)
+    for program in (PROGRAM, "orig/BW1WCI/CreatureIsle-decrypted.exe"):
+        if not (BW1_ROOT / program).is_file():
+            pytest.skip(f"{BW1_ROOT / program} is not on this machine")
+        (clone / program).parent.mkdir(parents=True)
+        (clone / program).write_bytes((BW1_ROOT / program).read_bytes())
+    flags = ["--repo", clone, "--all", "--no-callees"]
+    old, new = (python(clone, script, *flags) for script in (ORIGINAL, SCRIPT))
+    kept = [
+        [line for line in done.stdout.splitlines() if not re.search(rf": (?:{NEW_KINDS}): |^(?:ERROR|REVIEW|SKIPPED: Windows)|^mac-crosscheck: ", line)]
+        for done in (old, new)
+    ]
+    assert kept[0] == kept[1] and len(kept[0]) > 1000
     assert (old.returncode, old.stderr) == (new.returncode, new.stderr)
+    errors = listed(new.stdout, "ERROR")
+    assert ("data-inlined", "src/Black/PSysFireball.cpp", 34) in errors
+    assert {("inline-marked-null", "src/Black/Base.cpp", line) for line in (106, 108, 137)} <= errors
+    assert {("inlined-without-use", "src/Black/Abode.h", 356), ("inlined-without-use", "src/Black/Climate.h", 185)} <= errors
+    seconds = float(re.search(r"\((\d+\.\d+)s\)\s*$", new.stdout)[1])
+    assert "whole tree" in new.stdout and seconds < WHOLE_TREE_S

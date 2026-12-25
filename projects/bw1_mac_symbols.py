@@ -105,10 +105,15 @@ class Windows:
         files = [f"config/{version}/symbols.txt"] + [f"config/{version}/{p.parent.name}/symbols.txt" for p in sorted(base.glob("*/symbols.txt"))]
         tree.load(files)
         self.by_address, self.raw = defaultdict(list), set()
+        self.functions = {}  # {DLL, or None for the program: [(start, end) of its functions, in order]}
         for file in files:
-            for raw, section, address, _, _ in SYMBOL.findall(tree.text(file)):
+            starts = self.functions[None if file == files[0] else file.split("/")[2]] = []
+            for raw, section, address, _, size in SYMBOL.findall(tree.text(file)):
                 self.by_address[int(address, 16)].append((raw, section.startswith("text")))
                 self.raw.add(raw)
+                if section.startswith("text"):
+                    starts.append((int(address, 16), int(address, 16) + int(size, 16) if size else 1 << 32))
+            starts.sort()
 
     def at(self, word):
         """[(MsvcName, whether it is code)] of the readable names at an address; DLLs may share one."""

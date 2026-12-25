@@ -1,6 +1,8 @@
 """What `test_bw1_mac_crosscheck.py` puts into a small bw1-decomp checkout, and the comments that it falsifies."""
 from __future__ import annotations
 
+import struct
+
 LINKED = "LHLinkedListIterator<P8LHPlayer>"
 MODULES = "config/BW1M119/{}/symbols.txt"
 CI_MODULES = "config/BW1MCI119/{}/symbols.txt"
@@ -171,3 +173,62 @@ static uint32_t UnusedStatic = 0;
 // BW1W120 inlined BW1M119 null
 bool operator==(LHPTR<const GSpellSeedInfo> a, LHPTR<const GSpellSeedInfo> b);
 """
+
+# --- `null` against `inlined`: PR #2397 and its neighbours ---------------------------------------
+
+TOTEM = "src/Black/TotemStatue.h"
+UNIT = "src/Black/TotemStatue.cpp"
+PROGRAM = "orig/BW1W120/runblack-decrypted.exe"
+TOTEM_SYMBOLS = {
+    "config/BW1W100/symbols.txt": [("?GetWorshipSpeed@TotemStatue@@QAEMXZ", 0x006C0000, 0x10)],
+    "config/BW1W120/symbols.txt": [
+        ("?HasNonNeutralPlayer@TotemStatue@@QAEHXZ", 0x00738240, 0x20), ("?LiveInlinedHelper@TotemStatue@@QAEHXZ", 0x00738300, 0x20),
+        ("?Process@TotemStatue@@UAEIXZ", 0x00738400, 0x40)],
+}
+
+
+def totem(neutral: str = "null", helper: str = "inlined") -> dict[str, str]:
+    """TotemStatue with these Mac words. No C++ calls either function; Process() is not decompiled yet."""
+    header = (
+        "class TotemStatue\n{\n"
+        f"\t// BW1W120 00738240 BW1M119 {neutral}\n\tbool32_t HasNonNeutralPlayer();\n"
+        f"\t// BW1W120 00738300 BW1M119 {helper}\n\tbool32_t LiveInlinedHelper();\n"
+        "\t// BW1W120 00738400 BW1M119 0154e000\n\tvirtual uint32_t Process();\n};\n"
+    )
+    unit = "".join(f"bool32_t TotemStatue::{name}()\n{{\n\treturn true;\n}}\n" for name in ("HasNonNeutralPlayer", "LiveInlinedHelper"))
+    return {TOTEM: header, UNIT: unit}
+
+
+def windows_program(calls: dict[int, int], stored: tuple[int, ...] = ()) -> bytes:
+    """A PE32 file that is only good for reading: `calls` are {place: target} in .text, `stored` the words of .rdata."""
+    base, code, size = 0x400000, 0x738000, 0x1000
+    text = bytearray(b"\xcc" * size)
+    for place, target in calls.items():
+        text[place - code:place - code + 5] = b"\xe8" + struct.pack("<i", target - place - 5)
+    words = struct.pack(f"<{len(stored)}I", *stored).ljust(0x200, b"\0")
+    optional = struct.pack("<H", 0x10B).ljust(28, b"\0") + struct.pack("<I", base)
+    optional = optional.ljust(92, b"\0") + struct.pack("<I", 16) + bytes(128)
+    header = b"MZ".ljust(0x3C, b"\0") + struct.pack("<I", 0x40) + b"PE\0\0"
+    header += struct.pack("<HHIIIHH", 0x14C, 2, 0, 0, 0, len(optional), 0x102) + optional
+    at = 0x400
+    for name, address, content, flags in ((b".text", code, text, 0x60000020), (b".rdata", code + size, words, 0x40000040)):
+        header += struct.pack("<8s4I12xI", name, len(content), address - base, len(content), at, flags)
+        at += len(content)
+    return header.ljust(0x400, b"\0") + bytes(text) + words
+
+
+GUARD_H = "class Guard\n{{\n\t// BW1W120 00401000 BW1M119 01000000\n\tvoid Caller();\n\t// BW1W120 00401040 BW1M119 {}\n\tvoid Helped() {{}}\n}};\n"
+# kind -> the files that have the fault. Each is an error with the Windows binary and without it.
+CERTAIN = {
+    "data-inlined": {UNIT: "// BW1W120 00935910 BW1M119 inlined\nstatic const float RadiusScale = 1.0f;\n"},
+    "inlined-on-excluded": {UNIT: "#ifdef VERSION_BW1W130\n// BW1W130 00738300 BW1M119 inlined\nvoid Glove() {}\n#endif\nvoid Use() { Glove(); }\n"},
+    "inlined-without-use": {UNIT: "// BW1W120 00738300 BW1M119 inlined\nstatic void Unused() {}\n"},
+    "inline-marked-null": {"src/Black/Guard.h": GUARD_H.format("null"), "src/Black/Guard.cpp": "void Guard::Caller()\n{\n\tHelped();\n}\n"},
+}
+# The same places, with the word that is right.
+CERTAIN_RIGHT = {
+    "data-inlined": {UNIT: "// BW1W120 00935910 BW1M119 null\nstatic const float RadiusScale = 1.0f;\n"},
+    "inlined-on-excluded": {UNIT: "#ifdef VERSION_BW1W130\n// BW1W130 00738300 BW1M119 null\nvoid Glove() {}\n#endif\nvoid Use() { Glove(); }\n"},
+    "inlined-without-use": {UNIT: "// BW1W120 00738300 BW1M119 inlined\nstatic void Used() {}\nvoid Use() { Used(); }\n"},
+    "inline-marked-null": {**CERTAIN["inline-marked-null"], "src/Black/Guard.h": GUARD_H.format("inlined")},
+}

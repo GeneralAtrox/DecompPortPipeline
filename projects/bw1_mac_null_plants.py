@@ -1,7 +1,7 @@
 """Planted faults and positive controls for the BW1 Mac `null`-vs-`inlined` gate.
 
-Every fault must be rejected by the exact rule it violates (`inline_marked_null`,
-`inlined_without_use`, or `unjustified_null`), and every positive control must pass cleanly.
+Every fault must be found by the exact rule it violates, as a `ban` where the changed files prove it.
+Every positive control must pass: without a finding, or without a ban where only the whole tree can tell.
 """
 from __future__ import annotations
 
@@ -24,14 +24,80 @@ def _wave_rules(files: dict[str, str], added: dict[str, set[int]] | None = None)
     return frozenset(f.rule for fs in found.values() for f in fs)
 
 
+def _bans(files: dict[str, str]) -> frozenset[str]:
+    found = check_wave_mac_annotations(files)
+    return frozenset(f.rule for fs in found.values() for f in fs if f.severity == "ban")
+
+
 def _lint_wave_bans(files: dict[str, str], before: dict[str, str] | None = None) -> frozenset[str]:
     policy = Bw1Adapter().lint_policy()
     reports = lint_change(files, _MANIFEST, policy, before)
     return frozenset(b.rule for r in reports.values() for b in r.bans)
 
 
+# PR #2397: nothing calls it in any build, so `null` is right. Only the Windows binary can show that.
+_TOTEM = {
+    "src/Black/TotemStatue.h": "class TotemStatue\n{\npublic:\n\t// BW1W120 00738240 BW1M119 null\n\tbool32_t HasNonNeutralPlayer();\n"
+                               "\t// BW1W120 00738260 BW1M119 0154e950\n\tfloat GetWorshipSpeed();\n};\n",
+    "src/Black/TotemStatue.cpp": "bool32_t TotemStatue::HasNonNeutralPlayer()\n{\n\treturn true;\n}\n"
+                                 "float TotemStatue::GetWorshipSpeed()\n{\n\treturn WorshipSpeed;\n}\n",
+}
+
+
+def _totem(old: str, new: str) -> dict[str, str]:
+    return {path: text.replace(old, new) for path, text in _TOTEM.items()}
+
+
+def _called(comment: str, body: str, caller: str = "01000000", guard: str = "") -> dict[str, str]:
+    """A header whose `Helper` has this comment and body, and a function with that Mac word that calls it."""
+    call = f"#ifdef {guard}\n\tHelper();\n#endif\n" if guard else "\tHelper();\n"
+    return {
+        _HDR: f"class Point\n{{\npublic:\n\t// {comment}\n\tvoid Helper(){body}\n\t// BW1W120 00401000 BW1M119 {caller}\n\tvoid Run();\n}};\n",
+        _CPP: f"void Point::Run()\n{{\n{call}}}\n",
+    }
+
+
+def _certain_faults() -> dict[str, bool]:
+    """What the changed files prove by themselves: a ban, not a review."""
+    static = "// BW1W120 00401000 BW1M119 inlined\nstatic void Unused() {}\n"
+    return {
+        "data marked inlined is a ban": "data_marked_inlined" not in _bans(
+            {_CPP: "// BW1W120 00935910 BW1M119 inlined\nstatic const float RadiusScale = 1.0f;\n"}),
+        "inlined under VERSION_BW1W130 is a ban": "inlined_on_excluded" not in _bans(
+            {_CPP: f"#ifdef VERSION_BW1W130\n{static}#endif\nvoid Run() {{ Unused(); }}\n"}),
+        "inlined in a Windows-only file is a ban": "inlined_on_excluded" not in _bans({"src/Win32/Main.cpp": static}),
+        "inlined on a pure virtual is a ban": "inlined_on_excluded" not in _bans(
+            {_HDR: "class A {\n    // BW1W120 purecall BW1M119 inlined\n    virtual void F() = 0;\n};\n"}),
+        "purecall on a body is a ban": "inline_marked_null" not in _bans(
+            {_HDR: "class A {\n    // BW1W120 purecall BW1M119 null\n    virtual void F() {}\n};\n"}),
+        "null inline function that a Mac function calls is a ban": "inline_marked_null" not in _bans(_called("BW1W120 inlined BW1M119 null", " {}")),
+        "null function that a Mac function calls is a ban": "unjustified_null" not in _bans(_called("BW1W120 00402000 BW1M119 null", ";")),
+        "unused static marked inlined is a ban": "inlined_without_use" not in _bans({_CPP: static}),
+        "unused static marked inlined is a ban without its wave": not any(
+            f.rule == "inlined_without_use" and f.severity == "ban" for f in lint_bw1_mac_null(static, _CPP)),
+    }
+
+
+def _uncertain_controls() -> dict[str, bool]:
+    """What must not be refused, because the changed files can't settle it."""
+    overload = _called("BW1W120 00402000 BW1M119 null", ";\n\t// BW1W120 00403000 BW1M119 01000040\n\tvoid Helper(int count);")
+    hidden = _called("BW1W120 00402000 BW1M119 01000040", ";")
+    return {
+        "#2397 null has no ban": not _bans(_TOTEM) and "unjustified_null" not in _lint_wave_bans(_TOTEM),
+        "#2397 null is a review": _wave_rules(_TOTEM) == {"unjustified_null"},
+        "#2397 inlined is a review, not a ban": _wave_rules(_totem("null", "inlined")) == {"inlined_without_use"}
+        and not _bans(_totem("null", "inlined")),
+        "null function whose only caller is null too": not _bans(_called("BW1W120 00402000 BW1M119 null", ";", "null")),
+        "null function called under VERSION_BW1W130": not _bans(_called("BW1W120 00402000 BW1M119 null", ";", guard="VERSION_BW1W130")),
+        "null function with another overload": not _bans(overload),
+        "null function hidden by a method of its name": not _bans(
+            {**hidden, _CPP: "// BW1W120 00404000 BW1M119 null\nstatic void Helper();\n" + hidden[_CPP]}),
+        "null function of a DLL": not _bans(_called("BW1W120 10008c70 BW1M119 null", ";")),
+    }
+
+
 def run_bw1_mac_null_plants() -> PlantReport:
-    """At least 10 planted faults across Rules 1, 2, and 3, plus valid positive controls."""
+    """Planted faults for every rule, plus valid positive controls."""
     # --- Planted faults (accepted == True means the fault SURVIVED, which fails the gate) ---
     faults: dict[str, bool] = {
         "inline getter marked BW1M119 null": "inline_marked_null" not in _single_rules(
@@ -92,8 +158,8 @@ def run_bw1_mac_null_plants() -> PlantReport:
         ),
         "dead BW1M119 inlined refused through Mode A lint_change": "inlined_without_use" not in _lint_wave_bans(
             {
-                _HDR: "class Point {\npublic:\n    float x;\n    // BW1W120 inlined BW1M119 inlined\n    float X() { return x; }\n};\n",
-                _CPP: "float Use(Point* p) { return p->x; }\n",
+                _HDR: "class Point {\npublic:\n    float x;\n};\n",
+                _CPP: "// BW1W120 inlined BW1M119 inlined\nstatic float X(Point* p) { return p->x; }\nfloat Use(Point* p) { return p->x; }\n",
             }
         ),
     }
@@ -157,4 +223,4 @@ def run_bw1_mac_null_plants() -> PlantReport:
             {_HDR: new_hdr}, before={_HDR: old_hdr}
         ),
     }
-    return judge_plants(faults, controls)
+    return judge_plants(faults | _certain_faults(), controls | _uncertain_controls())
