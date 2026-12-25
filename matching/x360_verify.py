@@ -23,7 +23,8 @@ from matching.x360_binding import (
 from matching.x360_code_map import CODE, PADDING, TABLE, UNREACHED, map_code
 from matching.x360_code import CompiledFunction, Field, Target
 from matching.x360_flow import signed, upper_halves
-from matching.x360_places import ADDI, Places
+from matching.x360_identity import name_problem
+from matching.x360_places import ADDI, Places, displacement, is_moved
 from matching.x360_unit import CompiledCode
 
 EXACT, HARNESS, MISMATCH, REFUSED = "MATCH_EXACT", "MATCH_LTCG_HARNESS", "MISMATCH", "LINT_REFUSED"
@@ -63,6 +64,8 @@ def verify_function(
     known = known or KnownNames(image)
     check = _Check(code, function, image, va, known)
     problems = check.run(size)
+    if wrong := name_problem(known, name, va):
+        problems = [wrong, *problems]
     passed = HARNESS if code.is_ltcg else EXACT
     evidence = {}
     if problems and code.is_ltcg:
@@ -79,6 +82,7 @@ class _Check:
     ) -> None:
         self._code, self._function, self._image = code, function, image
         self._start = va - function.entry
+        self._moved: dict[int, str] = {}  # instructions that differ in a displacement, and what to say
         self.binder = Binder(known, code, function, self._start)
 
     def run(self, size: int) -> list[Problem]:
@@ -102,7 +106,8 @@ class _Check:
         self._own = struct.unpack(f">{length // 4}I", function.code[: length // 4 * 4])
         self._compare_unwind()
         if self._compare_words():
-            self._compare_fields()
+            for index in self._moved.keys() - self._compare_fields():
+                binder.report(INSTRUCTION, 4 * index, self._moved[index])
             binder.compare_contents()
         return binder.problems
 
@@ -140,14 +145,20 @@ class _Check:
                 differing &= ~_MASKS[place.kind]
             if not differing:
                 continue
+            message = f"the original has {theirs:08x}, compiled code {own:08x}"
+            if place is None and is_moved(theirs, own):
+                self._moved[index] = message
+                continue
             wrong += 1
             if wrong <= _SHOWN:
                 is_form = theirs >> 26 in DS_OPCODES and not differing & ~3
-                kind = DS_FORM if is_form else INSTRUCTION
-                self.binder.report(kind, offset, f"the original has {theirs:08x}, compiled code {own:08x}")
+                self.binder.report(DS_FORM if is_form else INSTRUCTION, offset, message)
+        for index, message in sorted(self._moved.items())[: _SHOWN if wrong else 0]:
+            self.binder.report(INSTRUCTION, 4 * index, message)
         return not wrong
 
-    def _compare_fields(self) -> None:
+    def _compare_fields(self) -> frozenset[int]:
+        """Returns the moved instructions that were judged by what they reach."""
         highs, lows, cases = {}, {}, 0
         if any(place.kind in (ADDR32, REFHI, REFLO, REFLO_DS) for place in self._function.fields):
             self._map_code()
@@ -174,7 +185,7 @@ class _Check:
                 self.binder.report(ADDRESS, offset, f"{target.label}: thread variables cannot be checked")
             else:
                 lows[offset // 4] = place
-        self._halves(highs, lows)
+        return self._halves(highs, lows)
 
     def _branch(self, place: Field, word: int) -> None:
         is_long = place.kind == REL24
@@ -223,12 +234,13 @@ class _Check:
                 if missing:
                     self.binder.report(CASE, min(missing), "the original has an address here")
 
-    def _halves(self, highs: dict[int, Field], lows: dict[int, Field]) -> None:
+    def _halves(self, highs: dict[int, Field], lows: dict[int, Field]) -> frozenset[int]:
         """Addresses that two instructions make together."""
         if not highs and not lows:
-            return
+            return frozenset()
         flow = self._is_code, self._entries, self._jumps
-        self._places = Places(self._code, self._function, self.binder, self._words, flow)
+        moved = {index: displacement(self._own[index]) for index in self._moved}
+        self._places = Places(self._code, self._function, self.binder, self._words, flow, moved)
         bases = {index: self._words[index] >> 16 & 31 for index in lows}
         pairs = upper_halves(self._words, self._is_code, highs, bases, self._entries, self._jumps)
         used, later, bases = set(), [], {}
@@ -258,6 +270,7 @@ class _Check:
             self._places.follow(bases, highs.keys() | lows.keys())
         for place in [*later, *(highs[index] for index in highs.keys() - used)]:
             self._half(place)
+        return frozenset(self._places.judged)
 
     def _joined(self, words: tuple[int, ...], high: int, low: int) -> int:
         mask = 0xFFFC if words[low] >> 26 in DS_OPCODES else 0xFFFF

@@ -16,10 +16,11 @@ from matching.multi_ver import CompileError
 
 MAX_WORKERS = 2
 OPTIMIZE = ("/O1", "/O2", "/Ox", "/O2 /Os", "/O1 /Ot", "/Od")
-FLOATS = ("/fp:fast", "/fp:precise")
-HANDLERS = ("", "/EHsc")
-GUARDS = ("", "/GS")
-EXTRAS = ("", "/Gy", "/Ob1", "/Ob2 /Oi", "/QVMX128", "/GL")
+INLINES = ("", "/Ob1", "/Ob2")
+FLOATS = ("", "/fp:fast", "/fp:precise")  # without a word it is /fp:fast
+WIDE = ("", "/Zc:wchar_t")
+LINKED = ("", "/GL")
+EXTRAS = ("", "/GL", "/GS", "/Gy", "/Ob2 /Oi", "/QVMX128")  # each tried alone, beside /EHsc
 _TABLES = range(4, 13)
 _ENOUGH_TABLES = 20  # so many in a game show which sizes its compiler never makes
 
@@ -108,15 +109,20 @@ class FlagResult:
 
 
 def flag_sets(quick: bool = False) -> list[tuple[str, ...]]:
-    """Every combination that can make a difference. `quick` leaves out what rarely does."""
-    guards, extras = (("",), ("", "/GL")) if quick else (GUARDS, EXTRAS)
-    found = []
-    for parts in itertools.product(OPTIMIZE[:2] if quick else OPTIMIZE, FLOATS, HANDLERS, guards, extras):
-        # A guard or an extra is tried on the usual rest only: they do not depend on each other.
-        if parts[3] and (parts[2], parts[4]) != ("/EHsc", "") or parts[4] and parts[2] != "/EHsc":
-            continue
-        found.append(tuple(" ".join(parts).split()))
-    return found
+    """Every combination that can make a difference. `quick` leaves out what rarely does.
+
+    How far functions are expanded, how floats are counted, what `wchar_t` is and who generates the
+    code depend on each other, so these are tried in every combination. Handlers and the extras
+    do not, and are tried with the usual rest only. Both spellings of `/fp:fast` stay, so that a
+    result names the flags as a project would write them."""
+    levels = OPTIMIZE[:2] if quick else OPTIMIZE
+    inlines, wide = (INLINES[:2], WIDE[:1]) if quick else (INLINES, WIDE)
+    floats = FLOATS[:2] if quick else FLOATS
+    parts = [
+        *itertools.product(levels, inlines, floats, wide, LINKED),
+        *itertools.product(levels, floats, ("/EHsc",), LINKED if quick else EXTRAS),
+    ]
+    return list(dict.fromkeys(tuple(" ".join(part).split()) for part in parts))
 
 
 def _smallest_table(linked: LinkedUnit, image: XenonImage) -> int | None:

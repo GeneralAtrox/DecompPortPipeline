@@ -12,7 +12,7 @@ from typing import Mapping
 from compilers.x360_drivers import LinkedUnit, Stage, XenonCompiler, find_compiler, staged
 from formats.xenon_pe import SymbolOverlay, parse_xenon_pe
 from matching.multi_ver import CompilerUnavailable
-from matching.x360_source import SourceRequest
+from matching.x360_source import SourceRequest, SourceUnit
 from matching.x360_unit import LinkedCode
 
 OLD, NEW = "x360_1400_2110", "x360_1600_11886"
@@ -159,6 +159,7 @@ class Recipe:
     headers: Mapping[str, str] = field(default_factory=dict)
     ltcg: bool = False
     before: str = _BEFORE  # what the original has in front of the source
+    others: tuple[SourceUnit, ...] = ()  # that the linker has beside it for /GL
 
 
 RECIPES = {
@@ -174,15 +175,16 @@ RECIPES = {
 
 def map_names(linked: LinkedUnit) -> dict[str, int]:
     """Every name in the linker's map: what a project knows once it has named everything."""
-    return {row.name: row.va for row in LinkedCode(linked.dll, linked.map_text, linked.plain.unit()).rows}
+    return {row.name: row.va for row in LinkedCode(linked.dll, linked.map_text, linked.unit()).rows}
 
 
 def build(stage: Stage, recipe: Recipe) -> Program:
     source, headers = recipe.source, recipe.headers
+    others = [(unit.text, unit.is_c) for unit in recipe.others]
     harness = None
     if recipe.ltcg:
-        linked = stage.compile_ltcg_harness(recipe.before + source, recipe.flags, headers)
-        harness = stage.compile_ltcg_harness(source, recipe.flags, headers)
+        linked = stage.compile_ltcg_harness(recipe.before + source, recipe.flags, headers, others=others)
+        harness = stage.compile_ltcg_harness(source, recipe.flags, headers, others=others)
         candidate = harness.plain.data
     else:
         linked = stage.link_plain(stage.compile(recipe.before + source, recipe.flags, headers))
@@ -191,13 +193,13 @@ def build(stage: Stage, recipe: Recipe) -> Program:
     va = names[recipe.name]
     request = SourceRequest(
         image, va, _size(linked, recipe.name), source, recipe.flags, headers,
-        SymbolOverlay(names), recipe.name, ltcg=recipe.ltcg,
+        SymbolOverlay(names), recipe.name, ltcg=recipe.ltcg, others=recipe.others,
     )  # fmt: skip
     return Program(stage.compiler, request, linked, names, candidate, harness)
 
 
 def _size(linked: LinkedUnit, name: str) -> int:
-    return LinkedCode(linked.dll, linked.map_text, linked.plain.unit()).function(name).body_size
+    return LinkedCode(linked.dll, linked.map_text, linked.unit()).function(name).body_size
 
 
 def build_programs() -> dict[str, Program]:

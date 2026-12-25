@@ -2,28 +2,44 @@
 defines, and the code that the period compiler makes of it."""
 from __future__ import annotations
 
-import struct
 from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
 
-from compilers.x360_drivers import Stage
+from compilers.x360_drivers import Stage, unit_name
 from formats.coff_debug import function_files
 from formats.object_unit import ObjectUnit
 from formats.xenon_pe import SymbolOverlay, XenonImage
 from matching.x360_binding import KnownNames, Problem
+from matching.x360_siblings import Place, Siblings, check_functions, check_variables, with_places, words_of
 from matching.x360_unit import LinkedCode, ObjectCode
 from matching.x360_verify import MISMATCH, REFUSED, Verdict, verify_function
+from projects.x360_hints import without_hints
 from projects.x360_lint import FORCED, lint_x360
 from projects.x360_text import unread_headers
 
 EXTRA_FUNCTION = "unexpected_tu_function"
+_SOURCE_NAMES = tuple(f"{unit_name(at)}.{end}" for at in range(100) for end in ("c", "cpp"))
 _COMPILER_MADE = ("??__E", "??__F", "??_G", "??_E", "$")
+# An `lvx128` and a `vaddfp128`: what an original with every kind of vector code has.
+_ALL_VECTORS = (0x100000C3, 0x14000010)
+
+
+@dataclass(frozen=True)
+class SourceUnit:
+    path: str
+    text: str
+
+    @property
+    def is_c(self) -> bool:
+        return self.path.casefold().endswith(".c")
 
 
 @dataclass(frozen=True)
 class SourceRequest:
     """`headers` are by the name in `#include`. `name` is the decorated name of the function; it
-    may be left out if the project's names or the source leave no doubt."""
+    may be left out if the project's names or the source leave no doubt. `others` are the units
+    that the linker has beside this one for /GL, and `places` says where functions of the source are
+    that the project has no name for."""
 
     image: XenonImage
     va: int
@@ -35,6 +51,12 @@ class SourceRequest:
     name: str = ""
     path: str = "unit.cpp"
     ltcg: bool = False
+    others: tuple[SourceUnit, ...] = ()
+    places: Mapping[str, Place] = field(default_factory=dict)
+
+    @property
+    def units(self) -> tuple[SourceUnit, ...]:
+        return SourceUnit(self.path, self.source), *self.others
 
 
 def extra_functions(unit: ObjectUnit, name: str, known: KnownNames, path: str = "unit.cpp") -> list[Problem]:
@@ -70,33 +92,72 @@ def target_name(unit: ObjectUnit, request: SourceRequest, known: KnownNames) -> 
     return candidates[0]
 
 
+def _bans(unit: SourceUnit, request: SourceRequest, words: Sequence[int], name: str) -> tuple[Problem, ...]:
+    bans = lint_x360(unit.text, unit.path, request.headers, words, name, request.flags).bans
+    return tuple(Problem(ban.rule, ban.line, ban.text) for ban in bans)
+
+
+def _refused(request: SourceRequest, problems: Sequence[Problem]) -> Verdict:
+    return Verdict(REFUSED, request.name, request.va, request.size, tuple(problems))
+
+
+def _beside(
+    units: Sequence[ObjectUnit], request: SourceRequest, words: Sequence[int], known: KnownNames, siblings: Siblings
+) -> list[Problem]:
+    """What the lint says of each unit once it is known which functions of the original its own are."""
+    found = []
+    for unit, made in zip(request.units, units):
+        clean = replace(unit, text=without_hints(unit.text, request.headers, words, request.flags))
+        files = function_files(made)
+        ours = tuple("\\" + own.replace("/", "\\").casefold() for own in (*_SOURCE_NAMES, *request.headers))
+        for name in sorted(ObjectCode(made).functions.keys() & siblings.verified.keys()):
+            # Of a function in a header of the kit there is nothing to read.
+            if files.get(name, "").endswith(ours) and not name.startswith(_COMPILER_MADE):
+                found += _bans(clean, request, words_of(known, siblings.verified[name]), name)
+    return list(dict.fromkeys(found))
+
+
 def check_source(stage: Stage, request: SourceRequest) -> Verdict:
     """Raises CompileError with the compiler's messages, ValueError for a request that makes no
     sense, and CompilerUnavailable."""
     image, va, size = request.image, request.va, request.size
     if size <= 0 or size % 4 or va % 4 or not image.is_executable(va):
         raise ValueError(f"{va:#x}+{size:#x} is not a function of the program")
-    known = KnownNames(image, request.known)
-    words = struct.unpack(f">{size // 4}I", image.read_va(va, size))
-    bans = lint_x360(request.source, request.path, request.headers, words, request.name, request.flags).bans
-    if bans:
-        problems = tuple(Problem(ban.rule, ban.line, ban.text) for ban in bans)
-        return Verdict(REFUSED, request.name, va, size, problems)
-    is_c = request.path.casefold().endswith(".c")
+    if request.others and not request.ltcg:
+        raise ValueError("other units only count where the linker generates the code, as with /GL")
+    known = KnownNames(image, with_places(image, request.known, request.places))
+    words = words_of(known, (va, size))
+    if bans := _bans(request.units[0], request, words, request.name):
+        return _refused(request, bans)
+    # Which functions of the original another unit has is only known once it is compiled. Until then
+    # it may have any vector code, and nothing else that the lint bans.
+    if bans := [ban for unit in request.others for ban in _bans(unit, request, _ALL_VECTORS, "")]:
+        return _refused(request, bans)
+    is_c = request.units[0].is_c
     if request.ltcg:
-        linked = stage.compile_ltcg_harness(request.source, request.flags, request.headers, is_c=is_c)
-        unit = linked.plain.unit()
-        code, compiled = LinkedCode(linked.dll, linked.map_text, unit), linked.plain
+        others = [(unit.text, unit.is_c) for unit in request.others]
+        linked = stage.compile_ltcg_harness(request.source, request.flags, request.headers, is_c=is_c, others=others)
+        code, compiled = LinkedCode(linked.dll, linked.map_text, linked.unit()), [linked.plain, *linked.others]
     else:
-        compiled = stage.compile(request.source, request.flags, request.headers, is_c=is_c)
-        unit = compiled.unit()
-        code = ObjectCode(unit)
-    if unread := unread_headers(request.source, request.path, request.headers, compiled.headers):
-        why = f"the compiler has read {', '.join(unread)}, which was not judged"
-        return Verdict(REFUSED, request.name, va, size, (Problem(FORCED, 0, why),))
-    name = target_name(unit, request, known)
+        compiled = [stage.compile(request.source, request.flags, request.headers, is_c=is_c)]
+        code = ObjectCode(compiled[0].unit())
+    for unit, own in zip(request.units, compiled):
+        if unread := unread_headers(unit.text, unit.path, request.headers, own.headers):
+            why = f"the compiler has read {', '.join(unread)}, which was not judged"
+            return _refused(request, [Problem(FORCED, 0, why)])
+    made = [own.unit() for own in compiled]
+    name = target_name(made[0], request, known)
     verdict = verify_function(code, name, image, va, size, known)
-    extra = extra_functions(unit, name, known, "unit.c" if is_c else "unit.cpp")
-    if extra:
-        return replace(verdict, verdict=MISMATCH, problems=(*verdict.problems, *extra))
-    return verdict
+    siblings = check_functions(code, verdict, known, verify_function)
+    found = [*siblings.problems, *check_variables(code, verdict, known, siblings.tied)]
+    found += _beside(made, request, words, known, siblings)
+    for number, (unit, own) in enumerate(zip(request.units, made)):
+        found += extra_functions(own, name, known, f"{unit_name(number)}.{'c' if unit.is_c else 'cpp'}")
+    evidence = dict(verdict.evidence)
+    if siblings.verified:
+        evidence["siblings"] = {own: f"{place:#x}" for own, (place, _) in sorted(siblings.verified.items())}
+    if siblings.expanded:
+        evidence["expanded"] = siblings.expanded
+    if found:
+        return replace(verdict, verdict=MISMATCH, problems=(*verdict.problems, *found), evidence=evidence)
+    return replace(verdict, evidence=evidence)

@@ -24,6 +24,7 @@ from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry, load_registry
 from compilers.x360_stand_ins import SOURCE as _STAND_INS, stand_in_object
 from compilers.x360_statics import with_static_variables
+from compilers.x360_units import merged_unit
 from core.cleanroom import assert_clean_room_path
 from core.process_tree import SUSPENDED, ProcessTree
 from core.stamp import compiler_identity_stamp, short_temp_dir
@@ -42,7 +43,7 @@ _HEADERS, _SOURCES = "i", "s"  # apart, so that `#include` only finds a header b
 _INCLUDED = re.compile(r"^Note: including file:[ \t]*(.*?)[ \t]*\r?(?:\n|\Z)", re.M)
 _UNIT, _MAP, _DLL, _PDB = "unit", "out.map", "out.dll", "out.pdb"
 _FLAG = re.compile(
-    r"/(?:O[12xdstiygb][0-9a-z-]*|G[A-Za-z][0-9A-Za-z-]*|fp:(?:fast|precise|strict|except-?)"
+    r"/(?:O[12xdstiygb][0-9a-z-]*|O[uzc]|G[A-Za-z][0-9A-Za-z-]*|fp:(?:fast|precise|strict|except-?)"
     r"|EH[a-z-]+|QV[A-Z0-9]+|Q[a-z][A-Za-z0-9-]*|Z7|Zp\d*|Z[acel][A-Za-z:_-]*|J|W[0-4Xx]|wd\d+|T[CP]"
     r"|D[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_.]*)?|U[A-Za-z_][A-Za-z0-9_]*|vm[a-z]|arch:[A-Za-z0-9]+)"
 )
@@ -54,6 +55,7 @@ _LINK_FLAGS = (
 _HEADER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,60}")
 _UNRESOLVED = re.compile(r"LNK20(?:01|19): unresolved external symbol (?:\"[^\"]*\" \()?([^\s\")]+)")
 _LINK_ATTEMPTS = 3
+_RUNNING = threading.BoundedSemaphore(2)  # compilers and linkers at a time, whoever starts them
 _counter = itertools.count()
 
 
@@ -91,14 +93,20 @@ class Compiled:
 
 @dataclass(frozen=True)
 class LinkedUnit:
-    """What the linker made of an object and of stand-ins for all that it lacks. For a /GL object
-    `plain` is the same source without /GL. The map has the static variables too."""
+    """What the linker made of objects and of stand-ins for all that they lack. For a /GL object
+    `plain` is the same source without /GL, and `others` are the same for the units beside it. The
+    map has the static variables too."""
 
     dll: bytes
     map_text: str
     plain: Compiled
     log: str
     stand_ins: tuple[str, ...]
+    others: tuple[Compiled, ...] = ()
+
+    def unit(self) -> ObjectUnit:
+        """All of the source, as if it were one object."""
+        return merged_unit([own.unit() for own in (self.plain, *self.others)])
 
 
 def x360_compiler_ids() -> list[str]:
@@ -177,6 +185,11 @@ def check_flags(flags: Sequence[str]) -> None:
             raise ValueError(f"flag {flag!r} is not allowed for an Xbox 360 compiler")
 
 
+def unit_name(number: int) -> str:
+    """What a source is called in the folder, by its place among those that are linked together."""
+    return f"{_UNIT}{number or ''}"
+
+
 def _missing_names(unit: ObjectUnit) -> tuple[set[str], set[str]]:
     """(functions, variables) that a unit uses and does not define."""
     called = {
@@ -230,41 +243,44 @@ class Stage:
         headers: Mapping[str, str | bytes] | None = None,
         *,
         is_c: bool = False,
+        others: Sequence[tuple[str | bytes, bool]] = (),
     ) -> LinkedUnit:
-        """Have the linker generate the code of the unit, alone with stand-ins."""
+        """Have the linker generate the code of the unit and of `others`, which are (source, whether
+        it is C), with stand-ins for what none of them defines."""
         plain_flags = [flag for flag in flags if flag != "/GL"]
         check_flags(plain_flags)
+        sources = [(own, is_own_c, unit_name(at)) for at, (own, is_own_c) in enumerate([(source, is_c), *others])]
         with self._lock:
-            plain = self._compile(source, plain_flags, headers or {}, is_c)
-            functions, variables = _missing_names(plain.unit())
-            made = self._compile(source, [*plain_flags, "/GL"], headers or {}, is_c)
-            if not made.is_ltcg:
+            plain = [self._compile(own, plain_flags, headers or {}, *rest) for own, *rest in sources]
+            made = [self._compile(own, [*plain_flags, "/GL"], headers or {}, *rest) for own, *rest in sources]
+            if not all(own.is_ltcg for own in made):
                 raise CompileError(f"{self.compiler.compiler_id}: /GL made an ordinary object")
-            return self._link(made.data, plain, functions, variables)
+            return self._link([own.data for own in made], plain)
 
     def link_plain(self, compiled: Compiled) -> LinkedUnit:
         """Link an ordinary object alone with stand-ins: a small program with known contents."""
         with self._lock:
-            return self._link(compiled.data, compiled, *_missing_names(compiled.unit()))
+            return self._link([compiled.data], [compiled])
 
-    def _link(
-        self, data: bytes, plain: Compiled, functions: set[str], variables: set[str]
-    ) -> LinkedUnit:
-        functions = functions | MILLICODE_NAMES
-        flags = [*_LINK_FLAGS, *(["/LTCG"] if data.startswith(LTCG_MAGIC) else [])]
-        (self.folder / f"{_UNIT}.obj").write_bytes(data)
-        unit = plain.unit()
+    def _link(self, objects: Sequence[bytes], plain: Sequence[Compiled]) -> LinkedUnit:
+        flags = [*_LINK_FLAGS, *(["/LTCG"] if objects[0].startswith(LTCG_MAGIC) else [])]
+        names = [f"{unit_name(at)}.obj" for at in range(len(objects))]
+        for name, data in zip(names, objects):
+            (self.folder / name).write_bytes(data)
+        unit = merged_unit([own.unit() for own in plain])
+        functions, variables = _missing_names(unit)
+        functions |= MILLICODE_NAMES
         reach = _reach(unit)
         made = [self.folder / name for name in (_DLL, _MAP, _PDB)]
         for _ in range(_LINK_ATTEMPTS):
             for path in made:
                 path.unlink(missing_ok=True)
             (self.folder / _STAND_INS).write_bytes(stand_in_object(functions, variables, reach))
-            code, log = self._run("link.exe", [*flags, f"{_UNIT}.obj", _STAND_INS])
+            code, log = self._run("link.exe", [*flags, *names, _STAND_INS])
             if not code and all(path.is_file() for path in made):
                 dll, listing, database = (path.read_bytes() for path in made)
                 text = with_static_variables(listing.decode("latin-1"), database, unit, dll)
-                return LinkedUnit(dll, text, plain, log, tuple(sorted(functions | variables)))
+                return LinkedUnit(dll, text, plain[0], log, tuple(sorted(functions | variables)), tuple(plain[1:]))
             # The linker's code generator may call a helper that the compiler's did not.
             more = set(_UNRESOLVED.findall(log)) - functions - variables
             if not more:
@@ -274,11 +290,12 @@ class Stage:
         raise CompileError(f"{name}: link.exe: exit code {code}: {log[-2000:]}", log)
 
     def _compile(
-        self, source: str | bytes, flags: Sequence[str], headers: Mapping[str, str | bytes], is_c: bool
-    ) -> Compiled:
+        self, source: str | bytes, flags: Sequence[str], headers: Mapping[str, str | bytes], is_c: bool,
+        unit: str = _UNIT,
+    ) -> Compiled:  # fmt: skip
         self._write(headers)
-        name = f"{_UNIT}.{'c' if is_c else 'cpp'}"
-        made = self.folder / f"{_UNIT}.obj"
+        name = f"{unit}.{'c' if is_c else 'cpp'}"
+        made = self.folder / f"{unit}.obj"
         made.unlink(missing_ok=True)
         folder = self.folder / _SOURCES
         folder.mkdir(exist_ok=True)
@@ -330,6 +347,10 @@ class Stage:
 
     def _run(self, program: str, arguments: Sequence[str], folder: Path | None = None) -> tuple[int, str]:
         """The exit code and the messages. Whatever the program started ends with it."""
+        with _RUNNING:
+            return self._run_alone(program, arguments, folder)
+
+    def _run_alone(self, program: str, arguments: Sequence[str], folder: Path | None) -> tuple[int, str]:
         path, name = self.folder / "log.txt", f"{self.compiler.compiler_id} {program}"
         with open(path, "wb") as output:  # a pipe would stay open in a server that outlives it
             try:

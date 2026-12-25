@@ -218,6 +218,8 @@ class SymbolOverlay:
 
     names: Mapping[str, int] = field(default_factory=dict)
     functions: Mapping[int, int] = field(default_factory=dict)  # address: size, 0 if not known
+    labels: Mapping[int, str] = field(default_factory=dict)  # names as in the source, where that is all
+    shared: Mapping[str, frozenset[int]] = field(default_factory=dict)  # names with several addresses
 
     @cached_property
     def names_at(self) -> Mapping[int, tuple[str, ...]]:
@@ -232,6 +234,14 @@ class SymbolOverlay:
     def places(self) -> list[int]:
         return sorted(self.names_at)
 
+    @cached_property
+    def shared_at(self) -> Mapping[int, frozenset[str]]:
+        found: dict[int, set[str]] = {}
+        for name, places in self.shared.items():
+            for va in places:
+                found.setdefault(va, set()).add(name)
+        return {va: frozenset(names) for va, names in found.items()}
+
 
 def _address(value: object) -> int:
     return value if isinstance(value, int) else int(str(value), 16)
@@ -241,10 +251,11 @@ def read_overlays(paths: Iterable[str | Path]) -> SymbolOverlay:
     """Merge the symbol files of a project: names.json (by address, with the public names),
     vtables.json, catalog.json (functions without names), or a plain {name: address}.
 
-    A name with two addresses says nothing and is left out.
+    A name with two addresses does not say where it is, and is kept apart in `shared`.
     """
     names: dict[str, set[int]] = {}
     functions: dict[int, int] = {}
+    labels: dict[int, str] = {}
 
     def add(name: str, va: int) -> None:
         names.setdefault(name, set()).add(va)
@@ -268,6 +279,11 @@ def read_overlays(paths: Iterable[str | Path]) -> SymbolOverlay:
                     functions.setdefault(va, int(value.get("size") or 0))
                     for name in value.get("public") or ():
                         add(name, va)
+                    if value.get("name") and not value.get("public"):
+                        labels[va] = str(value["name"])
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             raise FormatError(f"{source}: not a symbol file that is understood: {error!r}") from error
-    return SymbolOverlay({n: min(vas) for n, vas in names.items() if len(vas) == 1}, functions)
+    return SymbolOverlay(
+        {name: min(places) for name, places in names.items() if len(places) == 1}, functions, labels,
+        {name: frozenset(places) for name, places in names.items() if len(places) > 1},
+    )  # fmt: skip

@@ -24,10 +24,11 @@ BRANCH, CALLEE = "rel24_target_mismatch", "callee_va_mismatch"
 ADDRESS, WORD, CASE = "ea_binding_mismatch", "addr32_addend_mismatch", "jumptable_entry_mismatch"
 CONTENT, UNWIND = "literal_content_mismatch", "pdata_mismatch"
 UNPROVEN, OVERLAP = "unproven_static_address", "overlapping_data"
+ANCHOR = "anchor_offset_mismatch"
 
 _ALIGNED = re.compile(r"__(?:xmm|vmx)@")
-_STATED = re.compile(r"(?:lbl|fn|sub|FUN|DAT|PTR|dword|unk|loc|data|off|flt|byte)_(?:0x)?(8[0-9A-Fa-f]{7})(?![0-9A-Fa-f])")
-_HASH = re.compile(r"\?A0x[0-9a-fA-F]+")  # of an unnamed namespace: made from the path of the file
+STATED = re.compile(r"(?:lbl|fn|sub|FUN|DAT|PTR|dword|unk|loc|data|off|flt|byte)_(?:0x)?(8[0-9A-Fa-f]{7})(?![0-9A-Fa-f])")
+HASH = re.compile(r"\?A0x[0-9a-fA-F]+")  # of an unnamed namespace: made from the path of the file
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,7 +57,15 @@ class KnownNames:
         found: dict[str, set[int]] = {}
         for name, va in self.overlay.names.items():
             if "?A0x" in name:
-                found.setdefault(_HASH.sub("?A0x", name), set()).add(va)
+                found.setdefault(HASH.sub("?A0x", name), set()).add(va)
+        return found
+
+    @cached_property
+    def labelled(self) -> Mapping[str, tuple[int, ...]]:
+        """Addresses by the name in the source, for functions of which that is all that is known."""
+        found: dict[str, tuple[int, ...]] = {}
+        for va, label in self.overlay.labels.items():
+            found[label] = (*found.get(label, ()), va)
         return found
 
     def mapped(self, name: str) -> int | None:
@@ -66,25 +75,31 @@ class KnownNames:
             return None
         va = self.image.millicode.get(name, self.overlay.names.get(name))
         if va is None and "?A0x" in name:
-            places = self._unhashed.get(_HASH.sub("?A0x", name), ())
+            places = self._unhashed.get(HASH.sub("?A0x", name), ())
             return next(iter(places)) if len(places) == 1 else None
         return va
 
     def address(self, name: str) -> int | None:
         """Where a name is; a placeholder such as `fn_82123456` says it itself."""
         va = self.mapped(name)
-        stated = _STATED.search(name) if va is None else None
+        stated = STATED.search(name) if va is None else None
         return int(stated[1], 16) if stated else va
 
     def others(self, name: str, va: int) -> frozenset[str]:
         """The names at an address that contradict `name`: all but its own, placeholders, and, for
         something without a name in the source, what the compiler called such a thing."""
-        plain, is_nameless = _HASH.sub("?A0x", name), is_anonymous(name)
+        plain, is_nameless = HASH.sub("?A0x", name), is_anonymous(name)
         return frozenset(
             own for own in self.names_at(va)
-            if _HASH.sub("?A0x", own) != plain and not _STATED.search(own)
+            if HASH.sub("?A0x", own) != plain and not STATED.search(own)
             and not (is_nameless and is_anonymous(own))
         )  # fmt: skip
+
+    def proves(self, target: Target, address: int) -> bool:
+        """Whether the project says that this is where a target is. A constant without a name of its
+        own is what its contents are, and those are compared."""
+        va = self.mapped(target.name)
+        return is_literal(target.name) if va is None else va + target.offset == address
 
     def inside(self, name: str, start: int, end: int) -> tuple[int, frozenset[str]] | None:
         """The first address between two others where something else than `name` starts."""
