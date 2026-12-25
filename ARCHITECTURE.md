@@ -51,7 +51,7 @@ D:\DecompilePipeline\
 ├── config.json                   # Default model, token, attempt, worker & RAM-brake settings
 ├── config.local.json             # Git-ignored local paths (zword, ghidra, llvm, compilers, short_tmp)
 ├── machines.local.json           # Distributed hosts (local, Laptop2, MAGNUS)
-├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify
+├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify
 │
 ├── core/
 │   ├── codec.py                  # Strict JSON decoding (duplicate/unknown keys, BOM, exact types) into typed records
@@ -191,6 +191,7 @@ D:\DecompilePipeline\
 │   ├── sysrof.py                # Hitachi SYSROF objects of SHC and asmsh, with the postfix expressions of their relocations
 │   ├── sh_coff.py               # SuperH COFF objects of older GNU tools (magic 0x0500), with relocations of 16, 12 or 10 bytes
 │   ├── flat_image.py            # A console's memory without a header: base address, byte order and gaps come from the caller
+│   ├── md_rom.py                # Mega Drive cartridges: vectors, header, checksum; refuses interleaved .smd dumps
 │   ├── nintendo.py               # GC/Wii .dol/.rel/.rso/.sel, Wii U .rpx, 3DS .axf/.cro, Switch .nro/.nso
 │   ├── apple.py                  # Classic PowerPC Mac PEF (loader/traceback symbols) & thin/fat Mach-O
 │   └── legacy.py                 # PS1 PsyQ .cpe/.exe, DOS MZ/LE/NE, Dreamcast/Saturn flat/ABS images
@@ -205,6 +206,9 @@ D:\DecompilePipeline\
 │   ├── sh_insns.py              # Single SuperH instructions: branches and PC-relative loads
 │   ├── sh_code.py               # Follows SuperH code through its branches and the forms of switch dispatch that compilers make
 │   ├── sh_values.py             # Which registers hold the same value, and what limit a comparison and its branch put on it
+│   ├── m68k.py                  # `M68kAdapter` for `m68k_be`: relocation and PC-relative fields, frames, blocks, callees
+│   ├── m68k_decode.py           # Single MC68000 instructions, with what Capstone 5 gets wrong put right
+│   ├── m68k_flow.py             # Follows MC68000 code from several entries, through jump tables as well
 │   └── superh_m68k.py            # SH-2, SH-4 (mova/literal pools/FPSCR), 680x0, Cell SPU
 │
 ├── compilers/
@@ -300,6 +304,22 @@ D:\DecompilePipeline\
 │   ├── sh_standin.py            # Checks some functions of a file, with the game's own bytes for the others; never proof of the file
 │   ├── sh_function.py           # How near one function is to the game's while names may stand for any address; only for the probe
 │   ├── sh_fixtures.py           # Four small SuperH objects made by hand in SYSROF, ELF and COFF, and what a game has for them
+│   ├── m68k_bus.py              # The Mega Drive's memory for the interpreter: ROM, work RAM, scripted devices, address errors
+│   ├── m68k_alu.py              # What MC68000 arithmetic does to the five condition codes, and how long MUL and DIV take
+│   ├── m68k_ea.py               # Operands of the MC68000: addresses, loads, stores and their clocks
+│   ├── m68k_ops.py              # Its instructions on data
+│   ├── m68k_control.py          # Its branches, calls, returns, MOVEM and status register
+│   ├── m68k_cpu.py              # `M68kCpu`: runs a routine, counts clocks, notes observers and stands in for callees
+│   ├── m68k_spec.py             # `M68kRoutineSpec`: entries, inputs, devices, callees, exits and cycles of a routine
+│   ├── m68k_vectors.py          # 48 dev and 48 hidden inputs for each entry, and the machine that each starts with
+│   ├── m68k_trace.py            # What is compared of a run, with registers that only pass through told apart
+│   ├── m68k_runner.py           # The C of the harness: the kit's `gen_native.h` and the program around the candidates
+│   ├── m68k_msvc.py             # Finds Visual C++ and runs it, at most two at the same time
+│   ├── m68k_harness.py          # Compiles candidates and mutants into one program and runs all vectors in it
+│   ├── m68k_verify.py           # `verify_m68k_routine`: lint, spec, and Mode C for every entry of a routine
+│   ├── m68k_plants.py           # 14 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
+│   ├── m68k_plant_controls.py   # The four routines that it must accept: machine code, spec and C
+│   ├── m68k_plant_code.py       # Small routines for the other faults, and how a cartridge is made of them
 │   ├── sh_plants.py             # 48 faults that `dp.py sh2-verify --plant` must refuse, and the 21 files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data
 │   ├── sh_gate_plants.py        # Five more, from its second gate: common symbols, other branches of `#if`, `({ ... })`, foreign switch bounds
@@ -459,6 +479,9 @@ D:\DecompilePipeline\
 │   ├── sh2_compiler_names.py   # Headers, types and runtime helpers that SHC and GNU C bring along
 │   ├── sh2_lint.py             # Each type once, names of other files only in headers, no assembler but one pinned header, no unlisted function
 │   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses and sizes; compiles and checks each file
+│   ├── m68k_lint.py            # What the C of a Mega Drive routine must not hold: host pointers, ROM dumps, foreign calls, missing observers
+│   ├── m68k_manifest.py        # The kit's manifest against a routine's spec: lengths, budgets, overlaps
+│   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
 │   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)
 │   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them
 │   ├── skies_relink.py          # Its retail DOL split by dtk and linked again by mwldeppc, in a temp folder
@@ -488,6 +511,8 @@ D:\DecompilePipeline\
     ├── test_header_snapshot.py
     ├── test_idiom_index.py
     ├── test_modes_and_carbon_lint.py
+    ├── test_m68k_verify_plants.py
+    ├── test_md_rom_and_m68k_cpu.py
     ├── test_multi_ver.py
     ├── test_phase2_review_plants.py
     ├── test_phase3_hidden_plants.py

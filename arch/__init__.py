@@ -8,6 +8,7 @@ from arch.base import (
     InsnView as InsnView,
     PcRelField as PcRelField,
 )
+from arch.m68k import M68kAdapter
 from arch.ppc import PpcAdapter
 from arch.sh import ShAdapter
 from arch.x86 import X86Adapter
@@ -23,6 +24,7 @@ _ADAPTERS: dict[str, ArchAdapter] = {
         PpcAdapter(32, "xenon"),
         ShAdapter("sh2_be"),
         ShAdapter("sh4_le"),
+        M68kAdapter(),
     )
 }
 

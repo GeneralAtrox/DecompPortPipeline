@@ -23,6 +23,7 @@ from formats.base import (
 )
 from formats.elf import MAGIC as ELF_MAGIC, parse_elf_archive, parse_elf_image, parse_elf_object
 from formats.flat_image import FlatSpec as FlatSpec, load_flat_image as load_flat_image
+from formats.md_rom import has_md_magic, is_smd, parse_md_rom
 from formats.nintendo import is_dol, is_rel, is_rpx, parse_dol, parse_rel, parse_rpx
 from formats.object_unit import ObjectUnit as ObjectUnit
 from formats.pe_coff import parse_coff_object, parse_lib, parse_pe
@@ -86,6 +87,8 @@ def _binary_parser(data: bytes) -> Callable[..., BinaryImage]:
         return parse_dol
     if is_rel(data):
         return parse_rel
+    if has_md_magic(data) or is_smd(data):
+        return parse_md_rom
     raise FormatError("not a program format that is recognised")
 
 
@@ -100,5 +103,6 @@ def load_archive(path: str | os.PathLike[str], build_id: str = "") -> list[Objec
 
 
 def load_binary(path: str | os.PathLike[str], build_id: str = "") -> BinaryImage:
-    """One linked program or module: PE, ELF, .dol, .rel, .rpx, PEF, Mach-O, .xbe or .xex."""
+    """One linked program or module: PE, ELF, .dol, .rel, .rpx, PEF, Mach-O, .xbe, .xex
+    or a Mega Drive cartridge."""
     return _parse(path, build_id, _binary_parser)
