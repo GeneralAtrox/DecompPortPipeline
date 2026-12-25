@@ -574,6 +574,7 @@ D:\DecompilePipeline\
     ├── test_sh2_closing.py
     ├── test_sh2_formats_and_verify.py
     ├── test_sh2_loops.py
+    ├── test_sh2_releases.py
     ├── test_sh2_review.py
     ├── test_short_temp.py
     ├── test_sizes_and_reqs.py

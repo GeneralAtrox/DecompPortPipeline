@@ -30,8 +30,10 @@ from formats.sh_coff import is_sh_coff, parse_sh_coff_object
 from formats.sysrof import is_sysrof, parse_sysrof_object
 from matching.multi_ver import CompileError, CompilerUnavailable
 
-# Where the compilers are when no configuration names a folder.
-DEFAULT_ROOTS = (Path("C:/Tools/sh2-compilers"), Path("C:/Projects/Phangrade"))
+# Where the compilers are when no configuration names a folder, the first one first.
+DEFAULT_ROOTS = (
+    Path("C:/Tools/sh2-compilers"), Path("C:/Projects/Phangrade"), Path("C:/Tools/shc-releases"),
+)  # fmt: skip
 FAMILIES = ("shc", "gnu_sh")
 FIXED_FLAGS = {"shc": ("-cpu=sh2", "-endian=big"), "gnu_sh": ("-m2", "-mb")}
 MAX_FOLDER = 32

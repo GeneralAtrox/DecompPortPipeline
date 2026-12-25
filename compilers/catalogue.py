@@ -14,6 +14,11 @@ _SHC = (
     "shctil.exe", "shcerr.msg", "shcerr.off", "shchlp.msg", "shcpperr.msg", "shcpperr.off",
     "shcpphlp.msg",
 )  # fmt: skip
+# 5.0 release 10 only knows C: it has no preprocessor of its own and no front end for C++.
+_SHC_C_ONLY = (
+    "shc.exe", "shcfrt.exe", "shcprm.exe", "shctil.exe", "shcerr.msg", "shcerr.off", "shchlp.msg",
+)  # fmt: skip
+_SHC_NO_CPP_HELP = tuple(name for name in _SHC if name != "shcpphlp.msg")  # 5.0 release 32
 # Xbox 360: link.exe too, because `link /LTCG` is what generates the code of a /GL object.
 _XENON = (*_MSVC, "link.exe")
 _XDK_KITS = "Tools/Xbox360/XDK-tools"
@@ -44,7 +49,9 @@ class ToolchainSpec:
     """`binaries` are all the files that shape the generated code, the program to start first.
     `places` are the folders that projects keep the compiler in, below their compiler root.
     `decomp_me` is the site's name for the compiler, as far as known; check it before use.
-    `headers` are the folders that its own headers may be in, the first one first."""
+    `headers` are the folders that its own headers may be in, the first one first.
+    `arranged` gives the files of a place that keeps them under other names than `binaries`. Only
+    that place may: elsewhere the same names can be other programs."""
 
     compiler_id: str
     family: Family
@@ -53,6 +60,10 @@ class ToolchainSpec:
     places: tuple[str, ...] = ()
     decomp_me: str | None = None
     headers: tuple[str, ...] = ()
+    arranged: tuple[tuple[str, tuple[str, ...]], ...] = ()
+
+    def files_in(self, place: str) -> tuple[str, ...]:
+        return dict(self.arranged).get(place, self.binaries)
 
 
 def _xenon(version: str, build: str, note: str, *kits: str) -> ToolchainSpec:
@@ -108,12 +119,19 @@ _SPECS = (
     ToolchainSpec("shc_3.0", "shc", "Hitachi SHC 3.0", _SHC + _SHC_STAGES, ("shc-3.0",)),
     ToolchainSpec("shc_4.0", "shc", "Hitachi SHC 4.0", _SHC + _SHC_STAGES, ("shc-4.0",)),
     ToolchainSpec("shc_4.1", "shc", "Hitachi SHC 4.1", _SHC + _SHC_STAGES, ("shc-4.1",)),
+    ToolchainSpec("shc_5.0_r10", "shc", "Hitachi SHC 5.0 release 10, C only, linked in April 1998",
+                  _SHC_C_ONLY + _SHC_STAGES, ("shc-v5.0r10/bin",)),
     ToolchainSpec("shc_5.0_r26", "shc", "Hitachi SHC 5.0 release 26, 1996",
                   _SHC + tuple(f"original/{name}" for name in _SHC_STAGES),
-                  ("shc-5.0-r26", "External/sfIII-cps3-decomp/bin")),
+                  ("shc-5.0-r26", "External/sfIII-cps3-decomp/bin", "shc-v5.0r26/bin"),
+                  arranged=(("shc-v5.0r26/bin", _SHC + _SHC_STAGES),)),
     ToolchainSpec("shc_5.0_r26_configurable", "shc",
                   "SHC 5.0 release 26 with stages rebuilt to take code generation switches",
                   _SHC + _SHC_STAGES, ("shc-5.0-r26-configurable", "External/sfIII-cps3-decomp/bin")),
+    ToolchainSpec("shc_5.0_r32", "shc", "Hitachi SHC 5.0 release 32, linked in October 1998",
+                  _SHC_NO_CPP_HELP + _SHC_STAGES, ("shc-v5.0r32/bin",)),
+    ToolchainSpec("shc_5.1_r03", "shc", "Hitachi SHC 5.1 release 3, linked in February 1999",
+                  _SHC + _SHC_STAGES, ("shc-v5.1r03/bin",)),
     ToolchainSpec("shc_5.1_r04", "shc", "Hitachi SHC 5.1 release 4, 1998", _SHC + _SHC_STAGES,
                   ("shc-5.1-r04", f"Tools/DreamCast/{_KATANA_R9}/UtlDevHitachi")),
     ToolchainSpec("shc_5.1_r11", "shc", "Hitachi SHC 5.1 release 11, 1999", _SHC + _SHC_STAGES,

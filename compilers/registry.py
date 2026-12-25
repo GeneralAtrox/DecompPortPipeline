@@ -107,13 +107,13 @@ class CompilerRegistry:
         """Raises KeyError for a compiler that is not in the catalogue."""
         spec = CATALOGUE[compiler_id]
         reasons = []
-        for folder in self._folders(spec):
-            missing = [name for name in spec.binaries if not (folder / name).is_file()]
+        for folder, files in self._folders(spec):
+            missing = [name for name in files if not (folder / name).is_file()]
             if missing:
                 reasons.append(f"{folder} lacks {', '.join(missing)}")
                 continue
             try:
-                toolchain = self._toolchain(spec, folder)
+                toolchain = self._toolchain(files, folder)
             except (ValueError, CleanRoomViolation) as error:
                 reasons.append(str(error))
                 continue
@@ -131,20 +131,23 @@ class CompilerRegistry:
         names = [n for n in CATALOGUE if n == compiler_id or covers(compiler_id, n)]
         return any(self.resolve(name).is_available for name in names)
 
-    def _folders(self, spec: ToolchainSpec) -> list[Path]:
+    def _folders(self, spec: ToolchainSpec) -> list[tuple[Path, tuple[str, ...]]]:
+        """Each folder that may have the compiler, and the files that it must have there."""
         own = self.compilers.get(spec.compiler_id)
-        found = [Path(own)] if own else []
-        found += [Path(root) / place for root in self.roots for place in spec.places]
+        found = [(Path(own), spec.binaries)] if own else []
+        found += [
+            (Path(root) / place, spec.files_in(place)) for root in self.roots for place in spec.places
+        ]
         return found
 
-    def _toolchain(self, spec: ToolchainSpec, folder: Path) -> Toolchain:
+    def _toolchain(self, files: tuple[str, ...], folder: Path) -> Toolchain:
         assert_clean_room_path(folder)
         if os.name != "nt" and self.wrapper is None:
-            raise ValueError(f"{spec.binaries[0]} needs wibo or wine on this system")
+            raise ValueError(f"{files[0]} needs wibo or wine on this system")
         if self.wrapper is not None and not Path(self.wrapper).is_file():
             raise ValueError(f"the wrapper {self.wrapper} does not exist")
         wrapper = (Path(self.wrapper),) if self.wrapper else ()
-        return Toolchain(wrapper + tuple(folder / name for name in spec.binaries))
+        return Toolchain(wrapper + tuple(folder / name for name in files))
 
 
 @dataclass(frozen=True)
