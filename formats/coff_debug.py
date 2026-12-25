@@ -5,26 +5,33 @@ from __future__ import annotations
 import struct
 from typing import Iterator, Mapping
 
+from formats.base import FormatError
 from formats.object_unit import ObjectUnit
 
 _DEBUG, _SIGNATURE = ".debug$S", b"\4\0\0\0"
 _SYMBOLS, _LINES, _STRINGS, _CHECKSUMS = 0xF1, 0xF2, 0xF3, 0xF4
 _PROCEDURES = frozenset({0x110F, 0x1110, 0x1146, 0x1147})
-_OPENS = frozenset({0x1102, 0x1103, 0x1104, 0x114D, 0x115D})
+_OPENS = frozenset({0x1102, 0x1103, 0x1104, 0x1132, 0x114D, 0x115D})
 _ENDS = frozenset({0x0006, 0x114E, 0x114F})
 _VARIABLES = frozenset({0x110C, 0x110D})  # of the file, and of the program
 _PLACE_IN_PROCEDURE, _PLACE_IN_VARIABLE, _NAME_IN_VARIABLE = 28, 4, 10
+_PLACE_SIZE = 6  # an offset and a section
 
 
 def variable_records(data: bytes, at: int, end: int) -> Iterator[tuple[str, int, int | None]]:
     """(name, where its address is, where the address of the function around it is) for each
-    variable that has a fixed place. Both are offsets in `data`."""
+    variable that has a fixed place, in the order of the records. Both are offsets in `data`.
+    Raises FormatError for a record that is too short for what it is."""
     procedure, depth = None, 0
     while at + 4 <= end:
         length, kind = struct.unpack_from("<HH", data, at)
         body, following = at + 4, at + 2 + length
         if length < 2 or following > end:
             return
+        needed = _PLACE_IN_PROCEDURE + _PLACE_SIZE if kind in _PROCEDURES else 0
+        needed = _NAME_IN_VARIABLE if kind in _VARIABLES else needed
+        if body + needed > following:
+            raise FormatError(f"debug record {kind:#x} at {at:#x} has only {length} bytes")
         if kind in _PROCEDURES:
             procedure, depth = body + _PLACE_IN_PROCEDURE, 1
         elif kind in _OPENS:
@@ -50,9 +57,10 @@ def _parts(unit: ObjectUnit) -> Iterator[tuple[int, bytes, int, int, int]]:
             at += 8 + (size + 3 & ~3)
 
 
-def declared_variables(unit: ObjectUnit) -> set[tuple[str, str, str]]:
-    """(symbol, name in the source, symbol of the function that it is in or "")."""
-    found = set()
+def declared_variables(unit: ObjectUnit) -> tuple[tuple[str, str, str], ...]:
+    """(symbol, name in the source, symbol of the function that it is in or ""), in the order of the
+    records: that of the source, where the blocks inside a function come after its own variables."""
+    found = {}
     for index, data, kind, start, size in _parts(unit):
         if kind != _SYMBOLS:
             continue
@@ -60,8 +68,8 @@ def declared_variables(unit: ObjectUnit) -> set[tuple[str, str, str]]:
         for name, place, around in variable_records(data, start, min(start + size, len(data))):
             if place in places:
                 scope = unit.symbols[places[around]].name if around in places else ""
-                found.add((unit.symbols[places[place]].name, name, scope))
-    return found
+                found[unit.symbols[places[place]].name, name, scope] = None
+    return tuple(found)
 
 
 def function_files(unit: ObjectUnit) -> dict[str, str]:

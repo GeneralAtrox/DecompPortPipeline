@@ -10,24 +10,22 @@ import re
 from typing import Iterable, Iterator, Mapping, Sequence
 
 from arch.ppc_vmx128 import is_vector
-from modes.lint_text import Finding, Function, blanked, functions, joined, line_of, views
+from modes.lint_text import Finding, blanked, joined, line_of
 from modes.mode_a_lint import LintPolicy, LintReport, lint_source
+from projects.x360_reach import TextTooLarge, vector_uses
 
 DUPLICATE_TYPE, RAW_BYTES = "duplicate_header_type", "raw-bytes"
 FORCED, PLACEHOLDER = "forced-intrinsic", "placeholder-name"
 
 _TYPE = re.compile(r"\b(?:struct|class|union|enum)\s+(?:__declspec\s*\([^;{]*?\)\s*)?([A-Za-z_]\w*)\s*(?::[^;{]*)?\{")
 _TYPEDEF = re.compile(r"\btypedef\b[^;{}]*(?:\{[^{}]*\})?[^;{}]*?([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*;")
-_MEMORY = re.compile(r"\b(__(?:lv|stv)\w+|XMLoad\w+|XMStore\w+)\s*\(")
-_ARITHMETIC = re.compile(r"\b(__v(?!ector)[a-z]\w*|XM(?:Vector|Matrix|Quaternion|Plane|Color)\w+)\s*\(")
+_MEMORY = r"__(?:lv|stv)\w+|XM(?:Load|Store)\w+"
+_ARITHMETIC = r"__v(?!a_|ector|oid|olatile|irtual|alue)[a-z]\w*|XM(?:Vector|Matrix|Quaternion|Plane|Color)\w+"
 _ARRAY = re.compile(r"\[[^\]]*\]\s*=\s*\{([^{}]*)\}")
 _HEX = re.compile(r"\b0[xX]([0-9a-fA-F]{8})[uUlL]*\b")
 _NAMES = re.compile(
     r"\b\w*?(?:(?:fn|sub|loc|lbl|unk|dword|off|flt|byte)_8[0-9A-Fa-f]{7}|field_0x[0-9A-Fa-f]+|param_\d+)\w*\b"
 )
-_LOCAL = re.compile(r"\b(?:static|_*(?:force)?inline)\b")
-_MACRO = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)(.*)$", re.M)
-_WORD = re.compile(r"[A-Za-z_]\w*")
 _RETURN, _SAVE_LINK, _VIA_COUNTER = 0x4E800020, 0x7D8802A6, 0x4E800420
 _PUSH = 0x9421  # stwu r1, -n(r1)
 
@@ -71,67 +69,24 @@ def _families(words: Sequence[int]) -> tuple[bool, bool]:
     return bool(moves), len(moves) < len(vectors)
 
 
-def _simple_name(name: str) -> str:
-    """`Get` of `?Get@Abode@@QAAHXZ`."""
-    return name.removeprefix("?").split("@")[0]
-
-
-def _last_part(name: str) -> str:
-    """`Get` of `Abode::Get`."""
-    return name.rsplit("::", 1)[-1]
-
-
-def _is_local(view: str, function: Function) -> bool:
-    """Whether a function is only for this file, so that its code can end up in another one."""
-    opening = max(view.rfind(mark, 0, function.offset) for mark in ";{}") + 1
-    return bool(_LOCAL.search(view, opening, function.offset))
-
-
-def _own_parts(view: str, macros: Mapping[str, str], name: str) -> tuple[list[range], set[str]] | None:
-    """(where the code is that can end up in the function, the macros that it uses): its body, what
-    that calls in turn, and every function that is only for this file. None without such a body."""
-    found = list(functions(view))
-    work = [f for f in found if _last_part(f.name) == _simple_name(name)]
-    if not work:
-        return None
-    work += [f for f in found if f not in work and _is_local(view, f)]
-    bodies, used, seen = [], set(), set()
-    while work:
-        function = work.pop()
-        if function.offset in seen:
-            continue
-        seen.add(function.offset)
-        start = view.index(function.body, function.offset)
-        bodies.append(range(start, start + len(function.body)))
-        words = set(_WORD.findall(function.body))
-        while more := {word for own in words & macros.keys() for word in _WORD.findall(macros[own])} - words:
-            words |= more
-        used |= words & macros.keys()
-        work += [f for f in found if _last_part(f.name) in words]
-    return bodies, used
-
-
-def _intrinsics(text: str, words: Sequence[int], name: str) -> Iterator[Finding]:
-    """Vector intrinsics that the original cannot have had. In a function that has nothing to do
-    with the one that is judged they are for review: that one may be a vector function."""
+def _intrinsics(
+    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str
+) -> Iterator[Finding]:
+    """Vector intrinsics that the original cannot have had. In a function of the source that has
+    nothing to do with the one that is judged they are for review: that one may be a vector
+    function. Of a header only what the judged one can get counts."""
     has_moves, has_work = _families(words)
-    code = blanked(joined(text))
-    macros: dict[str, str] = {}
-    for match in _MACRO.finditer(code):
-        macros[match[1]] = f"{macros.get(match[1], '')} {match[2]}"
-    patterns = [pattern for pattern, is_there in ((_MEMORY, has_moves), (_ARITHMETIC, has_work)) if not is_there]
-    for view in views(code):
-        parts = _own_parts(view, macros, name)
-        for pattern in patterns:
-            for match in pattern.finditer(view):
-                is_own = parts is None or any(match.start() in body for body in parts[0])
-                why = f"{match[1]}: the original has no such instruction"
-                yield Finding(FORCED, line_of(view, match.start()), why, "ban" if is_own else "review")
-            for macro in _MACRO.finditer(code):
-                if match := pattern.search(macro[2]):
-                    is_own = parts is None or macro[1] in parts[1]
-                    why = f"{match[1]} in {macro[1]}: the original has no such instruction"
-                    yield Finding(FORCED, line_of(code, macro.start()), why, "ban" if is_own else "review")
+    patterns = [names for names, is_there in ((_MEMORY, has_moves), (_ARITHMETIC, has_work)) if not is_there]
+    if not patterns:
+        return
+    wanted = re.compile(rf"\b(?:{'|'.join(patterns)})\b")
+    try:
+        for use in vector_uses(text, path, shared, name, wanted):
+            where = f"{use.name} in {use.header}" if use.header else use.name
+            why = f"{where}: the original has no such instruction"
+            yield Finding(FORCED, use.line, why, "ban" if use.is_reached else "review")
+    except TextTooLarge as error:
+        yield Finding(FORCED, 1, f"cannot tell which intrinsics it has: {error}")
 
 
 def x360_policy(shared: Mapping[str, str], words: Sequence[int], name: str) -> LintPolicy:
@@ -142,7 +97,7 @@ def x360_policy(shared: Mapping[str, str], words: Sequence[int], name: str) -> L
         yield from _duplicates(text, others)
         yield from _hidden_code(text)
         yield from _placeholders(text)
-        yield from _intrinsics(text, words, name)
+        yield from _intrinsics(text, path, others, words, name)
 
     return LintPolicy(extra_checks=(check,))
 

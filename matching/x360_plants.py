@@ -20,6 +20,9 @@ from formats.xenon_pe import parse_xenon_pe
 from matching.x360_binding import (
     ADDRESS, BRANCH, CALLEE, CASE, CONTENT, DS_FORM, INSTRUCTION, UNWIND, WORD, KnownNames,
 )  # fmt: skip
+from matching.x360_gate_plants import (
+    GATE_COMPILED, GATE_CONTROLS, GATE_FAULTS, GATE_GROUPS, gate_controls,
+)  # fmt: skip
 from matching.x360_programs import CONTROLS as PROGRAMS, OLD, Program, build_programs
 from matching.x360_review_plants import (
     REVIEW_CONTROLS, REVIEW_FAULTS, REVIEW_GROUPS, forged_controls,
@@ -47,8 +50,9 @@ FAULTS = {
     "F13": "extra function, or a type that a header already has",
     "F14": "emitted opcodes, assembler, vector intrinsics on scalar code",
     **REVIEW_FAULTS,
+    **GATE_FAULTS,
 }
-CONTROLS = {**PROGRAMS, **REVIEW_CONTROLS}
+CONTROLS = {**PROGRAMS, **REVIEW_CONTROLS, **GATE_CONTROLS}
 
 
 @dataclass(frozen=True)
@@ -301,10 +305,10 @@ def _sources(programs: Mapping[str, Program]) -> Iterator[tuple[str, str, frozen
 
 
 def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantResult:
-    """Compiles with 14.00.2110 and 16.00.11886, two at a time. Raises CompilerUnavailable where
+    """Compiles with 14.00.2110 and 16.00.11886, four runs at a time. Raises CompilerUnavailable where
     one of them is not installed: a gate that cannot run has not passed."""
     programs = programs or build_programs()
-    groups = (_instructions, _addresses, _records, _sources, *REVIEW_GROUPS)
+    groups = (_instructions, _addresses, _records, _sources, *REVIEW_GROUPS, *GATE_GROUPS)
 
     def told(verdict: Verdict) -> str:
         reasons = "; ".join(f"{p.kind} at {p.offset:#x}: {p.message}" for p in verdict.problems)
@@ -319,12 +323,21 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
                 found[name] = told(check_source(stage, program.request))
         return found
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        compiled = [pool.submit(own) for own in GATE_COMPILED.values()]
+        others = pool.submit(gate_controls, programs)
         parts = [pool.submit(lambda group=group: list(group(programs))) for group in groups]
         judged = [pool.submit(controls_of, is_old) for is_old in (True, False)]
         rows = [row for part in parts for row in part.result()]
         controls = dict(sorted(item for part in judged for item in part.result().items()))
-    for name, verdicts in forged_controls().items():
+        verdicts_of: dict[str, list[Verdict]] = {n: list(v) for n, v in forged_controls().items()}
+        for part in compiled:
+            more, own = part.result()
+            rows += more
+            for name, verdicts in own.items():
+                verdicts_of.setdefault(name, []).extend(verdicts)
+        verdicts_of |= others.result()
+    for name, verdicts in sorted(verdicts_of.items()):
         controls[name] = next((told(v) for v in verdicts if not v.accepted), told(verdicts[0]))
     faults: dict[str, list[Outcome]] = {name: [] for name in FAULTS}
     for name, variant, wanted, found in rows:

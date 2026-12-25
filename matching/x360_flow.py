@@ -10,10 +10,12 @@ from typing import Iterable, Mapping, Sequence
 
 VOLATILE = (0, *range(3, 13))
 _NOP = 0x60000000
-_SLOT = 1 << 16  # with an offset from r1: a word on the stack, where registers are put aside
-_WIDE = 1 << 17  # the same for eight bytes at once
-_STORES = frozenset({36, 38, 44, 47, 52, 54, 62})
-_UNKNOWN = -1  # a register that some path gives another value
+SLOT = 1 << 16  # with an offset from r1: a word on the stack, where registers are put aside
+WIDE = 1 << 17  # the same for eight bytes at once
+STORES = frozenset({36, 38, 44, 47, 52, 54, 62})
+UNKNOWN = -1  # a register that some path gives another value
+NOWHERE = frozenset({UNKNOWN})
+LOAD_WIDE = 58
 
 _LOAD_31 = frozenset({19, 20, 21, 23, 83, 84, 87, 279, 339, 341, 343, 371, 532, 534, 595, 659, 790})
 _LOAD_UPDATE_31 = frozenset({53, 55, 119, 311, 373, 375})
@@ -64,7 +66,21 @@ def written_registers(word: int) -> tuple[int, ...]:
     return (ra,) if extended in _UPDATE_31 or extended in _LOGIC_31 else ()
 
 
-def _copy(word: int) -> tuple[int, int] | None:
+def read_registers(word: int) -> set[int]:
+    """The general registers that an instruction can read; for a few that it does not, too."""
+    opcode, rd, ra, rb = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+    if opcode in (7, 8, 10, 11, 12, 13, 14, 15, *range(32, 56), 58, 62):
+        based = {ra} - {0}
+        return based | {rd} if opcode in (36, 37, 38, 39, 44, 45, 47, 62) else based
+    if opcode in (20, 21, 23, *range(24, 31)):
+        return {rd, ra} if opcode == 20 else {rd, rb} if opcode == 23 else {rd}
+    if opcode != 31:
+        return set()
+    own = {rd} - set(written_registers(word))
+    return own | ({ra} if word >> 1 & 0x3FF in (824, 826, 827) else {ra, rb})
+
+
+def copied_register(word: int) -> tuple[int, int] | None:
     """(to, from) of an instruction that only copies a register: `mr`, `ori` or `addi` with 0."""
     opcode, rd, ra = word >> 26, word >> 21 & 31, word >> 16 & 31
     if opcode == 31 and word & 0x7FF == 0x378 and rd == word >> 11 & 31 or opcode == 24 and not word & 0xFFFF:
@@ -72,23 +88,23 @@ def _copy(word: int) -> tuple[int, int] | None:
     return (rd, ra) if opcode == 14 and ra and not word & 0xFFFF else None
 
 
-def _stored(state: dict[int, frozenset[int]], word: int) -> None:
+def put_aside(state: dict[int, frozenset[int]], word: int) -> None:
     """A store relative to r1: what was in its place is gone, and `stw` and `std` put a register there."""
     opcode, source, at = word >> 26, word >> 21 & 31, word & 0xFFFF
     size = 4 * (32 - source) if opcode == 47 else 8
     at &= ~3 if opcode == 62 else ~0
     kept = state.get(source)
     for place in range(at - 7, at + size):
-        state.pop(_WIDE + place, None)
+        state.pop(WIDE + place, None)
         if place > at - 4:
-            state.pop(_SLOT + place, None)
+            state.pop(SLOT + place, None)
     if kept and opcode == 36:
-        state[_SLOT + at] = kept
+        state[SLOT + at] = kept
     elif kept and opcode == 62 and not word & 3:
-        state[_WIDE + at] = state[_SLOT + at + 4] = kept  # the lower word is the second one
+        state[WIDE + at] = state[SLOT + at + 4] = kept  # the lower word is the second one
 
 
-def _leaders_after_jumps(words: Sequence[int], is_code: Sequence[bool]) -> list[int]:
+def leaders_after_jumps(words: Sequence[int], is_code: Sequence[bool]) -> list[int]:
     """Where code that nothing falls into can start."""
     found, open_end = [], True
     for index, word in enumerate(words):
@@ -100,6 +116,22 @@ def _leaders_after_jumps(words: Sequence[int], is_code: Sequence[bool]) -> list[
     return found
 
 
+def successors(
+    words: Sequence[int], index: int, jump_targets: Mapping[int, Iterable[int]], anywhere: Iterable[int]
+) -> Iterable[int]:
+    """Where control can be after an instruction, which may be outside. A jump that `jump_targets`
+    does not have can lead to all of `anywhere`."""
+    word = words[index]
+    opcode, always = word >> 26, word >> 21 & 0x14 == 0x14
+    if opcode == 18 and not word & 1:
+        return (index + signed(word & 0x03FFFFFC, 26) // 4,)
+    if opcode == 19 and always and not word & 1 and word >> 1 & 0x3FF in (16, 528):
+        return jump_targets.get(index, anywhere) if word >> 1 & 0x3FF == 528 else ()
+    if opcode == 16 and not word & 1:
+        return index + signed(word & 0xFFFC, 16) // 4, index + 1
+    return (index + 1,)
+
+
 def upper_halves(
     words: Sequence[int],
     is_code: Sequence[bool],
@@ -107,15 +139,17 @@ def upper_halves(
     lows: Mapping[int, int],
     entries: Iterable[int],
     jump_targets: Mapping[int, Iterable[int]],
+    is_partial: bool = False,
 ) -> dict[int, frozenset[int]]:
     """For each lower half, the upper halves that its base register can hold.
 
     All places are indices of words. `lows` maps an instruction to its base register, and
     `jump_targets` maps a `bctr` to where it leads; one that is missing may lead anywhere. A
-    lower half with a register that may hold something else has an empty set.
+    lower half with a register that may hold something else has an empty set, or with `is_partial`
+    those of the paths on which it does not.
     """
     highs, entries = set(highs), list(entries)
-    anywhere = _leaders_after_jumps(words, is_code)
+    anywhere = leaders_after_jumps(words, is_code)
     states: dict[int, dict[int, frozenset[int]]] = {}
     work: list[int] = []
 
@@ -128,7 +162,7 @@ def upper_halves(
             work.append(index)
             return
         merged = {
-            register: known.get(register, _NOTHING) | state.get(register, _NOTHING)
+            register: known.get(register, NOWHERE) | state.get(register, NOWHERE)
             for register in known.keys() | state.keys()
         }
         if merged != known:
@@ -142,17 +176,17 @@ def upper_halves(
         index = work.pop()
         state, word = dict(states[index]), words[index]
         if index in lows:
-            found[index] |= state.get(lows[index], _NOTHING)
+            found[index] |= state.get(lows[index], NOWHERE)
         opcode, copied, target = word >> 26, None, word >> 21 & 31
         base = word >> 16 & 31
-        if (moved := _copy(word)) and index not in lows:
+        if (moved := copied_register(word)) and index not in lows:
             target, copied = moved[0], state.get(moved[1])
         elif opcode == 32 and base == 1:
-            copied = state.get(_SLOT + (word & 0xFFFF))
+            copied = state.get(SLOT + (word & 0xFFFF))
         elif opcode == 58 and base == 1 and not word & 3:  # ld
-            copied = state.get(_WIDE + (word & 0xFFFC))
-        elif opcode in _STORES and base == 1:
-            _stored(state, word)
+            copied = state.get(WIDE + (word & 0xFFFC))
+        elif opcode in STORES and base == 1:
+            put_aside(state, word)
         for register in written_registers(word):
             state.pop(register, None)
         if index in highs:
@@ -160,22 +194,10 @@ def upper_halves(
         elif copied:
             state[target] = copied
         if 1 in written_registers(word):  # another frame
-            state = {place: known for place, known in state.items() if place < _SLOT}
-        always = word >> 21 & 0x14 == 0x14
-        if opcode == 18 and not word & 1:
-            reach(index + signed(word & 0x03FFFFFC, 26) // 4, state)
-        elif opcode == 19 and always and not word & 1 and word >> 1 & 0x3FF in (16, 528):
-            if word >> 1 & 0x3FF == 528:
-                for target in jump_targets.get(index, anywhere):
-                    reach(target, state)
-        else:
-            if opcode == 16 and not word & 1:
-                reach(index + signed(word & 0xFFFC, 16) // 4, state)
-            reach(index + 1, state)
+            state = {place: known for place, known in state.items() if place < SLOT}
+        for following in successors(words, index, jump_targets, anywhere):
+            reach(following, state)
     return {
-        index: frozenset(own) if _UNKNOWN not in own else frozenset()
+        index: frozenset(own) - NOWHERE if is_partial or UNKNOWN not in own else frozenset()
         for index, own in ((index, found.get(index, set())) for index in lows)
     }
-
-
-_NOTHING = frozenset({_UNKNOWN})

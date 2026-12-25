@@ -3,11 +3,12 @@ makes, and for places where every word has to be known."""
 from __future__ import annotations
 
 import struct
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from formats.base import SectionView
 from formats.coff_object import parse_coff_object
 from formats.coff_ppc import ARCH, MACHINE, halves
+from formats.object_unit import ObjectUnit
 from formats.xenon_pe import LOAD_BASE, SymbolOverlay, XenonImage
 from matching.x360_binding import KnownNames
 from matching.x360_unit import ObjectCode
@@ -60,10 +61,11 @@ def forged_image(code: bytes, data: bytes) -> XenonImage:
 
 
 def judge_forged(
-    candidate: bytes, original: tuple[bytes, bytes], names: Mapping[str, int], size: int = 0
-) -> Verdict:
+    candidate: bytes, original: tuple[bytes, bytes], names: Mapping[str, int], size: int = 0,
+    read: Callable[[ObjectUnit], ObjectCode] = ObjectCode,
+) -> Verdict:  # fmt: skip
     """Compare function `f` of an object with the start of the code of a program."""
     image = forged_image(*original)
     known = KnownNames(image, SymbolOverlay(names))
-    code = ObjectCode(parse_coff_object(candidate, "", ""))
+    code = read(parse_coff_object(candidate, "", ""))
     return verify_function(code, "f", image, TEXT_VA, size or len(original[0]), known)

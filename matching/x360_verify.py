@@ -22,6 +22,7 @@ from matching.x360_binding import (
 )  # fmt: skip
 from matching.x360_code_map import CODE, PADDING, TABLE, UNREACHED, map_code
 from matching.x360_code import CompiledFunction, Field, Target
+from matching.x360_escape import BOUNDS, ESCAPES, Routine, use_of
 from matching.x360_flow import signed, upper_halves
 from matching.x360_unit import CompiledCode
 
@@ -31,7 +32,6 @@ _MASKS = {REL24: 0x03FFFFFC, REL14: 0xFFFC, REFHI: 0xFFFF, REFLO: 0xFFFF, REFLO_
 _READS = {32: 4, 34: 1, 40: 2, 42: 2, 48: 4, 50: 8, 58: 8}  # bytes that an opcode reads
 _ADDI, _LWA, _VECTOR = 14, (58, 2), 16
 _BASED = frozenset({_ADDI, *range(32, 56), *DS_OPCODES})  # with a register and a displacement
-_SCALAR = 8  # nothing larger than this is one plain value
 # The instructions that have a field of each kind. Anywhere else a relocation would hide code.
 _OPCODES = {REL24: {18}, REL14: {16}, REFHI: {15}, REFLO: {12, 13, _ADDI, *range(32, 56)},
             REFLO_DS: set(DS_OPCODES)}  # fmt: skip
@@ -277,30 +277,66 @@ class _Check:
             index: word >> 16 & 31 for index, word in enumerate(words)
             if is_code[index] and index not in linked and word >> 26 in _BASED and word >> 16 & 31
         }  # fmt: skip
-        while uses:
-            pairs = upper_halves(words, is_code, bases, uses, self._entries, self._jumps)
-            made = {}
-            for index in [index for index, found in pairs.items() if len(found) == 1]:
-                word = words[index]
-                target, address = bases[next(iter(pairs[index]))]
-                distance = signed(word & (0xFFFC if word >> 26 in DS_OPCODES else 0xFFFF), 16)
-                other = self._code.beside(target, distance, self._function)
-                if word >> 26 == _ADDI:
-                    made[index] = replace(target, offset=target.offset + distance), address + distance
-                    if other and (distance < 0 or self._is_end(target, distance, other)):
-                        other = None  # where a loop starts or stops, which is counted when it is used
-                if other:
-                    self.binder.lead(ADDRESS, other, address + distance, 4 * index, _bytes_read(word))
-                del uses[index]
-            if not made:
+        made = {index: base for index, base in uses.items() if words[index] >> 26 == _ADDI}
+        while made:
+            pairs = upper_halves(words, is_code, bases, made, self._entries, self._jumps)
+            found = {}
+            for index, origins in pairs.items():
+                places = {bases[origin] for origin in origins}
+                if len(places) == 1:
+                    (target, address), distance = places.pop(), signed(words[index] & 0xFFFF, 16)
+                    found[index] = replace(target, offset=target.offset + distance), address + distance
+                    del made[index]
+            if not found:
                 break
-            bases = bases | made
+            bases = bases | found
+        self._check_limits(bases, uses.keys() & bases.keys())
+        used = {index: base for index, base in uses.items() if words[index] >> 26 != _ADDI}
+        # A pointer that a loop moves is where it was made at least once, so that place counts too.
+        pairs = upper_halves(words, is_code, bases, used, self._entries, self._jumps, is_partial=True)
+        for index, origins in pairs.items():
+            word = words[index]
+            distance = signed(word & (0xFFFC if word >> 26 in DS_OPCODES else 0xFFFF), 16)
+            for target, address in {bases[origin] for origin in origins}:
+                if other := self._code.beside(target, distance, self._function):
+                    self.binder.lead(ADDRESS, other, address + distance, 4 * index, _bytes_read(word))
 
-    def _is_end(self, target: Target, distance: int, other: Target) -> bool:
-        """Whether a distance is to the end of an array, and not to the variable that follows it."""
-        if self._code.beside(target, distance - 1, self._function) is not None:
-            return False
-        return other.offset == 0 and other.place[1] - target.place[1] > _SCALAR
+    def _check_limits(self, bases: Mapping[int, tuple[Target, int]], made: Set[int]) -> None:
+        """Check the addresses that were made from that of a variable and are not in it."""
+        routine = self._routine()
+        for index in sorted(made):
+            target, address = bases[index]
+            other = self._code.beside(target, 0, self._function)
+            own = {base for base, (origin, _) in bases.items() if origin.name == target.name}
+            if other and not self._is_limit(routine, index, own - {index}, target, other):
+                self.binder.lead(ADDRESS, other, address, 4 * index, _VECTOR)
+
+    def _is_limit(
+        self, routine: Routine, index: int, own: Set[int], target: Target, other: Target
+    ) -> bool:
+        """Whether an address is only where a loop over `target` starts or stops, or the like, and
+        not the address of `other`, which is there."""
+
+        def is_inside(more: int) -> bool:
+            return target.offset + more >= 0 and self._code.beside(target, more, self._function) is None
+
+        is_before = target.offset < 0
+        use = use_of(routine, index, own, is_inside, is_before and other.offset != 0)
+        if use in (ESCAPES, BOUNDS):
+            return use == BOUNDS
+        # It is compared with something that comes from elsewhere. Then its place has to tell.
+        return is_before or other.offset == 0 and is_inside(-1)
+
+    def _routine(self) -> Routine:
+        function, callees = self._function, {}
+        entry = function.entry // 4
+        for index, word in enumerate(self._words):
+            if word >> 26 == 18 and word & 1 and index + signed(word & 0x03FFFFFC, 26) // 4 == entry:
+                callees[index] = function.name
+        for place in function.fields:
+            if place.kind in (REL24, REL14) and place.target.kind != "self":
+                callees[place.offset // 4] = "" if place.target.offset else place.target.name
+        return Routine(self._words, self._is_code, self._entries, self._jumps, callees, function.name, entry)
 
     def _joined(self, words: tuple[int, ...], high: int, low: int) -> int:
         mask = 0xFFFC if words[low] >> 26 in DS_OPCODES else 0xFFFF
@@ -317,6 +353,9 @@ class _Check:
         if address is None:
             message = f"nothing shows which address this half of {place.target.label or 'it'} is from"
             self.binder.report(ADDRESS, place.offset, message)
+            return
+        if place.kind == REFLO_DS and address & 3:
+            self.binder.report(ADDRESS, place.offset, f"{place.target.label} ({address:#x}) is not on a 4-byte boundary")
             return
         high, low = halves(address)
         mask = _MASKS[place.kind]

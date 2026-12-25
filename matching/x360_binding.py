@@ -211,7 +211,8 @@ class Binder:
             except FormatError:
                 self.report(CONTENT, offset, f"{name} does not fit at {base:#x}")
                 continue
-            self._spans.setdefault(name, (base, base + size, offset))
+            start, end, first = self._spans.get(name, (base, base + size, offset))
+            self._spans[name] = start, max(end, base + size), first  # a pool entry can be read at two widths
             if section.readonly == block.writable:
                 kind = "writable" if block.writable else "read-only"
                 self.report(CONTENT, offset, f"{name} is {kind}, and {section.name} is not")
