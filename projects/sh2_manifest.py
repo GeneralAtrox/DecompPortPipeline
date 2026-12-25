@@ -120,17 +120,24 @@ def _need(row: Mapping[str, Any], key: str, what: str) -> Any:
 def read_symbols(value: Any, root: Path) -> dict[str, int]:
     """Names and their addresses, or the path of a file with them. An entry may be an address or an
     object with one as `va`."""
+    return _symbols_and_sizes(value, root)[0]
+
+
+def _symbols_and_sizes(value: Any, root: Path) -> tuple[dict[str, int], dict[str, int]]:
+    """The same, and the `size` of each symbol whose entry has one."""
     if isinstance(value, str):
         value = read_document(root / value)
     if isinstance(value, dict) and isinstance(value.get("symbols"), dict):
         value = value["symbols"]
     if not isinstance(value, dict):
         raise ManifestError("the symbols are no JSON object of names and addresses")
-    found = {}
+    found, sizes = {}, {}
     for name, entry in value.items():
+        if isinstance(entry, dict) and entry.get("size") is not None:
+            sizes[name] = address(entry["size"], f"the size of {name}")
         va = _need(entry, "va", f"symbol {name}") if isinstance(entry, dict) else entry
         found[name] = address(va, f"symbol {name}")
-    return found
+    return found, sizes
 
 
 def load_image(row: Mapping[str, Any], root: Path) -> BinaryImage:
@@ -182,7 +189,7 @@ def _sections(row: Mapping[str, Any], source: str) -> tuple[dict[str, int], dict
     return places, sizes
 
 
-def _unit(row: Any, sources: Mapping[str, bytes], src: str) -> Unit:
+def _unit(row: Any, sources: Mapping[str, bytes], src: str, symbol_sizes: Mapping[str, int]) -> Unit:
     row = _object(row, _UNIT_KEYS, "a unit")
     source = str(_need(row, "source", "a unit"))
     name = source.removeprefix(f"{src}/")
@@ -200,6 +207,7 @@ def _unit(row: Any, sources: Mapping[str, bytes], src: str) -> Unit:
         tuple(functions), places, sizes.pop(".bss", None),
         address(row["fill"], "fill") if "fill" in row else None,
         rodata_size=sizes.pop(".rodata", None), data_size=sizes.pop(".data", None), sizes=sizes,
+        symbol_sizes=symbol_sizes,
     )  # fmt: skip
     every = tuple(function.name for function in functions)
     compiled = _names(row.get("compiled", list(every)), "compiled")
@@ -220,15 +228,16 @@ def load_manifest(path: str | Path) -> Manifest:
     units = _need(row, "units", path.name)
     if not isinstance(units, list) or not units:
         raise ManifestError("the manifest lists no units")
+    symbols, sizes = _symbols_and_sizes(row.get("symbols", {}), root)
     try:
-        found = tuple(_unit(unit, sources, src) for unit in units)
+        found = tuple(_unit(unit, sources, src, sizes) for unit in units)
     except (TypeError, ValueError) as error:
         raise ManifestError(f"{path.name}: {error}") from error
     pins = _object(row.get("pinned_headers", {}), {INTRINSICS_HEADER}, "pinned_headers")
     return Manifest(
         load_image(row, root), str(_need(compiler, "id", "the compiler")),
         _names(compiler.get("flags", []), "the compiler's flags"),
-        read_symbols(row.get("symbols", {}), root), headers, sources,
+        symbols, headers, sources,
         {name: str(value) for name, value in pins.items()}, found,
     )  # fmt: skip
 

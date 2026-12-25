@@ -13,6 +13,7 @@ from formats.elf import parse_elf_object
 from formats.sysrof import parse_sysrof_object
 from matching import sh_fixtures as fx
 from matching.sh_fixtures import BSS, DATA, Content, Fixture, Reloc, patched, words
+from matching.sh_gate_plants import GATE_CONTROLS, GATE_FAULTS
 from matching.sh_outcomes import (
     ACTOR,
     SOURCE,
@@ -273,6 +274,7 @@ FAULTS: dict[str, Callable[[], list[Outcome]]] = {
     "bogus_inline_asm": _inline_asm,
     "padding_kind_mismatch": _wrong_padding,
     **REVIEW_FAULTS,
+    **GATE_FAULTS,
 }
 
 
@@ -304,6 +306,7 @@ CONTROLS: dict[str, Callable[[], list[str]]] = {
     "gnu_elf32_sh_loop": lambda: _errors(fx.gnu_loop()),
     "sh_coff_shared_pool_standin": _pair_errors,
     **REVIEW_CONTROLS,
+    **GATE_CONTROLS,
 }
 
 

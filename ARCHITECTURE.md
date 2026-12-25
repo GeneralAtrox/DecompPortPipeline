@@ -290,12 +290,14 @@ D:\DecompilePipeline\
 │   ├── delay_slots.py            # Stores in the delay slots of MIPS and SuperH, which a dossier warns of, and what SuperH forbids there
 │   ├── sh_pool.py               # Which halfword of SuperH code is an instruction, a constant, a switch entry or padding, and who uses it
 │   ├── sh_link.py               # Puts a SuperH object at its addresses and works out every relocation
+│   ├── sh_storage.py            # `.bss` and common symbols of a SuperH file against the room that the game has for them
 │   ├── sh_verify.py             # Byte-exact check of a whole SuperH file: code, constants, tables, padding, data; nothing is masked
 │   ├── sh_standin.py            # Checks some functions of a file, with the game's own bytes for the others; never proof of the file
 │   ├── sh_function.py           # How near one function is to the game's while names may stand for any address; only for the probe
 │   ├── sh_fixtures.py           # Four small SuperH objects made by hand in SYSROF, ELF and COFF, and what a game has for them
-│   ├── sh_plants.py             # 21 faults that `dp.py sh2-verify --plant` must refuse, and the seven files that it must accept
+│   ├── sh_plants.py             # 26 faults that `dp.py sh2-verify --plant` must refuse, and the ten files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data
+│   ├── sh_gate_plants.py        # Five more, from its second gate: common symbols, other branches of `#if`, `({ ... })`, foreign switch bounds
 │   ├── sh_outcomes.py           # What a checker made of a SuperH plant, and whether that is the refusal that was wanted
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
@@ -438,8 +440,10 @@ D:\DecompilePipeline\
 │   ├── mwcc.py                  # SDK sources and dtk units through the real mwcceppc
 │   ├── holdout.py               # What both proving grounds share: the draw, stubs, scripts and the scan for project names
 │   ├── sh2_c_text.py           # C files of an SH-2 game as tokens, and whatever could make a compiler read them otherwise
+│   ├── sh2_branches.py         # In which branches of `#if` a name is given, and whether that covers its use
 │   ├── sh2_macros.py           # Expands the macros of those tokens, once for each way in which a macro is defined
-│   ├── sh2_declared.py         # Which types and names C89 declarations give, and which names a file uses that are not its own
+│   ├── sh2_declared.py         # Which types and names C89 declarations give
+│   ├── sh2_foreign.py          # Which names a C file uses or declares that are not its own and in no shared header
 │   ├── sh2_compiler_names.py   # Headers, types and runtime helpers that SHC and GNU C bring along
 │   ├── sh2_lint.py             # Each type once, names of other files only in headers, no assembler but one pinned header, no unlisted function
 │   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses and sizes; compiles and checks each file

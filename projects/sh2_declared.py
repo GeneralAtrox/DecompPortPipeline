@@ -1,15 +1,10 @@
-"""What the C of an SH-2 game declares, defines and calls, read from its tokens.
-
-C89 lets a function be used that nothing declares, and lets a declaration hide: in parentheses,
-behind another name, or inside a function. All of these name code of another file, so all are found.
-"""
+"""What the C of an SH-2 game declares and defines, read from its tokens."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Collection, Iterator, NamedTuple, Sequence
 
 from projects.sh2_c_text import Token
-from projects.sh2_compiler_names import is_built_in
 
 TYPE_WORDS = ("struct", "union", "enum")
 _BASE_TYPES = {"void", "char", "short", "int", "long", "float", "double", "signed", "unsigned",
@@ -17,11 +12,11 @@ _BASE_TYPES = {"void", "char", "short", "int", "long", "float", "double", "signe
 _QUALIFIERS = {"static", "extern", "auto", "register", "typedef", "const", "volatile", "inline",
                "__inline__", "__inline", "__const", "__const__", "__volatile__", "__volatile",
                "__extension__", "__restrict", "__restrict__"}  # fmt: skip
-_STATEMENTS = {"return", "else", "case", "goto", "do", "if", "while", "for", "switch", "default",
+STATEMENTS = {"return", "else", "case", "goto", "do", "if", "while", "for", "switch", "default",
                "break", "continue"}  # fmt: skip
-_OPERATORS = {"sizeof", "typeof", "__typeof__", "__typeof", "__alignof__", "__alignof"}
-_KEYWORDS = _BASE_TYPES | _QUALIFIERS | _STATEMENTS | _OPERATORS | set(TYPE_WORDS)
-_OPEN, _CLOSE = ("(", "[", "{"), (")", "]", "}")
+OPERATORS = {"sizeof", "typeof", "__typeof__", "__typeof", "__alignof__", "__alignof"}
+KEYWORDS = _BASE_TYPES | _QUALIFIERS | STATEMENTS | OPERATORS | set(TYPE_WORDS)
+OPEN, CLOSE = ("(", "[", "{"), (")", "]", "}")
 
 
 class Declared(NamedTuple):
@@ -61,17 +56,17 @@ def without_attributes(tokens: Sequence[Token]) -> list[Token]:
     return kept
 
 
-def _behind(tokens: Sequence[Token], at: int) -> int:
+def behind(tokens: Sequence[Token], at: int) -> int:
     """The place behind the bracket that opens at `at`."""
     depth = 0
     for index in range(at, len(tokens)):
-        depth += (tokens[index].text in _OPEN) - (tokens[index].text in _CLOSE)
+        depth += (tokens[index].text in OPEN) - (tokens[index].text in CLOSE)
         if depth == 0:
             return index + 1
     return len(tokens)
 
 
-def _text(tokens: Sequence[Token], at: int) -> str:
+def text_at(tokens: Sequence[Token], at: int) -> str:
     return tokens[at].text if at < len(tokens) else ""
 
 
@@ -86,7 +81,7 @@ def opened(tokens: Sequence[Token], at: int) -> list[Token] | None:
         if tokens[at].text == "{":
             return names
         if tokens[at].text == "(":
-            at = _behind(tokens, at)
+            at = behind(tokens, at)
         elif tokens[at].kind == "name":
             names.append(tokens[at])
             at += 1
@@ -122,7 +117,7 @@ def _typedef_statements(tokens: Sequence[Token]) -> Iterator[Sequence[Token]]:
         if token.text == "typedef":
             end = at + 1
             while end < len(tokens) and tokens[end].text != ";":
-                end = _behind(tokens, end) if tokens[end].text in _OPEN else end + 1
+                end = behind(tokens, end) if tokens[end].text in OPEN else end + 1
             yield tokens[at:end]
 
 
@@ -135,8 +130,9 @@ def declared(
     """Every name that a statement without its `;` declares, and whether it is a function. A
     pointer to a function is none. `types` are known typedefs, `functional` those of functions."""
     is_typedef = bool(statement) and statement[0].text == "typedef"
-    at, _ = _specifiers(statement, types, is_typedef)
-    gives_function = any(token.text in functional for token in statement[:at])
+    at, _ = specifiers(statement, types, is_typedef)
+    head = statement[: next((i for i, token in enumerate(statement[:at]) if token.text == "{"), at)]
+    gives_function = any(token.text in functional for token in head)  # and not only a member
     found, part, depth, is_value = [], [], 0, False
     for token in [*statement[at:], None]:
         if token is None or depth == 0 and token.text == ",":
@@ -146,20 +142,20 @@ def declared(
             part, is_value = [], False
             continue
         is_value |= depth == 0 and token.text == "="
-        depth += (token.text in _OPEN) - (token.text in _CLOSE)
+        depth += (token.text in OPEN) - (token.text in CLOSE)
         if not is_value:
             part.append(token)
     return found
 
 
-def _specifiers(
+def specifiers(
     tokens: Sequence[Token], types: Collection[str], needs_type: bool = False
 ) -> tuple[int, bool]:
     """Where the first declarator starts, and whether anything in front of it says that the
     statement declares something."""
     at, has_type, is_declaration = 0, False, False
     while at < len(tokens):
-        word, after = tokens[at], _text(tokens, at + 1)
+        word, after = tokens[at], text_at(tokens, at + 1)
         if word.text in _QUALIFIERS:
             at, is_declaration = at + 1, True
         elif word.text in TYPE_WORDS:
@@ -168,8 +164,8 @@ def _specifiers(
                 at += 2
                 continue
             while tokens[at].text != "{":
-                at = _behind(tokens, at) if tokens[at].text == "(" else at + 1
-            at = _behind(tokens, at)
+                at = behind(tokens, at) if tokens[at].text == "(" else at + 1
+            at = behind(tokens, at)
         elif word.text in _BASE_TYPES:
             at, has_type, is_declaration = at + 1, True, True
         elif word.kind != "name":
@@ -180,7 +176,7 @@ def _specifiers(
             break
         elif word.text in types or needs_type or after == "*":
             at, has_type, is_declaration = at + 1, True, True
-        elif after == "(" and _text(tokens, _behind(tokens, at + 1)) in ("(", "["):
+        elif after == "(" and text_at(tokens, behind(tokens, at + 1)) in ("(", "["):
             at, has_type, is_declaration = at + 1, True, True  # `T (name)(int)`
         else:
             break  # C89 takes `name(...)` alone as a function that returns int
@@ -203,12 +199,12 @@ def _declarator(part: Sequence[Token]) -> Declared | None:
     else:
         return None
     name, inner, after = part[at], at, at + 1
-    while _text(part, after) == ")" and outer:
+    while text_at(part, after) == ")" and outer:
         start = outer.pop()
         if any(token.text == "*" for token in part[start + 1 : inner]):
             return Declared(name, False)
         inner, after = start, after + 1
-    return Declared(name, _text(part, after) == "(")
+    return Declared(name, text_at(part, after) == "(")
 
 
 def function_of(head: Sequence[Token], types: Collection[str] = ()) -> Token | None:
@@ -247,103 +243,3 @@ def file_level(
         else:
             statement.append(token)
     return [*found, (statement, None)] if statement else found
-
-
-# Names of other files
-
-
-def foreign_names(
-    tokens: Sequence[Token], shared: Names, usable: Collection[str]
-) -> Iterator[tuple[Token, str]]:
-    """Names in a source file that stand for code of another file without a shared header:
-    prototypes, and calls that nothing declares. `shared` is what the headers give, and `usable`
-    what the compiler itself knows."""
-    tokens = without_attributes(tokens)
-    types = shared.types | {name.text for name in typedefs(tokens)}
-    functional = function_types(tokens, shared.function_types)
-    parts, variables = file_level(tokens, types), set(shared.variables)
-    own = {name.text for head, body in parts if body is not None if (name := function_of(head, types))}
-    for head, body in parts:
-        if body is not None or head[0].text == "typedef":
-            continue
-        for name, is_function in declared(head, types, functional):
-            if not is_function:
-                variables.add(name.text)
-            elif name.text not in own:
-                yield name, f"{name.text} is declared here, but defined in another file"
-    known = own | shared.functions | set(usable)
-    for head, body in parts:
-        if body is not None:
-            local = variables | {token.text for token in head if token.kind == "name"} - own
-            yield from _in_function(body, types, functional, own, known, local)
-
-
-def _in_function(
-    body: Sequence[Token], types: set[str], functional: set[str], own: set[str], known: set[str],
-    variables: set[str],
-) -> Iterator[tuple[Token, str]]:  # fmt: skip
-    prototypes: set[int] = set()
-    for statement in _statements(body):
-        first = statement[0]
-        if first.text in _STATEMENTS or first.text in ("typedef", *_OPERATORS):
-            continue
-        after = _text(statement, 1)
-        if first.text not in types and (
-            first.text in variables and after == "*" or first.text in known and after == "("
-        ):
-            continue  # a product or a call, and no type
-        if not _specifiers(statement, types)[1]:
-            continue
-        for name, is_function in declared(statement, types, functional):
-            if not is_function:
-                variables.add(name.text)
-                continue
-            prototypes.add(id(name))
-            if name.text not in own:
-                yield name, f"{name.text} is declared inside a function"
-    for at, token in enumerate(body):
-        if token.kind != "name" or id(token) in prototypes or not _is_called(body, at):
-            continue
-        before = body[at - 1]
-        is_member = before.text == "." or (
-            before.text == ">" and before.is_joined and _text(body, at - 2) == "-"
-        )
-        if is_member or token.text in _KEYWORDS or token.text in types or is_built_in(token.text):
-            continue
-        if token.text not in known and token.text not in variables:
-            yield token, f"{token.text} is called, but no shared header declares it"
-
-
-def _is_called(body: Sequence[Token], at: int) -> bool:
-    """Whether the name at `at` is called, as `name(1)` or as `(name)(1)`."""
-    before, after = at - 1, at + 1
-    while _text(body, after) == ")" and body[before].text == "(":
-        before, after = before - 1, after + 1
-    if _text(body, after) != "(" or after == at + 1:
-        return _text(body, after) == "("
-    first = body[before]  # `if (name) (...)` is no call
-    return first.text == "return" or first.kind != "name" and first.text not in (")", "]")
-
-
-def _statements(body: Sequence[Token]) -> Iterator[list[Token]]:
-    """The pieces of a function between `{`, `}` and `;`, without looking into parentheses. A type
-    with its members stays in one piece."""
-    statement, at = [], 0
-    while at < len(body):
-        token = body[at]
-        if token.text in TYPE_WORDS and opened(body, at) is not None:
-            end = at
-            while body[end].text != "{":
-                end += 1
-            end = _behind(body, end)
-        else:
-            end = _behind(body, at) if token.text in ("(", "[") else at + 1
-        if token.text in ("{", "}", ";"):
-            if statement:
-                yield statement
-            statement = []
-        else:
-            statement += body[at:end]
-        at = end
-    if statement:
-        yield statement

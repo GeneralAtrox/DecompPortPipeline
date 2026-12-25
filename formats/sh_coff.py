@@ -141,6 +141,9 @@ class _Reader:
                 how = "section"
             values[this] = value
             offset = value - self.headers[number - 1].va if section else value
+            size = value if how == "common" else 0
+            if size:  # as in ELF, where the file says it: the linker takes the size's, up to four
+                offset = min(1 << (size - 1).bit_length(), 4)
             if section and not 0 <= offset <= section.size:
                 raise FormatError(f"SH-COFF symbol {name} is outside {section.name}")
             # Without -g functions have no type, but only they have a C name in code.
@@ -150,7 +153,7 @@ class _Reader:
             )  # fmt: skip
             symbols[this] = SymbolDef(
                 name, section.name if section else None, number if section else None,
-                offset, offset, 0, how, is_function,
+                offset, offset, size, how, is_function,
             )  # fmt: skip
         return symbols, values
 

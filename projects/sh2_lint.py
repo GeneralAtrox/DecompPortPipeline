@@ -21,13 +21,13 @@ from projects.sh2_declared import (
     TYPE_WORDS,
     Names,
     file_level,
-    foreign_names,
     opened,
     tags,
     typedefs,
     without_attributes,
 )
-from projects.sh2_macros import MacroError, Macros, expansions, macros_of
+from projects.sh2_foreign import foreign_names
+from projects.sh2_macros import MacroError, Macros, Stands, expansions, macros_of, moving_conditions, own_names
 
 DUPLICATE_TYPE = "ERR_LINT_DUPLICATE_TYPE"
 LOCAL_EXTERN = "ERR_LINT_LOCAL_EXTERN"
@@ -74,7 +74,11 @@ def lint_sources(
     known = {name.text for text, _ in files for name in _plain_tags(text.tokens)}
     for text, is_header in files:
         path = text.path
-        found += [LintFinding(UNREADABLE, path, line, what) for line, what in text.problems]
+        problems = text.problems if is_header else [*text.problems, *text.split]
+        found += [LintFinding(UNREADABLE, path, line, what) for line, what in problems]
+        for condition in moving_conditions(text, [text for text, _ in files]) if not is_header else ():
+            what = "an #if that may mean something else further down"
+            found.append(LintFinding(UNREADABLE, path, condition.line, what))
         if is_header and path == INTRINSICS_HEADER and path in pins:
             found += _pinned(text, headers[path], pins.pop(path))
         else:
@@ -82,8 +86,9 @@ def lint_sources(
         found += _includes(text, headers)
         try:
             macros = shared_macros if is_header else space.macros(path)
-            found += _types(text, macros, known, seen)
-            found += [] if is_header else _local_externs(text, space, externs)
+            stands = None if is_header else own_names(text, space.header_macros(path))
+            found += _types(text, macros, stands, known, seen)
+            found += [] if is_header else _local_externs(text, space, stands, externs)
         except MacroError as error:
             found.append(LintFinding(UNREADABLE, path, 1, str(error)))
     if INTRINSICS_HEADER in pins:
@@ -210,11 +215,12 @@ def _plain_tags(tokens: Sequence[Token]) -> Iterator[Token]:
 
 
 def _types(
-    text: CText, macros: Macros, known: set[str], seen: dict[tuple[str, str], str]
-) -> Iterator[LintFinding]:
+    text: CText, macros: Macros, stands: Stands | None, known: set[str],
+    seen: dict[tuple[str, str], str],
+) -> Iterator[LintFinding]:  # fmt: skip
     """Types that are defined twice. `known` are the tags that are certainly no macros."""
     given: dict[tuple[str, str], str] = {}
-    for count, expanded in enumerate(expansions(text.tokens, macros)):
+    for count, expanded in enumerate(expansions(text.tokens, macros, stands)):
         tokens = without_attributes(expanded)
         defined = [("tag", token) for token in tags(tokens, known)]
         defined += [("typedef", token) for token in typedefs(tokens)]
@@ -264,8 +270,13 @@ class Workspace:
 
     def macros(self, name: str) -> Macros:
         """The macros that the source file `name` can use."""
-        files = [self.headers[header] for header in sorted(self.included(name)) if header in self.headers]
-        return macros_of([*files, self.sources[name]])
+        return macros_of([*self._headers_of(name), self.sources[name]])
+
+    def header_macros(self, name: str) -> Macros:
+        return macros_of(self._headers_of(name))
+
+    def _headers_of(self, name: str) -> list[CText]:
+        return [self.headers[header] for header in sorted(self.included(name)) if header in self.headers]
 
 
 def read_workspace(headers: Mapping[str, bytes], sources: Mapping[str, bytes]) -> Workspace:
@@ -297,24 +308,33 @@ def _extern_macros(files: Iterable[CText]) -> set[str]:
     return found
 
 
-def _local_externs(text: CText, space: Workspace, externs: set[str]) -> Iterator[LintFinding]:
+def _local_externs(
+    text: CText, space: Workspace, stands: Stands | None, externs: set[str]
+) -> Iterator[LintFinding]:
     rows = [text.tokens, *(d.tokens for d in text.directives if d.name == "define")]
     for token in (token for row in rows for token in row):
         if token.text in externs and token.kind == "name":
             yield LintFinding(LOCAL_EXTERN, text.path, token.line, f"`{token.text}` in a source file")
     usable = header_names(space.included(text.path) - set(space.headers))
-    for tokens in expansions(text.tokens, space.macros(text.path)):
-        for name, what in foreign_names(tokens, space.shared, usable):
+    for tokens in expansions(text.tokens, space.macros(text.path), stands):
+        for name, what in foreign_names(tokens, space.shared, usable, text.groups):
             yield LintFinding(LOCAL_EXTERN, text.path, name.line, what)
 
 
 def lint_externals(unit: ObjectUnit, space: Workspace, source: str) -> tuple[LintFinding, ...]:
     """Names that the compiled file takes from other files, and that no shared header declares.
-    The object has them however the source brought them about."""
+    The object has them however the source brought them about.
+
+    GNU C makes `int x;` a common symbol, which is the `x` of another file if one defines it. So
+    this may be a name of another file too, and a header must have it as well."""
     known = space.shared.functions | space.shared.variables
     known |= header_names(space.included(source) - set(space.headers))
-    return tuple(
-        LintFinding(LOCAL_EXTERN, source, 0, f"the object needs {name}, which no shared header declares")
-        for name in sorted({s.name for s in unit.symbols if s.storage_class == "undefined" and s.name})
-        if name not in known and not is_runtime(name, unit.format_name)
-    )
+    undefined = {s.name for s in unit.symbols if s.storage_class == "undefined" and s.name}
+    foreign = {name for name in undefined - known if not is_runtime(name, unit.format_name)}
+    common = {s.name for s in unit.symbols if s.storage_class == "common"} - space.shared.variables
+    found = [(name, f"the object needs {name}, which no shared header declares") for name in foreign]
+    found += [
+        (name, f"{name} has no initial value and may be another file's, but no shared header declares it")
+        for name in common
+    ]
+    return tuple(LintFinding(LOCAL_EXTERN, source, 0, text) for _, text in sorted(found))

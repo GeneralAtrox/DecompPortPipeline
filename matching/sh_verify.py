@@ -16,6 +16,7 @@ from formats.sh_unit import SWITCH_WIDTHS, ShObjectUnit, holds_data
 from matching.delay_slots import sh_illegal_slots
 from matching.sh_link import LinkedObject, LinkedSection, link
 from matching.sh_pool import CodeMap, build_sh_code_map
+from matching.sh_storage import storage_errors
 
 OPCODE = "ERR_SH_OPCODE_MISMATCH"
 POOL32 = "ERR_SH_POOL32_VALUE_MISMATCH"
@@ -45,7 +46,8 @@ class ShFunction(NamedTuple):
 @dataclass(frozen=True)
 class ShTu:
     """Where the game has one source file. `places` maps the names of its sections, such as
-    `.data`, to addresses; the code goes to `va_start`. `bss_size` is checked if it is given.
+    `.data`, to addresses; the code goes to `va_start`. `bss_size` is the room for `.bss` and
+    common symbols; without it each of those must be in `symbol_sizes`.
     `fill` is what the linker put into the gaps of the code, if not what the object says.
 
     Every section with bytes needs its size too, or a shorter one would pass: that of `.rodata` and
@@ -60,6 +62,7 @@ class ShTu:
     rodata_size: int | None = None
     data_size: int | None = None
     sizes: Mapping[str, int] = field(default_factory=dict)
+    symbol_sizes: Mapping[str, int] = field(default_factory=dict)
 
     def size_of(self, section: str) -> int | None:
         known = {".rodata": self.rodata_size, ".data": self.data_size}
@@ -238,11 +241,8 @@ def _layout(linked: LinkedObject, tu: ShTu, symbols: Mapping[str, int]) -> list[
         text = f"{section.name} has {section.size:#x} bytes, "
         text += "but no size is given for it" if wanted is None else f"not {wanted:#x}"
         found.append(ShIssue(LAYOUT, place.va, text))
-    if tu.bss_size is not None:
-        size = sum(section.size for section in linked.unit.sections if section.bss)
-        if size != tu.bss_size:
-            text = f".bss has {size:#x} bytes, not {tu.bss_size:#x}"
-            found.append(ShIssue(LAYOUT, tu.places.get(".bss", tu.va_start), text))
+    for va, text in storage_errors(linked, tu.bss_size, symbols, tu.symbol_sizes):
+        found.append(ShIssue(LAYOUT, tu.va_start if va is None else va, text))
     functions = {function.name for function in tu.functions}
     kinds = {symbol.name: symbol for symbol in linked.unit.symbols}
     for name, va in linked.defined().items():

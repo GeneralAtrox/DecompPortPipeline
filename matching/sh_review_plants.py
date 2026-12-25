@@ -35,7 +35,7 @@ _TURNED = "D102 D201 A004 0009 22222222 11111111 312C 000B 0009 0000"  # both, a
 _VALUES = "D101 D202 A004 0009 22222222 11111111 312C 000B 0009 0000"  # only the constants
 
 
-def _coff(code: bytes, relocs: tuple[Reloc, ...] = ()) -> ObjectUnit:
+def coff(code: bytes, relocs: tuple[Reloc, ...] = ()) -> ObjectUnit:
     marks = ((0, "CODE"),)
     return parse_sh_coff_object(fx.write_coff(Content(code, {"fn_1": 0}, relocs, marks=marks)))
 
@@ -43,7 +43,7 @@ def _coff(code: bytes, relocs: tuple[Reloc, ...] = ()) -> ObjectUnit:
 def _first_alone(padding: str) -> ShReport:
     """`fn_1` of the pair without `fn_2`, and with this behind its delay slot."""
     pair, code = fx.coff_pair(), "D102 D203 341C 000B 2242" + padding + "13572468 00000000"
-    unit = _coff(words(code), (Reloc(0x10, "g_first"),))
+    unit = coff(words(code), (Reloc(0x10, "g_first"),))
     return verify_with_standins(unit, pair.image, pair.tu, pair.symbols, ["fn_1"])
 
 
@@ -75,20 +75,20 @@ def _standin_island() -> list[Outcome]:
 
 # The C
 
-_GAME = {"game.h": ACTOR + STATE + b"#define PACKED\nint work(int);\nextern int count;\n"}
+GAME = {"game.h": ACTOR + STATE + b"#define PACKED\nint work(int);\nextern int count;\n"}
 
 
-def _of_c(texts: Sequence[str], code: str) -> list[Outcome]:
+def of_c(texts: Sequence[str], code: str) -> list[Outcome]:
     include = b'#include "game.h"\n'
-    return [linted(text, lint(_GAME, include + text.encode() + b"\n"), code) for text in texts]
+    return [linted(text, lint(GAME, include + text.encode() + b"\n"), code) for text in texts]
 
 
 def _foreign_names() -> list[Outcome]:
-    space = read_workspace(_GAME, {"tu.c": b'#include "game.h"\n'})
-    needed = _coff(words("000B 0009 00000000 00000000"), (Reloc(4, "work"), Reloc(8, "elsewhere")))
+    space = read_workspace(GAME, {"tu.c": b'#include "game.h"\n'})
+    needed = coff(words("000B 0009 00000000 00000000"), (Reloc(4, "work"), Reloc(8, "elsewhere")))
     codes = {finding.code for finding in lint_externals(needed, space, "tu.c")}
     return [
-        *_of_c((
+        *of_c((
             "void *(foreign_pointer)(int);", "int foreign_second(int), dummy;",
             "int dummy = 1, foreign_after_value(int);",
             "int f(void) { int (inner)(int); return inner(1); }",
@@ -103,14 +103,14 @@ def _foreign_names() -> list[Outcome]:
 
 
 def _hidden_types() -> list[Outcome]:
-    return _of_c((
+    return of_c((
         "struct PACKED Actor { int y; };", "struct __attribute__((packed)) Actor { int y; };",
         "typedef struct PACKED Actor { int y; } Other;",
     ), DUPLICATE_TYPE)  # fmt: skip
 
 
 def _vendor_asm() -> list[Outcome]:
-    return _of_c((
+    return of_c((
         "#pragma inl_asm(f)\nint f(void) { return 1; }", 'void f(void) { _builtin_asm("nop"); }',
         'void f(void) { __builtin_asm("nop"); }',
     ), INLINE_ASM)  # fmt: skip
@@ -134,7 +134,7 @@ _BEHIND_CALL = (
 _BEHIND_TARGETS = tuple(range(0x30, 0x70, 8))
 
 
-def _switch_errors(code: str, targets: Sequence[int]) -> tuple[str, ...]:
+def switch_errors(code: str, targets: Sequence[int]) -> tuple[str, ...]:
     found = [table.targets for table in sweep(words(code), TEXT_VA, ">").tables]
     wanted = [tuple(TEXT_VA + target for target in targets)]
     return () if [tuple(row) for row in found] == wanted else (f"{targets} and not {found}",)
@@ -144,7 +144,7 @@ def _switch_sizes() -> list[Outcome]:
     rows = [("a case further up", _BACKWARD, _BACKWARD_TARGETS)]
     for name, call in (("jsr", "410B"), ("bsrf", "0103"), ("bsr", "B030")):
         rows.append((f"behind {name}", _BEHIND_CALL.format(call=call), _BEHIND_TARGETS))
-    return [Outcome(name, ("every case",), _switch_errors(code, targets)) for name, code, targets in rows]
+    return [Outcome(name, ("every case",), switch_errors(code, targets)) for name, code, targets in rows]
 
 
 # Damaged files
@@ -278,9 +278,9 @@ static F *table[2];
 static int own(int a) { struct Pair p; p.a = TWICE(a); return handler(p.a) + (work)(count); }
 int f(int a) { int (*local)(int) = own; if (a) (*local)(1); return local(a) + sizeof(struct Actor); }
 """
-    space = read_workspace(_GAME, {"tu.c": source})
-    known = _coff(words("000B 0009 00000000 00000000"), (Reloc(4, "work"), Reloc(8, "count")))
-    return sorted(lint(_GAME, source)) + [str(f) for f in lint_externals(known, space, "tu.c")]
+    space = read_workspace(GAME, {"tu.c": source})
+    known = coff(words("000B 0009 00000000 00000000"), (Reloc(4, "work"), Reloc(8, "count")))
+    return sorted(lint(GAME, source)) + [str(f) for f in lint_externals(known, space, "tu.c")]
 
 
 REVIEW_CONTROLS: dict[str, Callable[[], list[str]]] = {

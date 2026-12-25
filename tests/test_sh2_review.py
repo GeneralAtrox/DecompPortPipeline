@@ -4,16 +4,20 @@ The faults themselves are plants of `dp.py sh2-verify --plant`; this needs the c
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
+import dp
 from arch.sh_code import sweep
 from compilers.sh2_drivers import compile_once, find_compiler
 from formats import FormatError, load_flat_image, parse_elf_object
 from formats.sysrof import parse_sysrof_object
-from matching.sh_fixtures import TEXT_VA
+from matching.sh_fixtures import BSS, BSS_VA, TEXT_VA
+from matching.sh_link import link
 from matching.sh_review_plants import damaged, damaged_sysrof
+from matching.sh_verify import LAYOUT
 from projects.sh2_lint import LOCAL_EXTERN, lint_externals, read_workspace
 
 ROBOPIT = Path("C:/Projects/Phangrade/Integrations/SegaSaturn/Robopit/research/ws-main/binary/image.bin")
@@ -89,3 +93,97 @@ def test_the_object_shows_names_that_no_header_declares(name):
     space = read_workspace({"game.h": b"int known(int);\n"}, {"a.c": b'#include "game.h"\n'})
     found = lint_externals(unit, space, "a.c")
     assert [finding.code for finding in found] == [LOCAL_EXTERN] and "hidden" in found[0].text
+
+
+# --- whole workspaces, from the C to the exit code -----------------------------------------------
+
+GNU, SHC = "gnu_sh_2.9_990407", "shc_5.1_r11"
+SCRATCH = "int scratch[4];\nint f(int a) { return scratch[0] + a; }\n"
+PAIR = "int first[4]; int second[2];\nint f(int a) { return first[0] + second[0] + a; }\n"
+SCRATCHES, PAIRS = "extern int scratch[];\n", "extern int first[], second[];\n"
+AT = {"scratch": BSS_VA}
+BOTH = {"first": BSS_VA, "second": BSS_VA + 0x10}
+
+
+@pytest.fixture
+def judge(tmp_path, capsys):
+    """Compile `game` as the game has it, and give the exit code and the output for `source`."""
+
+    def run(name: str, header: str, game: str, source: str, symbols: dict, **unit: object):
+        game, source = (f'#include "game.h"\n{text}' for text in (game, source))
+        made = compile_once(compiler(name), game, headers={"game.h": header}).unit()
+        code = next(section.name for section in made.sections if section.executable)
+        addresses = {key: va["va"] if isinstance(va, dict) else va for key, va in symbols.items()}
+        linked = link(made, {code: TEXT_VA, BSS: BSS_VA}, addresses)
+        assert not linked.errors
+        for folder, file, text in (("src", "a.c", source), ("include", "game.h", header)):
+            (tmp_path / folder).mkdir()
+            (tmp_path / folder / file).write_text(text)
+        (tmp_path / "image.bin").write_bytes(linked.sections[code].data)
+        row = {
+            "source": "src/a.c", "va_start": TEXT_VA, "va_end": linked.sections[code].end,
+            "functions": [{"name": "f", "va": TEXT_VA}], **unit,
+        }  # fmt: skip
+        manifest = {
+            "image": "image.bin", "base_va": f"{TEXT_VA:08x}", "compiler": {"id": name},
+            "symbols": symbols, "units": [row],
+        }  # fmt: skip
+        (tmp_path / "manifest.json").write_text(json.dumps(manifest))
+        exit_code = dp.main(["sh2-verify", "--manifest", str(tmp_path / "manifest.json")])
+        return exit_code, capsys.readouterr().out
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("name", "unit"), [(GNU, {}), (GNU, {"bss_size": 16}), (SHC, {"bss_size": 16, "bss_va": BSS_VA})]
+)
+def test_an_array_without_values_may_not_be_shorter(judge, name, unit):
+    code, out = judge(name, SCRATCHES, SCRATCH, SCRATCH.replace("[4]", "[2]"), AT, **unit)
+    assert code == 1 and LAYOUT in out
+
+
+@pytest.mark.parametrize(
+    ("name", "symbols", "unit"),
+    [
+        (GNU, AT, {"bss_size": 16}), (GNU, {"scratch": {"va": BSS_VA, "size": 16}}, {}),
+        (SHC, AT, {"bss_size": 16, "bss_va": BSS_VA}),
+    ],
+)  # fmt: skip
+def test_an_array_without_values_is_accepted_with_its_size(judge, name, symbols, unit):
+    code, out = judge(name, SCRATCHES, SCRATCH, SCRATCH, symbols, **unit)
+    assert code == 0, out
+
+
+def test_one_array_may_not_make_up_for_another(judge):
+    source = PAIR.replace("[4]", "[x]").replace("[2]", "[4]").replace("[x]", "[2]")
+    code, out = judge(GNU, PAIRS, PAIR, source, BOTH, bss_size=24)
+    assert code == 1 and LAYOUT in out
+
+
+def test_two_arrays_side_by_side_are_accepted(judge):
+    code, out = judge(GNU, PAIRS, PAIR, PAIR, BOTH, bss_size=24)
+    assert code == 0, out
+
+
+@pytest.mark.parametrize("room", [0, 4])
+def test_a_variable_of_another_file_needs_a_header(judge, room):
+    source = "int foreign_counter;\nint f(int a) { return foreign_counter + a; }\n"
+    code, out = judge(GNU, "int work(int);\n", source, source, {"foreign_counter": BSS_VA}, bss_size=room)
+    assert code == 1 and LOCAL_EXTERN in out and (LAYOUT in out) == (room == 0)
+
+
+BRANCHES = """#ifdef NEVER_DEFINED
+int hidden_proto(int x) { return x; }
+#else
+int hidden_proto(int);
+#endif
+int f(int a) { return a + (int)sizeof(hidden_proto(1)); }
+"""
+VALUE = "typedef int F(int);\nint f(int a) { return a + ({ F hidden; (int)sizeof(&hidden); }); }\n"
+
+
+@pytest.mark.parametrize(("name", "source"), [(SHC, BRANCHES), (GNU, BRANCHES), (GNU, VALUE)])
+def test_a_name_that_leaves_no_trace_in_the_object_is_found(judge, name, source):
+    code, out = judge(name, "int work(int);\n", source, source, {})
+    assert code == 1 and LOCAL_EXTERN in out

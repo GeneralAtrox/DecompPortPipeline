@@ -1,8 +1,9 @@
 """C files of an SH-2 workspace as tokens, the way the compiler's preprocessor sees them.
 
-This is no preprocessor: macros stay as they are, and of `#if` only `0` and `1` are judged. What
-could make the compiler read something else than these tokens is a problem of its own, so that no
-file passes because it was misread.
+This is no preprocessor: macros stay as they are, and of `#if` only `0` and `1` are judged. The
+text of every other branch is kept, and each token says in which branches it stands. What could make
+the compiler read something else than these tokens is a problem of its own, so that no file passes
+because it was misread.
 """
 from __future__ import annotations
 
@@ -10,6 +11,8 @@ import re
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Iterator, NamedTuple
+
+from projects.sh2_branches import Arm, Branch, Group
 
 _TOKEN = re.compile(
     r"""(?P<skip>/\*.*?\*/|[ \t\r\f\v]+)
@@ -31,12 +34,14 @@ class Token(NamedTuple):
     text: str
     line: int
     is_joined: bool = False  # nothing stands between it and the token before
+    branch: Branch = Branch()
 
 
 class Directive(NamedTuple):
     name: str
     line: int
     tokens: tuple[Token, ...]  # what follows the name
+    branch: Branch = Branch()
 
 
 class Problem(NamedTuple):
@@ -50,6 +55,9 @@ class CText:
     tokens: list[Token] = field(default_factory=list)  # without directives and dead code
     directives: list[Directive] = field(default_factory=list)
     problems: list[Problem] = field(default_factory=list)
+    groups: list[Group] = field(default_factory=list)
+    conditions: list[Directive] = field(default_factory=list)  # each `#if` and `#elif`
+    split: list[Problem] = field(default_factory=list)  # branches that divide a bracket's text
 
 
 def read_c(path: str, content: bytes) -> CText:
@@ -59,12 +67,18 @@ def read_c(path: str, content: bytes) -> CText:
     for match in _TRIGRAPH.finditer(text):
         found.problems.append(Problem(_line(starts, match.start()), f"the trigraph {match[0]}"))
     conditions: list[_Condition] = []
+    depth = 0
     for row in _rows(text, starts, found):
         if row[0].text == "#":
-            _directive(found, row, conditions)
+            depth = _directive(found, row, conditions, depth)
         elif all(condition.is_live for condition in conditions):
-            found.tokens += row
+            branch = _branch(conditions)
+            found.tokens += [token._replace(branch=branch) for token in row] if branch else row
             _check_row(found, row)
+            for token in row:
+                depth += (token.text in ("(", "[", "{")) - (token.text in (")", "]", "}"))
+                for condition in conditions:
+                    condition.lowest = min(condition.lowest, depth)
     if conditions:
         found.problems.append(Problem(conditions[-1].line, "an #if without its #endif"))
     return found
@@ -125,31 +139,73 @@ class _Condition:
     """An `#if` that is open. `is_live` is False only for text that is certainly left out."""
 
     line: int
-    is_live: bool
-    was_certain: bool  # a branch before was `#if 1`, so no later one is used
+    depth: int  # of brackets, where the `#if` stands
+    lowest: int = 0
+    is_live: bool = True
+    was_certain: bool = False  # a branch before was `#if 1`, so no later one is used
+    asked: Arm = ()  # the conditions so far, without those that are certain
+    arm: Arm | None = None  # this branch, or None if it is certainly used
+    arms: list[Arm] = field(default_factory=list)
+
+    def open(self, value: str, text: str) -> None:
+        """The next branch, whose condition is `value`: "0", "1" or anything else."""
+        self.lowest, self.is_live, self.arm = self.depth, not self.was_certain and value != "0", None
+        if not self.is_live:
+            return
+        self.was_certain = value == "1"
+        if self.asked or value != "1":
+            self.arm = (*self.asked, "else" if value == "1" else text)
+            self.arms.append(self.arm)
+        if value != "1":
+            self.asked = (*self.asked, text)
 
 
-def _directive(found: CText, row: list[Token], conditions: list[_Condition]) -> None:
+def _branch(conditions: list[_Condition]) -> Branch:
+    return frozenset(condition.arm for condition in conditions if condition.arm)
+
+
+def _changes(found: CText, condition: tuple[Token, ...]) -> int:
+    """How often the macros that a condition names may have changed so far."""
+    names = {token.text for token in condition}
+    return sum(
+        directive.name == "include"
+        or directive.name in ("define", "undef") and any(t.text in names for t in directive.tokens[:1])
+        for directive in found.directives
+    )
+
+
+def _directive(found: CText, row: list[Token], conditions: list[_Condition], depth: int) -> int:
+    """Read a line that begins with `#`, and give the depth of brackets behind it."""
     line = row[0].line
     if len(row) == 1:
-        return
+        return depth
     name, rest = row[1].text, tuple(row[2:])
-    if name in ("if", "ifdef", "ifndef"):
-        value = rest[0].text if name == "if" and len(rest) == 1 else ""
-        conditions.append(_Condition(line, value != "0", value == "1"))
-        return
-    if name in ("elif", "else", "endif"):
-        if not conditions:
-            found.problems.append(Problem(line, f"#{name} without its #if"))
-        elif name == "endif":
-            conditions.pop()
+    if name in ("if", "ifdef", "ifndef", "elif", "else", "endif"):
+        if name in ("elif", "else", "endif"):
+            if not conditions:
+                found.problems.append(Problem(line, f"#{name} without its #if"))
+                return depth
+            last = conditions[-1]
+            if last.is_live and last.arm and not last.lowest == depth == last.depth:
+                found.split.append(Problem(line, "a branch of #if that opens or closes a bracket around it"))
+            depth = last.depth
+            if name == "endif":
+                conditions.pop()
+                return depth
         else:
-            value = rest[0].text if name == "elif" and len(rest) == 1 else ""
-            condition = conditions[-1]
-            condition.is_live = not condition.was_certain and value != "0"
-            condition.was_certain |= value == "1"
-        return
+            conditions.append(_Condition(line, depth))
+        if name != "else":
+            found.conditions.append(Directive(name, line, rest))
+        value = rest[0].text if name in ("if", "elif") and len(rest) == 1 else ""
+        text = " ".join((name, *(token.text for token in rest), f"@{_changes(found, rest)}"))
+        conditions[-1].open("1" if name == "else" else value, text)
+        if conditions[-1].is_live and conditions[-1].was_certain and conditions[-1].arms:
+            found.groups.append(frozenset(conditions[-1].arms))
+        return depth
     if all(condition.is_live for condition in conditions):
-        found.directives.append(Directive(name, line, rest))
+        branch = _branch(conditions)
+        rest = tuple(token._replace(branch=branch) for token in rest) if branch else rest
+        found.directives.append(Directive(name, line, rest, branch))
         if name not in ("error", "pragma"):
             _check_row(found, list(rest))
+    return depth

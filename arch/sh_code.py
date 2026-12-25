@@ -118,6 +118,36 @@ def _writes(word: int) -> int | None:
     return None if high == 2 and low < 3 or high == 4 and word & 0xFF in (0x11, 0x15) else word >> 8 & 15
 
 
+def _is_test(word: int) -> bool:
+    """Whether an instruction only asks something, or sets the T bit by itself: `cmp/*`, `tst`, `dt`,
+    `tas.b`, `clrt`, `sett` and `fcmp`."""
+    high, low = word >> 12, word & 15
+    return (
+        high == 3 and low in (0, 2, 3, 6, 7) or high == 2 and low in (8, 12) or high == 15 and low in (4, 5)
+        or word >> 8 in (0x88, 0xC8, 0xCC) or high == 4 and word & 0xFF in (0x10, 0x11, 0x15, 0x1B)
+        or word in (0x0008, 0x0018)
+    )  # fmt: skip
+
+
+def _overwrites_t(word: int) -> bool:
+    """Whether arithmetic, a shift or a load of `sr` changes the T bit beside its own result."""
+    high, low = word >> 12, word & 15
+    return (
+        high == 3 and low in (4, 10, 11, 14, 15) or high == 2 and low == 7 or high == 6 and low == 10
+        or high == 4 and word & 0xFF in (0x00, 0x01, 0x04, 0x05, 0x07, 0x0E, 0x20, 0x21, 0x24, 0x25)
+        or word == 0x0019
+    )  # fmt: skip
+
+
+def _bound_of(word: int, right: _Held | None) -> int | None:
+    """How many values from zero on a comparison with a constant lets through. A negative constant
+    limits no index: it is no size for `cmp/ge` and `cmp/gt`, and a huge one for `cmp/hs` and `cmp/hi`."""
+    if word >> 12 != 3 or word & 15 not in (2, 3, 6, 7) or right is None or right.kind != "number":
+        return None
+    bound = right.value + (word & 15 in (6, 7))  # cmp/hs, cmp/ge; cmp/hi, cmp/gt
+    return bound if right.value >= 0 and bound > 0 else None
+
+
 class _Held(NamedTuple):
     """What a register has: a `number`, a `table`'s address, a `cell` in it, an `entry` that was
     loaded from it, or the `target` that comes of adding the table's address to an entry."""
@@ -137,16 +167,19 @@ class DispatchTracker:
     - either: `mov.l @(r0,r1),r1; jmp @r1`, a table of addresses
 
     A function that is called may change r0 to r7, and what was compared before says nothing after.
+    Nor does a comparison say anything once there is another, or once its T bit is lost unused.
     """
 
     def __init__(self, read: Reader) -> None:
         self._read, self._held, self._bound = read, {}, None
+        self._is_used = False  # a branch has asked for the T bit that `_bound` comes from
         self._slot: int | None = None  # the delay slot of the last call, which runs before it
 
     def copy(self) -> DispatchTracker:
         """For the other way that a conditional branch may go."""
         other = DispatchTracker(self._read)
         other._held, other._bound, other._slot = dict(self._held), self._bound, self._slot
+        other._is_used = self._is_used
         return other
 
     def _call(self) -> None:
@@ -160,6 +193,7 @@ class DispatchTracker:
             if branch.is_call:
                 self._call()
                 self._slot = pc + 2
+            self._is_used |= branch.kind[:2] in ("bt", "bf")
             if branch.kind not in ("braf", "jmp"):
                 return None
             bound, self._held, self._bound = self._bound, {}, None
@@ -169,10 +203,12 @@ class DispatchTracker:
             if held and held.kind == "target" and branch.kind == "jmp":
                 return Dispatch(pc, held.value, held.width, held.is_signed, held.value, bound)
             return None
-        n, m, low = word >> 8 & 15, word >> 4 & 15, word & 15
+        n, m = word >> 8 & 15, word >> 4 & 15
         left, right = self._held.get(n), self._held.get(m)
-        if word >> 12 == 3 and low in (2, 3, 6, 7) and right and right.kind == "number":
-            self._bound = right.value + (low in (6, 7))  # cmp/hs, cmp/ge; cmp/hi, cmp/gt
+        if _is_test(word):
+            self._bound, self._is_used = _bound_of(word, right), False
+        elif _overwrites_t(word) and not self._is_used:
+            self._bound = None
         changed = _writes(word)
         if changed is not None:
             found = self._result(pc, word, left, right)
