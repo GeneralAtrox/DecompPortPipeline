@@ -8,10 +8,19 @@ from dataclasses import dataclass
 
 from arch import get_adapter
 from core.schema import RelocSite
-from formats.base import FormatError, SectionView, StorageClass, SymbolDef, c_string, take
+from formats import coff_ppc
+from formats.base import (
+    Endianness,
+    FormatError,
+    SectionView,
+    StorageClass,
+    SymbolDef,
+    c_string,
+    take,
+)
 from formats.object_unit import ObjectUnit, with_sizes, with_unique_names
 
-MACHINES = {0x014C: "x86_32", 0x8664: "x86_64"}
+MACHINES = {0x014C: "x86_32", 0x8664: "x86_64", coff_ppc.MACHINE: coff_ppc.ARCH}
 
 _BIGOBJ_ID = bytes.fromhex("d1baa1c7baeea94baf20faf66aa4dcb8")
 _I386_KINDS = {
@@ -57,7 +66,13 @@ def is_import_member(data: bytes) -> bool:
     return data[:6] == b"\0\0\xff\xff\0\0"
 
 
+def byte_order(arch: str) -> Endianness:
+    """Of a section's contents; the tables of every COFF file are little-endian."""
+    return "big" if arch == coff_ppc.ARCH else "little"
+
+
 def _read_header(data: bytes) -> _Header:
+    coff_ppc.refuse_ltcg(data)
     big = data[:4] == b"\0\0\xff\xff"
     if big:
         _, _, version, machine, _, class_id = struct.unpack_from("<HHHHI16s", data)
@@ -86,6 +101,10 @@ def parse_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -> O
 
     raw_sections = _read_sections(data, header, string)
     raw_symbols, selections = _read_symbols(data, header, string, raw_sections)
+    if header.arch == coff_ppc.ARCH:
+        stamps = {i for i, raw in raw_sections.items() if raw.name == coff_ppc.BUILD_STAMP}
+        raw_sections = {i: raw for i, raw in raw_sections.items() if i not in stamps}
+        raw_symbols = {i: raw for i, raw in raw_symbols.items() if raw.section not in stamps}
     sections = {
         index: _section_view(data, index, raw, selections.get(index))
         for index, raw in raw_sections.items()
@@ -98,7 +117,7 @@ def parse_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -> O
         for index, raw in raw_sections.items()
         if raw.reloc_count and not raw.flags & (_LNK_INFO | _LNK_REMOVE | _DISCARDABLE)
     }
-    fields = {index: sorted(row[0] for row in rows[index]) for index in rows}
+    fields = {index: sorted({row[0] for row in rows[index]}) for index in rows}
     symbols = with_unique_names(with_sizes(symbols, sections, header.arch, fields))
     for index, raw in raw_symbols.items():
         if raw.weak_default in symbols:
@@ -111,13 +130,13 @@ def parse_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -> O
     return ObjectUnit(
         format_name="coff",
         arch=header.arch,
-        endianness="little",
+        endianness=byte_order(header.arch),
         sections=tuple(sections.values()),
         symbols=tuple(symbols.values()),
         relocs_by_section=relocs,
         build_id=build_id,
         binary_id=binary_id,
-        debug_places=_debug_places(data, raw_sections, list(symbols)),
+        debug_places=_debug_places(data, raw_sections, list(symbols), header.arch),
     )
 
 
@@ -245,7 +264,7 @@ def _symbol_def(
 
 
 def _debug_places(
-    data: bytes, sections: dict[int, _RawSection], order: list[int]
+    data: bytes, sections: dict[int, _RawSection], order: list[int], arch: str
 ) -> dict[int, dict[int, int]]:
     """Which symbols the records for a debugger are of. None of a section whose relocations are damaged."""
     places, found = {index: place for place, index in enumerate(order)}, {}
@@ -256,7 +275,9 @@ def _debug_places(
             rows = _reloc_rows(data, raw)
         except FormatError:
             continue
-        found[index] = {offset: places[symbol] for offset, symbol, _ in rows if symbol in places}
+        # On PowerPC an address can take a second record, a PAIR, whose symbol is only a number.
+        own = rows if arch != coff_ppc.ARCH else coff_ppc.without_pairs(rows)
+        found[index] = {offset: places[symbol] for offset, symbol, _ in own if symbol in places}
     return found
 
 
@@ -267,6 +288,13 @@ def _reloc_rows(data: bytes, raw: _RawSection) -> list[tuple[int, int, int]]:
     return [(va - raw.va, symbol, number) for va, symbol, number in rows if number]
 
 
+def _target_kind(target: SymbolDef) -> str:
+    if target.section_index is not None:
+        return "defined"
+    undefined = target.storage_class in ("undefined", "common")
+    return "extern" if undefined else target.storage_class
+
+
 def _read_relocs(
     arch: str,
     section: SectionView,
@@ -274,6 +302,8 @@ def _read_relocs(
     symbols: dict[int, SymbolDef],
 ) -> tuple[RelocSite, ...]:
     """The addend is what the field held: the linker adds the target's address to it."""
+    if arch == coff_ppc.ARCH:
+        return coff_ppc.read_relocs(section, rows, symbols, _target_kind)
     adapter, kinds = get_adapter(arch), _KINDS[arch]
     sites = []
     for offset, symbol, number in rows:
@@ -284,11 +314,9 @@ def _read_relocs(
         width = len(adapter.reloc_field(kind, offset)[1])
         addend = int.from_bytes(section.read(offset, width), "little", signed=True)
         target = symbols[symbol]
-        target_kind = target.storage_class if target.section_index is None else "defined"
-        target_kind = "extern" if target_kind in ("undefined", "common") else target_kind
         default = target.weak_default if target.section_index is None else None
         sites.append(
-            RelocSite(offset, kind, target_kind, target.name, addend, weak_default=default)
+            RelocSite(offset, kind, _target_kind(target), target.name, addend, weak_default=default)
         )
     return tuple(sorted(sites, key=lambda site: site.offset))
 
@@ -304,7 +332,7 @@ def import_member_unit(data: bytes, binary_id: str = "", build_id: str = "") -> 
     return ObjectUnit(
         format_name="coff_import",
         arch=MACHINES[machine],
-        endianness="little",
+        endianness=byte_order(MACHINES[machine]),
         sections=(),
         symbols=tuple(SymbolDef(n, None, None, 0, 0, 0, "import") for n in names),
         relocs_by_section={},

@@ -9,6 +9,7 @@ import struct
 from dataclasses import dataclass
 
 from formats.base import BinaryImage, FormatError, SectionView, c_string, take
+from formats.xenon_pe import XenonImage, parse_xenon_pe
 
 XBE_MAGIC, XEX_MAGIC = b"XBEH", b"XEX2"
 _MAX_IMAGE = 1 << 29
@@ -18,7 +19,7 @@ _XBE_WRITABLE, _XBE_EXECUTABLE = 0x1, 0x4
 
 _FILE_FORMAT, _ENTRY_POINT, _IMAGE_BASE = 0x000003FF, 0x00010100, 0x00010201
 _IMPORTS, _PE_NAME = 0x000103FF, 0x000183FF
-_PPC_BE_MACHINE = 0x1F2
+_EXECUTION_ID, _TLS_INFO, _STATIC_LIBRARIES = 0x00040006, 0x00020104, 0x000200FF
 _COMPRESSION = {0: "none", 1: "basic", 2: "lzx", 3: "delta"}
 
 
@@ -42,6 +43,16 @@ class XexImportLibrary:
 
 
 @dataclass(frozen=True, slots=True)
+class XexStaticLibrary:
+    """A library, or a tool of Visual C++ 10, that the program was built with."""
+
+    name: str  # of at most eight letters
+    major: int
+    minor: int
+    build: int
+
+
+@dataclass(frozen=True, slots=True)
 class XexMetadata:
     module_flags: int
     pe_data_offset: int
@@ -53,6 +64,11 @@ class XexMetadata:
     blocks: tuple[tuple[int, int], ...]  # (stored bytes, following zeros), for "basic"
     original_name: str | None
     libraries: tuple[XexImportLibrary, ...]
+    title_id: int | None = None
+    media_id: int | None = None
+    version: tuple[int, int, int, int] | None = None  # major, minor, build, revision
+    tls: tuple[int, int, int, int] | None = None  # slots, address and size of the data, raw size
+    static_libraries: tuple[XexStaticLibrary, ...] = ()
 
 
 class XexUnsupportedError(FormatError):
@@ -203,6 +219,17 @@ def _libraries(block: bytes) -> tuple[XexImportLibrary, ...]:
     return tuple(libraries)
 
 
+def _static_libraries(block: object) -> tuple[XexStaticLibrary, ...]:
+    if not isinstance(block, bytes):
+        return ()
+    if (len(block) - 4) % 16:
+        raise FormatError("the XEX list of static libraries is not whole")
+    return tuple(
+        XexStaticLibrary(name.rstrip(b"\0").decode("ascii", "replace"), major, minor, build)
+        for name, major, minor, build, _ in struct.iter_unpack(">8s4H", block[4:])
+    )
+
+
 def read_xex(data: bytes) -> XexMetadata:
     header = take(data, 0, 0x18, "XEX header")
     if not is_xex(header):
@@ -226,6 +253,12 @@ def read_xex(data: bytes) -> XexMetadata:
         blocks = tuple(struct.iter_unpack(">II", layout[8:]))
     name = optional.get(_PE_NAME)
     imports = optional.get(_IMPORTS)
+    media = title = version = None
+    execution = optional.get(_EXECUTION_ID)
+    if isinstance(execution, bytes):
+        media, packed, _, title = struct.unpack_from(">4I", execution)
+        version = packed >> 28, packed >> 24 & 15, packed >> 8 & 0xFFFF, packed & 0xFF
+    tls = optional.get(_TLS_INFO)
     return XexMetadata(
         module_flags=flags,
         pe_data_offset=pe_offset,
@@ -239,6 +272,11 @@ def read_xex(data: bytes) -> XexMetadata:
             name[4:].split(b"\0", 1)[0].decode("utf-8", "surrogateescape") if name else None
         ),
         libraries=_libraries(imports) if imports else (),
+        title_id=title,
+        media_id=media,
+        version=version,
+        tls=struct.unpack_from(">4I", tls) if isinstance(tls, bytes) else None,
+        static_libraries=_static_libraries(optional.get(_STATIC_LIBRARIES)),
     )
 
 
@@ -260,50 +298,13 @@ def _program(data: bytes, metadata: XexMetadata) -> bytes:
     return bytes(out)
 
 
-def _pe_sections(program: bytes, base: int) -> tuple[SectionView, ...]:
-    """Sections of the PE inside, each at its virtual address: the file offsets do not apply."""
-    if take(program, 0, 2, "PE header") != b"MZ":
-        raise FormatError("the XEX program does not start with a PE header")
-    (at,) = struct.unpack("<I", take(program, 0x3C, 4, "PE header offset"))
-    head = take(program, at, 24, "PE header")
-    signature, machine, count, optional = struct.unpack("<4sHH12xH2x", head)
-    if signature != b"PE\0\0" or machine != _PPC_BE_MACHINE:
-        raise FormatError(f"the XEX program is not a PowerPC PE (machine {machine:#06x})")
-    table = take(program, at + 24 + optional, 40 * count, "PE section table")
-    sections = []
-    for index in range(count):
-        name, size, rva, raw_size, _, _, _, _, _, flags = struct.unpack_from(
-            "<8s6I2HI", table, 40 * index
-        )
-        size = size or raw_size
-        label = name.rstrip(b"\0").decode("utf-8", "surrogateescape")
-        if rva > len(program) or size > _MAX_IMAGE:
-            raise FormatError(f"section {label} is outside the program")
-        content = program[rva : rva + size]
-        sections.append(
-            SectionView(
-                index=index + 1,
-                name=label,
-                va=base + rva,
-                size=size,
-                file_offset=rva,  # into the unpacked program, not the .xex
-                data=content,
-                executable=bool(flags & (0x20 | 0x20000000)),
-                readonly=not flags & 0x80000000,
-                bss=not content,
-            )
-        )
-    return tuple(sections)
-
-
-def parse_xex(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryImage:
+def parse_xex(data: bytes, binary_id: str = "", build_id: str = "") -> XenonImage:
     metadata = read_xex(data)
-    return BinaryImage(
+    return parse_xenon_pe(
+        _program(data, metadata),
+        binary_id,
+        build_id,
         format_name="xbox_xex",
-        arch="ppc_xenon_be",
-        endianness="big",
-        sections=_pe_sections(_program(data, metadata), metadata.image_base),
+        image_base=metadata.image_base,
         entry_point=metadata.entry_point,
-        build_id=build_id,
-        binary_id=binary_id,
     )

@@ -8,9 +8,11 @@ from typing import Iterator, Sequence
 import capstone
 
 from arch.base import ArchAdapter, ArchError, DecoderPool, FrameInfo, InsnView, PcRelField
+from arch.ppc_vmx128 import VECTOR_OPCODES, decode_other, decode_vector, stored_vector
 from core.schema import RelocSite
 
 _REL24, _REL14 = "R_PPC_REL24", "R_PPC_REL14"
+_COFF = "IMAGE_REL_PPC_"  # Xbox 360 objects
 
 # Bits written in the 32-bit instruction word that holds the relocated field. ELF gives the offset
 # of the low halfword for most 16-bit kinds and of the word for EMB_SDA21; both name one word.
@@ -21,33 +23,35 @@ _INSN_MASKS = {
     "R_PPC_PLT16_LO R_PPC_PLT16_HI R_PPC_PLT16_HA R_PPC_EMB_SDA2REL "
     "R_PPC_EMB_SDAI16 R_PPC_EMB_SDA2I16 R_PPC_EMB_RELSDA "
     "R_PPC64_ADDR16_LO R_PPC64_ADDR16_HI R_PPC64_ADDR16_HA R_PPC64_TOC16 R_PPC64_TOC16_LO "
-    "R_PPC64_TOC16_HI R_PPC64_TOC16_HA",
+    "R_PPC64_TOC16_HI R_PPC64_TOC16_HA "
+    f"{_COFF}REFHI {_COFF}REFLO {_COFF}SECREL16 {_COFF}ADDR16 {_COFF}SECRELLO {_COFF}SECRELHI "
+    f"{_COFF}GPREL",
     0x0000FFFC: f"{_REL14} R_PPC_REL14_BRTAKEN R_PPC_REL14_BRNTAKEN R_PPC_ADDR14 "
     "R_PPC_ADDR14_BRTAKEN R_PPC_ADDR14_BRNTAKEN R_PPC64_REL14 R_PPC64_ADDR14 "
-    "R_PPC64_ADDR16_DS R_PPC64_ADDR16_LO_DS R_PPC64_TOC16_DS R_PPC64_TOC16_LO_DS",
+    "R_PPC64_ADDR16_DS R_PPC64_ADDR16_LO_DS R_PPC64_TOC16_DS R_PPC64_TOC16_LO_DS "
+    f"{_COFF}REFLO_DS {_COFF}SECREL16_DS {_COFF}REL14 {_COFF}ADDR14",
     0x03FFFFFC: f"{_REL24} R_PPC_ADDR24 R_PPC_PLTREL24 R_PPC_LOCAL24PC "
-    "R_PPC64_REL24 R_PPC64_ADDR24",
+    f"R_PPC64_REL24 R_PPC64_ADDR24 {_COFF}REL24 {_COFF}ADDR24",
 }
 _IN_WORD = {
     kind: struct.pack(">I", mask) for mask, kinds in _INSN_MASKS.items() for kind in kinds.split()
 }
 # Whole data fields, which may have any alignment.
 _DATA_BYTES = {
-    2: "R_PPC_ADDR16 R_PPC_UADDR16 R_PPC64_ADDR16",
+    2: f"R_PPC_ADDR16 R_PPC_UADDR16 R_PPC64_ADDR16 {_COFF}SECTION",
     4: "R_PPC_ADDR32 R_PPC_UADDR32 R_PPC_REL32 R_PPC_GLOB_DAT R_PPC_JMP_SLOT R_PPC_RELATIVE "
-    "R_PPC64_ADDR32 R_PPC64_REL32",
-    8: "R_PPC64_ADDR64 R_PPC64_REL64 R_PPC64_TOC",
+    f"R_PPC64_ADDR32 R_PPC64_REL32 {_COFF}ADDR32 {_COFF}ADDR32NB {_COFF}SECREL",
+    8: f"R_PPC64_ADDR64 R_PPC64_REL64 R_PPC64_TOC {_COFF}ADDR64",
 }
 _DATA = {kind: b"\xff" * size for size, kinds in _DATA_BYTES.items() for kind in kinds.split()}
 
-_MFLR_R0 = 0x7C0802A6
+_MFLR_R0, _MFLR_R12 = 0x7C0802A6, 0x7D8802A6
 _BLR, _BCTR = 0x4E800020, 0x4E800420
 _MAX_ALIGNMENT = 32  # a cache line
 _FIRST_SAVED = 14  # r14..r31 and f14..f31 belong to the caller
-_SAVE_HELPER = re.compile(r"_*save_?(gpr|fpr)_?(\d+)(?:_l)?")
+_SAVE_HELPER = re.compile(r"_*save_?(gprlr|gpr|fpr|vmx)_?(\d+)(?:_l)?")
+_STACK_PROBE = "_RtlCheckStack12"  # touches the pages of a large Xbox 360 frame, called in between
 _PROLOGUE_WORDS = 64
-# fcmpo crfD,frA,frB (primary 63, extended 32, reserved bits clear), which capstone cannot decode.
-_FCMPO_MASK, _FCMPO = 0xFC6007FF, 0xFC000040
 # "gekko" is GameCube, Wii and Wii U code; "xenon" is Xbox 360 code. Both are 32-bit programs.
 _VARIANTS = ("", "gekko", "xenon")
 
@@ -56,15 +60,19 @@ def _signed(value: int, bits: int) -> int:
     return value - (1 << bits) if value >> (bits - 1) else value
 
 
-def _fcmpo(insn: InsnView) -> InsnView:
-    """An `fcmpo` that came out as raw data, decoded; anything else unchanged."""
-    if not insn.mnemonic.startswith(".") or insn.size != 4:
+def _completed(insn: InsnView, xenon: bool) -> InsnView:
+    """An instruction that came out as raw data, decoded; anything else unchanged. On Xenon the
+    vector opcodes never keep capstone's answer, which is an embedded processor's instruction."""
+    if insn.size != 4:
+        return insn
+    vector = xenon and insn.raw_bytes[0] >> 2 in VECTOR_OPCODES
+    if not vector and not insn.mnemonic.startswith("."):
         return insn
     word = int.from_bytes(insn.raw_bytes, "big")
-    if word & _FCMPO_MASK != _FCMPO:
-        return insn
-    operands = f"cr{word >> 23 & 7}, f{word >> 16 & 31}, f{word >> 11 & 31}"
-    return InsnView(insn.offset, 4, "fcmpo", operands, insn.raw_bytes)
+    text = decode_vector(word) if vector else decode_other(word)
+    if text is None:
+        text = (".byte", ", ".join(f"0x{b:02x}" for b in insn.raw_bytes)) if vector else None
+    return InsnView(insn.offset, 4, *text, insn.raw_bytes) if text else insn
 
 
 def _words(code: bytes) -> Iterator[tuple[int, int]]:
@@ -81,7 +89,7 @@ class PpcAdapter(ArchAdapter):
         if variant not in _VARIANTS or (variant and bits != 32):
             raise ArchError(f"no PowerPC variant {variant!r} with {bits} bits")
         self.name = f"ppc_{variant or bits}_be"
-        self._bits = bits
+        self._bits, self._xenon = bits, variant == "xenon"
         mode = capstone.CS_MODE_64 if bits == 64 or variant == "xenon" else capstone.CS_MODE_32
         if bits == 32 and variant != "xenon":
             mode |= capstone.CS_MODE_PS
@@ -90,10 +98,11 @@ class PpcAdapter(ArchAdapter):
 
     def disasm(self, code: bytes, base_va: int = 0) -> list[InsnView]:
         return [
-            _fcmpo(
+            _completed(
                 InsnView(
                     address - base_va, size, mnemonic, op_str, code[address - base_va :][:size]
-                )
+                ),
+                self._xenon,
             )
             for address, size, mnemonic, op_str in self._decoders.get().disasm_lite(code, base_va)
         ]
@@ -145,7 +154,7 @@ class PpcAdapter(ArchAdapter):
     def analyze_frame(self, code: bytes, relocs: Sequence[RelocSite] = ()) -> FrameInfo:
         """See ArchAdapter. Registers saved by a `_savegpr_N` call are known only from the call's
         relocation, because N is not in the code."""
-        stack, saved, frame_ptr, link_in_r0 = 0, [], False, False
+        stack, saved, frame_ptr, link_in = 0, [], False, None
         constants: dict[int, int] = {}  # registers loaded with a large frame size
         targets = {reloc.offset: reloc.target_name for reloc in relocs}
 
@@ -158,13 +167,22 @@ class PpcAdapter(ArchAdapter):
             immediate = _signed(word & 0xFFFF, 16)
             if opcode == 18 and word & 1:
                 helper = _SAVE_HELPER.fullmatch(targets.get(offset, ""))
+                if targets.get(offset) == _STACK_PROBE:
+                    continue
                 if not helper:
                     break
-                save("r" if helper[1] == "gpr" else "f", int(helper[2]), 31)
+                kind, first = helper[1], int(helper[2])
+                if kind == "vmx":
+                    save("v", first, 31 if first < 32 else 127)
+                else:
+                    save("f" if kind == "fpr" else "r", first, 31)
+                if kind == "gprlr" and "lr" not in saved:  # it also stores r12, the caller
+                    saved.append("lr")
+                    link_in = None
             elif opcode in (16, 18) or word == _BLR:
                 break
-            elif word == _MFLR_R0:
-                link_in_r0 = True
+            elif word == _MFLR_R0 or self._xenon and word == _MFLR_R12:
+                link_in = rs
             elif opcode == 37 and rs == ra == 1:  # stwu r1, d(r1)
                 stack = stack or -immediate
             elif opcode == 62 and word & 3 == 1 and rs == ra == 1:  # stdu r1, d(r1)
@@ -180,12 +198,15 @@ class PpcAdapter(ArchAdapter):
             elif opcode == 31 and word >> 1 & 0x3FF == 444 and ra >= _FIRST_SAVED:
                 frame_ptr |= rs == 1 and word >> 11 & 31 == 1  # mr rA, r1
             elif ra == 1 and (opcode == 36 or opcode == 62 and word & 3 == 0):  # stw, std
-                if rs == 0 and link_in_r0:
-                    link_in_r0 = False
+                if rs == link_in:
+                    link_in = None
                     saved.append("lr")
                 save("r", rs, rs)
             elif ra == 1 and opcode == 47:  # stmw
                 save("r", rs, 31)
             elif ra == 1 and opcode == 54:  # stfd
                 save("f", rs, rs)
+            elif self._xenon and (vector := stored_vector(word)):  # stvx vN, r1, rB
+                if vector[1] == 1 and vector[2] in constants and not 32 <= vector[0] < 64:
+                    save("v", vector[0], vector[0])
         return FrameInfo(stack, tuple(saved), frame_ptr)

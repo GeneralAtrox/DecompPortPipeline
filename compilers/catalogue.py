@@ -14,6 +14,9 @@ _SHC = (
     "shctil.exe", "shcerr.msg", "shcerr.off", "shchlp.msg", "shcpperr.msg", "shcpperr.off",
     "shcpphlp.msg",
 )  # fmt: skip
+# Xbox 360: link.exe too, because `link /LTCG` is what generates the code of a /GL object.
+_XENON = (*_MSVC, "link.exe")
+_XDK_KITS = "Tools/Xbox360/XDK-tools"
 _SH_GCC = ("gcc.exe", "cc1.exe", "cpp.exe", "as.exe")
 _KATANA_R10 = (
     "SegaSDK/dreamcast-docs-master/SDK/EXES/INSTALL KATANA SDK/INPUT/R10.1_000518/Utl/Dev"
@@ -50,6 +53,16 @@ class ToolchainSpec:
     places: tuple[str, ...] = ()
     decomp_me: str | None = None
     headers: tuple[str, ...] = ()
+
+
+def _xenon(version: str, build: str, note: str, *kits: str) -> ToolchainSpec:
+    """`headers` are development kits, whose include folders the driver chooses from; the first is
+    the one that the compiler came with."""
+    name = f"x360_{version.replace('.', '')}_{build}"
+    places = tuple(f"X360/{version}.{build}{revision}" for revision in ("", ".00", ".0"))
+    kits = tuple(f"{_XDK_KITS}/{kit}" for kit in kits)
+    text = f"Xbox 360 C++ {version}.{build}, {note}"
+    return ToolchainSpec(name, "msvc_xenon", text, _XENON, places, headers=kits)
 
 
 _SPECS = (
@@ -113,8 +126,17 @@ _SPECS = (
                   _katana_gcc(f"{_KATANA_R10}/Gnu", "990407"), ("Tools/DreamCast",)),
     ToolchainSpec("gnu_sh_2.9_991007", "gnu_sh", "GCC 2.9-SYSDEV-sh4p2_final-991007 for sh-elf",
                   _katana_gcc(f"{_KATANA_R9}/UtlDevGnu", "991007"), ("Tools/DreamCast",)),
+    _xenon("14.00", "1863", "XDK 2099, 2005", "2099.11"),
+    _xenon("14.00", "2110", "XDK 2417, 2005", "2417.4"),
+    _xenon("14.00", "2909", "XDK 2920 to 4025, 2006", "3529", "2920", "3215.1", "3424", "4025"),
+    _xenon("14.00", "5603", "XDK 5632, 2007", "6534.4", "4929"),
+    _xenon("14.00", "7032", "XDK 6995, 2008", "6995"),
+    _xenon("14.00", "7151", "XDK 7645, 2008", "7645"),
+    # 20764 was archived without its C library headers; those of 20353 are for the same compiler.
+    _xenon("16.00", "11886", "XDK 20353 and 20764, 2010", "20764.6", "20353"),
 )  # fmt: skip
 _HEADERS = {"shc": _SHC_HEADERS, "gnu_sh": _GNU_SH_HEADERS}
 CATALOGUE = {
-    spec.compiler_id: replace(spec, headers=_HEADERS.get(spec.family, ())) for spec in _SPECS
+    spec.compiler_id: replace(spec, headers=_HEADERS.get(spec.family, spec.headers))
+    for spec in _SPECS
 }

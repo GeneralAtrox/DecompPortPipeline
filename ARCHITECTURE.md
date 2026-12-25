@@ -51,7 +51,7 @@ D:\DecompilePipeline\
 ├── config.json                   # Default model, token, attempt, worker & RAM-brake settings
 ├── config.local.json             # Git-ignored local paths (zword, ghidra, llvm, compilers, short_tmp)
 ├── machines.local.json           # Distributed hosts (local, Laptop2, MAGNUS)
-├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify
+├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | x360-probe | x360-verify
 │
 ├── core/
 │   ├── codec.py                  # Strict JSON decoding (duplicate/unknown keys, BOM, exact types) into typed records
@@ -184,6 +184,9 @@ D:\DecompilePipeline\
 │   ├── pe_coff.py                # PE32/PE32+, DLLs, base relocations, .lib
 │   ├── coff_object.py            # COFF .obj and /bigobj, COMDATs, associative .rdata$r/.xdata
 │   ├── xbox_xbe_xex.py           # Original Xbox .xbe & Xbox 360 .xex / Xenon PE
+│   ├── coff_ppc.py              # Relocations of Xbox 360 COFF objects (machine 0x01F2): split addresses, branches, DS fields
+│   ├── xenon_pe.py              # Unpacked Xbox 360 programs and DLLs of the linker: sections, base relocations, and the names a project gives
+│   ├── xenon_pdata.py           # Unwind table of Xbox 360 programs, and the 236 entries of its register save routines
 │   ├── elf.py                    # 32/64-bit LE/BE ELF, .o/.a, PS2 EE, PS3 PPU/SPU, PSP PRX, Linux, Android
 │   ├── elf_addends.py            # Addends that SHT_REL keeps in the relocated field (x86, MIPS, ARM)
 │   ├── elf_sh.py                # SuperH relocations in ELF: GNU as' hints for relaxation become marks, addends come out of the field
@@ -199,6 +202,7 @@ D:\DecompilePipeline\
 │   ├── base.py                   # ArchAdapter protocol: disasm, mask_relocs, frame_info, normalize_insns
 │   ├── x86.py                    # x86-16/32/64, x87 FPU stack tracking, cdecl/stdcall/thiscall/fastcall
 │   ├── ppc.py                    # Gekko/Broadway, Xenon VMX128, Cell PPU, Mac PPC PEF (TOC/r2/r13 SDA)
+│   ├── ppc_vmx128.py            # Vector instructions of the Xenon processor that capstone does not decode
 │   ├── mips.py                   # VR4300, R3000A, R5900 EE MMI/VU0, Allegrex (HI16/LO16/GP/delay slots)
 │   ├── arm.py                    # ARM7/9/v6K/v7 (ARM+Thumb interwork) & AArch64 (ADRP/ADD pairs)
 │   ├── sh.py                    # `ShAdapter` for `sh2_be` and `sh4_le`: relocation fields, frames of SHC and GNU C, padding
@@ -218,6 +222,11 @@ D:\DecompilePipeline\
 │   ├── sh2_probe.py             # Stage A: who compiled each 64 KiB of an SH-2 image, from its prologues, pools, switches and padding
 │   ├── sh2_matrix.py            # Stage B: known functions compiled with every compiler and flag; `locked` only with five kinds exact
 │   ├── sh2_report.py            # `compiler_probe.json` and `COMPILER_PROBE.md`, written into the game's workspace
+│   ├── x360_drivers.py          # Runs the Xbox 360's C++ compiler and linker in a short folder; `/GL` code comes from a DLL that is only read
+│   ├── x360_stand_ins.py        # An object that defines whatever a unit lacks, so that the linker can finish
+│   ├── x360_traits.py           # Compiler habits that show in code without a source: frames, register saves, nops, fused floats, tables
+│   ├── x360_matrix.py           # Every sensible set of flags against the habits of a game, and exactly against functions with known source
+│   ├── x360_probe.py            # `probe_report.json` and `COMPILER_PROBE.md`: compilers, unwind data, vector code, tables, missing compilers
 │   └── watcom_borland.py         # Watcom C/C++, Borland C++, Delphi
 │
 ├── symbols/
@@ -307,6 +316,14 @@ D:\DecompilePipeline\
 │   ├── sh_recheck_plants.py     # Seven more, from its fourth gate: sizes in front of a known one, names behind types, casts and operators, switches cut short, extra functions
 │   ├── sh_closing_plants.py     # Nine more, from its fifth and sixth gates: variables that are not there or beside foreign ones, `0[p]`, `(q - q)[p]`, types in another branch, ends that undo no start or load a value
 │   ├── sh_outcomes.py           # What a checker made of a SuperH plant, and whether that is the refusal that was wanted
+│   ├── x360_code_map.py         # Which words of an Xbox 360 function are code, and which are tables of its `switch`es
+│   ├── x360_flow.py             # Which `lis` gives the upper half of each split address, along branches and through stack slots
+│   ├── x360_unit.py             # Compiled Xbox 360 code in one form, from an object or from a DLL of the linker
+│   ├── x360_binding.py          # Which address of the game each name stands for: one address a name, one name an address, literals by content
+│   ├── x360_verify.py           # Byte-exact check of one Xbox 360 function: code, linked fields, tables, literals, unwind record
+│   ├── x360_source.py           # Judges a source file: how it is written, what else it defines, and the code it gives
+│   ├── x360_programs.py         # Four small programs and the originals that the period linker makes of them
+│   ├── x360_plants.py           # 14 kinds of fault that `dp.py x360-verify --plant` must refuse, and the four programs it must accept
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
 │   ├── rewrites_alias.py         # Pointer casts kept in a typed local, and references that stand for a parameter
@@ -460,6 +477,8 @@ D:\DecompilePipeline\
 │   ├── sh2_lint.py             # Each type once, names of other files only in headers, no assembler but one pinned header, no unlisted function
 │   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses and sizes; compiles and checks each file
 │   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)
+│   ├── x360_lint.py             # What the source of an Xbox 360 function must not have; the headers and vector intrinsics of the kit are allowed
+│   ├── x360_cli.py              # `dp.py x360-probe` and `dp.py x360-verify` (`--plant`)
 │   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them
 │   ├── skies_relink.py          # Its retail DOL split by dtk and linked again by mwldeppc, in a temp folder
 │   ├── skies_behaviour.py       # Ground B's Mode C: retail functions against the same written anew
@@ -516,7 +535,8 @@ D:\DecompilePipeline\
     ├── test_ui_and_audit.py
     ├── test_v11a_rank1.py
     ├── test_worker_adapter.py
-    └── test_worker_local.py
+    ├── test_worker_local.py
+    └── test_x360_formats_and_verify.py
 ```
 
 ---

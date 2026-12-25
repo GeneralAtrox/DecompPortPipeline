@@ -26,6 +26,7 @@ from core.cleanroom import assert_clean_room_path
 from core.schema import SliceRecord
 from formats import XexUnsupportedError, load_binary, load_object
 from formats.base import BinaryImage, FormatError
+from formats.coff_ppc import ARCH as XENON
 from formats.object_unit import ObjectUnit
 
 IsAvailable = Callable[[str], bool]
@@ -87,6 +88,9 @@ def fingerprint_object(
 ) -> CompilerFingerprint:
     """`program` is the verdict on the program the object belongs to, if that is known. `data` is
     the file, for the records in it that are no part of the program."""
+    if unit.arch == XENON:
+        clues = msvc_modern.xenon_object_clues(unit) or _inherited(program)
+        return _with_gap(combine(clues), is_available)
     if unit.arch.startswith("ppc"):
         clues = mwcc.comment_clues(data) or mwcc.object_clues(unit) or _inherited(program)
         return _with_gap(combine(clues), is_available)
@@ -122,7 +126,7 @@ def fingerprint_functions(
     if records and records[0].arch.startswith("x86"):
         literals = [site.target_name for record in records for site in record.relocs]
         clues = _x86_clues(code, records, literals, program, names)
-    elif records and records[0].arch.startswith("ppc"):
+    elif records and records[0].arch.startswith("ppc") and records[0].arch != XENON:
         clues = mwcc.code_clues(code, 1)
     return _with_gap(combine(clues or _inherited(program)), is_available)
 
@@ -139,7 +143,10 @@ def fingerprint_image(
     slots: tuple[int, ...] | None = None
     if image is None:
         return _with_gap(combine(clues), is_available)
-    if not clues and image.arch.startswith("ppc"):
+    if not clues and image.arch == XENON:
+        clues = msvc_modern.xenon_clues(data)
+        linked = tuple(sorted(compilers_in(data))) or None
+    elif not clues and image.arch.startswith("ppc"):
         clues = mwcc.image_clues(image)
     elif not clues and image.arch.startswith("x86") and image.format_name == "pe":
         counts = compilers_in(data)

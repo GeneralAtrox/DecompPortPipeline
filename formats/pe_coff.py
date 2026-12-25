@@ -15,7 +15,9 @@ from formats.coff_object import (
     is_import_member,
     parse_coff_object as parse_coff_object,
 )
+from formats.coff_ppc import MACHINE as XENON_MACHINE
 from formats.object_unit import ObjectUnit
+from formats.xenon_pe import parse_xenon_pe
 
 _CNT_CODE, _EXECUTE, _WRITE = 0x20, 0x20000000, 0x80000000
 _BASE_RELOC_KINDS = {
@@ -38,6 +40,8 @@ def parse_lib(data: bytes, binary_id: str = "", build_id: str = "") -> list[Obje
 def parse_pe(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryImage:
     with pefile.PE(data=data, fast_load=True) as pe:
         machine = pe.FILE_HEADER.Machine
+        if machine == XENON_MACHINE:
+            return parse_xenon_pe(data, binary_id, build_id)
         if machine not in MACHINES:
             raise FormatError(f"PE machine {machine:#06x} is not supported")
         arch, base = MACHINES[machine], pe.OPTIONAL_HEADER.ImageBase

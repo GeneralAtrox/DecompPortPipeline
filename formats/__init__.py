@@ -21,6 +21,7 @@ from formats.base import (
     SectionView as SectionView,
     SymbolDef as SymbolDef,
 )
+from formats.coff_ppc import LtcgObjectError as LtcgObjectError
 from formats.elf import MAGIC as ELF_MAGIC, parse_elf_archive, parse_elf_image, parse_elf_object
 from formats.flat_image import FlatSpec as FlatSpec, load_flat_image as load_flat_image
 from formats.nintendo import is_dol, is_rel, is_rpx, parse_dol, parse_rel, parse_rpx
@@ -48,6 +49,8 @@ def _parse(
         return choose(data)(data, source.name, build_id)
     except XexUnsupportedError as error:  # keeps the metadata it carries
         raise XexUnsupportedError(f"{source}: {error}", error.metadata) from error
+    except LtcgObjectError as error:  # its caller has to link the object first
+        raise LtcgObjectError(f"{source}: {error}") from error
     except FormatError as error:
         raise FormatError(f"{source}: {error}") from error
     except (struct.error, IndexError, KeyError, ValueError, OverflowError, ELFError, PEFormatError) as error:

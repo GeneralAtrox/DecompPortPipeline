@@ -1,0 +1,282 @@
+"""Which words of an Xbox 360 function are code, and which are the tables of its `switch`es.
+
+The compiler puts a table right behind the jump that uses it, and an address such as 0x82104120
+reads as a `lwz` instruction. So the code is followed from the start of the function, and at each
+jump through the count register the table is worked out from the instructions that load from it.
+"""
+from __future__ import annotations
+
+import struct
+from dataclasses import dataclass, field
+from typing import Callable, Iterable
+
+from matching.x360_flow import signed, written_registers
+
+Reader = Callable[[int, int], bytes]  # (address, size); raises ValueError where nothing is
+
+UNREACHED, CODE, TABLE, PADDING = range(4)
+_NOP, _WINDOW, _MAX_CASES = 0x60000000, 96, 4096
+_LOADS = {23: 4, 87: 1, 279: 2}  # lwzx, lbzx, lhzx: the size of an entry
+
+
+@dataclass(frozen=True, slots=True)
+class JumpTable:
+    jump_va: int
+    table_va: int
+    entry_size: int  # 4: addresses. 1 or 2: distances from `base`, in units of 1 << shift
+    targets: tuple[int, ...]
+    base: int = 0
+    shift: int = 0
+    is_bounded: bool = True  # False where the end was found from the entries themselves
+
+    @property
+    def size(self) -> int:
+        return self.entry_size * len(self.targets)
+
+
+@dataclass(eq=False)
+class CodeMap:
+    start: int
+    words: tuple[int, ...]
+    marks: bytearray
+    tables: list[JumpTable] = field(default_factory=list)
+    unresolved: list[int] = field(default_factory=list)  # jumps whose table was not worked out
+    tail_jumps: list[int] = field(default_factory=list)  # jumps through a pointer, out of here
+
+    def offsets(self, mark: int) -> list[int]:
+        return [4 * index for index, own in enumerate(self.marks) if own == mark]
+
+    @property
+    def table_ranges(self) -> list[range]:
+        """Offsets of the tables that lie inside the function."""
+        size = 4 * len(self.words)
+        starts = ((table.table_va - self.start, table.size) for table in self.tables)
+        return [range(at, at + length) for at, length in starts if 0 <= at < size]
+
+    def code_words(self) -> Iterable[tuple[int, int]]:
+        """(offset, word) of all that is not table or padding."""
+        for index, word in enumerate(self.words):
+            if self.marks[index] not in (TABLE, PADDING):
+                yield 4 * index, word
+
+
+# What a register holds, as far as a jump table needs to know:
+#   ("const", value), ("value", number), ("scaled", inner, shift), ("load", size, table, index),
+#   ("place", base, load, shift), ("masked", inner, first bit), ("memory", address, offset, epoch)
+_Value = tuple
+
+
+class _Registers:
+    def __init__(self) -> None:
+        self._serial, self._epoch = 0, 0
+        self.gpr: dict[int, _Value] = {}
+        self.ctr: _Value | None = None
+        self.limits: dict[int, tuple[_Value, int]] = {}  # by condition field: compared, constant
+        self.bounds: dict[_Value, int] = {}  # number of cases of an index
+
+    def get(self, register: int) -> _Value:
+        if register not in self.gpr:
+            self.forget(register)
+        return self.gpr[register]
+
+    def forget(self, register: int) -> None:
+        self._serial += 1
+        self.gpr[register] = ("value", self._serial)
+
+    def step(self, word: int, following: int) -> None:
+        """Take account of one instruction. Memory is only followed for what a second load of the
+        same local variable gives."""
+        opcode, rd, ra, rb = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+        made: tuple[int, _Value] | None = None
+        immediate = signed(word & 0xFFFF, 16)
+        if opcode == 15 or opcode == 14 and ra:  # lis, addi; `li` makes no address
+            base = ("const", 0) if ra == 0 else self.get(ra)
+            if base[0] == "const":
+                value = immediate << 16 if opcode == 15 else immediate
+                made = rd, ("const", base[1] + value & 0xFFFFFFFF)
+        elif opcode == 10 and not word >> 21 & 1:  # cmplwi
+            self.limits[word >> 23 & 7] = self.get(ra), word & 0xFFFF
+        elif opcode in (16, 19):
+            self._branch(word, following)
+        elif opcode == 18 and not word & 1:  # whoever comes to the next word is not from here
+            self.gpr.clear()
+        elif opcode == 32:  # lwz
+            made = rd, ("memory", self.get(ra), immediate, self._epoch)
+        elif opcode == 21 and not word & 1:  # rlwinm rA, rS, SH, MB, ME
+            shift, last, source = rb, word >> 1 & 31, self.get(rd)
+            if shift + last == 31 and shift:
+                made = ra, ("scaled", source, shift)
+            elif not shift and last == 31:  # clrlwi: a narrower index
+                made = ra, ("masked", source, word >> 6 & 31)
+        elif opcode == 31:
+            made = self._extended(word, rd, ra, rb)
+        if 36 <= opcode <= 62 and opcode not in (40, 41, 42, 43, 46, 48, 49, 50, 51, 58, 59) or (
+            opcode in (16, 18, 19) and word & 1
+        ):  # a store or a call
+            self._epoch += 1
+        for register in written_registers(word):
+            self.forget(register)
+        if made:
+            self.gpr[made[0]] = made[1]
+
+    def _extended(self, word: int, rd: int, ra: int, rb: int) -> tuple[int, _Value] | None:
+        extended = word >> 1 & 0x3FF
+        if extended == 467 and word >> 11 & 0x3FF == 0x120:  # mtctr
+            self.ctr = self.get(rd)
+        elif extended == 444 and rd == rb and not word & 1:  # mr rA, rS
+            return ra, self.get(rd)
+        elif extended in _LOADS and ra:
+            return rd, self._load(_LOADS[extended], self.get(ra), self.get(rb))
+        elif extended == 266 and not word & 1:  # add
+            return rd, self._sum(self.get(ra), self.get(rb))
+        elif extended == 32:  # cmplw
+            self.limits.pop(word >> 23 & 7, None)
+        elif extended in (151, 183, 215, 247, 407, 439, 149, 181, 231, 663, 727):  # stores
+            self._epoch += 1
+        return None
+
+    def _load(self, size: int, first: _Value, second: _Value) -> _Value:
+        if first[0] != "const" or second[0] == "const" and second[1] > first[1]:
+            first, second = second, first
+        scale = {4: 2, 2: 1, 1: 0}[size]
+        if second[0] == "scaled" and second[2] == scale and scale:
+            index = second[1]
+        else:
+            index = second if not scale else None
+        if first[0] == "const" and index is not None:
+            return ("load", size, first[1], index)
+        self._serial += 1
+        return ("value", self._serial)
+
+    def _sum(self, first: _Value, second: _Value) -> _Value:
+        if first[0] != "const":
+            first, second = second, first
+        shift, inner = (second[2], second[1]) if second[0] == "scaled" else (0, second)
+        if first[0] == "const" and inner[0] == "load":
+            return ("place", first[1], inner, shift)
+        self._serial += 1
+        return ("value", self._serial)
+
+    def _branch(self, word: int, following: int) -> None:
+        """`bgt` or `bge` to the default case leaves the index below a limit, and so does `ble`
+        over a jump to a default case that is too far away for `bgt`."""
+        if word >> 26 == 19:
+            if word >> 1 & 0x3FF not in (16, 528):
+                return
+            if word >> 21 & 0x14 == 0x14 and not word & 1:
+                self.gpr.clear()
+                return
+        options, field, bit = word >> 21 & 31, word >> 18 & 7, word >> 16 & 3
+        if field not in self.limits:
+            return
+        value, limit = self.limits[field]
+        if options & 0x1C == 0x0C and bit == 1:  # taken if greater
+            self.bounds[value] = limit + 1
+        elif options & 0x1C == 0x04 and bit == 0:  # taken if not less
+            self.bounds[value] = limit
+        elif word & 0xFFFC == 8 and following >> 26 == 18 and not following & 1:
+            if options & 0x1C == 0x04 and bit == 1:  # taken if not greater
+                self.bounds[value] = limit + 1
+
+
+def _entries(read: Reader, va: int, size: int, count: int) -> tuple[int, ...]:
+    return struct.unpack(f">{count}{ {4: 'I', 2: 'H', 1: 'B'}[size]}", read(va, size * count))
+
+
+def _limit(state: _Registers, index: _Value) -> int | None:
+    while index[0] != "const":
+        if index in state.bounds:
+            return state.bounds[index]
+        if index[0] != "masked":
+            return None
+        if index[2] >= 20:  # an index of so few bits is its own limit
+            return min(state.bounds.get(index[1], 1 << 32 - index[2]), 1 << 32 - index[2])
+        index = index[1]
+    return None
+
+
+def _table(
+    read: Reader, start: int, words: tuple[int, ...], at: int, seen: bytearray
+) -> JumpTable | bool:
+    """The table behind the jump at word `at`; False for a jump through a plain pointer, True for
+    one that does load from a table but whose table is not understood."""
+    state = _Registers()
+    for index in range(max(0, at - _WINDOW), at):
+        if seen[index] != TABLE:
+            state.step(words[index], words[index + 1])
+    value, jump, end = state.ctr, start + 4 * at, start + 4 * len(words)
+    if value is None or value[0] not in ("load", "place"):
+        return False
+    base, load, shift = value[1:] if value[0] == "place" else (0, value, 0)
+    _, size, table, index = load
+    if (size == 4) != (value[0] == "load"):
+        return True
+    count = _limit(state, index)
+    is_bounded = count is not None and count <= _MAX_CASES
+    if not is_bounded:
+        if size != 4 or not start <= table < end:
+            return True
+        count, inside = 0, (table - start) // 4
+        while inside + count < len(words) and start <= words[inside + count] < end:
+            if seen[inside + count] == CODE:
+                break
+            count += 1
+    try:
+        entries = _entries(read, table, size, count)
+    except ValueError:
+        return True
+    targets = entries if size == 4 else tuple(base + (entry << shift) for entry in entries)
+    if not targets or any(not start <= target < end or target & 3 for target in targets):
+        return True
+    return JumpTable(jump, table, size, targets, base, shift, is_bounded)
+
+
+def map_code(read: Reader, start: int, size: int) -> CodeMap:
+    """Follow the code of the function at `start`. `read` is asked for it and for its tables."""
+    if start & 3 or size & 3 or size <= 0:
+        raise ValueError(f"{start:#x}+{size:#x} is not whole instructions")
+    words = struct.unpack(f">{size // 4}I", read(start, size))
+    found = CodeMap(start, words, bytearray(len(words)))
+    marks, work, jumps = found.marks, [0], []
+    while work or jumps:
+        if not work:
+            # Tables last: by now everything reached without them is known to be code.
+            work += _follow_jump(found, read, jumps.pop())
+            continue
+        index = work.pop()
+        while 0 <= index < len(words) and marks[index] == UNREACHED:
+            word = words[index]
+            marks[index] = CODE
+            opcode, always = word >> 26, word >> 21 & 0x14 == 0x14
+            if opcode == 18 and not word & 3:
+                index += signed(word & 0x03FFFFFC, 26) // 4
+                continue
+            if opcode == 16 and not word & 3:
+                work.append(index + signed(word & 0xFFFC, 16) // 4)
+            elif opcode == 19 and always and not word & 1:
+                if word >> 1 & 0x3FF == 528:
+                    jumps.append(index)
+                if word >> 1 & 0x3FF in (16, 528):
+                    break
+            index += 1
+    _mark_padding(found)
+    return found
+
+
+def _follow_jump(found: CodeMap, read: Reader, index: int) -> list[int]:
+    table = _table(read, found.start, found.words, index, found.marks)
+    if not isinstance(table, JumpTable):
+        (found.unresolved if table else found.tail_jumps).append(found.start + 4 * index)
+        return []
+    found.tables.append(table)
+    first = table.table_va - found.start
+    if 0 <= first < 4 * len(found.words):
+        for at in range(first // 4, min((first + table.size + 3) // 4, len(found.words))):
+            found.marks[at] = TABLE
+    return [(target - found.start) // 4 for target in dict.fromkeys(table.targets)]
+
+
+def _mark_padding(found: CodeMap) -> None:
+    for index, word in enumerate(found.words):
+        if found.marks[index] == UNREACHED and word in (0, _NOP):
+            found.marks[index] = PADDING
