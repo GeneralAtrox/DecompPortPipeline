@@ -20,9 +20,11 @@ from matching.m68k_spec import parse_spec
 from matching.m68k_vectors import start_of, synthesize_m68k_vectors
 from matching.m68k_verify import judge_compiled, spec_problems, verify_m68k_routine
 from matching.multi_ver import CompilerUnavailable
+from modes.lint_text import words_of
 from projects.m68k_lint import lint_m68k_source
 from projects.m68k_manifest import check_manifest
 from projects.m68k_tables import lists
+from projects.m68k_words import types_of
 
 
 @pytest.fixture(scope="module")
@@ -67,9 +69,9 @@ def test_the_other_routines_of_the_faults_are_right_as_they_are(compiler, routin
 
 
 @pytest.mark.plant
-def test_the_plants_are_twenty_six_and_eleven(planted):
+def test_the_plants_are_twenty_nine_and_fourteen(planted):
     report = planted.report
-    assert (report.planted, report.rejected, report.controls) == (26, 26, 11)
+    assert (report.planted, report.rejected, report.controls) == (29, 29, 14)
     assert report.refused_controls == () and planted.as_json()["passed"] is True
 
 
@@ -222,10 +224,25 @@ def test_the_lint_bans(old, new, text):
         ("u8 a = x ? 1 : 2, b[2] = {1, 2};", 2), ("unsigned long long a[1] = {1};", 8), ("enum { A } a[2] = {A, A};", 8),
         ("M68k s = {{1, 2}, {3}, 4, 5, 6, 7, 8};", 27), ("Other s = {1};", 8), ("struct { u32 a : 3, b : 9; } s = {1, 2};", 3),
         ("u8 f(void) { if (x) { g(); } u8 t[3] = {1, 2, 3}; }", 3), ("x = ((const u16 *[2]){0, 0})[1];", 16),
+        ("x = ((struct { u8 a; struct { u64 b, c; } d; }){ 1u, .d = {2u, 3u} }).a;", 17), ("u64 typedef W; W a[2] = {1, 2};", 16),
+        ("void f(void) { typedef u8 W; } void g(void) { u64 typedef W; W a[2] = {1, 2}; }", 16),
+        ("void f(void) { typedef u8 W; } void g(void) { struct { u64 b[2]; } typedef W; W a = {{1, 2}}; }", 16),
+        ("const u32 *t[1] = {(const u32[]){1, 2, 3}};", 20), ("typedef u8 W; struct S { W a[9]; } s = {{1, 2, 3}};", 3),
     ],
 )  # fmt: skip
 def test_a_value_counts_as_wide_as_where_it_goes(code, size):
     assert sum(found for _, found in lists(code)) == size
+
+
+@pytest.mark.parametrize(
+    ("code", "names"),
+    [
+        ("typedef struct Tag { u32 a; } Alias;", {"Alias"}), ("u64 typedef Wide, Row[1 ? 2 : 3];", {"Wide", "Row"}),
+        ("void f(void) { } struct Tag { u8 a; } typedef Alias;", {"Alias"}), ("typedef enum E { ONE, TWO } const Kind;", {"Kind"}),
+    ],
+)  # fmt: skip
+def test_only_the_names_of_types_are_types(code, names):
+    assert types_of(words_of(code)) - types_of([]) == names
 
 
 def test_the_lint_lets_correct_routines_through():

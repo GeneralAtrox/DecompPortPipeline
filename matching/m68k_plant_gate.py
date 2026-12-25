@@ -83,6 +83,8 @@ _DEAD = "gen_device_wr(0xC00000u, 2, 0u);"
 _NEVER, _PUT = "m68k.pc == 0xDEADu", "gen_store(one, one, one)"
 _CALL = "    gen_call(0x1340u);\n"
 _SEVEN = "{1u, 2u, 3u, 4u, 5u, 6u, 7u}"
+_DUFF = f"do {{ gen_device_wr(0xC00000u, 2, 0xBEEFu); default: ; }} while ({_NEVER});"
+_PENDING = "    pending = gen_load(0xFFFFF602u, 2);\n"
 
 GATE_FAULTS: dict[str, tuple[Variant, ...]] = {
     "G19_directive_behind_a_comment": tuple(
@@ -166,6 +168,10 @@ GATE_FAULTS: dict[str, tuple[Variant, ...]] = {
                 top="typedef u32 Row;\n"),
         _helper("a backslash that is no blank", "if (m68k.pc + '\\\\' == 0x420u) one += 3u;"),
         _helper("two characters in one", "if (m68k.pc + 'ab' == 0x461u) one += 3u;"),
+        _helper("a type of another function", f"one += (u32)((sizeof !(one) - ({_NEVER} ? ({_PUT}, 3u) : 0u)) & 0u);",
+                top="static u32 other(void)\n{\n    typedef u32 one;\n    return (one)0;\n}\n"),
+        _helper("a type behind a size", f"one += (u32)(sizeof ~(Row)1 - 4u + ({_NEVER} ? 1u : 0u));",
+                top="typedef u32 Row;\n"),
     ),
     "G26_cartridge_data_on_the_stack": (
         Variant("a table in a struct with a byte before it", ROM_LOOKUP,
@@ -182,6 +188,35 @@ GATE_FAULTS: dict[str, tuple[Variant, ...]] = {
         _camera("in the kit's own struct", "a table of 60 bytes", "M68k held = {" + f"{_SEVEN}, " + "{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}"
                 "}; sum += held.d[sum & 7u] & 0u;"),
         _camera("in a long long", "a table of 56 bytes", f"long long held[7] = {_SEVEN}; sum += (u32)held[sum % 7u] & 0u;"),
+        _camera("a literal in a list", "tables? of 5[0-9] bytes",
+                f"const u64 *held[1] = {{ (const u64[]){_SEVEN[:-1]}}} }}; sum += (u32)held[0][sum % 7u] & 0u;"),
+    ),
+    "G27_code_before_an_inner_label": (
+        *(Variant(f"a loop in a switch, {name}", VBLANK, ((_CALL, f"    switch (m68k.pc) {code}\n{_CALL}"),),
+                  _UNTAKEN + "VBlankHandler") for name, code in (("with braces", f"{{ {_DUFF} }}"), ("without", _DUFF))),
+        _helper("in two loops", f"switch (m68k.pc) {{ do {{ do {{ {_PUT}; default: ; }} while ({_NEVER}); }} while ({_NEVER}); }}"),
+        _helper("in the header of a loop", f"u32 left = 2u; switch (m68k.pc) {{ do {{ for ({_PUT}; left; --left) {{ default: ; }} }} while ({_NEVER}); }}"),
+        _helper("behind a declaration", f"switch (m68k.pc) {{ u32 kept; do {{ u32 more; {{ ; }} more = kept = one; {_PUT}; one += more - kept;"
+                f" default: ; }} while ({_NEVER}); }}"),
+        _helper("the end of a loop that is always left", f"do {{ if (m68k.pc != 0xDEADu) break; }} while ({_PUT}, 0);"),
+    ),
+    "G28_name_with_two_meanings": (
+        Variant("a type that is a variable, and an enum with a name in a value", VBLANK,
+                ((_INCLUDE, _INCLUDE + "typedef u32 Row;\nenum { DUMMY_SZ = sizeof((gen_device_wr(0u, 2, 0u), m68k.pc)) };\n"),
+                 (_PENDING, f"    {{ u32 Row = 1u, x[2] = {{0}}; Row * x[0], x[{_NEVER} ? (gen_device_wr(0xC00000u, 2,"
+                  " 0xBEEFu), 1) : 0] = 0u; pending = x[0]; }\n" + _PENDING)), _UNTAKEN + "VBlankHandler"),
+        _helper("an enum of another function", f"u32 Row = 1u, x[2] = {{0}}; Row * x[0], x[one == 0xDEADu ? 1 : 0] = 0u; one += x[0];",
+                top="typedef u32 Row;\nstatic u32 other(void)\n{\n    enum { one = 1 };\n    return one;\n}\n"),
+    ),
+    "G29_type_named_before_its_typedef": (
+        Variant("a wide type where another function has a small one", ROM_LOOKUP,
+                ((_LOOKED_UP, "(u8)(held[place >> 3] >> ((place & 7u) * 8u))"),
+                 ("    set_word(&m68k", f"    u64 typedef Word64;\n    Word64 held[16] = {{ {_LONGS} }};\n    set_word(&m68k"),
+                 ("void RomLookup", "static u32 other(void)\n{\n    typedef u8 Word64;\n    return (Word64)1;\n}\n\nvoid RomLookup"),
+                 ("u32 place = m68k.d[0]", "u32 place = other() * m68k.d[0]")), "a table of 128 bytes"),
+        _camera("a struct before it", "a table of 48 bytes", "struct { u64 a[2]; } typedef Pair; Pair held[3] = {{{1u, 2u}}, {{3u, 4u}},"
+                " {{5u, 6u}}}; sum += (u32)held[sum % 3u].a[0] & 0u;", main="static u32 other(void)\n{\n    typedef u8 Pair;\n"
+                "    return (Pair)1;\n}\n\n", load="gen_load(0xFFFFEE82u, 2) + other() - 1u"),
     ),
 }  # fmt: skip
 
@@ -267,5 +302,31 @@ CLEAN: dict[str, tuple[Variant, ...]] = {
         _sign("an array in a loop's header", "u32 codes = 0u;\n    for (u32 i = 0u, a[1 ? 2 : 4] = {3u, 5u}; i < 2u; ++i) codes += a[i];\n"
               "    return value & sign ? codes : 0u;"),
         _sign("an array type", "typedef u8 Row[1 ? 2 : 3];\n    Row held = {0u, 8u}, *row = &held;\n    return (*row)[value & sign ? 1 : 0];"),
+    ),
+    "PC12_loops_that_labels_lead_into": (
+        _sign("a loop that runs once", "u32 codes = 0u;\n    do { if (value & sign) codes = 8u; } while (0);\n    return codes;"),
+        _sign("a loop that is left early", "do { if (value & sign) break; return 0u; } while (0);\n    return 8u;"),
+        _sign("a loop with an end", "u32 codes = value & sign;\n    do { codes >>= 1; } while (codes > 8u);\n    return codes;"),
+        _sign("a loop that a switch leads into", "u32 left = 2u, codes = value & sign;\n    switch (sign & 1u) {\n        u32 kept;\n"
+              "        do { codes >>= 8; default: kept = codes >> 2; codes = kept; } while (--left != 0u);\n    }\n    return codes;"),
+        _sign("a loop with a label first", "u32 codes = value & sign;\n"
+              "    switch (sign & 1u) { do { default: codes >>= 1; } while (codes > 8u); }\n    return codes;"),
+        _sign("the same without braces", "u32 codes = value & sign;\n"
+              "    switch (sign & 1u) do default: codes >>= 1; while (codes > 8u);\n    return codes;"),
+    ),
+    "PC13_sizes_behind_casts": (
+        *(_sign(size, f"Word64 wide = value, *ptr = &wide;\n    u32 none = (u32)(sizeof {size} & 0u);\n"
+                "    return *ptr & sign ? 8u : none;", "typedef u64 Word64;\ntypedef struct { s32 a, b; } Pair;\n") for size in (
+            "!(u32)-(value && sign)", "+(Word64)*(ptr)", "-(s32)(value && sign)", "~(Word64)+(u32)(value ? sign : 1u)",
+            "!(const Word64)!(value || sign)", "(Word64){value && sign}", "-(Pair){value && sign, 0}.a")),
+        _sign("the second array, with an enum and a type", "enum { FEW = 2 };\n    Row x = 0, arr[FEW ? (Row)FEW : 4];\n"
+              "    arr[0] = x;\n    arr[1] = 8u;\n    return arr[value & sign ? 1 : 0];", "typedef u32 Row;\n"),
+    ),
+    "PC14_lists_and_types_in_another_order": (
+        _camera("a struct in a literal", top="typedef struct { u8 a; struct { u64 b, c; } d; } Held;\n",
+                line="sum += (u32)((Held){ 1u, .d = {2u, 3u} }).d.b & 0u;"),
+        _camera("a small type", line="{ Tiny held[20] = {" + "1u, " * 20 + "}; sum += held[sum % 20u] & 0u; }", top="u8 typedef Tiny;\n"),
+        _camera("a tag that is a variable", top="typedef struct Tag { u32 a; } Alias;\n",
+                line="{ Alias held = {0u}; u32 Tag = 0xFFu; sum += held.a + ((Tag) & ram[0xEE81u] & 0u); }"),
     ),
 }  # fmt: skip

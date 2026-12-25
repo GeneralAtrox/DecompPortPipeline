@@ -8,7 +8,7 @@ names its function.
 from __future__ import annotations
 
 import re
-from typing import Iterator
+from typing import Iterator, Mapping
 
 from modes.lint_text import CONTROL, Word, closing, words_of
 
@@ -18,6 +18,10 @@ _BARE = frozenset(  # `size_t` is known to Visual C++ without a header
     "void char short int long signed unsigned float double size_t u8 s8 u16 s16 u32 s32 u64 s64 M68k".split()
 )
 _TAGS = frozenset({"struct", "enum", "union"})
+AGGREGATES = ("struct", "union")
+WORDS = frozenset("char short int long signed unsigned size_t void float double".split())  # of types
+BESIDE = frozenset("static const volatile register extern auto inline restrict typedef".split())
+_LITERAL_BEHIND = ("return", "sizeof", "else", "do")
 _ASSIGNS = frozenset("= += -= *= /= %= &= |= ^= <<= >>= ++ --".split())
 _VALUE = re.compile(r"[\w$.'\"]+")
 _NO_VALUE = CONTROL | {"case", "goto"}
@@ -49,11 +53,10 @@ def openers_of(words: list[Word]) -> dict[int, int]:
 
 def types_of(words: list[Word]) -> frozenset[str]:
     """The names of types, also those that the text defines."""
-    own = set()
-    for at, word in enumerate(words):
-        if word.text == "typedef":
-            own |= set(filter(_NAME.fullmatch, _bare([one.text for one in words[at + 1 : end_of_declaration(words, at)]])))
-    return _BARE | own - _QUALIFIERS - _TAGS
+    texts, openers = [word.text for word in words], openers_of(words)
+    typedefs = [at for at, text in enumerate(texts) if text == "typedef"]  # which may stand behind the type
+    whole = (texts[start_of_declaration(texts, openers, at) : end_of_declaration(words, at)] for at in typedefs)
+    return _BARE.union(*map(names_declared, whole))
 
 
 def end_of_declaration(words: list[Word], at: int) -> int:
@@ -62,6 +65,91 @@ def end_of_declaration(words: list[Word], at: int) -> int:
         at = closing(words, at) if words[at].text in ("(", "[", "{") else at
         at += 1
     return min(at, len(words))
+
+
+def parts_of(texts: list[str], separator: str = ",") -> list[list[str]]:
+    """The words between separators that stand in no bracket."""
+    found, depth = [[]], 0
+    for text in texts:
+        depth += (text in ("(", "[", "{")) - (text in (")", "]", "}"))
+        if text == separator and not depth:
+            found.append([])
+        else:
+            found[-1].append(text)
+    return found
+
+
+def end_of(texts: list[str], at: int) -> int:
+    """Where the bracket at `at` closes."""
+    return closing([Word(text, 0) for text in texts], at)
+
+
+def end_of_type(texts: list[str]) -> int:
+    """Where the type of a declaration ends and its first name or `*` starts."""
+    at, has_type = 0, False
+    while at < len(texts):
+        text = texts[at]
+        if text in _TAGS:
+            at += 1 + (at + 1 < len(texts) and texts[at + 1] != "{")
+            at = end_of(texts, at) if texts[at : at + 1] == ["{"] else at - 1
+            has_type = True
+        elif text not in BESIDE and text not in WORDS:
+            if has_type or not _NAME.fullmatch(text):
+                break
+            has_type = True
+        has_type |= text in WORDS
+        at += 1
+    return at
+
+
+def names_declared(texts: list[str]) -> set[str]:
+    """The names that a declaration gives to variables, functions or types. A tag is none of them."""
+    at, found = end_of_type(texts), set()
+    for part in parts_of(texts[at:]) if at else ():
+        while part and (part[0] in ("*", "(") or part[0] in BESIDE):
+            part = part[1:]
+        if part and _NAME.fullmatch(part[0]):
+            found.add(part[0])
+    return found
+
+
+def constants_of(texts: list[str]) -> set[str]:
+    """The names that each `enum { ... }` in a text defines, and nothing of the values it gives them."""
+    found = set()
+    for at, text in enumerate(texts):
+        opener = at + 1 + (texts[at + 1 : at + 2] != ["{"])
+        if text == "enum" and texts[opener : opener + 1] == ["{"]:
+            found |= {part[0] for part in parts_of(texts[opener + 1 : end_of(texts, opener)]) if part}
+    return found
+
+
+def start_of_declaration(texts: list[str], openers: Mapping[int, int], at: int) -> int:
+    """Where the declaration starts that `at` is a part of: its `=`, say, or its `typedef`."""
+    colons: list[int] = []  # of labels, unless a `?` comes before them
+    while at > 0 and texts[at - 1] not in (";", "{", "("):
+        at -= 1
+        if texts[at] == ":":
+            colons.append(at)
+        elif texts[at] == "?" and colons:
+            colons.pop()
+        elif texts[at] in (")", "]"):
+            at = openers.get(at, 0)
+        elif texts[at] == "}":
+            first = openers.get(at, 0)
+            before = texts[max(first - 2, 0) : first]
+            is_type = any(one in _TAGS for one in before)
+            if not is_type and before[-1:] != ["="] and not (
+                before[-1:] == [")"] and is_literal(texts, openers.get(first - 1, 0))
+            ):
+                at += 1  # the end of a block or of a function
+                break
+            at = first
+    return colons[0] + 1 if colons else at
+
+
+def is_literal(texts: list[str], first: int) -> bool:
+    """Whether the parenthesis at `first`, with a brace behind it, is no function's and no condition's."""
+    return first > 0 and (texts[first - 1] in _LITERAL_BEHIND or not _NAME.fullmatch(texts[first - 1]))
 
 
 def memory_faults(code: str) -> Found:
@@ -179,7 +267,7 @@ def _bare(texts: list[str]) -> list[str]:
     return kept
 
 
-def _declared(words: list[Word]) -> Iterator[tuple[int, list[str], bool]]:
+def declarations_of(words: list[Word]) -> Iterator[tuple[int, list[str], bool]]:
     """(offset, words, is a function's body) of all that stands outside of functions."""
     at = 0
     while at < len(words):
@@ -206,11 +294,11 @@ def _is_constant(texts: list[str]) -> bool:
 def state_faults(code: str, own: set[str]) -> Found:
     """All state is the console's, or a loaded one would not bring it back."""
     words = words_of(code)
-    for start, texts, is_body in _declared(words):
+    for start, texts, is_body in declarations_of(words):
         bare = _bare(texts)
         head = bare[: bare.index("=")] if "=" in bare else bare
         shown = " ".join(head)[:80]
-        if texts[0] == "typedef" or not is_body and _is_only_a_type(bare):
+        if "typedef" in bare or not is_body and _is_only_a_type(bare):
             continue
         if "(" in head:
             name = head[head.index("(") - 1] if head.index("(") else "("

@@ -320,10 +320,10 @@ D:\DecompilePipeline\
 │   ├── m68k_reach.py            # Probes: which branches of a candidate no vector comes to; mutants of the routine and its helpers
 │   ├── m68k_harness.py          # One compiler, one linker and one program for a candidate and its mutants, and all vectors run in it
 │   ├── m68k_verify.py           # `verify_m68k_routine`: lint, spec, and Mode C for every entry of a routine
-│   ├── m68k_plants.py           # 26 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
+│   ├── m68k_plants.py           # 29 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
 │   ├── m68k_plant_controls.py   # The four routines that it must accept: machine code, spec and C
 │   ├── m68k_plant_escapes.py    # Four of the fault classes: C that hides from the lint what it does, and longs across a boundary
-│   ├── m68k_plant_gate.py       # Eight more, each with right C that is close to it and must be accepted
+│   ├── m68k_plant_gate.py       # Eleven more, and right C that is close to them and must be accepted
 │   ├── m68k_plant_code.py       # Small routines for the other faults, and how a cartridge is made of them
 │   ├── sh_plants.py             # 48 faults that `dp.py sh2-verify --plant` must refuse, and the 21 files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data
@@ -487,7 +487,7 @@ D:\DecompilePipeline\
 │   ├── m68k_lint.py            # What the C of a Mega Drive routine must not hold: host pointers, ROM dumps, foreign calls, missing observers
 │   ├── m68k_macros.py          # That C with every macro replaced by what it stands for, and macros that may not be
 │   ├── m68k_tables.py          # How many bytes of data its lists of values hold
-│   ├── m68k_words.py           # Its rules on single words: pointers into host memory, variables that outlive a call
+│   ├── m68k_words.py           # How its declarations are read, and the rules on single words: pointers into host memory, variables that outlive a call
 │   ├── m68k_manifest.py        # The kit's manifest against a routine's spec: lengths, budgets, overlaps
 │   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
 │   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)

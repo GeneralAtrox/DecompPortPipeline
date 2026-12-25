@@ -14,11 +14,12 @@ from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Iterable, Iterator
 
-from matching.cxx_source import BUILTIN, Edit, FunctionSource, Range, SourceError, Stmt
+from matching.cxx_source import ASSIGNMENTS, BUILTIN, Edit, FunctionSource, Range, SourceError, Stmt
+from matching.m68k_header import HEADER
 from modes.lint_text import blanked, functions, joined, line_of, words_of
 from modes.mode_c_mutants import Mutant, c_mutants, numbered
 from projects.m68k_macros import expanded, uncommented
-from projects.m68k_words import types_of
+from projects.m68k_words import constants_of, declarations_of, names_declared, parts_of, types_of
 
 REACH = "dp_reach"  # of the harness. No candidate can name it
 MOST_PLACES = 256  # in one probe
@@ -27,7 +28,9 @@ _ONE_CHARACTER = re.compile(r"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3})|(.))|(.)")
 _ESCAPED = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11}
 _TAGS = frozenset({"enum", "struct", "union"})
 _SIZES = frozenset({"sizeof", "_Alignof"})
-_PREFIXES = frozenset("! ~ - + * & ++ --".split())
+_BEFORE_CASTS = frozenset("! ~ - + * &".split())  # behind these a cast may stand, unlike behind ++, -- and sizeof
+_CHANGES = ASSIGNMENTS | {"++", "--"}
+_KIT = "\n".join(line for line in HEADER.splitlines() if not line.startswith("#"))
 _CONDITIONS = frozenset({"if", "for", "while", "switch"})
 _HOLDERS = _CONDITIONS | {"do"}
 _DECLARE = BUILTIN | {"static", "typedef", "register", "auto"}
@@ -96,10 +99,22 @@ class _Branches(FunctionSource):
         for lo, hi in self._fixed():
             found |= set(range(lo, hi))
         for lo, hi in self._bounds():  # what looks like one may be the index of a product, as in `a * b[c]`
-            names = {self.word(at) for at in range(lo, hi) if self.toks[at].kind == "name" and at not in found}
-            if names <= self.constants:
+            if self._is_constant(lo + 1, hi, found):
                 found |= set(range(lo, hi))
         return found
+
+    def _is_constant(self, lo: int, hi: int, unread: set[int]) -> bool:
+        """Whether a compiler can work a value out, which then calls, reads and changes nothing."""
+        known = self.types | self.constants
+        for at in set(range(lo, hi)) - unread:
+            word = self.word(at)
+            if word in _CHANGES or word == ",":
+                return False
+            if self.toks[at].kind == "name" and (
+                word not in known or self.word(at + 1) in ("(", "[", ".", "->")
+            ):
+                return False
+        return True
 
     def _fixed(self) -> Iterator[Range]:
         """What a word or a bracket tells to be none, wherever it stands."""
@@ -128,14 +143,8 @@ class _Branches(FunctionSource):
 
     def _bounds(self) -> Iterator[Range]:
         """The sizes of arrays, in each part of a declaration."""
-        for stmt in self.statements():
-            if stmt.kind in ("decl", "expr"):
-                lo, hi = stmt.lo, stmt.hi - 1
-            elif stmt.kind == "for":
-                lo, hi = self.split(*stmt.cond, ";")[0]
-            else:
-                continue
-            if lo >= hi or not self._declares(lo):
+        for lo, hi in self._heads():
+            if not self._declares(lo):
                 continue
             is_value = False
             while lo < hi:
@@ -145,34 +154,79 @@ class _Branches(FunctionSource):
                     yield lo, self.close[lo]
                 lo = lo + 1 if word == "(" and not is_value else self.step(lo)
 
+    def _heads(self) -> Iterator[Range]:
+        """The statements that may declare something, and the first part of a loop's header."""
+        for stmt in self.statements():
+            if stmt.kind in ("decl", "expr"):
+                lo, hi = stmt.lo, stmt.hi - 1
+            elif stmt.kind == "for":
+                lo, hi = self.split(*stmt.cond, ";")[0]
+            else:
+                continue
+            if lo < hi:
+                yield lo, hi
+
     def _declares(self, at: int) -> bool:
+        return self.word(at) not in self._values and self._may_declare(at)
+
+    def _may_declare(self, at: int) -> bool:
+        """The same, where it is not yet known which names stand for a value."""
         first, after = self.toks[at], self.toks[at + 1]
         if first.kind != "name" or first.text in _NO_TYPES:
             return False
-        return first.text in _DECLARE or after.kind == "name" or first.text in self.types and after.text in ("*", "(")
+        return first.text in _DECLARE or after.kind == "name" or first.text in self._written and after.text in ("*", "(")
+
+    def _texts(self, lo: int, hi: int) -> list[str]:
+        return [one.text for one in self.toks[lo:hi]]
 
     @cached_property
-    def types(self) -> frozenset[str]:
-        return types_of(words_of(self.text))
+    def _outside(self) -> list[list[str]]:
+        """What stands outside of functions, for all to see. What another function declares is no matter here."""
+        return [texts for _, texts, _ in declarations_of(words_of(f"{_KIT}\n{self.text}"))]
+
+    @cached_property
+    def _written(self) -> frozenset[str]:
+        """The names of types, in the function or outside. One may stand for a value as well."""
+        here = words_of(self.text, self.toks[self.name_at].start, self.toks[self.end_at - 1].end)
+        return types_of(here).union(*(names_declared(one) for one in self._outside if "typedef" in one))
+
+    @cached_property
+    def _values(self) -> set[str]:
+        """The names of variables, of parameters and of functions."""
+        found = [one for one in self._outside if "typedef" not in one]
+        found += parts_of(self._texts(self.params_at + 1, self.close[self.params_at]))
+        heads = [self._texts(*one) for one in self._heads() if self._may_declare(one[0])]
+        return set().union(*map(names_declared, found + [one for one in heads if "typedef" not in one]))
 
     @cached_property
     def constants(self) -> frozenset[str]:
-        """The names that an array's size may have in it."""
-        enums = [at + 1 + (self.word(at + 1) != "{") for at, one in enumerate(self.toks) if one.text == "enum"]
-        held = [self.toks[at : self.close[at]] for at in enums if self.word(at) == "{"]
-        return self.types | BUILTIN | {one.text for part in held for one in part if one.kind == "name"}
+        """The names from an `enum`. As with a type, one that means a value too, wherever that is, is none."""
+        here = self._texts(self.params_at, self.end_at)
+        return frozenset(set().union(*map(constants_of, [*self._outside, here])) - self._values)
+
+    @cached_property
+    def types(self) -> frozenset[str]:
+        return (self._written | BUILTIN) - self._values - self.constants
+
+    def _is_type(self, at: int) -> bool:
+        """Whether the parenthesis at `at` holds a type. A value cannot start with the name of one."""
+        return self.word(at) == "(" and self.word(at + 1) in self.types | _TAGS
 
     def _operand_of_size(self, at: int) -> int:
         """Where the operand of the `sizeof` at `at` ends. It may be a type or a value, and need no parentheses."""
-        is_cast = True
-        while is_cast:
-            while self.word(at) in _PREFIXES or self.word(at) in _SIZES:
+        may_cast = False
+        while True:
+            word = self.word(at)
+            if word in _BEFORE_CASTS or word in ("++", "--") or word in _SIZES:
+                may_cast = word in _BEFORE_CASTS
                 at += 1
-            first, at = at, self.step(at)
-            is_cast = self.word(first) == "(" and self.word(first - 1) not in _SIZES and (
-                self.is_cast(first) or self.word(at) in ("!", "~")
-            )
-        while (word := self.word(at)) in ("[", "(", "{", ".", "->", "++", "--"):
+            elif may_cast and self._is_type(at) and self.word(self.close[at] + 1) != "{":
+                at = self.step(at)
+            else:
+                break
+        is_size = self._is_type(at) and self.word(self.close[at] + 1) != "{"  # of a type, and so it ends here
+        at = self.step(at)
+        while not is_size and (word := self.word(at)) in ("[", "(", "{", ".", "->", "++", "--"):
             at = at + 2 if word in (".", "->") else self.step(at)
         return at
 
@@ -187,6 +241,11 @@ class _Branches(FunctionSource):
             yield from self._of_statement(kid)
         if stmt.kind == "block":
             yield from self._behind_jumps(stmt)
+        if stmt.kind == "switch" and self.word(stmt.kids[0].lo - 1) != ":":
+            yield from self._before_labels(stmt.kids[0])
+        if stmt.kind == "do" and not self._is_constant(*stmt.cond, self.unread):
+            if any(self.word(at) in _LEAVES for at in range(stmt.kids[0].lo, stmt.kids[0].hi)):
+                yield Place(*stmt.cond, "(", ")")
         for kid in stmt.kids if stmt.kind in _HOLDERS else ():
             # Into a `switch` only a label leads, and a `do` runs at least once where it is come to.
             if stmt.kind not in ("switch", "do") or self.word(kid.lo - 1) == ":":
@@ -199,6 +258,40 @@ class _Branches(FunctionSource):
             if hi > lo:
                 body = stmt.kids[0]
                 yield Place(lo, hi, "(", ")", behind=body.lo + (body.kind == "block"))
+
+    def _before_labels(self, stmt: Stmt, end: int = 0) -> Iterator[Place]:
+        """What of the body of a `switch` stands before the first label that leads into it, in a loop as
+        well. In a block it goes on to `end`. The rest of a `while` runs behind the label."""
+        if stmt.kind == "block":
+            for number, kid in enumerate(stmt.kids):
+                if kid.kind == "label":
+                    break
+                if not self._is_idle(kid):
+                    rest = (one.lo for one in stmt.kids[number:] if one.kind == "label")
+                    yield from self._before_labels(kid, next(rest, stmt.hi - 1))
+                    break
+        elif stmt.kind == "do" and self._is_led_into(stmt):
+            if self.word(stmt.kids[0].lo - 1) != ":":
+                yield from self._before_labels(stmt.kids[0])
+        elif stmt.kind == "while" and self._is_led_into(stmt):
+            return
+        elif stmt.kind == "for" and self._is_led_into(stmt) and self.word(stmt.cond[0]) == ";":
+            return
+        elif not self._is_idle(stmt):
+            yield Place(stmt.lo, end) if end else Place(stmt.lo, stmt.hi, "{", "}")
+
+    def _is_led_into(self, stmt: Stmt) -> bool:
+        """Whether there is a label somewhere inside of a statement."""
+        return any(one.kind == "label" or one is not stmt and self.word(one.lo - 1) == ":" for one in stmt.walk())
+
+    def _is_idle(self, stmt: Stmt) -> bool:
+        """Whether a statement does nothing in a run, such as a declaration without a value."""
+        if stmt.kind == "block":
+            return all(map(self._is_idle, stmt.kids))
+        words = {self.word(at) for at in range(stmt.lo, stmt.hi) if at not in self.unread}
+        if stmt.kind not in ("decl", "expr") or "=" in words:
+            return False
+        return self._declares(stmt.lo) or not words & (_CHANGES | {"("})
 
     def _behind_jumps(self, block: Stmt) -> Iterator[Place]:
         """In a block, what follows a label or a statement that may leave it."""
