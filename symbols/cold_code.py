@@ -7,6 +7,7 @@ from __future__ import annotations
 import bisect
 import re
 import struct
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property, lru_cache
 from typing import NamedTuple
@@ -26,7 +27,22 @@ REGISTERS |= {f"{name[1]}{half}": (name, 1) for name in _FULL[:4] for half in "l
 _TERM = re.compile(r"([+-]?)\s*([a-z]+|0x[0-9a-f]+|\d+)(?:\*(\d))?")
 _ENDS = frozenset({"ret", "retf", "jmp", "int3", "hlt", "ud2", "iretd"})
 _MAX_TABLE = 1024
+_WINDOW = 128  # bytes to decode at once: most of them are never reached from one branch
+_HANDLER = range(0x19930520, 0x19930530)  # what the tables of a C++ exception handler begin with
+_LONGEST = 15  # bytes of an x86 instruction
 _IMPORT_JUMP = b"\xff\x25"  # these stand one behind the other, without padding
+_STRINGS = frozenset({"movs", "stos", "scas", "cmps", "lods"})
+_PORTS = frozenset({"insb", "insw", "insd", "outsb", "outsw", "outsd"})  # these move `esi` or `edi` on as well
+_READ_ONLY = frozenset({"push", "cmp", "test", "bt", "call", "nop", "out"})
+_ONE_FACTOR = frozenset({"mul", "imul", "div", "idiv"})  # the other one, and the result, with one operand
+_BY_ITSELF = {  # registers that an instruction writes to without naming them
+    "cpuid": ("eax", "ebx", "ecx", "edx"), "rdtscp": ("eax", "ecx", "edx"), "cmpxchg": ("eax",),
+    "popal": tuple(name for name in _FULL if name != "esp"), "loop": ("ecx",), "loope": ("ecx",),
+    "loopne": ("ecx",), "leave": ("ebp",), "enter": ("ebp",), "cdq": ("edx",), "cwd": ("edx",),
+}  # fmt: skip
+_BY_ITSELF |= dict.fromkeys(("rdtsc", "rdpmc", "rdmsr", "xgetbv", "cmpxchg8b"), ("eax", "edx"))
+_BY_ITSELF |= dict.fromkeys(("cwde", "cbw", "lahf", "xlatb"), ("eax",))
+_BY_ITSELF["popaw"] = _BY_ITSELF["popal"]
 
 
 class Mem(NamedTuple):
@@ -53,12 +69,14 @@ class Block:
 
 @dataclass
 class ColdCode:
-    """One function. `tails` are the functions that it jumps to, `pops` what its `ret` takes."""
+    """One function. `tails` are the functions that it jumps to, `taken` the code whose address it has as a
+    constant, `pops` what its `ret` takes."""
 
     va: int
     end: int = 0
     blocks: dict[int, Block] = field(default_factory=dict)
     tails: tuple[int, ...] = ()
+    taken: tuple[int, ...] = ()
     pops: int | None = None
 
 
@@ -92,6 +110,32 @@ def parse_operands(text: str) -> tuple:
                 base = term
         found.append(Mem(size, base, index, scale, disp))
     return tuple(found)
+
+
+def is_string(insn: Insn) -> bool:
+    """`movsd`, `stosb` and the like, also with `rep`, that move `esi` and `edi` on."""
+    return insn.name != "movsx" and insn.name.split()[-1][:4] in _STRINGS
+
+
+def written_registers(insn: Insn) -> list[str]:
+    """The registers, by their whole names, that an instruction writes to, also if only to a part, or without
+    naming them. What a callee changes is not among them, nor how `push` and `pop` move `esp`."""
+    name, ops = insn.name, insn.ops
+    if is_string(insn) or name.split()[-1] in _PORTS:
+        found = [op.base for op in ops if isinstance(op, Mem)]
+        return found + ["eax"] * ("lods" in name) + ["ecx"] * (" " in name)
+    if name in _ONE_FACTOR and len(ops) == 1:
+        return ["eax", "edx"]
+    count = 0 if name in _READ_ONLY or name[0] == "j" else 2 if name in ("xchg", "xadd") else 1
+    named = [REGISTERS[op][0] for op in ops[:count] if isinstance(op, str) and op in REGISTERS]
+    return [*named, *_BY_ITSELF.get(name, ())]
+
+
+def _plain_name(name: str) -> str:
+    """Without a prefix that changes nothing of what an instruction does here: `lock xchg`, `repz ret`."""
+    last = name.split()[-1]
+    is_repeated = name[:3] == "rep" and (last[:4] in _STRINGS or last in _PORTS)
+    return name if is_repeated else last
 
 
 class ColdImage:
@@ -131,7 +175,35 @@ class ColdImage:
             if va in sure or va >= end:
                 found[va] = self._walk(va)
                 end = found[va].end
+        return dict(sorted(self._add_named(found).items()))
+
+    def _add_named(self, found: dict[int, ColdCode]) -> dict[int, ColdCode]:
+        """Functions that others only jump to, as `if (one) one->Run()` at the end does, or only have the
+        address of: `mov esi, offset f`. Without padding nothing else shows them. What lies in a function that
+        is known is a part of it, and so is what handles its exceptions."""
+        starts, work = sorted(found), [at for one in found.values() for at in one.taken]
+        work += [target for one in found.values() for target in one.tails]
+        while work:
+            va = work.pop()
+            at = bisect.bisect_right(starts, va)
+            if va in found or at and va < found[starts[at - 1]].end or not self.is_plausible(va):
+                continue
+            code = self._walk(va)
+            if self._is_handler(code):
+                continue
+            starts.insert(at, va)
+            bisect.insort(self._sure, va)
+            found[va] = code
+            work += (*code.taken, *code.tails)
         return found
+
+    def _is_handler(self, code: ColdCode) -> bool:
+        """`mov eax, offset tables; jmp __CxxFrameHandler`, that is on the stack while its function runs."""
+        return any(
+            insn.name == "mov" and insn.ops[0] == "eax" and isinstance(insn.ops[1], int)
+            and self.memory.number(insn.ops[1]) in _HANDLER
+            for block in code.blocks.values() for insn in block.insns
+        )
 
     @cached_property
     def functions(self) -> dict[int, ColdCode]:
@@ -147,11 +219,11 @@ class ColdImage:
             if 0 <= at < len(section.data):
                 if at == 0 or section.data[at : at + 2] == _IMPORT_JUMP:
                     return True
-                before = section.data[max(at - 5, 0) : at]
+                before = section.data[max(at - 6, 0) : at]
                 return section.data[at] not in (0xCC, 0x00) and (
                     before[-1] in (0x90, 0xCC, 0xC3)
                     or before[-3:-2] == b"\xc2" and before[-1] == 0
-                    or before[-5:-4] == b"\xe9"
+                    or before[-5:-4] == b"\xe9" or before[-6:-4] == _IMPORT_JUMP
                     or before[-2:-1] == b"\xeb"
                 )
         return False
@@ -176,26 +248,45 @@ class ColdImage:
             found.append(target)
         return found
 
+    def _decode(self, data: bytes, base: int, at: int, limit: int) -> Iterator[tuple]:
+        """Instructions from `at` on. Capstone decodes all that it is given before it returns the
+        first one, so it gets a window at a time, and what the window's end may cut is left to the
+        next one."""
+        while at < limit:
+            end = min(at + _WINDOW, limit)
+            whole = end if end == limit else end - _LONGEST
+            before = at
+            for found in self._decoder.disasm_lite(data[at - base : end - base], at):
+                if found[0] > whole:
+                    break
+                yield found
+                at = found[0] + found[1]
+            if at == before or at <= whole and at < limit:
+                return  # these bytes are no instruction
+
     def _walk(self, start: int) -> ColdCode:
         limit = self._limit(start)
         section = self.image.section_at(start)
         data, base = section.data, section.va
         seen: dict[int, Insn] = {}
-        leaders, tails, pops = {start}, {}, None
+        leaders, tails, taken, pops = {start}, {}, {}, None
         jumps: dict[int, list[int]] = {}  # the instruction, and where in the function it leads
         work = [start]
         while work:
-            at = work.pop()
+            at, last = work.pop(), None
             if at in seen or not start <= at < limit:
                 continue
-            for va, size, name, text in self._decoder.disasm_lite(
-                data[at - base : limit - base], at
-            ):
+            for va, size, name, text in self._decode(data, base, at, limit):
                 if va in seen:
                     leaders.add(va)
                     break
-                ops = parse_operands(text)
+                name, ops = _plain_name(name) if " " in name else name, parse_operands(text)
                 seen[va] = Insn(va, size, name, ops)
+                if name in ("mov", "push") and isinstance(ops[-1], int) and self.memory.is_code(ops[-1]):
+                    taken[ops[-1]] = None
+                elif name == "ret" and last and last[0] == "mov" and last[1][0] == "eax":
+                    taken.pop(last[1][1], None)  # where a function goes on behind its `catch`
+                last = name, ops
                 if name[0] == "j" or name.startswith("loop"):
                     targets = list(ops[:1]) if ops and isinstance(ops[0], int) else []
                     if ops and isinstance(ops[0], Mem) and ops[0].index and ops[0].scale == 4:
@@ -214,7 +305,7 @@ class ColdImage:
                     if name == "ret":
                         pops = max(pops or 0, ops[0] if ops else 0)
                     break
-        code = ColdCode(start, start, tails=tuple(tails), pops=pops)
+        code = ColdCode(start, start, tails=tuple(tails), taken=tuple(taken), pops=pops)
         self._split(code, seen, leaders, jumps)
         return code
 

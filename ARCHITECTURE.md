@@ -189,19 +189,48 @@ D:\DecompilePipeline\
 │   ├── library_probes.py         # How a library on another host is read: ssh (read-only script on stdin) or a mount
 │   ├── cross_game.py             # Laptop2 242-build library matcher (blind callee >=50 pairs, >=90%, MIN_OWN=50)
 │   ├── cold_types.py             # Classes of a stripped x86-32 program: vtables, inheritance, fields and sizes
+│   ├── cold_lineage.py           # Constructors, destructors and what they say of inheritance
 │   ├── cold_model.py             # What the cold synthesizer gives back, and a class while its evidence is gathered
-│   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks
+│   ├── cold_code.py              # x86-32 functions of a stripped program, decoded into basic blocks, and which registers an instruction writes to
 │   ├── cold_facts.py             # The facts gathered of one function, the values they are made of, and x87 code
 │   ├── cold_places.py            # What registers and stack slots hold, and what is read and written through them
+│   ├── cold_ways.py              # The ways from an instruction to the end of a function, and where the stack has to be there
+│   ├── cold_ahead.py             # What the rest of a function does with its stack: arguments, a local, or an object made in place
+│   ├── cold_stack.py             # Which pushed or stored dwords belong to which call, and which callees leave all of them
+│   ├── cold_guess.py             # What a callee that is not known takes off, from what is still there behind it
+│   ├── cold_calls.py             # What a call or a jump out of a function passes on, and what the function returns
 │   ├── cold_flow.py              # Follows `this`, arguments and results through one function
-│   ├── cold_floats.py            # Floats that code only ever moves as integers
+│   ├── cold_floats.py            # Floats that code only ever moves as integers, as most callers have it
 │   ├── cold_layout.py            # From the reads and writes of an object to its fields
 │   ├── cold_sigs.py              # Calling conventions, argument bytes and results of functions without names
+│   ├── cold_held.py              # What `ecx` has at a call where it was not written for that call alone, and which functions that makes methods
+│   ├── cold_receivers.py         # How virtual functions get their object, as the places that call them show
 │   ├── cold_thunks.py            # Takes out the jump table of an incremental link
 │   ├── cold_emit.py              # Recovered classes as a C++ header that MSVC 6 compiles to the same layout, with checks
 │   ├── cold_truth.py             # What a program's own PDB says, as the held-out truth
 │   ├── cold_eval.py              # Scores `cold_types` against it (`python -m symbols.cold_eval game.exe game.pdb`)
 │   ├── cold_fixtures.py          # Two small programs with known classes, with and without RTTI, for the plants
+│   ├── cold_shapes.py            # Two more programs: a debug build with a jump table and COM, and an optimised one
+│   ├── cold_inline_shapes.py     # Two more: inlined constructors, shared stack clean-ups, and a class with two vtables
+│   ├── cold_shape_plants.py      # Wrong answers for real games that must not come back, asked of these programs
+│   ├── cold_call_shapes.py       # Six more: object in `ecx` or on the stack, shared clean-ups, nested calls, bases in a line and side by side
+│   ├── cold_call_plants.py       # Wrong answers that only calls can correct, asked of these programs
+│   ├── cold_slot_shapes.py       # Three more: arguments stored with `fstp`, copied or made in place, in new room or in what an earlier call left
+│   ├── cold_slot_plants.py       # Wrong answers about such arguments, asked of these programs
+│   ├── cold_object_shapes.py     # Two more: objects that constructors make, or callees return, where they are passed, in new room or over earlier arguments
+│   ├── cold_object_plants.py     # Wrong answers about such objects, asked of these programs
+│   ├── cold_entry_shapes.py      # Two more: `push ecx` as room for a local or an object, callees behind a pointer inside arguments, and a lone COM method
+│   ├── cold_entry_plants.py      # Wrong answers about these, asked of these programs
+│   ├── cold_local_shapes.py      # Two more: inner calls cleaned up before the outer one, locals filled on some ways only, `ecx` with an object by chance, and a COM method that calls another
+│   ├── cold_local_plants.py      # Wrong answers about these, asked of these programs
+│   ├── cold_branch_shapes.py     # One more: what a branch hides from a look ahead, pointers compared in `ecx`, and lone methods that a factory's result or a local shows
+│   ├── cold_branch_plants.py     # Wrong answers about these, asked of this program
+│   ├── cold_check_shapes.py      # One more: objects checked for NULL before a call, several callees in one block that are not known, and lone methods
+│   ├── cold_check_plants.py      # Wrong answers about these, asked of this program
+│   ├── cold_batch_shapes.py      # One more: objects compared with another one behind the check for NULL, pointers in a register, and one clean-up behind several calls
+│   ├── cold_batch_plants.py      # Wrong answers about these, asked of this program
+│   ├── cold_reuse_shapes.py      # One more: a register that has an import first and another callee later, by a load, a copy, `xchg`, `xadd`, `cpuid`, or in part; functions whose address code takes
+│   ├── cold_reuse_plants.py      # Wrong answers about these, asked of this program
 │   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
 │
 ├── matching/

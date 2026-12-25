@@ -29,12 +29,15 @@ class ColdField:
         return self.offset + self.size
 
 
-def _kind_at(offset: int, kinds: Mapping[str, int], is_pointer: bool) -> str | None:
+def _kind_at(
+    offset: int, kinds: Mapping[str, int], is_pointer: bool, is_addressed: bool
+) -> str | None:
     """The type that the accesses at one offset agree on best. A `float` is often moved as an
-    integer, and a flag word tested one byte at a time, never the other way round."""
+    integer, and a flag word tested one byte at a time, never the other way round. But nothing is
+    ever read through a `float`: x87 code seems to use a pointer on paths that are never taken."""
     if kinds.get("f8"):
         return "f8"
-    if kinds.get("f4"):
+    if kinds.get("f4") and not is_addressed:
         return "f4"
     whole = kinds.get("i4", 0) + kinds.get("p4", 0) + kinds.get("w4", 0)
     half, byte = kinds.get("i2", 0), kinds.get("i1", 0)
@@ -56,14 +59,16 @@ def _kind_at(offset: int, kinds: Mapping[str, int], is_pointer: bool) -> str | N
 def resolve_fields(
     evidence: Mapping[tuple[int, str], int], pointers: Collection[int] = (),
     indexed: Collection[int] = (), vptrs: Collection[int] = (), limit: int | None = None,
+    addressed: Collection[int] = (),
 ) -> tuple[ColdField, ...]:  # fmt: skip
-    """Fields that do not overlap, by offset. `limit` is the object's size where it is known."""
+    """Fields that do not overlap, by offset. `limit` is the object's size where it is known. Of the
+    `pointers`, something is read or written through those in `addressed`."""
     places: dict[int, Counter] = defaultdict(Counter)
     for (offset, kind), count in evidence.items():
         places[offset][kind] += count
     found: list[tuple[ColdField, str]] = []
     for offset in sorted(places):
-        kind = _kind_at(offset, places[offset], offset in pointers)
+        kind = _kind_at(offset, places[offset], offset in pointers, offset in addressed)
         if kind is None or offset < 0 or any(
             at - max(WIDTHS[kind], 1) < offset < at + 4 for at in vptrs
         ):

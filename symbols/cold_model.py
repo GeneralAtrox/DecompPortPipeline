@@ -49,6 +49,7 @@ class Draft:
     seeds: set[tuple[int, int]] = field(default_factory=set)  # (function, offset it gets)
     evidence: Counter = field(default_factory=Counter)
     pointers: set[int] = field(default_factory=set)
+    addressed: set[int] = field(default_factory=set)  # pointers that code reads or writes through
     indexed: set[int] = field(default_factory=set)
     vptrs: set[int] = field(default_factory=set)
     methods: set[int] = field(default_factory=set)
@@ -66,6 +67,7 @@ class Draft:
             if low <= at < high:
                 self.evidence[at + shift, kind] = max(self.evidence[at + shift, kind], count)
         self.pointers |= moved(other.pointers)
+        self.addressed |= moved(other.addressed)
         self.indexed |= moved(other.indexed)
         self.vptrs |= moved(other.vptrs)
 

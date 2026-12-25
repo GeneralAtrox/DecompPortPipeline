@@ -14,7 +14,7 @@ from pathlib import Path
 
 from symbols.cold_layout import ColdField
 from symbols.cold_model import ColdClass, ColdProgram, classes_by
-from symbols.cold_sigs import ColdSignature
+from symbols.cold_sigs import STDCALL, ColdSignature
 
 PRELUDE = """#pragma once
 #ifndef DP_COLD_TYPES
@@ -92,10 +92,14 @@ def _shape(one: ColdClass, by_name: Mapping[str, ColdClass]) -> _Shape:
 
 
 def _slot_text(index: int, va: int, signature: ColdSignature | None) -> str:
-    result, count = "void", 0
+    """A virtual function gets the object in `ecx` and nothing needs to say so. One that gets it on the
+    stack is `__stdcall`, and what it takes off there has the object in front of the arguments."""
+    result, size = "void", 0
     if signature:
-        result = signature.returns
-        count = min(signature.stack_bytes // 4, _MAX_STUB_ARGUMENTS)
+        result, size = signature.returns, signature.stack_bytes
+        if signature.convention == STDCALL:
+            result, size = f"{result} {STDCALL}", max(size - 4, 0)
+    count = min(size // 4, _MAX_STUB_ARGUMENTS)
     arguments = ", ".join(f"uint32_t a{n}" for n in range(count)) or "void"
     return f"    virtual {result} vf_{4 * index:02X}({arguments}); // slot {index}: 0x{va:08X}"
 

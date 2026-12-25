@@ -213,14 +213,17 @@ def _run(command: Sequence[str | Path], folder: Path, result: Path) -> None:
         raise ProbeFailed(f"{Path(command[0]).name}: exit code {code}: {text[-600:]}")
 
 
-def build_probe(parent: Path, with_rtti: bool, *defines: str, incremental: bool = False) -> Probe:
+def build_probe(
+    parent: Path, with_rtti: bool, *defines: str, incremental: bool = False, source: str = SOURCE,
+    options: Sequence[str] = ("/O2", "/Ob1"),
+) -> Probe:  # fmt: skip
     """Compile and link the source in a folder of its own below `parent`, and read the result."""
     link = "/INCREMENTAL:YES" if incremental else "/INCREMENTAL:NO"
     folder = parent / "_".join(["rtti" if with_rtti else "plain", link[13:], *defines]).lower()
     folder.mkdir()
-    (folder / "probe.cpp").write_text(SOURCE, encoding="ascii")
+    (folder / "probe.cpp").write_text(source, encoding="ascii")
     marks = [*defines, *(["WITH_RTTI"] if with_rtti else [])]
-    _run([COMPILER, "/nologo", "/c", "/O2", "/Ob1", "/Zi", "/X", "/GR" if with_rtti else "/GR-",
+    _run([COMPILER, "/nologo", "/c", *options, "/Zi", "/X", "/GR" if with_rtti else "/GR-",
           *(f"/D{mark}" for mark in marks), "/Fdtypes.pdb", "/Foprobe.obj", "probe.cpp"],
          folder, folder / "probe.obj")  # fmt: skip
     program, symbols = folder / "probe.exe", folder / "probe.pdb"
