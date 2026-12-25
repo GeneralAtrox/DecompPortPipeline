@@ -141,8 +141,8 @@ class Parts(Lookup):
         for one in says:
             if (key := (one, owner)) not in self.dependent:
                 self.dependent[key] = None  # what leads to itself is not told
-                if one.kind == "other" and (self.declared("int", [*one.tail]) or "?")[0] == "R":
-                    self.dependent[key] = False  # it is a reference itself, whatever that is one to
+                if one.kind == "other" and (self.declared("int", [*one.tail]) or "?")[0] in ("F", "R"):
+                    self.dependent[key] = False  # it is a reference or a function itself, whatever is told of that
                 elif one.kind in ("other", "using"):
                     with self._at(owner, one.place):
                         self.dependent[key] = self._depends([*one.base])

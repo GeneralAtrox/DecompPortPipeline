@@ -61,23 +61,24 @@ def has_name(found: Iterable[Definition], names: Iterable[SymbolName], is_functi
 
 # --- how much is open -------------------------------------------------------------------------
 
-def _open_owners(written: tuple[Owner, ...], meant: tuple[Owner, ...]) -> int | None:
+def _open_owners(written: tuple[Owner, ...], meant: tuple[Owner, ...], is_msvc: bool) -> int | None:
     """The same of what stands around two functions. A name that is not known may be any, and at the
     start of a symbol's it stands for any number of them."""
     if meant and meant[0][0] is None:
-        return total([1, _open_owners(written[max(len(written) - len(meant) + 1, 0) :], meant[1:])])
+        rest = written[max(len(written) - len(meant) + 1, 0) :]
+        return total([1, _open_owners(rest, meant[1:], is_msvc)])
     counts = []
     for a, b in zip_longest(written[::-1], meant[::-1]):
         if a is None or b is None:  # the text may leave some out, but has none too many
             counts.append(None if a and a[2] else 1)
         elif a[0] == b[0]:  # an instance may leave its arguments out, and MSVC 6 does not name them
-            counts.append(open_special(a[1], b[1]))
+            counts.append(open_special(a[1], b[1], is_msvc))
         else:
             counts.append(None if a[2] and b[2] else 1)
     return total(counts)
 
 
-def open_signature(written: Signature, meant: Signature) -> int | None:
+def open_signature(written: Signature, meant: Signature, is_msvc: bool) -> int | None:
     """The same of two functions of one name, without what stands around them. An instance of a template is
     no other function, unless the symbol does not say whether it is one."""
     if written.cv != meant.cv:
@@ -86,11 +87,11 @@ def open_signature(written: Signature, meant: Signature) -> int | None:
         return None
     result = 0
     if written.names[-1][0] == "operator@":  # conversions differ in what they give alone
-        result = open_types(written.result, meant.result)
+        result = open_types(written.result, meant.result, is_msvc)
     names = [int(written.is_instance is None)]
     if written.names[-1][1] is not None and meant.names[-1][1] is not None:
-        names.append(open_arguments(written.names[-1][1], meant.names[-1][1]))
-    return total([result, *names, open_lists(written.parameters, meant.parameters)])
+        names.append(open_arguments(written.names[-1][1], meant.names[-1][1], is_msvc))
+    return total([result, *names, open_lists(written.parameters, meant.parameters, is_msvc)])
 
 
 # --- the functions of a text ------------------------------------------------------------------
@@ -168,7 +169,8 @@ class Target:
         if self.meant:
             owner = tuple((*one, True) for one in self.meant.names[:-1])
             is_any = int(_is_of_template(body))  # for which arguments it is there is not told
-            return total([is_any, self._open_scopes(written, {owner}), open_signature(written, self.meant)])
+            told = open_signature(written, self.meant, self.is_msvc)
+            return total([is_any, self._open_scopes(written, {owner}), told])
         # What the symbol says of the scopes, though the rest of it can't be read.
         owners = {
             tuple((one, None, one is not None) for one in name.path[:-1])
@@ -186,7 +188,7 @@ class Target:
 
     def _open_scopes(self, written: Signature, meant: set[tuple[Owner, ...]]) -> int | None:
         """How much is open of whether the function belongs where the symbol says."""
-        counts = [_open_owners(a, b) for a, b in product(written.owners, meant)]
+        counts = [_open_owners(a, b, self.is_msvc) for a, b in product(written.owners, meant)]
         fits = [one for one in counts if one is not None]
         return min(fits) + int(len(written.owners) > 1) if fits else None
 
@@ -214,16 +216,16 @@ class Target:
         return written is not None and any(
             says(one) and not _is_unread(one) and (other := self._signature(one)) is not None
             and (other.is_typed or self._is_named(one)) and not _is_of_template(one)
-            and open_signature(other, written) == 0 and _is_beside(written, other)
+            and open_signature(other, written, self.is_msvc) == 0 and _is_beside(written, other, self.is_msvc)
             for one in self.text.declarations if self._is_in(one)
         )  # fmt: skip
 
 
-def _is_beside(written: Signature, declared: Signature) -> bool:
+def _is_beside(written: Signature, declared: Signature, is_msvc: bool) -> bool:
     """Whether a function surely stands in the scope of a declaration. If any name ahead of either is
     not known, or may be left out, it may be another: `AliasA::f` is not known to be `Unrelated::f`."""
     return all(
-        all(one[2] for one in (*a, *b)) and _open_owners(a, b) == 0
+        all(one[2] for one in (*a, *b)) and _open_owners(a, b, is_msvc) == 0
         for a, b in product(written.owners, declared.owners)
     )
 

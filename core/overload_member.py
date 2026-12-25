@@ -15,14 +15,22 @@ _FUNCTIONS = (
     "template<class T> struct J { typedef X<T S::*> P; typedef X<const T S::*> C; typedef T S::* M; };\n"
     "template<class T> struct L { typedef Fn F; typedef X<F S::*> P; };\n"
     "template<class T> struct K { typedef X<typename L<T>::F S::*> P; };\n"
+    "template<class T> struct D { typedef T G(int); typedef G H; typedef const G CG; typedef int GT(T);\n"
+    "typedef X<G S::*> P; typedef X<H S::*> PH; typedef X<const G S::*> C; typedef X<CG S::*> CH;\n"
+    "typedef X<GT S::*> PT; typedef G S::* M; };\n"
 )
-_FOR_T = f"{_S}{_Y}template<class T> struct I<%s > {{ typedef int P; }};\n"
 _HIDES = "struct B0 { typedef char T; };\ntemplate<class T> struct Ba : B0 { int k; };\n"
+
+
+def _for(some: str) -> str:
+    """What a template is for a type, with a parameter if that has one."""
+    ahead = "class T" if "T" in some else ""
+    return f"{_S}{_Y}template<{ahead}> struct I<{some} > {{ typedef int P; }};\n"
 
 
 def _of_function(taken: str, msvc: str, codewarrior: str) -> Unit:
     """One that takes a pointer to a member function, or an instance for that."""
-    used = "a->n" if taken.startswith(("X", "J<", "K<", "L<")) and "*" in taken[-3:] else "a != 0"
+    used = "a->n" if taken.startswith(("X", "D<", "J<", "K<", "L<")) and "*" in taken[-3:] else "a != 0"
     own = [f"?f@@YAH{msvc}@Z" if msvc else "", f"f__F{codewarrior}" if codewarrior else ""]
     return _of_type(taken, used, *own, lean=_FUNCTIONS)
 
@@ -39,7 +47,7 @@ def _of_member(some: str, given: str, is_special: bool = True) -> Unit:
     rival, symbol = ("float", "f__Fi") if is_special else ("int", "f__Ff")
     return Unit(
         f"inline int f(Id<{rival}>::Q x) {{ return (int)x$; }}\n",
-        f"int f(I<{given} >::P a) {{ return q((int)a)$; }}\n", ("", symbol), f"{OPEN}{_FOR_T % some}",
+        f"int f(I<{given} >::P a) {{ return q((int)a)$; }}\n", ("", symbol), f"{OPEN}{_for(some)}",
     )
 
 
@@ -49,12 +57,16 @@ def _of_hidden(some: str, asked: str, argument: str, symbol: str, rival: str = "
         f"template<> inline int Box<{argument} >::f({rival} x) {{ return (int)x$; }}\n",
         f"template<class T> int Box<T>::f(typename ::I< {asked} >::P a) {{ return q((int)a)$; }}\n"
         f"typedef int (Box<{argument} >::*Pf)(int);\nPf use_f() {{ return &Box<{argument} >::f; }}\n",
-        ("", symbol), f"{OPEN}template<class T> struct X {{ int n; }};\n{_FOR_T % some}{_HIDES}"
+        ("", symbol), f"{OPEN}template<class T> struct X {{ int n; }};\n{_for(some)}{_HIDES}"
         f"template<class T> struct Box : Ba<T> {{ int n; int f(typename ::I< {asked} >::P a); "
         f"inline int f({rival} x); }};\n",
     )
 
 
+_TWO_LED = "Y<T, Y<int* S::*, int* const S::*> >"  # which are one type, whatever its symbols say
+_OF_POINTER, _OF_CONST = ("int*", "f__7Box<Pi>Fi"), ("const int*", "f__8Box<PCi>Fi")
+_OPEN_RIVAL = "Id<float>::Q"
+_SAME_FN = "Id<J<Fn>::P*>::Q x"  # what takes an instance for a function without what GC 2.6 has ahead
 _FN, _FN_CONST = "P8S@@AAHH@Z", "P8S@@BEHH@Z"  # of MSVC 6.5: `Fn S::*` and `int (S::*)(int) const`
 _X_OF = "PAU?$X@{}@@"
 MEMBER = {
@@ -165,6 +177,78 @@ MEMBER = {
         "Y<T, Y<X<int (*)(char)>, X<int (*)(T)> > >", "::Y<char, ::Y<T, T> >", "X<int (*)(char)>",
         "f__14Box<8X<PFc_i>>Fi"
     ),
+    # What a pointer to a member leads to is told of a parameter but for the qualifiers of pointers.
+    "a member of a class whose base may hide its parameter, for members of a pointer and a `const` one": _of_hidden(
+        _TWO_LED, "::Y< ::S, ::Y<T S::*, T S::*> >", *_OF_POINTER
+    ),
+    "a member of a class whose base may hide its parameter, for such members, beside another": _of_hidden(
+        _TWO_LED, "::Y< ::S, ::Y<T S::*, T S::*> >", *_OF_POINTER, _OPEN_RIVAL
+    )._replace(filled=""),
+    "a member of a class whose base may hide its parameter, for members of arrays of these": _of_hidden(
+        "Y<T, Y<int* (S::*)[3], int* const (S::*)[3]> >", "::Y< ::S, ::Y<T (S::*)[3], T (S::*)[3]> >", *_OF_POINTER
+    ),
+    "a member of a class whose base may hide its parameter, for members of members of these": _of_hidden(
+        "Y<T, Y<int* V::* S::*, int* const V::* S::*> >", "::Y< ::S, ::Y<T V::* S::*, T V::* S::*> >", *_OF_POINTER
+    ),
+    "a member of a class whose base may hide its parameter, for a pointer and a member of a `const` one": _of_hidden(
+        "Y<T, Y<int*, int* const S::*> >", "::Y< ::S, ::Y<T, T S::*> >", *_OF_POINTER
+    ),
+    "a member of a class whose base may hide its parameter, for a member of it that is `const`": _of_hidden(
+        "X<int* S::*>", "::X<const T S::*>", *_OF_POINTER
+    ),
+    "a member of a class whose base may hide its parameter, for a `const` member, beside another": _of_hidden(
+        "X<int* S::*>", "::X<const T S::*>", *_OF_POINTER, _OPEN_RIVAL
+    )._replace(filled=""),
+    "a member of a class whose base may hide its parameter, for a member of it that is `volatile`": _of_hidden(
+        "X<int* const S::*>", "::X<volatile T S::*>", *_OF_POINTER
+    ),
+    "a member of a class whose base may hide its parameter, for a `const` member of a `const int*`": _of_hidden(
+        "X<const int* S::*>", "::X<const T S::*>", *_OF_CONST
+    ),
+    "a member of a class whose base may hide its parameter, for a `const` member of it and an array": _of_hidden(
+        "Y<X<const int* S::*>, T[4]>", "::Y< ::X<const T S::*>, T[4]>", *_OF_CONST
+    ),
+    # A function that a declarator makes has what is taken ahead, whatever its result depends on.
+    "one that takes an instance for a member that a declarator makes a function": _of_function(
+        "D<int>::P* a", _X_OF.format(_FN), "P15X<M1SFPCvPvi_i>"
+    ),
+    "one that takes an instance for a member that a declarator makes a function, by another name": _of_function(
+        "D<int>::PH* a", _X_OF.format(_FN), "P15X<M1SFPCvPvi_i>"
+    ),
+    "one that takes an instance for a member that a declarator makes a function, by its class": _of_type(
+        "E<int>::P* a", "a->n", "", "f__FP15X<M1SFPCvPvi_i>",
+        lean=f"{_S}template<class T> struct E {{ typedef T G(int); typedef X<typename E<T>::G S::*> P; }};\n",
+    ),
+    "one that takes an instance for a `const` member that a declarator makes a function": _of_function(
+        "D<int>::C* a", _X_OF.format(_FN), "P16X<M1SCFPCvPvi_i>"
+    ),
+    "one that takes an instance for a member that a declarator makes a function, by a `const` name": _of_function(
+        "D<int>::CH* a", _X_OF.format(_FN), "P16X<M1SCFPCvPvi_i>"
+    ),
+    "one that takes an instance for a member that a declarator makes a function of its parameter": _of_function(
+        "D<int>::PT* a", _X_OF.format(_FN), "P15X<M1SFPCvPvi_i>"
+    ),
+    "one that takes a member that a declarator makes a function": _of_function("D<int>::M a", _FN, "M1SFPCvPvi_i"),
+    "one that takes an instance for a declarator's function beside one for a parameter": _beside(
+        _SAME_FN, "D<int>::P* a", "", "P15X<M1SFPCvPvi_i>"
+    ),
+    "one that takes an instance for a declarator's function by another name beside one for a parameter": _beside(
+        _SAME_FN, "D<int>::PH* a", "", "P15X<M1SFPCvPvi_i>"
+    ),
+    "one that takes an instance for a declarator's `const` function beside one for a parameter": _beside(
+        _SAME_FN, "D<int>::C* a", "", "P16X<M1SCFPCvPvi_i>"
+    ),
+    "a template that takes an instance for a member of a pointer, beside one for a `const` one": Unit(
+        "template<class T> inline int f(X<int* const S::*>* x, T b) { return x->n$; }\n",
+        "template<class T> int f(X<int* S::*>* a, T b) { return q(a->n + b)$; }\n"
+        "int (*use_f())(X<int* S::*>*, int) { return &f; }\n", ("?f@@YAHPAU?$X@PQS@@PAH@@H@Z", ""),
+        f"{_S}template<class T> struct X {{ int n; }};\n",
+    ),
+    "one of C that a type declares, which takes a member of a `const` pointer": Unit(
+        "int f(float x) { return (int)x$; }\n",
+        "int f(int* const S::* a) { return f(1.5f) + q(a != 0)$; }\n", ("_f", "f"),
+        f'{_S}typedef int F(int* const S::*);\nextern "C" F f;\nint f(float x);\n',
+    ),
 }  # fmt: skip
 
 
@@ -202,6 +286,10 @@ OF_MEMBER: tuple[tuple[str, dict[str, int]], ...] = (
     _picks("const T S::*", "const Fn S::*", True), _picks("const T S::*", "int (S::*)(int) const", False),
     _picks("T (S::*)(int)", "const Fn S::*", True), _picks("Y<T, T S::*>", "Y<Fn, Fn S::*>", False),
     _picks("Y<T, Fn S::*>", "Y<int, int (S::*)(int) const>", True),
+    # MSVC 6.5 minds each qualifier there.
+    ("struct S; template<class T> struct X; template<class T> struct I { typedef float P; }; template<> struct "
+     "I<X<int* S::*> > { typedef int P; }; int f(I<X<int* const S::*> >::P a) {1;} int f(int a) {2;}",
+     {"?f@@YAHM@Z": 1, "?f@@YAHH@Z": 2}),
 )  # fmt: skip
 # As in `overload_tied`. What depends on a parameter there is compared as one that does not.
 ASKED_OF: tuple[tuple[str, str, bool], ...] = (
@@ -234,6 +322,24 @@ ASKED_OF: tuple[tuple[str, str, bool], ...] = (
     ("Y<T, void (*)(T)>", "Y<U S::*, void (*)(U S::*)>", False),
     ("Y<int, void (*)(char S::*)>", "Y<U, void (*)(U S::*)>", True),
     ("Y<int, void (*)(int V::*)>", "Y<U, void (*)(U S::*)>", True),
+    # What a pointer to a member of `U`, or of a `const U`, leads to. In what depends on a parameter all counts.
+    ("Y<int* S::*, int* const S::*>", "Y<U S::*, U S::*>", False),
+    ("Y<int*, int* const S::*>", "Y<U, U S::*>", False), ("Y<int* const, int* S::*>", "Y<U, U S::*>", False),
+    ("Y<int*, char* const S::*>", "Y<U, U S::*>", True), ("Y<int, const int S::*>", "Y<U, U S::*>", True),
+    ("Y<int*, const int* S::*>", "Y<U, U S::*>", True), ("Y<T, Y<T, T S::*> >", "Y<U, Y<U, const U S::*> >", False),
+    ("Y<T, Y<int*, T S::*> >", "Y<int* const, Y<U, U S::*> >", True),
+    ("Y<T, T>", "Y<Y<U, X<U S::*> >, Y<int*, X<int* const S::*> > >", False),
+    ("Y<Y<T, T>, Y<int*, int* const> >", "Y<Y<X<U S::*>, X<W S::*> >, Y<U, W> >", False),
+    ("Y<Y<T, T>, Y<int*, char*> >", "Y<Y<X<U S::*>, X<W S::*> >, Y<U, W> >", True),
+    ("X<int* S::*>", "X<const U S::*>", False), ("X<int V::* S::*>", "X<const volatile U S::*>", False),
+    ("X<int S::*>", "X<const U S::*>", True),
+    ("Y<T, int* S::*>", "Y<int, const U S::*>", True),
+    ("Y<X<const int* S::*>, T[4]>", "Y<X<const U S::*>, U[4]>", False),
+    # A qualifier of an array of arrays is that of what these hold.
+    ("X<int* const (S::*)[3][3]>", "X<int* (S::*)[3][3]>", False),
+    ("Y<int S::* const, int S::* const volatile[3][3]>", "Y<U, volatile U[3][3]>", False),
+    # And of a parameter and a `const` one that are one type it isn't told which qualifiers it has.
+    ("Y<Y<T, T>, int* const>", "Y<Y<const U, U>, U>", False), ("Y<Y<T, T>, X<int*> >", "Y<Y<const U, U>, X<U> >", True),
 )  # fmt: skip
 # As `TIED_FOR` in `overload_tied`.
 MEMBER_FOR = (
@@ -241,4 +347,7 @@ MEMBER_FOR = (
      _ONE % "Y<int[7], Y<U, void (*)(U S::*)> >", _OF_U),
     (f"{_I}{_NUMBERS}", _FOR_SOME % "Y<T[# + 1], Y<X<int T::*>, X<int S::*> > >",
      _ONE % "Y<U[7], Y<X<int S::*>, X<int V::*> > >", _OF_U),
+    (f"{_I}{_NUMBERS}", _FOR_SOME % "Y<T[# + 1], Y<int* S::*, char* const S::*> >",
+     _ONE % "Y<int[7], Y<U S::*, U S::*> >", _OF_U),
+    (f"{_I}{_NUMBERS}", _FOR_SOME % "Y<T[# + 1], X<int S::*> >", _ONE % "Y<int[7], X<const U S::*> >", _OF_U),
 )  # fmt: skip

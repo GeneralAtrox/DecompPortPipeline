@@ -24,6 +24,13 @@ def _words(one: Type) -> set[str]:
     return set(one[1].split()) if one is not None and one[0] == "Q" else set()
 
 
+def held(one: Type) -> Type:
+    """What an array holds, or each array in it, with the qualifiers of all of them. Any other type is that itself."""
+    while one is not None and (one := _inward(one))[0] == "A":
+        one = one[2]
+    return one
+
+
 def length(one: Type) -> int | None:
     """That of an array. It may be a parameter of a template, or a number that is not told."""
     return one[1] if isinstance(one[1], int) else None
@@ -32,17 +39,16 @@ def length(one: Type) -> int | None:
 def _lacks(one: Type, other: Type) -> bool:
     """Whether an open type has a qualifier that another one has not, so that this is no `const T`. Those of an
     array are at what it holds. Of a function and a reference some are dropped, so of these nothing is told."""
-    while other is not None and other[0] == "A":
-        other = other[2]
+    other = held(other)
     if not (words := _words(one)) or other is None or _is_open(other) or other[0] == "N" or is_free_of_cv(other):
         return False
     return not words <= _words(other)
 
 
-def open_types(written: Type, meant: Type) -> int | None:
+def open_types(written: Type, meant: Type, is_msvc: bool) -> int | None:
     """How much is left open of whether two types are the same; None if they are not. Two that a text
     leaves open are never known to be the same, though it calls them so: a `Num` may be another
-    elsewhere, and the `T` of a template is what each instance has."""
+    elsewhere, and the `T` of a template is what each instance has. MSVC 6.5 minds every qualifier."""
     if written is None or meant is None:
         return 1
     written, meant = _inward(written), _inward(meant)
@@ -53,36 +59,41 @@ def open_types(written: Type, meant: Type) -> int | None:
     if isinstance(written, str) or isinstance(meant, str) or written[0] != meant[0]:
         return 0 if written == meant else None
     if written[0] == "M":
-        return total([open_types(written[1], meant[1]), _open_led_to(written[2], meant[2])])
+        led_to = open_types(written[2], meant[2], True) if is_msvc else open_led_to(written[2], meant[2])
+        return total([open_types(written[1], meant[1], is_msvc), led_to])
     if written[0] == "C":
-        return _open_names(written[1], meant[1])
+        return _open_names(written[1], meant[1], is_msvc)
     if written[0] == "F":
-        return total([open_types(written[1], meant[1]), open_lists(written[2], meant[2])])
+        return total([open_types(written[1], meant[1], is_msvc), open_lists(written[2], meant[2], is_msvc)])
     if written[0] == "N" and None in (written[1], meant[1]):
         return 1
     if written[0] == "A":
         lengths = {length(written), length(meant)}
-        is_open = None in lengths
-        return total([int(is_open), open_types(written[2], meant[2])]) if is_open or len(lengths) == 1 else None
+        if None not in lengths and len(lengths) > 1:
+            return None
+        return total([int(None in lengths), open_types(written[2], meant[2], is_msvc)])
     if written[1] != meant[1] and written[0] in ("N", "Q"):
         return None
-    return 0 if written[0] == "N" else open_types(written[-1], meant[-1])
+    return 0 if written[0] == "N" else open_types(written[-1], meant[-1], is_msvc)
 
 
-def _open_led_to(written: Type, meant: Type) -> int | None:
-    """The same of what two pointers to a member lead to. Whether such a pointer or array of pointers has other
-    qualifiers CodeWarrior GC 2.6 does not mind, though its symbols tell: `int* S::*` is an `int* const S::*`."""
+def open_led_to(written: Type, meant: Type) -> int | None:
+    """The same of what two pointers to a member lead to, for CodeWarrior GC 2.6. Whether such a pointer or array
+    of pointers has other qualifiers it does not mind, though its symbols tell: `int* S::*` is an `int* const S::*`,
+    and so may be a `const T S::*`. Of a `const T` that is an array it minds them."""
     if written is None or meant is None:
         return 1
     written, meant = _inward(written), _inward(meant)
     one, other = (kind[2] if kind[0] == "Q" else kind for kind in (written, meant))
+    if "?" in (one[0], other[0]) and not {"M", "P"}.isdisjoint((one[0], other[0])):
+        return 1
     if one[0] != other[0] or one[0] not in ("A", "M", "P"):
-        return open_types(written, meant)
+        return open_types(written, meant, False)
     if one[0] == "A":
-        held = _open_led_to(one[2], other[2])
-        return total([open_types((*one[:2], "int"), (*other[:2], "int")), held])
-    owners = open_types(one[1], other[1]) if one[0] == "M" else 0
-    return total([int(_words(written) != _words(meant)), owners, _open_led_to(one[-1], other[-1])])
+        held = open_led_to(one[2], other[2])
+        return total([open_types((*one[:2], "int"), (*other[:2], "int"), False), held])
+    owners = open_types(one[1], other[1], False) if one[0] == "M" else 0
+    return total([int(_words(written) != _words(meant)), owners, open_led_to(one[-1], other[-1])])
 
 
 def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None:
@@ -123,28 +134,29 @@ def total(counts: list[int | None]) -> int | None:
     return None if None in counts else sum(counts)
 
 
-def open_lists(written: tuple[Type, ...] | None, meant: tuple[Type, ...] | None) -> int | None:
+def open_lists(written: Arguments | None, meant: Arguments | None, is_msvc: bool) -> int | None:
     if written is None or meant is None:
         return 1
     if len(written) != len(meant):
         return None
-    return total([open_types(as_parameter(a), as_parameter(b)) for a, b in zip(written, meant)])
+    return total([open_types(as_parameter(a), as_parameter(b), is_msvc) for a, b in zip(written, meant)])
 
 
-def _open_names(written: tuple, meant: tuple) -> int | None:
+def _open_names(written: tuple, meant: tuple, is_msvc: bool) -> int | None:
     """Of two classes. The scopes may be left out, or go by another name; a default argument of a
     template is only in the symbol. None is a scope that can't be told."""
     if written[-1][0] != meant[-1][0]:
         return None
     names = [one[0] for one in written]
     is_other = None in names or names != [one[0] for one in meant]
-    return total([int(is_other), *(open_arguments(a[1], b[1]) for a, b in zip(written[::-1], meant[::-1]))])
+    pairs = zip(written[::-1], meant[::-1])
+    return total([int(is_other), *(open_arguments(a[1], b[1], is_msvc) for a, b in pairs)])
 
 
-def open_arguments(written: tuple[Type, ...] | None, meant: tuple[Type, ...] | None) -> int | None:
+def open_arguments(written: Arguments | None, meant: Arguments | None, is_msvc: bool) -> int | None:
     if written is None or meant is None:
         return int(written != meant)
-    return total([int(len(written) != len(meant)), *map(open_types, written, meant)])
+    return total([int(len(written) != len(meant)), *(open_types(a, b, is_msvc) for a, b in zip(written, meant))])
 
 
 def parameter(one: Type) -> tuple | None:

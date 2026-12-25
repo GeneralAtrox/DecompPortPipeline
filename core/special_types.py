@@ -9,11 +9,10 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from itertools import combinations
 
 from core.open_types import (
-    Arguments, _inward, _is_open, _words, bind_all, inside, is_dependent, length, open_arguments, open_types,
-    parameter,
+    Arguments, _inward, _is_open, _words, bind_all, held, inside, is_dependent, length, open_arguments, parameter,
 )  # fmt: skip
 from core.symbol_types import Type, as_parameter, function, is_free_of_cv, qualified, taken
-from core.tied_types import are_torn, bare
+from core.tied_types import are_others, are_torn, bare
 
 Told = dict[tuple, object]
 _MOST = 16  # of the places of a parameter that are compared, and of what is looked at one by one
@@ -57,11 +56,11 @@ def matched(some: Arguments | None, given: Arguments | None) -> Arguments | None
     return *(_matched(*pair) if is_dependent(pair[0]) else pair[0] for pair in pairs), *some[len(given) :]
 
 
-def open_special(some: Arguments | None, given: Arguments | None) -> int | None:
+def open_special(some: Arguments | None, given: Arguments | None, is_msvc: bool) -> int | None:
     """How much is open of whether some arguments are for those that are given, as `open_arguments` tells it. One
     parameter is one type: `Y<T, T>` is not for a `Y<int, char>`, nor is `Y<int, char>` for a `Y<T, T>`."""
-    count = open_arguments(matched(some, given), given)
-    return None if count and some is not None and given is not None and are_torn(some, given) else count
+    count = open_arguments(matched(some, given), given, is_msvc)
+    return None if count and some is not None and given is not None and are_torn(some, given, is_msvc) else count
 
 
 def _open_parts(one: Type) -> Iterator[Type]:
@@ -71,7 +70,7 @@ def _open_parts(one: Type) -> Iterator[Type]:
         yield from _open_parts(part)
 
 
-def is_for(some: Arguments | None, given: Arguments | None, is_own: Callable[[str], bool]) -> bool:
+def is_for(some: Arguments | None, given: Arguments | None, is_own: Callable[[str], bool], is_msvc: bool) -> bool:
     """Whether some arguments surely are for those that are given, of a template whose parameters are its `own`."""
     if some is None or given is None:
         return False
@@ -80,7 +79,7 @@ def is_for(some: Arguments | None, given: Arguments | None, is_own: Callable[[st
         return False
     bind_all(some := matched(some, given), given, found)
     is_bound = all(len(types := found.get(one[1][0][0], ())) == 1 and None not in types for one in parts)
-    return is_bound and open_arguments(some, given) == len(parts)
+    return is_bound and open_arguments(some, given, is_msvc) == len(parts)
 
 
 def _tell(one: Type, at: tuple, found: Told, is_loose: bool | None = None) -> None:
@@ -136,11 +135,8 @@ def _untell_chain(one: Type, at: tuple, found: Told, is_taken: bool) -> None:
     """The qualifiers of the pointers that one to a member leads to do not count, see `open_types`, nor, if that
     `is_taken` by a function, those of what they lead to, see `of_codewarrior`."""
     while one is not None and bare(one)[0] in ("A", "M", "P"):
-        held = one = _inward(bare(one)[-1]) if bare(one)[-1] is not None else None
-        at = *at, 0
-        while held is not None and held[0] == "A":
-            held = held[2]
-        if is_taken or held is not None and bare(held)[0] in ("M", "P"):
+        one, at = _inward(bare(one)[-1]) if bare(one)[-1] is not None else None, (*at, 0)
+        if is_taken or one is not None and bare(held(one))[0] in ("M", "P"):
             for word in _QUALIFIED:
                 found.pop((*at, word), None)
 
@@ -148,8 +144,7 @@ def _untell_chain(one: Type, at: tuple, found: Told, is_taken: bool) -> None:
 def _tell_words(one: Type, at: tuple, found: Told) -> None:
     """Which qualifiers a type has that an open `const T` may have at its place: an array has those of what it
     holds, and of a function or a reference none is told."""
-    while one is not None and one[0] == "A":
-        one = one[2]
+    one = held(one)
     if one is not None and one[0] != "N" and not _is_open(one) and not is_free_of_cv(one):
         found.update(((*at, word), word in _words(one)) for word in ("const", "volatile"))
 
@@ -179,7 +174,7 @@ class Specials:
     for one in what is asked for. Else each of them would have to be looked at for each that asks."""
 
     def __init__(self, lists: list[Arguments | None], sources: Sequence = (), is_msvc: bool = False) -> None:
-        self.lists, self.sources = lists, sources
+        self.lists, self.sources, self.is_msvc = lists, sources, is_msvc
         self.told: defaultdict[tuple, int] = defaultdict(int)
         self.alike: defaultdict[tuple, defaultdict[object, int]] = defaultdict(lambda: defaultdict(int))
         self.behind: defaultdict[tuple, dict[tuple, None]] = defaultdict(dict)
@@ -236,7 +231,7 @@ class Specials:
         torn = 0
         for types in seen.values():
             for (one, those), (other, more) in combinations([*types.items()][:_MOST], 2):
-                if those & more and open_types(one, other) is None and open_types(other, one) is None:
+                if those & more and are_others(one, other, self.is_msvc):
                     torn |= those & more
         return torn
 
@@ -262,8 +257,9 @@ class Specials:
             if count == _MOST or some is None:
                 return False
             fitted = matched(some, arguments)
-            is_other = open_arguments(fitted, arguments) is None and open_arguments(arguments, fitted) is None
-            if not is_other and not are_torn(some, arguments):  # whichever of them is misread
+            sides = (fitted, arguments), (arguments, fitted)  # whichever of them is misread
+            is_other = all(open_arguments(*both, self.is_msvc) is None for both in sides)
+            if not is_other and not are_torn(some, arguments, self.is_msvc):
                 return False
         return True
 

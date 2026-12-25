@@ -17,7 +17,7 @@ from core.head_tokens import Tokens, _class_name, _close, _cut, _outside, _read
 from core.open_types import bind_all, open_lists, parameter
 from core.special_types import is_for, matched, open_special
 from core.symbol_scopes import Path
-from core.symbol_types import Signature, Type
+from core.symbol_types import Signature, Type, taken, without_member_cv
 from core.written_heads import (
     CV, base_end, head_key, listed_places, lists_ahead, own_name, parameters, split,
 )  # fmt: skip
@@ -157,7 +157,7 @@ class Types(Parts):
             for one, types in told.items():
                 if self._is_listed(listed, path, one):
                     found[one] |= types
-            if written is None or open_special(written, given) is not None:
+            if written is None or open_special(written, given, self.is_msvc) is not None:
                 scopes[-at] = name, given
         given = meant[-1][1]
         for one, at in places.items():
@@ -195,13 +195,13 @@ class Types(Parts):
             path, given = _path(inside[: len(inside) - end]), other[1]
             if name not in self.varied or path not in self.templates or given is None:
                 continue
-            is_own = partial(self._is_listed, listed, path)
+            is_own, fits = partial(self._is_listed, listed, path), partial(is_for, is_msvc=self.is_msvc)
             specials = self._specials(name)
             likely = ((*specials.sources[at], specials.lists[at]) for at in specials.likely(given))
             readings = {
                 one[0] for one, place, some in likely
-                if is_for(some, given, one[3].__contains__) and self._varied_path(one, place) == path and (
-                    written is None or is_for(written, some, is_own) and not is_for(some, written, one[3].__contains__)
+                if fits(some, given, one[3].__contains__) and self._varied_path(one, place) == path and (
+                    written is None or fits(written, some, is_own) and not fits(some, written, one[3].__contains__)
                 )
             }  # fmt: skip
             if path in self.mains and self.mains[path].keys() <= readings:
@@ -270,18 +270,19 @@ class Types(Parts):
                     own_cv = frozenset()
                 else:
                     continue
-                found.add(open_lists(own, takes) if own_cv == cv else None)
+                found.add(open_lists(own, takes, self.is_msvc) if own_cv == cv else None)
         return found or {1}
 
     def _of_typedef(self, tokens: Tokens, name: str) -> tuple[Type, ...] | None:
-        """What the function `name` takes if a type alone declares it, as `extern "C" F f;` does."""
+        """What the function `name` takes if a type alone declares it, as `extern "C" F f;` does: all that is
+        written in the type, and of that what `parameters` tells of a function."""
         base, at = self._base(tokens) if "typedef" not in tokens else (None, 0)
         base = base[2] if base is not None and base[0] == "Q" else base
         for one in split(tokens[at:]) if base is not None and base[0] == "F" else ():
             while one[:1] == ["("] and one[-1:] == [")"]:
                 one = one[1:-1]
             if one == [name]:
-                return base[2]
+                return base[2] if self.is_msvc else (*map(without_member_cv, taken(base)),)
         return None
 
     def _heads(self, tokens: Tokens, scope: str | None) -> Iterator[Head]:

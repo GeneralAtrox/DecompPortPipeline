@@ -10,14 +10,17 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from itertools import zip_longest
 
-from core.open_types import Arguments, _inward, _words, inside, is_dependent, open_types, parameter
+from core.open_types import (
+    Arguments, _inward, _words, inside, is_dependent, open_led_to, open_types, parameter,
+)  # fmt: skip
 from core.symbol_types import Type, as_parameter, function, qualified, taken, unchained
 
 CV = "const", "volatile"
 GIVEN, ASKED = 0, 1  # of which list a type is
 # How a type tells what a parameter is: as it stands, but for `loosened`, also but for its own qualifiers, or also but
-# for those of `unchained`.
-STRICT, LOOSE, BARE, UNCHAINED = range(4)
+# for those of `unchained`. LED_TO is but for what `open_led_to` does not mind. AS_WRITTEN stands beside LOOSE while an
+# argument of a specialization that depends on a parameter is compared: in its pointers to members all counts.
+STRICT, LOOSE, BARE, UNCHAINED, LED_TO, AS_WRITTEN = 0, 1, 3, 7, 8, 16
 _MOST = 16  # of what is told of one parameter: beyond that nothing more is
 Both = tuple[int, int]  # the lists that two types are of
 Loose = tuple[int, int]  # for each of them, how the other one tells what its parameters are
@@ -78,7 +81,8 @@ def _parts(one: Type) -> Iterator[tuple]:
 class _Ties:
     """What each parameter stands for as far as it is told, and which of them are the same."""
 
-    def __init__(self) -> None:
+    def __init__(self, is_msvc: bool) -> None:
+        self.is_msvc = is_msvc
         self.same: dict[Own, Own] = {}
         self.terms: dict[Own, dict[Term, None]] = {}
 
@@ -98,13 +102,14 @@ class _Ties:
 
     def _are_one(self, term: Term, other: Term) -> bool:
         (one, of_one, how), (two, of_two, how_other) = term, other
-        how = max(how, how_other)
-        some, others = (loosened(one, two), loosened(two, one)) if how else (one, two)
-        if how > LOOSE:
-            one, two, some, others = map(unchained if how == UNCHAINED else _without_own_cv, (one, two, some, others))
-        if open_types(some, others) is None and open_types(others, some) is None:
+        how |= how_other
+        some, others = (loosened(one, two), loosened(two, one)) if how & LOOSE else (one, two)
+        if how & BARE == BARE:
+            is_bare = how & UNCHAINED != UNCHAINED
+            one, two, some, others = map(_without_own_cv if is_bare else unchained, (one, two, some, others))
+        if are_others(some, others, self.is_msvc, bool(how & LED_TO)):
             return False
-        return self.fit(one, two, (of_one, of_two), (min(how, LOOSE),) * 2)
+        return self.fit(one, two, (of_one, of_two), (how & ~AS_WRITTEN,) * 2)
 
     def _join(self, own: Own, other: Own) -> bool:
         own, other = self._first(own), self._first(other)
@@ -128,8 +133,10 @@ class _Ties:
         one, two = bare(_inward(one)), bare(_inward(two))
         if isinstance(one, str) or one[0] != two[0]:
             return True
+        if one[0] != "A":  # only of an array the qualifiers are those of what is in it
+            loose = tuple(how if how & UNCHAINED == UNCHAINED else how & ~BARE | how & LOOSE for how in loose)
         if one[0] in ("C", "F"):
-            loose = min(loose[0], LOOSE), min(loose[1], LOOSE)
+            loose = tuple(how & (LOOSE | AS_WRITTEN) for how in loose)
         if one[0] == "C":
             if both == (GIVEN, ASKED) and not is_dependent(one):
                 loose = loose[0], STRICT
@@ -141,7 +148,12 @@ class _Ties:
             return self.fit(one[1], two[1], both, loose) and self._fit_taken(taken(one), taken(two), both, loose)
         if one[0] == "A":
             return self._fit_length(one[1], two[1], both, loose) and self.fit(one[2], two[2], both, loose)
-        return self.fit_all(one[1:], two[1:], both, loose) if one[0] in ("M", "P", "R") else True
+        if one[0] == "M":
+            is_led_to = not self.is_msvc and not (loose[0] | loose[1]) & AS_WRITTEN
+            inside = tuple(how | LED_TO for how in loose) if is_led_to else loose
+            owners = tuple(how & (LOOSE | AS_WRITTEN) for how in loose)
+            return self.fit(one[1], two[1], both, owners) and self.fit(one[2], two[2], both, inside)
+        return self.fit(one[1], two[1], both, loose) if one[0] in ("P", "R") else True
 
     def fit_all(self, some: Iterable[Type], others: Iterable[Type], both: Both, loose: Loose) -> bool:
         return all(self.fit(one, two, both, loose) for one, two in zip(some, others))
@@ -152,7 +164,7 @@ class _Ties:
         is_changed = any(side == ASKED and _is_changed(bare(some)) for (side, _), some in ((own, one), (other, two)))
         if len(kinds) > 1 or is_changed or _words(one) and _words(two):
             return True
-        if _words(two):
+        if _words(two) or loose[0] & LED_TO and not _words(one):
             return self._is(own, (two, other[0], loose[0]))
         return self._is(other, (one, own[0], loose[1])) if _words(one) else self._join(own, other)
 
@@ -162,7 +174,7 @@ class _Ties:
         if (bare(written)[0] == "N") != (bare(told)[0] == "N") or own[0] == ASKED and _is_changed(bare(written)):
             return True  # one of them is misread, or the number is another one
         if words and own[0] == ASKED:  # it may have them itself too
-            how = max(how, BARE)
+            how |= BARE
         elif not words <= others:
             return True
         elif words:
@@ -172,13 +184,14 @@ class _Ties:
     def _fit_taken(self, some: Arguments | None, others: Arguments | None, both: Both, loose: Loose) -> bool:
         """The same of what two functions take. What is asked for may lose a qualifier there, or be an array. Of a
         pointer to a member that is asked for no qualifiers count, unless the other function depends on a parameter."""
+        most = STRICT if self.is_msvc else UNCHAINED
         for pair in zip(map(as_parameter, some or ()), map(as_parameter, others or ())):
             is_lost = any(
                 side == ASKED and one is not None and parameter(bare(one)) for side, one in zip(both, pair)
             )  # fmt: skip
             hows = loose
             if None not in pair and pair[0][0] == pair[1][0] == "M":
-                hows = tuple(how or (STRICT, UNCHAINED)[side == ASKED] for side, how in zip(both, loose))
+                hows = tuple(how or (STRICT, most)[side == ASKED] for side, how in zip(both, loose))
             if not is_lost and not self.fit(*pair, both, hows):
                 return False
         return True
@@ -186,7 +199,7 @@ class _Ties:
     def _fit_length(self, one: Type | int, two: Type | int, both: Both, loose: Loose) -> bool:
         """The same of the lengths of two arrays."""
         one, two = (("N", at) if isinstance(at, int) else at for at in (one, two))
-        is_minded = not (parameter(one) and loose[0] or parameter(two) and loose[1])
+        is_minded = not (parameter(one) and loose[0] & LOOSE or parameter(two) and loose[1] & LOOSE)
         return not is_minded or self.fit(one, two, both, loose)
 
     def is_endless(self) -> bool:
@@ -206,9 +219,18 @@ def _is_changed(one: Type) -> bool:
     return one[0] == "N" and not one[4]
 
 
-def are_torn(some: Arguments, given: Arguments) -> bool:
+def are_others(one: Type, two: Type, is_msvc: bool, is_led_to: bool = False) -> bool:
+    """Whether two types surely are not the same, whichever of them is misread. Either may be what a pointer to a
+    member leads to."""
+    if is_led_to:
+        return open_led_to(one, two) is None and open_led_to(two, one) is None
+    return open_types(one, two, is_msvc) is None and open_types(two, one, is_msvc) is None
+
+
+def are_torn(some: Arguments, given: Arguments, is_msvc: bool) -> bool:
     """Whether the arguments of a specialization can't be those that are given, as some parameter in either would
     have to be two types."""
-    ties = _Ties()
-    pairs = [(one, two, (STRICT, LOOSE if is_dependent(one) else STRICT)) for one, two in zip(some, given)]
+    ties = _Ties(is_msvc)
+    hows = (STRICT, LOOSE | AS_WRITTEN), (STRICT, STRICT)
+    pairs = [(one, two, hows[not is_dependent(one)]) for one, two in zip(some, given)]
     return not all(ties.fit(one, two, (GIVEN, ASKED), loose) for one, two, loose in pairs) or ties.is_endless()
