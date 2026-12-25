@@ -66,6 +66,16 @@ class Tree:
         self.load([path])
         return self.cache[path]
 
+    def symbol_files(self, version):
+        """The symbols.txt files of a version that are there: the program's own first, then those of its modules."""
+        base = f"config/{version}"
+        if self.rev is None:
+            found = [p.relative_to(self.repo).as_posix() for p in (self.repo / base).rglob("symbols.txt")]
+        else:
+            found = [p for p in git(self.repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", self.rev, "--", base).split("\0")
+                     if p.endswith("/symbols.txt")]
+        return sorted((p for p in found if p.count("/") in (2, 3)), key=lambda p: (p.count("/"), p))
+
     def grep(self, *args, paths=("src", "include")):
         rev = [self.rev] if self.rev else ["--untracked"]
         cut = len(self.rev) + 1 if self.rev else 0

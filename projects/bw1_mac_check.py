@@ -12,10 +12,14 @@ from projects.bw1_mac_symbols import Mac
 from projects.bw1_mac_tree import HEADER_KINDS, ours, strip_line_comment
 from projects.bw1_mac_types import base_name, same_scope
 from projects.bw1_mac_usage import NullInlinedChecks
+from projects.bw1_mac_virtual import OverrideChecks
 
 
-class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks):
-    def __init__(self, repo, tree, touched, args, main):
+class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks):
+    """`tree` is what is checked and `before` what the change started from; None where there is no change."""
+
+    def __init__(self, repo, tree, touched, args, main, before=None):
+        self.before = before
         self.repo, self.tree, self.touched, self.args, self.main = repo, tree, touched, args, main
         self.errors, self.reviews, self.untouched, self.checklist = [], [], [], []
         self.notes, self.bodies = [], []
@@ -24,6 +28,7 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks):
         self.typedefs, self.claimed_by = set(), defaultdict(dict)
         self.skipped_callees = 0
         self.start_usage()
+        self.start_overrides()
 
     def source(self, path):
         if path not in self.sources:
@@ -32,7 +37,7 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks):
 
     def mac(self, version):
         if version not in self.macs:
-            self.macs[version] = Mac(self.repo, self.main, version)
+            self.macs[version] = Mac(self.repo, self.main, version, self.tree)
         return self.macs[version]
 
     def report(self, level, kind, path, line, text, edited):
@@ -143,19 +148,18 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks):
             return
         if d.template or name.template or d.params is None or name.params is None:
             if d.const != name.const:
-                self.report("error", "signature", path, line, f"{d}: const, Mac has {name}", edited)
+                self.report_signature("error", path, line, d, version, "const", name, edited)
             return
         if d.const != name.const:
-            self.report("error", "signature", path, line, f"{d}: const, Mac has {name}", edited)
+            self.report_signature("error", path, line, d, version, "const", name, edited)
         if len(d.params) != len(name.params):
-            self.report("error", "signature", path, line,
-                        f"{d}: {len(d.params)} parameter(s), Mac has {name}", edited)
+            self.report_signature("error", path, line, d, version, f"{len(d.params)} parameter(s)", name, edited)
             return
         problems = self.type_problems(d, name)
         if problems:
             level = "error" if any(p[0] == "error" for _, p in problems) else "review"
             why = ", ".join(f"#{i} {p[1]}" for i, p in problems)
-            self.report(level, "signature", path, line, f"{d}: {why}; Mac has {name}", edited)
+            self.report_signature(level, path, line, d, version, why, name, edited)
 
     def collect_defines(self, path, added):
         source = self.source(path)

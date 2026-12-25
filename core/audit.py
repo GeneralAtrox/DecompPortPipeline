@@ -137,12 +137,16 @@ def _run_plants(as_json: bool) -> int:
     from modes.mode_plants import run_mode_plants, suites
     from projects.authentic import authentic_sources
     from projects.bw1_mac_null_plants import run_bw1_mac_null_plants
+    from projects.bw1_ref_plants import run_bw1_ref_plants
+    from projects.bw1_split_plants import run_bw1_split_plants
     from projects.msvc_plants import run_msvc_plants
 
     reports = {
         "workspace audit": run_audit_plants(),
         **run_mode_plants(authentic_sources()),
         "BW1 Mac null-vs-inlined": run_bw1_mac_null_plants(),
+        "BW1 Mac change check": run_bw1_ref_plants(),
+        "BW1 dtk split": run_bw1_split_plants(),
     }
     missing = list(suites()[1])
     if (msvc := run_msvc_plants()) is None:

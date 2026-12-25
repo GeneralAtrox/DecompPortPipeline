@@ -1,0 +1,191 @@
+"""Planted faults and controls for the Mac cross-check of a change: overrides, and files read from the wrong revision.
+
+Each fault has to be an ERROR of its own kind, and each control none. They are all in one commit of a small repository,
+whose working tree is on something else.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import re
+import subprocess
+from pathlib import Path
+
+from core.stamp import short_temp_dir
+from projects.bw1_mac_crosscheck import main
+from symbols.plant_report import PlantReport, judge_plants
+
+M119, MCI = "config/BW1M119/symbols.txt", "config/BW1MCI119/symbols.txt"
+MODULE = "config/BW1MCI119/New Module/symbols.txt"
+CASES, BASES = "src/Black/Cases.h", "src/Black/Object.h"
+_SAVE, _MAC_SAVE = "SaveObject(LHOSFile& file, const MapCoords* coords)", "FR8LHOSFileRC9MapCoords"
+
+# The bases as they are before the change. PR #2106's method overrides Object::SaveObject, two classes up.
+OBJECT_H = f"""class LHOSFile;
+class Object
+{{
+public:
+	virtual uint32_t {_SAVE} = 0;
+	virtual void DrawValue(int value);
+	virtual void Count(int first);
+	virtual int GetKind();
+	void Plain(const MapCoords* coords);
+	// virtual void OnlyInAComment(const MapCoords* coords);
+#if 0
+	virtual void Dropped(const MapCoords* coords);
+#endif
+	virtual void Renewed(const MapCoords* coords);
+	virtual void Respelled(const MapCoords* old_name);
+}};
+class Feature : public Object
+{{
+}};
+class Listener
+{{
+	virtual void Hear(const MapCoords* coords);
+}};
+class Unrelated
+{{
+	virtual void Stray(const MapCoords* coords);
+}};
+"""
+_POINT, _MAC_POINT = "(const MapCoords* coords)", "FRC9MapCoords"
+_AFTER = [("Respelled(const MapCoords* old_name)", "Respelled(const MapCoords* coords)"), ("Renewed(const MapCoords* coords)", "Renewed(const MapCell* cell)")]
+
+# name -> (class head, method, Mac's name of it without the class)
+NOT_INHERITED = {
+    "no base at all": ("Lone", f"virtual uint32_t {_SAVE}", f"SaveObject__{{}}{_MAC_SAVE}"),
+    "not virtual, and no base declares it": ("Own : public Feature", f"void Helper{_POINT}", f"Helper__{{}}{_MAC_POINT}"),
+    "the base declares other parameters": ("Other : public Feature", "virtual void DrawValue(MapCell* cell)", "DrawValue__{}Fl"),
+    "the base's method is const-less": ("Constant : public Feature", "virtual int GetKind() const", "GetKind__{}Fv"),
+    "the base's method is not virtual": ("Hides : public Feature", f"virtual void Plain{_POINT}", f"Plain__{{}}{_MAC_POINT}"),
+    "a static method": ("Shared : public Feature", "static void DrawValue(int value)", "DrawValue__{}Fl"),
+    "a base's comment": ("Commented : public Feature", f"virtual void OnlyInAComment{_POINT}", f"OnlyInAComment__{{}}{_MAC_POINT}"),
+    "a base's `#if 0`": ("Disabled : public Feature", f"virtual void Dropped{_POINT}", f"Dropped__{{}}{_MAC_POINT}"),
+    "only an unrelated class has it": ("Stranger : public Feature", f"virtual void Stray{_POINT}", f"Stray__{{}}{_MAC_POINT}"),
+    "the change brings the base": ("Late : public Brought", f"virtual void Bring{_POINT}", f"Bring__{{}}{_MAC_POINT}"),
+    "the change edits the base's signature": ("Edited : public Feature", "virtual void Renewed(const MapCell* cell)", f"Renewed__{{}}{_MAC_POINT}"),
+}
+INHERITED = {
+    "PR #2106: pointer against reference, two classes up": ("CreatureIslesBuilding : public Feature", f"virtual uint32_t {_SAVE}", f"SaveObject__{{}}{_MAC_SAVE}"),
+    "without the word virtual": ("Implicit : public Feature", f"uint32_t {_SAVE}", f"SaveObject__{{}}{_MAC_SAVE}"),
+    "int against long": ("Valued : public Object", "virtual void DrawValue(int value)", "DrawValue__{}Fl"),
+    "another number of parameters": ("Counted : public Object", "virtual void Count(int first)", "Count__{}Fii"),
+    "const against none": ("Kinded : public Object", "virtual int GetKind()", "GetKind__{}CFv"),
+    "the second base": ("Hearing : public Unrelated, public Listener", f"virtual void Hear{_POINT}", f"Hear__{{}}{_MAC_POINT}"),
+    "the change renames a parameter of the base": ("Reader : public Feature", f"virtual void Respelled{_POINT}", f"Respelled__{{}}{_MAC_POINT}"),
+}
+# Free functions, by the symbols.txt that the revision has and the working tree does not, or the reverse.
+_REF_CASES = """// BW1WCI 00500000 BW1MCI119 01700000
+void OnlyInTheCommit();
+// BW1WCI 00500010 BW1MCI119 01000010 (New Module)
+void InANewModule();
+// BW1WCI 00500020 BW1MCI119 01700020
+void OnlyOnTheDisk();
+// BW1WCI inlined BW1MCI119 null
+void NullButNamed();
+"""
+
+
+def _symbol(name: str, address: int) -> str:
+    return f".{name} = .code0:0x{address:08X}; // type:function size:0x10 scope:local\n"
+
+
+def _files() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+    """What the first commit, the change and the working tree after it have."""
+    text, symbols = f"class Brought\n{{\n\tvirtual void Bring{_POINT};\n}};\n", ""
+    for n, (head, method, mac) in enumerate([*NOT_INHERITED.values(), *INHERITED.values()]):
+        name, address = head.split()[0], 0x01100000 + 0x10 * n
+        text += f"class {head}\n{{\n\t// BW1W120 {0x500000 + 0x10 * n:08x} BW1M119 {address:08x}\n\t{method};\n}};\n"
+        symbols += _symbol(mac.format(f"{len(name)}{name}"), address)
+    after = OBJECT_H
+    for old, new in _AFTER:
+        after = after.replace(old, new)
+    anywhere = _symbol("Known__Fv", 0x01000000)
+    disk = anywhere + _symbol("OnlyOnTheDisk__Fv", 0x01700020)
+    commit = anywhere + _symbol("OnlyInTheCommit__Fv", 0x01700000) + _symbol("NullButNamed__Fv", 0x01700030)
+    return ({BASES: OBJECT_H, M119: anywhere, MCI: disk, CASES: "\n"},
+            {BASES: after, M119: symbols, MCI: commit, MODULE: _symbol("InANewModule__Fv", 0x01000010), CASES: text + _REF_CASES},
+            {M119: anywhere, MCI: disk})
+
+
+def _write(repo: Path, files: dict[str, str]) -> None:
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text, encoding="utf-8", newline="\n")
+
+
+def _git(repo: Path, *words: str) -> None:
+    who = ["-c", "user.name=plant", "-c", "user.email=plant@invalid", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
+    subprocess.run(["git", *who, *words], cwd=repo, capture_output=True, timeout=60, check=True, shell=False)
+
+
+def change_repository(repo: Path) -> None:
+    """`start`, then `change` with every case. The working tree has the sources of `change` with old symbols and no module."""
+    before, change, disk = _files()
+    _git(repo, "init", "-q")
+    for name, files in (("start", before), ("change", change)):
+        _write(repo, files)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", name)
+        _git(repo, "tag", name)
+    (repo / MODULE).unlink()
+    (repo / M119).unlink()
+    _git(repo, "commit", "-q", "-a", "-m", "no symbols")
+    _git(repo, "tag", "bare")
+    _write(repo, disk)
+
+
+def crosscheck(repo: Path, *flags: str) -> tuple[int | str, dict[str, str]]:
+    """The exit code, and {level: its lines} of what the command prints."""
+    text = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+    try:
+        with contextlib.redirect_stdout(text):
+            code = main(["--repo", str(repo), "--no-callees", *flags])
+    except SystemExit as error:
+        code = error.code
+    text.seek(0)
+    blocks = re.findall(r"^(ERROR|REVIEW) \(.*\n((?:  .*\n)*)", text.read(), re.MULTILINE)
+    return code, dict(blocks)
+
+
+def _has(lines: str, kind: str, what: str) -> bool:
+    return any(f": {kind}: {what}" in line for line in lines.splitlines())
+
+
+def _method(case: tuple[str, str, str]) -> str:
+    return f"{case[0].split()[0]}::{re.search(r'(\w+)\(', case[1])[1]}("
+
+
+def run_bw1_ref_plants() -> PlantReport:
+    with short_temp_dir("dp-plants:bw1-ref") as repo:
+        change_repository(repo)
+        runs = {dots: crosscheck(repo, "--range", f"start{dots}change") for dots in ("..", "...")}
+        runs["commit"] = crosscheck(repo, "--commit", "change")
+        bare, _ = crosscheck(repo, "--range", "start..bare")
+        _, disk = crosscheck(repo, "--base", "start")
+    errors, reviews = ([levels.get(level, "") for _, levels in runs.values()] for level in ("ERROR", "REVIEW"))
+
+    def is_error(kind: str, what: str) -> bool:
+        return all(_has(lines, kind, what) for lines in errors)
+
+    faults = {f"signature: {name}": not is_error("signature", _method(case)) for name, case in NOT_INHERITED.items()}
+    faults |= {
+        "a symbol that only the working tree has": not is_error("bad-address", "OnlyOnTheDisk"),
+        "`null` on what only the commit's symbols name": not is_error("false-null", "NullButNamed"),
+        "a commit without symbols": not (isinstance(bare, str) and "BW1M119/symbols.txt" in bare),
+        "a range with errors that passes": any(code != 1 for code, _ in runs.values()),
+        "a symbol that the working tree lacks, in its own check": not _has(disk.get("ERROR", ""), "bad-address", "OnlyInTheCommit"),
+    }
+    controls = {
+        f"inherited: {name}": all(
+            not _has(bad, "signature", _method(case)) and any(_method(case) in line and "; inherited: it overrides `virtual " in line for line in doubt.splitlines())
+            for bad, doubt in zip(errors, reviews))
+        for name, case in INHERITED.items()
+    }
+    controls |= {
+        "a symbol that only the commit has": not any("OnlyInTheCommit" in lines for lines in errors),
+        "a module that only the commit has": not any("InANewModule" in lines for lines in errors),
+        "the working tree's symbol, in its own check": "OnlyOnTheDisk" not in disk.get("ERROR", ""),
+    }
+    return judge_plants(faults, controls)

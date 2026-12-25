@@ -1,0 +1,115 @@
+"""Whether a method overrides a virtual one of a base class that was there before the change.
+
+An override has to spell its base's parameters: with the types that Mac's symbol has, it would be another function and
+the vtable would keep the base's. So where Mac disagrees with such a method, the fault, if there is one, lies in the
+base's declaration, and the change that adds the override can't mend it on its own.
+"""
+from __future__ import annotations
+
+import re
+
+from projects.bw1_mac_null import is_guarded_for, line_guards
+from projects.bw1_mac_source import WORDS, Source
+from projects.bw1_mac_tree import ours
+from projects.bw1_mac_types import base_name
+
+_HEAD = r"\b(class|struct)[[:space:]]+[A-Za-z_]"
+_FORWARD = re.compile(r"^\s*(?:friend\s+)?(?:class|struct)\s+[\w:]+\s*;")
+
+
+def is_left_out(source, line, version):
+    """Whether an `#if` keeps a line out of a Mac version, `#if 0` included."""
+    guards = line_guards(source)[0][line]
+    return is_guarded_for(guards, version) or any(re.sub(r"[\s()]", "", one) in ("0", "false", "!1", "!true") for one in guards)
+
+
+def signature(d):
+    return d.name, d.params, d.const
+
+
+class OverrideChecks:
+    """The part of `Checker` that looks a method up in the bases of its class."""
+
+    def start_overrides(self):
+        self.class_files = None  # {word: files with a class head that has it}
+
+    def files_of(self, name):
+        """The files that may define a class. One search of the tree serves every class."""
+        if self.class_files is None:
+            self.class_files = {}
+            for hit in self.tree.grep("-E", _HEAD):
+                path, _, text = hit.partition(":")
+                if ours(path) and not _FORWARD.match(text):
+                    for word in re.findall(r"\w+", re.split(r"(?<!:):(?!:)|\{", text)[0]):
+                        self.class_files.setdefault(word, set()).add(path)
+        return sorted(self.class_files.get(name, ()))
+
+    def definitions(self, scope, version):
+        """[(source, its direct bases)] for each definition of a class that is compiled into a Mac version."""
+        found = []
+        for path in self.files_of(scope[-1]):
+            source = self.source(path)
+            if scope in source.bases:
+                found.append((source, [name for line, name in source.bases[scope] if not is_left_out(source, line, version)]))
+        return found
+
+    def resolve(self, scope, name, version):
+        """The scope of a base class as the class names it: looked for from the innermost enclosing scope outwards."""
+        parts = tuple(base_name(p) for p in name.split("::") if p)
+        for depth in range(len(scope) - 1, -1, -1):
+            if self.definitions((*scope[:depth], *parts), version):
+                return (*scope[:depth], *parts)
+        return None
+
+    def was_there(self, source, d):
+        """Whether the change left a declaration as it was: else it could bring the base that excuses its override."""
+        added = self.touched.get(source.path, ((), ()))[0]
+        if self.args.all or not any(n in added for n in range(d.start, d.head_end + 1)):
+            return True
+        before = Source(source.path, self.before.text(source.path)) if self.before else None
+        return before is not None and any(
+            o.virtual and o.scope == d.scope and signature(o) == signature(d) for o in before.decls)
+
+    def overridden(self, d, version):
+        """(source, Decl) of the nearest `virtual` declaration that d overrides, or None."""
+        if not d.scope or d.params is None or d.template or d.name.startswith("__") or re.search(r"\bstatic\b", d.head):
+            return None
+        start = tuple(base_name(p) for p in d.scope)
+        level, seen = [start], {start}
+        while level:
+            above = []
+            for scope in level:
+                for _, bases in self.definitions(scope, version):
+                    above += [one for name in bases if (one := self.resolve(scope, name, version)) and one not in seen]
+            level = list(dict.fromkeys(above))
+            seen.update(level)
+            for scope in level:
+                for source, _ in self.definitions(scope, version):
+                    for o in source.declared.get(d.name, ()):
+                        if (o.virtual and o.kind == "function" and tuple(base_name(p) for p in o.scope) == scope and signature(o) == signature(d)
+                                and not o.tparams.intersection(re.findall(r"\w+", " ".join(o.params)))
+                                and not is_left_out(source, o.start, version) and self.was_there(source, o)):
+                            return source, o
+        return None
+
+    def is_on_mac(self, source, d, version):
+        """Whether the symbol that a declaration's own comment gives has just its signature."""
+        for line in d.comments:
+            want, word, module = self.slot(source.comments[line])
+            if want == version and word and word not in WORDS:
+                found = self.mac(version).by_address.get((module, int(word, 16)), ())
+                return any(s.function and not s.anonymous and s.name.name == d.name and self.identical(d, s.name) for s in found)
+        return False
+
+    def report_signature(self, level, path, line, d, version, why, name, edited):
+        """A signature that Mac does not have: an error, or a review where d can't have another one."""
+        text = f"{d}: {why}{';' if why[0] == '#' else ','} Mac has {name}"
+        if level == "error" and (found := self.overridden(d, version)):
+            source, base = found
+            level = "review"
+            text += f"; inherited: it overrides `virtual {base}` ({source.path}:{base.start}) and has to have its signature, "
+            if self.is_on_mac(source, base, version):
+                text += "which Mac has there too: check whether Mac's function here is an overload, with another address for the override"
+            else:
+                text += "so only a change of the base's declaration, with all its overrides, can follow Mac"
+        self.report(level, "signature", path, line, text, edited)

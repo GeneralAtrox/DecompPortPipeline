@@ -32,6 +32,7 @@ FOLDERS = ["config/BW1M119", "config/BW1MCI119", "config/BW1W120", "config/BW1WC
 CASES = "src/Black/MacCrosscheckCases.h"
 PINNED = "42bc45b53e3b4327706c7ec48a960ec6c4f99637"  # the tree whose faults the last test names
 NEW_KINDS = "data-inlined|inlined-on-excluded|inlined-without-use|inline-marked-null|unjustified-null"
+INHERITED = "; inherited: it overrides "
 NULL_DATA = r"^  Mac null  [^(]+  \("  # a line of the checklist without a parameter list
 WHOLE_TREE_S = 15.0
 
@@ -385,16 +386,15 @@ def test_plant_the_real_tree_and_the_checkouts_own_script(work):
         (clone / program).write_bytes((BW1_ROOT / program).read_bytes())
     flags = ["--repo", clone, "--all", "--no-callees"]
     old, new = (python(clone, script, *flags) for script in (ORIGINAL, SCRIPT))
-    kept = [
-        [line for line in done.stdout.splitlines() if not re.search(rf": (?:{NEW_KINDS}): |{NULL_DATA}|^(?:ERROR|REVIEW|SKIPPED: Windows)|^mac-crosscheck: ", line)]
-        for done in (old, new)
-    ]
+    others = re.compile(rf": (?:{NEW_KINDS}): |{NULL_DATA}|^(?:ERROR|REVIEW|SKIPPED: Windows)|^mac-crosscheck: ")
+    kept = [sorted(line.split(INHERITED)[0] for line in done.stdout.splitlines() if not others.search(line)) for done in (old, new)]
     assert kept[0] == kept[1] and len(kept[0]) > 1000
+    signatures = [{one for one in listed(done.stdout, "ERROR") if one[0] == "signature"} for done in (old, new)]
+    assert len(signatures[0] - signatures[1]) == new.stdout.count(INHERITED) > 0, "only an override became a review"
     assert (old.returncode, old.stderr) == (new.returncode, new.stderr)
     errors = listed(new.stdout, "ERROR")
     assert ("data-inlined", "src/Black/PSysFireball.cpp", 34) in errors
     assert {("inline-marked-null", "src/Black/Base.cpp", line) for line in (106, 108, 137)} <= errors
     assert {("inlined-without-use", "src/Black/Abode.h", 356), ("inlined-without-use", "src/Black/Climate.h", 185)} <= listed(new.stdout, "REVIEW")
     assert {path for kind, path, _ in errors if kind == "inlined-without-use"} <= {"src/Lionhead/LH3DLib/development/Font.cpp"}
-    seconds = float(re.search(r"\((\d+\.\d+)s\)\s*$", new.stdout)[1])
-    assert "whole tree" in new.stdout and seconds < WHOLE_TREE_S
+    assert "whole tree" in new.stdout and float(re.search(r"\((\d+\.\d+)s\)\s*$", new.stdout)[1]) < WHOLE_TREE_S

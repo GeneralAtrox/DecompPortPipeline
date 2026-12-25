@@ -10,7 +10,7 @@ ERROR (exit 1):
   missing-slot   an added address comment (`// BW1W...`, `win1.41`) has no BW1M119 address, `null` or `inlined`
   bad-address    the Mac address is no symbol there, or a function comment points at data (or the reverse)
   name           the Mac symbol at that address has another class or function name
-  signature      it has other parameters or const-ness
+  signature      it has other parameters or const-ness, and C++ lets the declaration change: see `signature` below
   false-null     `null`/`inlined`, but BW1M119 (BW1WCI comments: BW1MCI119) has the function or data, in the main
                  symbols.txt or any module's. Looked up by the declaration's class and name and by the name the
                  Windows symbols.txt has at that address, so a placeholder on one side does not hide it. An overload,
@@ -25,7 +25,9 @@ REVIEW (exit 0, or 1 with --strict):
   false-null     the same, where only the name agrees: another template instance, or parameters that do not fit
   unparsed       `null`/`inlined` on something this script cannot name: check it by hand
   moved          `null`/`inlined`, but a similarly named class or function on Mac is still unclaimed
-  signature      a type this script cannot resolve, or `uint32_t`/`int32_t`/... where Mac has a `long`
+  signature      a type this script cannot resolve, or `uint32_t`/`int32_t`/... where Mac has a `long`. Also any mismatch
+                 of an override that has the very signature of a `virtual` declaration in a base class, if the change
+                 did not bring that one: with another signature it would override nothing. The base is what to check
   inlined-without-use  `inlined`, but the Windows binary never calls the function's body directly. That is no proof of
                  `null`: its callers may contain it. Look for its byte pattern in them before choosing. Also a
                  function that nothing in the sources uses, where that binary is absent or the function is inline
@@ -44,8 +46,9 @@ CHECKLIST        names Mac cannot confirm (`null` functions and data, new #defin
   python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout --range origin/main..my-branch
   python -m projects.bw1_mac_crosscheck --repo C:/path/to/checkout --all --no-callees    # audit the whole tree
 
-Symbols, the Mac binary and the Windows ones (orig/BW1W*) always come from the checkout on disk (a worktree without orig/ uses the main
-checkout's); with --commit/--range the sources and Windows symbols come from that revision. Virtual calls go through a vtable on
+With --commit/--range every file of the repository comes from the checked revision: the sources, configure.py and each
+symbols.txt, Mac's and Windows'. Else they come from the working tree. Only the binaries (orig/) always come from the disk; a
+worktree without orig/ uses the main checkout's. Virtual calls go through a vtable on
 Mac and are not named there, so an unqualified call of any `virtual` name is never reported as absent.
 """
 from __future__ import annotations
@@ -91,7 +94,7 @@ def main(argv=None):
     start = time.monotonic()
 
     repo = (args.repo or Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())).resolve()
-    if not (repo / "config" / "BW1M119" / "symbols.txt").is_file():
+    if not (repo / ".git").exists() or not (args.commit or args.range or (repo / "config" / "BW1M119" / "symbols.txt").is_file()):
         sys.exit(f"Not a bw1-decomp checkout: {repo}")
     main_checkout = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).parent
 
@@ -120,7 +123,7 @@ def main(argv=None):
         print(f"mac-crosscheck: {what}: no changed sources. PASS ({time.monotonic() - start:.1f}s)")
         return 0
 
-    checker = Checker(repo, Tree(repo, new), touched, args, main_checkout)
+    checker = Checker(repo, Tree(repo, new), touched, args, main_checkout, None if args.all else Tree(repo, old))
     checker.run()
 
     print_entries("ERROR", checker.errors)

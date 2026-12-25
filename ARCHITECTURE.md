@@ -51,7 +51,7 @@ D:\DecompilePipeline\
 ├── config.json                   # Default model, token, attempt, worker & RAM-brake settings
 ├── config.local.json             # Git-ignored local paths (zword, ghidra, llvm, compilers, short_tmp)
 ├── machines.local.json           # Distributed hosts (local, Laptop2, MAGNUS)
-├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify | x360-probe | x360-verify
+├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify | x360-probe | x360-verify | bw1-split
 │
 ├── core/
 │   ├── codec.py                  # Strict JSON decoding (duplicate/unknown keys, BOM, exact types) into typed records
@@ -165,7 +165,7 @@ D:\DecompilePipeline\
 │   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
-│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1_mac_null_plants.py` and `projects/msvc_plants.py`
+│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1_mac_null_plants.py`, `projects/bw1_ref_plants.py`, `projects/bw1_split_plants.py` and `projects/msvc_plants.py`
 │   ├── audit_checks.py          # The checks of the audit
 │   ├── audit_fixture.py         # One small, sound workspace for those plants and the tests
 │   ├── audit_plants.py          # Tampered workspaces to reject
@@ -416,6 +416,11 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_types.py         # CodeWarrior's mangled names, C++ types, and whether two of them agree
 │   ├── bw1_mac_pef.py           # The Mac executable's PEF containers as data: code and imports
 │   ├── bw1_mac_tree.py          # Files of a checkout on disk or at a revision, and the lines a change edits
+│   ├── bw1_mac_virtual.py       # Whether a wrong signature is inherited: the virtual of a base class that a declaration overrides
+│   ├── bw1_ref_plants.py        # Planted faults and positive controls for the cross-check of a revision and of overrides, for `dp.py audit --plant`
+│   ├── bw1_split_check.py       # `dp.py bw1-split`: whether a second `dtk coff split` leaves a build's config alone, in a temp folder
+│   ├── bw1_split_plants.py      # Planted faults and positive controls for it, for `dp.py audit --plant`
+│   ├── bw1_cli.py               # `dp.py bw1-split` (`--repo`, `--base`, `--build`)
 │   ├── bw1_comments.py          # The comments that it writes itself, by their whole form
 │   ├── bw1_mac_null.py          # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `bw1_mac_usage.py`
 │   ├── bw1_mac_data_use.py      # Whether a name in a function body is a use of a global or class `static`, for `bw1_mac_null.py`
@@ -545,6 +550,7 @@ D:\DecompilePipeline\
     ├── test_apple_xbox_formats.py
     ├── test_broker_and_starter.py
     ├── test_bw1_mac_crosscheck.py
+    ├── test_bw1_change_checks.py
     ├── test_bw1_mac_null.py
     ├── test_cleanroom_plants.py
     ├── test_compilers_and_polish.py
