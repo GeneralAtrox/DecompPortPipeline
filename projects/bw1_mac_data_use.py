@@ -17,12 +17,16 @@ _WORD = r"[A-Za-z_][\w:]*(?:<[^;{}()]*>)?"
 _TYPE = rf"(?!{_KEYWORDS}\b){_WORD}(?: {_WORD})*(?: ?[*&](?!&) ?(?:const\b)?)*"
 _DECLARES = re.compile(rf"{_TYPE}|{_TYPE} ?\b[A-Za-z_]\w*\b(?! ?::).*, ?(?:[*&] ?)*")  # `int NAME`, `int a = 1, *NAME`
 _LABEL = re.compile(r"(?:case\b.*?(?<!:)|\w+ ?):(?!:) ?")
+_PREFIX = re.compile(r"(?:(?:const|volatile|static|register|extern|mutable|typedef|struct|class|union|enum)\b ?)+")
+_AFTER_PREFIX = re.compile(r"\s*(?:::|[*&])|\s+[A-Za-z_]")  # `const NAME* p` names a type, and `const NAME = 1` a variable
 _AS_TYPE = re.compile(r"\s*(?:::|[*&]+\s*[)>,])|\s+[A-Za-z_]")  # `NAME::x`, `(NAME*)`, `NAME x`
 _POINTER = r"\s*(?:(?:\*|&(?!&))\s*)+[A-Za-z_]\w*\s*"
 _POINTER_TO = re.compile(rf"{_POINTER}(?:[;,(]|=(?!=))")  # `NAME* x;`, where a statement starts
 _POINTER_IF = re.compile(rf"{_POINTER}=(?!=)")  # `if (NAME* x = y)`: a condition declares nothing without a value
 _LAST_WORD = re.compile(r"\b[A-Za-z_]\w*$")
-_NO_ARGUMENTS = re.compile(r"[;{}?=]|\|\||&&(?!\s*(?:[>,]|$))")  # `a < b && c > ::NAME` compares
+_NO_ARGUMENTS = re.compile(  # `a < b && c > ::NAME` and `a ? b < c : d > ::NAME` compare
+    r"[;{}?]|(?<![=!<>])=(?!=)|(?<!:):(?!:)|\|\||&&(?!\s*(?:[>,]|$))")
+_BRACKET = re.compile(r"<<|<=|>=|->|>>(?=\s*[\w(])|[()\[\]<>]")  # `>>` closes two lists, unless a number follows it
 _GROUP = re.compile(r"\([^()]*\)|\[[^\[\]]*\]|\{[^{}]*\}")
 _MARKERS = re.compile("[\x01-\x03]")
 
@@ -44,14 +48,18 @@ def _is_parameter(caller: Decl, name: str) -> bool:
 
 
 def _opening(text: str) -> int:
-    """Where the `>` or `)` at the end of a text was opened, or -1. In round brackets, `<` and `>` only compare."""
+    """Where the `>` or `)` at the end of a text was opened, or -1. In round brackets, `<` and `>` only compare.
+
+    So does a `<` after anything but a name: `A<1 < 2>` is opened after the `A`."""
     open_ = {")": "(", "]": "[", ">": "<"}
     closers: list[str] = []
-    for at in range(len(text) - 1, -1, -1):
-        token = text[at]
-        if token in ")]" or token == ">" and closers[-1:] in ([], [">"]):
+    for found in reversed(list(_BRACKET.finditer(text))):
+        token, at = found[0], found.start()
+        if token in (")", "]") or token == ">" and closers[-1:] in ([], [">"]):
             closers.append(token)
-        elif token in "([" or token == "<" and closers[-1] == ">":
+        elif not closers:
+            return -1
+        elif token in ("(", "[") or token == "<" and closers[-1] == ">" and _LAST_WORD.search(text[max(0, at - 200):at].rstrip()):
             if open_[closers.pop()] != token:
                 return -1
             if not closers:
@@ -65,7 +73,7 @@ def _qualifier(text: str) -> tuple[str, ...] | None:
     while (text := text.rstrip()).endswith("::"):
         text = text[:-2].rstrip()
         closer, at = text[-1:], _opening(text) if text.endswith((">", ")")) else len(text)
-        if closer == ">" and (at < 0 or _NO_ARGUMENTS.search(_statement(text[at + 1:-1]))):
+        if closer == ">" and (at < 0 or _NO_ARGUMENTS.search(_outside(text[at + 1:-1]))):
             return names  # `a > ::NAME`
         word = _LAST_WORD.search(text[:max(at, 0)].rstrip())
         if closer == ")":  # `(float)::NAME` and `if (a) ::NAME = b`, or else a macro
@@ -76,11 +84,17 @@ def _qualifier(text: str) -> tuple[str, ...] | None:
     return names
 
 
-def _statement(text: str) -> str:
-    """The start of a statement on one line: without labels, and without what stands in brackets."""
+def _outside(text: str) -> str:
+    """A text on one line, without what stands in brackets."""
     text = " ".join(_MARKERS.sub(" ", text).split())
     while (shorter := _GROUP.sub("", text)) != text:
         text = shorter
+    return text
+
+
+def _statement(text: str) -> str:
+    """The start of a statement on one line: without labels, and without what stands in brackets."""
+    text = _outside(text)
     while label := _LABEL.match(text):
         text = text[label.end():]
     return text.strip()
@@ -115,14 +129,15 @@ def _is_variable(body: str, at: int, name: str) -> bool:
             before = _statement(body[top.start:m.start()])
             condition = top.keyword in ("if", "while", "switch")
             assigns = not condition or re.match(r"\s*=(?!=)", after)
-            if top.declares and assigns and _DECLARES.fullmatch(before):
+            prefixed = _PREFIX.fullmatch(before)
+            if top.declares and assigns and _DECLARES.fullmatch(before) and not (prefixed and _AFTER_PREFIX.match(after)):
                 if m.start() == at:
                     return False
                 if not re.match(r"extern\b", before):
                     next(one for one in reversed(blocks) if one.bracket == "{").hides = True
             elif m.start() == at:
                 pointer = _POINTER_IF if condition else _POINTER_TO
-                kind = _AS_TYPE.match(after) or top.declares and not before and pointer.match(after)
+                kind = prefixed or _AS_TYPE.match(after) or top.declares and not before and pointer.match(after)
                 return not kind and not any(one.hides for one in blocks)
     return False
 
