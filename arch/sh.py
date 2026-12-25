@@ -6,7 +6,8 @@ from typing import Literal, Sequence
 import capstone
 
 from arch.base import ArchAdapter, ArchError, DecoderPool, FrameInfo, InsnView, PcRelField
-from arch.sh_code import NOP, branch_of, halfwords, pool_load, sign_extend, sweep
+from arch.sh_code import sweep
+from arch.sh_insns import NOP, branch_of, halfwords, pool_load, sign_extend
 from core.schema import RelocSite
 
 _MAX_ALIGNMENT = 32

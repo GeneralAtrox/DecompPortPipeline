@@ -11,11 +11,11 @@ from difflib import SequenceMatcher
 from typing import Mapping, NamedTuple
 
 from arch import get_adapter
-from arch.sh_code import branch_of, pool_load
+from arch.sh_code import CodeText, Reach, follow
+from arch.sh_insns import branch_of, pool_load
 from core.schema import RelocSite
 from formats import BinaryImage, ObjectUnit
 from matching.sh_link import link
-from matching.sh_pool import CodeText, Reach, follow
 
 _MAX_DIFFERENCES = 12
 _NEARLY = 0.999

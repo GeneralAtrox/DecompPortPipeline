@@ -14,12 +14,14 @@ from arch.sh_code import sweep
 from compilers.sh2_drivers import compile_once, find_compiler
 from formats import FormatError, load_flat_image, parse_elf_object
 from formats.sysrof import parse_sysrof_object
-from matching.sh_fixtures import BSS, BSS_VA, TEXT_VA
+from matching.sh_fixtures import BSS, BSS_VA, DATA, DATA_VA, TEXT_VA
 from matching.sh_link import link
 from matching.sh_pool import build_sh_code_map
 from matching.sh_review_plants import damaged, damaged_sysrof
 from matching.sh_verify import LAYOUT
+from projects.sh2_c_text import read_c
 from projects.sh2_lint import LOCAL_EXTERN, lint_externals, read_workspace
+from projects.sh2_splits import per_branch
 
 ROBOPIT = Path("C:/Projects/Phangrade/Integrations/SegaSaturn/Robopit/research/ws-main/binary/image.bin")
 SWITCH = """int g;
@@ -116,12 +118,16 @@ def judge(tmp_path, capsys):
         made = compile_once(compiler(name), game, headers={"game.h": header}).unit()
         code = next(section.name for section in made.sections if section.executable)
         addresses = {key: va["va"] if isinstance(va, dict) else va for key, va in symbols.items()}
-        linked = link(made, {code: TEXT_VA, BSS: BSS_VA}, addresses)
+        linked = link(made, {code: TEXT_VA, DATA: DATA_VA, BSS: BSS_VA}, addresses)
         assert not linked.errors
         for folder, file, text in (("src", "a.c", source), ("include", "game.h", header)):
             (tmp_path / folder).mkdir()
             (tmp_path / folder / file).write_text(text)
-        (tmp_path / "image.bin").write_bytes(linked.sections[code].data)
+        image = linked.sections[code].data
+        if DATA in linked.sections and (data := linked.sections[DATA].data):
+            image = image.ljust(DATA_VA - TEXT_VA, b"\0") + data
+            unit = {"data_va": DATA_VA, "data_size": len(data), **unit}
+        (tmp_path / "image.bin").write_bytes(image)
         row = {
             "source": "src/a.c", "va_start": TEXT_VA, "va_end": linked.sections[code].end,
             "functions": [{"name": "f", "va": TEXT_VA}], **unit,
@@ -300,3 +306,95 @@ def test_every_switch_of_the_game_is_found():
         pytest.skip(f"{ROBOPIT} is missing")
     tables = sweep(ROBOPIT.read_bytes(), 0x06000000, ">").tables
     assert (len(tables), sum(len(table.targets) for table in tables)) == (110, 1307)
+
+
+# --- the fourth gate -----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("game", "source", "second", "distance"),
+    [
+        ("short first[4]", "short first[3]", "int second[2]", 8), ("char first[4]", "char first[1]", "int second[2]", 4),
+        ("short first[3]", "short first[4]", "int second[2]", 8), ("char first[4]", "char first[1]", "char second[8]", 4),
+    ],
+)  # fmt: skip
+def test_the_size_of_the_next_array_settles_no_size(judge, game, source, second, distance):
+    symbols = {"first": BSS_VA, "second": {"va": BSS_VA + distance, "size": 8}}
+    header = f"extern {game.split('[')[0]}[]; extern {second.split('[')[0]}[];\n"
+    texts = [near(text).replace("int second[2]", second) for text in (game, source)]
+    code, out = judge(GNU, header, *texts, symbols, bss_size=distance + 8)
+    assert code == 1 and LAYOUT in out
+
+
+@pytest.mark.parametrize(("distance", "size"), [(18, None), (16, 16)])
+def test_static_arrays_are_accepted_beside_a_common_one(judge, distance, size):
+    """Two bytes in front of `short shared[4]` are another file's; where there are none, the size of
+    `local` must be given."""
+    source = "static int local[4]; short shared[4];\nint f(int a) { return local[a] + shared[a]; }\n"
+    symbols = {"shared": {"va": BSS_VA + distance, "size": 8}}
+    symbols |= {"local": {"va": BSS_VA, "size": size}} if size else {}
+    code, out = judge(GNU, "extern short shared[];\n", source, source, symbols, bss_va=BSS_VA, bss_size=24)
+    assert code == 0, out
+
+
+BESIDE = "int hidden(int), x = (int)sizeof(struct { int a; });\nint f(int a) { return a + x + (int)sizeof(hidden(1)); }\n"
+UNUSED = "int work(int), hidden(int), x = (int)sizeof(struct { int a; });\nint f(int a) { return a + x; }\n"
+BEHIND_CAST = "int f(int a) { return a + (int)sizeof((int)(hidden)(1)); }\n"
+BEHIND_EQUALS = """typedef int F(int);
+int f(int a) { F *p = 0; __typeof__(*(a == 0 ? p : 0)) hidden; return a + (int)sizeof(&hidden); }
+"""
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [(name, source) for source in (BESIDE, UNUSED) for name in ALL]
+    + [(SHC, BEHIND_CAST), ("shc_5.0_r26", BEHIND_CAST), (GNU, BEHIND_EQUALS)],
+)
+def test_a_name_hides_behind_no_type_cast_or_operator(judge, name, source):
+    code, out = judge(name, "int work(int);\n", source, source, {"x": DATA_VA})
+    assert code == 1 and LOCAL_EXTERN in out and out.count("ERR_") == out.count(LOCAL_EXTERN)
+
+
+CASTS = """int f(int x) {
+  int a = (int)(short)x;
+#ifdef FLAG_A
+  if (a == 1) { a += 1; }
+#endif
+#ifdef FLAG_B
+  if (a == 2) { a += 2; }
+#endif
+  return a;
+}
+"""
+CASES = " ".join(f"case {i}: return b + {3 * i + 1};" for i in range(3, 16))
+LOOP = f"""int f(unsigned int a, unsigned int b) {{
+  if (a <= 2) goto loop;
+bad: return -1;
+loop: switch (a) {{
+  case 0: a = b; break; case 1: return b + 4; case 2: a = b + 1; break; {CASES} default: goto bad; }}
+  goto loop;
+}}
+"""
+AROUND = f"""int f(int a, int b) {{
+  if (a <= 3) goto sw;
+def: return -1;
+sw: switch (VALUE) {{
+  case 0: return b + 1; case 1: return b + 4; case 2: return b + 7; {CASES} default: goto def; }}
+}}
+"""
+SWITCHES = [LOOP, *(AROUND.replace("VALUE", v) for v in ("a & 15", "(unsigned char)a", "(short)a", "a"))]
+
+
+@pytest.mark.parametrize(("name", "source"), [(n, s) for s in (CASTS, *SWITCHES) for n in ALL])
+def test_casts_and_limited_switches_are_accepted(judge, name, source):
+    code, out = judge(name, "int work(int);\n", source, source, {})
+    assert code == 0, out
+    unit = compile_once(compiler(name), source, ["-O2"] if name == GNU else []).unit()
+    text = next(section for section in unit.sections if section.executable)
+    assert both_ways(text.data, TEXT_VA, [TEXT_VA]) == ([[], []] if source == CASTS else [[16], [16]])
+
+
+def test_a_type_with_an_attribute_goes_on_behind_its_bracket():
+    source = b"struct __attribute__((aligned(4))) S { int a; }\n#ifdef A\n*one;\n#else\ntwo;\n#endif\n"
+    found = "".join(token.text for token in per_branch(read_c("a.c", source).tokens)[0])
+    assert found.count("S{inta;}") == 2

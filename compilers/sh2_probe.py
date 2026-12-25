@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from arch import get_adapter
-from arch.sh_code import NOP, Table, branch_of, halfwords, pool_load, sweep
+from arch.sh_code import Table, sweep
+from arch.sh_insns import NOP, branch_of, halfwords, pool_load
 from core.cleanroom import assert_clean_room_path
 from formats import BinaryImage, FormatError, SectionView
 

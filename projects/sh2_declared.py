@@ -76,11 +76,11 @@ def text_at(tokens: Sequence[Token], at: int) -> str:
 
 def opened(tokens: Sequence[Token], at: int) -> list[Token] | None:
     """The names between the `struct` at `at` and its `{`, or None if it opens none. Any name but
-    the tag is a macro: `struct PACKED Actor {`."""
+    the tag is a macro: `struct PACKED Actor {`. `struct Actor f(int a) {` begins a function."""
     names, at = [], at + 1
     while at < len(tokens):
         if tokens[at].text == "{":
-            return names
+            return names if len(names) < 2 or tokens[at - 1].text != ")" else None
         if tokens[at].text == "(":
             at = behind(tokens, at)
         elif tokens[at].kind == "name":
@@ -226,7 +226,7 @@ def file_level(
         if depth:
             depth += (token.text == "{") - (token.text == "}")
             body.append(token)
-            if depth == 0 and head and head[-1].text != "=" and function_of(head, types):
+            if depth == 0 and head and _may_have_body(head) and function_of(head, types):
                 found.append((head, body))
                 statement = []
             elif depth == 0:
@@ -246,6 +246,20 @@ def file_level(
     if depth and head:
         return [*found, (head, body)]  # a macro may have the bracket that is missing
     return [*found, (statement, None)] if statement else found
+
+
+def _may_have_body(head: Sequence[Token]) -> bool:
+    """Whether a `{` behind `head` can begin a function, and not a type or a value: those stand in
+    a bracket, behind a `=`, or behind `struct` and its name."""
+    depth = 0
+    for token in head:
+        depth += (token.text in OPEN) - (token.text in CLOSE)
+        if depth == 0 and token.text == "=":
+            return False
+    at = len(head) - 1
+    while at > 0 and head[at].kind == "name" and head[at].text not in TYPE_WORDS:
+        at -= 1
+    return depth == 0 and head[at].text not in TYPE_WORDS
 
 
 def _old_style(

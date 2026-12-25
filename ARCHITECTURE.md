@@ -202,7 +202,8 @@ D:\DecompilePipeline\
 │   ├── mips.py                   # VR4300, R3000A, R5900 EE MMI/VU0, Allegrex (HI16/LO16/GP/delay slots)
 │   ├── arm.py                    # ARM7/9/v6K/v7 (ARM+Thumb interwork) & AArch64 (ADRP/ADD pairs)
 │   ├── sh.py                    # `ShAdapter` for `sh2_be` and `sh4_le`: relocation fields, frames of SHC and GNU C, padding
-│   ├── sh_code.py               # SuperH branches, PC-relative loads and the forms of switch dispatch that compilers make
+│   ├── sh_insns.py              # Single SuperH instructions: branches and PC-relative loads
+│   ├── sh_code.py               # Follows SuperH code through its branches and the forms of switch dispatch that compilers make
 │   ├── sh_values.py             # Which registers hold the same value, and what limit a comparison and its branch put on it
 │   └── superh_m68k.py            # SH-2, SH-4 (mova/literal pools/FPSCR), 680x0, Cell SPU
 │
@@ -296,10 +297,11 @@ D:\DecompilePipeline\
 │   ├── sh_standin.py            # Checks some functions of a file, with the game's own bytes for the others; never proof of the file
 │   ├── sh_function.py           # How near one function is to the game's while names may stand for any address; only for the probe
 │   ├── sh_fixtures.py           # Four small SuperH objects made by hand in SYSROF, ELF and COFF, and what a game has for them
-│   ├── sh_plants.py             # 32 faults that `dp.py sh2-verify --plant` must refuse, and the 13 files that it must accept
+│   ├── sh_plants.py             # 39 faults that `dp.py sh2-verify --plant` must refuse, and the 17 files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data
 │   ├── sh_gate_plants.py        # Five more, from its second gate: common symbols, other branches of `#if`, `({ ... })`, foreign switch bounds
 │   ├── sh_confirm_plants.py     # Six more, from its third gate: sizes behind an alignment, calls outside functions, divided statements, `__typeof__`, limits of other values
+│   ├── sh_recheck_plants.py     # Seven more, from its fourth gate: sizes in front of a known one, names behind types, casts and operators, switches cut short, extra functions
 │   ├── sh_outcomes.py           # What a checker made of a SuperH plant, and whether that is the refusal that was wanted
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
@@ -494,6 +496,7 @@ D:\DecompilePipeline\
     ├── test_sandbox_and_orch.py
     ├── test_schema.py
     ├── test_sh2_formats_and_verify.py
+    ├── test_sh2_loops.py
     ├── test_sh2_review.py
     ├── test_short_temp.py
     ├── test_sizes_and_reqs.py

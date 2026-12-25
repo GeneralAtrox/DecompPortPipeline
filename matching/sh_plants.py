@@ -26,6 +26,7 @@ from matching.sh_outcomes import (
     linted,
     with_content,
 )
+from matching.sh_recheck_plants import RECHECK_CONTROLS, RECHECK_FAULTS
 from matching.sh_review_plants import REVIEW_CONTROLS, REVIEW_FAULTS
 from matching.sh_standin import verify_with_standins
 from matching.sh_verify import (
@@ -277,6 +278,7 @@ FAULTS: dict[str, Callable[[], list[Outcome]]] = {
     **REVIEW_FAULTS,
     **GATE_FAULTS,
     **CONFIRM_FAULTS,
+    **RECHECK_FAULTS,
 }
 
 
@@ -310,6 +312,7 @@ CONTROLS: dict[str, Callable[[], list[str]]] = {
     **REVIEW_CONTROLS,
     **GATE_CONTROLS,
     **CONFIRM_CONTROLS,
+    **RECHECK_CONTROLS,
 }
 
 

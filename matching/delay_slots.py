@@ -9,7 +9,7 @@ import re
 from collections.abc import Callable, Iterable, Sequence
 from typing import Literal
 
-from arch.sh_code import branch_of, pool_load
+from arch.sh_insns import branch_of, pool_load
 
 DELAY_SLOT_STYLE = (
     "MIPS/SH-4 delay slot: the instruction after a branch executes before the jump takes effect."

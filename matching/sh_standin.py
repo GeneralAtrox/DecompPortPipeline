@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from typing import Collection, Mapping
 
 from arch.sh import KINDS
-from arch.sh_code import PoolLoad, pool_load
+from arch.sh_insns import PoolLoad, pool_load
 from core.schema import RelocSite
 from formats import BinaryImage, ObjectUnit, SectionView, SymbolDef
 from formats.sh_unit import ShObjectUnit

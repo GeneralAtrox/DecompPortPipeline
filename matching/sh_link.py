@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Mapping, NamedTuple
 
 from arch.sh import KINDS
-from arch.sh_code import sign_extend
+from arch.sh_insns import sign_extend
 from core.schema import RelocSite
 from formats import ObjectUnit, SectionView
 

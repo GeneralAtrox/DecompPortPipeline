@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import Collection, Mapping, NamedTuple
 
 from arch.sh import KINDS
-from arch.sh_code import NOP, halfwords
+from arch.sh_insns import NOP, halfwords
 from formats import BinaryImage, FormatError, ObjectUnit, SymbolDef
 from formats.sh_unit import SWITCH_WIDTHS, ShObjectUnit, holds_data
 from matching.delay_slots import sh_illegal_slots
@@ -380,9 +380,12 @@ def unmapped_code(
     for entry in code_map.reaches:
         if entry not in declared and entry not in found:
             found[entry] = ShIssue(UNMAPPED, entry, "code that is called, but is no listed function")
+    named = {f.value for place in linked.sections.values() for f in place.fields}
     for first, stop in code_map.unreached():
         before = max((entry for entry in code_map.reaches if entry <= first), default=None)
         if before is None or stop > max(code_map.reaches[before].code):
+            if before is not None and first not in named and code_map.is_dead_end(before, first, stop):
+                continue
             found[first] = ShIssue(UNMAPPED, first, f"{stop - first:#x} bytes that no function uses")
     return [
         issue for va, issue in found.items() if not any(first <= va < stop for first, stop in copied)

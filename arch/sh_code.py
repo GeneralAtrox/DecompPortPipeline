@@ -1,76 +1,20 @@
-"""SuperH code: branches, loads from literal pools, and the switch tables between instructions.
+"""SuperH code: the switch tables between instructions, and what each function consists of.
 
 A load from a literal pool only reaches forward. So one pass from the start of a function meets
-every load before the pool it reads, and can leave the pools out of the decoding.
+every load before the pool it reads, and can leave the pools out of the decoding. How large a switch
+is may also depend on what comes back from further down, so that is found by following the branches.
 """
 from __future__ import annotations
 
-import struct
 from dataclasses import dataclass, field
-from typing import Callable, Literal, NamedTuple, Sequence
+from heapq import heappop, heappush
+from typing import Literal, NamedTuple, Sequence
 
+from arch.sh_insns import Branch, Reader, behind_padding, branch_of, halfwords, pool_load, reader_of, sign_extend
 from arch.sh_values import Values, written
 
-NOP, RTS, RTE = 0x0009, 0x000B, 0x002B
-
-
-def sign_extend(value: int, bits: int) -> int:
-    value &= (1 << bits) - 1
-    return value - (1 << bits) if value >> (bits - 1) else value
-
-
-class Branch(NamedTuple):
-    kind: Literal["bra", "bsr", "bt", "bf", "bt.s", "bf.s", "braf", "bsrf", "jmp", "jsr", "rts", "rte"]
-    delayed: bool
-    target: int | None  # None where a register holds it
-    register: int | None = None
-
-    @property
-    def is_call(self) -> bool:
-        return self.kind in ("bsr", "bsrf", "jsr")
-
-    @property
-    def falls_through(self) -> bool:
-        return self.is_call or self.kind[:2] in ("bt", "bf")
-
-
-_CONDITIONAL = {0x8900: "bt", 0x8B00: "bf", 0x8D00: "bt.s", 0x8F00: "bf.s"}
-_BY_REGISTER = {0x0023: "braf", 0x0003: "bsrf", 0x402B: "jmp", 0x400B: "jsr"}
-
-
-def branch_of(word: int, pc: int) -> Branch | None:
-    """The branch that `word` is at `pc`, or None. `trapa` is no branch here: it returns."""
-    if word in (RTS, RTE):
-        return Branch("rts" if word == RTS else "rte", True, None)
-    if kind := _CONDITIONAL.get(word & 0xFF00):
-        return Branch(kind, kind.endswith(".s"), pc + 4 + 2 * sign_extend(word, 8))
-    if word >> 12 in (0xA, 0xB):
-        kind = "bra" if word >> 12 == 0xA else "bsr"
-        return Branch(kind, True, pc + 4 + 2 * sign_extend(word, 12))
-    if kind := _BY_REGISTER.get(word & 0xF0FF):
-        return Branch(kind, True, None, word >> 8 & 15)
-    return None
-
-
-class PoolLoad(NamedTuple):
-    kind: Literal["mov.w", "mov.l", "mova"]
-    register: int
-    address: int
-    width: int  # 0 for `mova`, which reads nothing
-
-
-def pool_load(word: int, pc: int) -> PoolLoad | None:
-    """The PC-relative load or `mova` that `word` is at `pc`. Only the longword forms round the
-    address down to a multiple of four."""
-    distance = word & 0xFF
-    if word >> 12 == 0x9:
-        return PoolLoad("mov.w", word >> 8 & 15, pc + 4 + 2 * distance, 2)
-    if word >> 12 == 0xD:
-        return PoolLoad("mov.l", word >> 8 & 15, (pc + 4 & ~3) + 4 * distance, 4)
-    if word >> 8 == 0xC7:
-        return PoolLoad("mova", 0, (pc + 4 & ~3) + 4 * distance, 0)
-    return None
-
+_STARTS_BACK = 16  # how many starts in front of a switch are asked whether they lead to it
+_MOST_VISITS = 40  # of one instruction; then nothing counts there any more, so that `follow` ends
 
 class Dispatch(NamedTuple):
     """A jump through a table. `base` is what an entry counts from; None for a table of addresses.
@@ -94,19 +38,6 @@ class Table(NamedTuple):
     @property
     def end(self) -> int:
         return self.address + self.width * len(self.targets)
-
-
-Reader = Callable[[int, int], "int | None"]  # (address, width) -> unsigned value, None outside
-
-
-def reader_of(code: bytes, base: int, endian: str) -> Reader:
-    order = "big" if endian == ">" else "little"
-
-    def read(address: int, width: int) -> int | None:
-        at = address - base
-        return int.from_bytes(code[at : at + width], order) if 0 <= at <= len(code) - width else None
-
-    return read
 
 
 class _Held(NamedTuple):
@@ -133,15 +64,24 @@ class DispatchTracker:
     slot, `went` is how each of its ways goes on.
     """
 
-    def __init__(self, read: Reader) -> None:
-        self._read, self._held, self._values = read, {}, Values()
+    def __init__(self, read: Reader, entry: int, values: Values | None = None) -> None:
+        self._read, self._values = read, values or Values()
+        self._held: dict[int, _Held] = {}
         self._branch: Branch | None = None  # the last one
         self._slot: int | None = None  # the delay slot of the last call, which runs before it
+        self.entries = frozenset({entry})  # the unknown ways in from which this place is reached
 
     def _copy(self) -> DispatchTracker:
-        other = DispatchTracker(self._read)
-        other._held, other._values, other._slot = dict(self._held), self._values.copy(), self._slot
+        other = DispatchTracker(self._read, 0, self._values.copy())
+        other._held, other._slot, other.entries = dict(self._held), self._slot, self.entries
         return other
+
+    def fresh(self, entry: int) -> DispatchTracker:
+        """For code at `entry` that is reached from somewhere unknown, so with unknown registers."""
+        return DispatchTracker(self._read, entry, self._values.fresh())
+
+    def is_like(self, other: DispatchTracker) -> bool:
+        return self._held == other._held and self._values.is_like(other._values)
 
     def went(self, is_taken: bool) -> DispatchTracker:
         """What holds behind the last branch, where it is taken or not."""
@@ -150,17 +90,20 @@ class DispatchTracker:
             other._values.answer(is_taken == (kind == "bt"))
         return other
 
-    def forget(self) -> None:
-        """Go on behind the last branch, at code that is reached from somewhere unknown."""
-        self._values.forget()
-        if self._branch and self._branch.kind in ("braf", "jmp"):
-            self._held = {}
-
-    def meet(self, other: DispatchTracker, pc: int) -> bool:
-        """Keep only what holds as well where `other` comes to `pc`. Whether that is less."""
-        held = {number: found for number, found in self._held.items() if other._held.get(number) == found}
-        is_less, self._held = len(held) < len(self._held), held
-        return self._values.meet(other._values, pc) or is_less
+    def meet(self, other: DispatchTracker, pc: int) -> None:
+        """Keep only what holds as well where `other` comes to `pc`. An entry of the same table
+        stays one, whatever chose it on either way."""
+        same = {}
+        for number, held in self._held.items():
+            theirs = other._held.get(number)
+            if theirs and held == theirs._replace(index=held.index):
+                same[number] = held.index, theirs.index
+        chosen = {number: pair for number, pair in same.items() if min(pair) >= 0}
+        indexes = self._values.meet(other._values, pc, chosen)
+        self._held = {
+            number: self._held[number]._replace(index=indexes.get(number, -1)) for number in same
+        }
+        self.entries |= other.entries
 
     def _call(self, pc: int) -> None:
         self._held = {number: held for number, held in self._held.items() if number > 7}
@@ -254,6 +197,126 @@ def read_table(dispatch: Dispatch, read: Reader, start: int, end: int) -> Table 
     return Table(dispatch.jump, dispatch.table, width, dispatch.base is None, tuple(targets))
 
 
+class PoolRef(NamedTuple):
+    """The load at `insn` reads `width` bytes at `address`; `mova` reads none and has width 0."""
+
+    insn: int
+    address: int
+    width: int
+
+
+@dataclass
+class Reach:
+    """What one function consists of, wherever it is: its instructions and all they read."""
+
+    entry: int
+    code: set[int] = field(default_factory=set)
+    slots: set[int] = field(default_factory=set)  # the instructions in delay slots
+    refs: list[PoolRef] = field(default_factory=list)
+    tables: list[Table] = field(default_factory=list)
+    calls: set[int] = field(default_factory=set)  # targets of `bsr`
+    leaves: set[int] = field(default_factory=set)  # targets of other branches out of the code
+
+    def holds(self, address: int) -> bool:
+        """Whether the byte at `address` belongs to the function."""
+        return (
+            address & ~1 in self.code
+            or any(ref.address <= address < ref.address + ref.width for ref in self.refs)
+            or any(table.address <= address < table.end for table in self.tables)
+        )
+
+    def note(self, word: int, pc: int) -> None:
+        if pc not in self.code and (load := pool_load(word, pc)):
+            self.refs.append(PoolRef(pc, load.address, load.width))
+        self.code.add(pc)
+
+
+class CodeText:
+    """Some code and where it runs, taken apart once for all the functions in it."""
+
+    def __init__(self, code: bytes, base: int, endian: str) -> None:
+        self.base, self.endian = base, endian
+        self.words, self.read = halfwords(code, endian), reader_of(code, base, endian)
+        self.end = base + 2 * len(self.words)
+
+
+class _Ways:
+    """What each way to an instruction brings along, and the instructions still to be read. The
+    first in the code comes first, so that most ways to it are known by then."""
+
+    def __init__(self) -> None:
+        self._into: dict[int, dict[tuple[int, bool], DispatchTracker]] = {}
+        self._known: dict[int, DispatchTracker] = {}
+        self._visits: dict[int, int] = {}
+        self._waiting: list[int] = []
+
+    def add(self, pc: int, source: tuple[int, bool], tracker: DispatchTracker) -> None:
+        """A way to `pc` from the instruction in `source`, whose branch is taken or not. It takes
+        the place of what the same way brought along before."""
+        ways = self._into.setdefault(pc, {})
+        if source not in ways or not ways[source].is_like(tracker):
+            ways[source] = tracker
+            heappush(self._waiting, pc)
+
+    def next(self) -> tuple[int, DispatchTracker] | None:
+        """An instruction where something else holds than when it was last read, and what holds."""
+        while self._waiting:
+            pc = heappop(self._waiting)
+            while self._waiting and self._waiting[0] == pc:
+                heappop(self._waiting)
+            first, *others = self._into[pc].values()
+            tracker = first.went(False)
+            for other in others:
+                tracker.meet(other, pc)
+            self._visits[pc] = self._visits.get(pc, 0) + 1
+            if self._visits[pc] > _MOST_VISITS:
+                tracker = tracker.fresh(pc)
+            if pc not in self._known or not self._known[pc].is_like(tracker):
+                self._known[pc] = tracker.went(False)
+                return pc, tracker
+        return None
+
+
+def follow(text: CodeText, *entries: int) -> Reach:
+    """The function at the first of `entries`, by every way that its branches and switches can go.
+    Where ways meet, only what holds on all of them does: code is read again if one that comes back
+    from further down changes that. Other entries are more places that something unknown jumps to."""
+    base, end, words, read = text.base, text.end, text.words, text.read
+    reach, ways, tables = Reach(entries[0]), _Ways(), {}
+    start = DispatchTracker(read, entries[0])
+    for entry in entries:
+        ways.add(entry, (-1, False), start.fresh(entry))
+    while found := ways.next():
+        pc, tracker = found
+        word = words[(pc - base) // 2]
+        reach.note(word, pc)
+        branch, dispatch = branch_of(word, pc), tracker.step(pc, word)
+        after, targets = pc + 2, []
+        if branch and branch.delayed and after < end:
+            slot = words[(after - base) // 2]
+            reach.note(slot, after)
+            reach.slots.add(after)
+            if branch_of(slot, after) is None:
+                tracker.step(after, slot)
+            after += 2
+        if dispatch and (table := read_table(dispatch, read, base, end)):
+            tables[pc] = table
+            targets += table.targets
+        if branch and branch.target is not None:
+            if branch.kind == "bsr":
+                reach.calls.add(branch.target)
+            elif base <= branch.target < end:
+                targets.append(branch.target)
+            else:
+                reach.leaves.add(branch.target)
+        for target in {*targets}:
+            ways.add(target, (pc, True), tracker.went(True))
+        if after < end and (branch is None or branch.falls_through):
+            ways.add(after, (pc, False), tracker.went(False) if branch else tracker)
+    reach.tables += tables.values()
+    return reach
+
+
 @dataclass
 class Sweep:
     """One pass over some code: `data` has the offsets of the halfwords that hold no code."""
@@ -263,17 +326,17 @@ class Sweep:
     tables: list[Table] = field(default_factory=list)
 
 
-def halfwords(code: bytes, endian: str) -> tuple[int, ...]:
-    whole = len(code) & ~1
-    return struct.unpack(f"{endian}{whole // 2}H", code[:whole])
-
-
 def sweep(code: bytes, base: int, endian: str, data: Sequence[int] = ()) -> Sweep:
     """Every instruction from the start on, without the pools and the tables of switches; `data`
-    are offsets known to hold no code. A branch forward takes along what holds on its way."""
-    words, found = halfwords(code, endian), Sweep(data={offset & ~1 for offset in data})
-    read = reader_of(code, base, endian)
-    tracker, coming = DispatchTracker(read), {}
+    are offsets known to hold no code. A branch forward takes along what holds on its way. For the
+    size of a switch all ways to it count, also those that come back from behind it."""
+    text, found = CodeText(code, base, endian), Sweep(data={offset & ~1 for offset in data})
+    read, words = text.read, text.words
+    tracker, coming = DispatchTracker(read, base), {}
+    followed: dict[tuple[int, ...], Reach] = {}
+    begun = [base]  # where something unknown jumps to, as far as is known by then
+    branches = [branch_of(word, base + 2 * index) for index, word in enumerate(words)]
+    aims = {branch.target for branch in branches if branch and not branch.is_call}
     turn: tuple[int, Branch, Sequence[int]] | None = None  # a branch, from where on, and its targets
     is_reached = True  # by the instruction before
 
@@ -284,6 +347,23 @@ def sweep(code: bytes, base: int, endian: str, data: Sequence[int] = ()) -> Swee
             else:
                 coming[offset] = way.went(True)
 
+    def reached(*entries: int) -> Reach:
+        if entries not in followed:
+            followed[entries] = follow(text, *entries)
+        return followed[entries]
+
+    def origin(entry: int) -> int:
+        """The start in front whose code goes to `entry`, if only a branch further down does."""
+        place = base + 2 * behind_padding(words, (entry - base) // 2)
+        starts = [start for start in begun if start < entry and place in aims][-_STARTS_BACK:]
+        found = (start for start in reversed(starts) if place in reached(start).code)
+        return next(map(origin, found), entry)
+
+    def table_of(dispatch: Dispatch) -> Table | None:
+        tables = reached(*sorted({origin(entry) for entry in tracker.entries})).tables
+        known = next((table for table in tables if table.jump == dispatch.jump), None)
+        return known or read_table(dispatch, read, base, text.end)
+
     for index, word in enumerate(words):
         offset = 2 * index
         if offset in found.data:
@@ -291,10 +371,9 @@ def sweep(code: bytes, base: int, endian: str, data: Sequence[int] = ()) -> Swee
         if turn and offset >= turn[0]:
             send(turn[2], tracker.went(True), offset)
             is_reached, turn = turn[1].falls_through, None
-            if is_reached:
-                tracker = tracker.went(False)
-            else:
-                tracker.forget()
+            tracker = tracker.went(False) if is_reached else tracker.fresh(base + offset)
+            if not is_reached and offset not in coming:
+                begun.append(base + offset)
         if other := coming.pop(offset, None):
             if turn:  # into a delay slot, and on behind it instead of with the branch
                 if branch_of(word, base + offset) is None:
@@ -309,11 +388,11 @@ def sweep(code: bytes, base: int, endian: str, data: Sequence[int] = ()) -> Swee
             place = load.address - base
             found.data.update(range(place & ~1, place + load.width, 2))
         dispatch, targets = tracker.step(base + offset, word), []
-        if dispatch and (table := read_table(dispatch, read, base, base + len(code))):
+        if dispatch and (table := table_of(dispatch)):
             found.tables.append(table)
             found.data.update(range(table.address - base & ~1, table.end - base, 2))
             targets += table.targets
-        if branch := branch_of(word, base + offset):
+        if branch := branches[index]:
             if branch.target is not None and not branch.is_call:
                 targets.append(branch.target)
             turn = offset + (4 if branch.delayed else 2), branch, targets

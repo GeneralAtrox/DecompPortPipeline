@@ -10,11 +10,12 @@ from typing import Collection, NamedTuple, Sequence
 
 from projects.sh2_branches import Arm, Group
 from projects.sh2_c_text import Token
-from projects.sh2_declared import CLOSE, KEYWORDS, OPEN, STATEMENTS
+from projects.sh2_declared import CLOSE, KEYWORDS, OPEN, STATEMENTS, TYPE_WORDS
 from projects.sh2_macros import MacroError
 
 _MOST_COPIES, _MOST_TOKENS = 512, 500_000
-_NO_FUNCTIONS = KEYWORDS | {"__attribute__", "__attribute"}
+_ATTRIBUTES = ("__attribute__", "__attribute")
+_NO_FUNCTIONS = KEYWORDS | {*_ATTRIBUTES}
 
 
 class _Place:
@@ -27,12 +28,15 @@ class _Place:
         self._before = ("", "")
         self._called = [""]  # at each depth, what stood in front of the last "(" of the statement
         self._is_head = [False]
+        self._type = [""]  # at each depth, the `struct` whose `{` may still follow
+        self._has_value = [False]  # at each depth, whether a `=` stands in the statement
 
     def copy(self) -> _Place:
         other = _Place()
         other.depth, other.is_end, other._before = self.depth, self.is_end, self._before
         other._open = list(self._open)
         other._called, other._is_head = list(self._called), list(self._is_head)
+        other._type, other._has_value = list(self._type), list(self._has_value)
         return other
 
     def step(self, token: Token) -> None:
@@ -41,13 +45,21 @@ class _Place:
             self._called[-1] = text
         elif text == "(" and self._called[-1] not in STATEMENTS:
             self._called[-1] = self._before[1]
-        elif token.kind == "name" and self._before[1] == ")" and self._has_statements():
+        elif token.kind == "name" and self._before[1] == ")" and self._may_be_head(text):
             called = self._called[-1]
             self._is_head[-1] |= called == ")" or called.isidentifier() and called not in _NO_FUNCTIONS
+        kind = self._kind(text)
+        self._has_value[-1] |= text == "="
+        if text in TYPE_WORDS:
+            self._type[-1] = text
+        elif token.kind != "name" and not (text == "(" and self._before[1] in _ATTRIBUTES):
+            self._type[-1] = ""
         if text in OPEN:
-            self._open.append(self._kind(text))
+            self._open.append(kind)
             self._called.append("")
             self._is_head.append(False)
+            self._type.append("")
+            self._has_value.append(False)
             self.depth += 1
             self.is_end = self._open[-1] in ("block", "type")
         elif text in CLOSE:
@@ -55,12 +67,15 @@ class _Place:
             if len(self._called) > 1:
                 self._called.pop()
                 self._is_head.pop()
+                self._type.pop()
+                self._has_value.pop()
             self.depth -= 1
             self.is_end = closed == "block" and self._has_statements()
         else:
             self.is_end = text == ";" and self._has_statements() and not self._is_head[-1]
         if self.is_end:
             self._called[-1], self._is_head[-1] = "", False
+            self._type[-1], self._has_value[-1] = "", False
         self._before = (self._before[1], text)
 
     def is_between_values(self, after: str) -> bool:
@@ -70,12 +85,18 @@ class _Place:
     def _has_statements(self) -> bool:
         return not self._open or self._open[-1] in ("block", "type")
 
+    def _may_be_head(self, text: str) -> bool:
+        """Whether a name behind a `)` can be the type of a K&R parameter. Within a function or a
+        value it is what a cast converts: `(int)(short)x`."""
+        return not self._open and not self._has_value[-1] and text not in _ATTRIBUTES
+
     def _kind(self, text: str) -> str:
         if text != "{":
             return "("
-        if self._before[1] == "=" or self._open[-1:] == ["list"] or "enum" in self._before:
+        is_literal = self._before[1] == ")" and (self._open[-1:] == ["("] or self._called[-1] == "return")
+        if is_literal or self._has_value[-1] or self._open[-1:] == ["list"] or self._type[-1] == "enum":
             return "list"
-        return "type" if {"struct", "union"} & {*self._before} else "block"
+        return "type" if self._type[-1] else "block"
 
 
 class _Split(NamedTuple):

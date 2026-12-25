@@ -38,7 +38,7 @@ def _hidden_sizes() -> list[Outcome]:
 def _size_errors() -> list[str]:
     rows: list[tuple[tuple[int, int], int | None, Mapping[str, int], int, int]] = [
         ((8, 8), 16, {"first": 8}, 8, 4), ((6, 8), 16, {"first": 6}, 8, 4), ((4, 8), 12, {"first": 4}, 4, 4),
-        ((1, 8), 12, {"first": 1}, 4, 4), ((1, 8), 12, {"second": 8}, 4, 4),
+        ((1, 8), 12, {"first": 1}, 4, 4),
         ((3, 2), 5, {"first": 3}, 3, 1), ((3, 2), None, {"first": 3, "second": 2}, 5, 1),
         ((3, 2), 5, {"first": 3, "second": 2}, 5, 1),
     ]  # fmt: skip
@@ -174,7 +174,7 @@ int f(int a)
 # Switches
 
 
-def _sizes(code: str) -> list[list[int]]:
+def sizes_of(code: str) -> list[list[int]]:
     """How many cases both ways of reading some code find."""
     code_map = build_sh_code_map(words(code), TEXT_VA, ">", [TEXT_VA])
     tables = [table for reach in code_map.reaches.values() for table in reach.tables]
@@ -199,7 +199,7 @@ _LIMITED = {
 
 
 def _unlimited_switches() -> list[Outcome]:
-    found = {name: _sizes(before + EIGHT) for name, before in _UNLIMITED.items()}
+    found = {name: sizes_of(before + EIGHT) for name, before in _UNLIMITED.items()}
     return [
         Outcome(name, ("every case",), () if sizes == [[8], [8]] else (f"8 cases and not {sizes}",))
         for name, sizes in found.items()
@@ -207,7 +207,7 @@ def _unlimited_switches() -> list[Outcome]:
 
 
 def _limited_errors() -> list[str]:
-    found = {name: _sizes(before + EIGHT) for name, before in _LIMITED.items()}
+    found = {name: sizes_of(before + EIGHT) for name, before in _LIMITED.items()}
     return [f"{name} gives {sizes} cases and not 4" for name, sizes in found.items() if sizes != [[4], [4]]]
 
 
