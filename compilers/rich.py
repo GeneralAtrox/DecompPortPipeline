@@ -16,6 +16,16 @@ _C_COMPILERS = {
     131: "9.0", 132: "9.0", 170: "10.0", 171: "10.0", 206: "11.0", 207: "11.0",
     224: "12.0", 225: "12.0", 260: "14.x", 261: "14.x",
 }  # fmt: skip
+# The Xbox 360's compilers have Visual C++'s numbers with builds of their own. (role, version):
+# "ltcg" is the intermediate language of /GL, whose code the linker had generated.
+XENON_TOOLS = {
+    109: ("c", "14.00"), 110: ("c++", "14.00"), 113: ("c ltcg", "14.00"),
+    114: ("c++ ltcg", "14.00"), 120: ("linker", "14.00"), 123: ("import", "14.00"),
+    125: ("assembler", "14.00"), 156: ("import", "16.00"), 157: ("linker", "16.00"),
+    158: ("assembler", "16.00"), 170: ("c", "16.00"), 171: ("c++", "16.00"),
+    174: ("c ltcg", "16.00"), 175: ("c++ ltcg", "16.00"),
+}  # fmt: skip
+XENON_MACHINE = 0x01F2
 # Visual C++ 6 was serviced in place, so its build number tells the service pack.
 _VC6_BUILDS = {
     8168: "msvc6.0_rtm_sp3", 8447: "msvc6.0_rtm_sp3", 8797: "msvc6.4_sp4", 8799: "msvc6.4_sp4",
@@ -36,6 +46,39 @@ class ToolCount:
         if version == "6":
             return _VC6_BUILDS.get(self.build, "msvc6.x")
         return version and f"msvc{version}"
+
+
+@dataclass(frozen=True, slots=True)
+class XenonObjects:
+    """What one Xbox 360 compiler contributed to a program."""
+
+    compiler_id: str
+    plain: int  # objects of machine code
+    ltcg: int  # objects whose code the linker had generated
+
+
+def machine_of(data: bytes) -> int | None:
+    if data[:2] != b"MZ" or len(data) < 0x40:
+        return None
+    (header,) = struct.unpack_from("<I", data, 0x3C)
+    signature = data[header : header + 6]
+    return int.from_bytes(signature[4:], "little") if signature[:4] == b"PE\0\0" else None
+
+
+def xenon_compiler_id(product: int, build: int) -> str | None:
+    role, version = XENON_TOOLS.get(product, ("", ""))
+    return f"x360_{version.replace('.', '')}_{build}" if role.startswith("c") else None
+
+
+def xenon_objects(data: bytes) -> tuple[XenonObjects, ...]:
+    """The C and C++ compilers of an Xbox 360 program, the one with the most objects first."""
+    counts: dict[str, list[int]] = {}
+    for tool in rich_header(data):
+        if name := xenon_compiler_id(tool.product, tool.build):
+            is_ltcg = "ltcg" in XENON_TOOLS[tool.product][0]
+            counts.setdefault(name, [0, 0])[is_ltcg] += tool.objects
+    found = [XenonObjects(name, plain, ltcg) for name, (plain, ltcg) in counts.items()]
+    return tuple(sorted(found, key=lambda row: (-row.plain - row.ltcg, row.compiler_id)))
 
 
 def rich_header(data: bytes) -> tuple[ToolCount, ...]:
@@ -62,6 +105,8 @@ def rich_header(data: bytes) -> tuple[ToolCount, ...]:
 
 def compilers_in(data: bytes) -> Counter[str]:
     """Objects per C or C++ compiler in a program's Rich header."""
+    if machine_of(data) == XENON_MACHINE:
+        return Counter({row.compiler_id: row.plain + row.ltcg for row in xenon_objects(data)})
     counts: Counter[str] = Counter()
     for tool in rich_header(data):
         if tool.compiler_id:

@@ -21,7 +21,7 @@ from matching.jump_tables import ENTRY, REFERENCES, dispatched_tables, is_code_t
 # Names whose number differs from one compile to the next: MSVC, GCC/Clang, MWCC, section names.
 _COMPILER_MADE = re.compile(r"\$|\.|@\d|_\$[ES]\d")
 _WRITABLE_LITERAL = re.compile(r"\$SG\d")  # MSVC keeps string literals in .data
-_NAMED_BY_CONTENT = re.compile(r"__real@|__xmm@|\?\?_C@")
+_NAMED_BY_CONTENT = re.compile(r"__real@|__xmm@|__vmx@|\?\?_C@")
 _STATES_ADDRESS = re.compile(
     r"(?:0x|(?:lbl|fn|sub|FUN|DAT|jumptable|unk|loc|_\$E|(?:pad|gap)_\d\d)_)"
     r"([0-9A-Fa-f]{8,16})(?:_\w+)?"
@@ -46,6 +46,8 @@ _SAME_KIND = {
         "PCREL32": "IMAGE_REL_I386_REL32 IMAGE_REL_AMD64_REL32 IMAGE_REL_AMD64_REL32_1 "
         "IMAGE_REL_AMD64_REL32_2 IMAGE_REL_AMD64_REL32_3 IMAGE_REL_AMD64_REL32_4 "
         "IMAGE_REL_AMD64_REL32_5 R_386_PC32 R_386_PLT32 R_X86_64_PC32 R_X86_64_PLT32",
+        "PPC_REL24": "IMAGE_REL_PPC_REL24 R_PPC_REL24",
+        "PPC_REL14": "IMAGE_REL_PPC_REL14 R_PPC_REL14",
     }.items()
     for kind in kinds.split()
 }
