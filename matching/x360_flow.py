@@ -11,6 +11,7 @@ from typing import Iterable, Mapping, Sequence
 VOLATILE = (0, *range(3, 13))
 _NOP = 0x60000000
 _SLOT = 1 << 16  # with an offset from r1: a word on the stack, where registers are put aside
+_WIDE = 1 << 17  # the same for eight bytes at once
 _STORES = frozenset({36, 38, 44, 47, 52, 54, 62})
 _UNKNOWN = -1  # a register that some path gives another value
 
@@ -61,6 +62,30 @@ def written_registers(word: int) -> tuple[int, ...]:
     if extended in _LOAD_UPDATE_31:
         return rd, ra
     return (ra,) if extended in _UPDATE_31 or extended in _LOGIC_31 else ()
+
+
+def _copy(word: int) -> tuple[int, int] | None:
+    """(to, from) of an instruction that only copies a register: `mr`, `ori` or `addi` with 0."""
+    opcode, rd, ra = word >> 26, word >> 21 & 31, word >> 16 & 31
+    if opcode == 31 and word & 0x7FF == 0x378 and rd == word >> 11 & 31 or opcode == 24 and not word & 0xFFFF:
+        return ra, rd
+    return (rd, ra) if opcode == 14 and ra and not word & 0xFFFF else None
+
+
+def _stored(state: dict[int, frozenset[int]], word: int) -> None:
+    """A store relative to r1: what was in its place is gone, and `stw` and `std` put a register there."""
+    opcode, source, at = word >> 26, word >> 21 & 31, word & 0xFFFF
+    size = 4 * (32 - source) if opcode == 47 else 8
+    at &= ~3 if opcode == 62 else ~0
+    kept = state.get(source)
+    for place in range(at - 7, at + size):
+        state.pop(_WIDE + place, None)
+        if place > at - 4:
+            state.pop(_SLOT + place, None)
+    if kept and opcode == 36:
+        state[_SLOT + at] = kept
+    elif kept and opcode == 62 and not word & 3:
+        state[_WIDE + at] = state[_SLOT + at + 4] = kept  # the lower word is the second one
 
 
 def _leaders_after_jumps(words: Sequence[int], is_code: Sequence[bool]) -> list[int]:
@@ -118,24 +143,22 @@ def upper_halves(
         state, word = dict(states[index]), words[index]
         if index in lows:
             found[index] |= state.get(lows[index], _NOTHING)
-        opcode, copied = word >> 26, None
-        base, slot = word >> 16 & 31, _SLOT + (word & 0xFFFF)
-        if opcode == 31 and word & 0x7FF == 0x378 and word >> 21 & 31 == word >> 11 & 31:
-            copied = state.get(word >> 21 & 31)  # mr
+        opcode, copied, target = word >> 26, None, word >> 21 & 31
+        base = word >> 16 & 31
+        if (moved := _copy(word)) and index not in lows:
+            target, copied = moved[0], state.get(moved[1])
         elif opcode == 32 and base == 1:
-            copied = state.get(slot)
+            copied = state.get(_SLOT + (word & 0xFFFF))
+        elif opcode == 58 and base == 1 and not word & 3:  # ld
+            copied = state.get(_WIDE + (word & 0xFFFC))
         elif opcode in _STORES and base == 1:
-            kept = state.get(word >> 21 & 31)
-            for place in range(slot - 7, slot + 8):
-                state.pop(place, None)
-            if opcode == 36 and kept:
-                state[slot] = kept
+            _stored(state, word)
         for register in written_registers(word):
             state.pop(register, None)
         if index in highs:
             state[word >> 21 & 31] = frozenset({index})
         elif copied:
-            state[word >> 21 & 31 if opcode == 32 else base] = copied
+            state[target] = copied
         if 1 in written_registers(word):  # another frame
             state = {place: known for place, known in state.items() if place < _SLOT}
         always = word >> 21 & 0x14 == 0x14

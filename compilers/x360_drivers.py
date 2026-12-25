@@ -22,7 +22,8 @@ from typing import Iterable, Iterator, Mapping, Sequence
 
 from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry, load_registry
-from compilers.x360_stand_ins import stand_in_object
+from compilers.x360_stand_ins import SOURCE as _STAND_INS, stand_in_object
+from compilers.x360_statics import with_static_variables
 from core.cleanroom import assert_clean_room_path
 from core.process_tree import ProcessTree
 from core.stamp import compiler_identity_stamp, short_temp_dir
@@ -38,7 +39,7 @@ FAMILY = "msvc_xenon"
 DEFAULT_ROOTS = (Path("C:/Tools/decomp/compilers-20251118-x"), Path("C:/Projects/Phangrade"))
 FIXED_FLAGS = ("/nologo", "/c", "/Z7", "/D_XBOX")  # the kit's headers stop without _XBOX
 _HEADERS = "i"
-_UNIT, _STAND_INS, _MAP, _DLL = "unit", "stub.obj", "out.map", "out.dll"
+_UNIT, _MAP, _DLL, _PDB = "unit", "out.map", "out.dll", "out.pdb"
 _FLAG = re.compile(
     r"/(?:O[12xdstiygb][0-9a-z-]*|G[A-Za-z][0-9A-Za-z-]*|fp:(?:fast|precise|strict|except-?)"
     r"|EH[a-z-]+|QV[A-Z0-9]+|Q[a-z][A-Za-z0-9-]*|Z7|Zp\d*|Z[acel][A-Za-z:_-]*|J|W[0-4Xx]|wd\d+|T[CP]"
@@ -47,7 +48,7 @@ _FLAG = re.compile(
 _LINK_FLAGS = (
     "/NOLOGO", "/DLL", "/NOENTRY", "/NODEFAULTLIB", "/OPT:NOREF", "/OPT:NOICF",
     "/INCREMENTAL:NO", "/FIXED:NO", f"/BASE:{LOAD_BASE:#x}", f"/MAP:{_MAP}", f"/OUT:{_DLL}",
-    "/MACHINE:PPCBE", "/XEX:NO",
+    "/MACHINE:PPCBE", "/XEX:NO", "/DEBUG", f"/PDB:{_PDB}",
 )  # fmt: skip
 _HEADER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,60}")
 _UNRESOLVED = re.compile(r"LNK20(?:01|19): unresolved external symbol (?:\"[^\"]*\" \()?([^\s\")]+)")
@@ -89,7 +90,7 @@ class Compiled:
 @dataclass(frozen=True)
 class LinkedUnit:
     """What the linker made of an object and of stand-ins for all that it lacks. For a /GL object
-    `plain` is the same source without /GL."""
+    `plain` is the same source without /GL. The map has the static variables too."""
 
     dll: bytes
     map_text: str
@@ -183,8 +184,18 @@ def _missing_names(unit: ObjectUnit) -> tuple[set[str], set[str]]:
         if site.kind.endswith("REL24")
     }
     missing = {s.name for s in unit.symbols if s.storage_class in ("undefined", "common")}
+    missing -= {s.name for s in unit.symbols if s.section_index is not None}  # an object can have both
     functions = {n for n in missing if n in called or re.search(r"@@[A-Z]*[QYAEIMUWS]*A[A-Z@]*Z$", n)}
     return functions, (missing - functions) | {"_fltused"}
+
+
+def _reach(unit: ObjectUnit) -> dict[str, int]:
+    """How far from each name the addresses go that the unit makes with it."""
+    found: dict[str, int] = {}
+    for sites in unit.relocs_by_section.values():
+        for site in sites:
+            found[site.target_name] = max(found.get(site.target_name, 0), abs(site.addend))
+    return found
 
 
 @dataclass
@@ -240,16 +251,18 @@ class Stage:
         functions = functions | MILLICODE_NAMES
         flags = [*_LINK_FLAGS, *(["/LTCG"] if data.startswith(LTCG_MAGIC) else [])]
         (self.folder / f"{_UNIT}.obj").write_bytes(data)
+        unit = plain.unit()
+        reach = _reach(unit)
+        made = [self.folder / name for name in (_DLL, _MAP, _PDB)]
         for _ in range(_LINK_ATTEMPTS):
-            for name in (_DLL, _MAP):
-                (self.folder / name).unlink(missing_ok=True)
-            (self.folder / _STAND_INS).write_bytes(stand_in_object(functions, variables))
+            for path in made:
+                path.unlink(missing_ok=True)
+            (self.folder / _STAND_INS).write_bytes(stand_in_object(functions, variables, reach))
             code, log = self._run("link.exe", [*flags, f"{_UNIT}.obj", _STAND_INS])
-            dll, listing = self.folder / _DLL, self.folder / _MAP
-            if not code and dll.is_file() and listing.is_file():
-                text = listing.read_bytes().decode("latin-1")
-                names = tuple(sorted(functions | variables))
-                return LinkedUnit(dll.read_bytes(), text, plain, log, names)
+            if not code and all(path.is_file() for path in made):
+                dll, listing, database = (path.read_bytes() for path in made)
+                text = with_static_variables(listing.decode("latin-1"), database, unit, dll)
+                return LinkedUnit(dll, text, plain, log, tuple(sorted(functions | variables)))
             # The linker's code generator may call a helper that the compiler's did not.
             more = set(_UNRESOLVED.findall(log)) - functions - variables
             if not more:

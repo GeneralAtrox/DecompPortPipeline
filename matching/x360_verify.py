@@ -9,8 +9,8 @@ shown to be right is refused.
 from __future__ import annotations
 
 import struct
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Set
+from dataclasses import dataclass, field, replace
 
 from formats.base import FormatError
 from formats.coff_ppc import (
@@ -21,13 +21,20 @@ from matching.x360_binding import (
     ADDRESS, CALLEE, CASE, DS_FORM, INSTRUCTION, UNWIND, Binder, KnownNames, Problem,
 )  # fmt: skip
 from matching.x360_code_map import CODE, PADDING, TABLE, UNREACHED, map_code
+from matching.x360_code import CompiledFunction, Field, Target
 from matching.x360_flow import signed, upper_halves
-from matching.x360_unit import CompiledCode, CompiledFunction, Field
+from matching.x360_unit import CompiledCode
 
 EXACT, HARNESS, MISMATCH, REFUSED = "MATCH_EXACT", "MATCH_LTCG_HARNESS", "MISMATCH", "LINT_REFUSED"
 _MASKS = {REL24: 0x03FFFFFC, REL14: 0xFFFC, REFHI: 0xFFFF, REFLO: 0xFFFF, REFLO_DS: 0xFFFC,
           ADDR32: 0xFFFFFFFF, **{kind: 0xFFFC if kind.endswith("_DS") else 0xFFFF for kind in TLS_KINDS}}  # fmt: skip
-_READS = {14: 16, 32: 4, 34: 1, 40: 2, 42: 2, 48: 4, 50: 8, 58: 8}  # bytes that an opcode reads
+_READS = {32: 4, 34: 1, 40: 2, 42: 2, 48: 4, 50: 8, 58: 8}  # bytes that an opcode reads
+_ADDI, _LWA, _VECTOR = 14, (58, 2), 16
+_BASED = frozenset({_ADDI, *range(32, 56), *DS_OPCODES})  # with a register and a displacement
+_SCALAR = 8  # nothing larger than this is one plain value
+# The instructions that have a field of each kind. Anywhere else a relocation would hide code.
+_OPCODES = {REL24: {18}, REL14: {16}, REFHI: {15}, REFLO: {12, 13, _ADDI, *range(32, 56)},
+            REFLO_DS: set(DS_OPCODES)}  # fmt: skip
 _SHOWN = 8  # differences to list
 
 
@@ -67,6 +74,14 @@ def verify_function(
     return Verdict(
         MISMATCH if problems else passed, name, va, size, tuple(problems), check.binder.unproven, evidence
     )
+
+
+def _bytes_read(word: int) -> int:
+    """How much of a constant an instruction reads, at the most: `addi` only makes the address."""
+    opcode = word >> 26
+    if (opcode, word & 3) == _LWA:
+        return 4
+    return _VECTOR if opcode == _ADDI else _READS.get(opcode, 0)
 
 
 class _Check:
@@ -129,6 +144,10 @@ class _Check:
                     self.binder.report(INSTRUCTION, offset, f"{place.kind} is not understood")
                     wrong += 1
                     continue
+                if place.kind in _OPCODES and own >> 26 not in _OPCODES[place.kind]:
+                    self.binder.report(INSTRUCTION, offset, f"{own:08x} has no field for {place.kind}")
+                    wrong += 1
+                    continue
                 differing &= ~_MASKS[place.kind]
             if not differing:
                 continue
@@ -141,11 +160,18 @@ class _Check:
 
     def _compare_fields(self) -> None:
         highs, lows, cases = {}, {}, 0
+        if any(place.kind in (ADDR32, REFHI, REFLO, REFLO_DS) for place in self._function.fields):
+            self._map_code()
         for place in self._function.fields:
             offset, target, word = place.offset, place.target, self._words[place.offset // 4]
             if place.kind in (REL24, REL14):
                 self._branch(place, word)
             elif place.kind == ADDR32:
+                if not self._may_be_address(place):
+                    self.binder.report(
+                        INSTRUCTION, offset, f"the original has the instruction {word:08x}, not an address"
+                    )
+                    continue
                 is_case = target.kind == "self"
                 cases = cases + 1 if is_case else 0
                 before = len(self.binder.problems)
@@ -166,9 +192,23 @@ class _Check:
         distance = signed(word & 0x03FFFFFC, 26) if is_long else signed(word & 0xFFFC, 16)
         self.binder.lead(CALLEE, place.target, self._start + place.offset + distance, place.offset)
 
-    def _code_map(self) -> tuple[list[bool], list[int], dict[int, list[int]]]:
-        """(which words are code, where control comes in, where each `bctr` leads)."""
+    def _may_be_address(self, place: Field) -> bool:
+        """Whether a whole word can be an address: an exception handler's before a function, or a
+        case of a `switch`. A table whose jump is not understood still has nothing but cases."""
+        if place.offset in self._handlers:
+            return True
+        return place.target.kind == "self" and (place.offset in self._slots or place.offset in self._unreached)
+
+    def _map_code(self) -> None:
+        """Find which words are code, where control comes in and where each `bctr` leads, and also
+        which words are handlers, entries of tables, and reached by nothing."""
         function, is_code, entries, jumps = self._function, [False] * len(self._words), [], {}
+        self._is_code, self._entries, self._jumps = is_code, entries, jumps
+        self._slots: set[int] = set()
+        self._unreached: set[int] = set()
+        self._handlers = {
+            row.begin_va - before for row in function.unwind if row.exception_flag for before in (8, 4)
+        }
         relocated = {place.offset for place in function.fields if place.kind == ADDR32}
         pieces = {function.entry: function.body_size}
         pieces.update((row.begin_va, row.function_bytes) for row in function.unwind)
@@ -177,6 +217,7 @@ class _Check:
             first = begin // 4
             entries.append(first)
             before = CODE
+            self._unreached.update(begin + at for mark in (UNREACHED, PADDING) for at in found.offsets(mark))
             for index, mark in enumerate(found.marks, first):
                 is_code[index] = mark not in (TABLE, PADDING) and 4 * index not in relocated
                 if mark == UNREACHED != before and is_code[index]:
@@ -187,19 +228,19 @@ class _Check:
                 jumps[(table.jump_va - self._start) // 4] = targets
                 at = table.table_va - self._start
                 inside = 0 <= at < len(function.code) and table.entry_size == 4 and table.is_bounded
+                if inside or table.entry_size == 4:
+                    self._slots.update(range(at, at + table.size, 4))
                 missing = set(range(at, at + table.size, 4)) - relocated if inside else ()
                 if missing:
                     self.binder.report(CASE, min(missing), "the original has an address here")
-        return is_code, entries, jumps
 
     def _halves(self, highs: dict[int, Field], lows: dict[int, Field]) -> None:
         """Addresses that two instructions make together."""
         if not highs and not lows:
             return
-        is_code, entries, jumps = self._code_map()
         bases = {index: self._words[index] >> 16 & 31 for index in lows}
-        pairs = upper_halves(self._words, is_code, highs, bases, entries, jumps)
-        used, later = set(), []
+        pairs = upper_halves(self._words, self._is_code, highs, bases, self._entries, self._jumps)
+        used, later, bases = set(), [], {}
         for index, low in lows.items():
             found = pairs[index]
             if not found or any(high not in highs for high in found):
@@ -218,10 +259,48 @@ class _Check:
                     f"the lower half is of {low.target.label}, the upper one of {others.pop().label}",
                 )  # fmt: skip
                 continue
-            reads = _READS.get(self._words[index] >> 26, 0)
-            self.binder.lead(ADDRESS, targets.pop(), theirs.pop(), low.offset, reads)
+            reads = _bytes_read(self._words[index])
+            target, address = targets.pop(), theirs.pop()
+            self.binder.lead(ADDRESS, target, address, low.offset, reads)
+            if target.kind == "data" and self._words[index] >> 26 == _ADDI:
+                bases[index] = target, address
+        if bases:
+            self._follow(bases, highs.keys() | lows.keys())
         for place in [*later, *(highs[index] for index in highs.keys() - used)]:
             self._half(place)
+
+    def _follow(self, bases: dict[int, tuple[Target, int]], linked: Set[int]) -> None:
+        """Check the variables that code reaches by their distance from another one, which it does
+        without a relocation. `bases` are the instructions that make an address: what of, and where."""
+        words, is_code = self._words, self._is_code
+        uses = {
+            index: word >> 16 & 31 for index, word in enumerate(words)
+            if is_code[index] and index not in linked and word >> 26 in _BASED and word >> 16 & 31
+        }  # fmt: skip
+        while uses:
+            pairs = upper_halves(words, is_code, bases, uses, self._entries, self._jumps)
+            made = {}
+            for index in [index for index, found in pairs.items() if len(found) == 1]:
+                word = words[index]
+                target, address = bases[next(iter(pairs[index]))]
+                distance = signed(word & (0xFFFC if word >> 26 in DS_OPCODES else 0xFFFF), 16)
+                other = self._code.beside(target, distance, self._function)
+                if word >> 26 == _ADDI:
+                    made[index] = replace(target, offset=target.offset + distance), address + distance
+                    if other and (distance < 0 or self._is_end(target, distance, other)):
+                        other = None  # where a loop starts or stops, which is counted when it is used
+                if other:
+                    self.binder.lead(ADDRESS, other, address + distance, 4 * index, _bytes_read(word))
+                del uses[index]
+            if not made:
+                break
+            bases = bases | made
+
+    def _is_end(self, target: Target, distance: int, other: Target) -> bool:
+        """Whether a distance is to the end of an array, and not to the variable that follows it."""
+        if self._code.beside(target, distance - 1, self._function) is not None:
+            return False
+        return other.offset == 0 and other.place[1] - target.place[1] > _SCALAR
 
     def _joined(self, words: tuple[int, ...], high: int, low: int) -> int:
         mask = 0xFFFC if words[low] >> 26 in DS_OPCODES else 0xFFFF
@@ -244,3 +323,7 @@ class _Check:
         wanted = high if place.kind == REFHI else low & mask
         if self._words[place.offset // 4] & mask != wanted:
             self.binder.report(ADDRESS, place.offset, f"this is not half of {place.target.label} ({address:#x})")
+            return
+        # What is at the address has to be right as well.
+        reads = 0 if place.kind == REFHI else _bytes_read(self._words[place.offset // 4])
+        self.binder.lead(ADDRESS, place.target, address, place.offset, reads)

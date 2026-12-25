@@ -9,81 +9,50 @@ import struct
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import cached_property
-from typing import Iterable, Mapping
 
+from compilers.x360_stand_ins import LEAD, SECTION as STAND_INS, SOURCE
 from core.schema import RelocSite
 from formats.base import FormatError, SectionView, SymbolDef
 from formats.coff_ppc import ADDR32, REFHI, REFLO, REFLO_DS, REL14, REL24, DS_OPCODES, split_address
+from formats.coff_debug import declared_variables
 from formats.object_unit import ObjectUnit
 from formats.xenon_pdata import PdataEntry, decode_info
 from formats.xenon_pe import HIGH_ADJUSTED, WORD, base_relocations, parse_xenon_pe
+from matching.x360_code import (
+    POOL, CompiledFunction, DataBlock, Field, Target, trimmed,
+)  # fmt: skip
 from matching.x360_flow import signed
 
 _FUNCLET = re.compile(r"__(?:catch|unwind)\$|\$[MLN]")
 _PDATA, _TLS = ".pdata", ".tls$"
-POOL = "__pool@"  # where the linker's code generator puts constants together
 _MAP_ROW = re.compile(
     r"^ ([0-9a-f]{4}):([0-9a-f]{8})\s+(\S+)\s+([0-9a-f]{8})\s(f)?[ i]*\s*(\S.*)$", re.M | re.I
 )
 _CONTENT_SIZE = re.compile(r"__(?:real|xmm|vmx)@([0-9a-f]+)")
+_FUNCTION_INFO, _FUNCTION_INFO_SIZE = "__ehfuncinfo$", 36  # what follows it is only alignment
+_TEXT_LITERAL = re.compile(r"\$SG\d+")  # a string, which can be writable
+_TABLE = re.compile(r"\$|__[a-z]\w*\$")  # of the compiler's, such as `__ehfuncinfo$?f@@YAXXZ`
 
 
-@dataclass(frozen=True, slots=True)
-class Target:
-    """Where a field leads. `self` is a place in the function itself, at `offset` from its first
-    byte; `name` is something of which only the name is known; `data` has contents to compare;
-    `function` is other code of the same unit."""
-
-    kind: str
-    name: str
-    offset: int
-    place: tuple[int, int] | None = None  # of the data that `name` stands for
-    fallback: str = ""  # what the linker takes where nothing defines `name`
-
-    @property
-    def label(self) -> str:
-        return f"{self.name}{self.offset:+#x}" if self.offset else self.name
-
-
-@dataclass(frozen=True, slots=True)
-class Field:
-    offset: int
-    kind: str
-    target: Target
-
-
-@dataclass(frozen=True)
-class DataBlock:
-    data: bytes
-    fields: tuple[Field, ...]
-    writable: bool
-    bss: bool = False
-    is_tls: bool = False
-
-
-@dataclass(frozen=True)
-class CompiledFunction:
-    name: str
-    code: bytes  # all of it: what lies before the entry, its exception funclets too
-    entry: int
-    fields: tuple[Field, ...]
-    unwind: tuple[PdataEntry, ...]  # addresses from the first byte
-    section: int
-    start: int  # in the section
-
-    @property
-    def body_size(self) -> int:
-        """The size of the function without what belongs to its exceptions."""
-        own = [entry.function_bytes for entry in self.unwind if entry.begin_va == self.entry]
-        return own[0] if own else len(self.code) - self.entry
-
-
-def _trimmed(code: bytes, fields: Iterable[Field]) -> int:
-    """The length without the zeros that align whatever comes next."""
-    end, last = len(code), max((field.offset + 4 for field in fields), default=0)
-    while end - 4 >= last and not any(code[end - 4 : end]):
-        end -= 4
-    return end
+def private_variables(unit: ObjectUnit) -> frozenset[str]:
+    """The variables that only this file can name: nothing but the project knows where the original
+    has them. Strings and tables that the compiler made are none: their contents are all they are."""
+    sections = {section.index: section for section in unit.sections}
+    declared = {symbol for symbol, _, _ in declared_variables(unit)}
+    found = set()
+    for symbol in unit.symbols:
+        section = sections.get(symbol.section_index)
+        if section is None or section.executable or symbol.storage_class == "section":
+            continue
+        name = symbol.name
+        if symbol.storage_class == "external":
+            is_private = "?A0x" in name and not name.startswith("??_")
+        else:
+            is_made = _TEXT_LITERAL.match(name) or section.readonly and _TABLE.match(name)
+            is_private = name in declared or not is_made
+        if is_private:
+            found.add(name)
+    return frozenset(found)
 
 
 class ObjectCode:
@@ -98,6 +67,10 @@ class ObjectCode:
         self._symbols = {
             symbol.name: symbol for symbol in sorted(unit.symbols, key=lambda s: s.section_index is not None)
         }
+
+    @cached_property
+    def _private(self) -> frozenset[str]:
+        return private_variables(self.unit)
 
     @cached_property
     def functions(self) -> dict[str, SymbolDef]:
@@ -143,7 +116,7 @@ class ObjectCode:
         section = self._sections[symbol.section_index]
         start, end = self._bounds(symbol, section)
         fields = self._fields(section, start, end, (section.index, start, end))
-        end = start + _trimmed(section.read(start, end - start), fields)
+        end = start + trimmed(section.read(start, end - start), fields)
         unwind = tuple(
             replace(entry, begin_va=entry.begin_va - start)
             for entry in self._unwind.get(section.index, ())
@@ -167,12 +140,35 @@ class ObjectCode:
         if symbol.section_index is None:
             return Target("name", site.target_name, site.addend, fallback=site.weak_default or "")
         at = symbol.offset + site.addend
-        if symbol.section_index == section and start <= at <= end:
+        # A label at the end is the function's own; whatever else starts there is not.
+        is_own = start <= at < end or at == end and start <= symbol.offset < end
+        if symbol.section_index == section and is_own:
             return Target("self", site.target_name, at - start)
         if self._sections[symbol.section_index].executable:
             return Target("function", site.target_name, site.addend)
+        if symbol.storage_class == "section":
+            symbol = self._variable(symbol.section_index, at) or symbol
+        is_private = symbol.name in self._private or symbol.storage_class == "section"
         place = symbol.section_index, symbol.offset
-        return Target("data", site.target_name, site.addend, place)
+        return Target("data", symbol.name, at - symbol.offset, place, is_private=is_private)
+
+    def beside(self, target: Target, distance: int, own: CompiledFunction) -> Target | None:
+        """What is at a distance from a variable, if that is no longer the variable itself."""
+        index, offset = target.place
+        at = offset + target.offset + distance
+        symbol = self._variable(index, at)
+        if symbol is None or symbol.offset == offset:
+            return None
+        is_private = symbol.name in self._private
+        return Target("data", symbol.name, at - symbol.offset, (index, symbol.offset), is_private=is_private)
+
+    def _variable(self, section: int, at: int) -> SymbolDef | None:
+        """What is at a place that is given from the start of the section."""
+        before = [
+            s for s in self.unit.symbols
+            if s.section_index == section and s.storage_class != "section" and s.offset <= at
+        ]  # fmt: skip
+        return max(before, key=lambda s: s.offset, default=None)
 
     def block(self, target: Target, own: CompiledFunction, used: int = 0) -> DataBlock:
         """The data that a target stands for, from its name to the next one."""
@@ -181,6 +177,7 @@ class ObjectCode:
         after = [s.offset for s in self.unit.symbols
                  if s.section_index == index and s.offset > offset]  # fmt: skip
         end = min(after, default=section.size)
+        end = offset + _own_size(target.name, end - offset)
         extent = own.section, own.start, own.start + len(own.code)
         return DataBlock(
             section.read(offset, end - offset),
@@ -206,9 +203,10 @@ class LinkedCode:
 
     def __init__(self, dll: bytes, map_text: str, plain: ObjectUnit) -> None:
         self.image, self.plain = parse_xenon_pe(dll), plain
-        stand_ins = "stub.obj"
+        if any(section.name == STAND_INS for section in plain.sections):
+            raise FormatError(f"the source has a section {STAND_INS}, which is for stand-ins")
         found = [
-            _MapRow(int(va, 16), name, bool(code), source.strip() != stand_ins)
+            _MapRow(int(va, 16), name, bool(code), source.strip() != SOURCE)
             for _, _, name, va, code, source in _MAP_ROW.findall(map_text)
             if int(va, 16) >= self.image.effective_image_base
         ]
@@ -216,6 +214,7 @@ class LinkedCode:
         self._starts = [row.va for row in self.rows]
         self._relocs = {va: (kind, low) for va, kind, low in base_relocations(self.image)}
         self._sizes = {s.name: s.size for s in plain.symbols if s.section_index is not None}
+        self._private = private_variables(plain)
 
     @cached_property
     def functions(self) -> dict[str, int]:
@@ -237,7 +236,7 @@ class LinkedCode:
         end -= 8 if follower and follower.exception_flag else 0
         code = self.image.read_va(start, end - start)
         fields = self._code_fields(start, code)
-        code = code[: _trimmed(code, fields)]
+        code = code[: trimmed(code, fields)]
         unwind = tuple(
             replace(row, begin_va=row.begin_va - start)
             for row in self.image.pdata.within(start, end)
@@ -269,6 +268,14 @@ class LinkedCode:
     def target(self, address: int, own: CompiledFunction) -> Target:
         return self._target(address, (own.start, own.start + len(own.code)))
 
+    def beside(self, target: Target, distance: int, own: CompiledFunction) -> Target | None:
+        """What is at a distance from a variable, if that is no longer the variable itself."""
+        try:
+            found = self.target(target.place[1] + target.offset + distance, own)
+        except FormatError:
+            return None
+        return None if found.name == target.name else found
+
     def _target(self, address: int, own: tuple[int, int]) -> Target:
         if own[0] <= address < own[1]:
             return Target("self", "", address - own[0])
@@ -278,17 +285,37 @@ class LinkedCode:
         if row and section.executable:
             kind = "function" if row.from_unit else "name"
             return Target(kind, row.name, address - row.va)
-        if row and not row.from_unit:
+        if section.name == STAND_INS:
+            # Each has this much room before it, for an address below the variable's own.
+            last = min(address + LEAD, section.va + section.size - 1)
+            row = self.rows[bisect.bisect_right(self._starts, last) - 1]
             return Target("name", row.name, address - row.va)
-        if row and address - row.va < (self._sizes.get(row.name) or _stated_size(row.name) or 1):
-            return Target("data", row.name, address - row.va, (section.index, row.va))
-        # The map leaves out static variables; this is one, or a table of the compiler's.
-        name = POOL if row and row.name.startswith(POOL) else f"${section.name}+"
-        return Target("data", f"{name}{address - section.va:#x}", 0, (section.index, address))
+        if row and row.from_unit:
+            offset, place = address - row.va, (section.index, row.va)
+            if offset < (self._sizes.get(row.name) or _stated_size(row.name) or 1):
+                return Target("data", row.name, offset, place, is_private=row.name in self._private)
+        place = section.index, address
+        if row and row.name.startswith(POOL):
+            return Target("data", f"{POOL}{address - section.va:#x}", 0, place)
+        # A table or a string of the compiler's, or a variable of which nothing says where it is.
+        data = self.image.read_va(address, self._room(section, address))
+        lost = self._fitting(data, is_private=True)
+        if not section.readonly:
+            left = [name for name, _, _ in self._statics if name in self._private]
+            if len(left) == 1 and lost == self._sizes[left[0]] <= 4:  # there is nothing else that it can be
+                return Target("data", left[0], 0, place, is_private=True)
+        is_private = bool(lost) or not section.readonly and not self._fitting(data, is_private=False)
+        return Target("data", f"${section.name}+{address - section.va:#x}", 0, place, is_private=is_private)
+
+    def _room(self, section: SectionView, va: int) -> int:
+        """How far it is to the next name, or to the end of the section."""
+        after = bisect.bisect_right(self._starts, va)
+        end = section.va + section.size
+        return (min(end, self._starts[after]) if after < len(self._starts) else end) - va
 
     @cached_property
-    def _statics(self) -> list[tuple[bytes, frozenset[int]]]:
-        """(contents, places of addresses) of the variables that the map does not have."""
+    def _statics(self) -> list[tuple[str, bytes, frozenset[int]]]:
+        """(name, contents, places of addresses) of the variables that the map does not have."""
         named, found = {row.name for row in self.rows}, []
         sections = {section.index: section for section in self.plain.sections}
         for symbol in self.plain.symbols:
@@ -298,15 +325,17 @@ class LinkedCode:
             sites = self.plain.relocs_by_section.get(section.index, ())
             places = (site.offset - symbol.offset + i for site in sites for i in range(4))
             holes = frozenset(place for place in places if 0 <= place < symbol.size)
-            found.append((section.read(symbol.offset, symbol.size), holes))
+            content = section.read(symbol.offset, _own_size(symbol.name, symbol.size))
+            found.append((symbol.name, content, holes))
         return found
 
-    def _static_size(self, data: bytes) -> int:
+    def _fitting(self, data: bytes, is_private: bool | None = None) -> int:
         """How much of `data` is the variable at its start; 0 if none of the unit's is there."""
         fitting = (
             len(content)
-            for content, holes in self._statics
+            for name, content, holes in self._statics
             if len(content) <= len(data)
+            and (is_private is None or is_private == (name in self._private))
             and all(a == b or i in holes for i, (a, b) in enumerate(zip(content, data)))
         )
         return max(fitting, default=0)
@@ -315,15 +344,12 @@ class LinkedCode:
         """`used` is how much an instruction reads: a pool holds constants of other functions."""
         index, va = target.place
         section = next(s for s in self.image.sections if s.index == index)
-        after = bisect.bisect_right(self._starts, va)
-        end = section.va + section.size
-        if after < len(self._starts):
-            end = min(end, self._starts[after])
+        end = va + self._room(section, va)
         if target.name.startswith(POOL):
-            size = used
+            size = min(used, self._constant_size(self.image.read_va(va, end - va)) or used)
         else:
             size = self._sizes.get(target.name) or _stated_size(target.name)
-            size = size or self._static_size(self.image.read_va(va, end - va))
+            size = size or self._fitting(self.image.read_va(va, end - va))
         end = min(end, va + size) if size else end
         extent = own.start, own.start + len(own.code)
         fields = []
@@ -337,6 +363,21 @@ class LinkedCode:
             not section.readonly,
             section.bss or va - section.va >= len(section.data),
         )
+
+
+    @cached_property
+    def _constants(self) -> frozenset[bytes]:
+        """The float and vector constants of the unit, which is all that a pool can hold."""
+        names = (_CONTENT_SIZE.match(symbol.name) for symbol in self.plain.symbols)
+        return frozenset(bytes.fromhex(match[1]) for match in names if match and not len(match[1]) % 2)
+
+    def _constant_size(self, data: bytes) -> int:
+        """The size of the constant at the start of `data`, the largest one that it can be."""
+        return max((len(own) for own in self._constants if data.startswith(own)), default=0)
+
+
+def _own_size(name: str, size: int) -> int:
+    return min(size, _FUNCTION_INFO_SIZE) if name.startswith(_FUNCTION_INFO) else size
 
 
 def _stated_size(name: str) -> int:
@@ -353,36 +394,3 @@ def is_same_code(code: CompiledCode, first: str, second: str) -> bool:
         return False
     one, other = code.function(first), code.function(second)
     return (one.code, one.entry, one.fields, one.unwind) == (other.code, other.entry, other.fields, other.unwind)
-
-
-def function_files(unit: ObjectUnit) -> dict[str, str]:
-    """The source file of each function that has lines in the debug data (/Z7), in lower case."""
-    files, lines = _debug_files(unit)
-    return {name: files[file] for name, file in lines.items() if file in files}
-
-
-def _debug_files(unit: ObjectUnit) -> tuple[Mapping[int, str], Mapping[str, int]]:
-    """({file: path}, {function: file of its first line}) from the C13 records in .debug$S."""
-    strings, checksums, lines = b"", b"", {}
-    for section in unit.sections:
-        if section.name != ".debug$S" or section.data[:4] != b"\4\0\0\0":
-            continue
-        places, at = unit.debug_places.get(section.index, {}), 4
-        while at + 8 <= len(section.data):
-            kind, size = struct.unpack_from("<II", section.data, at)
-            at += 8
-            if kind == 0xF3:
-                strings = section.data[at : at + size]
-            elif kind == 0xF4:
-                checksums = section.data[at : at + size]
-            elif kind == 0xF2 and size >= 24 and at in places:
-                name = unit.symbols[places[at]].name
-                lines[name] = struct.unpack_from("<I", section.data, at + 12)[0]
-            at += size + 3 & ~3
-    files, at = {}, 0
-    while at + 6 <= len(checksums):
-        offset, length = struct.unpack_from("<IB", checksums, at)
-        end = strings.find(b"\0", offset)
-        files[at] = strings[offset:end].decode("latin-1").replace("/", "\\").casefold()
-        at += 6 + length + 3 & ~3
-    return files, lines

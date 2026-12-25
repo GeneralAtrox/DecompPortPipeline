@@ -6,6 +6,7 @@ comes first; variables and constants must also have the same contents.
 """
 from __future__ import annotations
 
+import bisect
 import re
 import struct
 from collections import deque
@@ -15,17 +16,18 @@ from typing import Mapping
 
 from formats.base import FormatError
 from formats.xenon_pe import SymbolOverlay, XenonImage
-from matching.x360_unit import POOL, CompiledCode, CompiledFunction, Target, is_same_code
+from matching.x360_code import POOL, CompiledFunction, Target, is_anonymous, is_literal
+from matching.x360_unit import CompiledCode, is_same_code
 
 INSTRUCTION, DS_FORM = "insn_mismatch", "ds_subopcode_mismatch"
 BRANCH, CALLEE = "rel24_target_mismatch", "callee_va_mismatch"
 ADDRESS, WORD, CASE = "ea_binding_mismatch", "addr32_addend_mismatch", "jumptable_entry_mismatch"
 CONTENT, UNWIND = "literal_content_mismatch", "pdata_mismatch"
+UNPROVEN, OVERLAP = "unproven_static_address", "overlapping_data"
 
-_BY_CONTENT = re.compile(rf"__(?:real|xmm|vmx)@|\?\?_C@|{POOL}")
 _ALIGNED = re.compile(r"__(?:xmm|vmx)@")
 _STATED = re.compile(r"(?:lbl|fn|sub|FUN|DAT|PTR|dword|unk|loc|data|off|flt|byte)_(?:0x)?(8[0-9A-Fa-f]{7})(?![0-9A-Fa-f])")
-_MADE_UP = re.compile(r"\$|\?A0x")  # names that say nothing about the original
+_HASH = re.compile(r"\?A0x[0-9a-fA-F]+")  # of an unnamed namespace: made from the path of the file
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,32 +44,56 @@ class KnownNames:
     image: XenonImage
     overlay: SymbolOverlay = field(default_factory=SymbolOverlay)
 
-    @cached_property
-    def addresses(self) -> Mapping[str, int]:
-        return {**self.overlay.names, **self.image.millicode}
+    def names_at(self, va: int) -> frozenset[str]:
+        """The program's own evidence comes before what the project says of a routine."""
+        said = (name for name in self.overlay.names_at.get(va, ()) if name not in self.image.millicode)
+        routine = self.image.millicode_names.get(va)
+        return frozenset((*said, routine) if routine else said)
 
     @cached_property
-    def names(self) -> Mapping[int, frozenset[str]]:
-        found: dict[int, set[str]] = {}
-        for name, va in self.addresses.items():
-            found.setdefault(va, set()).add(name)
-        return {va: frozenset(names) for va, names in found.items()}
+    def _unhashed(self) -> Mapping[str, set[int]]:
+        """Addresses of what is in unnamed namespaces, by the name without the file's hash."""
+        found: dict[str, set[int]] = {}
+        for name, va in self.overlay.names.items():
+            if "?A0x" in name:
+                found.setdefault(_HASH.sub("?A0x", name), set()).add(va)
+        return found
+
+    def mapped(self, name: str) -> int | None:
+        """Where the project says that a name is. A pool of constants has the same name in every
+        function, so its name says nothing."""
+        if name.startswith(POOL):
+            return None
+        va = self.image.millicode.get(name, self.overlay.names.get(name))
+        if va is None and "?A0x" in name:
+            places = self._unhashed.get(_HASH.sub("?A0x", name), ())
+            return next(iter(places)) if len(places) == 1 else None
+        return va
 
     def address(self, name: str) -> int | None:
         """Where a name is; a placeholder such as `fn_82123456` says it itself."""
-        if name in self.addresses:
-            return self.addresses[name]
-        stated = _STATED.search(name)
-        return int(stated[1], 16) if stated else None
+        va = self.mapped(name)
+        stated = _STATED.search(name) if va is None else None
+        return int(stated[1], 16) if stated else va
 
     def others(self, name: str, va: int) -> frozenset[str]:
-        """The names at an address that contradict `name`: those written in the same way."""
-        if _MADE_UP.match(name) or _STATED.search(name):
-            return frozenset()
+        """The names at an address that contradict `name`: all but its own, placeholders, and, for
+        something without a name in the source, what the compiler called such a thing."""
+        plain, is_nameless = _HASH.sub("?A0x", name), is_anonymous(name)
         return frozenset(
-            own for own in self.names.get(va, ())
-            if own != name and own.startswith("?") == name.startswith("?") and not _STATED.search(own)
+            own for own in self.names_at(va)
+            if _HASH.sub("?A0x", own) != plain and not _STATED.search(own)
+            and not (is_nameless and is_anonymous(own))
         )  # fmt: skip
+
+    def inside(self, name: str, start: int, end: int) -> tuple[int, frozenset[str]] | None:
+        """The first address between two others where something else than `name` starts."""
+        places = self.overlay.places
+        named = places[bisect.bisect_right(places, start) : bisect.bisect_left(places, end)]
+        for va in sorted({*named, *(va for va in self.image.millicode_names if start < va < end)}):
+            if others := self.others(name, va):
+                return va, others
+        return None
 
 
 class Binder:
@@ -84,6 +110,7 @@ class Binder:
         self._holder: dict[int, str] = {start + function.entry: function.name}
         self._fallbacks: dict[str, str] = {}
         self._contents: deque[tuple[Target, int, int, int]] = deque()
+        self._spans: dict[str, tuple[int, int, int]] = {}  # (start, end, offset of the first use)
 
     def report(self, kind: str, offset: int, message: str) -> None:
         self.problems.append(Problem(kind, offset - self._function.entry, message))
@@ -109,7 +136,7 @@ class Binder:
         settled = self._bound.get(name) if known is None else known
         if settled is not None and base != settled:
             kind = BRANCH if kind == CALLEE and target.offset else kind
-            there = ", ".join(sorted(self.known.names.get(address, ()))) or f"{address:#x}"
+            there = ", ".join(sorted(self.known.names_at(address))) or f"{address:#x}"
             self.report(
                 kind, offset, f"the original has {there}, not {target.label} ({settled + target.offset:#x})"
             )
@@ -120,20 +147,27 @@ class Binder:
             return
         if target.fallback:
             self._fallbacks[name] = target.fallback
-        fault = self._fault(target, base, kind == CALLEE, known is not None)
+        fault = self._fault(target, base, kind == CALLEE)
         if fault:
             self.report(kind, offset, f"{target.label} cannot be at {address:#x}: {fault}")
             return
         self._bound[name] = base
         self._holder.setdefault(base, name)
-        if known is None and not _BY_CONTENT.match(name):
+        if known is None and not is_literal(name):
             self.unproven[name] = base
+            if target.is_private:
+                self.report(
+                    UNPROVEN, offset,
+                    f"nothing but its use shows that {name} is at {base:#x}: another static variable "
+                    "could be there, so the project's names have to say it",
+                )  # fmt: skip
         if target.kind == "data":
             self._contents.append((target, base, offset, used))
 
-    def _fault(self, target: Target, base: int, is_called: bool, is_known: bool) -> str | None:
+    def _fault(self, target: Target, base: int, is_called: bool) -> str | None:
         """Why a name cannot stand for what is at an address."""
         name = target.name
+        is_known = self.known.address(name) is not None
         try:
             section = self.image.section_at(base)
         except FormatError:
@@ -146,12 +180,14 @@ class Binder:
                 return f"that is inside the function at {around.begin_va:#x}"
         elif target.kind == "data" and section.executable:
             return "that is code"
-        if is_known or _BY_CONTENT.match(name):
+        if self.known.mapped(name) is not None:
             return None
-        holder, others = self._holder.get(base), self.known.others(name, base)
-        if holder is not None and not self._may_share(holder, name):
-            return f"{holder} is there"
-        return f"{', '.join(sorted(others))} is there" if others else None
+        if others := self.known.others(name, base):
+            return f"{', '.join(sorted(others))} is there"
+        holder = self._holder.get(base)
+        if holder is None or is_literal(name) or self._may_share(holder, name):
+            return None
+        return f"{holder} is there"
 
     def _may_share(self, holder: str, name: str) -> bool:
         """Whether the linker gives two names one address: a weak name and what it falls back to,
@@ -161,7 +197,8 @@ class Binder:
         return is_same_code(self._code, holder, name)
 
     def compare_contents(self) -> None:
-        """Compare the data behind the names, and what that data leads to in turn."""
+        """Compare the data behind the names, and what that data leads to in turn. In the end no
+        two of them may be in the same place."""
         while self._contents:
             target, base, offset, used = self._contents.popleft()
             block = self._code.block(target, self._function, used)
@@ -174,6 +211,7 @@ class Binder:
             except FormatError:
                 self.report(CONTENT, offset, f"{name} does not fit at {base:#x}")
                 continue
+            self._spans.setdefault(name, (base, base + size, offset))
             if section.readonly == block.writable:
                 kind = "writable" if block.writable else "read-only"
                 self.report(CONTENT, offset, f"{name} is {kind}, and {section.name} is not")
@@ -182,6 +220,30 @@ class Binder:
                 self.report(CONTENT, offset, f"{name} is not on a 16-byte boundary at {base:#x}")
                 continue
             self._compare(target, block, base, offset)
+        self._check_overlaps()
+
+    def _check_overlaps(self) -> None:
+        for name, (start, end, offset) in self._spans.items():
+            if found := self.known.inside(name, start, end):
+                va, others = found
+                message = f"{name} at {start:#x} has {end - start:#x} bytes, but {min(others)} is at {va:#x}"
+                self.report(OVERLAP, offset, message)
+        rows = [(base, name) for name, base in self._bound.items()]
+        before: list[tuple[int, int, str]] = []  # what has not ended yet, in the order of addresses
+        for start, name in sorted(rows):
+            _, end, offset = self._spans.get(name, (start, start + 1, self._function.entry))
+            before = [row for row in before if row[1] > start]
+            for other_start, _, other in before:
+                if other_start == start and self._are_aliases(other, name):
+                    continue
+                if not (is_anonymous(other) and is_anonymous(name)):
+                    self.report(OVERLAP, offset, f"{name} at {start:#x} is inside {other} at {other_start:#x}")
+            before.append((start, max(end, start + 1), name))
+
+    def _are_aliases(self, one: str, other: str) -> bool:
+        """Whether two names may have one address: the project says so, or the linker does it."""
+        is_said = None not in (self.known.mapped(one), self.known.mapped(other))
+        return is_said or self._may_share(one, other)
 
     def _compare(self, target: Target, block, base: int, offset: int) -> None:
         original = self.image.read_va(base, len(block.data))

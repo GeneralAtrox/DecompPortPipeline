@@ -219,6 +219,19 @@ class SymbolOverlay:
     names: Mapping[str, int] = field(default_factory=dict)
     functions: Mapping[int, int] = field(default_factory=dict)  # address: size, 0 if not known
 
+    @cached_property
+    def names_at(self) -> Mapping[int, tuple[str, ...]]:
+        """The names by address. It is kept here because a project has a great many names, and every
+        function that is judged asks for them."""
+        found: dict[int, tuple[str, ...]] = {}
+        for name, va in self.names.items():
+            found[va] = (*found[va], name) if va in found else (name,)
+        return found
+
+    @cached_property
+    def places(self) -> list[int]:
+        return sorted(self.names_at)
+
 
 def _address(value: object) -> int:
     return value if isinstance(value, int) else int(str(value), 16)

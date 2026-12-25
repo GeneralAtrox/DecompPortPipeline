@@ -20,10 +20,14 @@ from formats.xenon_pe import parse_xenon_pe
 from matching.x360_binding import (
     ADDRESS, BRANCH, CALLEE, CASE, CONTENT, DS_FORM, INSTRUCTION, UNWIND, WORD, KnownNames,
 )  # fmt: skip
-from matching.x360_programs import CONTROLS, OLD, Program, build_programs
+from matching.x360_programs import CONTROLS as PROGRAMS, OLD, Program, build_programs
+from matching.x360_review_plants import (
+    REVIEW_CONTROLS, REVIEW_FAULTS, REVIEW_GROUPS, forged_controls,
+)  # fmt: skip
 from matching.x360_source import EXTRA_FUNCTION, check_source
-from matching.x360_unit import CompiledFunction, ObjectCode
-from matching.x360_verify import verify_function
+from matching.x360_code import CompiledFunction
+from matching.x360_unit import ObjectCode
+from matching.x360_verify import Verdict, verify_function
 from projects.x360_lint import DUPLICATE_TYPE, FORCED
 from symbols.plant_report import PlantReport, judge_plants
 
@@ -42,7 +46,9 @@ FAULTS = {
     "F12": "object of /GL given as ordinary code",
     "F13": "extra function, or a type that a header already has",
     "F14": "emitted opcodes, assembler, vector intrinsics on scalar code",
+    **REVIEW_FAULTS,
 }
+CONTROLS = {**PROGRAMS, **REVIEW_CONTROLS}
 
 
 @dataclass(frozen=True)
@@ -298,7 +304,11 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
     """Compiles with 14.00.2110 and 16.00.11886, two at a time. Raises CompilerUnavailable where
     one of them is not installed: a gate that cannot run has not passed."""
     programs = programs or build_programs()
-    groups = (_instructions, _addresses, _records, _sources)
+    groups = (_instructions, _addresses, _records, _sources, *REVIEW_GROUPS)
+
+    def told(verdict: Verdict) -> str:
+        reasons = "; ".join(f"{p.kind} at {p.offset:#x}: {p.message}" for p in verdict.problems)
+        return f"{verdict.verdict}: {reasons}" if reasons else verdict.verdict
 
     def controls_of(is_old: bool) -> dict[str, str]:
         found = {}
@@ -306,9 +316,7 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
             if (program.compiler.compiler_id == OLD) != is_old:
                 continue
             with staged(program.compiler) as stage:
-                verdict = check_source(stage, program.request)
-            reasons = "; ".join(f"{p.kind} at {p.offset:#x}: {p.message}" for p in verdict.problems)
-            found[name] = f"{verdict.verdict}: {reasons}" if reasons else verdict.verdict
+                found[name] = told(check_source(stage, program.request))
         return found
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -316,6 +324,8 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
         judged = [pool.submit(controls_of, is_old) for is_old in (True, False)]
         rows = [row for part in parts for row in part.result()]
         controls = dict(sorted(item for part in judged for item in part.result().items()))
+    for name, verdicts in forged_controls().items():
+        controls[name] = next((told(v) for v in verdicts if not v.accepted), told(verdicts[0]))
     faults: dict[str, list[Outcome]] = {name: [] for name in FAULTS}
     for name, variant, wanted, found in rows:
         faults[name].append(Outcome(variant, frozenset(wanted), frozenset(found)))

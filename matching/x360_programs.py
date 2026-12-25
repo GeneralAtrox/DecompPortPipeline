@@ -21,6 +21,9 @@ CONTROLS = {
     "C02": "VMX128 kernel with <xtl.h> and a vector literal, 16.00.11886",
     "C03": "switch with nine cases and its table in the code, 14.00.2110",
     "C04": "scalar method through /GL and link /LTCG, 14.00.2110",
+    "C05": "static variables that the project has names for, 14.00.2110",
+    "C06": "the same through /GL and link /LTCG, 14.00.2110",
+    "C07": "the same through /GL and link /LTCG, 16.00.11886",
 }
 
 _BEFORE = """
@@ -28,6 +31,7 @@ int before_state[37] = { 3, 1, 4 };
 const float before_table[3] = { 9.0f, 8.0f, 7.0f };
 int before_main(int count) { return before_state[count] + (int)before_table[count & 1]; }
 """
+_BEFORE_STATICS = "int before_main(int count) { return count * 3; }\n"  # variables here would change its code
 
 SCALAR_HEADER = """
 struct Shape { int kind; float weight; };
@@ -111,6 +115,27 @@ void Blend(XMVECTOR* out, const XMVECTOR* points, const XMMATRIX* world, unsigne
 """
 VECTOR_NAME = "?Blend@@YAXPAU__vector4@@PBU1@PBU_XMMATRIX@@I@Z"
 
+STATICS = """
+extern "C" int sink(int* values, int count);
+static int s_magic = 0x11223344;
+static int s_alpha[4] = { 5, 5, 5, 5 };
+static int s_beta[4] = { 5, 5, 5, 5 };
+static int s_a[16384];
+static int s_b[16384];
+static const int s_table[4] = { 7, 5, 3, 1 };
+int target(int index)
+{
+    static int calls = 9;
+    calls += s_magic;
+    s_magic = index;
+    s_a[index] = s_table[index & 3];
+    return sink(s_a, calls) + s_alpha[index] - s_beta[index];
+}
+int clear(int index) { s_alpha[index] = s_beta[index] = index; return sink(s_b, index); }
+"""
+STATICS_NAME = "?target@@YAHH@Z"
+STATIC_NAMES = frozenset({"s_magic", "s_alpha", "s_beta", "s_a", "s_b", "s_table", "?calls@?1??target@@YAHH@Z@4HA"})
+
 
 @dataclass(frozen=True)
 class Program:
@@ -133,6 +158,7 @@ class Recipe:
     flags: tuple[str, ...]
     headers: Mapping[str, str] = field(default_factory=dict)
     ltcg: bool = False
+    before: str = _BEFORE  # what the original has in front of the source
 
 
 RECIPES = {
@@ -140,6 +166,9 @@ RECIPES = {
     "C02": Recipe(NEW, VECTOR, VECTOR_NAME, ("/O2", "/Gy", "/fp:fast")),
     "C03": Recipe(OLD, SWITCH, SWITCH_NAME, ("/O2", "/Gy")),
     "C04": Recipe(OLD, SCALAR, SCALAR_NAME, ("/O2", "/Gy"), {"crowd.h": SCALAR_HEADER}, ltcg=True),
+    "C05": Recipe(OLD, STATICS, STATICS_NAME, ("/O2", "/Gy"), before=_BEFORE_STATICS),
+    "C06": Recipe(OLD, STATICS, STATICS_NAME, ("/O2", "/Gy"), ltcg=True, before=_BEFORE_STATICS),
+    "C07": Recipe(NEW, STATICS, STATICS_NAME, ("/O2", "/Gy"), ltcg=True, before=_BEFORE_STATICS),
 }
 
 
@@ -152,11 +181,11 @@ def build(stage: Stage, recipe: Recipe) -> Program:
     source, headers = recipe.source, recipe.headers
     harness = None
     if recipe.ltcg:
-        linked = stage.compile_ltcg_harness(_BEFORE + source, recipe.flags, headers)
+        linked = stage.compile_ltcg_harness(recipe.before + source, recipe.flags, headers)
         harness = stage.compile_ltcg_harness(source, recipe.flags, headers)
         candidate = harness.plain.data
     else:
-        linked = stage.link_plain(stage.compile(_BEFORE + source, recipe.flags, headers))
+        linked = stage.link_plain(stage.compile(recipe.before + source, recipe.flags, headers))
         candidate = stage.compile(source, recipe.flags, headers).data
     names, image = map_names(linked), parse_xenon_pe(linked.dll)
     va = names[recipe.name]

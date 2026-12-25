@@ -7,10 +7,11 @@ from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
 
 from compilers.x360_drivers import Stage
+from formats.coff_debug import function_files
 from formats.object_unit import ObjectUnit
 from formats.xenon_pe import SymbolOverlay, XenonImage
 from matching.x360_binding import KnownNames, Problem
-from matching.x360_unit import LinkedCode, ObjectCode, function_files
+from matching.x360_unit import LinkedCode, ObjectCode
 from matching.x360_verify import MISMATCH, REFUSED, Verdict, verify_function
 from projects.x360_lint import lint_x360
 

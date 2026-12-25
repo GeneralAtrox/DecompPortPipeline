@@ -112,6 +112,12 @@ def parse_pdata(data: bytes) -> PdataTable:
         raise FormatError(".pdata is not in the order of its addresses")
     if any(begin & 3 for begin in begins):
         raise FormatError(".pdata names a function that is not at a word")
+    for index, (begin, info) in enumerate(zip(begins, infos)):
+        length, prolog = info >> 8 & 0x3FFFFF, info & 0xFF
+        if prolog > length:
+            raise FormatError(f".pdata: the function at {begin:#x} is shorter than its prolog")
+        if index + 1 < len(begins) and begin + _WORD_BYTES * length > begins[index + 1]:
+            raise FormatError(f".pdata: the function at {begin:#x} runs into the one at {begins[index + 1]:#x}")
     return PdataTable(begins, infos)
 
 
