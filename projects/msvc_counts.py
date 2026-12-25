@@ -12,8 +12,10 @@ from dataclasses import replace
 from core.schema import RelocSite
 from projects.msvc_flow import MEET
 from projects.msvc_locals import Locals
+from projects.msvc_looks import FAR, nearer, opened, together
 from projects.msvc_loops import Loops
 from projects.msvc_parts import look_of
+from projects.msvc_ranges import apart
 from projects.msvc_state import Place, State
 from projects.msvc_values import (
     COUNT, Range, Symbol, Terms, Value, fitted, folded, learned, least_of, shared, told_of, unknown,
@@ -47,12 +49,24 @@ class Counts(Loops):
         self._give_up()
 
     def _never_taken(self) -> set[tuple[int, int]]:
-        """(block, the next) of each way for which the counts of loops tell that it is never taken."""
+        """(block, the next) of each way for which the counts of loops tell that it is never taken, or how few bits any
+        unknown has at any time."""
         ways = [(before, head, state) for head, ways in self.edges.items() for before, state in ways.items()]
-        return {(before, head) for before, head, state in ways if id(state) in self._unreached}
+        return {
+            (before, head) for before, head, state in ways if id(state) in self._unreached or self._is_refuted(state)
+        }
+
+    def _is_refuted(self, state: State) -> bool:
+        """Whether what is known on a way contradicts what bits an unknown has."""
+        some = [(key, known) for key, known in state.ranges.items() if len(key) == 1 and key[0][1] == 1]
+        return any(
+            (bits := self.bits_of(key[0][0])) is not None and told_of({key: known}, key, bits) is None
+            for key, known in some
+        )
 
     def _count(self) -> None:
         self._unreached: set[int] = set()  # the states that contradict themselves
+        self._apart: dict[int, State] = {}  # {a state: the same with what sums tell of the unknowns in them}
         self.counted: dict[Symbol, Value] = {}  # {the unknown of a loop's first block: what it is}
         self.risen: dict[Symbol, Value] = {}  # the same of pointers that start at an unknown index, which stay unknowns
         for _ in range(_MOST_ROUNDS):
@@ -196,7 +210,15 @@ class Counts(Loops):
             return None
         others = tuple(one for one in value.terms if one[0] != symbol)
         least, most = self._ends_of(Value(0, others), state)
+        if others and any(len(key) > 1 for key in state.ranges):  # an inner loop, whose rounds its own end tells
+            least, most = self._ends_of(Value(0, others), self._told_apart(state))
         return symbol, value.const * way + (least if way > 0 else -most)
+
+    def _told_apart(self, state: State) -> State:
+        """The same with what the sums that are told on a way tell of any unknown."""
+        if id(state) not in self._apart:
+            self._apart[id(state)] = state.copy(apart(self.with_bits(state.ranges)))
+        return self._apart[id(state)]
 
     def _least_move(self, state: State, place: Place, start: Symbol, way: int,
                     path: Mapping[Symbol, int]) -> int | None:  # fmt: skip
@@ -245,18 +267,25 @@ class Counts(Loops):
     def _settle(self) -> None:
         self.chosen = {symbol: self.put(value) for symbol, value in self.chosen.items()}
         for state in self._states():
-            numbers, ranges = numbers_of(state), state.ranges
+            numbers, ranges, far = numbers_of(state), state.ranges, state.far
             state.held = {
                 self.put(place, numbers) if isinstance(place, Value) else place: self.put(value, numbers)
                 for place, value in state.held.items()
             }
-            state.ranges = {}
+            state.ranges, state.far = {}, {}
             for key, own in ranges.items():
                 value = Value(0, key) if is_count(key) else self.put(Value(0, key), numbers)
                 if key in state.ranges or value != Value(0, key) or (left := fitted(key, own)) is None:
+                    if key in far:
+                        self._learn(state, key, nearer({key: own}, far).get(key, Range()), value)
+                    was = state.ranges
                     self._learn(state, key, own, value)
+                    if key in far:
+                        ways = (was, state.far), (state.ranges, opened(was, state.ranges))
+                        state.far = together(state.ranges, *ways)
                 elif left != Range():
                     state.ranges[key] = left
+                    state.far |= {key: far[key]} if key in far else {}
             if state.tested:
                 value = self.put(state.tested.value, numbers)
                 state.tested = replace(state.tested, value=value, also=())
@@ -265,7 +294,7 @@ class Counts(Loops):
 
     def _bound(self, head: int) -> None:
         """Adds what the comparisons of a loop tell of its count, alone or with what the loop leaves alone."""
-        body, (_, back), count = self.loops[head], self._ways(head), count_of(head)
+        body, (ahead, back), count = self.loops[head], self._ways(head), count_of(head)
         alone: Terms = ((count, 1),)
         for state in self._states():
             self._learn(state, alone, Range(0, None))
@@ -279,9 +308,15 @@ class Counts(Loops):
             # What else is in the sum may have few bits: what they are at least then tells the most of the count alone.
             others = tuple(one for one in key if one[0] != count)
             if most is not None and others:
-                rest = least_of(self.with_bits({}, others), Value(0, others).times(1 if is_up else -1))
-                for state in self._states() if rest is not None else ():
-                    self._learn(state, alone, Range(None, (most - rest) // abs(dict(key)[count])))
+                rest = Value(0, others).times(1 if is_up else -1)
+                near = least_of(self.with_bits({}, others, is_near=True), rest)
+                # Whatever is told of it ahead of the loop holds in each round, as the loop leaves it alone.
+                least = [least_of(self.with_bits(state.ranges, others), rest) for _, state in ahead]
+                least = None if None in least else min(least, default=None)
+                for own in (near, least):
+                    if own is not None and (own == near or (most - own) // abs(dict(key)[count]) < FAR):
+                        for state in self._states():
+                            self._learn(state, alone, Range(None, (most - own) // abs(dict(key)[count])))
 
     def _is_steady(self, key: Terms, count: Symbol, body: Collection[int]) -> bool:
         """Whether all in a sum but the loop's own count stays as it is in the loop."""

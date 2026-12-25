@@ -292,6 +292,7 @@ D:\DecompilePipeline\
 │   ├── msvc_values.py           # What a register holds: a variable's address, a number and multiples of unknowns, with the ranges that are known of them
 │   ├── msvc_jumps.py            # What a comparison and the jump behind it tell, and which instructions may stand between them
 │   ├── msvc_looks.py            # What a comparison of only some bits of a number tells of the number: a mask, a shift, a `char` or a `short` of it
+│   ├── msvc_ranges.py          # The ends of what an instruction makes of two numbers, however far away they are, and what a sum tells of what is in it
 │   ├── msvc_state.py            # What the registers, the stack and memory hold at one instruction, and what a write or a call may change of it
 │   ├── msvc_parts.py            # What is told of a value by how few bits an instruction takes or leaves of it: a mask, a shift, a division, a `char` or a `short`, with the name that some bits of a value have wherever they are asked for
 │   ├── msvc_operands.py         # Where the operands of an instruction stand and what they hold, and which of that the stack was known to hold but nobody knows any more
@@ -300,11 +301,13 @@ D:\DecompilePipeline\
 │   ├── msvc_flow.py             # The same at each instruction of a function, through its branches and `switch` tables, but ways that are never taken
 │   ├── msvc_loops.py            # The loops of a function, and where a value that they move starts and which way it goes
 │   ├── msvc_counts.py           # The same values told by how often each loop went round, and the most that its comparisons leave of that count
+│   ├── msvc_told.py            # What is told of an unknown at an instruction: by the bits that others share with it, by sums, and by the ways into a block where something else met that is asked for
 │   ├── msvc_spans.py            # The least and the most that a value can be, on every way that leads to it and through loops: once as a proof, where no sum may wrap at 32 bits, and once as the comparisons alone tell, which only speaks against a value
 │   ├── msvc_ends.py             # What such a least or most is made of, and which part of it the rounds of loops add
 │   ├── msvc_names.py            # How a function takes its arguments, how many bytes of them are on the stack and how many it gives back in `eax` and `edx`, as a number or as what may be an address, read from its Visual C++ name
 │   ├── msvc_uses.py             # What a function does with the addresses it holds: reads, writes, hands on, gives back, stores or loses them
 │   ├── msvc_made.py             # What was made of an address or of how far a walk is, by any instruction, in memory, on the stack, as a float or by a function that was given it
+│   ├── msvc_back.py            # Whether an address that went into instructions, callees or memory comes back as one: read by, handed on, put away or given back, whole or in a sum
 │   ├── msvc_reach.py            # Which distances out of a variable the code proves right: `array[i - 1]`, and a walk that ends there and does nothing behind it
 │   ├── msvc_led.py              # Which fields within their variables make an address that is told to leave them: by a register, where ways meet, by the rounds of a loop, behind a search, past a row, or handed on
 │   ├── msvc_width.py            # How many bytes of what an instruction loads are ever used, as MSVC reads a `char` or a `short` as four, and whether anybody uses the rest of a register of which one part is written
@@ -331,6 +334,8 @@ D:\DecompilePipeline\
 │   ├── msvc_carry_plants.py     # Wrong functions with an index of few bits by a carry, a product, a division or a shift by a number that is not told, or an address that a loop moves and chooses anew in each round, and right ones that come close, for `msvc_plants.py`
 │   ├── msvc_look_plants.py      # Wrong functions that ask for some bits of an index only, by a mask, a shift, a `char` or a `short`, or that write only some of a register, and right ones that come close, for `msvc_plants.py`
 │   ├── msvc_turn_plants.py      # Wrong functions with a loop whose rounds differ or that starts or ends at a number of few bits, a division by a number below 0 or by a great one, the upper half of a product, or an address that is given back as a float or beside a great number, and right ones that come close, for `msvc_plants.py`
+│   ├── msvc_far_plants.py      # Wrong functions with an index that is told to be further away than any program is long, that is asked for by what was made of it, or of which a write leaves some bytes alone, and right ones that come close, for `msvc_plants.py`
+│   ├── msvc_step_plants.py     # Wrong functions with a loop whose rounds are told ahead of it or by an inner one, or that give back an address beside an open number, by a local or as a float, and right ones that come close, for `msvc_plants.py`
 │   ├── msvc_wrap_plants.py      # Wrong functions with a number that wraps at 32 bits or a stack that ends elsewhere behind a call, right ones where ways meet in a loop, and what comparisons tell, for `msvc_plants.py`
 │   ├── msvc_plants.py           # Faults that the adapter has to refuse, for `dp.py audit --plant`; needs MSVC 6.5
 │   ├── generic_splat.py         # splat + asm-differ adapter (N64/PS1/PS2/PSP/Saturn/GBA/NDS)

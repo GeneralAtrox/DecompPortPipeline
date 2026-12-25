@@ -14,7 +14,7 @@ import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG, X86_REG_FS
 
 from projects.msvc_jumps import Test
-from projects.msvc_looks import Look
+from projects.msvc_looks import Ends, Look
 from projects.msvc_values import Range, Symbol, Terms, Value
 
 REGISTERS = ("eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp")
@@ -54,7 +54,8 @@ class State:
     anything was known on some way, held or not, each with the variable that has an address and is there, if any.
     `shared` are the variables whose address was taken on some way: who has it may write to them. `lost` is what places
     held that they may have written to since then, by what each way tells. `bits` are the unknowns that are only some bits
-    of another one: (that one, which)."""
+    of another one: (that one, which). `far` are the ends in the `ranges` that only some bits tell and that are further
+    away than any program is long: no index is judged by them."""
 
     held: dict[Place, Value]
     ranges: dict[Terms, Range] = field(default_factory=dict)
@@ -66,18 +67,20 @@ class State:
     shared: frozenset[str] = frozenset()
     lost: dict[Place, frozenset[Value]] = field(default_factory=dict)
     bits: dict[Symbol, tuple[Symbol, Look]] = field(default_factory=dict)
+    far: dict[Terms, Ends] = field(default_factory=dict)
 
     def copy(self, ranges: dict[Terms, Range] | None = None) -> State:
         ranges = dict(self.ranges) if ranges is None else ranges
         return State(
             dict(self.held), ranges, self.pushed, self.tested, self.is_taken, self.private, dict(self.seen), self.shared,
-            dict(self.lost), dict(self.bits),
+            dict(self.lost), dict(self.bits), dict(self.far),
         )  # fmt: skip
 
     def forget(self, symbol: Symbol) -> None:
         """The low bytes of what is forgotten are as well."""
         for key in [key for key in self.ranges if any(symbol in (one, *_inner(one)) for one, _ in key)]:
             del self.ranges[key]
+            self.far.pop(key, None)
         for key in [key for key, (root, _) in self.bits.items() if symbol in (key, root, *_inner(root))]:
             del self.bits[key]
 

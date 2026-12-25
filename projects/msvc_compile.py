@@ -312,7 +312,10 @@ class MsvcUnitCompiler:
         """The report, and whether the object that it is of was `named`."""
         report, named = self._verify(unit, symbol, source), self.compile(unit, source).named
         if not (report.verified or named) and report.compiled_size == report.target_size:
-            other = self._verify(unit, symbol, source, True)
+            try:  # a start-up function `_$E<n>` may be named by its address in only one of the two
+                other = self._verify(unit, symbol, source, True)
+            except FormatError:
+                return report, named
             return (other, True) if other.verified else (report, named)
         return report, named
 

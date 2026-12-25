@@ -21,6 +21,8 @@ _NUMBER = r"\??(?:\d|[A-P]+@)"
 _LONG_MATHS = re.compile(r"__a(?:ll|ull)(?:mul|div|rem|dvrm)")
 _LONG_SHIFTS = re.compile(r"__a(?:ll|ull)sh[lr]")
 _DIVIDES = re.compile(r"__adj_f\w+")  # around a fault of a processor, in ways of their own
+# A variable that is a `float` or a `double`, or a row of these or a pointer to some.
+_FLOATS = re.compile(rf".*@[0-4]([PQ][AB](?:Y{_NUMBER}+)?)?[MNO][A-D]", re.DOTALL)
 _IN_REGISTERS = 2  # so many arguments of a `__fastcall` function are, `this` among them
 
 
@@ -327,6 +329,16 @@ def is_of_numbers(name: str) -> bool:
     except (_UnreadableError, RecursionError):
         return False
     return True
+
+
+def may_be_address(name: str, *, is_row: bool) -> bool:
+    """Whether what is read of a variable may be an address by its name: anything but a `float` or a `double`, a
+    constant or one of a row of these. A pointer to some has the same name as a row, and is only told from it by what is
+    read: `is_row`."""
+    if name.startswith("__real@"):
+        return False
+    found = _FLOATS.fullmatch(name)
+    return found is None or bool(found[1]) and not is_row
 
 
 def returned_by(name: str) -> Returned:

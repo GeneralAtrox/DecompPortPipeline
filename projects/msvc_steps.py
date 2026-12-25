@@ -12,6 +12,7 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 from core.schema import RelocSite
 from projects.msvc_jumps import Test, keeps_flags, test_of
 from projects.msvc_locals import Locals
+from projects.msvc_parts import UNTOLD
 from projects.msvc_names import CDECL, convention, stack_bytes
 from projects.msvc_few import MIXES, STEPS, STRINGS, Few
 from projects.msvc_looks import mask_look
@@ -124,9 +125,9 @@ class Steps(Few):
     def _assign(self, one: capstone.CsInsn, state: State) -> None:
         ops, (_, written) = one.operands, one.regs_access()
         name, is_lost = self._names.get(one.address, ""), self._is_lost(one, state)
-        chosen, bits, low = self._chosen(one, state), self._left(one, state), self._low(one, state)  # until now
+        chosen, bits, low = self._chosen(one, state), self._told_left(one, state), self._low(one, state)  # until now
         root, passed_on = self._some_bits(one, state), self._merged(one, low, state)
-        divided = self._divided(one, state)
+        divided = self._told_divided(one, state)
         is_up = one.mnemonic == "cdq" and self._ends_of(state.held["eax"], state)[0] >= 0
         self._overwrite(one, state)
         result, lookup = self._result(one, state) if ops else None, self._lookup(one, state)
@@ -142,7 +143,7 @@ class Steps(Few):
             if passed is None:
                 made = state.held[register].terms[0][0]
                 is_part = one.mnemonic[:3] == "set" or one.mnemonic in ("mov", "cwde", *MIXES)  # of the register
-                known = (bits if is_part else None) or (passed_on.bits if is_own else None)
+                known = bits if is_part and bits != UNTOLD else passed_on.bits if is_own else UNTOLD
                 self._note(made, lookup, None, divided.get(register, known), low if is_own else None, passed_on.at)
                 self._keep(made, root, state, passed_on if is_own else None)
                 self.forgotten |= {made} if is_lost else set()

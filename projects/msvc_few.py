@@ -10,7 +10,8 @@ from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_looks import Look, mask_look, part_look, shift_look
 from projects.msvc_operands import Operands
-from projects.msvc_parts import carried, divided, halves, look_of, mixed, multiplied, shifted, signed, signed_range
+from projects.msvc_parts import UNTOLD, Told, look_of, signed, signed_range
+from projects.msvc_ranges import carried, divided, halves, mixed, multiplied, shifted
 from projects.msvc_state import WHOLE, State, is_stack
 from projects.msvc_values import Range, Symbol, Value, unknown
 
@@ -26,13 +27,14 @@ _WORD = 1 << 32
 class Written(NamedTuple):
     """What holds a byte or two that an instruction writes, with the others that it leaves alone: its `value` if that is
     known, or else its ends. `at` are the bytes ahead of those that are written, and `size` how many they are. `was` is
-    the unknown that the others are still of."""
+    the unknown that the others are still of, and `ahead` are the ends of those `at` bytes, if they are told."""
 
     value: Value | None = None
-    bits: Range | None = None
+    bits: Told = UNTOLD
     at: int = 0
     size: int = 0
     was: Symbol | None = None
+    ahead: Range | None = None
 
 
 class Few(Operands):
@@ -47,59 +49,70 @@ class Few(Operands):
                     return other
         return None
 
-    def _left(self, one: capstone.CsInsn, state: State) -> Range | None:
+    def _told_left(self, one: capstone.CsInsn, state: State) -> Told:
+        """The ends of what an instruction makes, if that has fewer bits than a register."""
+        return self._left(one, state, is_near=True), self._left(one, state, is_near=False)
+
+    def _left(self, one: capstone.CsInsn, state: State, *, is_near: bool) -> Range | None:
         """The least and the most that an instruction makes, if that has fewer bits than a register. None if it may have
-        all."""
+        all. `is_near` as in `msvc_ranges`."""
         name, ops = one.mnemonic, one.operands
         if name == "cwde":
             return signed_range(2)
         is_told = bool(ops) and ops[0].size == 4 and ops[-1].type == X86_OP_IMM and self.is_number(one, ops[-1])
         if name in MIXES:
-            return self._mixed(one, state)
+            return self._mixed(one, state, is_near=is_near)
         if name in ("movzx", "movsx"):
             return Range(0, (1 << 8 * ops[1].size) - 1) if name == "movzx" else signed_range(ops[1].size)
         if name in ("adc", "sbb", "imul") and len(ops) == 2 and ops[0].size == 4:
             both = [self._read(one, op, state) for op in ops]
-            ends, is_same = [self._ends_of(value, state) for value in both], both[0] is not None and both[0] == both[1]
+            ends = [self._ends_of(value, state, is_near=is_near) for value in both]
+            is_same = both[0] is not None and both[0] == both[1]
             return multiplied(*ends, is_same=is_same) if name == "imul" else carried(name, *ends)
         if name in ("shl", "shr", "sar") and ops[0].size == 4 and ops[-1].type == X86_OP_REG:
             moved, by = self._read(one, ops[0], state), self._narrow(one, ops[1], state)
-            return shifted(name, self._ends_of(moved, state), self._ends_of(by, state))
+            ends = [self._ends_of(value, state, is_near=is_near) for value in (moved, by)]
+            return shifted(name, *ends, is_near=is_near)
         if name in ("shr", "sar") and is_told and (by := ops[1].imm & 31):
-            least, most = self._ends_of(self._read(one, ops[0], state), state)
+            least, most = ends = self._ends_of(self._read(one, ops[0], state), state, is_near=is_near)
             if name == "shr" and least < 0:
-                return Range(0, (1 << 32 - by) - 1)
+                return shifted(name, ends, (by, by), is_near=is_near)
             whole_ends = signed_range(4)
-            if by <= _FEWEST:  # an end that is only a register's own tells nothing
+            if by <= _FEWEST and is_near:  # an end that is only a register's own tells nothing
                 least, most = (None if one == end else one for one, end in zip((least, most), whole_ends))
             return Range(*(None if one is None else one >> by for one in (least, most)))
         return None
 
-    def _mixed(self, one: capstone.CsInsn, state: State) -> Range | None:
+    def _mixed(self, one: capstone.CsInsn, state: State, *, is_near: bool) -> Range | None:
         """The same of a mask or the like. One over the low bytes of a register leaves the others as they are."""
         name, (first, second) = one.mnemonic, one.operands
         if first.size == 4:
-            return mixed(name, *(self._ends_of(self._read(one, op, state), state) for op in (first, second)))
+            both = [self._ends_of(self._read(one, op, state), state, is_near=is_near) for op in (first, second)]
+            return mixed(name, *both, is_near=is_near)
         if first.type != X86_OP_REG or (part := one.reg_name(first.reg)) not in WHOLE or part[-1] == "h":
             return None
         above = -(1 << 8 * first.size) if name == "and" else 0  # what stands there for the bytes that are left alone
         ends = above, above + (1 << 8 * first.size) - 1
         if second.type == X86_OP_IMM:
             ends = (above + second.imm % (1 << 8 * first.size),) * 2
-        return mixed(name, self._ends_of(state.held[WHOLE[part]], state), ends)
+        return mixed(name, self._ends_of(state.held[WHOLE[part]], state, is_near=is_near), ends, is_near=is_near)
 
-    def _divided(self, one: capstone.CsInsn, state: State) -> dict[str, Range]:
+    def _told_divided(self, one: capstone.CsInsn, state: State) -> dict[str, Told]:
         """{register: the ends of what a division leaves there, or a product of 64 bits}"""
+        near, exact = (self._divided(one, state, is_near=is_near) for is_near in (True, False))
+        return {register: (near.get(register), exact.get(register)) for register in {**near, **exact}}
+
+    def _divided(self, one: capstone.CsInsn, state: State, *, is_near: bool) -> dict[str, Range]:
         name, ops, whole_ends = one.mnemonic, one.operands, signed_range(4)[:2]
         if name not in ("div", "idiv", "mul", "imul") or len(ops) != 1 or ops[0].size != 4:
             return {}
         by, high, low = self._read(one, ops[0], state), state.held["edx"], state.held["eax"]
-        ends, by_ends = self._ends_of(low, state), self._ends_of(by, state)
+        ends, by_ends = (self._ends_of(value, state, is_near=is_near) for value in (low, by))
         if name in ("mul", "imul"):
-            return halves(name, ends, by_ends)
+            return halves(name, ends, by_ends, is_near=is_near)
         is_plain = high == Value() and (name == "div" or ends[0] >= 0)  # with nothing in its upper half
         if is_plain or name == "idiv" and len(high.terms) == 1 and self._signs.get(high.terms[0][0]) == low:
-            return divided(name, ends, by_ends)
+            return divided(name, ends, by_ends, is_near=is_near)
         return {register: known for register, known in divided(name, whole_ends, by_ends).items() if register == "edx"}
 
     def _some_bits(self, one: capstone.CsInsn, state: State) -> Value | None:
@@ -136,6 +149,10 @@ class Few(Operands):
         found = look_of(bits.terms[0][0]) if bits and bits.terms else None
         if found and bits == unknown(bits.terms[0][0]) and found[0] != made:
             state.bits[made] = found
+        if written is not None and written.ahead is not None:
+            own = self.looked(unknown(made), Look((1 << 8 * written.at) - 1, 0, None))
+            if own is not None and own.terms:
+                state.ranges[own.terms] = written.ahead
         if written is None or written.was in (None, made):
             return
         field = part_look(written.at, written.size).mask
@@ -144,6 +161,8 @@ class Few(Operands):
             if seen and seen[0] == written.was and seen[1][3:] == (0, 1) and not seen[1].mask & field:
                 if (own := self.looked(unknown(made), seen[1])) is not None and own.terms:
                     state.ranges[own.terms] = known
+                    if key in state.far:
+                        state.far[own.terms] = state.far[key]
 
     def _merged(self, one: capstone.CsInsn, low: tuple[int, Value] | None, state: State) -> Written:
         """What a register or a place on the stack holds once `low` was written into it."""
@@ -151,7 +170,7 @@ class Few(Operands):
         if low is None:
             return Written()
         if not ops:
-            return Written(low[1] if one.mnemonic == "cwde" else None, None, 0, low[0])
+            return Written(low[1] if one.mnemonic == "cwde" else None, UNTOLD, 0, low[0])
         if ops[0].type == X86_OP_REG:
             part = one.reg_name(ops[0].reg)
             was, at = state.held.get(WHOLE.get(part)), int(part[-1] == "h")
@@ -164,21 +183,47 @@ class Few(Operands):
         size, (least, most) = low[0], self._ends_of(low[1], state)
         field, end = part_look(at, size).mask, 256 ** (at + size)
         if was is None or was.base:
-            return Written(None, None, at, size)
+            return Written(None, UNTOLD, at, size)
         if not was.terms:
             rest = signed(was.const & ~field, 4)
             if not low[1].terms and not low[1].base:
-                return Written(Value(signed(rest & ~field | low[1].const << 8 * at & field, 4)), None, at, size)
+                return Written(Value(signed(rest & ~field | low[1].const << 8 * at & field, 4)), UNTOLD, at, size)
             if least >= 0 or end == _WORD:
-                return Written(low[1].times(256**at).plus(Value(rest)), None, at, size)
-            return Written(None, Range(rest, rest + field), at, size)
-        first, last = self._ends_of(was, state)
-        bits = Range(first // end * end, last // end * end + end - 1) if end < _WORD else None
-        whole_ends = signed_range(4)
-        if bits:
-            bits = Range(None if first == whole_ends.least else bits.least, None if last == whole_ends.most else bits.most)
+                return Written(low[1].times(256**at).plus(Value(rest)), UNTOLD, at, size)
+            return Written(None, (Range(rest, rest + field),) * 2, at, size)
+        near, exact = (self._kept_above(self._ends_of(was, state, is_near=is_near), end) for is_near in (True, False))
         symbol = was.terms[0][0]
-        return Written(None, bits, at, size, symbol if was == unknown(symbol) else None)
+        found = Written(None, (near, exact), at, size, symbol if was == unknown(symbol) else None)
+        return self._with_ahead(found, was, (least, most), state) if at else found
+
+    @staticmethod
+    def _kept_above(ends: tuple[int, int], end: int) -> Range | None:
+        """The ends of what so many of the first numbers may be written over in, of which these were the ends."""
+        (first, last), whole_ends = ends, signed_range(4)
+        if end >= _WORD:
+            return None
+        return Range(
+            None if first == whole_ends.least else first // end * end,
+            None if last == whole_ends.most else last // end * end + end - 1,
+        )
+
+    def _with_ahead(self, found: Written, was: Value, low: tuple[int, int], state: State) -> Written:
+        """The same with all that is told of the bytes ahead of those that are written, which stay as they were: if
+        those behind them were a number until now, and are another one now, that is what was moved."""
+        (first, last), (least, most), by = self._ends_of(was, state), low, 8 * found.at
+        above, full, is_last = first >> by, (1 << 8 * found.size) - 1, found.at + found.size == 4
+        if above != last >> by:
+            exact = Range(least << by, (most << by) + (1 << by) - 1) if is_last else found.bits[1]
+            return found._replace(bits=(found.bits[0], exact))
+        if least == most:
+            now = signed(least, found.size) if is_last else above & ~full | least & full
+            return found._replace(value=was.plus(Value(now - above << by)))
+        ahead = Range(first - (above << by), last - (above << by))
+        if not is_last:
+            low, high = (least, most) if least >= 0 else (0, full)
+            least, most = above & ~full | low, above & ~full | high
+        exact = Range((least << by) + ahead.least, (most << by) + ahead.most)
+        return found._replace(bits=(found.bits[0], exact), ahead=ahead)
 
     @staticmethod
     def _was_empty(one: capstone.CsInsn, state: State) -> bool:
@@ -215,7 +260,7 @@ class Few(Operands):
             made = "made", one.address, "low"
             state.forget(made)
             self._keep(made, seen, state)
-            self._note(made, None, None, ends)
+            self._note(made, None, None, (ends, ends))
             found = unknown(made)
         return size, found
 

@@ -103,6 +103,8 @@ _BACK = {
     "slot_handed": ("the same that is only handed on",
                     f"{_TAKEN}int a = b + stash_slot(p); return a + read_ptr((int*)slot) * 9; }} return v + b;",
                     _MADE),
+    "slot_number": ("a multiple of that beside what the function was given back",
+                    f"{_TAKEN}int a = b + stash_slot(p); return a + slot * 3; }} return v + b;", _MADE),
     "meet_product": ("a product that wraps on one of two ways",
                      "int a = long_one(v); if (v >= 16) { int m = v; if (a & 1) { m = 20; a += long_one(a); } "
                      f"int s = (int)((unsigned)m * 4u); {_USE_S}", _BY_S),
@@ -124,7 +126,7 @@ _BACK = {
 _BROUGHT = _TAKEN.replace(*_MADE)
 _RIGHT_BACK = {
     "right_slot": f"{_BROUGHT}slot = v - 16; int a = g_my_pub[slot] * 9; return a + b + stash_slot(p); }} return b;",
-    "right_number": f"{_BROUGHT}int a = b + stash_slot(p); return a + slot * 3 + *p; }} return v + b;",
+    "right_number": f"{_BROUGHT}int k = slot; int a = b + stash_slot(p); return a + k * 3 + *p; }} return v + b;",
     "right_beside": f"{_BROUGHT}int a = b + stash_slot(p); return a + *p * 9; }} return v + b;",
     "right_product": "int a = long_one(v); if (v >= 16 && v < 32) { int m = v; "
                      "if (a & 1) { m = 20; a += long_one(a); } "

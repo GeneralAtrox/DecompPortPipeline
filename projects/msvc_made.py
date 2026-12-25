@@ -12,7 +12,7 @@ import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_loops import Loops
-from projects.msvc_names import is_of_numbers, returned_by
+from projects.msvc_names import may_be_address, returned_by
 from projects.msvc_parts import whole_of
 from projects.msvc_state import REGISTERS, WHOLE, State, is_stack, writes
 from projects.msvc_uses import data_of, given_to, is_cleared
@@ -21,11 +21,10 @@ from projects.msvc_values import MEET, Symbol, Value, unknown
 Node = Hashable  # an unknown, or a tuple of what kind it is and where: an instruction, or some of the memory
 _READS_FLAGS = ("set", "cmov", "sbb", "adc", "rcl", "rcr")
 _ENDLESS = 1 << 30
-_POINTER = 4  # bytes
 _MOST_SMALL = 1 << 16  # no address of a variable is below that
-_ANYWHERE, _UNNAMED, _STACK, _SLOTS, _FLOATS = ("anywhere",), ("unnamed",), ("stack",), ("slots",), ("floats",)
+ANYWHERE, UNNAMED, _STACK, _SLOTS, FLOATS = ("anywhere",), ("unnamed",), ("stack",), ("slots",), ("floats",)
 _FLOAT_BACK = ("float back",)  # what a function may have given back as one
-_FLAGS = ("flags", "flags ahead")  # what is no address that was made of another one, but tells of it
+FLAGS = ("flags", "flags ahead")  # what is no address that was made of another one, but tells of it
 
 
 class Made:
@@ -36,6 +35,7 @@ class Made:
         self._next: dict[Node, set[Node]] = defaultdict(set)  # {any: what was made of it}
         self._values: dict[Node, set[Value]] = defaultdict(set)  # {an instruction: the values that went into it}
         self._calls: set[Node] = set()
+        self._writers: set[Node] = set()  # those by which anything on the stack may be written that has an address
         self._known: set[Symbol] = set()
         self._written: set[tuple[int, object]] = set()  # (instruction, place in memory that it writes)
         self._shown: set[Value] = set()  # all that is given to functions, or put where others may read it
@@ -98,12 +98,13 @@ class Made:
         if name.startswith(_READS_FLAGS):
             self._next[flags].add(here)
         if is_float or is_call:
-            self._next[_FLOATS].add(here)
-            self._next[here].add(("float of", one.address) if is_call else _FLOATS)
+            self._next[FLOATS].add(here)
+            self._next[here].add(("float of", one.address) if is_call else FLOATS)
         if is_float:
             self._next[_FLOAT_BACK].add(here)
         if is_call:
             self._calls.add(here)
+            self._writers |= {here} if state.is_taken else set()
         if is_call or name == "push":
             self._shown.update(values)
         if is_call:
@@ -134,13 +135,21 @@ class Made:
         return {one: {symbol for symbol, _ in one.terms if not self._is_number(symbol, one)} for one in found}
 
     def _is_number(self, symbol: Symbol, value: Value) -> bool:
-        """What has few bits is one as long as nothing in the value makes more of it: another such one, or a number."""
+        """What has few bits is one as long as nothing in the value makes more of it: another such one, a number, or
+        anything that nobody knows the most of, though that is a number itself."""
         is_told = symbol[0] == MEET and bool(self._flow.came_from(symbol))  # by what it was on each way
         if is_told or symbol in self._numbers:
             return True
-        small = self._flow.small
-        most = abs(value.const) + sum(small[one] * abs(own) for one, own in value.terms if one in small)
-        return symbol in small and most < _MOST_SMALL
+        if symbol not in self._flow.small:
+            return False
+        most = abs(value.const)
+        for one, own in value.terms:
+            known = self._flow.bits_of(one, is_near=True)
+            if known is not None and None not in known[:2]:
+                most += max(abs(known.least), abs(known.most)) * abs(own)
+            elif not self._flow.came_from(one):
+                return False
+        return most < _MOST_SMALL
 
     def _seen(self) -> Iterator[Value]:
         yield from self._shown
@@ -161,8 +170,13 @@ class Made:
                 if name in state.held]  # fmt: skip
 
     def _loaded(self, one: capstone.CsInsn) -> Node:
-        """What an instruction reads. A float that is read from memory is one already, whoever has put it there."""
+        """What an instruction reads. A float that is read from memory is one already, whoever has put it there, but not
+        if it is read from a variable whose name says that it is something else."""
         is_float = one.mnemonic[0] == "f" and not one.mnemonic.startswith("fi")
+        site = self._flow.named(one)
+        if is_float and site is not None:
+            is_moved = any(op.type == X86_OP_MEM and op.mem.index + op.mem.base for op in one.operands)
+            is_float = not may_be_address(site.target_name, is_row=is_moved or bool(site.addend))
         self._next["loaded", one.address].add(("read", one.address))
         return "loaded" if is_float else "read", one.address
 
@@ -172,7 +186,7 @@ class Made:
             return [("slot", number) for number in range(start.const // 4, (start.const + max(size, 1) - 1) // 4 + 1)]
         if start is not None and start.base:
             return [("variable", start.base)]
-        return [_UNNAMED, *([_STACK] if is_frames else [])]
+        return [UNNAMED, *([_STACK] if is_frames else [])]
 
     def _read(self, one: capstone.CsInsn, state: State, *, is_float: bool) -> tuple[set[Node], list[Value]]:
         """(the parts of the memory that an instruction reads and of which nobody knows what is there, what the
@@ -196,8 +210,8 @@ class Made:
                 reached = state.reached(start, _ENDLESS if size is None else size, is_frames=is_frames)
                 held += [state.held[place] for place in reached]
             for pool in self._pools(start, size, state, is_frames=is_frames):
-                found |= {pool, *({"slot": [_STACK], "variable": [_UNNAMED]}.get(pool[0], ()))}
-                found |= {_ANYWHERE} if pool == _UNNAMED else {_SLOTS} if pool == _STACK else set()
+                found |= {pool, *({"slot": [_STACK], "variable": [UNNAMED]}.get(pool[0], ()))}
+                found |= {ANYWHERE} if pool == UNNAMED else {_SLOTS} if pool == _STACK else set()
         return found, held
 
     def _write(self, one: capstone.CsInsn, state: State, values: Collection[Value]) -> None:
@@ -218,7 +232,7 @@ class Made:
             if pool[0] == "slot":
                 self._puts[pool[1]].append((one.address, here))
             self._next[here].add(pool)
-            self._next[pool].add(_SLOTS if pool == _STACK or pool[0] == "slot" else _ANYWHERE)
+            self._next[pool].add(_SLOTS if pool == _STACK or pool[0] == "slot" else ANYWHERE)
             if pool[0] != "slot":
                 self._shown.update(values)
                 self._away.setdefault(here, []).append(pool)
@@ -289,8 +303,8 @@ class Made:
 
     def _is_far(self, one: Node) -> bool:
         """Whether something is made by a function, or may be anywhere in the memory."""
-        is_anywhere = one in (_ANYWHERE, _UNNAMED, _STACK, _SLOTS) or one[0] == "reached"
-        return is_anywhere or one[0] in _FLAGS or one in self._calls
+        is_anywhere = one in (ANYWHERE, UNNAMED, _STACK, _SLOTS) or one[0] == "reached"
+        return is_anywhere or one[0] in FLAGS or one in self._calls
 
     def of_name(self, name: str) -> set[Node]:
         """What the address of a variable went into on some way, and all that was made of that, but by functions or
@@ -313,86 +327,6 @@ class Made:
         made = [one for one in self._of(unknowns, self._is_far) if one[0] == "made"]
         found = self._of(made, self._is_far)
         return {one for one in found if one[0] == "made" or one[0] == MEET and not self._moves_on(one)}
-
-    def is_given_back(self, is_asked: Callable[[Value], bool], is_within: Callable[[Value, int], bool]) -> bool:
-        """Whether anything that a function made, which was given an address that is asked for, may be an address
-        again: it is read by, given to another function, or put where others may read it. That may be any other
-        address, whatever type the function gives back, or a part of one, however few bits that has. Only what is
-        known to read `is_within` a variable is none."""
-        given = self._calls & self._of(self._given(is_asked), lambda one: one[0] in _FLAGS)
-        return self._is_seen(given, is_asked, is_within)
-
-    def _is_seen(
-        self, starts: Collection[Node], is_asked: Callable[[Value], bool], is_within: Callable[[Value, int], bool],
-        but: Collection[Node] = frozenset(),
-    ) -> bool:  # fmt: skip
-        """Whether anything that was made of these, `but` for some, is used as an address may be. In a sum that is given
-        back as a number, what is made of a number that a function gave is one as well."""
-        some = self._of(starts, lambda one: one[0] in _FLAGS) - but
-        seen = [*self._shown, *(value for value, width in self._reads if not is_within(value, width))]
-        if any(symbol in some for value in seen for symbol, _ in value.terms):
-            return True
-        others = self._of(starts, lambda one: one[0] in _FLAGS or one in self._numbers) - but
-        if self._flow.returned.is_float and _FLOATS in self._of(starts, self._is_told_or_flag) - but:
-            return True
-        return any(
-            symbol in (some if self._is_whole(value) else others)
-            for value in self._back for symbol in self._put_back(value, is_asked)
-        )  # fmt: skip
-
-    def _is_told_or_flag(self, one: Node) -> bool:
-        """Whether something is a number as a function's name says, a float that was read from memory, or no number."""
-        return one in self._numbers or one[0] in ("loaded", *_FLAGS)
-
-    def _is_whole(self, value: Value) -> bool:
-        """Whether what is given back may be an address as it is."""
-        return self._flow.returned.is_address or [own for _, own in value.terms] == [1]
-
-    def _put_back(self, value: Value, is_asked: Callable[[Value], bool]) -> set[Symbol]:
-        """The unknowns in what the function gives back that may be of an address."""
-        found = self._back[value]
-        if self._is_whole(value):
-            return found
-        return {one for one, own in value.terms if one in found and not self._is_counted(one, own, is_asked)}
-
-    def _is_counted(self, symbol: Symbol, factor: int, is_asked: Callable[[Value], bool]) -> bool:
-        """Whether what is read from memory is only a number in a sum: an element of the very array whose address is
-        asked for, if the array's name says that it has numbers, or a multiple of a local, of which nothing tells the
-        type. The multiple of an address is none, nor that of what the function itself has made of one and put there."""
-        place = symbol[2]
-        if symbol[0] != "made" or not isinstance(place, Value):
-            is_local = symbol[0] == "made" and isinstance(place, int) and abs(factor) != 1
-            return is_local and not self._is_put_there(place, symbol[1], is_asked)
-        origins = self._flow.origins(place) if is_asked(place) else None
-        names = {root.base for root in origins.roots} if origins else {""}
-        return all(is_of_numbers(name) and self._sizes.get(name, 0) > _POINTER for name in names)
-
-    def _is_put_there(self, place: int, at: int, is_asked: Callable[[Value], bool]) -> bool:
-        """Whether the function itself has put an address that is asked for on the stack ahead of an instruction, or what
-        another function made of one."""
-        puts = {node for by, node in self._puts.get(place // 4, ()) if self._is_behind(by, at)}
-        given = self._given(is_asked)
-        made = self._of(self._calls & self._of(given, lambda one: one[0] in _FLAGS), self._is_told_or_flag)
-        return bool(puts & (made | {*given}))
-
-    def is_found_again(self, is_asked: Callable[[Value], bool], is_within: Callable[[Value, int], bool],
-                       is_well: Callable[[Value], bool]) -> bool:  # fmt: skip
-        """The same for an address that is asked for and was put where nobody follows it: in a variable, or by an
-        address that is not known. All that is read there may be it, and any function behind that may read it. What
-        was only read is still the address, and may be used in ways that go `is_well` with it."""
-        away = [here for here in self._away if any(map(is_asked, self._values[here]))]
-        if not away:
-            return False
-        pools = {pool for here in away for pool in self._away[here]}
-        calls = {one for one in self._calls if any(self._is_behind(here[1], one[1]) for here in away)}
-        # Any function may have made another one of it by then: what is read behind one is no longer the same.
-        late = {to for call in calls for to in self._next[call] if to[0] == "read"}
-        plain = self._of(pools, lambda one: one[0] in ("at", "reached", *_FLAGS) or one in late)
-        if self._is_seen([*pools, *calls], is_asked, is_within, plain):
-            return True
-        used = [(value, dict(value.terms)) for value in (*self._shown, *(value for value, _ in self._reads))]
-        used += [(value, self._put_back(value, is_asked)) for value in self._back]
-        return any(symbol in plain for value, symbols in used for symbol in symbols if not is_well(value))
 
     def _given(self, is_asked: Callable[[Value], bool]) -> list[Node]:
         return [node for node, values in self._values.items() if any(map(is_asked, values))]

@@ -13,7 +13,7 @@ from capstone.x86 import X86_OP_MEM
 from arch.base import DecoderPool
 from core.schema import RelocSite
 from projects.msvc_ends import LEAST, MOST, End, has_rounds
-from projects.msvc_looks import Fact, is_possible
+from projects.msvc_looks import may_be_in
 from projects.msvc_spans import Spans
 from projects.msvc_state import State
 from projects.msvc_uses import ENDLESS, Use
@@ -22,6 +22,8 @@ from projects.msvc_values import MEET, START, Value
 # No program is that long: a number so far from one of its variables is the address of no other one, but a mere number
 # until it is read by.
 _FURTHEST = 1 << 27
+# What an instruction alone makes of a number of which nothing is told has its ends further apart than that.
+_WIDE = 1 << 23
 _DECODERS = DecoderPool(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
 
 
@@ -60,51 +62,72 @@ def is_within_as_told(
     if (size := sizes.get(name)) is None:
         return True
     width = _width(use)
-    if value.base == name and not _may_be_in(value, flow.facts(value, flow.told_bits(state).ranges), size - width):
+    if value.base == name and not may_be_in(value, flow.facts(value, flow.told_bits(state).ranges), size - width):
+        return False
+    if flow.has_far and _is_beside(flow, value, use, state, name, size - width):
         return False
     for end in (MOST, LEAST):
-        ends = flow.ends(value, use.one, state, end, name, is_sure=False)
+        ends = flow.ends(value, use.one, state, end, name, is_sure=False, last=size - width)
         if any(map(flow.is_forgotten, [each.value for each in ends] or flow.sources(value) or [value])):
             return False
         for each in ends:
             number = each.value.const
-            if not _may_be_in(each.value, each.facts, size - width):
+            if not may_be_in(each.value, each.facts, size - width):
                 return False
             if each.value.terms or not use.is_read and abs(number) >= _FURTHEST:
                 continue
-            if not 0 <= number <= size - width:
-                on_step = flow.on_step(number, value, name, end)
-                if on_step is None or not 0 <= on_step <= size - width:
-                    return False
-    span = _span(flow, value, use, state, name)
+            if _is_out(flow, number, value, name, end, size - width):
+                return False
+    span = _span(flow, value, use, state, name, size - width)
     return span <= size - width or not use.is_read and span >= _FURTHEST
 
 
-def _may_be_in(value: Value, facts: Sequence[Fact], last: int) -> bool:
-    """Whether the one unknown in an address may be such that this is one of a variable, whose last one is given, for all
-    that is told of its bits. Of others nothing is told."""
-    facts = [fact for fact in facts if len(value.terms) == 1 and fact.symbol == value.terms[0][0]]
-    if all(not fact.look.rest for fact in facts):
+def _is_out(flow: Spans, number: int, value: Value, name: str, end: int, last: int) -> bool:
+    """Whether an end of an address, and the next one that is whole steps from its start, is in no place of a
+    variable."""
+    if 0 <= number <= last:
+        return False
+    on_step = flow.on_step(number, value, name, end)
+    return on_step is None or not 0 <= on_step <= last
+
+
+def _is_beside(flow: Spans, value: Value, use: Use, state: State, name: str, last: int) -> bool:
+    """Whether an address is told to be behind the last one of a variable, or ahead of its first one, with ends that are
+    further away than any program is long. That an index may be so far away tells nothing. That it has to be does, and
+    so does either end where both are told and close together."""
+    ends = [
+        flow.ends(value, use.one, state, end, name, is_sure=False, is_by_way=True, is_near=False, last=last)
+        for end in (LEAST, MOST)
+    ]  # fmt: skip
+    if any(not may_be_in(each.value, each.facts, last) for some in ends for each in some):
         return True
-    factor = value.terms[0][1]
-    first, end = (-value.const, last - value.const)[:: 1 if factor > 0 else -1]
-    least, most = -(-first // factor), end // factor
-    for fact in facts:
-        if not fact.look.rest and not fact.look.more:
-            least = least if fact.known.least is None else max(least, fact.known.least)
-            most = most if fact.known.most is None else min(most, fact.known.most)
-    return least > most or is_possible(facts, least, most)
+    lows, highs = ([(each.value.const, each.way) for each in some if not each.value.terms] for some in ends)
+    if not use.is_read:
+        lows, highs = ([one for one in some if abs(one[0]) < _FURTHEST] for some in (lows, highs))
+    if any(least > last for least, _ in lows) or any(most < 0 for most, _ in highs):
+        return True
+    return any(
+        _is_out(flow, least, value, name, LEAST, last) or _is_out(flow, most, value, name, MOST, last)
+        for least, way in lows for most, other in highs if way == other and most - least < _WIDE
+    )  # fmt: skip
 
 
-def _span(flow: Spans, value: Value, use: Use, state: State, name: str) -> int:
+def _span(flow: Spans, value: Value, use: Use, state: State, name: str, last: int) -> int:
     """How far the rounds of loops move an address at most that starts at an unknown index: wherever that is, the first
-    round uses the one end, and the last round the other one. Whatever else is told of the address, the rounds move it."""
+    round uses the one end, and the last round the other one. Whatever else is told of the address, the rounds move it.
+    Of one that starts at a known index it is how far they move it from the first place, or from the last one
+    downwards."""
     value = flow.in_rounds(value) or value
     ends = [flow.ends(value, use.one, state, end, name, is_sure=False, is_moved=True) for end in (LEAST, MOST)]
-    return max((
+    known = [
+        end.value.const if side == MOST else last - end.value.const
+        for side in (LEAST, MOST) for end in ends[side]
+        if end.rounds and not end.value.terms and _is_out(flow, end.value.const, value, name, side, last)
+    ]  # fmt: skip
+    return max((*known, *(
         high.value.const - low.value.const if low.is_by_rounds and high.is_by_rounds else high.rounds - low.rounds
         for low in ends[0] for high in ends[1] if low.value.terms == high.value.terms and low.value.terms
-    ), default=0)  # fmt: skip
+    )), default=0)  # fmt: skip
 
 
 def _width(use: Use) -> int:

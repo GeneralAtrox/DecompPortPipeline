@@ -20,6 +20,7 @@ from arch.base import DecoderPool
 from core.schema import RelocSite
 from projects.msvc_jumps import OTHERWISE, Test, told
 from projects.msvc_locals import Locals
+from projects.msvc_looks import opened, together
 from projects.msvc_names import CDECL, Returned, convention, is_long_shift, registers_given, stack_bytes
 from projects.msvc_state import REGISTERS, Place, State, is_frame, lost_on, seen_on
 from projects.msvc_steps import Steps, is_prolog, is_room
@@ -251,7 +252,8 @@ class Flow(Steps):
         shared = frozenset.union(*(one.shared for one in states))
         lost = lost_on(states, held)
         bits = {made: own for made, own in states[0].bits.items() if all(one.bits.get(made) == own for one in states)}
-        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared, lost, bits)
+        far = together(ranges, *((one.ranges, one.far) for one in states))
+        found = State(held, ranges, pushed, tested, is_taken, private, seen_on(states), shared, lost, bits, far)
         for place in met:
             found.forget((MEET, head, place))
         found.settle(is_framed=self.is_framed(found))
@@ -320,8 +322,12 @@ class Flow(Steps):
 
     def _told_all(self, ways: list[tuple[int, dict | None]], state: State) -> list[tuple[int, State]]:
         """The ways that may be taken, with all that is told on them of any bits of an unknown."""
-        known = [(to, ranges and self.spread(ranges, state.bits)) for to, ranges in ways]
-        return [(to, state.copy(ranges)) for to, ranges in known if ranges is not None]
+        found = []
+        for to, ranges in ways:
+            if ranges is not None and (known := self.spread(ranges, state.bits)) is not None:
+                found.append((to, state.copy(known)))
+                found[-1][1].far = together(known, (ranges, state.far), (known, opened(ranges, known)))
+        return found
 
     def is_tail(self, one: capstone.CsInsn) -> bool:
         """Whether a jump leads to another function, which then gives back to who has called this one."""

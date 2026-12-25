@@ -21,6 +21,7 @@ _SIGNS = {"js": "jl", "jns": "jge"}  # only of what is compared with 0
 # No variable of a program is in the first or the last 64 KB of the 2 GB that it has for itself. Only a place that is
 # no further from one is known to be in them as well.
 _KEPT_FREE = 1 << 16
+_MOST = (1 << 31) - 1
 # The only instructions that may stand between a comparison and its jump. All others change the flags, use
 # them for something else, or are not known not to.
 _KEEPS_FLAGS = frozenset("""
@@ -104,12 +105,14 @@ def _told_of_one(ranges: Ranges, test: Test, jump: str) -> dict[Terms, Range] | 
 
 
 def _told_by_ends(ranges: Ranges, test: Test, most: int, jump: str) -> dict[Terms, Range] | None:
-    """The same of a comparison with a number of which only the least and the most are known. What is the same as any of a
-    few bits may be all that these can be: only that it is no 0 tells of it."""
+    """The same of a comparison with a number of which only the least and the most are known: what is the same as that
+    has these ends as well. All that some lowest bits can be are no ends that anybody has asked for, though: what is the
+    same as these is none of the others, of which the last ones are left out, as they would make ends of it again."""
+    if jump == "je" and not test.number and not most & most + 1:
+        found = without(ranges, test.value, most + 1, _MOST - 1)
+        return found if found is None else without(found, test.value, -_MOST, -1)
     if jump == "je":
-        is_exact = test.number == most
-        least = test.number if is_exact or test.number > 0 else None
-        return narrowed(ranges, test.value, least, most if is_exact or most < 0 else None)
+        return narrowed(ranges, test.value, test.number, most)
     if test.number != most and jump not in _SIGNED and (jump not in _UNSIGNED or test.number < 0):
         return dict(ranges)
     number = most if jump in ("jl", "jle", "jb", "jbe") else test.number
