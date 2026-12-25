@@ -78,29 +78,57 @@ class Parts(Lookup):
         names, is_global, _ = self._names(tokens, start)
         if not names or not BASIC.isdisjoint(tokens[:start]):
             return False
-        around, own = _path(self.scope or ()), len(names) == 1 and not is_global and names[0][0]
-        classes = (at for at, one in enumerate(self.scope or ()) if one[1] is None)
-        if own and (own in self.own or any(self.listed.of(own, around[: at + 1]) for at in classes)):
-            return True
+        around, (*owner, (name, arguments)) = _path(self.scope or ()), names
+        if not owner and not is_global and arguments is None:
+            if name in self.own:
+                return True
+            found = (self._depends_in(self.scope[:end], name) for end in range(len(around), 0, -1))
+            return next((is_so for is_said, is_so in found if is_said), False)
         if any(self._is_varied(self.scope[:end]) for end in range(1, len(around) + 1)):
             return None
         if any(map(_is_partial, self._named(names, is_global))):
             return True
-        *owner, (name, arguments) = names
-        if arguments is not None or not owner and is_global:
+        if arguments is not None or not owner:
             return _is_partial(arguments) or (None if _is_dependent(names) else False)
-        if not owner:
-            ends = range(len(around), 0, -1)
-            says = ((self.scope[:end], self._says(name, around[:end], False, False)) for end in ends)
-            return next((self._is_said_for(*one) for one in says if one[1]), False)
         found = self._named(tuple(owner), is_global)
         scope = next(iter(found))[1] if len(found) == 1 and next(iter(found))[0] == "C" else ()
         if not scope:
             return None
-        if _is_dependent(tuple(owner)) and _path(scope) != around[: len(scope)]:  # else it is the class around
-            return True if any(map(_is_partial, (one for _, one in owner))) else None
-        bare = tuple((one, None) for one, _ in scope) if _path(scope)[0] in around[:1] else scope
-        return self._is_said_for(bare, self._says(name, _path(scope), True, False))
+        if _path(scope) != around[: len(scope)]:  # else it is the class around
+            if any(_is_partial(one) for _, one in (*owner, *scope)) or self._is_of_template(scope):
+                return True
+            if _is_dependent((*owner, *scope)):
+                return None
+        bare = tuple((one, None if _is_dependent(((one, given),)) else given) for one, given in scope)
+        return self._depends_in(bare, name, True)[1]
+
+    def _is_of_template(self, owner: Names) -> bool:
+        """Whether a scope is an instance that a class template has inside, of which nothing is told: what that
+        has depends on this one's arguments, whatever its own are."""
+        ends = [at for at, (_, arguments) in enumerate(owner, 1) if arguments is not None]
+        return bool(ends) and any(
+            owner[at - 1][1] is None and _path(owner[:at]) in self.templates for at in range(1, ends[-1])
+        )
+
+    def _depends_in(self, owner: Names, name: str, is_whole: bool = False) -> tuple[bool, bool | None]:
+        """Whether a scope says a name, and the same of it there. What a class that the scope is made from says
+        hides a parameter, but not if that class depends on one (C++98 14.6.1/7, 14.6.2/3)."""
+        path, is_varied = _path(owner), self._is_varied(owner)
+        if says := self._says(name, path, is_whole, False):
+            return True, None if is_varied else self._is_said_for(owner, says)
+        for base in self.bases.of("", path):
+            if not self._is_before(base.place, is_whole):
+                continue
+            with self._at(owner, base.place):
+                is_so = self._depends([*base.base])
+            told = self._told("", base, owner)
+            if is_so and not is_whole:
+                continue
+            if is_varied or is_so is not False or told is None or told[0] != "C":
+                return True, None
+            if found := self._members(told[1], name, True)[0]:
+                return True, None if any(map(_is_partial, found)) else False
+        return (True, owner[-1][1] is None) if not is_whole and self.listed.of(name, path) else (False, False)
 
     def _is_said_for(self, owner: Names, says: list[Declared]) -> bool | None:
         """The same of the name that these declare in the scope `owner`."""
@@ -108,7 +136,9 @@ class Parts(Lookup):
         for one in says:
             if (key := (one, owner)) not in self.dependent:
                 self.dependent[key] = None  # what leads to itself is not told
-                if one.kind == "other":
+                if one.kind == "other" and (self.declared("int", [*one.tail]) or "?")[0] == "R":
+                    self.dependent[key] = False  # it is a reference itself, whatever that is one to
+                elif one.kind in ("other", "using"):
                     with self._at(owner, one.place):
                         self.dependent[key] = self._depends([*one.base])
                 elif one.kind in ("class", "space"):

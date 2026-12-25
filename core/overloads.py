@@ -17,6 +17,7 @@ from core.c_phases import code_readings
 from core.definition_scan import _DIRECTIVE, Definition, definitions
 from core.head_tokens import _behind_templates, _conversion, _read
 from core.open_types import open_arguments, open_lists, open_types, total
+from core.special_types import open_special
 from core.symbol_scopes import Path, SymbolName, symbol_names
 from core.symbol_types import Signature, symbol_signature
 from core.unit_text import Body, blanked, bodies, marked
@@ -70,7 +71,7 @@ def _open_owners(written: tuple[Owner, ...], meant: tuple[Owner, ...]) -> int | 
         if a is None or b is None:  # the text may leave some out, but has none too many
             counts.append(None if a and a[2] else 1)
         elif a[0] == b[0]:  # an instance may leave its arguments out, and MSVC 6 does not name them
-            counts.append(open_arguments(a[1], b[1]))
+            counts.append(open_special(a[1], b[1]))
         else:
             counts.append(None if a[2] and b[2] else 1)
     return total(counts)

@@ -9,18 +9,21 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
+from functools import partial
 
 from core.declarators import Head, _called, _inner_heads, _is_alone, _last_name
 from core.definition_scan import _scope_of
 from core.head_tokens import Tokens, _class_name, _close, _cut, _outside, _read
-from core.open_types import bind_all, open_arguments, open_lists
+from core.open_types import bind_all, open_lists
+from core.special_types import is_for, matched, open_special
+from core.symbol_scopes import Path
 from core.symbol_types import Signature, Type
 from core.written_heads import (
     CV, base_end, head_key, listed_places, lists_ahead, own_name, parameters, split,
 )  # fmt: skip
 from core.written_names import _MOST, Names, _path
 from core.written_parts import Parts
-from core.written_scopes import Place
+from core.written_scopes import Place, Varied
 
 # A name ahead of a `::`, the arguments of its template, and whether it is known to be this one.
 Owner = tuple[str | None, tuple | None, bool]
@@ -122,6 +125,8 @@ class Types(Parts):
                 if len(names) == 1 and inside is not None:  # what a friend takes is looked up in its class
                     inside = tuple(one[:2] for one in around)
                 own = listed
+                if meant and inside is not None and self._is_another(inside, listed, meant):
+                    return None
                 if meant and inside is not None:
                     inside, own = self._as_meant(inside, listed, _own_places(names, lists, head[start:]), meant)
                 with self._at(inside, own=own):
@@ -147,11 +152,11 @@ class Types(Parts):
             if given is None or written is None and path not in self.templates:
                 continue
             told: defaultdict[str | None, set[Type]] = defaultdict(set)
-            bind_all(written, given, told)
+            bind_all(matched(written, given), given, told)
             for one, types in told.items():
-                if one in listed or any(True for _ in self.listed.of(one, path)):
+                if self._is_listed(listed, path, one):
                     found[one] |= types
-            if written is None or open_arguments(written, given) is not None:
+            if written is None or open_special(written, given) is not None:
                 scopes[-at] = name, given
         given = meant[-1][1]
         for one, at in places.items():
@@ -165,6 +170,43 @@ class Types(Parts):
             if name in listed or not is_hidden:
                 own[name] = None if is_hidden else next(iter(types))
         return tuple(scopes), own
+
+    def _is_another(self, inside: Names, listed: dict[str, Type], meant: Names) -> bool:
+        """Whether a class around a function surely is not the one that a symbol has, as the text has something else
+        for the same arguments that is for fewer: of `Box<int*>` nothing is a member of `Box<T>` if there is a
+        `Box<T*>`. If two may be meant of which none is for fewer, this isn't told."""
+        for end, (one, other) in enumerate(zip(inside[::-1], meant[-2::-1])):
+            name, written = one
+            if name != other[0]:
+                break
+            path, given = _path(inside[: len(inside) - end]), other[1]
+            if name not in self.varied or path not in self.templates or given is None:
+                continue
+            is_own = partial(self._is_listed, listed, path)
+            specials = self._specials(name)
+            likely = ((*specials.sources[at], specials.lists[at]) for at in specials.likely(given))
+            readings = {
+                one[0] for one, place, some in likely
+                if is_for(some, given, one[3].__contains__) and self._varied_path(one, place) == path and (
+                    written is None or is_for(written, some, is_own) and not is_for(some, written, one[3].__contains__)
+                )
+            }  # fmt: skip
+            if path in self.mains and self.mains[path].keys() <= readings:
+                return True
+        return False
+
+    def _is_listed(self, listed: dict[str, Type], path: Path, name: str | None) -> bool:
+        """Whether a name is that of a parameter ahead of a function, or ahead of a class that it stands in."""
+        return name in listed or bool(self.listed.of(name, path))
+
+    def _varied_path(self, one: Varied, place: Place) -> Path | None:
+        """The template that is something else for some arguments, with its scopes."""
+        _, scope, given, own = one
+        with self._at(tuple((around, None) for around in scope), place, dict.fromkeys(own)):
+            names, is_global, _ = self._names([*given], 0)
+            found = self._named((*names[:-1], (names[-1][0], None)), is_global)
+        paths = {_path(told[1]) if told[0] == "C" else None for told in found}
+        return paths.pop() if len(paths) == 1 else None
 
     def _is_instance(self, names: Names, owners: frozenset[tuple[Owner, ...]], lists: list[Tokens],
                      written: Tokens, takes: tuple[Type, ...] | None, cv: frozenset[str]) -> bool | None:  # fmt: skip

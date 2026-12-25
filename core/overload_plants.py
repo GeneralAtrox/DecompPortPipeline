@@ -5,7 +5,7 @@ into its callers, and that it is `inline` may only be said by a declaration of i
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
 texts alone, with symbols that these compilers gave, and a long text may take no more steps to read
 than its length asks for. The cases are in `overload_cases`, `overload_hidden`, `overload_heads`,
-`overload_picks`, `overload_templates`, `overload_special` and `overload_bound`.
+`overload_picks`, `overload_templates`, `overload_special`, `overload_bound` and `overload_loose`.
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from core.overload_heads import (
     _LISTS, ADDED, ADDED_TWICE, CONVERSIONS, HEADED, HEADS, LISTED, LONG, LOOKED_UP, UNCLEAR,
 )  # fmt: skip
 from core.overload_hidden import HIDDEN
+from core.overload_loose import GROWING, LOOSE, OF_LOOSE, SHAPED, shaped
 from core.overload_picks import NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
 from core.overload_special import LOOKED_FOR, OF_MANY, OF_SPECIAL, SPECIAL
 from core.overload_templates import AROUND, HIDING, OF_TEMPLATES, TEMPLATED
@@ -40,7 +41,7 @@ def _unit_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, 
     faults: Checks = {}
     controls: Checks = {}
     for (what, unit), (index, compiler), has_object in product(
-        (UNITS | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND).items(), enumerate(compilers), (True, False)
+        (UNITS | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE).items(), enumerate(compilers), (True, False)
     ):
         if not unit.symbols[index]:
             continue
@@ -101,14 +102,14 @@ def _signature_steps(count: int) -> int:
 
 def _search_steps(start: str, text: str, head: str, count: int) -> int:
     """How many steps it takes to tell what a head means, beside as many as that of what a template is else."""
-    types = Types([" ".join([start, *(text.replace("#", str(at)) for at in range(count))])])
+    types = Types([" ".join([start, *(shaped(text, at) for at in range(count))])])
     tokens, is_instance = _read(head)[0], head.startswith("template")
     return _counted(lambda: types.signature("", tokens, "f", is_instance, None, head))
 
 
 def _asked_steps(start: str, text: str, asked: str, count: int) -> int:
     """The same of a head that asks for as many instances."""
-    head = "int f({})".format(", ".join(asked.replace("#", str(at)) for at in range(count)))
+    head = "int f({})".format(", ".join(shaped(asked, at) for at in range(count)))
     return _search_steps(start, text, head, count)
 
 
@@ -186,7 +187,7 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     }  # fmt: skip
     controls |= {
         f"which functions the symbols mean in `{own}`": wanted == {one: _picked(own, one) for one in wanted}
-        for own, wanted in (*OF_TEMPLATES, *OF_SPECIAL, *OF_BOUND)
+        for own, wanted in (*OF_TEMPLATES, *OF_SPECIAL, *OF_BOUND, *OF_LOOSE)
     }  # fmt: skip
     controls |= {
         f"what `{head}` hides, and `{other}` does not": hidden not in _said(AROUND, head)
@@ -198,7 +199,8 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     }  # fmt: skip
     faults |= {
         f"what many of `{one[-1]}` mean is told slowly beside many of `{one[1]}`":
-        _asked_steps(*one, 320) > 8 * _asked_steps(*one, 40) for one in ASKED_FOR
+        _asked_steps(*one, 320) > most * _asked_steps(*one, 40)
+        for most, some in ((8, (*ASKED_FOR, *SHAPED)), (9, GROWING)) for one in some
     }  # fmt: skip
     faults["what a function takes is read slowly"] = _signature_steps(320) > 10 * _signature_steps(40)
     for head, wanted in NAMELESS.items():

@@ -1,10 +1,10 @@
 """How much is left open of whether two types are the same, in the form of `symbol_types`: that of a symbol
-and one that a text writes (`overloads`), or two that a text gives to a template (`written_names`).
+and one that a text writes (`overloads`), or two that a text gives to a template (`special_types`).
 """
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 
 from core.symbol_types import MEMBER, Type, as_parameter, is_free_of_cv, qualified
 
@@ -75,7 +75,7 @@ def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None
             if given is None or not words <= _words(given):
                 given = None
             elif words:
-                given = qualified(tuple(_words(given) - words), given[2])
+                given = qualified(tuple(_words(given) - words), given[2], True)
             found[names[0][0]].add(given)
         return
     written, given = _inward(written), _inward(given) if given is not None else None
@@ -124,85 +124,23 @@ def open_arguments(written: tuple[Type, ...] | None, meant: tuple[Type, ...] | N
     return total([int(len(written) != len(meant)), *map(open_types, written, meant)])
 
 
-def _are_others(one: Arguments, other: Arguments) -> bool:
-    """Whether the arguments of a template surely are not these others, whichever of them is misread."""
-    return open_arguments(one, other) is None and open_arguments(other, one) is None
-
-
 def _is_partial(one: Type) -> bool:
     return isinstance(one, tuple) and (one[:1] == ("?",) or any(map(_is_partial, one)))
 
 
-def _of_any_length(one: Type) -> Type:
-    """What CodeWarrior GC 2.6 takes for the arguments `T[4]` of a partial specialization: an `int[5]` too."""
-    if not isinstance(one, tuple):
-        return one
-    parts = tuple(map(_of_any_length, one))
-    return ("A", None, parts[2]) if len(one) == 3 and one[0] == "A" and _is_partial(one[2]) else parts
+def inside(one: Type) -> Iterable[Type]:
+    """The types that a type is made of, and the arguments in its names."""
+    if not isinstance(one, tuple) or one[0] in ("?", "N"):
+        return ()
+    if one[0] == "C":
+        return [argument for _, arguments in one[1] for argument in arguments or ()]
+    if one[0] == "F":
+        return one[1], *(one[2] or ())
+    return one[-1:] if one[0] in ("A", "P", "Q", "R") else ()
 
 
-def _tell(one: Type, at: tuple, found: dict[tuple, object]) -> None:
-    """What two types surely are others by if they have it at the same place and it differs. Every part of a type
-    has its own place: of `X<char[4]>` that it is an `X`, that this has an array, of 4, and of `char`. A number
-    and a type are not told apart by it, as either may be misread, so a number is at no place of a type."""
-    if one is None or _is_open(one):
-        return
-    if one[0] == "N":
-        if one[1] is not None:
-            found[*at, "N"] = one[1]
-        return
-    one = _inward(one)
-    words, one = (one[1], one[2]) if one[0] == "Q" else ("", one)
-    if one[0] != "C":
-        found[at] = words, one if isinstance(one, str) else one[0]
-    elif one[1][-1][0] is not None:
-        found[at] = words, "C", one[1][-1][0]
-        for depth, (_, arguments) in enumerate(one[1][::-1]):
-            _tell_all(arguments or (), (*at, depth), found)
-    if one[0] in ("P", "R"):
-        _tell(one[1], (*at, 0), found)
-    elif one[0] == "A":
-        if one[1] is not None:
-            found[*at, "A"] = one[1]
-        _tell(one[2], (*at, 0), found)
-    elif one[0] == "F":
-        _tell(one[1], (*at, 0), found)
-        if one[2] is not None:
-            found[*at, "F"] = len(one[2])
-            _tell_all(map(as_parameter, one[2]), (*at, 1), found)
-
-
-def _tell_all(arguments: Iterable[Type], at: tuple, found: dict[tuple, object]) -> dict[tuple, object]:
-    for index, one in enumerate(arguments):
-        _tell(one, (*at, index), found)
-    return found
-
-
-class Specials:
-    """The arguments for which a template is something else. A header may have as many of these as of the
-    instances that are to be told from them, so they are found by all that is told of both, wherever it is in
-    them. `shapes` are the places at which something is told, with the arguments of which it is told there."""
-
-    def __init__(self, lists: list[Arguments | None]) -> None:
-        self.is_told = None not in lists
-        self.shapes: defaultdict[tuple, list[tuple[dict[tuple, object], Arguments]]] = defaultdict(list)
-        self.shared: dict[tuple[tuple, tuple], defaultdict[tuple, list[Arguments]]] = {}
-        for one in lists:
-            if one is not None:
-                told = _tell_all(one := _of_any_length(one), (), {})
-                self.shapes[tuple(told)].append((told, one))
-
-    def _likely(self, arguments: Arguments) -> Iterator[Arguments]:
-        """Those that nothing is told of by which they differ from these."""
-        own = _tell_all(arguments, (), {})
-        for shape, alike in self.shapes.items():
-            places = tuple(at for at in shape if at in own)
-            if (found := self.shared.get((shape, places))) is None:
-                found = self.shared[shape, places] = defaultdict(list)
-                for told, one in alike:
-                    found[tuple(told[at] for at in places)].append(one)
-            yield from found.get(tuple(own[at] for at in places), ())
-
-    def are_others(self, arguments: Arguments) -> bool:
-        """Whether all of them surely are not these arguments."""
-        return self.is_told and all(_are_others(one, arguments) for one in self._likely(arguments))
+def is_dependent(one: Type) -> bool:
+    """Whether something in a type is open: a type, a number or the length of an array."""
+    if one is None or one[0] == "?" or one[0] in ("A", "N") and one[1] is None:
+        return True
+    return any(map(is_dependent, inside(one)))

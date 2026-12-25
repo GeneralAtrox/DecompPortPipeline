@@ -14,7 +14,9 @@ import re
 from functools import lru_cache
 from typing import NamedTuple
 
-from core.symbol_scopes import _mwcc_split, _over_arguments, _Reader, _Unreadable
+from core.symbol_scopes import (
+    _mwcc_split, _over_arguments, _Reader, _Unreadable, operator_name, symbol_names,
+)  # fmt: skip
 
 Type = str | tuple | None
 MEMBER = ("M",)
@@ -295,21 +297,31 @@ def _argument(text: str) -> Type:
         return None
 
 
+def _mwcc_conversion(text: str) -> tuple[tuple[str, tuple | None], Type]:
+    """The name of a conversion with its own arguments, and what it gives, which is ahead of these: `__op4X<i>` is
+    no instance, and gives an `X<int>`, as the instance `__op4X<i><i>` does."""
+    reader = _Short(text)
+    reader.at = len("__op")
+    try:
+        result = reader.type()
+    except _Unreadable:
+        return (text, None), None
+    return (text[: reader.at], _with_arguments(text[reader.at :])[1]), result
+
+
 def _mwcc_signature(symbol: str) -> Signature | None:
     if not (split := _mwcc_split(symbol)):
         return None
     at, scopes, rest = split
-    own = _with_arguments(symbol[:at])
+    is_conversion = scopes and symbol.startswith("__op") and symbol_names(symbol)[0].path[-1] == operator_name("")
+    own, result = _mwcc_conversion(symbol[:at]) if is_conversion else (_with_arguments(symbol[:at]), None)
     reader = _Short(symbol[at + 2 :])
     names = (*(reader.names() if scopes else ()), own)
     head = reader._matches("(C?)(V?)F")
     if not head:
         return None
-    result, is_instance = None, own[1] is not None
-    if found := re.fullmatch("__op(.+)", symbol[:at]):  # `__op6Box<4>` is no instance, as `__opi<i>` is
-        result, is_instance = _argument(found[1]), None
     cv = frozenset(word for word, sign in zip(("const", "volatile"), head.groups()) if sign)
-    return Signature(names, reader.parameters(), cv, is_instance, result)
+    return Signature(names, reader.parameters(), cv, own[1] is not None, result)
 
 
 @lru_cache(maxsize=256)

@@ -27,7 +27,7 @@ _MSVC_MADE = re.compile(r"\?\?_[7-9A-TW-Z_]")  # tables, literals, type records,
 _MSVC_ASSIGNS = re.compile(r"[A-Z][EFI]*[A-D][A-Z]A[EFI]*A[TUV](.+)(?:A|\$\$Q)[EFI]*[AB][TUV]\1@Z$")
 _MWCC_THUNK = re.compile(r"@(?:\d+@)+")
 _MWCC_LOCAL = re.compile(r"(\w+)\$localstatic\d+\$(.+)")
-_MWCC_CONVERSION = re.compile(r"__op[CVPR]*(?:[US]?[a-z]|\d+\D.*|[QFA]\d?.*)")
+_MWCC_CONVERSION = re.compile(r"__op[CVPR]*(?:[US]?[a-z](?:<.*>)?|\d+\D.*|[QFAM]\d?.*)")
 _MWCC_REST = re.compile(r"(?:C?V?F[^_].*)?")
 
 

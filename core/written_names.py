@@ -9,7 +9,8 @@ from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 
 from core.head_tokens import Tokens
-from core.open_types import Specials
+from core.open_types import is_dependent
+from core.special_types import Specials
 from core.symbol_scopes import Path
 from core.symbol_types import Type
 from core.written_numbers import number
@@ -41,10 +42,7 @@ def one_of(found: set[Type], names: Names) -> Type:
 
 def _is_dependent(names: Names) -> bool:
     """Whether some argument of a template is open."""
-    def is_open(one: Type) -> bool:
-        return isinstance(one, tuple) and (one[:1] == ("?",) or one[:2] == VALUE or any(map(is_open, one)))
-
-    return any(one is None or is_open(one) for _, arguments in names for one in arguments or ())
+    return any(is_dependent(one) for _, arguments in names for one in arguments or ())
 
 
 def _path(names: Names) -> Path:
@@ -298,7 +296,8 @@ class Lookup(Declarations):
         """The arguments for which the text has something else than the template of a name."""
         if name not in self.specials:
             self.specials[name] = Specials([None])  # what leads to itself is not told
-            self.specials[name] = Specials([self._given(one, at) for one, at in self.varied[name].items()])
+            sources = [*self.varied[name].items()]
+            self.specials[name] = Specials([self._given(*one) for one in sources], sources)
         return self.specials[name]
 
     def _given(self, one: Varied, place: Place) -> tuple | None:
