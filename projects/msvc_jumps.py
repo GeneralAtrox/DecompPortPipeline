@@ -94,7 +94,7 @@ def left_loose(
         return {}
     bare = {key: one._replace(most=None) if one.most == loose.get(key, _NEVER) else one for key, one in ranges.items()}
     sure = told(bare, replace(test, is_of_bits=False) if test else None, jump) or {}
-    found = {} if is_new else {
+    found = {
         key: most for key, most in loose.items()
         if known.get(key, _ANY).most == most and sure.get(key, _ANY).most != most
     }  # fmt: skip

@@ -72,8 +72,7 @@ class Told(Counts):
                 found += [Fact(symbol, look, known)] if root == symbol else []
                 if own is not None and root == own[0] and (told := in_common(look, known, own[1])):
                     found.append(Fact(symbol, *told))
-        if symbol in self._written:
-            at, size, own = self._written[symbol]
+        for at, size, own in self.written_in(symbol):
             found.append(Fact(symbol, part_look(at, size), Range(least_of(ranges, own), most_of(ranges, own))))
         return tuple(found)
 

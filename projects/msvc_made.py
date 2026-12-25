@@ -12,7 +12,7 @@ import capstone
 from capstone.x86 import X86_OP_MEM, X86_OP_REG
 
 from projects.msvc_loops import Loops
-from projects.msvc_names import may_be_address, returned_by
+from projects.msvc_names import is_of_floats, may_be_address, returned_by
 from projects.msvc_parts import whole_of
 from projects.msvc_state import REGISTERS, WHOLE, State, is_stack, writes
 from projects.msvc_uses import data_of, given_to, is_cleared
@@ -48,6 +48,10 @@ class Made:
         # {where on the stack: (the instruction, what it reads or puts there)}
         self._gets: dict[int, list[tuple[int, Node]]] = defaultdict(list)
         self._puts: dict[int, list[tuple[int, Node]]] = defaultdict(list)
+        self._floats: dict[int, str] = {}  # {what reads a variable that is a float by its name: that variable}
+        # (an instruction that puts no float into memory, or calls, the variable it writes or none if that is not known)
+        self._others: list[tuple[Node, str]] = []
+        self._taken = self._addresses()
         for head in sorted(flow.entry):
             flags: Node = ("flags ahead", head)
             for one, state in flow.states(head):
@@ -59,6 +63,7 @@ class Made:
         self._heads = [*self._behind]
         self._link_slots()
         self._link_calls()
+        self._link_floats()
         self._back = self._given_back()
         for node, values in self._values.items():
             for symbol in {symbol for value in values for symbol, _ in value.terms}:
@@ -104,6 +109,8 @@ class Made:
             self._next[_FLOAT_BACK].add(here)
         if is_call:
             self._calls.add(here)
+            if any(self._is_of_floats(symbol) for value in values for symbol, _ in value.terms):
+                self._others.append((here, ""))
             self._writers |= {here} if state.is_taken else set()
         if is_call or name == "push":
             self._shown.update(values)
@@ -171,12 +178,16 @@ class Made:
 
     def _loaded(self, one: capstone.CsInsn) -> Node:
         """What an instruction reads. A float that is read from memory is one already, whoever has put it there, if it is
-        read from a variable whose name says so. By a pointer, or from the stack, it may be all that was put there."""
+        read from a variable whose name says so, and whose address nobody was given here. By a pointer, or from the stack,
+        it may be all that was put there."""
         is_float = one.mnemonic[0] == "f" and not one.mnemonic.startswith("fi")
         site = self._flow.named(one)
         if is_float:
             is_moved = any(op.type == X86_OP_MEM and op.mem.index + op.mem.base for op in one.operands)
             is_float = site is not None and not may_be_address(site.target_name, is_row=is_moved or bool(site.addend))
+            is_float = is_float and site.target_name not in self._taken
+        if is_float:
+            self._floats[one.address] = site.target_name
         self._next["loaded", one.address].add(("read", one.address))
         return "loaded" if is_float else "read", one.address
 
@@ -233,6 +244,8 @@ class Made:
                 self._puts[pool[1]].append((one.address, here))
             self._next[here].add(pool)
             self._next[pool].add(_SLOTS if pool == _STACK or pool[0] == "slot" else ANYWHERE)
+            if pool[0] in ("variable", *UNNAMED) and not self._is_float(one):
+                self._others.append((here, pool[1] if pool != UNNAMED else ""))
             if pool[0] != "slot":
                 self._shown.update(values)
                 self._away.setdefault(here, []).append(pool)
@@ -247,6 +260,27 @@ class Made:
         """What a function was given it may put where others find it: whatever is read there behind it."""
         for call in self._calls:
             self._next[call] |= {read for at, read in self._shared.items() if self._is_behind(call[1], at)}
+
+    def _link_floats(self) -> None:
+        """What is no float and is put into a variable that is one, or may be, is what is read there behind it."""
+        for at, name in self._floats.items():
+            for node, own in self._others:
+                if own in (name, "") and self._is_behind(node[1], at):
+                    self._next[node].add(("read", at))
+
+    def _addresses(self) -> set[str]:
+        """The variables of which an instruction makes the address, for whoever then may write there."""
+        found: set[str] = set()
+        for head in self._flow.entry:
+            for one in self._flow.block(head):
+                site = self._flow.named(one) if one.mnemonic == "lea" else self._flow.number_site(one)
+                found |= {site.target_name} if site is not None and one.mnemonic != "cmp" else set()
+        return found
+
+    @staticmethod
+    def _is_of_floats(symbol: Symbol) -> bool:
+        """Whether an unknown was read from a variable that is a pointer to floats: whoever is given it may write one."""
+        return symbol[0] == "made" and isinstance(symbol[2], Value) and is_of_floats(symbol[2].base)
 
     def _ways_behind(self) -> dict[int, set[int]]:
         """{block: all that a way leads to from it}"""

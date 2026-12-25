@@ -9,12 +9,14 @@ from __future__ import annotations
 
 from collections.abc import Collection
 from itertools import product
+from math import gcd
 from operator import and_, or_, xor
 
 from projects.msvc_looks import FAR
 from projects.msvc_values import COUNT, START, Range, Ranges, Symbol, Terms, told_of
 
 _MIXED = {"and": and_, "or": or_, "xor": xor}
+_MOST_ROUNDS = 8  # in which one sum may tell of another
 _FEW = 256  # pairs of numbers, which are then gone through
 LEAST, MOST = -(1 << 31), (1 << 31) - 1
 _ALL = 1 << 32
@@ -148,10 +150,33 @@ def shifted(name: str, one: Ends, by: Ends, *, is_near: bool = False) -> Range |
 # --- what a sum tells of what is in it ------------------------------------------------------------------
 
 
-def apart(ranges: Ranges) -> dict[Terms, Range] | None:
+def settled(ranges: Ranges, *, is_plain: bool = False) -> dict[Terms, Range] | None:
+    """The same as `apart`, asked again as long as that tells more: what one sum leaves of an unknown tells of others."""
+    found: dict[Terms, Range] | None = dict(ranges)
+    for _ in range(_MOST_ROUNDS):
+        was, found = found, apart(found, is_plain=is_plain)
+        if found is None or found == was:
+            break
+    return found
+
+
+def _in_steps(known: Range, step: int) -> Range | None:
+    """What is left of something with two ends that is always so many times a whole number. None if that is nothing."""
+    left: Range | None = known
+    while left is not None:
+        least, most = -(-left.least // step) * step, left.most // step * step
+        if least > most:
+            return None
+        if (least, most) == left[:2]:
+            break
+        left = Range(least, most, left.barred).trimmed()
+    return left
+
+
+def apart(ranges: Ranges, *, is_plain: bool = False) -> dict[Terms, Range] | None:
     """The ranges with what each sum, or multiple, tells of any unknown in it by the ends of all others. None if they
     contradict each other. How often a loop goes round is a number of any size: only the least of it is told if the sum
-    may wrap."""
+    may wrap. `is_plain`: a multiple of one unknown is taken for one that does not, which only speaks against a value."""
     found: dict[Terms, Range] | None = dict(ranges)
     for key, known in ranges.items():
         if len(key) < 2 and key[0][1] == 1:
@@ -164,7 +189,10 @@ def apart(ranges: Ranges) -> dict[Terms, Range] | None:
         is_exact = None not in ends and LEAST <= sum(one[0] for one in ends) and sum(one[1] for one in ends) <= MOST
         if is_exact:  # it does not wrap, and what is barred may leave less of what it can be
             low, high = max(low, sum(one[0] for one in ends)), min(high, sum(one[1] for one in ends))
-        if low > high or (left := Range(low, high, known.barred).trimmed()) is None:
+        is_exact = is_exact or is_plain and len(key) == 1
+        step = gcd(*(own for _, own in key))  # what may wrap is still as often even as all in it are
+        left = Range(low, high, known.barred).trimmed() if low <= high else None
+        if left is None or (left := _in_steps(left, step if is_exact else step & -step)) is None:
             return None
         low, high = left.least, left.most
         for at, (symbol, own) in enumerate(key):
@@ -182,6 +210,7 @@ def apart(ranges: Ranges) -> dict[Terms, Range] | None:
             found = told_of(found, ((symbol, 1),), left)
             if found is None:
                 return None
+            ends[at] = _ends_in(found, symbol, own)
     return found
 
 

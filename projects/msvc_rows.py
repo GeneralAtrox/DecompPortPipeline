@@ -67,14 +67,19 @@ def in_both(one: Rows, other: Rows) -> Rows:
     return joined_rows(found) or one
 
 
-def _times(rows: Rows, factor: int) -> Rows:
+def _times(rows: Rows, factor: int, by: int) -> Rows:
+    """What the lowest bits of a multiple are. Of as many as it is moved up by all are 0, and so many of the topmost
+    ones of what is multiplied don't count."""
+    up = (factor & -factor).bit_length() - 1
+    if up >= by:
+        return [(0, 0)]
     found = []
-    for first, last in rows:
+    for first, last in low_of(rows, by - up):
         if last - first < _FEW:
             found += [(one * factor,) * 2 for one in range(first, last + 1)]
         else:
             found.append((min(first * factor, last * factor), max(first * factor, last * factor)))
-    return found
+    return low_of(found, by)
 
 
 class LowRows(Operands):
@@ -104,9 +109,45 @@ class LowRows(Operands):
             found = in_both(found, low_of([(first + value.const, last + value.const) for first, last in rows], by))
         total = low_of([(value.const, value.const)], by)
         for symbol, factor in value.terms:
-            own = low_of(_times(self._low_of_one(symbol, by, state), factor), by)
+            own = _times(self._low_of_one(symbol, by, state), factor, by)
             total = low_of([(a + c, b + d) for a, b in total for c, d in own], by)
         return in_both(found, total)
+
+    def _low_ahead(self, value: Value, by: int, state: State) -> tuple[tuple[int, Range], ...]:
+        """(how many of the lowest bits, what these are) of a value, as far as it is told: of the first `by`, and of those
+        below the bits that anything in it is moved up to. Ends that only what nobody knows makes are none."""
+        up = {(factor & -factor).bit_length() - 1 for _, factor in value.terms}
+        some = [(each, range_of(self._low_rows(value, each, state))) for each in sorted({by, *up})
+                if 0 < each <= by and not self._is_open(value, each, state)]  # fmt: skip
+        return tuple((each, known) for each, known in some if known != Range(0, (1 << each) - 1))
+
+    def _is_open(self, value: Value, by: int, state: State) -> bool:
+        """Whether nothing is known of anything, or of a byte of it, that these bits of a value hang on."""
+        for symbol, factor in value.terms:
+            up = (factor & -factor).bit_length() - 1
+            told = {one for at, size, _ in self.written_in(symbol) for one in range(at, at + size)}
+            if up < by and (told and not told >= {*range(-(-(by - up) // 8))} or (
+                self._low_of_one(symbol, by - up, state) == [(0, (1 << by - up) - 1)]
+            )):  # fmt: skip
+                return True
+        return False
+
+    def _low_of_parts(self, symbol: Symbol, by: int, state: State) -> Rows:
+        """The same of what was only written in part, by all that is known of what was written there."""
+        found, done = [(0, 0)], 0  # of so many bits
+        for at, size, value in sorted(self.written_in(symbol), key=lambda one: one[0]):
+            if 8 * at >= by:
+                break
+            if 8 * at > done:  # any bytes may be between them
+                found = [(0, found[-1][1] + (1 << 8 * at) - (1 << done))]
+            bits = min(8 * size, by - 8 * at)
+            rows, first, last = self._low_rows(value, bits, state), found[0][0], found[-1][1]
+            is_one = rows[0] == rows[-1] and rows[0][0] == rows[0][1]
+            found = [(a + (c << 8 * at), b + (c << 8 * at)) for a, b in found for c, _ in rows] if is_one else [
+                ((a << 8 * at) + first, (b << 8 * at) + last) for a, b in rows
+            ]  # fmt: skip
+            done = 8 * at + bits
+        return joined_rows(found) if done == by else joined_rows([(found[0][0], found[-1][1] + (1 << by) - (1 << done))])
 
     def _low_of_one(self, symbol: Symbol, by: int, state: State) -> Rows:
         """The same of an unknown: by what is known of it, by the only bits that it has, or as it is 0 or a number."""
@@ -117,7 +158,7 @@ class LowRows(Operands):
         look = (look_of(symbol) or state.bits.get(symbol) or (symbol, Look()))[1]
         if (numbers := numbers_of_few(look)) is not None:
             rows = in_both(rows, joined_rows((one, one) for one in numbers))
-        found = low_of(rows, by)
+        found = in_both(low_of(rows, by), self._low_of_parts(symbol, by, state))
         if look.top is None or look.top >= by - 1:  # the bits that are always 0
             some = look.mask >> look.by & (1 << by) - 1
             found = in_both(found, [(0, some)]) if some else [(0, 0)]

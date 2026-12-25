@@ -42,7 +42,7 @@ def read_facts(unit: ObjectUnit, names: Sequence[str]) -> TypeFacts:
     if section is None:
         raise CompileError(f"the object holds no type records ({_SECTION})")
     try:
-        reader = _Reader(section.read(0, section.size))
+        reader = RecordReader(section.read(0, section.size))
         for index, name in enumerate(names):
             reader.add_root(name, f"dp_type_{index}")
         return TypeFacts(reader.roots, reader.classes)
@@ -50,7 +50,7 @@ def read_facts(unit: ObjectUnit, names: Sequence[str]) -> TypeFacts:
         raise CompileError(f"type records that can't be read: {error}") from error
 
 
-class _Reader:
+class RecordReader:
     def __init__(self, data: bytes) -> None:
         self.table = TypeTable(b"")
         self.roots: dict[str, str] = {}
@@ -177,6 +177,23 @@ class _Reader:
         rows = self._walk(self.table.aggregate(index)[4])
         parts = [self._whole(row[2], depth + 1) for row in rows if row[0] in ("field", "base")]
         return [part for found in parts for part in found]
+
+    def rows_at(self, index: int, at: int, depth: int = 0) -> Iterator[int]:
+        """How long the elements are of each array in something of this type that has the byte `at` in its first one."""
+        leaf, body = self.table.records.get(index, (0, b""))
+        if depth > _MAX_DEPTH or at < 0:
+            return
+        if leaf == 0x1001:  # `const`
+            yield from self.rows_at(struct.unpack_from("<I", body)[0], at, depth + 1)
+        elif leaf in (0x1003, 0x1503):
+            (under,) = struct.unpack_from("<I", body)
+            size = self.table.describe(under)[1]
+            yield from [size] if at < size else []
+            yield from self.rows_at(under, at % size, depth + 1) if size else ()
+        elif (record := self.table.aggregate(index)) and record[0] != "enum":
+            for what, _, under, value, _ in self._walk(self.table.resolve(index)):
+                if what in ("field", "base") and value <= at < value + self.table.describe(under)[1]:
+                    yield from self.rows_at(under, at - value, depth + 1)
 
     # --- types as text ------------------------------------------------------------------------
 

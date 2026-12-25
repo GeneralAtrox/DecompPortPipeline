@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from itertools import combinations
 
@@ -16,7 +16,7 @@ from core.schema import RelocSite
 from projects.msvc_back import Back
 from projects.msvc_counts import COUNT, count_of
 from projects.msvc_flow import MEET
-from projects.msvc_led import are_columns, is_lifted, is_within_as_told, led_out
+from projects.msvc_led import are_columns, is_lifted, is_within_as_told, led_out, loose_end
 from projects.msvc_loops import Origins
 from projects.msvc_made import Node
 from projects.msvc_spans import LEAST, End, Spans
@@ -115,7 +115,10 @@ class Reach:
     def _is_ahead(self, use: Use, name: str, addend: int | None = None) -> bool:
         """Whether an address with an index is not ahead of its variable, and nothing tells that it leaves it. If it is
         that of a field so far from its variable, all that brings it back has to be told, but for one element."""
-        value, one, size, state = use.value, use.one, self._sizes[name], self._flow.told_bits(use.state)
+        value, one, size, state = use.value, use.one, self._sizes[name], use.state
+        if state.loose and value.base and loose_end(self._flow, value, use, state, name) is None:  # not the index as it is
+            state = replace(state.copy(), loose={})
+        state = self._flow.told_bits(state)
         most = most_of(state.ranges, value, is_sure=False)
         if value.base not in (name, "") or not value.terms:
             return value.base == name and 0 <= value.const < size
@@ -125,7 +128,7 @@ class Reach:
             return False
         if value.base and (min(factors, default=0) < 0 if most is None else not 0 <= most < size):
             return False
-        if not is_within_as_told(self._flow, value, use, state, self._sizes, name):
+        if not is_within_as_told(self._flow, value, use, use.state, self._sizes, name):
             return False
         ends = self._flow.ends(value, one, state, LEAST, name, is_by_way=True)
         if any(self._flow.is_forgotten(each.value) for each in ends):

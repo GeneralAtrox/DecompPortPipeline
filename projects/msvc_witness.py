@@ -27,10 +27,11 @@ from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileJob
 from matching.reloc_compare import RelocComparer, is_real_name, without_local_index
 from projects.msvc_bounds import ADDRESS, VariableBounds, addresses_of, sharing
-from projects.msvc_listing import apart_job, code_job, listed_sizes
+from projects.msvc_listing import apart_job, code_job, listed_sizes, types_job
 from projects.msvc_locals import Locals, locals_in
 from projects.msvc_origins import Origins, is_start_up
 from projects.msvc_target import UnitNames, renamed
+from projects.msvc_types import RowTypes
 
 _NUMBERED = re.compile(r"_\$E\d+")  # the start-up functions of a file's own variables
 _STATED = "_$E_"
@@ -59,7 +60,7 @@ class UnitTarget:
         public = {one.name for one in unit.symbols if one.storage_class == "external" and one.section}
         unclaimed = {name: vas for name, vas in names.whole.own.get("", {}).items() if name in public}
         self._own = {**unclaimed, **names.own}
-        self._bounds = VariableBounds(unit, self._listed, self._locals)
+        self._bounds = VariableBounds(unit, self._listed, self._locals, self._rows)
         self._said_by_map = list(self._by_map())
         self._lock = threading.RLock()  # what one thread asks for first, the others wait for
         self._linked: dict[frozenset, LinkedTarget] = {}
@@ -88,6 +89,14 @@ class UnitTarget:
     def _locals(self, code: bytes, sites: Sequence[RelocSite]) -> Locals | None:
         with self._lock:
             return locals_in(self._listing, code, sites)
+
+    @cached_property
+    def _types(self) -> RowTypes:
+        return RowTypes(self._again(types_job)[0])
+
+    def _rows(self, name: str, at: int) -> frozenset[int]:
+        with self._lock:
+            return self._types.steps(name, at)
 
     def _by_map(self) -> Iterator[_Place]:
         for name, symbol in self._variables.items():

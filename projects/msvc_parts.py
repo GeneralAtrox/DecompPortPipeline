@@ -6,7 +6,7 @@ that `movsx` loads later on. It hangs on nothing but the value, wherever that is
 """
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from functools import lru_cache
 
 from projects.msvc_looks import FAR, Look, ends_of, in_common, number_of, over, part_look, spread
@@ -79,12 +79,13 @@ class Parts:
         self._masks: set[Symbol] = set()  # what is 0 or -1, as a comparison tells without a jump
         self.chosen: dict[Symbol, Value] = {}  # {what is 0 or a value, by such a mask: that value}
         self.small: dict[Symbol, int] = {}  # {what has fewer bits than a register and is never below 0: its most}
-        self.signed: dict[Symbol, Range] = {}  # the same of what may be below 0, or has only one end
+        self.near_ends: dict[Symbol, Range] = {}  # {any such one, be it below 0 or with only one end: what is told of it}
         self.exact: dict[Symbol, Range] = {}  # and the same of all, with ends that no index is judged by
         # What had more bits than that whenever its instruction was gone through, as an index is judged and exactly.
         self._wide: tuple[set[Symbol], set[Symbol]] = (set(), set())
         # {what was only written in part: (bytes ahead of that part, its own, what it is)}
         self._written: dict[Symbol, tuple[int, int, Value]] = {}
+        self._beneath: dict[Symbol, Symbol] = {}  # {the same: what it was before that}
         self._signs: dict[Symbol, Value] = {}  # {what `cdq` made: the value whose sign that is}
         self.forgotten: set[Symbol] = set()  # what the stack was known to hold, but nobody knows any more
         # What was asked for together with bytes of what stands beside it: what that tells of either is not followed.
@@ -95,8 +96,8 @@ class Parts:
     def _forget_all(self) -> None:
         """Before the function is gone through anew: what was told of a value then does not hold for it now."""
         for known in (
-            self._lookups, self._masks, self.chosen, self.small, self.signed, self.exact, *self._wide, self._written,
-            self._signs, self.forgotten, self.split, self.shared_with,
+            self._lookups, self._masks, self.chosen, self.small, self.near_ends, self.exact, *self._wide, self._written,
+            self._beneath, self._signs, self.forgotten, self.split, self.shared_with,
         ):  # fmt: skip
             known.clear()
 
@@ -106,14 +107,14 @@ class Parts:
             return Range(-1, 0)
         if not is_near:
             return self.exact.get(symbol)
-        return Range(0, self.small[symbol]) if symbol in self.small else self.signed.get(symbol)
+        return self.near_ends.get(symbol)
 
     def with_bits(
         self, ranges: Mapping[Terms, Range], terms: Terms | None = None, *, is_near: bool = False
     ) -> dict[Terms, Range]:
         """The ranges with the ends of each unknown that has fewer bits than a register, or only of some."""
         found = dict(ranges)
-        every = {**(self.small if is_near else {}), **(self.signed if is_near else self.exact)}
+        every = self.near_ends if is_near else self.exact
         for symbol in {**every, **dict.fromkeys(self._masks)} if terms is None else dict(terms):
             key = ((symbol, 1),)
             if (known := self.bits_of(symbol, is_near=is_near)) is not None:
@@ -174,8 +175,7 @@ class Parts:
         look = Look(look.mask >> by, look.by - by, look.top, value.const >> by & (1 << 32) - 1, 1 if factor > 0 else -1)
         while (inner := look_of(symbol) or bits.get(symbol)) and (whole := over(look, inner[1])):
             symbol, look = inner[0], whole
-        if symbol in self._written and not look.more and look.way > 0:
-            ahead, own, known = self._written[symbol]
+        for ahead, own, known in self.written_in(symbol) if not look.more and look.way > 0 else ():
             if not look.mask & ~part_look(ahead, own).mask and look.by >= 8 * ahead:
                 look = Look(look.mask >> 8 * ahead, look.by - 8 * ahead, look.top)
                 return known if look == part_look(0, own) else self.looked(known, look, bits)
@@ -183,13 +183,28 @@ class Parts:
             return None
         return unknown(self._named(symbol, look)) if look.mask else Value()
 
+    def written_in(self, symbol: Symbol | None) -> Iterator[tuple[int, int, Value]]:
+        """(bytes ahead of it, its own, what it is) of each part of an unknown that was written, the last one first.
+        Of a number that a later one was written into, the bytes that this left are told."""
+        left, seen = {0, 1, 2, 3}, set()
+        while symbol in self._written and symbol not in seen:
+            seen.add(symbol)
+            at, size, value = self._written[symbol]
+            whole = {*range(at, at + size)}
+            if whole <= left:
+                yield at, size, value
+            elif not value.terms and not value.base:
+                yield from ((one, 1, Value(signed(value.const >> 8 * (one - at), 1))) for one in sorted(whole & left))
+            left -= whole
+            symbol = self._beneath.get(symbol)
+
     def _named(self, symbol: Symbol, look: Look) -> Symbol:
         name = next((name for name, one in _LOOK_OF.items() if one == look), None)
         found = "made", symbol[1], (name, symbol) if name else (_LOOK, symbol, look)
         least, most = ends_of(look)
         self.exact[found] = Range(least, most)
         if name or -FAR < least and most < FAR:
-            self.signed[found] = Range(least, most)
+            self.near_ends[found] = Range(least, most)
         return found
 
     def spread(
@@ -232,11 +247,12 @@ class Parts:
             if own is not None:
                 known[made] = own
         self._written.pop(made, None)
+        self._beneath.pop(made, None)
         if low is not None:
             self._written[made] = (at, *low)
         was = [self.bits_of(made, is_near=is_near) for is_near in (True, False)]
         self.small.pop(made, None)
-        self.signed.pop(made, None)
+        self.near_ends.pop(made, None)
         self.exact.pop(made, None)
         near, exact = (own if before is None else _either(own, before) for own, before in zip(bits, was))
         for own, wide in zip((near, exact), self._wide):
@@ -245,7 +261,6 @@ class Parts:
         if exact is not None and made not in self._wide[1]:
             self.exact[made] = exact
         if near is not None and made not in self._wide[0]:
-            if near.least is None or near.least < 0 or near.most is None:
-                self.signed[made] = near
-            else:
+            self.near_ends[made] = near
+            if near.least is not None and near.least >= 0 and near.most is not None:
                 self.small[made] = near.most

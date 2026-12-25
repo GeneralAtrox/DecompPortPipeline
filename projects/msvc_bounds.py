@@ -34,7 +34,7 @@ from projects.msvc_led import Field, fields_of
 from projects.msvc_locals import Locals
 from projects.msvc_names import Returned, returned_by
 from projects.msvc_reach import Reach
-from projects.msvc_spans import Spans
+from projects.msvc_spans import Rows, Spans, no_rows
 from projects.msvc_width import bytes_used
 
 ADDRESS = "IMAGE_REL_I386_DIR32"
@@ -46,14 +46,15 @@ class VariableBounds:
 
     In an object a variable without a value seems to hold the place of an unused one behind it. `listed`
     gives the true sizes, and `own` which variables on the stack the instructions of a function use, or None if
-    that is not understood. Both are only asked where they matter: see `msvc_listing`
-    and `msvc_locals`."""
+    that is not understood. `rows` tells how long the elements of a variable's rows are. All are only asked where they
+    matter: see `msvc_listing`, `msvc_locals` and `msvc_types`."""
 
     def __init__(
         self, unit: ObjectUnit, listed: Callable[[], Mapping[str, int]],
         own: Callable[[bytes, Sequence[RelocSite]], Locals | None] = lambda code, sites: Locals(),
+        rows: Rows = no_rows,
     ) -> None:  # fmt: skip
-        self._listed, self._own = listed, own
+        self._listed, self._own, self._rows = listed, own, rows
         self._found: dict[tuple[bytes, tuple[RelocSite, ...], Returned | None], dict[int, str]] = {}
         empty = {section.index for section in unit.sections if section.bss}
         self._empty = {symbol.name for symbol in unit.symbols if symbol.section_index in empty}
@@ -105,7 +106,7 @@ class VariableBounds:
         sizes = {one.target_name: self._size(one.target_name) for one in named}
         # All is asked with everything that the stack is known to hold. What is forgotten there makes an index an
         # unknown one, which is taken where a known one is not: it proves nothing.
-        reach = Reach(Spans(code, sites, self._own(code, sites), returned), sizes)
+        reach = Reach(Spans(code, sites, self._own(code, sites), returned, self._rows), sizes)
         proven = reach.proven(odd) if odd else set()
         out = {one.offset for one in odd if one.offset not in proven} | reach.led_out()
         odd = [one for one in named if one.offset in out]

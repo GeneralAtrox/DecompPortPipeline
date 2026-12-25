@@ -106,7 +106,7 @@ def _is_beside(flow: Spans, value: Value, use: Use, state: State, name: str, las
         lows, highs = ([one for one in some if abs(one[0]) < _FURTHEST] for some in (lows, highs))
     if any(least > last for least, _ in lows) or any(most < 0 for most, _ in highs):
         return True
-    loose = _loose_end(value, state, name)
+    loose = loose_end(flow, value, use, state, name)
     return any(
         _is_out(flow, least, value, name, LEAST, last)
         or most != loose and _is_out(flow, most, value, name, MOST, last)
@@ -114,14 +114,17 @@ def _is_beside(flow: Spans, value: Value, use: Use, state: State, name: str, las
     )  # fmt: skip
 
 
-def _loose_end(value: Value, state: State, name: str) -> int | None:
-    """Where an address in a variable is at its most if that is only told by how few bits its index has: one that is in
-    the array as it is, with nothing added but the place of a field. All else is judged by the ends that it has."""
+def loose_end(flow: Spans, value: Value, use: Use, state: State, name: str) -> int | None:
+    """Where an address in a variable is at its most if that is only told by how few bits its index has: one that is in an
+    array as it is, with nothing added but the place of a field, and no multiple of one. All else is judged by the ends
+    that it has."""
     if value.base != name or len(value.terms) != 1:
         return None
     ((symbol, own),) = value.terms
-    most = state.loose.get(((symbol, 1),))
-    return None if most is None or not 0 <= value.const < own else value.const + own * most
+    most, last = state.loose.get(((symbol, 1),)), value.const + max(_width(use), 1) - 1
+    if most is None or value.const < 0 or not {own} & {*flow.rows(name, value.const)} & {*flow.rows(name, last)}:
+        return None
+    return value.const + own * most
 
 
 def _span(flow: Spans, value: Value, use: Use, state: State, name: str, last: int) -> int:

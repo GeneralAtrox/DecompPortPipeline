@@ -8,7 +8,7 @@ from typing import NamedTuple
 import capstone
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_OP_REG
 
-from projects.msvc_looks import Look, mask_look, part_look, shift_look
+from projects.msvc_looks import FAR, Look, mask_look, part_look, shift_look
 from projects.msvc_parts import UNTOLD, Told, look_of, signed, signed_range
 from projects.msvc_ranges import carried, divided, halves, mixed, multiplied, shifted
 from projects.msvc_rows import LowRows, range_of
@@ -27,14 +27,15 @@ _WORD = 1 << 32
 class Written(NamedTuple):
     """What holds a byte or two that an instruction writes, with the others that it leaves alone: its `value` if that is
     known, or else its ends. `at` are the bytes ahead of those that are written, and `size` how many they are. `was` is
-    the unknown that the others are still of, and `ahead` are the ends of those `at` bytes, if they are told."""
+    the unknown that the others are still of, and `ahead` are the ends of some lowest bits of those `at` bytes, as far as
+    they are told: (how many bits, their ends)."""
 
     value: Value | None = None
     bits: Told = UNTOLD
     at: int = 0
     size: int = 0
     was: Symbol | None = None
-    ahead: Range | None = None
+    ahead: tuple[tuple[int, Range], ...] = ()
 
 
 class Few(LowRows):
@@ -149,12 +150,13 @@ class Few(LowRows):
         found = look_of(bits.terms[0][0]) if bits and bits.terms else None
         if found and bits == unknown(bits.terms[0][0]) and found[0] != made:
             state.bits[made] = found
-        if written is not None and written.ahead is not None:
-            own = self.looked(unknown(made), Look((1 << 8 * written.at) - 1, 0, None))
+        for bits_ahead, known in written.ahead if written is not None else ():
+            own = self.looked(unknown(made), Look((1 << bits_ahead) - 1, 0, None))
             if own is not None and own.terms:
-                state.ranges[own.terms] = written.ahead
+                state.ranges[own.terms] = known
         if written is None or written.was in (None, made):
             return
+        self._beneath[made] = written.was
         field = part_look(written.at, written.size).mask
         for key, known in list(state.ranges.items()):
             seen = look_of(key[0][0]) if len(key) == 1 and key[0][1] == 1 else None
@@ -222,13 +224,14 @@ class Few(LowRows):
             least, most = (0, full) if least < 0 <= most else (least & full, most & full)
         exact = self._put_above((first, last), (least, most), ahead, found)
         near = found.bits[0]
-        if near is not None:
-            left = self._put_above(self._ends_of(was, state, is_near=True), (least, most), ahead, found)
+        left = self._put_above(self._ends_of(was, state, is_near=True), (least, most), ahead, found)
+        if near is None:  # nothing is left of what stood behind them
+            near = left if is_last and -FAR < left.least and left.most < FAR else None
+        else:
             near = left._replace(
                 least=None if near.least is None else left.least, most=None if near.most is None else left.most
             )
-        is_told = ahead != Range(0, (1 << by) - 1)
-        return found._replace(bits=(near, exact), ahead=ahead if is_told else None)
+        return found._replace(bits=(near, exact), ahead=self._low_ahead(was, by, state))
 
     @staticmethod
     def _put_above(ends: tuple[int, int], low: tuple[int, int], ahead: Range, found: Written) -> Range:

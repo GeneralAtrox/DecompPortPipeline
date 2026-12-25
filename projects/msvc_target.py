@@ -36,10 +36,12 @@ def _steady_text(found: re.Match[bytes]) -> bytes:
 
 def _with_steady_records(unit: ObjectUnit) -> ObjectUnit:
     """The unit with such names left steady in the records of types too, which spell them out. Each
-    record is alone in its section, and is as long as the number in it makes it."""
+    record is alone in its section, and is as long as the number in it makes it. Those for a debugger are left alone:
+    each says how long it is."""
     texts = {
         section.index: _UNNAMED_TEXT.sub(_steady_text, section.data) for section in unit.sections
-        if section.is_comdat and not section.executable and _UNNAMED_TEXT.search(section.data)
+        if section.is_comdat and not (section.executable or section.name.startswith(".debug"))
+        and _UNNAMED_TEXT.search(section.data)
     }  # fmt: skip
     if not texts:
         return unit

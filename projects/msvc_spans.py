@@ -6,7 +6,7 @@ towards the side that is asked for, a comparison has to stop it.
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 import capstone
@@ -23,8 +23,14 @@ from projects.msvc_state import State
 from projects.msvc_told import Told
 from projects.msvc_values import START, Range, Ranges, Symbol, Value, folded, learned, parts_of, unknown
 
+Rows = Callable[[str, int], Collection[int]]  # how long the elements of a variable's rows are: see `msvc_types`
 _MOST_STEPS = 2000
 _MOST_ASIDE = 500  # of what is told where other ways met than those that a value came by
+
+
+def no_rows(name: str, at: int) -> Collection[int]:
+    """For what nobody knows the types of."""
+    return ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,10 +68,11 @@ class _Asked:
 
 class Spans(Told):
     def __init__(
-        self, code: bytes, sites: Sequence[RelocSite], own: Locals | None = Locals(), returned: Returned = Returned()
+        self, code: bytes, sites: Sequence[RelocSite], own: Locals | None = Locals(), returned: Returned = Returned(),
+        rows: Rows = no_rows,
     ) -> None:
         super().__init__(code, sites, own)
-        self.returned = returned
+        self.returned, self.rows = returned, rows
         # {unknown: the most that it is, counted from its variable's start}, as only a whole loop can tell
         self.capped: dict[Symbol, int] = {}
         self._steps = self._aside = 0

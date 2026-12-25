@@ -15,7 +15,7 @@ from projects.msvc_locals import Locals
 from projects.msvc_looks import FAR, nearer, opened, together
 from projects.msvc_loops import Loops
 from projects.msvc_parts import look_of
-from projects.msvc_ranges import apart
+from projects.msvc_ranges import settled
 from projects.msvc_state import Place, State
 from projects.msvc_values import (
     COUNT, Range, Symbol, Terms, Value, fitted, folded, learned, least_of, shared, told_of, unknown,
@@ -63,7 +63,7 @@ class Counts(Loops):
         if any(told_of(state.ranges, key, bits) is None for key, bits in ends.items()):
             return True
         is_open = any(len(key) > 1 or key[0][1] != 1 for key in state.ranges)
-        return is_open and apart(self.with_bits(state.ranges, tuple((one, 1) for one in every))) is None
+        return is_open and settled(self.with_bits(state.ranges, tuple((one, 1) for one in every))) is None
 
     def _count(self) -> None:
         self._unreached: set[int] = set()  # the states that contradict themselves
@@ -211,14 +211,15 @@ class Counts(Loops):
             return None
         others = tuple(one for one in value.terms if one[0] != symbol)
         least, most = self._ends_of(Value(0, others), state)
-        if others and any(len(key) > 1 for key in state.ranges):  # an inner loop, whose rounds its own end tells
+        # That of an inner loop has rounds that its own end tells of.
+        if others and any(len(key) > 1 or key[0][1] != 1 for key in state.ranges):
             least, most = self._ends_of(Value(0, others), self._told_apart(state))
         return symbol, value.const * way + (least if way > 0 else -most)
 
     def _told_apart(self, state: State) -> State:
         """The same with what the sums that are told on a way tell of any unknown."""
         if id(state) not in self._apart:
-            self._apart[id(state)] = state.copy(apart(self.with_bits(state.ranges)))
+            self._apart[id(state)] = state.copy(settled(self.with_bits(state.ranges), is_plain=True))
         return self._apart[id(state)]
 
     def _least_move(self, state: State, place: Place, start: Symbol, way: int,

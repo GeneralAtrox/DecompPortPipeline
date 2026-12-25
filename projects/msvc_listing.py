@@ -31,6 +31,12 @@ def code_job(job: CompileJob) -> CompileJob:
     return _with_flags(job, "/FAc", rf"/Fa{{tmp}}\{_LISTING}")
 
 
+def types_job(job: CompileJob) -> CompileJob:
+    """The same compile with the types of all variables in its object."""
+    others = tuple(one for one in job.flags if one not in ("/Zi", "/ZI"))
+    return _with_flags(dataclasses.replace(job, flags=others), "/Z7")
+
+
 def _with_flags(job: CompileJob, *more: str) -> CompileJob:
     flags = tuple(one for flag in job.flags for one in ((*more, flag) if flag == "/c" else (flag,)))
     return dataclasses.replace(job, flags=flags)

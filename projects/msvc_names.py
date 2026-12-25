@@ -59,6 +59,7 @@ _PLAIN = {**dict.fromkeys("CDEFGHIJK", _WORD), "M": _FLOAT, "N": _DOUBLE, "O": _
 _PLAIN |= {**dict.fromkeys(("_N", "_W", "_S", "_U", "_Q", "$$T"), _WORD), "_J": _Type(8), "_K": _Type(8)}
 _WIDTHS = {**dict.fromkeys("XMNO", 0), "_J": 8, "_K": 8}
 _WIDTHS |= {**dict.fromkeys(("C", "D", "E", "_N"), 1), **dict.fromkeys(("F", "G", "_W"), 2)}
+_BYTES = {**_WIDTHS, "M": 4, "N": 8, "O": 8}  # of a variable in memory, but for those that have 4
 _PLAIN |= {name: _PLAIN[name]._replace(width=width) for name, width in _WIDTHS.items()}
 
 
@@ -186,6 +187,20 @@ class _Reader:
             if is_member := place not in (2, 3):  # `static` members have no `this`
                 self._take(_QUALIFIERS)
         return self._take("[A-Z]"), is_member
+
+    def row(self) -> tuple[list[int], int | str]:
+        """(how many elements each row in an array has, the bytes of one of these or its class) of a variable. A pointer to
+        some has the same name."""
+        self._take(r"\?")
+        self._qualified()
+        self._take(rf"[0-4][PQ]{_QUALIFIERS}")
+        rows = [self._count() for _ in range(self._count())] if self._has("Y") else []
+        if self._has("[TUV]"):
+            start = self._at
+            self._qualified()
+            return rows, "::".join(reversed(self._text[start : self._at].strip("@").split("@")))
+        kind = self._take(r"[C-KMNO]|_[JKNW]|[PQ]|W[0-7]")
+        return rows, _BYTES.get(kind, 4)
 
     # --- types -----------------------------------------------------------------------------------
 
@@ -331,6 +346,16 @@ def is_of_numbers(name: str) -> bool:
     return True
 
 
+@lru_cache(maxsize=65536)
+def row_of(name: str) -> tuple[list[int], int | str] | None:
+    """(how many elements each row in an array has, the bytes of one of these or the class that it is) as the name of a
+    variable says, or None if it does not."""
+    try:
+        return _Reader(name).row()
+    except (_UnreadableError, RecursionError):
+        return None
+
+
 def may_be_address(name: str, *, is_row: bool) -> bool:
     """Whether what is read of a variable may be an address by its name: anything but a `float` or a `double`, a
     constant or one of a row of these. A pointer to some has the same name as a row, and is only told from it by what is
@@ -339,6 +364,12 @@ def may_be_address(name: str, *, is_row: bool) -> bool:
         return False
     found = _FLOATS.fullmatch(name)
     return found is None or bool(found[1]) and not is_row
+
+
+def is_of_floats(name: str) -> bool:
+    """Whether a variable is a pointer to some `float` or `double` by its name, or a row of these."""
+    found = _FLOATS.fullmatch(name)
+    return found is not None and bool(found[1])
 
 
 def returned_by(name: str) -> Returned:
