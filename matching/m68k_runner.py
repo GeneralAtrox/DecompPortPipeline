@@ -1,48 +1,19 @@
-"""The C text of the program that runs candidates, and of the header that candidates include.
+"""The C text of the program that runs candidates. The header that they include is in `m68k_header`.
 
 The program holds no code of any game. It gets a cartridge as data on its standard input, with the
-machine that each run starts with, and answers with what every run did. The header has the names that
-PortPipeline's `gen_native.h` has, so that a routine moves between the two as it is.
+machine that each run starts with, and answers with what every run did.
 
 A candidate is compiled code of this machine. What could stop the program is therefore caught: an
 access that the console does not have, one that Windows refuses, and a loop without an end.
 """
 from __future__ import annotations
 
-HEADER = r"""#pragma once
-typedef unsigned char u8;
-typedef signed char s8;
-typedef unsigned short u16;
-typedef signed short s16;
-typedef unsigned int u32;
-typedef signed int s32;
-typedef unsigned long long u64;
-typedef signed long long s64;
-
-typedef struct {
-    u32 d[8], a[8], pc, other_sp, cyc;
-    u16 sr;
-    u8 ipl, stopped;
-} M68k;
-
-extern M68k m68k;
-extern u8 rom[], ram[];
-
-u32 gen_load(u32 a, int size);
-void gen_store(u32 a, int size, u32 value);
-u32 gen_device_rd(u32 a, int size);
-void gen_device_wr(u32 a, int size, u32 value);
-void gen_native_charge(u32 clocks);
-void gen_observe(u32 pc);
-void gen_call(u32 target);
-"""
-
 # Codes for how a run ended; `m68k_harness` has their texts.
 RUNNER = r"""#include "gen_native.h"
 
 enum { ENDED, ODD, READ_ONLY, NOTHING_THERE, DEVICE_AS_MEMORY, NO_SCRIPT, NO_CALLEE, ENDLESS, TOO_MUCH, CRASHED,
        CLOCKS, BAD_SIZE };
-enum { ROM_LIMIT = 0x400000, RAM_SIZE = 0x10000, IN_LIMIT = 0x4000000, OUT_WORDS = 0x2000000 };
+enum { ROM_LIMIT = 0x400000, RAM_SIZE = 0x10000, IN_LIMIT = 0x4000000, OUT_WORDS = 0x2000000, HEAD_WORDS = 33 };
 enum { BUDGET = 0x20000 }; /* uses of the helpers. No routine that the kit takes has time for a third of it. */
 enum { OBSERVED = 1, CALLED, DEVICE_READ, DEVICE_WRITTEN };
 enum { FAULT = 0x20440001, STACK_OVERFLOWN = (int)0xC00000FD, PAGES = 0x3000, READ_WRITE = 4, READ_PAGE = 2 };
@@ -68,6 +39,7 @@ void *__cdecl memset(void *, int, u64);
 int __cdecl _resetstkoflw(void);
 unsigned long __cdecl _exception_code(void);
 
+void dp_reach(u32 place);
 extern void (*const variants[])(void);
 extern const u32 variant_count;
 
@@ -81,6 +53,7 @@ static int given_up; /* on this candidate, since one of its runs had no end */
 static u32 at, events, most_events, ticks, paid, callee_clocks, fault_code, fault_at;
 static const u32 *scripts, *callees, *visible;
 static u32 script_count, callee_count, visible_count, used[64];
+static u32 reached[8]; /* a bit for each place that a run came to, of those that a probe asks about */
 static volatile u32 finished; /* words of `out` that are whole */
 static volatile u32 run_number;
 static Handle worker;
@@ -192,11 +165,18 @@ static void put_transfer(u32 kind, u32 a, int size, u32 value)
     put(value);
 }
 
+/* The last word of the devices is followed by work RAM. A long at 0xdffffe is one transfer, and one word of RAM. */
+enum { LAST_WORD = 0xdffffe };
+
 u32 gen_device_rd(u32 a, int size)
 {
     a = checked(a, size);
     if (a < 0xa00000 || a >= 0xe00000) return gen_load(a, size);
     u32 value;
+    if (size == 4 && a == LAST_WORD) {
+        value = gen_device_rd(a, 2);
+        return value << 16 | gen_load(a + 2, 2);
+    }
     if (size == 4) {
         value = scripted(a) << 16;
         value |= scripted(a + 2);
@@ -212,7 +192,10 @@ void gen_device_wr(u32 a, int size, u32 value)
 {
     a = checked(a, size);
     if (a < 0xa00000 || a >= 0xe00000) gen_store(a, size, value);
-    else put_transfer(DEVICE_WRITTEN, a, size, size == 4 ? value : value & ((1u << 8 * size) - 1));
+    else if (size == 4 && a == LAST_WORD) {
+        gen_device_wr(a, 2, value >> 16);
+        gen_store(a + 2, 2, value);
+    } else put_transfer(DEVICE_WRITTEN, a, size, size == 4 ? value : value & ((1u << 8 * size) - 1));
 }
 
 void gen_native_charge(u32 clocks)
@@ -226,6 +209,12 @@ void gen_observe(u32 pc)
 {
     tick();
     put_event(OBSERVED, pc);
+}
+
+/* Only a probe calls it: a copy of the candidate that tells which of its branches were taken. */
+void dp_reach(u32 place)
+{
+    reached[place >> 5 & 7] |= 1u << (place & 31);
 }
 
 /* What the subroutine leaves behind, in place of running it. */
@@ -269,15 +258,17 @@ static const u32 *prepare(const u32 *in)
     callees = next;
     memcpy(before, ram, RAM_SIZE);
     memset(used, 0, sizeof used);
+    memset(reached, 0, sizeof reached);
     events = ticks = paid = callee_clocks = fault_code = fault_at = 0;
     return in + in[0];
 }
 
-/* length, code, place, pc, other_sp, clocks, callees' clocks, events, 16 registers, sr, the events, changed bytes */
+/* length, code, place, pc, other_sp, clocks, callees' clocks, events, 16 registers, sr, reached,
+   the events, changed bytes */
 static void run(void (*candidate)(void), u32 entry)
 {
     u32 start = at;
-    for (int i = 0; i < 25; ++i) put(0);
+    for (int i = 0; i < HEAD_WORDS; ++i) put(0);
     __try {
         if (given_up) stop(ENDLESS, 0);
         candidate();
@@ -295,7 +286,7 @@ static void run(void (*candidate)(void), u32 entry)
             if (code == (unsigned long)STACK_OVERFLOWN) _resetstkoflw();
         }
         given_up = fault_code == ENDLESS;
-        at = start + 25;
+        at = start + HEAD_WORDS;
         events = 0;
     }
     result = out + start;
@@ -309,6 +300,7 @@ static void run(void (*candidate)(void), u32 entry)
     put(callee_clocks);
     put(events);
     put_registers();
+    for (int i = 0; i < 8; ++i) put(reached[i]);
     at = end;
     result[0] = at - start;
     finished = at;

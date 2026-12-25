@@ -59,6 +59,10 @@ def _plants(args: argparse.Namespace) -> int:
         print(f"{'accepted' if found.accepted else 'REFUSED'} control {name} ({found.timings.get('total', 0):.0f} ms)")
         for text in () if found.accepted else found.texts[:_SHOWN]:
             print(f"  {text}")
+    for name, outcomes in result.clean.items():
+        print(f"{'REFUSED' if name in result.report.refused_controls else 'accepted'} control {name}")
+        for one in outcomes:
+            print(f"  {one.variant.name}: {'accepted' if one.accepted else '; '.join(one.texts[:_SHOWN])}")
     report = result.report
     print(
         f"m68k-verify --plant {'ok' if result.passed else 'FAIL'}: "

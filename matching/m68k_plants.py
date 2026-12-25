@@ -1,7 +1,7 @@
 """`dp.py m68k-verify --plant`: wrong C that the MC68000 judge has to refuse, and right C that it must not.
 
 Each fault is one of the routines of `m68k_plant_controls` or `m68k_plant_code` with a small change;
-those of `m68k_plant_escapes` hide what they do.
+those of `m68k_plant_escapes` hide what they do, and `m68k_plant_gate` has right C beside its faults.
 It counts as rejected only when the judge gives the reason that belongs to it.
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ from matching.m68k_msvc import Toolset, installed_toolset
 from matching.m68k_plant_code import BASE, BYTE_STACK, CAMERA, LONG_SUB, POINTER, Routine, Variant
 from matching.m68k_plant_controls import CONTROLS, SPRITES, STRIP, VBLANK, WAVE
 from matching.m68k_plant_escapes import ESCAPES
+from matching.m68k_plant_gate import CLEAN, GATE_FAULTS
 from matching.m68k_vectors import synthesize_m68k_vectors
 from matching.m68k_verify import M68kVerifyReport, judge_compiled, verify_m68k_routine
 from symbols.plant_report import PlantReport, judge_plants
@@ -179,6 +180,7 @@ FAULTS: dict[str, tuple[Variant, ...]] = {
                 "wrong versions would pass too", "vectors differ"),
     ),
     **ESCAPES,
+    **GATE_FAULTS,
 }  # fmt: skip
 
 
@@ -187,6 +189,7 @@ class M68kPlantResult:
     report: PlantReport
     faults: dict[str, tuple[Outcome, ...]]
     controls: dict[str, M68kVerifyReport] = field(default_factory=dict)
+    clean: dict[str, tuple[Outcome, ...]] = field(default_factory=dict)  # small changes that keep it right
 
     @property
     def passed(self) -> bool:
@@ -201,6 +204,10 @@ class M68kPlantResult:
             "faults": {
                 name: [{"variant": one.variant.name, "reason": one.shown, "problem": one.problem} for one in outcomes]
                 for name, outcomes in self.faults.items()
+            },
+            "clean": {
+                name: [{"variant": one.variant.name, "refused": [] if one.accepted else list(one.texts)} for one in found]
+                for name, found in self.clean.items()
             },
             "control_timings_ms": {
                 name: {key: round(value, 1) for key, value in one.timings.items()}
@@ -221,14 +228,16 @@ def run_planted_self_test(tools: Toolset | None = None) -> M68kPlantResult:
         found = judge(variant.routine.rom, variant.spec, variant.source, tools=tools)
         return Outcome(variant, found.accepted, tuple(found.texts))
 
-    variants = [variant for each in FAULTS.values() for variant in each]
+    planted = FAULTS | CLEAN
     with ThreadPoolExecutor(_AT_ONCE) as pool:
         controls = pool.map(judged, CONTROLS.values())
-        outcomes = iter(list(pool.map(tried, variants)))
-        faults = {name: tuple(next(outcomes) for _ in each) for name, each in FAULTS.items()}
+        outcomes = iter(list(pool.map(tried, [variant for each in planted.values() for variant in each])))
+        found = {name: tuple(next(outcomes) for _ in each) for name, each in planted.items()}
         known = dict(zip(CONTROLS, controls))
+    faults, clean = ({name: found[name] for name in names} for names in (FAULTS, CLEAN))
     report = judge_plants(
-        {name: any(one.problem for one in found) for name, found in faults.items()},
-        {name: one.accepted for name, one in known.items()},
+        {name: any(one.problem for one in outcomes) for name, outcomes in faults.items()},
+        {name: one.accepted for name, one in known.items()}
+        | {name: all(one.accepted for one in outcomes) for name, outcomes in clean.items()},
     )
-    return M68kPlantResult(report, faults, known)
+    return M68kPlantResult(report, faults, known, clean)

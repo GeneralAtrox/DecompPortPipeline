@@ -13,20 +13,18 @@ import re
 from functools import partial
 from typing import Iterable, Iterator
 
-from matching.m68k_object import CHARGE, DEVICE, HELPERS
+from matching.m68k_object import CHARGE, DEVICE, HELPERS, MOST_DATA
 from matching.m68k_spec import M68kRoutineSpec
 from modes.lint_text import CONTROL, Finding, blanked, closing, functions, joined, line_of, words_of
 from modes.mode_a_lint import LintPolicy, LintReport, lint_source
-from projects.m68k_macros import KIT, expanded
+from projects.m68k_macros import DIRECTIVE, KIT, expanded, uncommented
+from projects.m68k_tables import lists
 from projects.m68k_words import memory_faults, state_faults
 
 HEADERS = frozenset({"gen_native.h", "native_c.h"})
-MOST_DATA = 32  # bytes in one table. What is larger was in the cartridge, and is read from there
-_SIZES = {"u8": 1, "s8": 1, "char": 1, "u16": 2, "s16": 2, "short": 2, "u64": 8, "s64": 8}
-_DIRECTIVE = re.compile(r"^[ \t]*#[ \t]*(\w*)[^\n]*", re.MULTILINE)
+_ALLOWED = re.compile(rf'[ \t]*#[ \t]*(?:define\b.*|include[ \t]*"(?:{"|".join(map(re.escape, sorted(HEADERS)))})"[ \t]*)')
 _CALL = re.compile(r"\b([A-Za-z_]\w*)\s*\(")
 _NUMBER = re.compile(r"(0[xX][0-9a-fA-F]+|\d+)[uUlL]*")
-_TABLE = re.compile(r"\b(\w+)\s+(?:const\s+)?\w+\s*(?:\[[^\]]*\]\s*)+=\s*\{")
 _RAW = {  # each is a rule of its own words
     "a name that is the compiler's": r"(?<![\w.])_\w*",
     "a digraph or trigraph": r"<[:%]|%[:>]|:>",
@@ -56,7 +54,7 @@ def _findings(spec: M68kRoutineSpec, text: str, path: str) -> Iterable[Finding]:
     for what, rule in _UNREAD.items():
         for match in rule.finditer(text):
             yield Finding("m68k-memory", line_of(text, match.start()), f"{what}: {match[0].strip()!r}")
-    whole = joined(text)
+    whole = uncommented(joined(text))
     code = blanked(whole)
     read, faults = expanded(code)
     yield from faults
@@ -80,14 +78,11 @@ def _findings(spec: M68kRoutineSpec, text: str, path: str) -> Iterable[Finding]:
 
 
 def _directives(whole: str, code: str) -> Iterator[Finding]:
-    """A source has one meaning: it cannot ask who compiles it. A directive is one also behind a
-    comment, so it is looked for in the code, and read in the whole text."""
-    for match in _DIRECTIVE.finditer(code):
-        line = whole[match.start() : match.end()]
-        named = re.search(r"#[ \t]*include[ \t]*(?:\"([^\"]*)\"|<([^>]*)>)[ \t]*$", line)
-        if match[1] == "define" or named and (named[1] or named[2]) in HEADERS:
-            continue
-        yield Finding("m68k-directive", line_of(whole, match.start()), line.strip())
+    """A source has one meaning: it cannot ask who compiles it, or tell the compiler what to overlook.
+    `whole` has no comments, but still the names of the headers, which are blank in `code`."""
+    for number, (line, blank) in enumerate(zip(whole.split("\n"), code.split("\n")), 1):
+        if DIRECTIVE.match(blank) and not _ALLOWED.fullmatch(line):
+            yield Finding("m68k-directive", number, line.strip())
 
 
 def _calls(read: str, own: set[str]) -> Iterator[Finding]:
@@ -99,15 +94,10 @@ def _calls(read: str, own: set[str]) -> Iterator[Finding]:
 
 def _data(code: str, read: str) -> Iterator[Finding]:
     """The cartridge's own tables stay in the cartridge."""
-    for match in _TABLE.finditer(read):
-        depth, end = 1, match.end()
-        while depth and end < len(read):
-            depth += (read[end] == "{") - (read[end] == "}")
-            end += 1
-        count = sum(bool(part.strip(" \t\n{}")) for part in read[match.end() : end - 1].split(","))
-        if (size := count * _SIZES.get(match[1], 4)) >= MOST_DATA:
+    for at, size in lists(read):
+        if size >= MOST_DATA:
             text = f"a table of {size} bytes: read it from the cartridge with gen_load"
-            yield Finding("m68k-rom-dump", line_of(read, match.start()), text)
+            yield Finding("m68k-rom-dump", line_of(read, at), text)
     for number, line in enumerate(code.split("\n"), 1):
         if '"' in line and not re.match(r"[ \t]*#[ \t]*include\b", line):
             yield Finding("m68k-rom-dump", number, "a string, which no routine has a use for")

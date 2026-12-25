@@ -14,11 +14,14 @@ from modes.lint_text import CONTROL, Word, closing, words_of
 
 Found = Iterator[tuple[int, str, str]]  # the offset, the rule and the text
 _QUALIFIERS = frozenset({"const", "volatile", "restrict"})
-_BARE = frozenset("void char short int long signed unsigned float double u8 s8 u16 s16 u32 s32 u64 s64 M68k".split())
+_BARE = frozenset(  # `size_t` is known to Visual C++ without a header
+    "void char short int long signed unsigned float double size_t u8 s8 u16 s16 u32 s32 u64 s64 M68k".split()
+)
 _TAGS = frozenset({"struct", "enum", "union"})
 _ASSIGNS = frozenset("= += -= *= /= %= &= |= ^= <<= >>= ++ --".split())
 _VALUE = re.compile(r"[\w$.'\"]+")
 _NO_VALUE = CONTROL | {"case", "goto"}
+_CONDITIONS = ("if", "while", "for", "switch")
 _NAME = re.compile(r"[A-Za-z_]\w*")
 _BANNED = {
     "union": "a union, which shows the host's byte order",
@@ -33,7 +36,7 @@ _CAST = "raw host pointer cast"
 _ARRAYS = ("ram", "rom")
 
 
-def _openers(words: list[Word]) -> dict[int, int]:
+def openers_of(words: list[Word]) -> dict[int, int]:
     """For each closing bracket the place of the one that it closes."""
     found, pending = {}, []
     for at, word in enumerate(words):
@@ -49,11 +52,11 @@ def _types(words: list[Word]) -> frozenset[str]:
     own = set()
     for at, word in enumerate(words):
         if word.text == "typedef":
-            own |= set(filter(_NAME.fullmatch, _bare([one.text for one in words[at + 1 : _end(words, at)]])))
+            own |= set(filter(_NAME.fullmatch, _bare([one.text for one in words[at + 1 : end_of_declaration(words, at)]])))
     return _BARE | own - _QUALIFIERS - _TAGS
 
 
-def _end(words: list[Word], at: int) -> int:
+def end_of_declaration(words: list[Word], at: int) -> int:
     """The place of the semicolon that ends the declaration at `at`."""
     while at < len(words) and words[at].text != ";":
         at = closing(words, at) if words[at].text in ("(", "[", "{") else at
@@ -63,7 +66,7 @@ def _end(words: list[Word], at: int) -> int:
 
 def memory_faults(code: str) -> Found:
     words = words_of(code)
-    texts, openers, types = [word.text for word in words], _openers(words), _types(words)
+    texts, openers, types = [word.text for word in words], openers_of(words), _types(words)
     texts += [""] * 3
     for at, word in enumerate(words):
         text = word.text
@@ -86,7 +89,7 @@ def memory_faults(code: str) -> Found:
             if texts[behind] != ")" and not (_NAME.fullmatch(texts[behind]) and texts[behind + 1] == "("):
                 rule = "a pointer without a type"
         elif text == "typedef":
-            if _has_pointer(words[at : _end(words, at)]):
+            if _has_pointer(words[at : end_of_declaration(words, at)]):
                 rule = "a type that is a pointer"
         elif text == "(" and before in (")", "]") and not _is_cast_or_control(texts, openers, at - 1, types):
             rule = "a pointer to a function, or a call that does not name it"
@@ -124,13 +127,18 @@ def _is_value(texts: list[str], openers: dict[int, int], at: int, types: frozens
     if at < 0:
         return False
     if texts[at] == ")":
-        inside = texts[openers.get(at, at) + 1 : at]
-        return not all(one in types | _QUALIFIERS | _TAGS or one == "*" for one in inside) and not _of_tag(inside)
-    return texts[at] == "]" or bool(_VALUE.fullmatch(texts[at])) and texts[at] not in _NO_VALUE
+        first = openers.get(at, 0)
+        before = texts[first - 1] if first else ""
+        if before == "sizeof" or _NAME.fullmatch(before) and before not in _NO_VALUE:
+            return True  # a size, or a call, which may have no arguments
+        return before not in _CONDITIONS and not _is_type(texts[first + 1 : at], types)
+    return texts[at] in ("]", "++", "--") or bool(_VALUE.fullmatch(texts[at])) and texts[at] not in _NO_VALUE
 
 
-def _of_tag(inside: list[str]) -> bool:
-    return bool(inside) and inside[0] in _TAGS
+def _is_type(inside: list[str], types: frozenset[str]) -> bool:
+    """Whether a parenthesis holds the name of a type, and so is a cast. An empty one is taken for that."""
+    first = next((one for one in inside if one not in _QUALIFIERS), "")
+    return first in _TAGS or all(one in types | _QUALIFIERS or one == "*" for one in inside)
 
 
 def _is_cast_or_control(texts: list[str], openers: dict[int, int], close: int, types: frozenset[str]) -> bool:
@@ -139,7 +147,7 @@ def _is_cast_or_control(texts: list[str], openers: dict[int, int], close: int, t
         return False
     first = openers[close]
     inside = texts[first + 1 : close]
-    if first and texts[first - 1] in ("if", "while", "for", "switch"):
+    if first and texts[first - 1] in _CONDITIONS:
         return True
     if first and _NAME.fullmatch(texts[first - 1]) and texts[first - 1] not in ("return", "case", "else", "do"):
         return False
@@ -236,5 +244,5 @@ def _kept_in_functions(words: list[Word]) -> Found:
         first = at
         while first and words[first - 1].text not in (";", "{", "}", ":", "(", ")"):
             first -= 1
-        if not _is_constant(_bare([one.text for one in words[first : _end(words, at)]])):
+        if not _is_constant(_bare([one.text for one in words[first : end_of_declaration(words, at)]])):
             yield word.start, "m68k-state", "a variable that outlives its function"

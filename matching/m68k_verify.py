@@ -19,14 +19,16 @@ from core.stamp import short_temp_dir
 from formats.base import FormatError
 from formats.md_rom import parse_md_rom
 from matching.cxx_source import SourceError
+from matching.m68k_bus import MMIO_READ, MMIO_WRITE
 from matching.m68k_harness import Harness
 from matching.m68k_msvc import Toolset, installed_toolset
 from matching.m68k_object import CHARGE, DEVICE, OBSERVER, Promise
+from matching.m68k_reach import Probe, probes, routine_mutants, unreached
 from matching.m68k_spec import M68kRoutineSpec
 from matching.m68k_trace import Original, Reader, Reading, explained
 from matching.m68k_vectors import start_of, synthesize_m68k_vectors
-from modes.mode_c_mutants import EquivalentTag, Mutant, c_mutants, draw
-from modes.mode_c_oracle import MAX_MUTANTS, Failure, Fill, OracleError, OracleReport, judge_mode_c
+from modes.mode_c_mutants import EquivalentTag, Mutant, draw
+from modes.mode_c_oracle import MAX_MUTANTS, CandidateError, Failure, Fill, OracleError, OracleReport, judge_mode_c
 from modes.mode_c_vectors import Trace, Vector
 from projects.m68k_lint import lint_m68k_source
 
@@ -123,13 +125,16 @@ class M68kOracleBackend:
     def _first_mutants(self, source: str) -> list[str]:
         """Those that the judge will try first, to be built with the candidate."""
         try:
-            found = draw(c_mutants(source, self.original.spec.symbol), self.seed)
+            found = draw(routine_mutants(source, self.original.spec.symbol), self.seed)
         except SourceError:  # the compiler will say what is wrong with it
             return []
         return [mutant.source for mutant in found[: self.max_mutants]]
 
     def mutants(self, source: str) -> Sequence[Mutant]:
-        found = c_mutants(source, self.original.spec.symbol)
+        try:
+            found = routine_mutants(source, self.original.spec.symbol)
+        except SourceError as error:
+            raise OracleError(f"no wrong versions can be made of the source: {error}") from error
         self._ahead = [mutant.source for mutant in draw(found, self.seed)]
         return found
 
@@ -165,7 +170,8 @@ class EntryReport:
 
 @dataclass(frozen=True)
 class M68kVerifyReport:
-    """`findings` are what was wrong before anything ran. `timings` are milliseconds."""
+    """`findings` are what is wrong for all entries: with the text and the spec, or with what no vector
+    came to. `timings` are milliseconds."""
 
     symbol: str
     findings: tuple[str, ...]
@@ -246,6 +252,38 @@ def _judge_all(
     )  # fmt: skip
 
 
+def _device_problems(spec: M68kRoutineSpec, originals: Sequence[M68kOriginal]) -> list[str]:
+    """A device that is only declared would have the kit call the routine at the wrong time."""
+    kinds = {moment.kind for one in originals for runs in one.runs.values() for run in runs for moment in run.moments}
+    if not spec.device or kinds & {MMIO_READ, MMIO_WRITE}:
+        return []
+    return [f"{spec.symbol}_DEVICE is declared, but no vector brings the original to a device"]
+
+
+def _branch_problems(
+    source: str, built: Sequence[Probe], harness: Harness, originals: Sequence[M68kOriginal]
+) -> list[str]:
+    """The branches of a candidate that is right otherwise, and that no run came to. As many are let go
+    as there are blocks of the original without a run."""
+    found = []
+    for probe in built:
+        try:
+            found += unreached(source, probe, [harness[probe.source].reached()])
+        except CandidateError as error:
+            return [f"its branches cannot be told apart: {error}"]
+    blocks = {block for one in originals for block in one.flow.blocks.values()}
+    hit = {block for one in originals for trace in one.traces[FILLS[0]] for block in trace.blocks}
+    return found if len(found) > len(blocks - hit) else []
+
+
+def _probes_of(source: str, symbol: str) -> tuple[list[Probe], list[str]]:
+    """The probes of a candidate, and why there are none."""
+    try:
+        return probes(source, symbol), []
+    except (SourceError, IndexError, KeyError, ValueError) as error:
+        return [], [f"its branches cannot be read: {error}"]
+
+
 def promises_of(spec: M68kRoutineSpec) -> list[Promise]:
     """What the manifest says of the routine, for the kit's functions that its object reaches."""
     return [
@@ -288,11 +326,13 @@ def judge_compiled(
     tools = tools or installed_toolset()
     originals = [M68kOriginal(rom_image, spec, entry) for entry in spec.entries]
     starts = [(one.entry, start) for one in originals for fill in FILLS for start in one.starts[fill]]
+    built, findings = _probes_of(source, spec.symbol)
     visible = [(one.addr & 0xFFFF, one.size) for one in spec.ram_visible] or [(0, 0x10000)]
     with short_temp_dir(f"m68k-c|{os.getpid()}|{next(_counter)}", root) as folder:
         harness = Harness(
             folder, tools, rom_image, starts, spec.symbol, spec.defines, visible,
             max_events=2 * max(one.most_events for one in originals) + 64, promises=promises_of(spec),
+            probes=[one.source for one in built],
         )  # fmt: skip
         each = len(FILLS) * len(originals[0].vectors)
         backends = [
@@ -300,8 +340,11 @@ def judge_compiled(
             for number, one in enumerate(originals)
         ]
         reports = _judge_all(backends, source, equivalents)
+        if all(one.report.mutants for one in reports):  # else it is wrong already
+            findings += _branch_problems(source, built, harness, originals)
+    findings += _device_problems(spec, originals)
     timings = {
         "reference": sum(one.milliseconds for one in originals),
         "total": 1000 * (time.perf_counter() - began),
     }
-    return M68kVerifyReport(spec.symbol, (), reports, timings, tools.stamp)
+    return M68kVerifyReport(spec.symbol, tuple(findings), reports, timings, tools.stamp)

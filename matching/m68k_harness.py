@@ -21,9 +21,11 @@ from typing import Hashable, Iterable, Mapping, Sequence
 from formats import ObjectUnit, load_object
 from matching.m68k_bus import MMIO_READ, MMIO_WRITE, ROM_LIMIT
 from matching.m68k_cpu import CALL, OBSERVE
+from matching.m68k_header import HEADER
 from matching.m68k_msvc import FLAGS, STRICT, WORKERS, Toolset, run_compiler, run_linker
 from matching.m68k_object import Promise, object_problems
-from matching.m68k_runner import HEADER, RUNNER
+from matching.m68k_reach import REACH
+from matching.m68k_runner import RUNNER
 from matching.m68k_trace import Moment, Run
 from matching.m68k_vectors import JUNK_RAM, OTHER_SP, ZERO_RAM, Start
 from modes.lint_text import blanked, functions, joined, views
@@ -31,7 +33,7 @@ from modes.mode_c_oracle import CandidateError, OracleError
 
 RUN_LIMIT_S = 60.0
 _HUNG = 3  # the program's exit code when one run took too long
-_HEAD, _FIRST_EVENT = 6, 25
+_HEAD, _REACHED, _FIRST_EVENT = 6, 25, 33
 _READERS = 8
 _NEVER_ENDS = "no end: the run took too long"
 _TEXTS = {
@@ -130,6 +132,13 @@ class Results:
             self._known[number] = found
         return self._known[number]
 
+    def reached(self) -> int:
+        """A bit for each place that any of the runs came to. Only a probe notes them."""
+        found = 0
+        for at in self._places:
+            found |= int.from_bytes(self._answer[at + _REACHED : at + _FIRST_EVENT], "little")
+        return found
+
 
 @dataclass
 class Harness:
@@ -144,6 +153,7 @@ class Harness:
     visible: Sequence[tuple[int, int]] = ((0, 0x10000),)  # (offset in RAM, size)
     max_events: int = 1024
     promises: Sequence[Promise] = ()  # what the candidate has to reach, and its mutants need not
+    probes: Sequence[str] = ()  # copies of the candidate that note where they come to, built with it
     _input: tuple[bytes, bytes] = field(init=False, repr=False)
     _known: dict[str, Results | CandidateError] = field(default_factory=dict, repr=False)
     _units: dict[str, tuple[str, ObjectUnit]] = field(default_factory=dict, repr=False)  # name and object
@@ -172,7 +182,8 @@ class Harness:
     def load(self, candidate: str | None, mutants: Iterable[str] = ()) -> None:
         """Compile, audit, link and run what is not known yet, as one program. The compiler's warnings
         refuse a candidate. If that one is refused or never ends, nothing is said of the mutants."""
-        named = [(source, source == candidate) for source in dict.fromkeys([candidate, *mutants]) if source is not None]
+        beside = (*mutants, *self.probes) if candidate is not None else mutants
+        named = [(source, source == candidate) for source in dict.fromkeys([candidate, *beside]) if source is not None]
         new = [(source, is_own) for source, is_own in named if source not in self._known]
         if not new:
             return
@@ -245,7 +256,9 @@ class Harness:
         if source not in self._units:
             return self._messages(name, log)
         promises = self.promises if is_own else ()
-        problems = object_problems(self._units[source][1], self._renamed(self.symbol, name), f"_{name}", source, promises)
+        known = frozenset({REACH}) if source in self.probes else frozenset()
+        unit, routine = self._units[source][1], self._renamed(self.symbol, name)
+        problems = object_problems(unit, routine, f"_{name}", source, promises, known)
         return "; ".join(problems) or None
 
     def _read(self, sources: Mapping[str, str]) -> None:

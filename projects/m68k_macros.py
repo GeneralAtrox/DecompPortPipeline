@@ -10,9 +10,10 @@ import re
 from dataclasses import dataclass
 from typing import Iterable, NamedTuple
 
-from matching.m68k_runner import HEADER
-from modes.lint_text import CONTROL, Finding, words_of
+from matching.m68k_header import HEADER
+from modes.lint_text import CONTROL, Finding, comments, words_of
 
+DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w*)")
 KEYWORDS = CONTROL | frozenset(
     "auto break case char const continue default double enum extern float goto inline int long register restrict "
     "short signed static struct typedef typeof union unsigned void volatile asm".split()
@@ -46,6 +47,21 @@ class Macro:
 
 class _TooLong(ValueError):
     pass
+
+
+def uncommented(text: str) -> str:
+    """The text with a blank for each character of a comment, and its literals as they are. A directive
+    goes on behind a comment of several lines, so there the ends of those lines come after it."""
+    parts, last = [], 0
+    for start, comment in comments(text):
+        parts += [text[last:start], re.sub(r"[^\n]", " ", comment).replace("\n", "\0")]
+        last = start + len(comment)
+    lines = "".join([*parts, text[last:]]).split("\n")
+    return "\n".join(
+        line.replace("\0", " ") + "\n" * line.count("\0")
+        if DIRECTIVE.match(line.replace("\0", " ")) else line.replace("\0", "\n")
+        for line in lines
+    )  # fmt: skip
 
 
 def _macro(line: str) -> Macro | None:
@@ -155,7 +171,7 @@ def expanded(code: str) -> tuple[str, list[Finding]]:
 
     try:
         for number, line in enumerate(code.split("\n"), 1):
-            if not line.lstrip(" \t").startswith("#"):
+            if not (directive := DIRECTIVE.match(line)):
                 words = words_of(line)
                 depth += sum((word.text in "([") - (word.text in ")]") for word in words)
                 pending += [Piece(word.text, number) for word in words]
@@ -163,10 +179,12 @@ def expanded(code: str) -> tuple[str, list[Finding]]:
             if depth or pending and pending[-1].text not in (";", "}", "{"):
                 findings.append(Finding("m68k-directive", number, "a directive in the middle of something"))
             flush()
-            if re.match(r"[ \t]*#[ \t]*include\b", line):
+            if directive[1] == "include":
                 if macros or done:
                     findings.append(Finding("m68k-directive", number, "an #include behind other text"))
-            elif re.match(r"[ \t]*#[ \t]*define\b", line):
+            elif directive[1] != "define":
+                findings.append(Finding("m68k-directive", number, f"no directive for a routine: {line.strip()}"))
+            else:
                 if macro := _macro(line):
                     findings += [Finding("m68k-macro", number, text) for text in _faults(macro, macros)]
                     macros[macro.name] = macro

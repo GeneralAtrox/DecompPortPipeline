@@ -10,6 +10,7 @@ from typing import Callable, Mapping
 
 RAM_SIZE = 0x10000
 RAM_START, MMIO_START, ROM_LIMIT = 0xE00000, 0xA00000, 0x400000
+LAST_DEVICE_WORD = RAM_START - 2  # a long there is one transfer, and the first word of work RAM
 ADDRESS = 0xFFFFFF
 MMIO_READ, MMIO_WRITE = "mmio_rd", "mmio_wr"
 # What a device says when nothing was scripted: the Z80's bus is granted, and the VDP is in VBlank
@@ -86,7 +87,7 @@ class MdBus:
                 return int.from_bytes(ram[address : address + 4], "big")
             if address + 3 < end:
                 return int.from_bytes(rom[address : address + 4], "big")
-            if MMIO_START <= address < RAM_START:
+            if MMIO_START <= address < LAST_DEVICE_WORD:
                 return other(address, 4)
             return word(address) << 16 | word(address + 2)
 
@@ -118,9 +119,9 @@ class MdBus:
             address &= ADDRESS
             if address & 1:
                 raise AddressError(address)
-            if address < RAM_START:
+            if address < LAST_DEVICE_WORD:
                 return other(address, 4, value)
-            if address & 0xFFFF == 0xFFFE:
+            if address & 0xFFFF == 0xFFFE:  # each word has a place of its own
                 word(address, value >> 16)
                 return word(address + 2, value)
             address &= 0xFFFF
