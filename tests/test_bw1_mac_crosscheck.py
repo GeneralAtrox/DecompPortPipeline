@@ -32,6 +32,7 @@ FOLDERS = ["config/BW1M119", "config/BW1MCI119", "config/BW1W120", "config/BW1WC
 CASES = "src/Black/MacCrosscheckCases.h"
 PINNED = "42bc45b53e3b4327706c7ec48a960ec6c4f99637"  # the tree whose faults the last test names
 NEW_KINDS = "data-inlined|inlined-on-excluded|inlined-without-use|inline-marked-null|unjustified-null"
+NULL_DATA = r"^  Mac null  [^(]+  \("  # a line of the checklist without a parameter list
 WHOLE_TREE_S = 15.0
 
 
@@ -385,7 +386,7 @@ def test_plant_the_real_tree_and_the_checkouts_own_script(work):
     flags = ["--repo", clone, "--all", "--no-callees"]
     old, new = (python(clone, script, *flags) for script in (ORIGINAL, SCRIPT))
     kept = [
-        [line for line in done.stdout.splitlines() if not re.search(rf": (?:{NEW_KINDS}): |^(?:ERROR|REVIEW|SKIPPED: Windows)|^mac-crosscheck: ", line)]
+        [line for line in done.stdout.splitlines() if not re.search(rf": (?:{NEW_KINDS}): |{NULL_DATA}|^(?:ERROR|REVIEW|SKIPPED: Windows)|^mac-crosscheck: ", line)]
         for done in (old, new)
     ]
     assert kept[0] == kept[1] and len(kept[0]) > 1000

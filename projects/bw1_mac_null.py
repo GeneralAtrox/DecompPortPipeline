@@ -17,6 +17,7 @@ from collections.abc import Iterable, Iterator, Mapping
 from pathlib import PurePosixPath
 
 from modes.lint_text import Finding, comments, joined, line_of
+from projects.bw1_mac_data_use import is_data_use
 from projects.bw1_mac_pe import DLL_BASE
 from projects.bw1_mac_source import FUNCTION, Decl, Source, use_word
 from projects.bw1_mac_types import base_name
@@ -212,10 +213,41 @@ class Corpus:
                 caller = source.enclosing(at)
                 if caller is None or (caller.name, _scope(caller)) == (d.name, _scope(d)) or not self._calls(source, at, d, caller, sole, scopes):
                     continue
-                line = source.line_of(at)
-                if is_compiled_for(line_guards(source)[0][line], mac_build) and self.is_mac_live(source, caller, mac_build):
-                    return f"{caller} ({source.path}:{line})"
+                if live := self._on_mac(source, at, caller, mac_build):
+                    return live
         return ""
+
+    def live_user(self, d: Decl, mac_build: str) -> str:
+        """`Function() (file:line)` that has a body on Mac and uses the data d there without an open `#if`, or ''."""
+        if d.kind != "data" or use_word(d) != d.name:
+            return ""
+        named = self.named(d)
+        scopes = {_scope(d), *(_scope(o) for _, o in named)}
+        for source in self.having(d.name):
+            if not self._sees(source, d, named):
+                continue
+            for at in source.uses(d):
+                caller = source.enclosing(at)
+                if caller and is_data_use(source, at, caller, d.name, _scope(d), _scope(caller), scopes, source.path == d.path) and (
+                        live := self._on_mac(source, at, caller, mac_build)):
+                    return live
+        return ""
+
+    def _on_mac(self, source: Source, at: int, caller: Decl, mac_build: str) -> str:
+        """The function around an offset, if it has a body in `mac_build` that has the line of the offset; or ''."""
+        line = source.line_of(at)
+        live = is_compiled_for(line_guards(source)[0][line], mac_build) and self.is_mac_live(source, caller, mac_build)
+        return f"{caller} ({source.path}:{line})" if live else ""
+
+    @staticmethod
+    def _sees(source: Source, d: Decl, named: list[tuple[Source, Decl]]) -> bool:
+        """Whether a file can mean the data d by its name, and not one of another file or of its own."""
+        if d.scope or source.path == d.path:
+            return True
+        others = [(s, o) for s, o in named if o is not d and not o.scope and (s is source or is_header(s.path))]
+        if any(re.search(r"\bstatic\b", o.head) for _, o in others):
+            return False
+        return is_header(d.path) or not re.search(r"\bstatic\b", d.head) and any(re.search(r"\bextern\b", o.head) for _, o in others)
 
     @staticmethod
     def _calls(source: Source, at: int, d: Decl, caller: Decl, sole: bool, scopes: set[tuple[str, ...]]) -> bool:
@@ -267,6 +299,9 @@ def _null(source: Source, line: int, win: dict[str, str], build: str, d: Decl | 
     if d and d.kind == "function" and not in_dll and (caller := corpus.live_caller(d, build)):
         yield Finding(rule, line, f"{build} null on {d}, but {caller} has a Mac address and calls it: use `inlined` or a Mac address",
                       "ban" if inline else "review")  # as R6a and R7c of `bw1_mac_usage.py`
+    elif d and not in_dll and (user := corpus.live_user(d, build)):
+        yield Finding("unjustified_null", line, f"{build} null on data {d}, but {user} has a Mac address and uses it: "
+                      f"check what {user} reads on Mac", "review")  # a constant may be folded into the code
     elif inline:
         yield Finding(rule, line, f"{build} null on {d or 'an inline declaration'}: `inlined` if anything on Mac calls it", "review")
     else:

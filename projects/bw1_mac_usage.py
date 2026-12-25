@@ -4,7 +4,8 @@ A function that something on Mac calls, but that has no address there, was `inli
 dropped by the linker and is `null`. The Windows binary knows every direct call, those of functions not decompiled yet
 included. A caller that contains the function has no such call, though, and leaves an uncalled body behind in a build
 linked without /OPT:REF: so a call there justifies `inlined`, but the lack of one is a review, never an error.
-The rules R1 to R7c are named where they are applied.
+Data that a function with a Mac address uses should have one too, unless that build folded the constant: a review.
+The rules R1 to R8 are named where they are applied.
 """
 from __future__ import annotations
 
@@ -155,11 +156,12 @@ class NullInlinedChecks:
             known = self.windows(win).by_address.get(int(waddr, 16), ()) if win.startswith("BW1W") and _ADDRESS.fullmatch(waddr) else ()
             if word == "inlined" and (d or known and not any(code for _, code in known)):
                 report("error", "data-inlined", "data can't be inlined: a Mac address, or `null`")  # R1
+            elif word == "null" and d and not self.is_not_on_mac(source, line, d, version, waddr) and (user := self.corpus.live_user(d, version)):
+                report("review", "unjustified-null", f"{user} has a Mac address and reads this data: check what {user} uses on Mac")  # R8
             return
         if d.kind != "function":
             return
-        excluded = (is_guarded_for(line_guards(source)[0][line], version) or is_windows_only_path(source.path)
-                    or is_pure_virtual_decl(d, waddr))
+        excluded = self.is_excluded(source, line, version) or is_pure_virtual_decl(d, waddr)
         inline = is_inline_decl(d, waddr) or any(
             is_inline_decl(o) for _, o in self.corpus.named(d) if o is not d and o.scope == d.scope and o.params == d.params and o.const == d.const)
         if word == "inlined":
@@ -167,10 +169,7 @@ class NullInlinedChecks:
                 report("error", "inlined-on-excluded", "that build does not compile it: `null`")  # R2
             else:
                 self.check_inlined(source, line, d, version, win, waddr, inline, edited, report)
-        elif not excluded and not (_ADDRESS.fullmatch(waddr) and int(waddr, 16) >= DLL_BASE):
-            classes = self.mac_classes(version)
-            if d.scope and classes is not None and not {base_name(d.scope[0]), ALIASES.get(base_name(d.scope[0]))} & classes:
-                return  # R5: Mac has nothing of the class
+        elif not excluded and not self.is_not_on_mac(source, line, d, version, waddr):
             self.check_null(source, line, d, version, win, waddr, inline, edited, report)
 
     def check_inlined(self, source, line, d, version, win, waddr, inline, edited, report):
@@ -211,6 +210,18 @@ class NullInlinedChecks:
                    "a function yet to be decompiled calls it")
 
     # -- what the rules ask
+
+    @staticmethod
+    def is_excluded(source, line, version):
+        """Whether an `#if` or the kind of file keeps a line out of a Mac build."""
+        return is_guarded_for(line_guards(source)[0][line], version) or is_windows_only_path(source.path)
+
+    def is_not_on_mac(self, source, line, d, version, waddr):
+        """Whether `null` is right without a look at the uses: not compiled there, of a DLL, or of a class unknown there."""
+        if self.is_excluded(source, line, version) or _ADDRESS.fullmatch(waddr) and int(waddr, 16) >= DLL_BASE:
+            return True
+        classes = self.mac_classes(version) if d.scope else None
+        return classes is not None and not {base_name(d.scope[0]), ALIASES.get(base_name(d.scope[0]))} & classes  # R5
 
     def is_finished(self, path):
         """Whether configure.py says that all of a .cpp file is decompiled."""

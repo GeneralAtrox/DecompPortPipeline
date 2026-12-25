@@ -91,7 +91,7 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks):
             return
         if word in WORDS:
             self.check_absent(source, line, d, version, word, edited)
-            if word == "null" and edited and d.kind == "function":
+            if word == "null" and edited and d.kind in ("function", "data"):
                 self.checklist.append(("null", source.path, line, what))
             return
         self.check_symbol(source.path, line, d, version, word, module, edited)

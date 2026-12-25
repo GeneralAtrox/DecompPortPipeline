@@ -364,6 +364,7 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_tree.py          # Files of a checkout on disk or at a revision, and the lines a change edits
 │   ├── bw1_comments.py          # The comments that it writes itself, by their whole form
 │   ├── bw1_mac_null.py          # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `bw1_mac_usage.py`
+│   ├── bw1_mac_data_use.py      # Whether a name in a function body is a use of a global or class `static`, for `bw1_mac_null.py`
 │   ├── bw1_mac_null_plants.py   # Planted faults and positive controls for `bw1_mac_null.py`, wired into `dp.py audit --plant`
 │   ├── bw1_relink.py            # Its five Windows builds linked again in a temp folder, against 25 SHA-1s
 │   ├── bw1_judges.py            # Ground A before the real Mode A and Mode B judges
