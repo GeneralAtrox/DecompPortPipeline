@@ -56,7 +56,7 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
 
 ---
 
-## 2. External Reference Corpus (`C:\Projects\Phangrade\External` — 78 directories)
+## 2. External Reference Corpus (`C:\Projects\Phangrade\External` — 80 directories)
 
 - **GameCube / Wii (PPC):** `ac-decomp`, `melee`, `pikmin`, `pikmin2`, `tp`, `oot-gc`, `forecast`, `dolsdk2004`, `pso-decomp` *(WIP)*
 - **N64 (MIPS):** `oot`, `mm`, `conker-decomp`, `libreultra`
@@ -69,6 +69,7 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
 - **Xbox / Embedded:** `Jet2Decomp` (Original Xbox XBE, 100%), `pw` (H8/300H Pokéwalker firmware)
 - **Windows / DOS / Linux / Mac / Mobile / WASM:**
   - `homm2-decomp` (Win32 MSVC, 100%), `Lemmings-For-Windows-95` (Win32 MSVC 2.2, 1 EXE + 7 DLLs, 100%), `scarface_decomp` (Win32 MSVC 7.1, 100%* PC `Scarface.exe` 1.00.2 — 23,809/23,819 fns)
+  - `f4_decomp` (Win64 MSVC 2012 Update 5 + 2010/2008/2005, PC `Fallout4.exe` 1.10.163 — 273,058/273,101 fns matched, per-fn `f4m_<addr>` namespaces) & `f4_decomp_exe` (full/custom EXE linker & verifier tools for `f4_decomp`)
   - `homm1-decomp` (Win32 MSVC 6.0 SP5, `HEROES.EXE` + `EDITOR.EXE`, 100%), `homm3-decomp` (Win32 MSVC 6.0 SP3, 100% byte-exact `HEROES3.EXE` + map/campaign editors, 227k LOC), `gruntz-decomp` (Win32 MSVC, 1999 Monolith WAP32, WIP: 91.64% of functions exact)
   - `no-one-lives-forever` (official Monolith v1.003 Win32 MSVC 6 source), `nolfsrc` (NOLF recreation/modern port, built with the original 2000-era compilers)
   - `HoAE_Evolution_Legacy_Engine` & `HoAE_Evolution_Engine` (GSC Game World 2006 Win32 MSVC; the second is ported from VS2003 to VS2022)
