@@ -10,16 +10,17 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
 
-from arch import ArchError, get_adapter
+from arch import ArchError
 from core.codec import SchemaError
 from core.onboard import Binary, Workspace, open_workspace, placed, write_outputs
+from core.onboard_align import align_pairs, counterparts, gather_all
 from core.onboard_priors import Priors
 from core.schema import ProvenanceRecord
 from formats.base import BinaryImage, FormatError
-from symbols.cross_build import align_builds
+from symbols.cross_build import BuildAlignment
 from symbols.cross_game import Donor, transplant
-from symbols.function_facts import ProgramFacts, function_bounds, gather
-from symbols.function_starts import find_starts, fixed_registers
+from symbols.function_facts import ProgramFacts
+from symbols.function_starts import fixed_registers
 from symbols.graph import STREAMS, SymbolGraph
 from symbols.pef_pointers import resolve_pointers
 from symbols.rtc_rtti_asserts import extract_metadata
@@ -169,40 +170,42 @@ class _Unifier:
 
     def facts(self, binary: Binary) -> ProgramFacts | None:
         """What each function refers to. Known sizes win over starts that are only guessed."""
-        if binary.key not in self._facts:
-            try:
-                self._facts[binary.key] = self._gather(binary)
-            except (FormatError, ArchError) as error:
-                self.warn(f"{binary.key}: its functions could not be read: {error}")
-                self._facts[binary.key] = None
+        self.read_facts([binary])
         return self._facts[binary.key]
 
-    def _gather(self, binary: Binary) -> ProgramFacts:
-        image, registers = self.analysis(binary)
-        sized = function_ranges(image, self.sizes.get(binary.key, {}))
-        return gather(image, sized, registers=registers)
+    def read_facts(self, binaries: Iterable[Binary]) -> None:
+        wanted = {b.key: b for b in binaries if b.key not in self._facts}
+        subjects = []
+        for key, binary in wanted.items():
+            image, registers = self.analysis(binary)
+            subjects.append((image, self.sizes.get(key, {}), registers))
+        for key, found in zip(wanted, gather_all(subjects), strict=True):
+            if isinstance(found, str):
+                self.warn(f"{key}: its functions could not be read: {found}")
+            self._facts[key] = None if isinstance(found, str) else found
 
     def cross_build(self) -> None:
         names = {b.key: self.names(b.key) for b in self.workspace.binaries}
         programs = [b for b in self.workspace.binaries if b.image is not None]
-        done = set()
+        pairs: dict[frozenset[str], tuple[Binary, Binary]] = {}
         for target in (b for b in programs if b.build.role == "target"):
+            siblings = [b for b in programs if b.build.id == target.build.id]
             others = [b for b in programs if b.build.id != target.build.id]
             for build in dict.fromkeys(b.build.id for b in others):
                 rivals = [b for b in others if b.build.id == build]
-                same = [b for b in rivals if b.spec.name == target.spec.name]
-                for other in same or rivals:
-                    pair = frozenset((target.key, other.key))
-                    if pair in done or not (names[target.key] or names[other.key]):
-                        continue
-                    done.add(pair)
-                    self._align(target, other, names)
+                for other in counterparts(target, siblings, rivals):
+                    if names[target.key] or names[other.key]:
+                        pairs.setdefault(frozenset((target.key, other.key)), (target, other))
+        self.read_facts(binary for pair in pairs.values() for binary in pair)
+        ready = [pair for pair in pairs.values() if None not in map(self.facts, pair)]
+        found = align_pairs([(self.facts(left), self.facts(right)) for left, right in ready])
+        for (left, right), alignment in zip(ready, found, strict=True):
+            self._name_matches(left, right, alignment, names)
 
-    def _align(self, left: Binary, right: Binary, names: dict[str, dict[int, str]]) -> None:
-        ours, theirs = self.facts(left), self.facts(right)
-        if ours is None or theirs is None:
-            return
-        for match in align_builds(ours, theirs).matches.values():
+    def _name_matches(
+        self, left: Binary, right: Binary, alignment: BuildAlignment, names: dict[str, dict[int, str]]
+    ) -> None:
+        for match in alignment.matches.values():
             if name := names[right.key].get(match.right):
                 self.graph.add(match.provenance(left.key, name, right.key))
             if name := names[left.key].get(match.left):
@@ -264,47 +267,6 @@ def _detail(details: dict[str, dict], va: int, symbol) -> None:
         entry = details.setdefault(address(va), {})
         for key, value in found.items():
             entry.setdefault(key, value)
-
-
-def function_ranges(image: BinaryImage, sizes: dict[int, int]) -> list[tuple[int, int]]:
-    """(address, size) of each function: those that the program's symbols or `sizes` from debug
-    information bound, and those that are only found by the look of the code."""
-    known = {s.va: s.size for s in image.symbols if s.is_function and s.section is not None}
-    known |= sizes
-    guessed = find_starts(image)
-    inside = _covered(known, guessed)
-    bounds = function_bounds(image, sorted(set(known) | guessed - inside))
-    return [(va, _unpadded(image, va, min(size, known.get(va) or size))) for va, size in bounds]
-
-
-def _unpadded(image: BinaryImage, va: int, size: int) -> int:
-    """The size without the alignment bytes behind the function.
-
-    A size from debug information leaves them out and a guessed one takes them in. Both builds
-    have to be read the same way, or equal functions get different digests.
-    """
-    if image.arch.startswith("x86"):
-        code = image.read_va(va, size)
-        if code[-1:] in (b"\xcc", b"\x90"):
-            for insn in reversed(list(get_adapter(image.arch).disasm(code))):
-                if insn.offset + insn.size != size or insn.mnemonic not in ("int3", "nop"):
-                    break
-                size = insn.offset
-    elif image.arch.startswith("ppc"):
-        code = image.read_va(va, size)
-        while size >= 4 and code[size - 4 : size] in (bytes(4), b"\x60\0\0\0"):
-            size -= 4
-    return max(size, 1)
-
-
-def _covered(known: dict[int, int], guessed: set[int]) -> set[int]:
-    """Guessed starts that lie inside a function whose size is known."""
-    inside, end = set(), 0
-    for va in sorted(set(known) | guessed):
-        if va < end and va not in known:
-            inside.add(va)
-        end = max(end, va + known.get(va, 0))
-    return inside
 
 
 def unify(workspace: Workspace, ingest_key: str) -> dict[str, Any]:

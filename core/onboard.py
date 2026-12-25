@@ -29,6 +29,7 @@ from core.onboard_units import (
     read_splits,
     splits_beside,
 )
+from core.process_share import share
 from core.schema import BinarySpec, BuildSpec, ProjectConfig, load_project
 from formats import XexUnsupportedError, load_binary, load_object
 from formats.base import BinaryImage, FormatError
@@ -41,6 +42,7 @@ INGEST_SCHEMA = "onboard-ingest/1"
 OUTPUT = Path(".work", "onboard")
 REPO = Path(__file__).resolve().parent.parent
 TOOL_FOLDERS = ("arch", "compilers", "core", "formats", "symbols")
+_LARGE_BYTES = 4 << 20  # of all binaries together, below which one process is enough
 DREAMCAST_BASE = 0x8C010000  # where the console loads 1ST_READ.BIN
 _UNPLACEABLE = ("va is an offset", "no section headers")
 
@@ -247,8 +249,10 @@ def _units(
 
 
 def _ingest_binary(
-    workspace: Workspace, binary: Binary, registry: CompilerRegistry, warnings: list[str]
-) -> dict[str, Any]:
+    workspace: Workspace, binary: Binary, registry: CompilerRegistry
+) -> tuple[dict[str, Any], list[str]]:
+    """The binary's part of ingest.json, and what is to be warned of."""
+    warnings: list[str] = []
     image, unit = binary.parsed
     units = {}
     if unit is not None:
@@ -273,7 +277,7 @@ def _ingest_binary(
         "fingerprint": found.to_json(),
         "declared": _declared(binary.build, registry),
         "units": units,
-    }
+    }, warnings
 
 
 def _gaps(binaries: list[dict]) -> list[dict[str, str]]:
@@ -319,8 +323,13 @@ def ingest(workspace: Workspace) -> tuple[dict[str, Any], bool]:
         known = None  # damaged, so made again
     if isinstance(known, dict) and known.get("key") == key:
         return known, True
-    warnings: list[str] = []
-    binaries = [_ingest_binary(workspace, b, registry, warnings) for b in workspace.binaries]
+    # Another process gets one file, and not what was parsed of it here.
+    bare = dataclasses.replace(workspace, binaries=[])
+    rows = [(bare, dataclasses.replace(b), registry) for b in workspace.binaries]
+    is_long = sum(len(b.data) for b in workspace.binaries) >= _LARGE_BYTES
+    found = list(share(_ingest_binary, rows, is_long=is_long))
+    binaries = [content for content, _ in found]
+    warnings = [warning for _, several in found for warning in several]
     content = {
         "schema": INGEST_SCHEMA,
         "key": key,

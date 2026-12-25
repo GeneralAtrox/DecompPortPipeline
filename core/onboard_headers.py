@@ -41,7 +41,7 @@ HEADERS_SCHEMA = "onboard-headers/1"
 FIRST_WAVE = "wave-001"
 PCH_TIMEOUT_S = 180.0
 _WAVE = re.compile(r"wave-\d+")
-_SYSTEM_HEADERS = ("stdio.h", "stddef.h", "windows.h", "cstdio")  # where one of these lies
+_SYSTEM_HEADERS = ("stdio.h", "stddef.h", "windows.h", "cstdio", "ddraw.h")  # where one of these lies
 
 
 def header_roots(workspace: Workspace) -> list[Path]:
@@ -94,6 +94,24 @@ def _is_system(root: Path, roots: list[Path]) -> bool:
     return root not in roots and any((root / name).is_file() for name in _SYSTEM_HEADERS)
 
 
+def pch_header(workspace: Workspace, build: BuildSpec, roots: list[Path]) -> Path:
+    """The file of the build's PCH header. The workspace may lie apart from the sources, so a path
+    that leads nowhere from there is looked for below `roots`, where it is the end of one file's."""
+    text = build.pch.header
+    given = assert_clean_room_path(workspace.root / text)
+    if given.is_file():
+        return given
+    parts = tuple(part.casefold() for part in Path(text).parts)
+    found = [
+        path for root in roots for path in frozen_files(root)
+        if tuple(part.casefold() for part in path.parts[-len(parts) :]) == parts
+    ]  # fmt: skip
+    require(bool(found), f"{build.id}: no pch header {text} in the workspace or header_roots")
+    listed = ", ".join(map(str, found[:4]))
+    require(len(found) == 1, f"{build.id}: the pch header {text} may be any of {listed}")
+    return found[0]
+
+
 def compile_flags(workspace: Workspace, build: BuildSpec, roots: list[Path]) -> tuple[str, ...]:
     """The build's flags as a compile that reads its PCH, with every include folder absolute, so
     that a snapshot can redirect it. A folder that is not there is left out."""
@@ -103,7 +121,7 @@ def compile_flags(workspace: Workspace, build: BuildSpec, roots: list[Path]) -> 
         return str(path) if path.is_dir() else None
 
     flags = list(change_folders(build.base_cflags, full))
-    header = assert_clean_room_path(workspace.root / build.pch.header)
+    header = pch_header(workspace, build, roots)
     for folder in dict.fromkeys((header.parent, *roots)):
         if str(folder) not in flags:
             flags += ["/I", str(folder)]

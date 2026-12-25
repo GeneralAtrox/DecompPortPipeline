@@ -339,11 +339,12 @@ def _refuse_opened(folder: Path, copies: Sequence[Path], job: Job, source: bytes
         return str(error)
 
 
-def frozen(folder: Path, snapshot: Snapshot, job: Job) -> Job:
-    """The job with the snapshot's PCH and headers in the place of the project's."""
+def frozen(folder: Path, snapshot: Snapshot, job: Job, build: str | None = None) -> Job:
+    """The job with the snapshot's PCH and headers in the place of the project's. `build` is whose PCH
+    it takes, if the job itself is named after one of several programs of that build."""
     if any(flag.startswith(("/Yc", "/YX")) for flag in job.flags):
         raise SnapshotError(f"the flags of {job.build_id} would write a PCH")
-    entry = snapshot.entry(job.build_id, job.toolchain.stamp)
+    entry = snapshot.entry(build or job.build_id, job.toolchain.stamp)
     job = redirect(job, snapshot.places(folder))
     flags = tuple(f"/Fp{folder / entry.pch.path}" if f.startswith("/Fp") else f for f in job.flags)
     companions = {Path(file.path).name.lower(): folder / file.path for file in entry.companions}

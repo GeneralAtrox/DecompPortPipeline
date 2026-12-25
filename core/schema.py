@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -88,6 +89,17 @@ class BuildSpec(Record):
             require(bool(_IDENTIFIER.fullmatch(value)), f"build {self.id}: bad {name} {value!r}")
 
 
+def matching_prefix(prefixes: Iterable[str], *names: str) -> str | None:
+    """The one of `prefixes` that one of `names`, a unit's or its library's, begins with. Neither
+    case nor the kind of slash counts, and `zlib` itself is in `zlib/`."""
+    texts = [name.replace("\\", "/").casefold() for name in names]
+    for prefix in prefixes:
+        start = prefix.replace("\\", "/").casefold()
+        if any(text.startswith(start) or f"{text}/" == start for text in texts):
+            return prefix
+    return None
+
+
 @dataclass(frozen=True)
 class ProjectConfig(Record):
     schema: str
@@ -99,6 +111,7 @@ class ProjectConfig(Record):
     sdk_libraries: tuple[str, ...] = ()
     symbol_priors: tuple[str, ...] = ()
     header_roots: tuple[str, ...] = ()  # folders of the project's own headers, frozen each wave
+    ignored_unit_prefixes: tuple[str, ...] = ()  # units of libraries that nobody has to match
 
     def __post_init__(self) -> None:
         require(self.schema == PROJECT_SCHEMA, f"schema must be {PROJECT_SCHEMA!r}")
@@ -110,6 +123,11 @@ class ProjectConfig(Record):
             roles.get(self.primary_build) == "target",
             f"primary_build {self.primary_build!r} must name a build with role 'target'",
         )
+        for prefix in self.ignored_unit_prefixes:  # an empty one would ignore every unit
+            require(bool(prefix.strip(" ./\\")), f"ignored_unit_prefixes: bad prefix {prefix!r}")
+
+    def ignored_prefix(self, unit: str) -> str | None:
+        return matching_prefix(self.ignored_unit_prefixes, unit)
 
     def local_inputs(self) -> list[str]:
         """Every local file or folder the project names, including paths inside compiler flags."""

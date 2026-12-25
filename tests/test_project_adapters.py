@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from core.schema import ProjectConfig
 from modes.mode_a_lint import lint_source
 from modes.mode_a_linked import judge_mode_a
 from projects.base import ADAPTERS, MODE_B, AdapterError, LinkGateResult, ProjectAdapter, get_adapter
@@ -56,13 +57,42 @@ def test_bw1_adapter():
     caps = adapter.preflight_mode_caps(BW1_ROOT)
     assert set(caps) <= {LHDLL, LHVERSION}
     assert all(mode == MODE_B and reason for mode, reason in caps.values())
+    every = {unit.name: unit for unit in adapter.list_units(BW1_ROOT, include_third_party=True)}
     units = {unit.name: unit for unit in adapter.list_units(BW1_ROOT)}
-    assert len(units) > 700 and all(units[name].mode_cap == MODE_B for name in caps)
-    assert {unit.source for unit in units.values()} <= adapter.authorized_files(BW1_ROOT)
+    assert len(every) > 700 and all(every[name].mode_cap == MODE_B for name in caps)
+    assert len(units) > 650 and units.items() <= every.items()
+    ignored = {name: every[name] for name in every.keys() - units.keys()}
+    assert not [name for name in ignored if name.startswith("Black/")]
+    assert {unit.module for name, unit in ignored.items() if name.startswith("Lionhead/")} == {
+        "LHJpeg", "slim",
+    }  # fmt: skip
+    libraries = {"zlib", "gamespy", "jpeg", "lhjpeg", "slim", "mpg123", "p5", "ifc22", "amaths"}
+    for unit in units.values():
+        assert not libraries & {unit.module.casefold(), *unit.name.casefold().split("/")}, unit.name
+    assert {"GameSpy", "zlib", "jpeg"} <= {name.split("/")[0] for name in ignored}
+    assert {unit.source for unit in every.values()} <= adapter.authorized_files(BW1_ROOT)
     standing = adapter.run_link_gate(BW1_ROOT, relink=None)
     assert not standing.relinked and standing.failed == (), "it only hashes what stands"
     with pytest.raises(ValueError, match="would write"):
         run_tool(BW1_ROOT, "review-lint.py", ["--fix"])
+
+
+def test_bw1_builds_have_the_flags_of_the_game():
+    needs(BW1_ROOT)
+    config = get_adapter("bw1_adapter").discover_project(BW1_ROOT)
+    assert ProjectConfig.from_json(config.to_json()) == config
+    assert config.ignored_prefix("GameSpy") == "GameSpy/" and not config.ignored_prefix("FootBall")
+    for build in config.builds:
+        if build.role != "target":
+            assert build.pch is None
+            continue
+        flags = build.base_cflags
+        folders = [flags[i + 1] for i, flag in enumerate(flags) if flag == "/I"]
+        assert folders and all(Path(folder).is_absolute() for folder in folders)
+        assert {str(BW1_ROOT / "src"), str(BW1_ROOT / "orig/directx7.0/include")} <= set(folders)
+        assert Path(build.pch.header) == BW1_ROOT / "src" / "Black" / "BlackPCH.h"
+        assert {"/D_GOLD", "/D_GOLD_", "/G6"} <= set(flags)
+        assert ("/Gy" in flags) == (build.id == "BW1W100")
 
 
 def test_bw1_gate_links_all_five_builds():

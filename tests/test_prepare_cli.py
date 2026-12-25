@@ -12,10 +12,11 @@ import pytest
 
 from compilers.registry import CompilerRegistry
 from core.cleanroom import MARKER
+from core.codec import SchemaError
 from core.header_mock import run_mock
 from core.header_snapshot import load_snapshot, snapshot_root, verify_snapshot_intact
 from core.onboard import ingest, open_workspace
-from core.onboard_headers import freeze_headers
+from core.onboard_headers import compile_flags, freeze_headers, header_roots, pch_header
 from matching.dossier import MAX_DOSSIER_BYTES
 from tests.test_symbol_gates_plants import REFERENCE, TARGET, program, symbols_txt
 
@@ -128,6 +129,66 @@ def test_headers_stage_freezes_a_pch(work):
     flags = load_snapshot(folder).pch[0].cflags
     assert "/YuPch.h" in flags and str(loaded.root / "include") in flags
     assert freeze_headers(loaded, key, registry=registry, runner=run_mock) == (content, True)
+
+
+@pytest.mark.parametrize("header, is_found", [
+    ("Pch.h", True), ("INCLUDE/pch.h", True), ("other/Pch.h", True), ("Missing.h", False),
+])  # fmt: skip
+def test_pch_header_is_found_below_the_header_roots(work, header, is_found):
+    """The workspace may lie apart from the sources, whose folders `project.json` then names."""
+    home = workspace(work).parent
+    apart, content = work / "apart", json.loads((home / "project.json").read_bytes())
+    apart.mkdir()
+    (home / "other").mkdir()
+    (home / "other" / "Pch.h").write_text(HEADER, encoding="utf-8")
+    roots = [home / "include"] + ([home / "other"] if header.startswith("other") else [])
+    content["header_roots"] = list(map(str, roots))
+    content["builds"][0]["pch"]["header"] = header
+    for build in content["builds"]:
+        build["binaries"][0]["path"] = str(home / build["binaries"][0]["path"])
+        build["symbols_hint"] = str(home / build["symbols_hint"])
+    (apart / "project.json").write_text(json.dumps(content), encoding="utf-8")
+    loaded = open_workspace(apart / "project.json")
+    build = loaded.project.builds[0]
+    if not is_found:
+        with pytest.raises(SchemaError, match="V1: no pch header Missing.h"):
+            compile_flags(loaded, build, header_roots(loaded))
+        return
+    found = pch_header(loaded, build, header_roots(loaded))
+    assert found == home / ("other" if header.startswith("other") else "include") / "Pch.h"
+    flags = compile_flags(loaded, build, header_roots(loaded))
+    assert str(found.parent) in flags and str(apart) not in flags
+
+
+@plant
+def test_plant_pch_header_that_may_be_two_files(work):
+    project = workspace(work, header_roots=["include"])
+    (project.parent / "include" / "more").mkdir()
+    (project.parent / "include" / "more" / "Pch.h").write_text(HEADER, encoding="utf-8")
+    content = json.loads(project.read_bytes())
+    content["builds"][0]["pch"]["header"] = "Pch.h"
+    project.write_text(json.dumps(content), encoding="utf-8")
+    loaded = open_workspace(project)
+    with pytest.raises(SchemaError, match="may be any of"):
+        compile_flags(loaded, loaded.project.builds[0], header_roots(loaded))
+
+
+@quiet_host
+def test_prepare_leaves_third_party_units_out(work):
+    project = workspace(work, ignored_unit_prefixes=["villager"])
+    args = ("--project", str(project), "--no-ghidra")
+    summary = done(run("prepare", *args, "--json"))
+    count = sum("@Villager@@" in name for name in NAMES.values())
+    assert summary["ignored_third_party"] == count == 3
+    assert summary["functions"] == len(NAMES) + len(FROM_STRINGS) - count
+    rows = json.loads((project.parent / ".work/prepare/index.json").read_bytes())["functions"]
+    assert not [row["name"] for row in rows if row["name"].endswith("@Villager@@QAEXXZ")]
+    shown = run("prepare", *args)
+    assert "ignored_third_party: 3 functions" in shown.stdout, shown.stdout + shown.stderr
+    for unit in ("Villager", "VILLAGER"):
+        refused = run("prepare", *args, "--unit", unit)
+        assert refused.returncode == 2 and refused.stdout == ""
+        assert "is third-party: ignored_unit_prefixes has 'villager'" in refused.stderr
 
 
 @quiet_host

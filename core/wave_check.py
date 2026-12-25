@@ -10,7 +10,7 @@ import dataclasses
 import hashlib
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -31,6 +31,7 @@ from core.unit_lines import aligned_to_compile
 from core.worker_expansion import expansion_refusal, left_out_before
 from core.worker_policy import STRICT, SourcePolicy, policy_refusal
 from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_object
+from formats.base import SymbolDef
 from matching.alignment import fit_hunks, head_and_tail
 from matching.doctor_evidence import Evidence
 from matching.fast_verify import VerifyReport, verify_object_against_target
@@ -51,6 +52,7 @@ _DETAIL_BYTES = 5600  # of all builds together, so that a worker's 6,000 charact
 _LEAST_BYTES = 1000  # for one build, however many differ
 _LINE = 300
 _BASELINES = 8  # objects of one unit from before, each with other line numbers
+_FORCED = re.compile(r"[-/]FI|-(?:include|prefix)(?![\w-])")  # a header that every source gets
 _LINKED = re.compile(r"(?<=0x)[0-9a-f]{5,}|(?<=_)[0-9a-f]{8,16}(?![0-9a-z])", re.IGNORECASE)
 _MEMORY = re.compile(r"(?<=\[0x)[0-9a-f]{5,}|(?<=call 0x)[0-9a-f]+", re.IGNORECASE)
 
@@ -124,6 +126,22 @@ class Build:
                 self._before.clear()
             unit = self._before[text] = load_object(path, self.job.build_id)
         return unit
+
+    def extra(
+        self, unit: ObjectUnit, before: ObjectUnit | None,
+        left_out: Callable[[SymbolDef], bool] | None, temp_root: str,
+    ) -> str | None:  # fmt: skip
+        """What the object `unit` defines besides the function, or None. A header that the flags
+        force on every source may hold such: MSVC 6 starts up the `ctype<>::id` of its library in
+        each file that has <locale>. What an empty source also gives is not the source's own."""
+        extra = extra_definition(unit, self.symbol, before, left_out)
+        if extra is None or before or not any(map(_FORCED.match, self.job.flags)):
+            return extra
+        if (alone := self._before.get(b"")) is None:
+            with short_temp_dir(f"headers {self.job.build_id} {self.symbol}", temp_root) as folder:
+                alone = load_object(run_compiler(self.job, b"", folder), self.job.build_id)
+            self._before[b""] = alone
+        return extra_definition(unit, self.symbol, alone)
 
     def goal(self) -> MatchGoal:
         return MatchGoal(self.program.target(), self.symbol, va=self.va, size=self.size)
@@ -220,7 +238,7 @@ def _one(
             left_out = before and left_out_before(
                 build.job, build.baseline, source, folder, build.headers
             )
-            if extra := extra_definition(unit, build.symbol, before, left_out):
+            if extra := build.extra(unit, before, left_out, temp_root):
                 raise CompileError(f"the source also defines {extra}")
             if report.verified:
                 if hidden := expansion_refusal(

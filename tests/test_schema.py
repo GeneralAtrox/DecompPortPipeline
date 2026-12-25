@@ -119,3 +119,25 @@ def test_byte_order_mark_is_accepted(work):
     path.write_bytes(b"\xef\xbb\xbf" + (REPO / "config.json").read_bytes())
     assert load_config(path) == CONFIG
     assert PipelineConfig.from_json(read_json(path)) == CONFIG
+
+
+def test_units_of_ignored_prefixes():
+    plain = ProjectConfig.from_json(project_json("libs"))
+    assert plain.ignored_unit_prefixes == () and plain.ignored_prefix("zlib/inflate.c") is None
+    config = ProjectConfig.from_json(
+        {**project_json("libs"), "ignored_unit_prefixes": ["zlib/", "d3d", "LHAudio/zlib/"]}
+    )
+    for unit, prefix in {
+        "zlib/inflate.c": "zlib/", "ZLIB\\inflate.c": "zlib/", "zlib": "zlib/", "D3DX.lib": "d3d",
+        "lhaudio\\zlib/adler32.c": "LHAudio/zlib/",
+    }.items():  # fmt: skip
+        assert config.ignored_prefix(unit) == prefix, unit
+    for unit in ("Black/zlib/inflate.c", "zlibrary/a.c", "Black/d3d.cpp", ""):
+        assert config.ignored_prefix(unit) is None, unit
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("prefix", ["", " ", "/", "./"])
+def test_plant_prefix_that_would_ignore_everything_is_rejected(prefix):
+    with pytest.raises(SchemaError, match="ignored_unit_prefixes"):
+        ProjectConfig.from_json({**project_json("libs"), "ignored_unit_prefixes": [prefix]})
