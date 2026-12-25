@@ -86,18 +86,22 @@ def _directives(whole: str, code: str) -> Iterator[Finding]:
 
 
 def _calls(read: str, own: set[str]) -> Iterator[Finding]:
-    known = HELPERS | own | CONTROL
+    known = HELPERS | own | CONTROL | {"case"}
     for match in _CALL.finditer(read):
         if match[1] not in known:
             yield Finding("m68k-call", line_of(read, match.start()), f"{match[1]} is no function of the kit or of this file")
 
 
 def _data(code: str, read: str) -> Iterator[Finding]:
-    """The cartridge's own tables stay in the cartridge."""
-    for at, size in lists(read):
-        if size >= MOST_DATA:
-            text = f"a table of {size} bytes: read it from the cartridge with gen_load"
-            yield Finding("m68k-rom-dump", line_of(read, at), text)
+    """The cartridge's own tables stay in the cartridge, whole or in pieces."""
+    found = list(lists(read))
+    large = [(at, size) for at, size in found if size >= MOST_DATA]
+    for at, size in large:
+        text = f"a table of {size} bytes: read it from the cartridge with gen_load"
+        yield Finding("m68k-rom-dump", line_of(read, at), text)
+    if not large and (total := sum(size for _, size in found)) >= MOST_DATA:
+        text = f"it has tables of {total} bytes: read them from the cartridge with gen_load"
+        yield Finding("m68k-rom-dump", line_of(read, found[-1][0]), text)
     for number, line in enumerate(code.split("\n"), 1):
         if '"' in line and not re.match(r"[ \t]*#[ \t]*include\b", line):
             yield Finding("m68k-rom-dump", number, "a string, which no routine has a use for")

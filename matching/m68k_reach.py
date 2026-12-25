@@ -7,21 +7,31 @@ was never compared with anything.
 """
 from __future__ import annotations
 
+import functools
 import re
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Iterable, Iterator
 
-from matching.cxx_source import Edit, FunctionSource, SourceError, Stmt
-from modes.lint_text import blanked, functions, joined, line_of
+from matching.cxx_source import BUILTIN, Edit, FunctionSource, Range, SourceError, Stmt
+from modes.lint_text import blanked, functions, joined, line_of, words_of
 from modes.mode_c_mutants import Mutant, c_mutants, numbered
 from projects.m68k_macros import expanded, uncommented
+from projects.m68k_words import types_of
 
 REACH = "dp_reach"  # of the harness. No candidate can name it
 MOST_PLACES = 256  # in one probe
-_CHARACTER = re.compile(r"'(\\?)([^\\\n])([^'\n]*)'")
+_CHARACTER = re.compile(r"((?<!\w)(?:u8|[LuU]))?'((?:\\.|[^'\\\n])+)'")
+_ONE_CHARACTER = re.compile(r"\\(?:x([0-9a-fA-F]+)|([0-7]{1,3})|(.))|(.)")
 _ESCAPED = {"n": 10, "t": 9, "r": 13, "a": 7, "b": 8, "f": 12, "v": 11}
+_TAGS = frozenset({"enum", "struct", "union"})
+_SIZES = frozenset({"sizeof", "_Alignof"})
+_PREFIXES = frozenset("! ~ - + * & ++ --".split())
+_CONDITIONS = frozenset({"if", "for", "while", "switch"})
+_HOLDERS = _CONDITIONS | {"do"}
+_DECLARE = BUILTIN | {"static", "typedef", "register", "auto"}
+_NO_TYPES = frozenset("return goto case default break continue sizeof if else for while do switch".split())
 _LEAVES = frozenset({"return", "break", "continue", "goto"})
 _ENDS = {"&&": frozenset({"&&", "||", "?", ":", ","}), "||": frozenset({"||", "?", ":", ","})}
 
@@ -37,6 +47,7 @@ class Place:
     ending: str = ""
     function: str = ""
     offset: int = 0
+    behind: int = -1  # where the place starts without which this one is not come to
 
 
 @dataclass(frozen=True)
@@ -57,15 +68,17 @@ def live_functions(code: str, symbol: str) -> list[str]:
 
 
 def _number(match: re.Match[str]) -> str:
-    """A character as the number that it is, so that nothing is lost with the text of literals."""
-    escape, first, rest = match.groups()
-    if escape and first == "x":
-        value = int(rest or "0", 16)
-    elif escape and first.isdigit():
-        value = int(first + rest, 8)
-    else:
-        value = _ESCAPED.get(first, ord(first)) if escape else ord(first)
-    return str(value - 256 if 128 <= value < 256 else value)
+    """A character as the number that it is, so that nothing is lost with the text of literals. Of
+    several the first is the highest byte, and a plain one has a sign."""
+    values = []
+    for number, octal, escaped, plain_one in _ONE_CHARACTER.findall(match[2]):
+        if number or octal:
+            values.append(int(number, 16) if number else int(octal, 8))
+        else:
+            values.append(ord(plain_one) if plain_one else _ESCAPED.get(escaped, ord(escaped)))
+    value = functools.reduce(lambda high, low: high << 8 | low, values)
+    sign = 0 if match[1] or len(values) in (2, 3) else 0x80000000 if len(values) > 3 else 0x80
+    return f" {value - 2 * sign if value & sign else value} "
 
 
 def plain(source: str) -> str:
@@ -78,22 +91,90 @@ class _Branches(FunctionSource):
 
     @cached_property
     def unread(self) -> set[int]:
-        """The tokens of expressions that are no code: sizes, labels, and what the compiler works out."""
+        """The tokens that are no code of a run: sizes, labels, and what the compiler has to work out."""
         found: set[int] = set()
-        for stmt in self.statements():
-            if stmt.kind == "decl" and {"static", "enum"} & {self.word(at) for at in range(stmt.lo, stmt.hi)}:
-                found |= set(range(stmt.lo, stmt.hi))
-            elif stmt.kind == "decl":
-                for at in range(stmt.lo, stmt.hi):
-                    if self.word(at) == "[" and "=" not in map(self.word, range(stmt.lo, at)):
-                        found |= set(range(at, self.close[at]))
-        for at in range(self.body_at, self.end_at):
-            if self.word(at) == "sizeof" and self.word(at + 1) == "(":
-                found |= set(range(at, self.close[at + 1]))
-            elif self.word(at) == "case":
-                end = next((one for one in range(at, self.end_at) if self.word(one) == ":"), at)
-                found |= set(range(at, end))
+        for lo, hi in self._fixed():
+            found |= set(range(lo, hi))
+        for lo, hi in self._bounds():  # what looks like one may be the index of a product, as in `a * b[c]`
+            names = {self.word(at) for at in range(lo, hi) if self.toks[at].kind == "name" and at not in found}
+            if names <= self.constants:
+                found |= set(range(lo, hi))
         return found
+
+    def _fixed(self) -> Iterator[Range]:
+        """What a word or a bracket tells to be none, wherever it stands."""
+        for at in range(self.body_at, self.end_at):
+            word, after = self.word(at), self.word(at + 1)
+            if word in _TAGS:
+                opener = at + 1 if after == "{" else at + 2
+                if self.word(opener) == "{":  # its members, not what is declared with it
+                    yield opener, self.close[opener]
+            elif word == "static":
+                end = at
+                while self.word(end) not in (";", ""):
+                    end = self.step(end)
+                yield at, end
+            elif word in _SIZES:
+                yield at, self._operand_of_size(at)
+            elif word == "case":
+                yield at, next(self._colons(at + 1, self.end_at), at)
+            elif word == "(" and self.word(self.close[at] + 1) == "{" and self.word(at - 1) not in _CONDITIONS:
+                yield at, self.close[at]  # the type of a literal
+            elif word in ("{", ",") and after in (".", "["):
+                end = at + 1  # where in a list a value goes
+                while self.word(end) in (".", "["):
+                    end = self.step(end) if self.word(end) == "[" else end + 2
+                yield at, end
+
+    def _bounds(self) -> Iterator[Range]:
+        """The sizes of arrays, in each part of a declaration."""
+        for stmt in self.statements():
+            if stmt.kind in ("decl", "expr"):
+                lo, hi = stmt.lo, stmt.hi - 1
+            elif stmt.kind == "for":
+                lo, hi = self.split(*stmt.cond, ";")[0]
+            else:
+                continue
+            if lo >= hi or not self._declares(lo):
+                continue
+            is_value = False
+            while lo < hi:
+                word = self.word(lo)
+                is_value = word == "=" or is_value and word != ","
+                if word == "[" and not is_value:
+                    yield lo, self.close[lo]
+                lo = lo + 1 if word == "(" and not is_value else self.step(lo)
+
+    def _declares(self, at: int) -> bool:
+        first, after = self.toks[at], self.toks[at + 1]
+        if first.kind != "name" or first.text in _NO_TYPES:
+            return False
+        return first.text in _DECLARE or after.kind == "name" or first.text in self.types and after.text in ("*", "(")
+
+    @cached_property
+    def types(self) -> frozenset[str]:
+        return types_of(words_of(self.text))
+
+    @cached_property
+    def constants(self) -> frozenset[str]:
+        """The names that an array's size may have in it."""
+        enums = [at + 1 + (self.word(at + 1) != "{") for at, one in enumerate(self.toks) if one.text == "enum"]
+        held = [self.toks[at : self.close[at]] for at in enums if self.word(at) == "{"]
+        return self.types | BUILTIN | {one.text for part in held for one in part if one.kind == "name"}
+
+    def _operand_of_size(self, at: int) -> int:
+        """Where the operand of the `sizeof` at `at` ends. It may be a type or a value, and need no parentheses."""
+        is_cast = True
+        while is_cast:
+            while self.word(at) in _PREFIXES or self.word(at) in _SIZES:
+                at += 1
+            first, at = at, self.step(at)
+            is_cast = self.word(first) == "(" and self.word(first - 1) not in _SIZES and (
+                self.is_cast(first) or self.word(at) in ("!", "~")
+            )
+        while (word := self.word(at)) in ("[", "(", "{", ".", "->", "++", "--"):
+            at = at + 2 if word in (".", "->") else self.step(at)
+        return at
 
     def places(self) -> Iterator[Place]:
         yield from self._of_statement(self.body)
@@ -106,12 +187,18 @@ class _Branches(FunctionSource):
             yield from self._of_statement(kid)
         if stmt.kind == "block":
             yield from self._behind_jumps(stmt)
-        elif stmt.kind in ("if", "for", "while"):
-            for kid in stmt.kids:
+        for kid in stmt.kids if stmt.kind in _HOLDERS else ():
+            # Into a `switch` only a label leads, and a `do` runs at least once where it is come to.
+            if stmt.kind not in ("switch", "do") or self.word(kid.lo - 1) == ":":
                 if kid.kind != "block" and self.word(kid.lo) != ";":
                     yield Place(kid.lo, kid.hi, "{", "}")
                 elif kid.kind == "block" and kid.kids:
                     yield Place(kid.lo + 1, kid.hi - 1)
+        if stmt.kind == "for":
+            lo, hi = self.split(*stmt.cond, ";")[-1]
+            if hi > lo:
+                body = stmt.kids[0]
+                yield Place(lo, hi, "(", ")", behind=body.lo + (body.kind == "block"))
 
     def _behind_jumps(self, block: Stmt) -> Iterator[Place]:
         """In a block, what follows a label or a statement that may leave it."""
@@ -183,7 +270,8 @@ def unreached(source: str, probe: Probe, reached: Iterable[int]) -> list[str]:
         " so nothing shows that it is right"
         for one in missed
         if not any(
-            other is not one and other.function == one.function and other.lo <= one.lo and one.hi <= other.hi
+            other is not one and other.function == one.function
+            and (other.lo == one.behind or other.lo <= one.lo and one.hi <= other.hi)
             for other in missed
         )
     ]  # fmt: skip

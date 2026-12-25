@@ -320,10 +320,10 @@ D:\DecompilePipeline\
 │   ├── m68k_reach.py            # Probes: which branches of a candidate no vector comes to; mutants of the routine and its helpers
 │   ├── m68k_harness.py          # One compiler, one linker and one program for a candidate and its mutants, and all vectors run in it
 │   ├── m68k_verify.py           # `verify_m68k_routine`: lint, spec, and Mode C for every entry of a routine
-│   ├── m68k_plants.py           # 23 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
+│   ├── m68k_plants.py           # 26 fault classes that `dp.py m68k-verify --plant` must refuse, for the reason given
 │   ├── m68k_plant_controls.py   # The four routines that it must accept: machine code, spec and C
 │   ├── m68k_plant_escapes.py    # Four of the fault classes: C that hides from the lint what it does, and longs across a boundary
-│   ├── m68k_plant_gate.py       # Five more, each with right C that is close to it and must be accepted
+│   ├── m68k_plant_gate.py       # Eight more, each with right C that is close to it and must be accepted
 │   ├── m68k_plant_code.py       # Small routines for the other faults, and how a cartridge is made of them
 │   ├── sh_plants.py             # 48 faults that `dp.py sh2-verify --plant` must refuse, and the 21 files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data

@@ -5,7 +5,8 @@ the last one of the devices, and whose second word is the first one of work RAM.
 """
 from __future__ import annotations
 
-from matching.m68k_plant_code import CAMERA, Routine, Variant
+from matching.m68k_plant_code import CAMERA, SET_WORD, Routine, Variant
+from matching.m68k_plant_controls import VBLANK
 
 _INCLUDE, _STORE = '#include "gen_native.h"\n', "    gen_store(0xFFFFEE90u, 2, sum);\n"
 _MAIN, _LOAD = "void CameraSum(void)\n", "gen_load(0xFFFFEE82u, 2)"
@@ -37,6 +38,26 @@ CROSS_WRITE = Routine(
     {name: value for name, value in _CROSS.items() if name != "ram_inputs"} | {"live_in_regs": [{"reg": "d0"}]},
     _INCLUDE + "\nvoid CrossWrite(void)\n{\n    gen_device_wr(0xDFFFFEu, 4, m68k.d[0]);\n}\n",
 )
+_ROW = bytes((37 * number + 11) & 0xFF for number in range(128))
+_LONGS = ", ".join(f"{int.from_bytes(_ROW[at : at + 8], 'little'):#x}u" for at in range(0, 128, 8))
+_LOOKED_UP = "gen_load(0x40Au + place, 1)"
+ROM_LOOKUP = Routine(
+    "RomLookup",
+    """
+    0240 007F | andi.w #$7f, d0
+    103B 0004 | move.b $40a(pc, d0.w), d0
+    4E75      | rts
+    """,
+    {"live_in_regs": [{"reg": "d0", "bits": 16, "values": [*range(0, 128, 8), 1, 7, 0x7F, 0x93]}], "live_out_ccr_mask": 0, "cycles_fixed": 38},
+    SET_WORD + f"""
+void RomLookup(void)
+{{
+    u32 place = m68k.d[0] & 0x7Fu;
+    set_word(&m68k.d[0], {_LOOKED_UP});
+}}
+""",
+    ((0x40A, _ROW),),
+)
 _READ, _WRITE = "gen_device_rd(0xDFFFFEu, 4)", "gen_device_wr(0xDFFFFEu, 4, m68k.d[0]);"
 
 
@@ -59,6 +80,9 @@ def _helper(name: str, line: str, wanted: str = _UNTAKEN + "add_more", top: str 
 
 
 _DEAD = "gen_device_wr(0xC00000u, 2, 0u);"
+_NEVER, _PUT = "m68k.pc == 0xDEADu", "gen_store(one, one, one)"
+_CALL = "    gen_call(0x1340u);\n"
+_SEVEN = "{1u, 2u, 3u, 4u, 5u, 6u, 7u}"
 
 GATE_FAULTS: dict[str, tuple[Variant, ...]] = {
     "G19_directive_behind_a_comment": tuple(
@@ -114,12 +138,50 @@ GATE_FAULTS: dict[str, tuple[Variant, ...]] = {
         _camera("a list that is mostly left out", r"it has tables of 2048 bytes",
                 load="gen_load(0xFFFFEE82u, 2) + rom_dump.data[sum & 511u]",
                 top="static const struct { u32 data[512]; } rom_dump = {{ 0u }};\n"),
-        _camera("many small tables", r"it has tables of 48 bytes",
-                load="gen_load(0xFFFFEE82u, 2) + one[sum & 7u] + two[sum & 7u] + six[sum & 7u]",
-                top="".join(f"static const u16 {name}[8] = {{0, 0, 0, 0, 0, 0, 0, 1}};\n" for name in ("one", "two", "six"))),
+        *(_camera(name, r"it has tables of 48 bytes", compiled_only=name.startswith("compiled"),
+                  load="gen_load(0xFFFFEE82u, 2) + one[sum & 7u] + two[sum & 7u] + six[sum & 7u]",
+                  top="".join(f"static const u16 {each}[8] = {{0, 0, 0, 0, 0, 0, 0, 1}};\n" for each in ("one", "two", "six")))
+          for name in ("many small tables", "compiled: the same tables")),
         _camera("a type of its own", _TABLE, "{ Row held = {{" + "1u, " * 8 + "}}; sum += held.data[sum & 7u]; }",
                 "typedef struct { u32 data[8]; } Row;\n"),
         _camera("a list without a name", _TABLE, "sum += ((const u32[]){" + "1u, " * 8 + "})[sum & 7u];"),
+    ),
+    "G24_branch_behind_a_label_or_in_a_header": (
+        Variant("a case without braces in the interrupt", VBLANK,
+                ((_CALL, "    switch (m68k.pc) case 0xDEADu: gen_device_wr(0xC00000u, 2, 0xBEEFu);\n" + _CALL),),
+                _UNTAKEN + "VBlankHandler"),
+        _helper("the last part of a loop's header", "for (; one ^ one; gen_store(one, one, one)) ;"),
+        _helper("the same with braces", f"for (; {_NEVER}; {_PUT}) {{}}"),
+        _helper("a case without braces", f"switch (m68k.pc) case 0xDEADu: {_PUT};"),
+        _helper("a case with braces of its own", f"switch (m68k.pc) case 0xDEADu: {{ {_PUT}; }}"),
+        _helper("two cases for one statement", f"switch (m68k.pc) case 0xDEADu: case 0xBEEFu: {_PUT};"),
+        _helper("a case in a loop", f"switch (m68k.pc) do case 0xDEADu: {_PUT}; while (0);"),
+        _helper("a label behind a condition", f"if ({_NEVER}) goto door;\n    if ({_NEVER}) door: {_PUT};"),
+    ),
+    "G25_branch_beside_a_constant": (
+        _helper("a value behind an enum", f"enum {{ NONE, MANY = 7 }} more = {_NEVER} ? MANY : NONE; one += more;"),
+        _helper("a condition behind a size", f"one += (u32)sizeof (one) - 4u + ({_NEVER} ? 3u : 0u);"),
+        _helper("a condition behind a size without parentheses", f"one += (u32)(sizeof !one & 0u) + ({_NEVER} ? 3u : 0u);"),
+        _helper("an index that looks like a size", f"u32 Row = 1u, x[2] = {{0}}; Row * x[0], x[{_NEVER} && one] = 0u; one += x[0];",
+                top="typedef u32 Row;\n"),
+        _helper("a backslash that is no blank", "if (m68k.pc + '\\\\' == 0x420u) one += 3u;"),
+        _helper("two characters in one", "if (m68k.pc + 'ab' == 0x461u) one += 3u;"),
+    ),
+    "G26_cartridge_data_on_the_stack": (
+        Variant("a table in a struct with a byte before it", ROM_LOOKUP,
+                (("    set_word(&m68k", f"    struct {{ u8 pad; u64 data[16]; }} rom_dump = {{ 0u, {{ {_LONGS} }} }};\n    set_word(&m68k"),
+                 (_LOOKED_UP, "(u8)(rom_dump.data[place >> 3] >> ((place & 7u) * 8u))")), "a table of 129 bytes"),
+        _camera("the same without inner braces", _TABLE,
+                "{ struct { u8 pad[1 + 0]; u64 data[5]; } held = {0u, 1u, 2u, 3u, 4u, 5u}; sum += (u32)held.data[sum % 5u] & 0u; }"),
+        _camera("in two arrays", "tables of 56 bytes",
+                f"const u32 t0[7] = {_SEVEN}; const u32 t1[7] = {_SEVEN}; sum += (t0[sum % 7u] ^ t1[sum % 7u]) & 0u;"),
+        _camera("in one declaration", "tables of 32 bytes",
+                f"const u32 t0[7] = {_SEVEN}, t1[1] = {{1u}}; sum += (t0[sum % 7u] ^ t1[0]) & 0u;"),
+        _camera("behind a choice", "a table of 56 bytes",
+                f"u64 one = sum ? 1u : 2u, held[7] = {_SEVEN}; sum += (u32)(held[sum % 7u] ^ one) & 0u;"),
+        _camera("in the kit's own struct", "a table of 60 bytes", "M68k held = {" + f"{_SEVEN}, " + "{1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u}"
+                "}; sum += held.d[sum & 7u] & 0u;"),
+        _camera("in a long long", "a table of 56 bytes", f"long long held[7] = {_SEVEN}; sum += (u32)held[sum % 7u] & 0u;"),
     ),
 }  # fmt: skip
 
@@ -128,10 +190,10 @@ _CODES_OF = "static void move_codes(u32 value, u32 sign)\n"
 _MASK_OF = "static u32 byte_mask(void)\n{\n    return 0xFFu;\n}\n\n"
 
 
-def _sign(name: str, lines: str) -> Variant:
+def _sign(name: str, lines: str, top: str = "") -> Variant:
     """`CameraSum` with the N flag from a helper of its own."""
     helper = f"static u32 sign_code(u32 value, u32 sign)\n{{\n    {lines}\n}}\n\n"
-    changes = (_CODES_OF, helper + _CODES_OF), ("value & sign ? 8u : 0u", "sign_code(value, sign)")
+    changes = (_CODES_OF, top + helper + _CODES_OF), ("value & sign ? 8u : 0u", "sign_code(value, sign)")
     return Variant(name, CAMERA, changes, "")
 
 
@@ -167,5 +229,43 @@ CLEAN: dict[str, tuple[Variant, ...]] = {
                 top="const u8 static small_tbl[8] = {0, 1, 2, 3, 4, 5, 6, 7};\n"),
         _camera("a loop for the vector unit", line="{ u32 i; for (i = 0; i < 64u; ++i) ram[0xB000u + i] ^= 0x5Au; }"
                 "\n    { u32 i; for (i = 0; i < 64u; ++i) ram[0xB000u + i] ^= 0x5Au; }"),
+        _camera("in a struct and in two arrays", line="const u32 a[1] = {3u}, b[1] = {3u}; struct { u8 a; u32 b; } s = {1, 2};"
+                " struct { u8 k; u64 v; } t = {1u, 2u}; sum += (a[0] ^ b[0]) + ((s.a + s.b + (u32)t.v) & 0u);"),
+        Variant("a cartridge's table that stays there", ROM_LOOKUP, (), ""),
+    ),
+    "PC10_labels_and_loop_headers": (
+        _sign("a label behind a condition",
+              "u32 codes = 8u;\n    if (value < sign) goto none;\n    if (!value) none: codes = 0u;\n    return codes;"),
+        _sign("a label before a block, and an else", "u32 codes;\n    if (value < sign) goto none;\n"
+              "    if (!value) none: { codes = 0u; } else { codes = 8u; }\n    return codes;"),
+        _sign("a label behind an else", "u32 codes;\n    if (value < sign) goto none;\n"
+              "    if (value) codes = 8u; else none: codes = 0u;\n    return codes;"),
+        _sign("a case without braces", "switch (value & sign) case 0u: return 0u;\n    return 8u;"),
+        _sign("a choice in a case", "switch (value & sign) case 1 ? 0 : (3): return 0u;\n    return 8u;"),
+        _sign("a loop that is all header",
+              "u32 codes = value;\n    for (; sign > 8u; sign >>= 1, codes >>= 1) ;\n    return codes & 8u;"),
+        _sign("a choice in a header", "u32 codes = 0u;\n    for (; sign; sign = 0u, codes = value ? codes : 0u)\n"
+              "        codes = (value & sign) >> 12;\n    return codes;"),
+        _sign("a case in parentheses", "switch (value & sign) { case (1u << 15): return 8u; default: return 0u; }"),
+        _sign("a case from a macro", "switch (value & sign) { case PLAIN: return 0u; default: return 8u; }", "#define PLAIN (0u)\n"),
+    ),
+    "PC11_what_the_compiler_works_out": (
+        _sign("a backslash", "u32 code = value & sign ? 92u : 91u;\n    if (code == '\\\\') return 8u;\n    return 0u;"),
+        _sign("every kind of character", "u32 none = sign & 0x10000u, codes = value & 0x8000u;\n"
+              "    if (none + 'ab' == 0x6162u && none + (u32)'\\377abc' == 0xFF616263u && none + (u32)'\\xFF' == 0xFFFFFFFFu\n"
+              "        && none + L'\\xFF' == 255u && none + '\\'' == 39u && none + '\\101' == 65u && none + 'a\\xFF' == 0x61FFu)\n"
+              "        codes >>= 12;\n    return codes;"),
+        _sign("an enum", "enum { LOCAL_M = 1 ? 0xFFFFu : 0u };\n    return value & sign & LOCAL_M ? 8u : 0u;"),
+        _sign("a static struct", "static const struct { u32 x; } s = { 1 ? 2u : 3u };\n    return value & sign ? s.x << 2 : 0u;"),
+        _sign("the second array of a declaration", "u32 x = 0, arr[1 ? 2 : 4];\n    arr[0] = x;\n    arr[1] = 8u;\n"
+              "    return arr[value & sign ? 1 : 0];"),
+        _sign("a size without parentheses", "u32 none = (u32)(sizeof !(value && sign) & 0u);\n    return value & sign ? 8u : none;"),
+        _sign("a size of a value and of a literal", "u32 four = (u32)sizeof (value && sign);\n"
+              "    return value & sign ? four + (u32)sizeof ((u16[1 ? 2 : 3]){1, 2}) : 0u;"),
+        _sign("the members of a struct", "struct { u32 a : 1 ? 4 : 5; u32 b[1 && 1]; } s = { 8u, {0u} };\n    return value & sign ? s.a : s.b[0];"),
+        _sign("a place in a list", "u32 codes[4] = { [1 ? 2 : 3] = 8u };\n    return codes[value & sign ? 2 : 1];"),
+        _sign("an array in a loop's header", "u32 codes = 0u;\n    for (u32 i = 0u, a[1 ? 2 : 4] = {3u, 5u}; i < 2u; ++i) codes += a[i];\n"
+              "    return value & sign ? codes : 0u;"),
+        _sign("an array type", "typedef u8 Row[1 ? 2 : 3];\n    Row held = {0u, 8u}, *row = &held;\n    return (*row)[value & sign ? 1 : 0];"),
     ),
 }  # fmt: skip

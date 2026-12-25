@@ -198,20 +198,19 @@ class FunctionSource(SourceText):
             return Stmt("block", at, end + 1, kids=tuple(kids))
         if word in ("if", "for", "while", "switch") and self.word(at + 1) == "(":
             cond = at + 2, self.close[at + 1]
-            kids = [self._statement(cond[1] + 1)]
+            kids = [self._controlled(cond[1] + 1)]
             if word == "if" and self.word(kids[0].hi) == "else":
-                kids.append(self._statement(kids[0].hi + 1))
+                kids.append(self._controlled(kids[0].hi + 1))
             return Stmt(word, at, kids[-1].hi, cond, tuple(kids))
         if word == "do":
-            kid = self._statement(at + 1)
+            kid = self._controlled(at + 1)
             cond = kid.hi + 2, self.close[kid.hi + 1]
             return Stmt("do", at, cond[1] + 2, cond, (kid,))
         if word in ("case", "default") or self.word(at + 1) == ":" and self.word(at + 2) != ":":
-            while self.word(at) != ":":
-                at = self.step(at)
-                if at >= len(self.toks):
-                    raise SourceError("a label without a colon")
-            return Stmt("label", at, at + 1)
+            colon = next(self._colons(at, len(self.toks)), None)  # behind those of any `?`
+            if colon is None:
+                raise SourceError("a label without a colon")
+            return Stmt("label", colon, colon + 1)
         end = at
         while self.word(end) != ";":
             end = self.step(end)
@@ -219,6 +218,13 @@ class FunctionSource(SourceText):
                 raise SourceError(f"nothing ends the statement at {self.toks[at].start}")
         kind = "return" if word == "return" else "decl" if self._declarators(at, end) else "expr"
         return Stmt(kind if word not in ("break", "continue", "goto") else "other", at, end + 1)
+
+    def _controlled(self, at: int) -> Stmt:
+        """The statement of an `if`, an `else` or a loop at `at`, without the labels before it."""
+        stmt = self._statement(at)
+        while stmt.kind == "label":
+            stmt = self._statement(stmt.hi)
+        return stmt
 
     def _declarators(self, lo: int, hi: int) -> list[tuple[str, str, Range]]:
         """(name, type, initialiser) of each declared variable; empty if this declares nothing."""

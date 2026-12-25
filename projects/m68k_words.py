@@ -47,7 +47,7 @@ def openers_of(words: list[Word]) -> dict[int, int]:
     return found
 
 
-def _types(words: list[Word]) -> frozenset[str]:
+def types_of(words: list[Word]) -> frozenset[str]:
     """The names of types, also those that the text defines."""
     own = set()
     for at, word in enumerate(words):
@@ -66,7 +66,7 @@ def end_of_declaration(words: list[Word], at: int) -> int:
 
 def memory_faults(code: str) -> Found:
     words = words_of(code)
-    texts, openers, types = [word.text for word in words], openers_of(words), _types(words)
+    texts, openers, types = [word.text for word in words], openers_of(words), types_of(words)
     texts += [""] * 3
     for at, word in enumerate(words):
         text = word.text

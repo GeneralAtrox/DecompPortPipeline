@@ -22,6 +22,7 @@ from matching.m68k_verify import judge_compiled, spec_problems, verify_m68k_rout
 from matching.multi_ver import CompilerUnavailable
 from projects.m68k_lint import lint_m68k_source
 from projects.m68k_manifest import check_manifest
+from projects.m68k_tables import lists
 
 
 @pytest.fixture(scope="module")
@@ -66,9 +67,9 @@ def test_the_other_routines_of_the_faults_are_right_as_they_are(compiler, routin
 
 
 @pytest.mark.plant
-def test_the_plants_are_twenty_three_and_nine(planted):
+def test_the_plants_are_twenty_six_and_eleven(planted):
     report = planted.report
-    assert (report.planted, report.rejected, report.controls) == (23, 23, 9)
+    assert (report.planted, report.rejected, report.controls) == (26, 26, 11)
     assert report.refused_controls == () and planted.as_json()["passed"] is True
 
 
@@ -208,6 +209,23 @@ def test_the_lint_bans(old, new, text):
     assert old in SPRITES.source
     found = bans(SPRITES, SPRITES.source.replace(old, new, 1))
     assert re.search(text, found), found
+
+
+@pytest.mark.parametrize(
+    ("code", "size"),
+    [
+        ("struct { u8 a; u32 b; } s = {1, 2};", 5), ("struct { u8 pad; u64 data[16]; } s = {0u, {1, 2, 3}};", 25),
+        ("struct { u8 a[2]; u32 b; } s[2] = {1, 2, 3, 4, 5, 6};", 12), ("struct { u8 a[N]; u64 b; } s = {1, 2};", 16),
+        ("struct { u8 a; u64 b; } s = {.b = 1};", 8), ("struct { u8 a; struct { u16 b, c; } d; } s = {1, .d = {2, 3}};", 5),
+        ("struct S { u8 a, *b; }; void f(void) { struct S s = {1, 0}; }", 9), ("u16 a[2][2] = {{1}, {2, 3}};", 6),
+        ("typedef struct { u16 a[3]; } T; const T static t[] = {{{1, 2, 3}}, {{4}}};", 8), ("u32 kept[80] = {0};", 4),
+        ("u8 a = x ? 1 : 2, b[2] = {1, 2};", 2), ("unsigned long long a[1] = {1};", 8), ("enum { A } a[2] = {A, A};", 8),
+        ("M68k s = {{1, 2}, {3}, 4, 5, 6, 7, 8};", 27), ("Other s = {1};", 8), ("struct { u32 a : 3, b : 9; } s = {1, 2};", 3),
+        ("u8 f(void) { if (x) { g(); } u8 t[3] = {1, 2, 3}; }", 3), ("x = ((const u16 *[2]){0, 0})[1];", 16),
+    ],
+)  # fmt: skip
+def test_a_value_counts_as_wide_as_where_it_goes(code, size):
+    assert sum(found for _, found in lists(code)) == size
 
 
 def test_the_lint_lets_correct_routines_through():
