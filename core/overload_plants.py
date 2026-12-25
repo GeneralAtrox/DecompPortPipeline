@@ -5,7 +5,7 @@ into its callers, and that it is `inline` may only be said by a declaration of i
 The first go through the real MSVC 6.5 and CodeWarrior GC 2.6. What `overloads` picks is also asked of
 texts alone, with symbols that these compilers gave, and a long text may take no more steps to read
 than its length asks for. The cases are in `overload_cases`, `overload_hidden`, `overload_heads`,
-`overload_picks`, `overload_templates`, `overload_special`, `overload_bound` and `overload_loose`.
+`overload_picks`, `overload_templates`, `overload_special`, `overload_bound`, `overload_loose` and `overload_tied`.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from core.overload_loose import GROWING, LOOSE, OF_LOOSE, SHAPED, shaped
 from core.overload_picks import NAMELESS, PICKS, READ, REPEATED, TAGGED, TYPES
 from core.overload_special import LOOKED_FOR, OF_MANY, OF_SPECIAL, SPECIAL
 from core.overload_templates import AROUND, HIDING, OF_TEMPLATES, TEMPLATED
+from core.overload_tied import OF_ASKED, OF_TIED, TIED, TIED_FOR, asked
 from core.overloads import Target
 from core.symbol_scopes import symbol_names
 from core.symbol_types import symbol_signature
@@ -41,7 +42,8 @@ def _unit_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Checks, 
     faults: Checks = {}
     controls: Checks = {}
     for (what, unit), (index, compiler), has_object in product(
-        (UNITS | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE).items(), enumerate(compilers), (True, False)
+        (UNITS | HIDDEN | HEADED | TEMPLATED | SPECIAL | BOUND | LOOSE | TIED).items(), enumerate(compilers),
+        (True, False),
     ):
         if not unit.symbols[index]:
             continue
@@ -88,7 +90,7 @@ def _said(text: str, head: str) -> str:
     if head.endswith("{"):
         found = types.scopes(head)
     else:
-        written = types.signature("", _read(head)[0], "f", False, None, head)
+        written = types.signature("", _read(head)[0], "f", head.startswith("template"), None, head)
         found = *written.parameters, *written.owners
     return str(found)
 
@@ -107,10 +109,9 @@ def _search_steps(start: str, text: str, head: str, count: int) -> int:
     return _counted(lambda: types.signature("", tokens, "f", is_instance, None, head))
 
 
-def _asked_steps(start: str, text: str, asked: str, count: int) -> int:
+def _asked_steps(start: str, text: str, asked: str, head: str, count: int) -> int:
     """The same of a head that asks for as many instances."""
-    head = "int f({})".format(", ".join(shaped(asked, at) for at in range(count)))
-    return _search_steps(start, text, head, count)
+    return _search_steps(start, text, head.format(", ".join(shaped(asked, at) for at in range(count))), count)
 
 
 def _steps(code: str) -> int:
@@ -187,8 +188,11 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
     }  # fmt: skip
     controls |= {
         f"which functions the symbols mean in `{own}`": wanted == {one: _picked(own, one) for one in wanted}
-        for own, wanted in (*OF_TEMPLATES, *OF_SPECIAL, *OF_BOUND, *OF_LOOSE)
+        for own, wanted in (*OF_TEMPLATES, *OF_SPECIAL, *OF_BOUND, *OF_LOOSE, *OF_TIED)
     }  # fmt: skip
+    for some, given, is_told in OF_ASKED:
+        is_other = "'float'" in _said(*asked(some, given))
+        (controls if is_told else faults)[f"`{given}` is told to be no `{some}`"] = is_other
     controls |= {
         f"what `{head}` hides, and `{other}` does not": hidden not in _said(AROUND, head)
         and told in _said(AROUND, other) for head, hidden, other, told in HIDING
@@ -198,9 +202,11 @@ def overload_plants(refusal: Refusal, compilers: tuple[str, ...]) -> tuple[Check
         _search_steps(*one, 320) > 10 * _search_steps(*one, 40) for one in LOOKED_FOR
     }  # fmt: skip
     faults |= {
-        f"what many of `{one[-1]}` mean is told slowly beside many of `{one[1]}`":
-        _asked_steps(*one, 320) > most * _asked_steps(*one, 40)
-        for most, some in ((8, (*ASKED_FOR, *SHAPED)), (9, GROWING)) for one in some
+        f"what many of `{one[2]}` mean is told slowly beside many of `{one[1]}`":
+        _asked_steps(*one, 320) > most * _asked_steps(*one, 40) for most, one in (
+            *((8, (*one, "int f({})")) for one in (*ASKED_FOR, *SHAPED)), *((8, one) for one in TIED_FOR),
+            *((9, (*one, "int f({})")) for one in GROWING),
+        )
     }  # fmt: skip
     faults["what a function takes is read slowly"] = _signature_steps(320) > 10 * _signature_steps(40)
     for head, wanted in NAMELESS.items():

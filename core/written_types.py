@@ -14,7 +14,7 @@ from functools import partial
 from core.declarators import Head, _called, _inner_heads, _is_alone, _last_name
 from core.definition_scan import _scope_of
 from core.head_tokens import Tokens, _class_name, _close, _cut, _outside, _read
-from core.open_types import bind_all, open_lists
+from core.open_types import bind_all, open_lists, parameter
 from core.special_types import is_for, matched, open_special
 from core.symbol_scopes import Path
 from core.symbol_types import Signature, Type
@@ -93,7 +93,7 @@ class Types(Parts):
                 lists = lists_ahead(head) if is_instance else []
                 return self._signature(around, tokens, name, lists, result, _listed_names(head), meant)
             finally:
-                self.head = ()
+                self.head, self.marks = (), {}
 
     def _head_places(self, head: str, path: tuple[str | None, ...], has_body: bool) -> tuple[Place, ...]:
         """Where the function with a head first stands in each reading of the text. Of a template it is none,
@@ -129,6 +129,7 @@ class Types(Parts):
                     return None
                 if meant and inside is not None:
                     inside, own = self._as_meant(inside, listed, _own_places(names, lists, head[start:]), meant)
+                self.marks = self._marks_of(owners)
                 with self._at(inside, own=own):
                     takes, cv = None if taken is None else self.parameters(taken), _cv(behind)
                     is_instance = self._is_instance(names, owners, lists, head[start:], takes, cv)
@@ -170,6 +171,18 @@ class Types(Parts):
             if name in listed or not is_hidden:
                 own[name] = None if is_hidden else next(iter(types))
         return tuple(scopes), own
+
+    def _marks_of(self, owners: frozenset[tuple[Owner, ...]]) -> dict[str, Type]:
+        """Which parameter of a class each name ahead of a function is, as in `int J<A, B>::f`: that of `J` in the
+        same place, by the name that it has there."""
+        found: dict[str, Type] = {}
+        for owner in owners if len(owners) == 1 else ():
+            for end, (_, arguments, _) in enumerate(owner, 1):
+                path = tuple(one[0] for one in owner[:end])
+                for order in self.orders.get(path, ()):
+                    told = zip(map(parameter, arguments or ()), order)
+                    found |= {one[0][0][0]: ("?", ((name, None),), path) for one, name in told if one and not one[1]}
+        return found
 
     def _is_another(self, inside: Names, listed: dict[str, Type], meant: Names) -> bool:
         """Whether a class around a function surely is not the one that a symbol has, as the text has something else

@@ -6,7 +6,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 
-from core.symbol_types import MEMBER, Type, as_parameter, is_free_of_cv, qualified
+from core.symbol_types import Type, as_parameter, is_free_of_cv, qualified
 
 Arguments = tuple[Type, ...]
 
@@ -24,6 +24,11 @@ def _inward(one: Type) -> Type:
 
 def _words(one: Type) -> set[str]:
     return set(one[1].split()) if one is not None and one[0] == "Q" else set()
+
+
+def length(one: Type) -> int | None:
+    """That of an array. It may be a parameter of a template, or a number that is not told."""
+    return one[1] if isinstance(one[1], int) else None
 
 
 def _lacks(one: Type, other: Type) -> bool:
@@ -49,17 +54,19 @@ def open_types(written: Type, meant: Type) -> int | None:
         return None if written[0] == "N" else 1
     if isinstance(written, str) or isinstance(meant, str) or written[0] != meant[0]:
         return 0 if written == meant else None
-    if written == MEMBER:  # of which class, and which type it has, is not read
-        return 1
+    if written[0] == "M":
+        return total([*map(open_types, written[1:], meant[1:])])
     if written[0] == "C":
         return _open_names(written[1], meant[1])
     if written[0] == "F":
         return total([open_types(written[1], meant[1]), open_lists(written[2], meant[2])])
     if written[0] == "N" and None in (written[1], meant[1]):
         return 1
-    if written[0] == "A" and (written[1] == meant[1] or None in (written[1], meant[1])):
-        return total([int(None in (written[1], meant[1])), open_types(written[2], meant[2])])
-    if written[1] != meant[1] and written[0] in ("A", "N", "Q"):
+    if written[0] == "A":
+        lengths = {length(written), length(meant)}
+        is_open = None in lengths
+        return total([int(is_open), open_types(written[2], meant[2])]) if is_open or len(lengths) == 1 else None
+    if written[1] != meant[1] and written[0] in ("N", "Q"):
         return None
     return 0 if written[0] == "N" else open_types(written[-1], meant[-1])
 
@@ -87,6 +94,8 @@ def bind(written: Type, given: Type, found: defaultdict[str, set[Type]]) -> None
     elif written[0] == "F":
         bind(written[1], given[1], found)
         bind_all(written[2], given[2], found)
+    elif written[0] == "M":
+        bind_all(written[1:], given[1:], found)
     elif written[0] in ("A", "P", "Q", "R"):
         bind(written[-1], given[-1], found)
 
@@ -124,8 +133,18 @@ def open_arguments(written: tuple[Type, ...] | None, meant: tuple[Type, ...] | N
     return total([int(len(written) != len(meant)), *map(open_types, written, meant)])
 
 
+def parameter(one: Type) -> tuple | None:
+    """What tells a parameter of a template from any other, if a type or a number is one: its name, and the class
+    that it is one of. So `A::Num` and `B::Num` are not taken for one type, though neither is told."""
+    if not isinstance(one, tuple) or one[0] not in ("?", "N") or len(one) < (3 if one[0] == "?" else 4):
+        return None
+    names, path = one[1:3] if one[0] == "?" else one[2:4]
+    return None if names[0][0] is None else (names, path)
+
+
 def _is_partial(one: Type) -> bool:
-    return isinstance(one, tuple) and (one[:1] == ("?",) or any(map(_is_partial, one)))
+    is_one = isinstance(one, tuple) and (one[:1] == ("?",) or one[:1] == ("N",) and parameter(one) is not None)
+    return is_one or isinstance(one, tuple) and any(map(_is_partial, one))
 
 
 def inside(one: Type) -> Iterable[Type]:
@@ -136,11 +155,13 @@ def inside(one: Type) -> Iterable[Type]:
         return [argument for _, arguments in one[1] for argument in arguments or ()]
     if one[0] == "F":
         return one[1], *(one[2] or ())
+    if one[0] == "M":
+        return one[1:]
     return one[-1:] if one[0] in ("A", "P", "Q", "R") else ()
 
 
 def is_dependent(one: Type) -> bool:
     """Whether something in a type is open: a type, a number or the length of an array."""
-    if one is None or one[0] == "?" or one[0] in ("A", "N") and one[1] is None:
+    if one is None or one[0] == "?" or one[0] in ("A", "N") and length(one) is None:
         return True
     return any(map(is_dependent, inside(one)))

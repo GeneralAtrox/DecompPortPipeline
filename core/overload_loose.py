@@ -211,10 +211,10 @@ OF_LOOSE: tuple[tuple[str, dict[str, int]], ...] = (
 def shaped(text: str, at: int) -> str:
     """A text that is said many times over, for one of these. A `$` is a list of types that has another shape for
     each, but is as long, and an `@` one in which the pointers are to the parameter of a template. A `~` is half of
-    a `$`, which is longer the more pointers it has."""
+    a `$`, which is longer the more pointers it has, and a `%` has the parameter itself for each of these."""
     is_set = [at >> bit & 1 for bit in range(9)]
     both = [*is_set, *(not bit for bit in is_set)]
-    lists = (("$", both, "int*"), ("@", both, "T*"), ("~", is_set, "int*"))
+    lists = (("$", both, "int*"), ("@", both, "T*"), ("~", is_set, "int*"), ("%", is_set, "T"))
     for sign, bits, one in lists:
         text = text.replace(sign, ", ".join(one if bit else "int" for bit in bits))
     return text.replace("#", str(at))

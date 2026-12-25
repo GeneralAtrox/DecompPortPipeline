@@ -20,8 +20,8 @@ from core.head_tokens import (
 )  # fmt: skip
 from core.symbol_scopes import Path
 from core.written_heads import (
-    BRACKETS, CV, LATE, base_end, enumerators, head_key, loose_names, own_name, parameters, split, tagged,
-    tagged_apart, tagged_values, taken, typedef_text, value_names,
+    BRACKETS, CV, LATE, base_end, enumerators, head_key, listed_places, loose_names, own_name, parameters,
+    split, tagged, tagged_apart, tagged_values, taken, typedef_text, value_names,
 )  # fmt: skip
 
 _TYPEDEF = re.compile(r"\btypedef\b")
@@ -95,7 +95,7 @@ class Declarations:
     and `written` is that path of each such scope. `listed` are the parameters of the class templates, each in
     the scope of its class and where the braces of that open, and `ends` tells where these close. `members` are
     the heads that declare a function of a class, of None if that has no name, with their places, and whether
-    each is a template."""
+    each is a template. `orders` are the names of the parameters of each class template, as they stand."""
 
     def __init__(self, codes: Iterable[str]) -> None:
         self.named, self.values, self.bases, self.listed = Table(), Table(), Table(), Table()
@@ -113,6 +113,7 @@ class Declarations:
         self.members: defaultdict[tuple[Path | None, str], dict[tuple[str, Place], bool | None]]
         self.members = defaultdict(dict)
         self.unnamed: defaultdict[Path, set[Path]] = defaultdict(set)
+        self.orders: defaultdict[Path, set[tuple[str | None, ...]]] = defaultdict(set)
         self.written: dict[Path, Path] = {}
         for index, code in enumerate(sorted(codes)):
             self._walk(index, code)
@@ -291,6 +292,7 @@ class Declarations:
             self._add_template(inside, name, head)
             if not name.instances:
                 self.mains[inside].setdefault(place[0], place)
+                self.orders[inside] |= {tuple(listed_places(one)) for one in [*_template_lists(head, False)][-1:]}
         for one, index in listed:
             self.listed.add(one, Declared("parameter", inside, place, index=index))
         return inside

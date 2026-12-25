@@ -45,6 +45,7 @@ _JUDGES = (
     "definition_scan", "declarators", "head_tokens", "head_angles", "symbol_scopes", "unit_text",
     "unit_lock", "unit_lines", "header_opened", "overloads", "open_types", "symbol_types", "written_types",
     "written_scopes", "written_names", "written_heads", "written_numbers", "written_parts", "special_types",
+    "tied_types",
 )  # fmt: skip
 
 

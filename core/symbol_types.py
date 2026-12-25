@@ -4,9 +4,12 @@ of several functions of one name in a source is the symbol's own.
 
 A type is a word such as `int`, or a tuple: ("P", type) a pointer, ("R", type) a reference, ("Q",
 "const", type) with its qualifiers, ("A", length, type) an array, ("F", result, parameters) a
-function, ("N", 5) a number, or ("N", None) if it isn't known which, ("M",) a pointer to a member of a
-class, ("C", names) a class or an enumeration, each name with the arguments of its template or None.
+function, ("N", 5) a number, or ("N", None) if it isn't known which, ("M", class, type) a pointer to a member
+of a class, ("C", names) a class or an enumeration, each name with the arguments of its template or None.
 None is a type that can't be read. ("?", names) is one that a text names, and of which it does not tell what it is.
+Of a parameter of a template it tells that it is one: ("?", names, path) for a type and ("N", None, names, path,
+is_whole) for a number, see `open_types.parameter`. `path` is the class that has the parameter, empty for one that
+is ahead of a function, and a number `is_whole` where it is an argument that no kind of parameter changes.
 """
 from __future__ import annotations
 
@@ -19,7 +22,6 @@ from core.symbol_scopes import (
 )  # fmt: skip
 
 Type = str | tuple | None
-MEMBER = ("M",)
 _MSVC_BASIC = dict(zip(
     "C D E F G H I J K M N O X _N _J _K _W".split(),
     "signed char,char,unsigned char,short,unsigned short,int,unsigned int,long,unsigned long,float,"
@@ -32,6 +34,7 @@ _MWCC_BASIC = dict(zip(
 ))  # fmt: skip
 _QUALIFIERS = {"A": (), "B": ("const",), "C": ("volatile",), "D": ("const", "volatile")}
 _POINTERS = dict(zip("PQRS", _QUALIFIERS.values()))
+_MEMBERS = dict(zip("QRST", _QUALIFIERS.values()))
 
 
 class Signature(NamedTuple):
@@ -73,6 +76,22 @@ def array(length: int | None, inner: Type) -> Type:
     if inner is not None and inner[0] == "Q":
         return "Q", inner[1], ("A", length, inner[2])
     return "A", length, inner
+
+
+def without_member_cv(one: Type) -> Type:
+    """What CodeWarrior GC 2.6 has for the pointer to a member that a function takes: no qualifiers at the end of
+    all pointers and arrays, so that `f(const int S::*)` and `f(int S::*)` are one function."""
+    return _without_last_cv(one) if one is not None and one[0] == "M" else one
+
+
+def _without_last_cv(one: Type) -> Type:
+    bare = one if one is None else _unqualified(one)
+    if bare is None or bare[0] not in ("?", "A", "M", "P"):
+        return one if bare is not None and bare[0] == "F" else bare
+    if bare[0] == "?":  # what it is tells which qualifiers there are
+        return "?", ((None, None),)
+    inner = *bare[:-1], _without_last_cv(bare[-1])
+    return (*one[:2], inner) if one[0] == "Q" and bare[0] != "A" else inner
 
 
 def as_parameter(one: Type) -> Type:
@@ -127,11 +146,10 @@ class _Typed(_Reader):
             return _MSVC_BASIC[code]
         if code in tuple("TUV") or code == "W" and self._next():
             return "C", _names(self._scopes())
-        if code in tuple("ABPQRS"):
-            inner = self._pointed()
-            if code in "AB":
-                return "R", inner
-            return qualified(_POINTERS[code], inner if inner == MEMBER else ("P", inner))
+        if code in tuple("AB"):
+            return "R", self._pointed()
+        if code in _POINTERS:
+            return qualified(_POINTERS[code], self._member() or ("P", self._pointed()))
         if code == "?":
             return qualified(_QUALIFIERS.get(self._next(), ()), self._type())
         if code == "Y":
@@ -165,24 +183,31 @@ class _Typed(_Reader):
             raise _Unreadable(self.text)
         return _QUALIFIERS[code]
 
-    def _pointed(self) -> Type:
+    def _skip_wide(self) -> None:
         while self.text[self.at : self.at + 1] in ("E", "F", "I"):  # of 64-bit pointers
             self.at += 1
+
+    def _member(self) -> Type:
+        """A pointer to a member, or None if it is one to anything else."""
+        self._skip_wide()
+        code = self.text[self.at : self.at + 1]
+        if code not in _MEMBERS and (code != "8" or self.text[self.at : self.at + 3] == "8@@"):
+            return None
+        self.at += 1
+        owner = "C", _names(self._scopes())
+        if code in _MEMBERS:
+            return "M", owner, qualified(_MEMBERS[code], self._type())
+        self._skip_wide()
+        words = self._qualifiers()
+        return "M", owner, qualified(words, ("F", *self._function()))
+
+    def _pointed(self) -> Type:
+        self._skip_wide()
         if self._takes("6"):
             return "F", *self._function()
         if self._takes("8@@"):  # with a `const` behind it, and of no class
             self._next()
             return "F", *self._function()
-        if self._takes("8"):
-            self._scopes()
-            self._next()
-            self._function()
-            return MEMBER
-        if self.text[self.at : self.at + 1] in tuple("QRST"):  # to a member
-            self.at += 1
-            self._scopes()
-            self._type()
-            return MEMBER
         return qualified(self._qualifiers(), self._type())
 
     def _function(self) -> tuple[Type, tuple[Type, ...]]:
@@ -204,8 +229,7 @@ class _Typed(_Reader):
             raise _Unreadable(self.text)
         cv: tuple[str, ...] = ()
         if kind < "Y" and (ord(kind) - ord("A")) % 8 not in (2, 3):  # neither free nor `static`
-            while self.text[self.at : self.at + 1] in ("E", "F", "I"):
-                self.at += 1
+            self._skip_wide()
             cv = self._qualifiers()
         result, parameters = self._function()
         return Signature(names, parameters, frozenset(cv), names[-1][1] is not None or None, result)
@@ -244,9 +268,14 @@ class _Short:
             parameters = self.parameters()
             return "F", self.type() if self._matches("_") else None, parameters
         if self._matches("M"):  # to a member
-            self.names()
-            self.type()
-            return MEMBER
+            owner, inner = ("C", self.names()), self.type()
+            if inner is None or inner[0] != "F":
+                return "M", owner, inner
+            if len(inner[2]) < 2 or inner[2][1][0] != "P":
+                raise _Unreadable(self.text)
+            (_, this), taken = inner[2][1], inner[2][2:]  # what is behind `this` is what it is written to take
+            words = tuple(this[1].split()) if this[0] == "Q" else ()
+            return "M", owner, qualified(words, ("F", inner[1], taken))
         return "C", self.names()
 
     def parameters(self) -> tuple[Type, ...]:

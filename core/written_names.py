@@ -18,6 +18,7 @@ from core.written_scopes import ELSEWHERE, INNER, Declarations, Declared, Place,
 
 Names = tuple[tuple[str | None, tuple | None], ...]
 VALUE = "N", None  # what is surely a number, but it is not told which
+OWN = (("?", ((None, None),), ()),)  # the arguments of a class around where these are its own parameters
 # The same of a function that is a template, so that a `<` behind its name opens a list, and of what may be one.
 TEMPLATE, OVERLOADED = (*VALUE, "template"), (*VALUE, "overloaded")
 _WEAK = ("friend", "maybe")  # see `Declared`
@@ -26,7 +27,8 @@ _MOST_INSTANCES = 4096  # of what is read for arguments of templates: each may l
 
 
 def size(one: Type) -> int:
-    return 1 + sum(map(size, one)) if isinstance(one, tuple) else 1
+    is_one = not isinstance(one, tuple) or one[:1] == ("?",) and len(one) > 2  # a parameter of a template
+    return 1 if is_one else 1 + sum(map(size, one))
 
 
 def _are_values(found: set[Type]) -> bool:
@@ -75,6 +77,7 @@ class Lookup(Declarations):
         self.head: tuple[Place, ...] = ()
         self.taken: set[str] = set()
         self.own: Mapping[str, Type] = {}
+        self.marks: dict[str, Type] = {}  # which parameter of a class around a function each of its own is
         self._declare_tagged()
 
     def _base(self, tokens: Tokens) -> tuple[Type, int]:
@@ -102,10 +105,11 @@ class Lookup(Declarations):
         far, tells nothing. A parameter is the argument that the owner has for it. What a `using N::V;`
         says may be no type, if that is asked for."""
         if one.kind in ("open", "maybe", "parameter"):
-            arguments = owner[-1][1] or () if owner else ()
+            arguments = owner[-1][1] or () if owner and owner[-1][1] != OWN else ()
             if one.kind == "parameter" and one.index is not None and one.index < len(arguments):
                 return arguments[one.index]
-            return "?", ((name, None),)
+            is_own = one.kind == "parameter" and not arguments  # else it is what the template has for that
+            return ("?", ((name, None),), one.scope) if is_own else ("?", ((name, None),))
         if one.kind == "template":
             return TEMPLATE
         if (key := (one, owner, has_values and one.kind == "using")) not in self.known:
@@ -259,7 +263,7 @@ class Lookup(Declarations):
     def _lookup(self, name: str, has_values: bool = False) -> set[Type]:
         """What a name without its scopes may be."""
         if name in self.own:
-            return {("?", ((name, None),)) if (told := self.own[name]) is None else told}
+            return {("?", ((name, None),), ()) if (told := self.own[name]) is None else told}
         found: set[Type] = set()
         for end in range(len(self.scope), -1, -1) if self.scope is not None else ():
             here, is_own = self._members(self.scope[:end], name, has_values=has_values)
@@ -322,6 +326,8 @@ class Lookup(Declarations):
     def _named(self, names: Names, is_global: bool = False, is_tagged: bool = False,
                has_values: bool = False) -> set[Type]:  # fmt: skip
         """What a name with its scopes may be. Ahead of a `::` it can only be a class or a namespace."""
+        if len(names) == 1 and names[0][1] is None and names[0][0] in self.own and not (is_global or is_tagged):
+            return self._lookup(names[0][0])
         found: set[Type] = set()
         for index, (name, arguments) in enumerate(names):
             may_be = has_values and index == len(names) - 1
@@ -365,20 +371,6 @@ class Lookup(Declarations):
         if is_known := paths <= scopes.keys():
             scopes = {path: scopes[path] for path in paths}
         return {kinds for taken in scopes.values() for kinds in taken}, is_known
-
-    def _instance(self, one: Type) -> Type:
-        """The type with the arguments that a template has in the scopes around, where it is written
-        without them: `X` in `X<int>` is that. If there are none, they may be any."""
-        if one is None or one[0] != "C":
-            return one
-        names, around = [], self.scope or ()
-        for end, (name, arguments) in enumerate(one[1], 1):
-            path = _path(one[1][:end])
-            if arguments is None and path in self.templates:
-                arguments = around[end - 1][1] if _path(around[:end]) == path else None
-                arguments = (None,) if arguments is None else arguments
-            names.append((name, arguments))
-        return "C", tuple(names)
 
     def _space(self) -> Names:
         """The namespace around."""

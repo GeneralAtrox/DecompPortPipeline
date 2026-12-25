@@ -6,31 +6,34 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from itertools import combinations
 
 from core.open_types import (
-    Arguments, _inward, _is_open, _words, bind_all, inside, is_dependent, open_arguments, open_types,
+    Arguments, _inward, _is_open, _words, bind_all, inside, is_dependent, length, open_arguments, open_types,
+    parameter,
 )  # fmt: skip
 from core.symbol_types import Type, as_parameter, is_free_of_cv, qualified
+from core.tied_types import are_torn, bare
 
 Told = dict[tuple, object]
-
-
-def _bare(one: Type) -> Type:
-    return one[2] if one[0] == "Q" else one
+_MOST = 16  # of the places of a parameter that are compared, and of what is looked at one by one
+_QUALIFIED = {"Q", "const", "volatile"}  # behind the place of a type, what tells its qualifiers
+_ASIDE = {"T", "="}  # what is no part of a type, but tells which one it is
 
 
 def _matched(one: Type, given: Type) -> Type:
     """A part of an argument that depends on a parameter. Only a parameter and a pointer have qualifiers that
-    count, and no array has a length that does. Of an instance that depends on none all arguments count."""
+    count, one to a member too, and no array has a length that does. Of an instance that depends on none all
+    arguments count."""
     if one is None or given is None or _is_open(one):
         return one
     one, given = _inward(one), _inward(given)
-    words, one, other = _words(one if _bare(one)[0] == "P" else given), _bare(one), _bare(given)
+    words, one, other = _words(one if bare(one)[0] in ("M", "P") else given), bare(one), bare(given)
     if isinstance(one, tuple) and one[0] == other[0]:
         if one[0] == "A":
             one = "A", other[1], _matched(one[2], other[2])
-        elif one[0] in ("P", "R"):
-            one = one[0], _matched(one[1], other[1])
+        elif one[0] in ("M", "P", "R"):
+            one = one[0], *_matched_all(one[1:], other[1:])
         elif one[0] == "F" and one[2] is not None and other[2] is not None:
             one = "F", _matched(one[1], other[1]), _matched_all(one[2], other[2])
         elif one[0] == "C" and is_dependent(one):
@@ -55,15 +58,9 @@ def matched(some: Arguments | None, given: Arguments | None) -> Arguments | None
 
 def open_special(some: Arguments | None, given: Arguments | None) -> int | None:
     """How much is open of whether some arguments are for those that are given, as `open_arguments` tells it. One
-    parameter is one type: `Y<T, T>` is not for a `Y<int, char>`."""
-    some, found = matched(some, given), defaultdict(set)
-    if count := open_arguments(some, given):
-        bind_all(some, given, found)
-        for types in found.values():
-            first, *others = types - {None} or {None}
-            if any(open_types(first, one) is None and open_types(one, first) is None for one in others):
-                return None
-    return count
+    parameter is one type: `Y<T, T>` is not for a `Y<int, char>`, nor is `Y<int, char>` for a `Y<T, T>`."""
+    count = open_arguments(matched(some, given), given)
+    return None if count and some is not None and given is not None and are_torn(some, given) else count
 
 
 def _open_parts(one: Type) -> Iterator[Type]:
@@ -89,25 +86,32 @@ def _tell(one: Type, at: tuple, found: Told, is_loose: bool = False) -> None:
     """What two types surely are others by if they have it at the same place and it differs. Every part of a type
     has its own place: of `X<char[4]>` that it is an `X`, that this has an array, of 4, and of `char`. A number
     and a type are not told apart by it, as either may be misread, so a number is at no place of a type. One that
-    `is_loose` is in an argument that depends on a parameter: then what does not count is not told."""
-    if one is None or one[0] == "N":
-        if one is not None and one[1] is not None:
-            found[*at, "N"] = one[1]
+    `is_loose` is in an argument that depends on a parameter: then what does not count is not told. Behind a `#` is
+    whether it is a number, behind a `T` which parameter it is, with its qualifiers, and else the type behind a `=`."""
+    if one is None:
         return
     one = _inward(one)
+    kind = bare(one)
+    if own := parameter(kind):
+        found[*at, "T"] = own, frozenset(_words(one) if one[0] == "Q" else ())
     if _is_open(one):
-        found.update(((*at, word), True) for word in _words(one))
+        if one[0] == "Q":
+            found.update(((*at, word), True) for word in _words(one))
         return
-    kind = _bare(one)
-    if not is_loose or kind[0] == "P":
+    found[*at, "#"], found[*at, "="] = one[0] == "N", one
+    if one[0] == "N":
+        if one[1] is not None:
+            found[*at, "N"] = one[1]
+        return
+    if not is_loose or kind[0] in ("M", "P"):
         found[*at, "Q"] = one[1] if one[0] == "Q" else ""
         _tell_words(one, at, found)
     found[at] = kind if isinstance(kind, str) else kind[0]
-    if kind[0] in ("P", "R"):
-        _tell(kind[1], (*at, 0), found, is_loose)
+    if kind[0] in ("M", "P", "R"):
+        _tell_all(kind[:0:-1], at, found, is_loose)
     elif kind[0] == "A":
-        if kind[1] is not None and not is_loose:
-            found[*at, "A"] = kind[1]
+        if length(kind) is None or not is_loose:
+            _tell(("N", kind[1]) if length(kind) is not None else kind[1], (*at, "A"), found)
         _tell(kind[2], (*at, 0), found, is_loose)
     elif kind[0] == "F":
         _tell(kind[1], (*at, 0), found, is_loose)
@@ -136,37 +140,114 @@ def _tell_all(arguments: Iterable[Type], at: tuple, found: Told, is_loose: bool 
     return found
 
 
+def _tied(found: Told) -> dict[tuple, list[tuple[tuple, frozenset]]]:
+    """The places of each parameter that has several, and its qualifiers there."""
+    places: defaultdict[tuple, list[tuple[tuple, frozenset]]] = defaultdict(list)
+    for at, value in found.items():
+        if at[-1:] == ("T",):
+            places[value[0]].append((at[:-1], value[1]))
+    return {own: some for own, some in places.items() if len(some) > 1}
+
+
 class Specials:
     """The arguments for which a template is something else. A header may have as many of these as of the
     instances that are to be told from them, each of another shape. So each has a bit, and for every place it is
     kept which of them have something told there, and which have it alike: how many there are does not change
-    how often is looked. None are arguments that can't be told. `sources` are where the text says each of them."""
+    how often is looked. None are arguments that can't be told. `sources` are where the text says each of them.
+
+    What one parameter stands for at several places is compared in the same way, for one in the specializations and
+    for one in what is asked for. Else each of them would have to be looked at for each that asks."""
 
     def __init__(self, lists: list[Arguments | None], sources: Sequence = ()) -> None:
         self.lists, self.sources = lists, sources
         self.told: defaultdict[tuple, int] = defaultdict(int)
-        self.alike: defaultdict[tuple[tuple, object], int] = defaultdict(int)
+        self.alike: defaultdict[tuple, defaultdict[object, int]] = defaultdict(lambda: defaultdict(int))
+        self.behind: defaultdict[tuple, dict[tuple, None]] = defaultdict(dict)
+        # For the place of a parameter that has several, which of those of its specialization it is, and its
+        # qualifiers there.
+        self.tied: defaultdict[tuple, defaultdict[tuple[int, frozenset], int]]
+        self.tied = defaultdict(lambda: defaultdict(int))
+        self.torn: dict[tuple[tuple, tuple, bool], int] = {}
         for number, some in enumerate(lists):
             found: Told = {}
             for index, one in enumerate(some or ()):
                 _tell(one, (index,), found, is_dependent(one))
+            for which, places in enumerate(_tied(found).values()):
+                for at, words in places:
+                    self.tied[at][which, words] |= 1 << number
             for at, value in found.items():
-                self.told[at] |= 1 << number
-                self.alike[at, value] |= 1 << number
+                if at[-1] not in _ASIDE:
+                    self.told[at] |= 1 << number
+                    self.alike[at][value] |= 1 << number
+        for at in self.told:
+            for end in range(1, len(at) + 1):
+                self.behind[at[:end]][at[end:]] = None
 
     def likely(self, arguments: Arguments) -> Iterator[int]:
         """The numbers of those that nothing is told of by which they differ from these."""
-        found = (1 << len(self.lists)) - 1
-        for at, value in _tell_all(arguments, (), {}).items():
-            if found and (told := self.told.get(at)):
-                found &= ~told | self.alike.get((at, value), 0)
+        found, told = (1 << len(self.lists)) - 1, _tell_all(arguments, (), {})
+        misread = [0, 0]  # as a number, and as a type: if it is but one of these, that may be so
+        for at, value in told.items():
+            if found and at[-1] not in _ASIDE and (known := self.told.get(at)):
+                others = known & ~self.alike[at].get(value, 0)
+                if at[-1] == "#":
+                    misread[value] |= others
+                else:
+                    found &= ~others
+        found &= ~(misread[0] & misread[1])
+        if found:
+            found &= ~self._torn_by(told)
+        for places in _tied(told).values() if found else ():
+            places = [one for one in places if not _is_taken(one[0], told)]
+            for index, (at, words) in enumerate(places[:_MOST]):
+                for other, more in places[:index]:
+                    found &= ~self._torn_at(other, at, bool(words or more))
         while found:
             yield (found & -found).bit_length() - 1
             found &= found - 1
 
+    def _torn_by(self, told: Told) -> int:
+        """Those with a parameter that would have to be several of the types that are told."""
+        seen: defaultdict[int, defaultdict[Type, int]] = defaultdict(lambda: defaultdict(int))
+        for at, one in told.items():
+            for (which, words), those in self.tied.get(at[:-1], {}).items() if at[-1] == "=" else ():
+                if words <= _words(one):
+                    seen[which][qualified(tuple(_words(one) - words), bare(one), True) if words else one] |= those
+        torn = 0
+        for types in seen.values():
+            for (one, those), (other, more) in combinations([*types.items()][:_MOST], 2):
+                if those & more and open_types(one, other) is None and open_types(other, one) is None:
+                    torn |= those & more
+        return torn
+
+    def _torn_at(self, one: tuple, other: tuple, has_words: bool) -> int:
+        """Those that have surely not the same at two places, which are of one parameter of what is asked for."""
+        if (key := (one, other, has_words)) not in self.torn:
+            self.torn[key] = 0
+            for rest in self.behind.get(one, ()):
+                both = self.told[(*one, *rest)] & self.told.get((*other, *rest), 0)
+                if not both or rest[-1:] == ("#",) or has_words and rest[-1:] and rest[-1] in _QUALIFIED:
+                    continue
+                some, others = self.alike[(*one, *rest)], self.alike[(*other, *rest)]
+                for value, those in some.items():
+                    both &= ~(those & others.get(value, 0))
+                self.torn[key] |= both
+        return self.torn[key]
+
     def are_others(self, arguments: Arguments) -> bool:
-        """Whether all of them surely are not these arguments."""
-        likely = (matched(self.lists[at], arguments) for at in self.likely(arguments))
-        return all(  # whichever of them is misread
-            open_special(one, arguments) is None and open_special(arguments, one) is None for one in likely
-        )
+        """Whether all of them surely are not these arguments. If too many of them have to be looked at one by one,
+        this is not told."""
+        for count, at in enumerate(self.likely(arguments)):
+            some = self.lists[at]
+            if count == _MOST or some is None:
+                return False
+            fitted = matched(some, arguments)
+            is_other = open_arguments(fitted, arguments) is None and open_arguments(arguments, fitted) is None
+            if not is_other and not are_torn(some, arguments):  # whichever of them is misread
+                return False
+        return True
+
+
+def _is_taken(at: tuple, told: Told) -> bool:
+    """Whether a place is that of what a function takes, where a type may lose a qualifier or be an array."""
+    return at[-2:-1] == (1,) and told.get(at[:-2]) == "F"

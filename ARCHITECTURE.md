@@ -119,6 +119,7 @@ D:\DecompilePipeline\
 │   ├── written_numbers.py        # What the value of an enumerator or a template's argument comes to, where that is sure
 │   ├── open_types.py             # Whether two types may be the same, and what a template's parameters stand for
 │   ├── special_types.py          # Which specializations of a template may be meant, as CodeWarrior takes them, however many
+│   ├── tied_types.py             # Whether one parameter of a template would have to be two types, in a specialization or in what is asked for
 │   ├── overloads.py              # Which of several overloads in a text is that of a symbol, or none
 │   ├── object_audit.py           # Refuses an object that defines more than its one function
 │   ├── wave_project.py           # The functions of a wave and the orchestrator's hooks for them
@@ -140,6 +141,7 @@ D:\DecompilePipeline\
 │   ├── overload_special.py       # More of both kinds, with qualifiers of arrays, references and functions, and with specializations
 │   ├── overload_bound.py         # More of both kinds, where the symbol tells what the parameters of a template stand for
 │   ├── overload_loose.py         # More of both kinds, where CodeWarrior GC 2.6 takes more or other than C++ says
+│   ├── overload_tied.py          # More of both kinds, where one parameter of a template stands at several places
 │   ├── line_end_plants.py        # Text behind a lone carriage return, and `#line`s whose file a macro tells, to reject
 │   ├── lock_plants.py            # Changes to a whole unit beside its one function that no object shows, to reject
 │   ├── baseline_plants.py        # What is remembered of a unit from before: raced for, failed or mixed up, to reject
