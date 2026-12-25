@@ -142,8 +142,8 @@ class _Reader:
             values[this] = value
             offset = value - self.headers[number - 1].va if section else value
             size = value if how == "common" else 0
-            if size:  # as in ELF, where the file says it: the linker takes the size's, up to four
-                offset = min(1 << (size - 1).bit_length(), 4)
+            if size:  # ELF has the alignment here, but this format does not say it
+                offset = 0
             if section and not 0 <= offset <= section.size:
                 raise FormatError(f"SH-COFF symbol {name} is outside {section.name}")
             # Without -g functions have no type, but only they have a C name in code.

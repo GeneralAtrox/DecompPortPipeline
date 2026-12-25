@@ -21,53 +21,55 @@ from projects.sh2_lint import LOCAL_EXTERN, UNREADABLE, lint_externals, read_wor
 
 # Common symbols
 
-_FIRST, _SECOND = 0x06050000, 0x06050010
-_FORMATS = {
+FIRST, SECOND = 0x06050000, 0x06050010
+FORMATS = {
     "ELF": (fx.write_elf, parse_elf_object), "COFF": (fx.write_coff, parse_sh_coff_object),
 }  # fmt: skip
 
 
-def _storage(
+def storage(
     kind: str, sizes: tuple[int, int], room: int | None, own: Mapping[str, int] | None = None,
-    second: int | None = _SECOND,
+    second: int | None = SECOND, *, first: int = FIRST, alignment: int = 4,
 ) -> ShReport:  # fmt: skip
     """The verdict on `int first[4], second[2];` of the game, with these sizes in the object."""
     code = words("D102 D203 000B 0009 0009 0009 00000000 00000000")
     relocs = (Reloc(12, "first"),) + ((Reloc(16, "second"),) if sizes[1] else ())
     commons = {name: size for name, size in zip(("first", "second"), sizes) if size}
     marks = ((0, "CODE"), (12, "DATA"))
-    retail = code[:12] + _FIRST.to_bytes(4, "big") + ((second or 0) if sizes[1] else 0).to_bytes(4, "big")
-    symbols = {"first": _FIRST} if second is None else {"first": _FIRST, "second": second}
+    retail = code[:12] + first.to_bytes(4, "big") + ((second or 0) if sizes[1] else 0).to_bytes(4, "big")
+    symbols = {"first": first} if second is None else {"first": first, "second": second}
     tu = ShTu(TEXT_VA, TEXT_VA + 20, (ShFunction("fn", TEXT_VA),), bss_size=room, symbol_sizes=own or {})
-    content = Content(code, {"fn": 0}, relocs, marks=marks, commons=commons)
-    return Fixture(content, *_FORMATS[kind], retail, tu, symbols).verify()
+    content = Content(code, {"fn": 0}, relocs, marks=marks, commons=commons, alignment=alignment)
+    return Fixture(content, *FORMATS[kind], retail, tu, symbols).verify()
 
 
 def _common_storage() -> list[Outcome]:
     found = []
-    for kind in _FORMATS:
+    for kind in FORMATS:
         for name, report in (
-            ("too short", _storage(kind, (8, 0), 16)), ("too long", _storage(kind, (20, 0), 16)),
-            ("too short, no size given", _storage(kind, (8, 0), None)),
-            ("too short, its own size given", _storage(kind, (8, 0), None, {"first": 16})),
-            ("a variable that is not the file's", _storage(kind, (4, 0), 0)),
-            ("one short, one long", _storage(kind, (8, 16), 24)),
-            ("only one of two sizes given", _storage(kind, (16, 8), None, {"first": 16})),
-            ("one inside the other", _storage(kind, (24, 8), 32)),
-            ("inside the code", _storage(kind, (16, 8), 24, second=TEXT_VA + 4)),
-            ("not at a multiple of four", _storage(kind, (16, 8), 24, second=_SECOND + 2)),
-            ("unknown to the game", _storage(kind, (16, 8), 24, second=None)),
+            ("too short", storage(kind, (8, 0), 16)), ("too long", storage(kind, (20, 0), 16)),
+            ("too short, no size given", storage(kind, (8, 0), None)),
+            ("too short, its own size given", storage(kind, (8, 0), None, {"first": 16})),
+            ("a variable that is not the file's", storage(kind, (4, 0), 0)),
+            ("one short, one long", storage(kind, (8, 16), 24)),
+            ("only one of two sizes given", storage(kind, (16, 8), None, {"first": 16})),
+            ("one inside the other", storage(kind, (24, 8), 32)),
+            ("inside the code", storage(kind, (16, 8), 24, second=TEXT_VA + 4)),
+            ("unknown to the game", storage(kind, (16, 8), 24, second=None)),
         ):  # fmt: skip
             found.append(judged(f"{kind}, {name}", report, LAYOUT))
     static = fx.gnu_loop()
+    own = {"first": 16, "second": 8}
+    odd = storage("ELF", (16, 8), 26, own, SECOND + 2)  # COFF does not say that this is wrong
+    found.append(judged("ELF, not at a multiple of four", odd, LAYOUT))
     unsized = static.verify(tu=replace(static.tu, bss_size=None))
     return [*found, judged("`.bss` with no size given", unsized, LAYOUT)]
 
 
 def _storage_errors() -> list[str]:
     reports = [
-        _storage(kind, *row) for kind in _FORMATS for row in (
-            ((16, 0), 16), ((16, 8), 24), ((16, 8), None, {"first": 16, "second": 8}),
+        storage(kind, *row) for kind in FORMATS for row in (
+            ((16, 0), 16), ((16, 8), 24, {"first": 16}), ((16, 8), None, {"first": 16, "second": 8}),
             ((16, 8), 24, {"first": 16}, 0x06050100),
         )
     ]  # fmt: skip
@@ -77,7 +79,7 @@ def _storage_errors() -> list[str]:
 
 def _undeclared_common() -> list[Outcome]:
     space, found = read_workspace(GAME, {"tu.c": b'#include "game.h"\n'}), []
-    for kind, (write, read) in _FORMATS.items():
+    for kind, (write, read) in FORMATS.items():
         for name, wanted in (("foreign_counter", (LOCAL_EXTERN,)), ("count", ())):
             content = Content(words("000B 0009 00000000"), {"fn": 0}, (Reloc(4, name),), commons={name: 4})
             codes = {finding.code for finding in lint_externals(read(write(content)), space, "tu.c")}
@@ -189,7 +191,9 @@ int f(int a)
 # Switches
 
 _CASES = "6043 4000 6103 C702 001D 0023 0009 0009 0012 001A 0022 002A 0032 003A 0042 004A"
-_EIGHT = _CASES + "E001 000B 0009 0009" * 8  # none of the comparisons before it are about its value
+# It takes r4, and behind it is where a branch `OUT`, four instructions in front of it, goes.
+EIGHT = _CASES + "E001 000B 0009 0009" * 8 + "0009 0009 0009 000B 0009"
+OUT = "8930"
 _TESTS = {
     "cmp/hi": "3496", "cmp/hs": "3492", "cmp/gt": "3497", "cmp/ge": "3493", "cmp/eq": "3490",
     "cmp/str": "249C", "cmp/pl": "4415", "cmp/pz": "4411", "cmp/eq #5": "8805", "tst": "2998",
@@ -198,23 +202,24 @@ _TESTS = {
 
 
 def _foreign_bounds() -> list[Outcome]:
-    rows = {f"behind {name}": f"E203 3826 {code} 0009" for name, code in _TESTS.items()}
-    rows |= {f"{name} asked before": f"E203 3826 8900 {code}" for name, code in list(_TESTS.items())[:-1]}
-    rows |= {f"cmp with -5, {code}": f"E2FB {code}" for code in ("3827", "3823", "3826", "3822")}
-    rows["cmp/hs with 0"] = "E200 3822"
+    rows = {f"behind {name}": f"E203 3426 {code} {OUT}" for name, code in _TESTS.items()}
+    rows |= {f"cmp with -5, {code}": f"E2FB {code} {OUT} 0009" for code in ("3427", "3423", "3426", "3422")}
+    rows["cmp/hs with 0"] = f"E200 3422 {OUT} 0009"
+    rows["not asked"] = "E203 3426 0009 0009"
     found = []
     for name, before in rows.items():
         start = len(words(before)) + 0x20
-        errors = switch_errors(before + _EIGHT, tuple(range(start, start + 0x40, 8)))
+        errors = switch_errors(before + EIGHT, tuple(range(start, start + 0x40, 8)))
         found.append(Outcome(name, ("every case",), errors))
     return found
 
 
 def _bound_errors() -> list[str]:
     """A comparison that does belong to the switch holds behind its branch, whatever sets T then."""
-    found = []
-    for before in ("E203 3426 8900 0009", "E203 3426 8D00 4900", "E204 3422 8B00 0009"):
-        sizes = [len(table.targets) for table in sweep(words(before + _EIGHT), TEXT_VA, ">").tables]
+    found, rows = [], [f"E203 3426 {OUT} 0009", "E203 3426 8D30 4900", "E204 3422 8B02 0009 000B 0009 0009 0009"]
+    rows += [f"E203 3426 {OUT} {code}" for code in _TESTS.values()]
+    for before in rows:
+        sizes = [len(table.targets) for table in sweep(words(before + EIGHT), TEXT_VA, ">").tables]
         found += [] if sizes == [4] else [f"{before} gives {sizes} cases and not 4"]
     return found
 

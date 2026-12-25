@@ -9,6 +9,8 @@ import struct
 from dataclasses import dataclass, field
 from typing import Callable, Literal, NamedTuple, Sequence
 
+from arch.sh_values import Values, written
+
 NOP, RTS, RTE = 0x0009, 0x000B, 0x002B
 
 
@@ -107,47 +109,6 @@ def reader_of(code: bytes, base: int, endian: str) -> Reader:
     return read
 
 
-def _writes(word: int) -> int | None:
-    """The general register that an instruction changes, as far as it matters for a switch."""
-    high, low = word >> 12, word & 15
-    if high in (0x8, 0xC):
-        return 0 if word >> 8 in (0x84, 0x85, 0xC4, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB) else None
-    compares = high == 3 and low in (0, 2, 3, 6, 7) or high == 2 and low in (7, 8, 12)
-    if compares or high in (0x1, 0xA, 0xB, 0xF) or high == 0 and low in (4, 5, 6):
-        return None
-    return None if high == 2 and low < 3 or high == 4 and word & 0xFF in (0x11, 0x15) else word >> 8 & 15
-
-
-def _is_test(word: int) -> bool:
-    """Whether an instruction only asks something, or sets the T bit by itself: `cmp/*`, `tst`, `dt`,
-    `tas.b`, `clrt`, `sett` and `fcmp`."""
-    high, low = word >> 12, word & 15
-    return (
-        high == 3 and low in (0, 2, 3, 6, 7) or high == 2 and low in (8, 12) or high == 15 and low in (4, 5)
-        or word >> 8 in (0x88, 0xC8, 0xCC) or high == 4 and word & 0xFF in (0x10, 0x11, 0x15, 0x1B)
-        or word in (0x0008, 0x0018)
-    )  # fmt: skip
-
-
-def _overwrites_t(word: int) -> bool:
-    """Whether arithmetic, a shift or a load of `sr` changes the T bit beside its own result."""
-    high, low = word >> 12, word & 15
-    return (
-        high == 3 and low in (4, 10, 11, 14, 15) or high == 2 and low == 7 or high == 6 and low == 10
-        or high == 4 and word & 0xFF in (0x00, 0x01, 0x04, 0x05, 0x07, 0x0E, 0x20, 0x21, 0x24, 0x25)
-        or word == 0x0019
-    )  # fmt: skip
-
-
-def _bound_of(word: int, right: _Held | None) -> int | None:
-    """How many values from zero on a comparison with a constant lets through. A negative constant
-    limits no index: it is no size for `cmp/ge` and `cmp/gt`, and a huge one for `cmp/hs` and `cmp/hi`."""
-    if word >> 12 != 3 or word & 15 not in (2, 3, 6, 7) or right is None or right.kind != "number":
-        return None
-    bound = right.value + (word & 15 in (6, 7))  # cmp/hs, cmp/ge; cmp/hi, cmp/gt
-    return bound if right.value >= 0 and bound > 0 else None
-
-
 class _Held(NamedTuple):
     """What a register has: a `number`, a `table`'s address, a `cell` in it, an `entry` that was
     loaded from it, or the `target` that comes of adding the table's address to an entry."""
@@ -156,6 +117,7 @@ class _Held(NamedTuple):
     value: int
     width: int = 0
     is_signed: bool = True
+    index: int = -1  # the number of the value that chose the cell
 
 
 class DispatchTracker:
@@ -166,57 +128,72 @@ class DispatchTracker:
       a table too far for `mova` has its address in a literal pool
     - either: `mov.l @(r0,r1),r1; jmp @r1`, a table of addresses
 
-    A function that is called may change r0 to r7, and what was compared before says nothing after.
-    Nor does a comparison say anything once there is another, or once its T bit is lost unused.
+    A comparison limits the table only if it was about the value that chooses the entry, and only
+    on the way where a branch found its T bit to be 0. After `step` of a branch, and of its delay
+    slot, `went` is how each of its ways goes on.
     """
 
     def __init__(self, read: Reader) -> None:
-        self._read, self._held, self._bound = read, {}, None
-        self._is_used = False  # a branch has asked for the T bit that `_bound` comes from
+        self._read, self._held, self._values = read, {}, Values()
+        self._branch: Branch | None = None  # the last one
         self._slot: int | None = None  # the delay slot of the last call, which runs before it
 
-    def copy(self) -> DispatchTracker:
-        """For the other way that a conditional branch may go."""
+    def _copy(self) -> DispatchTracker:
         other = DispatchTracker(self._read)
-        other._held, other._bound, other._slot = dict(self._held), self._bound, self._slot
-        other._is_used = self._is_used
+        other._held, other._values, other._slot = dict(self._held), self._values.copy(), self._slot
         return other
 
-    def _call(self) -> None:
+    def went(self, is_taken: bool) -> DispatchTracker:
+        """What holds behind the last branch, where it is taken or not."""
+        other, kind = self._copy(), self._branch.kind[:2] if self._branch else ""
+        if kind in ("bt", "bf"):
+            other._values.answer(is_taken == (kind == "bt"))
+        return other
+
+    def forget(self) -> None:
+        """Go on behind the last branch, at code that is reached from somewhere unknown."""
+        self._values.forget()
+        if self._branch and self._branch.kind in ("braf", "jmp"):
+            self._held = {}
+
+    def meet(self, other: DispatchTracker, pc: int) -> bool:
+        """Keep only what holds as well where `other` comes to `pc`. Whether that is less."""
+        held = {number: found for number, found in self._held.items() if other._held.get(number) == found}
+        is_less, self._held = len(held) < len(self._held), held
+        return self._values.meet(other._values, pc) or is_less
+
+    def _call(self, pc: int) -> None:
         self._held = {number: held for number, held in self._held.items() if number > 7}
-        self._bound = None
+        self._values.call(pc)
 
     def step(self, pc: int, word: int) -> Dispatch | None:
         branch = branch_of(word, pc)
         if branch:
-            held = self._held.get(branch.register)
+            self._branch, held = branch, self._held.get(branch.register)
+            self._values.ask()
             if branch.is_call:
-                self._call()
+                self._call(pc)
                 self._slot = pc + 2
-            self._is_used |= branch.kind[:2] in ("bt", "bf")
-            if branch.kind not in ("braf", "jmp"):
+            if branch.kind not in ("braf", "jmp") or held is None:
                 return None
-            bound, self._held, self._bound = self._bound, {}, None
-            if held and held.kind == "entry" and (branch.kind == "braf" or held.width == 4):
+            bound = self._values.entries(held.index, held.width) if held.index >= 0 else None
+            if held.kind == "entry" and (branch.kind == "braf" or held.width == 4):
                 base = pc + 4 if branch.kind == "braf" else None
                 return Dispatch(pc, held.value, held.width, held.is_signed, base, bound)
-            if held and held.kind == "target" and branch.kind == "jmp":
+            if held.kind == "target" and branch.kind == "jmp":
                 return Dispatch(pc, held.value, held.width, held.is_signed, held.value, bound)
             return None
         n, m = word >> 8 & 15, word >> 4 & 15
         left, right = self._held.get(n), self._held.get(m)
-        if _is_test(word):
-            self._bound, self._is_used = _bound_of(word, right), False
-        elif _overwrites_t(word) and not self._is_used:
-            self._bound = None
-        changed = _writes(word)
+        changed = written(word)
+        found = None if changed is None else self._result(pc, word, left, right)
+        self._values.step(pc, word, right.value if right and right.kind == "number" else None)
         if changed is not None:
-            found = self._result(pc, word, left, right)
             self._held.pop(changed, None)
             if found:
                 self._held[changed] = found
         if pc == self._slot:
-            self._call()
+            self._call(pc)
         return None
 
     def _result(self, pc: int, word: int, left: _Held | None, right: _Held | None) -> _Held | None:
@@ -235,17 +212,21 @@ class DispatchTracker:
         if high == 6 and low in (0xC, 0xD, 0xE, 0xF) and right and right.kind == "entry":
             return right._replace(is_signed=low > 0xD)
         if high == 6 and low < 3 and right and right.kind == "cell":
-            return _Held("entry", right.value, 1 << low)
+            return _Held("entry", right.value, 1 << low, index=right.index)
         if high == 0 and low in (0xC, 0xD, 0xE):  # mov.b/w/l @(r0,Rm),Rn
-            tables = [h for h in (self._held.get(0), right) if h and h.kind == "table"]
-            return _Held("entry", tables[-1].value, 1 << low - 0xC) if tables else None
+            m = word >> 4 & 15
+            for number, other in ((m, 0), (0, m)):
+                if (held := self._held.get(number)) and held.kind == "table":
+                    return _Held("entry", held.value, 1 << low - 0xC, index=self._values.of(other))
+            return None
         if high == 3 and low == 0xC:
             kinds = {held.kind: held for held in (left, right) if held}
             if "table" in kinds and "entry" in kinds:
                 same = kinds["table"].value == kinds["entry"].value
                 return kinds["entry"]._replace(kind="target") if same else None
             if "table" in kinds:
-                return _Held("cell", kinds["table"].value)
+                other = word >> 4 & 15 if left is kinds["table"] else word >> 8 & 15
+                return _Held("cell", kinds["table"].value, index=self._values.of(other))
         return None
 
 
@@ -289,20 +270,51 @@ def halfwords(code: bytes, endian: str) -> tuple[int, ...]:
 
 def sweep(code: bytes, base: int, endian: str, data: Sequence[int] = ()) -> Sweep:
     """Every instruction from the start on, without the pools and the tables of switches; `data`
-    are offsets known to hold no code."""
+    are offsets known to hold no code. A branch forward takes along what holds on its way."""
     words, found = halfwords(code, endian), Sweep(data={offset & ~1 for offset in data})
     read = reader_of(code, base, endian)
-    tracker = DispatchTracker(read)
+    tracker, coming = DispatchTracker(read), {}
+    turn: tuple[int, Branch, Sequence[int]] | None = None  # a branch, from where on, and its targets
+    is_reached = True  # by the instruction before
+
+    def send(targets: Sequence[int], way: DispatchTracker, after: int) -> None:
+        for offset in {target - base for target in targets if target - base >= after}:
+            if offset in coming:
+                coming[offset].meet(way, base + offset)
+            else:
+                coming[offset] = way.went(True)
+
     for index, word in enumerate(words):
         offset = 2 * index
         if offset in found.data:
             continue
+        if turn and offset >= turn[0]:
+            send(turn[2], tracker.went(True), offset)
+            is_reached, turn = turn[1].falls_through, None
+            if is_reached:
+                tracker = tracker.went(False)
+            else:
+                tracker.forget()
+        if other := coming.pop(offset, None):
+            if turn:  # into a delay slot, and on behind it instead of with the branch
+                if branch_of(word, base + offset) is None:
+                    other.step(base + offset, word)
+                    send((base + offset + 2,), other, offset)
+            elif is_reached:
+                tracker.meet(other, base + offset)
+            else:
+                tracker, is_reached = other, True
         found.insns.append((offset, word))
         if load := pool_load(word, base + offset):
             place = load.address - base
             found.data.update(range(place & ~1, place + load.width, 2))
-        if dispatch := tracker.step(base + offset, word):
-            if table := read_table(dispatch, read, base, base + len(code)):
-                found.tables.append(table)
-                found.data.update(range(table.address - base & ~1, table.end - base, 2))
+        dispatch, targets = tracker.step(base + offset, word), []
+        if dispatch and (table := read_table(dispatch, read, base, base + len(code))):
+            found.tables.append(table)
+            found.data.update(range(table.address - base & ~1, table.end - base, 2))
+            targets += table.targets
+        if branch := branch_of(word, base + offset):
+            if branch.target is not None and not branch.is_call:
+                targets.append(branch.target)
+            turn = offset + (4 if branch.delayed else 2), branch, targets
     return found

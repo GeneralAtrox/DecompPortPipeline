@@ -7,15 +7,16 @@ from typing import Collection, Iterator, NamedTuple, Sequence
 from projects.sh2_c_text import Token
 
 TYPE_WORDS = ("struct", "union", "enum")
-_BASE_TYPES = {"void", "char", "short", "int", "long", "float", "double", "signed", "unsigned",
+BASE_TYPES = {"void", "char", "short", "int", "long", "float", "double", "signed", "unsigned",
                "__signed__", "__signed", "__complex__"}  # fmt: skip
-_QUALIFIERS = {"static", "extern", "auto", "register", "typedef", "const", "volatile", "inline",
+QUALIFIERS = {"static", "extern", "auto", "register", "typedef", "const", "volatile", "inline",
                "__inline__", "__inline", "__const", "__const__", "__volatile__", "__volatile",
                "__extension__", "__restrict", "__restrict__"}  # fmt: skip
 STATEMENTS = {"return", "else", "case", "goto", "do", "if", "while", "for", "switch", "default",
                "break", "continue"}  # fmt: skip
-OPERATORS = {"sizeof", "typeof", "__typeof__", "__typeof", "__alignof__", "__alignof"}
-KEYWORDS = _BASE_TYPES | _QUALIFIERS | STATEMENTS | OPERATORS | set(TYPE_WORDS)
+TYPEOF = ("typeof", "__typeof__", "__typeof")
+OPERATORS = {"sizeof", *TYPEOF, "__alignof__", "__alignof"}
+KEYWORDS = BASE_TYPES | QUALIFIERS | STATEMENTS | OPERATORS | set(TYPE_WORDS)
 OPEN, CLOSE = ("(", "[", "{"), (")", "]", "}")
 
 
@@ -156,7 +157,7 @@ def specifiers(
     at, has_type, is_declaration = 0, False, False
     while at < len(tokens):
         word, after = tokens[at], text_at(tokens, at + 1)
-        if word.text in _QUALIFIERS:
+        if word.text in QUALIFIERS:
             at, is_declaration = at + 1, True
         elif word.text in TYPE_WORDS:
             has_type = is_declaration = True
@@ -166,7 +167,9 @@ def specifiers(
             while tokens[at].text != "{":
                 at = behind(tokens, at) if tokens[at].text == "(" else at + 1
             at = behind(tokens, at)
-        elif word.text in _BASE_TYPES:
+        elif word.text in TYPEOF and after == "(":
+            at, has_type, is_declaration = behind(tokens, at + 1), True, True
+        elif word.text in BASE_TYPES:
             at, has_type, is_declaration = at + 1, True, True
         elif word.kind != "name":
             break
@@ -190,7 +193,7 @@ def _declarator(part: Sequence[Token]) -> Declared | None:
         token = part[at]
         if token.text == "(":
             outer.append(at)
-        elif token.kind == "name" and token.text not in _QUALIFIERS:
+        elif token.kind == "name" and token.text not in QUALIFIERS:
             if at + 1 == len(part) or part[at + 1].kind != "name":
                 break
         elif token.text != "*" and token.kind != "name":
@@ -215,7 +218,8 @@ def function_of(head: Sequence[Token], types: Collection[str] = ()) -> Token | N
 def file_level(
     tokens: Sequence[Token], types: Collection[str] = ()
 ) -> list[tuple[list[Token], list[Token] | None]]:
-    """Each statement outside functions without its `;`, and each function with its body."""
+    """Each statement outside functions without its `;`, and each function with its body. Only the
+    types of K&R parameters keep theirs, in front of the body."""
     found: list[tuple[list[Token], list[Token] | None]] = []
     statement, head, body, depth = [], [], [], 0
     for token in tokens:
@@ -229,17 +233,34 @@ def file_level(
                 statement = [*head, *body]  # a type or an initial value; its `;` follows
         elif token.text == "{":
             head, body, depth = statement, [token], 1
-            if not statement:  # K&R: the types of the parameters stood between, each with a `;`
-                named = [
-                    at for at, (part, block) in enumerate(found)
-                    if block is None and function_of(part, types)
-                ]  # fmt: skip
-                if named:
-                    head = [part for row, _ in found[named[-1] :] for part in row]
-                    del found[named[-1] :]
+            start = None if statement else _old_style(found, types)
+            if start is not None:
+                for part, _ in found[start:]:
+                    head += [*part, part[-1]._replace(kind="mark", text=";")]
+                del found[start:]
         elif token.text == ";":
             found += [(statement, None)] if statement else []
             statement = []
         else:
             statement.append(token)
+    if depth and head:
+        return [*found, (head, body)]  # a macro may have the bracket that is missing
     return [*found, (statement, None)] if statement else found
+
+
+def _old_style(
+    found: Sequence[tuple[list[Token], list[Token] | None]], types: Collection[str]
+) -> int | None:
+    """Which of the last statements begins a K&R definition: `int f(x, g) int x; int g(int); {`.
+    Only there the type of a parameter follows the function without a `;`."""
+    for at in range(len(found) - 1, -1, -1):
+        part, body = found[at]
+        if body is not None:
+            return None
+        if name := function_of(part, types):
+            end = next(i for i, token in enumerate(part) if token is name) + 1
+            while text_at(part, end) in (")", "(", "["):
+                end = end + 1 if part[end].text == ")" else behind(part, end)
+            if end < len(part) and part[end].kind == "name":
+                return at
+    return None

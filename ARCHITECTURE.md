@@ -203,6 +203,7 @@ D:\DecompilePipeline\
 │   ├── arm.py                    # ARM7/9/v6K/v7 (ARM+Thumb interwork) & AArch64 (ADRP/ADD pairs)
 │   ├── sh.py                    # `ShAdapter` for `sh2_be` and `sh4_le`: relocation fields, frames of SHC and GNU C, padding
 │   ├── sh_code.py               # SuperH branches, PC-relative loads and the forms of switch dispatch that compilers make
+│   ├── sh_values.py             # Which registers hold the same value, and what limit a comparison and its branch put on it
 │   └── superh_m68k.py            # SH-2, SH-4 (mova/literal pools/FPSCR), 680x0, Cell SPU
 │
 ├── compilers/
@@ -295,9 +296,10 @@ D:\DecompilePipeline\
 │   ├── sh_standin.py            # Checks some functions of a file, with the game's own bytes for the others; never proof of the file
 │   ├── sh_function.py           # How near one function is to the game's while names may stand for any address; only for the probe
 │   ├── sh_fixtures.py           # Four small SuperH objects made by hand in SYSROF, ELF and COFF, and what a game has for them
-│   ├── sh_plants.py             # 26 faults that `dp.py sh2-verify --plant` must refuse, and the ten files that it must accept
+│   ├── sh_plants.py             # 32 faults that `dp.py sh2-verify --plant` must refuse, and the 13 files that it must accept
 │   ├── sh_review_plants.py      # Eight of them, from a review: lent bytes, hidden declarations, switch sizes, damaged files, short data
 │   ├── sh_gate_plants.py        # Five more, from its second gate: common symbols, other branches of `#if`, `({ ... })`, foreign switch bounds
+│   ├── sh_confirm_plants.py     # Six more, from its third gate: sizes behind an alignment, calls outside functions, divided statements, `__typeof__`, limits of other values
 │   ├── sh_outcomes.py           # What a checker made of a SuperH plant, and whether that is the refusal that was wanted
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
@@ -443,6 +445,9 @@ D:\DecompilePipeline\
 │   ├── sh2_branches.py         # In which branches of `#if` a name is given, and whether that covers its use
 │   ├── sh2_macros.py           # Expands the macros of those tokens, once for each way in which a macro is defined
 │   ├── sh2_declared.py         # Which types and names C89 declarations give
+│   ├── sh2_splits.py           # Gives a statement that a branch of `#if` divides once for each way
+│   ├── sh2_scopes.py           # What a name stands for in its block and branch: type, value or function, and pointers to these
+│   ├── sh2_reader.py           # Reads declarations, statements and values in order, and finds undeclared calls and prototypes
 │   ├── sh2_foreign.py          # Which names a C file uses or declares that are not its own and in no shared header
 │   ├── sh2_compiler_names.py   # Headers, types and runtime helpers that SHC and GNU C bring along
 │   ├── sh2_lint.py             # Each type once, names of other files only in headers, no assembler but one pinned header, no unlisted function

@@ -41,7 +41,7 @@ class Case(NamedTuple):
 @dataclass(frozen=True)
 class Content:
     """What goes into an object. `functions` maps names to offsets, `marks` offsets to kinds, and
-    `commons` the names of common symbols to their sizes; each is aligned to four bytes."""
+    `commons` the names of common symbols to their sizes."""
 
     code: bytes
     functions: Mapping[str, int]
@@ -52,6 +52,7 @@ class Content:
     marks: tuple[tuple[int, str], ...] = ()
     holes: tuple[tuple[int, int], ...] = ()
     commons: Mapping[str, int] = field(default_factory=dict)
+    alignment: int = 4  # of the common symbols, where the format says it
 
 
 @dataclass(frozen=True)
@@ -186,7 +187,7 @@ def write_elf(content: Content, endian: str = ">") -> bytes:
     for name, offset in content.functions.items():
         symbol(name, offset, 0, 0x12, 1)
     for name, size in content.commons.items():
-        symbol(name, 4, size, 0x11, 0xFFF2)
+        symbol(name, content.alignment, size, 0x11, 0xFFF2)
     for name in sorted({reloc.name for reloc in content.relocs} - set(numbers)):
         symbol(name, 0, 0, 0x10, 0)
     rows = [(r.offset, numbers[r.name] << 8 | 1, r.addend) for r in content.relocs]

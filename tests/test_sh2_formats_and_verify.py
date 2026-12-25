@@ -156,8 +156,8 @@ def test_adapter_masks_and_padding():
 
 def test_every_plant_is_rejected_and_no_control():
     result = sh_plants.run_sh_plants()
-    assert (result.report.planted, result.report.rejected) == (26, 26), result.as_json()["survived"]
-    assert (result.report.controls, result.report.refused_controls) == (10, ())
+    assert (result.report.planted, result.report.rejected) == (32, 32), result.as_json()["survived"]
+    assert (result.report.controls, result.report.refused_controls) == (13, ())
     assert result.passed
 
 
@@ -169,7 +169,7 @@ def test_the_gate_fails_for_a_check_that_accepts_or_refuses_everything(monkeypat
     survived = sh_plants.run_sh_plants().report.survived
     assert {"mutated_sh2_opcode", "wrong_pool_const32", "endianness_mismatch"} <= set(survived)
     monkeypatch.setattr(fx, "verify_sh_tu", lambda *a, **k: ShReport((), ()))
-    assert len(sh_plants.run_sh_plants().report.refused_controls) == 5
+    assert len(sh_plants.run_sh_plants().report.refused_controls) == 6
 
 
 def test_every_changed_byte_of_the_game_is_noticed():
@@ -390,7 +390,7 @@ def test_matrix_finds_the_flags_and_lists_the_open_ones(name, family):
 
 def test_command_line(capsys):
     assert dp.main(["sh2-verify", "--plant"]) == 0
-    assert "26/26 faults rejected, 0/10 controls refused" in capsys.readouterr().out
+    assert "32/32 faults rejected, 0/13 controls refused" in capsys.readouterr().out
     assert dp.main(["sh2-probe", "--image", "missing.bin", "--base", "06000000"]) == 2
     with pytest.raises(SystemExit):
         dp.main(["sh2-verify"])

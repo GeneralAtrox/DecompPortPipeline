@@ -16,6 +16,7 @@ from formats import FormatError, load_flat_image, parse_elf_object
 from formats.sysrof import parse_sysrof_object
 from matching.sh_fixtures import BSS, BSS_VA, TEXT_VA
 from matching.sh_link import link
+from matching.sh_pool import build_sh_code_map
 from matching.sh_review_plants import damaged, damaged_sysrof
 from matching.sh_verify import LAYOUT
 from projects.sh2_lint import LOCAL_EXTERN, lint_externals, read_workspace
@@ -100,6 +101,7 @@ def test_the_object_shows_names_that_no_header_declares(name):
 GNU, SHC = "gnu_sh_2.9_990407", "shc_5.1_r11"
 SCRATCH = "int scratch[4];\nint f(int a) { return scratch[0] + a; }\n"
 PAIR = "int first[4]; int second[2];\nint f(int a) { return first[0] + second[0] + a; }\n"
+SIZED = {"first": {"va": BSS_VA, "size": 16}, "second": BSS_VA + 0x10}
 SCRATCHES, PAIRS = "extern int scratch[];\n", "extern int first[], second[];\n"
 AT = {"scratch": BSS_VA}
 BOTH = {"first": BSS_VA, "second": BSS_VA + 0x10}
@@ -161,8 +163,39 @@ def test_one_array_may_not_make_up_for_another(judge):
     assert code == 1 and LAYOUT in out
 
 
-def test_two_arrays_side_by_side_are_accepted(judge):
-    code, out = judge(GNU, PAIRS, PAIR, PAIR, BOTH, bss_size=24)
+def test_two_arrays_side_by_side_are_accepted_with_the_size_of_one(judge):
+    code, out = judge(GNU, PAIRS, PAIR, PAIR, SIZED, bss_size=24)
+    assert code == 0, out
+
+
+def near(first: str) -> str:
+    return f"{first}; int second[2];\nint f(int a) {{ return first[0] + second[0] + a; }}\n"
+
+
+@pytest.mark.parametrize("size", [None, 4])
+@pytest.mark.parametrize(
+    ("game", "source", "distance"),
+    [
+        ("short first[4]", "short first[3]", 8), ("char first[4]", "char first[1]", 4),
+        ("short first[3]", "short first[4]", 8),
+    ],
+)  # fmt: skip
+def test_an_alignment_hides_no_wrong_size(judge, game, source, distance, size):
+    """`second` is in its place and the room is right, whichever of the two `first` is."""
+    first = {"va": BSS_VA, "size": size and (6 if "short first[3]" in game else distance)}
+    symbols = {"first": first if size else BSS_VA, "second": BSS_VA + distance}
+    header = f"extern {game.split('[')[0]}[]; extern int second[];\n"
+    code, out = judge(GNU, header, near(game), near(source), symbols, bss_size=distance + 8)
+    assert code == 1 and LAYOUT in out
+
+
+@pytest.mark.parametrize(
+    ("game", "size", "distance"), [("short first[3]", 6, 8), ("char first[1]", 1, 4), ("char first[3]", 3, 4)]
+)
+def test_a_size_in_front_of_an_alignment_is_accepted_where_it_is_given(judge, game, size, distance):
+    symbols = {"first": {"va": BSS_VA, "size": size}, "second": BSS_VA + distance}
+    header = f"extern {game.split('[')[0]}[]; extern int second[];\n"
+    code, out = judge(GNU, header, near(game), near(game), symbols, bss_size=distance + 8)
     assert code == 0, out
 
 
@@ -187,3 +220,83 @@ VALUE = "typedef int F(int);\nint f(int a) { return a + ({ F hidden; (int)sizeof
 def test_a_name_that_leaves_no_trace_in_the_object_is_found(judge, name, source):
     code, out = judge(name, "int work(int);\n", source, source, {})
     assert code == 1 and LOCAL_EXTERN in out
+
+
+HIDDEN = "(int)sizeof(hidden_proto(1))"
+CALLED = f"int f(int a) {{ return a + {HIDDEN}; }}"
+IN_ENUM = f"enum {{ N = {HIDDEN} }};\nint f(int a) {{ return a + N; }}\n"
+DIVIDED = f"""typedef int F(int);
+F
+#ifdef NEVER_DEFINED
+*dummy;
+#else
+hidden_proto;
+{CALLED}
+#endif
+"""
+DIVIDED_INSIDE = """typedef int F(int);
+int f(int a)
+{
+  F
+#ifdef NEVER_DEFINED
+  *dummy;
+#else
+  hidden_proto;
+#endif
+  return a;
+}
+"""
+IN_BLOCK = f"int f(int a) {{ a += {HIDDEN}; if (0) {{ int hidden_proto = 0; a += hidden_proto; }} return a; }}\n"
+IN_VALUE = f"int f(int a) {{ return a + ({{ int hidden_proto = 1; hidden_proto; }}) + {HIDDEN}; }}\n"
+OF_NAME = "typedef __typeof__(work) F;\nint f(int a) { F hidden; return a + (int)sizeof(&hidden); }\n"
+OF_TYPE = "int f(int a) { __typeof__(int (int)) hidden; return a + (int)sizeof(&hidden); }\n"
+OF_POINTER = "int f(int a) { int (*p)(int) = 0; __typeof__(*p) hidden; return a + (int)sizeof(&hidden); }\n"
+ALL = (SHC, "shc_5.0_r26", GNU)
+
+
+@pytest.mark.parametrize(
+    ("name", "source"),
+    [(name, source) for source in (IN_ENUM, DIVIDED, DIVIDED_INSIDE, IN_BLOCK) for name in ALL]
+    + [(GNU, source) for source in (IN_VALUE, OF_NAME, OF_TYPE, OF_POINTER)],
+)
+def test_a_name_hides_nowhere_that_a_compiler_accepts(judge, name, source):
+    code, out = judge(name, "int work(int);\n", source, source, {})
+    assert code == 1 and LOCAL_EXTERN in out
+
+
+POINTER = "typedef int F(int);\nint f(int a) { __typeof__(F *) p = work; return p(a); }\n"
+OLD_STYLE = "int f(x, cb)\nint x;\nint cb(int);\n{\n  return cb(x);\n}\n"
+
+
+@pytest.mark.parametrize(("name", "source"), [(GNU, POINTER), *((name, OLD_STYLE) for name in ALL)])
+def test_pointers_to_functions_are_no_functions(judge, name, source):
+    code, out = judge(name, "int work(int);\n", source, source, {"work": TEXT_VA + 0x100})
+    assert code == 0, out
+
+
+# --- switches ------------------------------------------------------------------------------------
+
+
+def both_ways(code: bytes, base: int, entries: list[int]) -> list[list[int]]:
+    code_map = build_sh_code_map(code, base, ">", entries)
+    tables = {table for reach in code_map.reaches.values() for table in reach.tables}
+    return [sorted(len(t.targets) for t in found) for found in (sweep(code, base, ">").tables, tables)]
+
+
+@pytest.mark.parametrize(
+    ("value", "first", "last"), [("a", -5, 10), ("a", 10, 25), ("a", 200, 215), ("a & 15", 0, 15), ("a", 0, 159)]
+)
+@pytest.mark.parametrize("name", ALL)
+def test_every_case_of_a_compiled_switch_is_found(name, value, first, last):
+    cases = "".join(f"case {i}: g = b * {7 * i + 3}; h(g); break;\n" for i in range(first, last + 1))
+    source = f"extern int g; int h(int);\nint f(int a, int b) {{ switch ({value}) {{\n{cases}}} return g; }}\n"
+    unit = compile_once(compiler(name), source, ["-O2"] if name == GNU else []).unit()
+    code = next(section for section in unit.sections if section.executable)
+    assert both_ways(code.data, TEXT_VA, [TEXT_VA]) == [[last - first + 1]] * 2
+
+
+def test_every_switch_of_the_game_is_found():
+    if not ROBOPIT.is_file():
+        pytest.skip(f"{ROBOPIT} is missing")
+    tables = sweep(ROBOPIT.read_bytes(), 0x06000000, ">").tables
+    assert (len(tables), sum(len(table.targets) for table in tables)) == (110, 1307)

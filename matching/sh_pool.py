@@ -13,7 +13,6 @@ from typing import Iterable, Literal, Mapping, NamedTuple, Sequence
 from arch.sh_code import (
     NOP,
     DispatchTracker,
-    PoolLoad,
     Table,
     branch_of,
     halfwords,
@@ -118,45 +117,55 @@ class CodeText:
 
 
 def follow(text: CodeText, entry: int) -> Reach:
-    """The function at `entry`, by every way that its branches and switches can go."""
+    """The function at `entry`, by every way that its branches and switches can go. Where two ways
+    meet, only what holds on both does: code is read again if a later way knows less."""
     base, end, words, read, reach = text.base, text.end, text.words, text.read, Reach(entry)
+    known: dict[int, DispatchTracker] = {}  # at each instruction that is reached by itself
+    tables: dict[int, Table] = {}
     waiting = [(entry, DispatchTracker(read))]
     while waiting:
         pc, tracker = waiting.pop()
-        while base <= pc < end and pc not in reach.code:
+        while base <= pc < end:
+            if pc in known:
+                if not known[pc].meet(tracker, pc):
+                    break
+                tracker = known[pc].went(False)
+            else:
+                known[pc] = tracker.went(False)
             word = words[(pc - base) // 2]
-            reach.code.add(pc)
-            _note_load(reach, pool_load(word, pc), pc)
+            _note(reach, word, pc)
             branch, dispatch = branch_of(word, pc), tracker.step(pc, word)
             if branch is None:
                 pc += 2
                 continue
             if branch.delayed and pc + 2 < end:
                 slot = words[(pc + 2 - base) // 2]
-                reach.code.add(pc + 2)
+                _note(reach, slot, pc + 2)
                 reach.slots.add(pc + 2)
-                _note_load(reach, pool_load(slot, pc + 2), pc + 2)
                 if branch_of(slot, pc + 2) is None:
                     tracker.step(pc + 2, slot)
             if dispatch and (table := read_table(dispatch, read, base, end)):
-                reach.tables.append(table)
-                waiting += [(target, DispatchTracker(read)) for target in table.targets]
+                tables[pc] = table
+                waiting += [(target, tracker.went(True)) for target in table.targets]
             if branch.target is not None:
                 if branch.kind == "bsr":
                     reach.calls.add(branch.target)
                 elif base <= branch.target < end:
-                    waiting.append((branch.target, tracker.copy()))
+                    waiting.append((branch.target, tracker.went(True)))
                 else:
                     reach.leaves.add(branch.target)
             if not branch.falls_through:
                 break
+            tracker = tracker.went(False)
             pc += 4 if branch.delayed else 2
+    reach.tables += tables.values()
     return reach
 
 
-def _note_load(reach: Reach, load: PoolLoad | None, pc: int) -> None:
-    if load:
+def _note(reach: Reach, word: int, pc: int) -> None:
+    if pc not in reach.code and (load := pool_load(word, pc)):
         reach.refs.append(PoolRef(pc, load.address, load.width))
+    reach.code.add(pc)
 
 
 def build_sh_code_map(

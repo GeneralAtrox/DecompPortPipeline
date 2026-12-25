@@ -47,7 +47,7 @@ class ShFunction(NamedTuple):
 class ShTu:
     """Where the game has one source file. `places` maps the names of its sections, such as
     `.data`, to addresses; the code goes to `va_start`. `bss_size` is the room for `.bss` and
-    common symbols; without it each of those must be in `symbol_sizes`.
+    common symbols, and settles the size of one; the others must be in `symbol_sizes`.
     `fill` is what the linker put into the gaps of the code, if not what the object says.
 
     Every section with bytes needs its size too, or a shorter one would pass: that of `.rodata` and

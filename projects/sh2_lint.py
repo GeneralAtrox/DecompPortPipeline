@@ -16,18 +16,18 @@ from core.cleanroom import assert_clean_room_path
 from formats import ObjectUnit
 from matching.sh_verify import UNMAPPED, ShTu, unmapped_in
 from projects.sh2_c_text import CText, Directive, Token, read_c
-from projects.sh2_compiler_names import COMPILER_HEADERS, COMPILER_TYPES, header_names, is_runtime
+from projects.sh2_compiler_names import COMPILER_HEADERS, header_names, is_runtime
 from projects.sh2_declared import (
     TYPE_WORDS,
-    Names,
     file_level,
     opened,
     tags,
     typedefs,
     without_attributes,
 )
-from projects.sh2_foreign import foreign_names
+from projects.sh2_foreign import Shared, foreign_names, read_shared
 from projects.sh2_macros import MacroError, Macros, Stands, expansions, macros_of, moving_conditions, own_names
+from projects.sh2_splits import per_branch
 
 DUPLICATE_TYPE = "ERR_LINT_DUPLICATE_TYPE"
 LOCAL_EXTERN = "ERR_LINT_LOCAL_EXTERN"
@@ -254,7 +254,7 @@ class Workspace:
 
     headers: Mapping[str, CText]
     sources: Mapping[str, CText]
-    shared: Names
+    shared: Shared
     problems: tuple[LintFinding, ...] = ()
 
     def included(self, name: str) -> set[str]:
@@ -281,17 +281,16 @@ class Workspace:
 
 def read_workspace(headers: Mapping[str, bytes], sources: Mapping[str, bytes]) -> Workspace:
     texts = {name: read_c(name, headers[name]) for name in sorted(headers)}
-    shared, problems = Names(types=set(COMPILER_TYPES)), []
+    declared, problems = [], []
     macros = macros_of(texts.values())
-    # Twice, because a declaration may use a type of a header that comes later in this order.
-    for text in (*texts.values(), *texts.values()):
+    for text in texts.values():
         try:
             for tokens in expansions(text.tokens, macros):
-                shared.add(without_attributes(tokens))
+                declared.append(without_attributes(per_branch(tokens)[0]))
         except MacroError as error:
             problems.append(LintFinding(UNREADABLE, text.path, 1, str(error)))
     read = {name: read_c(name, sources[name]) for name in sorted(sources)}
-    return Workspace(texts, read, shared, tuple(problems))
+    return Workspace(texts, read, read_shared(declared), tuple(problems))
 
 
 def _extern_macros(files: Iterable[CText]) -> set[str]:
@@ -327,11 +326,12 @@ def lint_externals(unit: ObjectUnit, space: Workspace, source: str) -> tuple[Lin
 
     GNU C makes `int x;` a common symbol, which is the `x` of another file if one defines it. So
     this may be a name of another file too, and a header must have it as well."""
-    known = space.shared.functions | space.shared.variables
+    names = space.shared.names
+    known = names.functions | names.variables
     known |= header_names(space.included(source) - set(space.headers))
     undefined = {s.name for s in unit.symbols if s.storage_class == "undefined" and s.name}
     foreign = {name for name in undefined - known if not is_runtime(name, unit.format_name)}
-    common = {s.name for s in unit.symbols if s.storage_class == "common"} - space.shared.variables
+    common = {s.name for s in unit.symbols if s.storage_class == "common"} - names.variables
     found = [(name, f"the object needs {name}, which no shared header declares") for name in foreign]
     found += [
         (name, f"{name} has no initial value and may be another file's, but no shared header declares it")

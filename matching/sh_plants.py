@@ -13,6 +13,7 @@ from formats.elf import parse_elf_object
 from formats.sysrof import parse_sysrof_object
 from matching import sh_fixtures as fx
 from matching.sh_fixtures import BSS, DATA, Content, Fixture, Reloc, patched, words
+from matching.sh_confirm_plants import CONFIRM_CONTROLS, CONFIRM_FAULTS
 from matching.sh_gate_plants import GATE_CONTROLS, GATE_FAULTS
 from matching.sh_outcomes import (
     ACTOR,
@@ -275,6 +276,7 @@ FAULTS: dict[str, Callable[[], list[Outcome]]] = {
     "padding_kind_mismatch": _wrong_padding,
     **REVIEW_FAULTS,
     **GATE_FAULTS,
+    **CONFIRM_FAULTS,
 }
 
 
@@ -307,6 +309,7 @@ CONTROLS: dict[str, Callable[[], list[str]]] = {
     "sh_coff_shared_pool_standin": _pair_errors,
     **REVIEW_CONTROLS,
     **GATE_CONTROLS,
+    **CONFIRM_CONTROLS,
 }
 
 
