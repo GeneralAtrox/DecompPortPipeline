@@ -10,7 +10,7 @@ from symbols.plant_report import judge_plants
 
 @pytest.mark.parametrize("group", ATTEMPT_GROUPS)
 def test_no_planted_fault_survives_and_no_control_is_refused(work, group):
-    if group == "best msvc" and not has_msvc():
+    if group.endswith("msvc") and not has_msvc():
         pytest.skip("MSVC 6 of bw1-decomp is not here")
     report = judge_plants(*ATTEMPT_GROUPS[group](work))
     assert report.passed, (report.survived, report.refused_controls)

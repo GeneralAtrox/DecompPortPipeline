@@ -171,3 +171,26 @@ def test_dp_wave_runs_a_prepared_project(work):
     again = run("wave", "--project", str(path), "--wave", wave_id, "--json")
     assert again.returncode == 0, again.stdout + again.stderr
     assert json.loads(again.stdout)["matched"] == 1, again.stdout
+
+
+def test_dp_wave_says_why_a_function_stays_open(work):
+    """On the console, in the report and in the ledger's file, with the same words."""
+    path, name = project(work)
+    prepared = run("prepare", "--project", str(path), "--no-ghidra")
+    assert prepared.returncode == 0, prepared.stdout + prepared.stderr
+    packets = path.parent / ".work" / "prepare"
+    row = json.loads((packets / "index.json").read_bytes())["functions"][0]
+    for starter, said in (
+        ("int f(Town* town) { return 0; }\n", "last check: V1: compile error: work.cpp(1) : error C"),
+        ("int g;\n", "FormatError: no symbol "),  # 6D raises it
+    ):
+        (packets / row["starter"]).write_text(starter, encoding="utf-8")
+        shown = run("wave", "--project", str(path))
+        assert shown.returncode == 0, shown.stdout + shown.stderr
+        entry = read_ledger(path.parent).functions[name]
+        assert entry.outcome == "UNMATCHED" and entry.reason.startswith(said), entry
+        assert len(entry.reason) <= 240 and f"{name}  ({entry.reason})\n" in shown.stdout, shown.stdout
+        kept = json.loads((path.parent / "state" / "wave_ledger.json").read_bytes())
+        assert kept["functions"][name]["reason"] == entry.reason
+    listed = json.loads(run("wave", "--project", str(path), "--json").stdout)
+    assert listed["functions"][name]["reason"] == entry.reason

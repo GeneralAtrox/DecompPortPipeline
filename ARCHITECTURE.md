@@ -131,6 +131,7 @@ D:\DecompilePipeline\
 │   ├── attempt_fixture.py        # Waves over one function with a table for a verifier, for the two below
 │   ├── attempt_plants.py         # Best sources that were changed or come from tampering, noted ratios and old failures that must not be believed
 │   ├── attempt_wave_plants.py    # The same over several waves: builds without an answer, near misses that lock the worker out, two policies, links, and headers read too often
+│   ├── reason_plants.py          # Open functions whose reason is empty, wrong or written over what an outcome says already, to reject
 │   ├── escape_plants.py          # Sources that include themselves, and inline functions of their own, to reject
 │   ├── definition_plants.py      # Definitions in unusual forms to reject, and headers' functions of the same name to accept
 │   ├── live_header_plants.py     # Headers edited during or after a match, and compilers without an answer
@@ -179,6 +180,7 @@ D:\DecompilePipeline\
 │   ├── worker_local_http.py      # Which addresses a model server may have, and one bounded request to it
 │   ├── worker_local_plants.py    # Addresses, replies and clean-room texts that it must reject, on a planted server
 │   ├── orch_loop.py              # The subtiers of one function: 6A, 6B, 6C, 6D
+│   ├── failure_reason.py         # Why a function is still open: the last check's answer as one line of the ledger
 │   ├── orch_matched.py           # Matched sources on disk, and which of them still hold
 │   ├── orch_attempts.py          # What earlier waves tried on an open function: its best source, checked again before use, and what failed under the same headers
 │   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
@@ -312,6 +314,9 @@ D:\DecompilePipeline\
 │   ├── twin_cluster.py           # Identical / compiler-variant / patch-delta twin classes
 │   ├── broker_plants.py          # Faults that the broker, dossier and RAM brake must refuse
 │   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
+│   ├── starter_signature.py      # The prototype that a starter has: as the headers declare it, else as its mangled name says
+│   ├── starter_body.py           # A draft's body under that prototype: the declared names, and casts where a type is another
+│   ├── starter_plants.py         # Heads of other overloads, words that only stand in a class, and bodies that do not fit their head, to reject
 │   ├── dossier.py                # Compact <12 KB unit/function packet builder for workers & reviewers
 │   ├── delay_slots.py            # Stores in the delay slots of MIPS and SuperH, which a dossier warns of, and what SuperH forbids there
 │   ├── sh_pool.py               # Which halfword of SuperH code is an instruction, a constant, a switch entry or padding, and who uses it
@@ -682,6 +687,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 ### 4.4 `LedgerEntry` (`state/wave_ledger.json`)
 - `{outcome, match_ratio, closed_builds, attempts, output_tokens, reason, closed_by, matched_source_path, source_sha256, verdict_keys: {build_id: key}, padding_count, header_wave_id, allow_asm, allow_tuning, allow_tu_local_inline}`
 - `header_wave_id` is the content ID of the headers that a match was verified with (of the frozen copies with `--wave`, else of the live ones), and the `allow_*` are its source policy. A match that is taken over or compiled again gets those of the present wave. Older entries lack them and still load. `core/idiom_index.py` shows a match only under the headers that its entry names, and none that was allowed anything.
+- `reason` is never empty for a function that ends `UNMATCHED` or `MODE_B_CAPPED`, and `dp.py wave` prints it. After `last check: ` it has one line of at most 240 printable ASCII characters that says what the check of the best source found first (`failure_reason.py`): `V1: compile error: work.cpp(3) : error C2065: ...`, `V1: FormatError: no symbol ...`, `not compiled: ...` for what the policy refuses, or `V1: mismatch, 41.50% match; ...`. A header request's ID, what a worker tampered with and `no compiler here for ...` stay as they are; the last one is followed by the check only if the source gave no object in any build. What stands after `last check: ` is no blocker, so it grounds no Mode B in the audit.
 - The source of every match is kept in `.work/wave/matched/<safe_id>.cpp`. The next wave takes it without a compile or a token if its SHA-256 is the ledger's and the memo holds a PASS for every target build. If only the keys changed, it is compiled once more before anything else is tried. A match is taken from the ledger only when its own source fails. If the host can't check it, this wave says `RETRY` and the entry stays.
 
 ### 4.5 `AttemptRecord` (`state/attempts.jsonl`) and `state/best/<safe_id>[.<policy8>].cpp`
@@ -727,6 +733,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
   - **Class II (Compiler-Variant Twins):** identical source compiled under two known period compilers (e.g., `BW1W100` MSVC 6.4 vs `BW1W120` MSVC 6.5).
   - **Class III (Patch Deltas):** real control-flow/constant diff requiring `#ifdef` version guards.
 - Synthesizes starter C/C++ by fusing **Zword `0.2.3`** (fast Rust pseudocode, demangling, class layout) + **warm served Ghidra slot** (`~1 s`) + **aligned reference build pseudocode** (`-O0` debug ELF or PowerPC Mac PEF).
+- The head of a starter is the function's real prototype, not the decompiler's `uint32_t f(uint32_t value)` (`starter_signature.py`). First comes the declaration in the frozen headers, read uncut, with their spelling (`bool32_t`, `Town* town`) and without what only stands in a class (`virtual`, `static`, `extern`, default values). The mangled name picks the overload, as `overloads.py` reads it. If the headers have none, or more than one that may be meant, an MSVC name gives the types; if that can't say it either, the draft's head stays. The body takes over the declared names, and where the draft used another type it has a cast (`starter_body.py`).
 
 **Command:** `dp.py prepare --project <project.json> [--unit <unit or class>] [--wave <wave_id>] [--no-ghidra]` writes `.work/prepare/clusters.json` (always of the whole project), `index.json` (the functions of the last run) and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Types come from the asked wave, else the wave of `headers.json`, else the live headers. Without Zword the drafts come from the disassembly. `dp.py prepare --plant` runs the Phase 3 planted faults and those of the idiom index.
 

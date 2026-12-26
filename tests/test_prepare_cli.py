@@ -17,7 +17,10 @@ from core.header_mock import run_mock
 from core.header_snapshot import load_snapshot, snapshot_root, verify_snapshot_intact
 from core.onboard import ingest, open_workspace
 from core.onboard_headers import compile_flags, freeze_headers, header_roots, pch_header
+from core.prepare_types import MAX_TYPE_LINES, Types
 from matching.dossier import MAX_DOSSIER_BYTES
+from matching.starter import pretty_name
+from matching.starter_signature import prototype_of
 from tests.test_symbol_gates_plants import REFERENCE, TARGET, program, symbols_txt
 
 plant = pytest.mark.plant
@@ -252,3 +255,19 @@ def test_plant_header_root_that_may_not_be_read(work, roots):
     result = run("onboard", "--project", str(project), "--until", "headers")
     assert result.returncode == 2, result.stdout + result.stderr
     assert not (project.parent / "state").exists()
+
+
+def test_a_prototype_is_found_behind_the_lines_that_a_dossier_has_room_for(work):
+    many = "".join(f"    void Before{i}(int a);\n" for i in range(MAX_TYPE_LINES + 20))
+    text = f"class Town;\nclass Path\n{{\npublic:\n{many}    static bool Make(Town* town, int routes);\n}};\n"
+    (work / "Path.h").write_text(text, encoding="utf-8")
+    (work / "Free.h").write_text("class Town;\nbool IsNear(Town* town, float distance = 1.0f);\n", encoding="utf-8")
+    types = Types([work], {})
+    for symbol, wanted in (
+        ("?Make@Path@@SA_NPAVTown@@H@Z", "bool Path::Make(Town* town, int routes)"),
+        ("?IsNear@@YA_NPAVTown@@M@Z", "bool IsNear(Town* town, float distance)"),
+    ):
+        assert not any("Make" in line for line in types.of(symbol))
+        assert prototype_of(symbol, pretty_name(symbol), types.header_of(symbol)).head == wanted
+    assert types.header_of("?Make@Nowhere@@SA_NXZ") == () == types.header_of("?Nothing@@YAXXZ")
+    assert Types([], {}).header_of("?IsNear@@YA_NPAVTown@@M@Z") == ()

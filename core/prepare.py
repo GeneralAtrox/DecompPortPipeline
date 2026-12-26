@@ -174,6 +174,7 @@ def _packet(
     reference: Reference | None,
     facts: dict[str, object],
     vas: dict[str, int],
+    header: tuple[str, ...],
 ) -> tuple[str, str, tuple[str, ...]]:
     """The dossier, the starter and what the analysis could not do."""
     analysis = _analyse(broker, function, reference)
@@ -190,6 +191,7 @@ def _packet(
         reference_symbols=reference.program.names if reference else None,
         vas=vas,
         facts=facts,
+        header=header,
     )
     return dossier.markdown, starter.source_code, analysis.notes
 
@@ -278,7 +280,7 @@ def prepare(
             "types": types.of(function.name),  # read here: the tree is not for several threads
             "hints": (*types.hints(seen), *_rewrites(index, compiler, seen.features.tags)),
         }
-        jobs.append((program, function, facts, vas))
+        jobs.append((program, function, facts, vas, types.header_of(function.name)))
 
     broker = broker_factory(assert_clean_room_path(workspace.root / ".work" / "broker"), ghidra)
     try:
@@ -289,7 +291,7 @@ def prepare(
         workers = load_config(REPO / "config.json").worker_limits.get("compile", 4)
         with ThreadPoolExecutor(workers) as pool:
             packets = pool.map(
-                lambda job: _packet(broker, job[0], job[1], reference, job[2], job[3]), jobs
+                lambda job: _packet(broker, job[0], job[1], reference, *job[2:]), jobs
             )
             rows, notes = _write_packets(folder, jobs, packets)
     finally:
@@ -325,7 +327,7 @@ def prepare(
 def _write_packets(folder: Path, jobs: list, packets) -> tuple[list[dict], dict[str, int]]:
     """Each packet as it comes, and how often each source was missing."""
     rows, notes = [], {}
-    for (program, function, facts, _), (markdown, starter, missing) in zip(jobs, packets):
+    for (program, function, facts, *_), (markdown, starter, missing) in zip(jobs, packets):
         home = Path("units", slug(function.unit), slug(function.name))
         data = markdown.encode("utf-8")
         atomic_write_bytes(folder / home / "dossier.md", data)

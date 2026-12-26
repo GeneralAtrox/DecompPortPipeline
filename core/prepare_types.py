@@ -26,6 +26,7 @@ from core.onboard_headers import current_wave, header_roots
 from core.prepare_inputs import scope_of
 from matching.dossier import MAX_HINT_BYTES, InlineFunction, inline_functions, inline_hint, macro_hint
 from matching.starter import codewarrior_parameters, pretty_name
+from symbols.neutral_names import neutral_name
 
 MAX_TYPE_LINES = 60
 MAX_OWN_INLINE_BYTES = 900  # of the bodies that follow a lean header
@@ -159,6 +160,7 @@ class Types:
     def __init__(self, roots: Sequence[Path], defines: dict[str, str]) -> None:
         self._tree = HeaderTree(HeaderSources(roots), defines) if roots else None
         self._known: dict[str, tuple[str, ...]] = {}
+        self._uncut: dict[str, tuple[str, ...]] = {}
         self._classes: dict[int, _Class] = {}
         self._inlines: dict[str, list[InlineFunction]] = {}
 
@@ -172,6 +174,18 @@ class Types:
         follow with theirs, wherever in the class they stand."""
         return self._lines(scope_of(name))
 
+    def header_of(self, name: str) -> tuple[str, ...]:
+        """The same header uncut, or the headers that write of a function without a class. That is no
+        text for a dossier: a starter's prototype is looked for in it."""
+        if scope := scope_of(name):
+            self._lines(scope)
+            return self._uncut.get(scope, ())
+        sources, own = self._tree and self._tree.sources, neutral_name(name) or name
+        if sources and own not in self._uncut:
+            found = [sources.texts[path] for path, words in sources.words.items() if own in words]
+            self._uncut[own] = tuple(line for text in found for line in text.splitlines())
+        return self._uncut.get(own, ())
+
     def _lines(self, scope: str) -> tuple[str, ...]:
         if self._tree is None or not scope:
             return ()
@@ -180,6 +194,7 @@ class Types:
                 text = project_classes(self._tree, [scope]).text
             except (UnitNotFound, ValueError):
                 text = ""
+            self._uncut[scope] = tuple(text.splitlines())
             lines = [x for x in text.splitlines() if x.strip() and x.lstrip()[:2] not in _ASIDE]
             if len(lines) > MAX_TYPE_LINES:
                 lines = [*lines[:MAX_TYPE_LINES], f"… {len(lines) - MAX_TYPE_LINES} more lines"]

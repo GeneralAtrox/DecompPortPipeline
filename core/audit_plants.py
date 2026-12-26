@@ -216,6 +216,10 @@ FAULTS: Mapping[str, tuple[str, Callable[[Path], object]]] = {
     "Mode B outcome that nothing blocks": (
         "mode-b-ungrounded", lambda r: record_entry(r, "?Eat@Hut@@QAEXXZ", LedgerEntry("MODE_B_CAPPED")),
     ),
+    "Mode B outcome that only says what the last source did wrong": (
+        "mode-b-ungrounded", lambda r: record_entry(
+            r, "?Eat@Hut@@QAEXXZ", LedgerEntry("MODE_B_CAPPED", reason="last check: B1: compile error: C2065")),
+    ),
     "Mode B as the default, with no blocker": (
         "mode-b-ungrounded", edit_project(lambda p: p.update(default_mode="mode_b")),
     ),

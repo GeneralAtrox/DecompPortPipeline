@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from core.broker_zword import is_placeholder_pseudocode
+from matching.starter_body import WRITTEN, with_prototype
+from matching.starter_signature import prototype_of
 from symbols.neutral_names import neutral_name
 
 _PLACE = re.compile(
@@ -32,10 +34,6 @@ _CW_BASIC = {
     "x": "long long", "f": "float", "d": "double", "w": "wchar_t", "e": "...",
 }  # fmt: skip
 _MACHINE_NAME = r"param_\d+|arg_?\d+|stack_[0-9a-f]+"
-_WRITTEN = (  # a name whose address is taken, or that gets another value
-    r"(?<![\w)\]])\s*&\s*{name}\b(?!\s*(?:\[|->))|(?:\+\+|--)\s*{name}\b|\b{name}\s*(?:\+\+|--)"
-    r"|(?<![*\w])\s*\b{name}\s*(?:[-+*/|&^%]|<<|>>)?=(?!=)"
-)
 _QUALIFIERS = frozenset("const volatile unsigned signed struct class enum".split())
 _PLAIN_NAMES = {
     "bool": "flag", "float": "amount", "double": "amount", "void": "data", "wchar_t": "letter",
@@ -168,7 +166,7 @@ def _give_this(code: str) -> str:
     kind, name = declared[1].strip(), declared[2]
     head = head[: declared.start()] + "(" + head[declared.end() :]
     head = re.sub(r"__(?:thiscall|fastcall)\s+", "", head)
-    if re.search(_WRITTEN.format(name=name), body):  # `this` itself cannot be written
+    if re.search(WRITTEN.format(name=name), body):  # `this` itself cannot be written
         body = re.sub(rf"\b{name}\b", "cursor", body)
         return head + body.replace("{", f"{{\n  {kind} cursor = ({kind})this;", 1)
 
@@ -278,9 +276,11 @@ def synthesize_starter(
     build_id: str = "",
     ref_build_id: str = "",
     types: Sequence[str] = (),
+    header: Sequence[str] = (),
 ) -> StarterResult:
     """Fuse the sources. `symbols` maps the target build's addresses to mangled names, and `types`
-    are lines of the project's headers, which name the parameters."""
+    are lines of the project's headers, which declare the function and name its parameters. They may
+    be cut to a dossier's size: `header` is then the text that the prototype is looked for in."""
     start = time.perf_counter()
     symbols = dict(symbols or {})
     if zword_code and is_placeholder_pseudocode(zword_code):
@@ -289,6 +289,7 @@ def synthesize_starter(
     class_name, _, _ = display.rpartition("::")
     used: list[str] = []
     parameters = codewarrior_parameters(reference_name or symbol_name)
+    prototype = prototype_of(symbol_name, display, header or types)
     if ghidra_code:
         base, code, confidence = "ghidra", ghidra_code.strip(), 0.55
     elif zword_code:
@@ -308,18 +309,23 @@ def synthesize_starter(
         if symbol_name.startswith("?"):  # the mangled name says; a decompiler only guesses
             member = bool(class_name) and bool(_MSVC_THISCALL.search(symbol_name))
         else:
-            member = bool(class_name) and "__thiscall" in code
+            member = bool(class_name) and ("__thiscall" in code or bool(prototype and prototype.is_member))
         if member:
             code = _give_this(code)
-        known = declared_names(types, display, None if parameters is None else len(parameters))
-        code = _name_parameters(code, member, known, parameters or (), local_names or {})
+        if prototype is None:
+            known = declared_names(types, display, None if parameters is None else len(parameters))
+            code = _name_parameters(code, member, known, parameters or (), local_names or {})
         code = _GHIDRA_TYPE.sub(lambda m: _GHIDRA_TYPES[m[1]], code)
         code = name_places(code, symbols)
         confidence -= 0.15 if unsure else 0.0
+    if prototype is not None:  # last, as nothing above may touch the words of a header
+        code = with_prototype(code, prototype, local_names or {}, parameters or (), name_for)
     if symbols:
         used.append("symbols")
 
     notes = [f"Unverified draft from {base}: {display} ({build_id or 'target'} @ 0x{va:08X})."]
+    if prototype is not None:
+        notes.append(f"Its prototype is that of {prototype.origin}.")
     if reference_code or reference_name:
         label = f"reference:{ref_build_id or 'build'}"
         used.append(label)

@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from core.failure_reason import open_reason
 from core.header_requests import enqueue_request
 from core.orch_support import with_backoff
 from core.orch_types import (
@@ -153,7 +154,7 @@ def match_function(
                 name = found.request.request_id
                 return stopped("HEADER_REQUEST", ratio, name, found.padding, Candidate(source, check))
     outcome = "MODE_B_CAPPED" if task.is_capped else "UNMATCHED"
-    return stopped(outcome, ratio, absent, best=Candidate(source, check))
+    return stopped(outcome, ratio, open_reason(absent, check), best=Candidate(source, check))
 
 
 def _worker_session(

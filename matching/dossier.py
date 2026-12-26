@@ -319,9 +319,11 @@ def prepare_function(
     reference_symbols: Mapping[int, str] | None = None,
     vas: Mapping[str, int] | None = None,
     facts: Mapping[str, object] | None = None,
+    header: Sequence[str] = (),
 ) -> tuple[StarterResult, DossierPacket]:
     """Starter and dossier for one analysed function. `facts` are further DossierInput fields,
-    such as twin_class, compiler, mode_cap, callers, vtable_slot, asserts and types."""
+    such as twin_class, compiler, mode_cap, callers, vtable_slot, asserts and types,
+    and `header` is the uncut text of the headers that declare the function."""
     va = analysis.va
     reference_symbols = reference_symbols or {}
     disassembly = annotate_disassembly(arch, code, va, symbols, max_lines=len(code))
@@ -343,6 +345,7 @@ def prepare_function(
         build_id=build_id,
         ref_build_id=ref_build_id,
         types=tuple((facts or {}).get("types", ())),
+        header=header,
     )
     targets = dict.fromkeys(get_adapter(arch).extract_outgoing_refs(code, va))
     callees = [
