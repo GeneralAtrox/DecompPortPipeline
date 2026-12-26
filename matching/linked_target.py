@@ -36,6 +36,8 @@ from matching.reloc_compare import is_real_name, stated_address, without_local_i
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
 _LOW = "R_PPC_ADDR16_LO"
 _UNKNOWN = "unresolved"
+# The sections that a linker reaches through each register of small data.
+_SMALL_DATA_BANKS = {2: frozenset({".sdata2", ".sbss2"}), 13: frozenset({".sdata", ".sbss"})}
 # Offsets in the thread's block, which `fs` leads to. The C run-time defines the names, and no map
 # lists them.
 _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
@@ -248,6 +250,9 @@ class LinkedTarget:
             )  # fmt: skip
         base = address - site.addend & self._wrap
         section = self._section(base, len(site.target_const_bytes or b""))
+        bank, held_by = _SMALL_DATA_BANKS.get(register), self._section_name(base, section)
+        if bank and held_by and held_by not in bank:
+            return address_site(site.offset, site.kind, address)  # no linker writes that
         storage = self._storage(site, base, section, register)
         # Each file has its own copy of a `static` constant, and symbols.txt may not list them all.
         has_copies = site.is_local and storage == "const"
@@ -281,6 +286,16 @@ class LinkedTarget:
         except FormatError:
             return None
 
+    def _listed_section(self, address: int) -> str | None:
+        places = self._sections.items()
+        return next((name for name, (start, size) in places if start <= address < start + size), None)
+
+    def _section_name(self, address: int, section: SectionView | None) -> str | None:
+        """The original name of the section at `address`, where that is known. A .dol does not tell:
+        its `.bss` may hold `.sbss` and `.sbss2` too."""
+        is_named = section is not None and section.access_known and self.image.format_name != "dol"
+        return self._listed_section(address) or (section.name if is_named else None)
+
     def _storage(
         self, site: RelocSite, address: int, section: SectionView | None, register: int | None
     ) -> str:
@@ -291,9 +306,8 @@ class LinkedTarget:
             return "bss"
         if section.executable and site.target_kind not in ("const", "data"):
             return "code" if site.target_const_bytes else "address"
-        for name, (start, size) in self._sections.items():
-            if start <= address < start + size:
-                return "const" if name in READ_ONLY_NAMES else "data"
+        if name := self._listed_section(address):
+            return "const" if name in READ_ONLY_NAMES else "data"
         if section.access_known:
             return "const" if section.readonly else "data"
         if register in SMALL_DATA_REGISTERS:

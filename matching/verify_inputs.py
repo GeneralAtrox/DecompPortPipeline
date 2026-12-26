@@ -163,8 +163,8 @@ def _from_json(data: bytes, source: str, build: str | None, key: str | None) -> 
     """The names of one program in the `symbols.json` that `dp.py onboard` writes. It has no sizes."""
     try:
         content = loads_json(data)
-    except RecursionError:
-        raise FormatError(f"{source}: damaged symbols.json: nested too deeply") from None
+    except (ValueError, RecursionError) as detail:  # also of text that is not UTF-8
+        raise SchemaError(f"{source}: damaged symbols.json: {detail}") from None
     is_known = isinstance(content, dict) and content.get("schema") == SYMBOLS_SCHEMA
     require(is_known, f"{source}: not a symbols.json of `dp.py onboard`")
     builds = content.get("builds")

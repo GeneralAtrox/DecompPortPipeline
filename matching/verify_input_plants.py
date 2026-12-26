@@ -8,6 +8,7 @@ import struct
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+from core.codec import SchemaError
 from core.onboard import DREAMCAST_BASE
 from core.onboard_symbols import SYMBOLS_SCHEMA
 from core.schema import RelocSite, SliceRecord
@@ -25,14 +26,16 @@ _WORK = _DC + 0x40
 Checks = dict[str, Callable[[], bool]]
 
 
-def _refuses(text: str, action: Callable[[], object]) -> Callable[[], bool]:
+def _refuses(
+    text: str, action: Callable[[], object], error_type: type[ValueError] = ValueError
+) -> Callable[[], bool]:
     """Whether it ends as a ValueError that says so, which `dp.py verify` turns into exit code 2."""
 
     def check() -> bool:
         try:
             action()
         except ValueError as error:
-            return text in str(error)
+            return text in str(error) and isinstance(error, error_type)
         return False
 
     return check
@@ -86,7 +89,18 @@ def _list_faults() -> Checks:
         "map of a module": _refuses("gives offsets", _parses(_mwcc(module))),
         "section inside one that starts at 0": _refuses("gives offsets", _parses(below + row("_a", 0x60, 4))),
         "variable inside one of another section": _refuses("gives offsets", _parses(crossing)),
-        "names nested without end": _refuses("damaged", _parses(b'{"a":' + b"[" * 200_000)),
+        **{
+            name: _refuses("plant: damaged symbols.json: ", _parses(data), SchemaError)
+            for name, data in {
+                "names nested without end": b'{"a":' + b"[" * 200_000,
+                "symbols.json that ends early": _json({"V1": {"names": [good]}})[:-9],
+                "symbols.json with more behind it": _json({}) + b"}",
+                "symbols.json that is not UTF-8": _json({"V1": {}}).replace(b"V1", b"V\xff"),
+                "symbols.json in UTF-16": _json({}).decode().encode("utf-16-le"),
+                "symbols.json with a key twice": b'{"schema": 1, "schema": 1}',
+                "symbols.json with a number that is none": b'{"schema": NaN}',
+            }.items()
+        },
         **{name: _refuses(text, _parses(_json(content))) for name, (content, text) in damaged.items()},
     }
 
@@ -100,11 +114,13 @@ def _list_controls() -> Checks:
     })  # fmt: skip
     listed = row("_SDA_BASE_", 0x80208000, 0, ".sdata") + row("a", 0x80200000, 8, ".sdata")
     listed += row("b", 0x80200008, 0x9000, ".sbss")
+    onboarded = _json({"V1": {"build": "V1", "names": [{"symbol_id": "0x00500000", "name": "_a"}]}})
     return {
         "code that lies between constants": lambda: "$T267" in _parses(behind)().known,
         "map with the linker's `_SDA_BASE_`": lambda: "b" in _parses(anchors)().known,
         "list with `_SDA_BASE_`": lambda: "b" in _parses(listed)().known,
         "sizes of names, or of what is there": lambda: _sizes_are_found(),
+        "symbols.json with a byte-order mark": lambda: "_a" in _parses(b"\xef\xbb\xbf" + onboarded)().known,
     }
 
 

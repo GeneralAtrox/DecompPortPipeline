@@ -24,6 +24,7 @@ _SMAP = re.compile(r"^0x([0-9a-fA-F]+) (.+)$")
 _SN_FILE_DEPTH, _SN_SYMBOL_DEPTH = 16, 24  # spaces after the alignment column
 _BINMAP_RECORD, _BINMAP_NAME = 160, 152
 _CODE_SECTIONS = (".text", ".init", "text", ".code", "code")
+_NO_VARIABLE = ("", "label", "code", "jtbl_label")  # types of a list that say so, or say nothing
 
 
 def _kind(section: str, name: str, function: bool = False) -> str:
@@ -106,7 +107,8 @@ def parse_sn(lines: list[str], found: Collector) -> None:
 
 
 def parse_dtk(lines: list[str], found: Collector) -> None:
-    """`name = .section:0xADDR; // type:function size:0x40 scope:global`."""
+    """`name = .section:0xADDR; // type:function size:0x40 scope:global`. The lists of splat have the
+    same form, with `type:func` and no section."""
     symbols, external = [], 0
     for number, line in enumerate(lines, 1):
         if not line.strip():
@@ -120,10 +122,12 @@ def parse_dtk(lines: list[str], found: Collector) -> None:
             continue
         attributes = dict(n.split(":", 1) for n in (notes or "").split() if ":" in n)
         declared = attributes.get("type", "")
-        if declared == "function":
+        if declared in ("function", "func"):
             kind = "func"
+        elif declared in _NO_VARIABLE:
+            kind = "unknown"
         else:
-            kind = _kind(section or "", name, False) if declared else "unknown"
+            kind = _kind(section or "", name, False)
             kind = "data" if kind == "func" else kind
         size = int(attributes.get("size", "0"), 16)
         symbols.append(DebugSymbol(name, int(address, 16), size, kind, section or ""))

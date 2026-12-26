@@ -74,14 +74,17 @@ def _is_one_address(sides: list[tuple[RelocSite, Place]], mask: int) -> bool:
         is_placed = place.size > 0 and 0 <= place.va and place.va + place.size <= mask + 1
         if not (is_placed and 0 <= site.addend <= place.size and _is_variable(site, place)):
             return False
+        # Of each side by itself: the other one may be `extern`, and has no content to compare.
+        if site.target_kind == "unexpanded" or not _is_whole(site, place):
+            return False
     (one, first), (other, second) = sides
     if first.va + one.addend != second.va + other.addend:
         return False
     if ends := sum(site.addend == place.size for site, place in sides):
         starts = sum(site.addend == 0 for site, _ in sides)
-        return ends == starts == 1 and all(_is_whole(*side) for side in sides)
+        return ends == starts == 1
     kinds = {_storage(*side) for side in sides}
-    if len(kinds) != 1 or None in kinds or "unexpanded" in (one.target_kind, other.target_kind):
+    if len(kinds) != 1 or None in kinds:
         return False
     (outer_site, outer), (inner_site, inner) = sorted(sides, key=lambda side: side[1].va)
     start = inner.va - outer.va
@@ -90,10 +93,7 @@ def _is_one_address(sides: list[tuple[RelocSite, Place]], mask: int) -> bool:
     if not start and inner.size != outer.size:
         return False
     around, content = outer_site.target_const_bytes, inner_site.target_const_bytes
-    if around is None or content is None:
-        return True
-    is_whole = all(_is_whole(*side) for side in sides)
-    return is_whole and around[start : start + inner.size] == content
+    return around is None or content is None or around[start : start + inner.size] == content
 
 
 def prove_by_address(

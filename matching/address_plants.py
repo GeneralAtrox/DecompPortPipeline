@@ -1,7 +1,8 @@
 """Planted faults about one address for two names, for `dp.py verify --plant`: other sections of small
 data, functions, storage, content, sizes and the end of the address space.
 
-Each row is a target and a compiled reference, and the list of symbols that is said to prove them.
+Each row is a target and a compiled reference, and the list of symbols that is said to prove them. The
+rows of `BANK_FAULTS` are sections of a linked program that a register of small data does not reach.
 """
 from __future__ import annotations
 
@@ -10,9 +11,10 @@ import struct
 from typing import NamedTuple
 
 from core.schema import RelocSite, SliceRecord
-from formats.base import SectionView, SymbolDef
+from formats.base import READ_ONLY_NAMES, BinaryImage, SectionView, SymbolDef
 from formats.object_unit import ObjectUnit
 from matching.fast_verify import VerifyReport, verify_slice
+from matching.linked_target import LinkedTarget
 from matching.verify_inputs import parse_symbols
 
 X86, PPC = "x86_32", "ppc_32_be"
@@ -75,10 +77,21 @@ _OVER = row("_Low", 0, 4) + row("_High", 0xFFFFFFF0, 0x10) + row("_Over", 0xFFFF
 _WIDE = row("_A", _AT, 8) + row("_Wide", _AT + 4, 8) + row("_Tail", _AT + 4, 4)
 
 
+_CONSTANTS = row("_A", _AT, 8, ".rdata") + row("_B", _AT + 8, 8, ".rdata")
+_POINTER = (RelocSite(0, DIR32, "extern", "_x"),)
+
+
 def _const(name: str, content: bytes | None, addend: int = 0, **more: object) -> Ref:
     return Ref(name, addend, "const", content, **more)
 
 
+def _splat(kind: str) -> str:
+    """A `symbol_addrs.txt`, which names no sections: two of one kind, the second behind the first."""
+    rows = (("_A", _AT, 8), ("_B", _AT + 8, 4))
+    return "".join(f"{name} = 0x{va:08X}; // type:{kind} size:0x{size:X}\n" for name, va, size in rows)
+
+
+_CODE_TYPES = ("func", "label", "code", "jtbl_label")
 FAULTS = {
     "small data for small constants": Case(_NEXT, _END, _pair(".sdata", ".sdata2"), PPC),
     "small data for data that no register reaches": Case(_NEXT, _END, _pair(".sdata", ".data"), PPC),
@@ -108,6 +121,16 @@ FAULTS = {
     "end before a constant that is too short": Case(
         _const("_B", ONE), _END, row("_A", _AT, 8, ".rdata") + row("_B", _AT + 8, 8, ".rdata")
     ),
+    "constant cut short for an `extern` one": Case(_B, _const("_A", ONE), _same(".rdata", 8, 8)),
+    "target's constant cut short for an `extern` one": Case(_const("_B", ONE), _A, _same(".rdata", 8, 8)),
+    "empty constant for an `extern` one": Case(_B, _const("_A", b""), _same(".rdata")),
+    "constant with a pointer for an `extern` one": Case(
+        _B, _const("_A", bytes(4), pointers=_POINTER), _same(".rdata")
+    ),
+    "member of a constant that is cut short": Case(Ref("_Part"), _const("_Big", ONE, 4), _STRUCT),
+    "end before an object that was not expanded": Case(Ref("_B", 0, "unexpanded"), _END, _CONSTANTS),
+    "end of an object that was not expanded": Case(_NEXT, Ref("_A", 8, "unexpanded"), _CONSTANTS),
+    **{f"end of an `extern` {kind} without a section": Case(_NEXT, _END, _splat(kind)) for kind in _CODE_TYPES},
     "small variable for a large one": Case(_A, _B, _same(".data", 4, 64)),
     "end for the middle of another": Case(Ref("_Wide", 4), Ref("_A", 8), _WIDE),
     "end for the end of a member": Case(Ref("_Tail", 4), Ref("_A", 8), _WIDE),
@@ -124,10 +147,60 @@ CONTROLS = {
     "constant for an `extern` constant": Case(_B, _const("_A", ONE), _same(".rdata")),
     "two names of one constant": Case(_const("_B", ONE + TWO, 4), _const("_A", ONE + TWO, 4), _same(".rdata", 8, 8)),
     "member with a name of its own": Case(_const("_Part", TWO), _const("_Big", ONE + TWO, 4), _STRUCT),
+    "`extern` for a whole constant": Case(_const("_B", ONE), _A, _same(".rdata")),
+    "`extern` member of a whole constant": Case(Ref("_Part"), _const("_Big", ONE + TWO, 4), _STRUCT),
+    "end of a constant before a whole one": Case(_const("_B", ONE + TWO), _END, _CONSTANTS),
+    **{f"end of a {kind} without a section": Case(_NEXT, _END, _splat(kind)) for kind in ("object", "u32")},
     "end of the last variable but one": Case(
         _NEXT, _END, row("_A", 0xFFFFFFF0, 8) + row("_B", 0xFFFFFFF8, 8)
     ),
 }  # fmt: skip
+
+
+class Bank(NamedTuple):
+    """A variable of a linked program that `register` leads to, and what says which section it is in."""
+
+    register: int
+    section: str
+    by: str  # "list" of sections, the "file" itself, or "nothing"
+
+
+_BANKS = {2: (".sdata2", ".sbss2"), 13: (".sdata", ".sbss")}
+_BEYOND = {2: (".sdata", ".sbss", ".data", ".rodata"), 13: (".sdata2", ".sbss2", ".data", ".bss")}
+
+
+def _banks(sections: dict[int, tuple[str, ...]]) -> dict[str, Bank]:
+    return {
+        f"r{register} for `{name}`, which the {by} names": Bank(register, name, by)
+        for register, names in sections.items() for name in names for by in ("list", "file")
+    }  # fmt: skip
+
+
+BANK_FAULTS = _banks(_BEYOND)
+BANK_CONTROLS = _banks(_BANKS) | {
+    f"r{register} for {name} of a .dol without a list": Bank(register, section, "nothing")
+    for register in _BANKS for name, section in (("data", ".data5"), ("the one `.bss`", ".bss"))
+}
+
+
+def _linked(bank: Bank) -> VerifyReport:
+    """addi r3, register, 0; blr, and start-up code that sets both registers to the variable's address."""
+    high, low = _AT >> 16, _AT & 0xFFFF
+    start_up = (0x3C400000 | high, 0x38420000 | low, 0x3DA00000 | high, 0x39AD0000 | low)
+    code = struct.pack(">6I", 0x38600000 | bank.register << 16, 0x4E800020, *start_up)
+    is_bss, is_named = "bss" in bank.section, bank.by == "file"
+    # A .dol names nothing but its `.bss`, which holds all the zeroed sections in one.
+    name = bank.section if is_named or bank.by == "nothing" else ".bss" if is_bss else ".data5"
+    sections = (
+        SectionView(0, ".text", _CODE_AT, len(code), 0, code, executable=True),
+        SectionView(1, name, _AT, 8, 0, b"" if is_bss else bytes(8), bss=is_bss,
+                    readonly=is_named and name in READ_ONLY_NAMES, access_known=is_named or is_bss),
+    )  # fmt: skip
+    image = BinaryImage("elf" if is_named else "dol", PPC, "big", sections)
+    listed = {bank.section: (_AT, 8)} if bank.by == "list" else None
+    record = _record(_A, PPC)
+    target = LinkedTarget(image, {"_f": _CODE_AT, "_A": _AT}, listed)
+    return verify_slice(target.slice_for(record, size=record.size), record)
 
 
 def _bss_unit() -> ObjectUnit:
@@ -149,10 +222,11 @@ def _bss_unit() -> ObjectUnit:
 def address_faults() -> list[tuple[str, str, bool]]:
     """(architecture, name, whether it was rejected as another reference) of each fault."""
     found = []
-    for name, case in FAULTS.items():
-        report = verified(case)
+    reports = [(case.arch, name, verified(case)) for name, case in FAULTS.items()]
+    reports += [(PPC, name, _linked(bank)) for name, bank in BANK_FAULTS.items()]
+    for arch, name, report in reports:
         is_told = len(report.reloc_mismatches) == 1 and "refers to" in report.reloc_mismatches[0]
-        found.append((case.arch, name, report.exact_bytes and not report.verified and is_told))
+        found.append((arch, name, report.exact_bytes and not report.verified and is_told))
     is_static, _ = (site.is_local for site in _bss_unit().slice_symbol("_f").relocs)
     return [*found, (X86, "`static` variable in `.bss` taken for a public one", is_static)]
 
@@ -160,4 +234,5 @@ def address_faults() -> list[tuple[str, str, bool]]:
 def address_controls() -> dict[str, bool]:
     _, is_static = (site.is_local for site in _bss_unit().slice_symbol("_f").relocs)
     found = {name: verified(case).verified for name, case in CONTROLS.items()}
+    found |= {name: _linked(bank).verified for name, bank in BANK_CONTROLS.items()}
     return found | {"public variable in `.bss`": not is_static}
