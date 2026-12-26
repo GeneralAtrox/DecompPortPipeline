@@ -163,23 +163,29 @@ class Bank(NamedTuple):
     register: int
     section: str
     by: str  # "list" of sections, the "file" itself, or "nothing"
+    name: str = "_A"  # what the compiled function calls it
 
 
 _BANKS = {2: (".sdata2", ".sbss2"), 13: (".sdata", ".sbss")}
 _BEYOND = {2: (".sdata", ".sbss", ".data", ".rodata"), 13: (".sdata2", ".sbss2", ".data", ".bss")}
 
 
+_CALLED = {"": "_A", ", for a name that states the address": f"lbl_{_AT:08X}"}
+
+
 def _banks(sections: dict[int, tuple[str, ...]]) -> dict[str, Bank]:
     return {
-        f"r{register} for `{name}`, which the {by} names": Bank(register, name, by)
+        f"r{register} for `{name}`, which the {by} names{told}": Bank(register, name, by, called)
         for register, names in sections.items() for name in names for by in ("list", "file")
+        for told, called in _CALLED.items()
     }  # fmt: skip
 
 
 BANK_FAULTS = _banks(_BEYOND)
 BANK_CONTROLS = _banks(_BANKS) | {
-    f"r{register} for {name} of a .dol without a list": Bank(register, section, "nothing")
+    f"r{register} for {name} of a .dol without a list{told}": Bank(register, section, "nothing", called)
     for register in _BANKS for name, section in (("data", ".data5"), ("the one `.bss`", ".bss"))
+    for told, called in _CALLED.items()
 }
 
 
@@ -198,7 +204,7 @@ def _linked(bank: Bank) -> VerifyReport:
     )  # fmt: skip
     image = BinaryImage("elf" if is_named else "dol", PPC, "big", sections)
     listed = {bank.section: (_AT, 8)} if bank.by == "list" else None
-    record = _record(_A, PPC)
+    record = _record(Ref(bank.name), PPC)
     target = LinkedTarget(image, {"_f": _CODE_AT, "_A": _AT}, listed)
     return verify_slice(target.slice_for(record, size=record.size), record)
 

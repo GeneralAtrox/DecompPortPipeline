@@ -252,7 +252,8 @@ class LinkedTarget:
         section = self._section(base, len(site.target_const_bytes or b""))
         bank, held_by = _SMALL_DATA_BANKS.get(register), self._section_name(base, section)
         if bank and held_by and held_by not in bank:
-            return address_site(site.offset, site.kind, address)  # no linker writes that
+            # No linker writes that. It is no address either, which a name such as `lbl_80310B3C` would match.
+            return RelocSite(site.offset, site.kind, "address", f"{held_by} through r{register}")
         storage = self._storage(site, base, section, register)
         # Each file has its own copy of a `static` constant, and symbols.txt may not list them all.
         has_copies = site.is_local and storage == "const"
