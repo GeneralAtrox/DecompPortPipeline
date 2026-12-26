@@ -19,7 +19,6 @@ from projects.bw1_change import refuse_options
 from projects.bw1_layout import WINDOWS_BUILDS
 from projects.bw1_project_copy import ARCHIVER, PATCHED, ProjectCopy, unpack
 from projects.bw1_project_copy import git_bytes as _git
-from projects.dtk_files import units_of_splits
 from projects.ninja_graph import Edge, edge_key
 
 _CONFIG = re.compile(r"config/([^/]+)/(?:[^/]+/)?(?:symbols\.txt|splits\.txt|config\.yml)")
@@ -92,23 +91,19 @@ def _configured(root: Path, built: Path, build: str, ref: str | None, folder: Pa
     unpack(root, ref, folder, _CONFIGURED)
     copy = ProjectCopy(built, build, folder, fallback=main_checkout(root))
     copy.configure()
-    return copy, lib_objects((folder / "build" / build / "config.yml").read_text(encoding="utf-8"))
-
-
-def _linked(copy: ProjectCopy, module: str | None, found: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    """Without the objects that no rule makes and no splits.txt of the build names: configure.py lists some that only
-    another build links. The host's build/ may have them, from that other build, and dtk has no use for them."""
-    splits = copy.folder / "config" / copy.build / (module or "") / "splits.txt"
-    units = set(units_of_splits(splits)) if splits.is_file() else set()
-    return [(unit, path) for unit, path in found if edge_key(path) in copy.graph or unit in units]
+    listed = lib_objects((folder / "build" / build / "config.yml").read_text(encoding="utf-8"))
+    # The list spans versions. A splits.txt entry alone cannot supply a missing extraction rule.
+    return copy, {module: [(unit, path) for unit, path in found if copy.from_originals(path)] for module, found in listed.items()}
 
 
 def split_inputs(root: Path, built: Path, build: str, ref: str | None, folder: Path) -> tuple[dict, Path | None]:
     """The library objects that the configure.py of `ref` gives dtk, and the program that it reads, both made in `folder`
     from the originals in `built`."""
     copy, listed = _configured(root, built, build, ref, folder)
-    listed = {module: _linked(copy, module, found) for module, found in listed.items()}
-    objects = {module: [(unit, copy.input(path)) for unit, path in found] for module, found in listed.items()}
+    objects = {
+        module: [(unit, copy.input(path)) for unit, path in found if copy.has_member(path)]
+        for module, found in listed.items()
+    }
     if missing := [str(path) for found in objects.values() for _, path in found if not path.is_file()]:
         raise AdapterError(f"{len(missing)} library objects are not here: {', '.join(missing[:3])}")
     texts = {module: [(unit, path.as_posix()) for unit, path in found] for module, found in objects.items()}

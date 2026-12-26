@@ -20,9 +20,8 @@ import json
 import subprocess
 import sys
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from functools import cache
 from pathlib import Path, PurePosixPath
 
 if not __package__:  # run by its path: the folder above `projects` is what it is imported from
@@ -34,12 +33,12 @@ from modes.lint_text import Finding
 from modes.mode_a_lint import SOURCES, LintPolicy, LintReport, UnitManifest, lint_change
 from projects.base import AdapterError, GateCheck
 from projects.bw1_change import Change
-from projects.bw1_cli import add_bw1_commands
+from projects.bw1_cli import BASE, add_bw1_commands
 from projects.bw1_comments import COMMENTS
-from projects.bw1_data_lint import check_wave_members, lint_bw1_data, placed_in_headers
+from projects.bw1_data_lint import check_wave_members, lint_bw1_data, placed_in, placed_in_headers
 from projects.bw1_layout import THIRD_PARTY
 from projects.bw1_mac_null import check_wave_mac_annotations, lint_bw1_mac_null
-from projects.bw1_project_copy import git_bytes, unpack
+from projects.bw1_project_copy import git_bytes
 from projects.waves import CONFIGURE, files_of_unit, sources_at
 
 LINT = LintPolicy(
@@ -50,7 +49,6 @@ LINT = LintPolicy(
     allow_tu_local_inline=False,
 )
 NAME = "mode-a-lint"
-BASE = "origin/main"
 BAD_INPUT = 2
 _TREES = ("src", "include")
 _SHOWN = 400
@@ -108,6 +106,14 @@ def _manifest(change: Change, folder: Path) -> UnitManifest:
     return UnitManifest.read(folder, sources_at(change.root, change.old))
 
 
+def _headers(change: Change) -> Iterator[tuple[str, str]]:
+    """An address may be in an unchanged, unrelated header. Only headers with extern declarations can excuse a ban."""
+    assert change.ref is not None
+    names = git_bytes(change.root, "grep", "-lz", "-F", "extern", change.ref, "--", ":(icase,glob)src/**/*.h", ok=(0, 1))
+    paths = (name.removeprefix(f"{change.ref}:") for name in names.decode("utf-8", "replace").split("\0") if name)
+    yield from change.after(paths).items()
+
+
 def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
     """`paths` are the only files that are judged, if there are any."""
     whole = {path for unit in change.newly_matching for path in files_of_unit(unit)}
@@ -117,22 +123,16 @@ def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
         return ChangeLint(change, change.newly_matching, {})
     before = {path: text for path, text in change.before(files).items() if path not in whole}
     with short_temp_dir(f"dp-bw1-lint:{change.root}:{change.refs}:{time.time_ns()}") as folder:
-
-        @cache
-        def is_placed():
-            if change.ref is not None:
-                unpack(change.root, change.ref, folder, ["src"])
-            return placed_in_headers(change.root if change.ref is None else folder)
-
-        policy = replace(LINT, excuse=lambda finding: finding.rule == "unannotated-data" and is_placed()(finding))
+        excuse = placed_in_headers(change.root) if change.ref is None else placed_in(_headers(change))
+        policy = replace(LINT, excuse=excuse)
         return ChangeLint(change, change.newly_matching, lint_change(files, _manifest(change, folder), policy, before))
 
 
-def lint_check(root: Path, base: str = BASE) -> GateCheck:
+def lint_check(root: Path, base: str | None = None) -> GateCheck:
     """The lint of the working tree since its merge base with `base`, for a gate. `passed` is None without that commit."""
     started = time.perf_counter()
     try:
-        found = lint(Change.since(root, base))
+        found = lint(Change.since(root, BASE if base is None else base))
     except (OSError, AdapterError, subprocess.TimeoutExpired) as error:
         return GateCheck(NAME, None, str(error)[-_SHOWN:], time.perf_counter() - started)
     return GateCheck(NAME, found.passed, " | ".join(_lines(found))[-_SHOWN:], time.perf_counter() - started)
@@ -153,7 +153,7 @@ def run(args: argparse.Namespace) -> int:
     try:
         if not (root / "config").is_dir():
             raise AdapterError(f"not a bw1-decomp checkout: {root}")
-        found = lint(Change.since(root, args.base, args.ref), args.paths)
+        found = lint(Change.since(root, BASE if args.base is None else args.base, args.ref), args.paths)
     except (OSError, AdapterError, subprocess.TimeoutExpired) as error:
         print(f"bw1-lint: {error}", file=sys.stderr)
         return BAD_INPUT

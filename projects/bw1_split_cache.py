@@ -11,11 +11,11 @@ import hashlib
 import json
 import os
 import time
-import uuid
 import zlib
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 
+from core.filelock import atomic_write_bytes, retry_permission_error
 from core.stamp import DEFAULT_SHORT_ROOT
 from projects.bw1_split_edits import FileEdits
 from projects.bw1_split_pass import MOST_PASSES, PASSES, SplitPass
@@ -83,7 +83,7 @@ def read_entry(entry: Path) -> tuple[SplitPass, ...] | None:
     except _UNREADABLE:
         return None
     try:
-        os.utime(entry)  # used last
+        retry_permission_error(lambda: os.utime(entry))  # used last
     except OSError:
         pass
     return passes
@@ -94,33 +94,31 @@ def write_entry(entry: Path, passes: Sequence[SplitPass]) -> None:
     data = {"entry": entry.name, "passes": [
         {"wrote": one.wrote, "discovered": one.discovered, "changed": one.changed, "complete": one.complete,
          "edits": {name: _packed(edits) for name, edits in one.edits.items()}} for one in passes]}  # fmt: skip
-    made = entry.with_name(f"{entry.name}.{uuid.uuid4().hex}.tmp")
     try:
-        entry.parent.mkdir(parents=True, exist_ok=True)
-        made.write_bytes(gzip.compress(json.dumps(data).encode(), 3, mtime=0))
-        os.replace(made, entry)
-        _prune(entry.parent)
+        atomic_write_bytes(entry, gzip.compress(json.dumps(data).encode(), 3, mtime=0))
     except OSError:
-        _drop([made])
+        return
+    _prune(entry.parent)
 
 
 def _prune(folder: Path) -> None:
     """Drops the entries used longest ago, and what a run that broke off left."""
     dated = []
-    for path in folder.iterdir():
+    try:
+        paths = list(folder.iterdir())
+    except OSError:
+        return
+    for path in paths:
         try:
             dated.append((path.stat().st_mtime, path))
         except OSError:
             continue  # another run has dropped it
     entries = sorted((one for one in dated if one[1].name.endswith(".json.gz")), reverse=True)
-    old = [path for _, path in entries[KEPT:]]
-    old += [path for at, path in dated if path.name.endswith(".tmp") and at < time.time() - 3600]
-    _drop(old)
-
-
-def _drop(paths: Iterable[Path]) -> None:
-    for path in paths:
+    old = entries[KEPT:]
+    old += [(at, path) for at, path in dated if path.name.endswith(".tmp") and at < time.time() - 3600]
+    for at, path in old:
         try:
-            path.unlink(missing_ok=True)
+            if path.stat().st_mtime == at:  # another worker may have used or replaced it
+                path.unlink(missing_ok=True)
         except OSError:
             continue  # another run has it open, and a later one drops it

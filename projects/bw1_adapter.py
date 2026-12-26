@@ -194,13 +194,13 @@ class Bw1Adapter:
 
     def run_link_gate(
         self, workspace: Folder, *, changed: Sequence[str] = (),
-        relink: Relink | None = relink_checkout, tools: bool = True,
+        relink: Relink | None = relink_checkout, tools: bool = True, base: str | None = None,
     ) -> LinkGateResult:  # fmt: skip
         """Links all five builds again in a temp folder. With `relink=None` it only hashes what
         stands in `build/`, and says so."""
         if relink is relink_checkout:
             relink = partial(relink_checkout, changed=tuple(changed))
-        return link_gate(workspace_path(workspace), changed, relink, tools)
+        return link_gate(workspace_path(workspace), changed, relink, tools, base)
 
     def check_sha1(self, workspace: Folder) -> dict[str, bool]:
         return game_binaries(workspace_path(workspace))

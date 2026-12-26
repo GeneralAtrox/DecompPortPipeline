@@ -9,13 +9,13 @@ import ast
 import os
 import re
 import subprocess
-import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from core.cleanroom import assert_clean_room_path
 from core.schema import FastVerifyResult, matching_prefix
+from core.stamp import short_temp_dir
 from modes.mode_a_lint import HEADERS, SOURCES, LintPolicy, UnitManifest
 from modes.mode_a_linked import LinkedWave, LinkStep, LinterHook, Matched
 from projects.base import AdapterError
@@ -73,8 +73,8 @@ def texts_at(root: Path, commit: str, paths: Iterable[str]) -> dict[str, str]:
     asked = "".join(f"{commit}:./{path.replace(chr(92), '/')}\n" for path in wanted)
     data, at, found = _git(root, "cat-file", "--batch", given=asked.encode()), 0, {}
     for path in wanted:
-        head, _, _ = data[at:].partition(b"\n")
-        at += len(head) + 1
+        end = data.index(b"\n", at)
+        head, at = data[at:end], end + 1
         if head.endswith(b" missing"):
             continue
         _, kind, size = head.rsplit(b" ", 2)
@@ -96,10 +96,10 @@ def matching_units(configure: str) -> frozenset[str]:
         ast.parse(configure)
     except (SyntaxError, ValueError) as error:
         raise AdapterError(f"{CONFIGURE} does not parse: {error}") from None
-    with tempfile.TemporaryDirectory(prefix="dp-units-") as folder:
-        (Path(folder) / CONFIGURE).write_text(configure, encoding="utf-8", newline="\n")
+    with short_temp_dir(f"dp-units:{configure}") as folder:
+        (folder / CONFIGURE).write_text(configure, encoding="utf-8", newline="\n")
         try:
-            units = configured_units(Path(folder))
+            units = configured_units(folder)
         except AdapterError:
             return frozenset()
     return frozenset(unit.name for unit in units if unit.is_source and _MATCHING.match(unit.state))

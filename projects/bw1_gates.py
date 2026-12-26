@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 
 from modes.mode_a_linked import LinterHook, lint_tool
 from projects.base import AdapterError, GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
+from projects.bw1_cli import BASE
 from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS, config_binaries
 from projects.bw1_lint import lint_check
 from projects.bw1_minmax_check import scanned
@@ -116,17 +117,18 @@ def split_checks(root: Path) -> list[tuple[str, ...]]:
     return [tuple(shlex.split(found)) for found in _CI_SPLITS.findall(read_input(workflow))]
 
 
-def static_checks(root: Path, changed: Sequence[str] = ()) -> tuple[GateCheck, ...]:
+def static_checks(root: Path, changed: Sequence[str] = (), base: str | None = None) -> tuple[GateCheck, ...]:
     """Every tool, side by side, and Mode A's lint. `changed` are the files of the change, which min/max and the format
     are checked in; a file that it deleted is left out."""
+    base = BASE if base is None else base
     there = [path for path in changed if (root / path).is_file()]
     calls: list[tuple[str, Sequence[str], str]] = [
-        ("review-lint.py", ("--fail",), ""),
+        ("review-lint.py", (base, "--fail"), ""),
         ("check_addr_comments.py", (), ""),
         ("check-symbols-order.py", (), ""),
         ("check-tables.py", (), ""),
-        ("mac-crosscheck.py", ("--repo", ".", "--base", "origin/main", *_MAC_STRICT), ""),
-        (SPLIT_CHECK, ("--base", "origin/main"), "dtk split"),
+        ("mac-crosscheck.py", ("--repo", ".", "--base", base, *_MAC_STRICT), ""),
+        (SPLIT_CHECK, ("--base", base), "dtk split"),
     ]
     if sources := scanned(there):
         calls.append((MINMAX_CHECK, ("--repo", ".", *sources), "minmax-scan"))
@@ -134,7 +136,7 @@ def static_checks(root: Path, changed: Sequence[str] = ()) -> tuple[GateCheck, .
         label = " ".join(["split-gaps.py", *(word for word in arguments if word != "--check")])
         calls.append(("split-gaps.py", arguments, label))
     with ThreadPoolExecutor(6) as pool:
-        own = [pool.submit(lint_check, root)]
+        own = [pool.submit(lint_check, root, base)]
         if files := formatted(there):
             own.append(pool.submit(format_check, root, files))
         return (*pool.map(lambda call: run_tool(root, *call), calls), *(one.result() for one in own))
@@ -199,10 +201,10 @@ def shared_libraries(root: Path) -> dict[str, dict[str, bool]]:
 
 
 def link_gate(
-    root: Path, changed: Sequence[str] = (), relink: Relink | None = None, tools: bool = True
+    root: Path, changed: Sequence[str] = (), relink: Relink | None = None, tools: bool = True, base: str | None = None
 ) -> LinkGateResult:
     """`relink` links all builds in a folder of its own. If it cannot, the gate does not pass."""
-    checks = static_checks(root, changed) if tools else ()
+    checks = static_checks(root, changed, base) if tools else ()
     if relink is not None:
         try:
             made = relink(root)

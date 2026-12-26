@@ -36,14 +36,14 @@ def run(command: Sequence[str | Path], folder: Path, timeout_s: float = _TIMEOUT
         raise AdapterError(f"{Path(command[0]).name} gave code {code}: {text[-400:]}")
 
 
-def git_bytes(root: Path, *words: str) -> bytes:
+def git_bytes(root: Path, *words: str, ok: tuple[int, ...] = (0,)) -> bytes:
     """What git prints, with the line endings of the commit."""
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     command = ["git", "-c", "core.quotepath=off", "-c", "core.autocrlf=false", *words]
     done = subprocess.run(
         command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S, shell=False
     )
-    if done.returncode:
+    if done.returncode not in ok:
         raise AdapterError(f"git {' '.join(words)}: {done.stderr.decode('utf-8', 'replace').strip()}")
     return done.stdout
 
@@ -106,6 +106,22 @@ class ProjectCopy:
     @cached_property
     def graph(self) -> dict[str, Edge]:
         return read_graph((self.folder / "build.ninja").read_text(encoding="utf-8"))
+
+    def from_originals(self, name: str) -> bool:
+        """Can the split make this object without borrowing any of the host's build outputs?"""
+        edge = self.graph.get(edge_key(name))
+        if edge is None:
+            return edge_key(name).startswith("orig/")
+        if edge.rule == "copy_lib":
+            return edge_key(edge.inputs[0]).startswith("orig/")
+        return edge.rule in _REMADE and all(self.from_originals(part) for part in edge.inputs)
+
+    def has_member(self, name: str) -> bool:
+        """Some versions list extra extraction rules for members of a different version's CRT."""
+        edge = self.graph.get(edge_key(name))
+        if edge is None or edge.rule != "extract_lib_obj":
+            return True
+        return edge.variables["member"] in self._library(self.input(edge.inputs[0]))
 
     def input(self, name: str) -> Path:
         """A file that the build reads: that of the checkout, or one of the shared libraries, made again."""

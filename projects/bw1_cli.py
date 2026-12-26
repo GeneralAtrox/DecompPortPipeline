@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 
+BASE = "origin/main"
+
 
 def add_bw1_commands(commands: argparse._SubParsersAction) -> dict[str, argparse.ArgumentParser]:
     split = commands.add_parser("bw1-split", help="check that `dtk coff split` settles on a bw1-decomp config")
@@ -14,7 +16,7 @@ def add_bw1_commands(commands: argparse._SubParsersAction) -> dict[str, argparse
     split.add_argument("--json", action="store_true", help="print the result as JSON")
     lint = commands.add_parser("bw1-lint", help="Mode A's lint over the sources that a change of bw1-decomp touches")
     lint.add_argument("--repo", default=".", help="the bw1-decomp checkout, which is only read")
-    lint.add_argument("--base", metavar="COMMIT", default="origin/main", help="what the merge base with it has is no new fault; default: origin/main")
+    lint.add_argument("--base", metavar="COMMIT", default=BASE, help="what the merge base with it has is no new fault; default: %(default)s")
     lint.add_argument("--ref", metavar="COMMIT", help="take the files from this commit, not from the working tree")
     lint.add_argument("--json", action="store_true", help="print every finding as JSON")
     lint.add_argument("paths", nargs="*", metavar="FILE", help="judge only these files of the checkout")

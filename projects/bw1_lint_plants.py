@@ -14,7 +14,7 @@ from modes.mode_a_lint import LintPolicy, lint_change
 from modes.mode_a_linked import _hook_command, run_tool
 from projects.bw1_cli import add_bw1_commands, run_bw1
 from projects.bw1_gates import static_checks, wave_hooks
-from projects.bw1_lint import LINT
+from projects.bw1_lint import LINT, lint_check
 from projects.bw1_split_plants import _git
 from projects.waves import WaveClaim, open_wave
 
@@ -92,9 +92,12 @@ class _Checkout:
 
 def _command(repo: _Checkout) -> Table:
     inline = {_HALL: _DEPTHS + _INLINE + _BODY}
+    count = {_HALL: _BODY + "int Count;\n"}
+    declared = {"src/Black/Room.h": _QUIRK + "// BW1W120 0x00c4f1a0\nextern int Count;\n"}
     code, said = repo.judge(_FLIP)
     table = [one for one in json.loads(repo.judge(_FLIP, "--json")[1])["files"].get(_ROOM, {"findings": []})["findings"] if "Depths" in one["text"]]
     faults = {
+        "unplaced variable at a commit": repo.judge(count)[0] != 1,
         "inline method in a source": repo.judge(inline)[0] != 1,
         "inline method in a source of the working tree": repo.judge(inline, is_committed=False)[0] != 1,
         "source that git does not know yet": repo.judge({"src/Black/New.cpp": _BODY}, is_committed=False)[0] != 1,
@@ -111,6 +114,7 @@ def _command(repo: _Checkout) -> Table:
         "configure.py that does not parse": repo.judge({"configure.py": "libs = ["})[0] != 2,
     }
     controls = {
+        "extern in another header at the requested commit": repo.judge(count | declared, _HALL)[0] == 0,
         "no change": repo.command()[0] == 0,
         "old table in a unit that matched before": repo.judge({_HALL: _DEPTHS + _BODY + "\n" + _BODY.replace("Size", "Other")})[0] == 0,
         "old table in a unit that does not match yet": repo.judge({_ROOM: _DEPTHS + _BODY.replace("a", "b")})[0] == 0,
@@ -144,6 +148,19 @@ def _gates(repo: _Checkout) -> Table:
         "static check over a unit that now matches": static(_FLIP) is not False,
     }
     controls["static check over a clean change"] = static({_HALL: _DEPTHS + _BODY + "\n"}) is True
+    mac = 'import sys\nsys.exit(sys.argv[sys.argv.index("--base") + 1] != "lint-base")\n'
+    review = 'import sys\nsys.exit(sys.argv[1:] != ["lint-base", "--fail"])\n'
+    tools = {"tools/mac-crosscheck.py": mac, "tools/review-lint.py": review}
+    with repo.changed({_HALL: _DEPTHS + _INLINE + _BODY, **tools}, True) as ref:
+        _git(repo.root, "reset", "-q", "--hard", ref)
+        _git(repo.root, "tag", "lint-base")
+        faults["ban since the default base"] = repo.command()[0] != 1 or lint_check(repo.root, None).passed is not False
+        controls["ban already in the named base"] = repo.command("--base", "lint-base", "--ref", ref)[0] == 0
+        checks = {one.name: one.passed for one in static_checks(repo.root, base="lint-base")}
+        expected = ("mode-a-lint", "dtk split", "mac-crosscheck.py", "review-lint.py")
+        controls["static checks since the named base"] = all(checks.get(name) is True for name in expected)
+        _write(repo.root, {_ROOM: _DEPTHS + _INLINE + _BODY})
+        faults["new ban since the named base"] = repo.command("--base", "lint-base")[0] != 1
     return faults, controls
 
 

@@ -11,12 +11,13 @@ import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from core.stamp import short_temp_dir
 from projects.bw1_change import Change
 from projects.bw1_split_cache import cache_folder, read_entry, write_entry
 from projects.bw1_split_check import check_build, run, split_passes
-from projects.bw1_split_inputs import DTK, first_with
+from projects.bw1_split_inputs import DTK, first_with, lib_objects
 from projects.bw1_split_plants import BUILD, CONFIGURE, SYMBOLS, _git, like_dtk, split_repository
 from projects.bw1_split_scope import scope_checks
 
@@ -49,6 +50,9 @@ _FILES = {
 _WORK: Edits = {f"src/{_ROOM}": ("return 1;", "return 2;")}
 _CALLS: Edits = {f"src/{_ROOM}": ("return 1;", "Hall::Hold(1);\n    return 2;")}
 _MOVED = "?Late@Later@@QAEXXZ"
+_END = "lbl_000002F0 = .text:0x000002F0; // type:object size:0x10\n"
+_NEXT = "lbl_00000300 = .text:0x00000300; // type:object size:0x10\n"
+_LAST = "lbl_00000310 = .text:0x00000310; // type:object size:0x10\n"
 
 
 def _rows(old: str, new: str) -> Edits:
@@ -57,6 +61,8 @@ def _rows(old: str, new: str) -> Edits:
 
 # What the change edits beside the source of Room.cpp. None of it has to do with that.
 _STRAY: dict[str, Edits] = {
+    "zero-width label at the next unit's start": _rows(_IN_ROOM, _IN_ROOM + _END + _NEXT.replace("0x10", "0x0")),
+    "zero-width label inside a resized span": _rows(_IN_ROOM, _IN_ROOM + _END.replace("0x10", "0x18") + _NEXT.replace("0x10", "0x0")),
     "label that dtk made up": _rows(_LABEL, _LABEL + "lbl_00000370 = .rdata:0x00000370; // type:object size:0x4\n"),
     "label that is gone": _rows(_LABEL, ""),
     "function that dtk found": _rows(_LABEL, "fn_00000340 = .text:0x00000340; // type:function size:0x8\n" + _LABEL),
@@ -68,6 +74,8 @@ _STRAY: dict[str, Edits] = {
     "label of a DLL's unit": {f"{_LOG}/symbols.txt": (_LABEL, _LABEL.replace("360", "364"))},
 }  # fmt: skip
 _OWN: dict[str, Edits] = {
+    "last bytes of a claimed unit": _rows(_IN_ROOM, _IN_ROOM + _END),
+    "zero-width label at the claimed start": _rows(_IN_ROOM, "lbl_00000200 = .text:0x00000200; // size:0x0\n" + _IN_ROOM),
     "symbol of its own unit": _rows(_IN_ROOM, _IN_ROOM + "lbl_00000230 = .text:0x00000230; // type:object size:0x4\n"),
     "folded copy": _rows(_IN_FAR, _IN_FAR.replace("0x20\n", "0x20 scope:global comdat\n")),
     "alignment": _rows(_IN_FAR, _IN_FAR.replace("0x20\n", "0x20 align:4\n")),
@@ -115,8 +123,13 @@ def _scope(root: Path) -> Table:
     label = _LABEL + "lbl_00000370 = .rdata:0x00000370; // type:object size:0x4\n"
     beside = _rows(_IN_ROOM + _IN_FAR + _LABEL, _IN_ROOM.replace("0x10", "0x14") + _IN_FAR + label)
     _, told = judged(_WORK | beside)
+    adjacent, detail = judged(_WORK | _rows(_IN_ROOM, _IN_ROOM + _END + _NEXT + _LAST))
+    chain = _END.replace("0x10", "0x18") + _NEXT.replace("0x10", "0x18") + _LAST
+    overlap, tail = judged(_WORK | _rows(_IN_ROOM, _IN_ROOM + chain))
     faults = {f"stray edit: {name}": judged(_WORK | edits)[0] != [False] for name, edits in _STRAY.items()}
     faults |= {
+        "contiguous edits in the next unit": adjacent != [False] or not all(name in detail for name in ("lbl_00000300", "lbl_00000310")),
+        "indirect overlap through an unclaimed edit": overlap != [False] or "lbl_00000310" not in tail,
         "stray edit in the working tree": judged(_WORK | stray, False)[0] != [False],
         "stray edit beside a unit that now matches": judged(flip | stray)[0] != [False],
         "stray edit that is not told, or an own one that is": "+lbl_00000370" not in told or _FAR not in told or "Get@Room" in told,
@@ -225,6 +238,27 @@ def _cached(repo: Path, folder: Path, commits: dict[str, str]) -> Table:
     faults["passes without a file that somebody else deleted"] = check("settles", own=_robbed)[0] is not None or bool(entries("settles"))
     faults["entry without a commit"] = len(list(folder.iterdir())) != size
     entry = entries("clean")[0]
+    previous = entry.read_bytes()
+    with patch.object(os, "replace", side_effect=OSError("cannot publish")):
+        write_entry(entry, kept)
+    faults["failed cache write damages the entry or leaves debris"] = entry.read_bytes() != previous or any(folder.glob("*.tmp"))
+    if os.name == "nt":
+        replace = os.replace
+        attempts = []
+
+        def busy(source, target):
+            if target == entry:
+                attempts.append(source)
+                if len(attempts) == 1:
+                    raise PermissionError("a reader still has the entry open")
+            replace(source, target)
+
+        with patch.object(os, "replace", busy):
+            write_entry(entry, kept)
+        faults["cache replacement abandoned during a read"] = len(attempts) < 2 or read_entry(entry) != kept
+        controls["cache replacement after the reader closes"] = len(set(attempts)) == 1 and not any(folder.glob("*.tmp"))
+        with patch.object(os, "utime", side_effect=[PermissionError("busy"), None]) as touch:
+            faults["cache hit lost or timestamp not retried"] = read_entry(entry) != kept or touch.call_count != 2
     with ThreadPoolExecutor(8) as pool:
         read = list(pool.map(lambda n: write_entry(entry, kept) if n % 2 else read_entry(entry), range(64)))
     is_whole = all(one is None or one == kept or one[1].is_clean for one in read)
@@ -275,14 +309,14 @@ def _left_over(repo: Path, folder: Path) -> Table:
     unused = check("lib/a.obj:\n")
     missing = check_build(repo, BUILD, None, split).passed
     _write(repo, {"build/lib/left.obj": "of another build"})
-    used = check("lib/a.obj:\n\nlib/left.obj:\n")
+    named = check("lib/a.obj:\n\nlib/left.obj:\n")
     faults = {
         "object of another build that dtk is given": unused[1],
-        "passes over a file of the host's build/ that are kept": used[2] != 0,
+        "stale host object named by splits.txt without a rule": named[1],
     }
     controls = {
         "object that this build does not link, and that is not here": unused == (True, False, 1) and missing is True,
-        "object that this build links, from the host's build/": used[:2] == (True, True),
+        "split from originals despite a stale host object": named == (True, False, 1),
     }
     return faults, controls
 
@@ -290,6 +324,38 @@ def _left_over(repo: Path, folder: Path) -> Table:
 def _scope_table() -> Table:
     with short_temp_dir("dp-plants:bw1-split-scope") as root:
         return _scope(root)
+
+
+def _crt(repo: Path) -> Table:
+    """The same LHLog list for two versions, one of whose libraries lacks ftol2.obj."""
+    names = ("new.obj", "ftol2.obj")
+    rows = "  lib_objects:\n" + "".join(f"  - unit: LHLog/lib/crt/{name}\n    object: build/lib/crt/{name}\n" for name in names)
+    graph = "build build/lib/crt.lib: copy_lib orig/libs/crt.lib\n"
+    graph += "".join(f"build build/lib/crt/{name}: extract_lib_obj build/lib/crt.lib\n  member = {name}\n" for name in names)
+    script = CONFIGURE.format("a") + f"""
+with (folder / "config.yml").open("a") as config:
+    config.write({rows!r})
+with Path("build.ninja").open("a") as ninja:
+    ninja.write({graph!r})
+"""
+    _write(repo, {"configure.py": script, "build/lib/crt/ftol2.obj": "stale"})
+    received = []
+
+    def split(sandbox: Path) -> str:
+        objects = lib_objects((sandbox / "split.yml").read_text(encoding="utf-8"))
+        received.append({Path(path).name: Path(path).read_bytes() for _, path in objects.get("LHLog", ())})
+        return like_dtk(sandbox)
+
+    def check(members: tuple[str, ...]) -> bool:
+        received.clear()
+        data = b"!<arch>\n" + b"".join(f"{name:<48}{2:<10}`\nok".encode() for name in members)
+        (repo / "orig/libs/crt.lib").write_bytes(data)
+        return check_build(repo, BUILD, None, split).passed is True and received == [dict.fromkeys(members, b"ok")] * 2
+
+    older = check(names[:1])
+    faults = {"LHLog gets a member absent from this CRT": any("ftol2.obj" in one for one in received)}
+    controls = {"LHLog with only this CRT's members": older, "LHLog with the newer CRT": check(names)}
+    return faults, controls
 
 
 def _run_tables() -> list[Table]:
@@ -301,6 +367,7 @@ def _run_tables() -> list[Table]:
         is_changed = bool(_git(repo, "status", "--porcelain")) or any(repo.rglob("*.json.gz"))
         parts.append(({"file that the cache left in the checkout": is_changed}, {}))
         parts.append(_left_over(repo, folder / "cache"))
+        parts.append(_crt(repo))
     return parts
 
 

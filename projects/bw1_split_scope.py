@@ -11,7 +11,7 @@ belongs to the change all the same if
 - it names something that the sources of the change speak of, by its class and its own name, or it writes the signature
   of a function anew, with such a class in it;
 - it moves a name that a claimed unit takes or gives up, as dtk keeps a name only once;
-- or it stands right beside such an edit, which a size makes room for.
+- or it overlaps such an edit directly, where a change of size makes room for it.
 
 What is left is stray: labels that dtk made up, and names that nothing of the change uses.
 """
@@ -80,7 +80,8 @@ class Edit:
         return self.va + max((row.size for row in (*self.old, *self.new)), default=0)
 
     def touches(self, other: Edit) -> bool:
-        return self.va <= other.end and other.va <= self.end
+        # Half-open ranges must share at least one byte. Empty labels rely on exact ownership.
+        return max(self.va, other.va) < min(self.end, other.end)
 
     @property
     def changed(self) -> list[Row]:
@@ -170,10 +171,8 @@ def stray_edits(edits: Iterable[Edit], claimed: frozenset[str], words: frozenset
         moved = {name for name in edit.names if not _MADE_UP.match(name)}
         is_fine = edit.only_marks() or edit.names_a_literal() or edit.is_named_in(words) or bool(moved) and moved <= taken
         (fine if is_fine else left).append(edit)
-    while beside := [edit for edit in left if any(edit.touches(one) for one in fine)]:
-        fine = beside
-        left = [edit for edit in left if edit not in beside]
-    return left
+    # A row admitted by overlap cannot justify another row in turn.
+    return [edit for edit in left if not any(edit.touches(one) for one in fine)]
 
 
 def _is_unit(name: str, unit: str) -> bool:

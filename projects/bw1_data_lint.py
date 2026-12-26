@@ -7,7 +7,7 @@ whose `extern` in a header has the address.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from functools import cache
 from pathlib import Path, PurePosixPath
 
@@ -85,14 +85,18 @@ def check_wave_members(files: Mapping[str, str], added: Mapping[str, set[int]]) 
 
 def placed_in_headers(root: Path) -> Callable[[Finding], bool]:
     """Whether a header of the project has the address of the variable that a finding speaks of."""
+    return placed_in((path.as_posix(), path.read_text(encoding="utf-8", errors="replace")) for path in (root / "src").rglob("*.h"))
+
+
+def placed_in(headers: Iterable[tuple[str, str]]) -> Callable[[Finding], bool]:
+    """Read the headers only when a new variable needs an address."""
 
     @cache
     def placed() -> frozenset[str]:
         found = set()
-        for path in sorted((root / "src").rglob("*.h")):
-            text = path.read_text(encoding="utf-8", errors="replace")
+        for path, text in headers:
             if _DECLARED.search(text):
-                found |= {d.qualified() for d in _read(path.as_posix(), text).decls if d.kind == "data" and d.comments}
+                found |= {d.qualified() for d in _read(path, text).decls if d.kind == "data" and d.comments}
         return frozenset(found)
 
     return lambda finding: finding.rule == _RULE and finding.text.partition(": ")[0] in placed()
