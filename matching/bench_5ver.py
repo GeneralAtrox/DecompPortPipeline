@@ -16,9 +16,11 @@ import psutil
 from core.stamp import hash_file
 from formats import load_object
 from matching.multi_ver import CompileJob, Toolchain, verify_builds
+from projects.bw1_layout import source_trees
 
 BW1 = Path("D:/bw1-decomp")
 BW1_BUILDS = dict(BW1W100="6.4", BW1W110="6.4", BW1W120="6.5", BW1W130="6.5", BW1WCI="6.5")
+SPELLED_AS = "BW1W120"  # the build whose original source folders the flags of `bw1_job` name
 SOURCE = "src/Black/Alignment.cpp"
 SYMBOL = "?Update@GAlignment@@QAEXAAVCreature@@@Z"
 
@@ -29,12 +31,26 @@ SATURATED_PCT = 60.0  # load from other programs above which the wall clock says
 _IDLE_SAMPLE_S = 0.5
 
 
+def original_path_map(ninja: str) -> str:
+    """The CL6_MAP of build.ninja, with the original folders as `SPELLED_AS` has them. configure.py
+    writes those of the build that it ran for last, and in another build's the flags' folders lead
+    nowhere: the compiler does not find BlackPCH.h."""
+    written = re.search(r"^cl6_map = (.*?)\n(?! )", ninja, re.DOTALL | re.MULTILINE)[1]
+    tree = source_trees(BW1)[SPELLED_AS]
+    originals = {BW1 / "src" / folder: path for folder, path in tree.folders.items()}
+    originals[BW1 / "src/LHALL/Released/Headers"] = tree.released_headers
+    entries = []
+    for entry in re.sub(r" ?\$\n\s*", " ", written).strip().split("|"):
+        real, _, shown = entry.partition("=")
+        entries.append(f"{real}={originals.get(Path(real), shown)}")
+    return "|".join(entries)
+
+
 def bw1_job(build: str, symbol: str = SYMBOL) -> CompileJob:
     """The project's own command for Black/Alignment.cpp, with every output moved to the temp
     folder. The compiler maps the original developers' paths to the checkout through CL6_MAP."""
     version, compiler = list(BW1_BUILDS).index(build), BW1_BUILDS[build]
     ninja = (BW1 / "build.ninja").read_text(encoding="utf-8")
-    path_map = re.search(r"^cl6_map = (.*?)\n(?! )", ninja, re.DOTALL | re.MULTILINE)[1]
     home = BW1 / "build/compilers/MSVC" / compiler
     folder = BW1 / "build" / build / "src/Black"
     includes = [
@@ -58,7 +74,7 @@ def bw1_job(build: str, symbol: str = SYMBOL) -> CompileJob:
         hash_file(folder / "BlackPCH.pch"),
         target.slice_symbol(symbol),
         source_name="Alignment.cpp",
-        env={"CL6_MAP": re.sub(r" ?\$\n\s*", " ", path_map).strip()},
+        env={"CL6_MAP": original_path_map(ninja)},
         working_dir=BW1,
         support_files=(folder / "blackpch.pdb",),
     )
