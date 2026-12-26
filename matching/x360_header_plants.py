@@ -1,10 +1,10 @@
-"""Faults in what is no longer written once the macros are replaced, from the fifth and sixth confirmation of
+"""Faults in what is no longer written once the macros are replaced, from the fifth to the seventh confirmation of
 B5-1, and correct sources beside them.
 
 F59: a place in an object as a number, behind the casts that the vector macros of 14.00 also give.
 F60: code in a header of the project, or in text put into one or into the kit's, that no source may have.
 F61: a selectany that a macro puts on the line of another one, with parentheses around its name, also where that
-line has the name for a type or in a value.
+line has the name for a type, in a value or as what a macro is given.
 """
 from __future__ import annotations
 
@@ -20,7 +20,8 @@ from matching.x360_verify import Verdict
 HEADER_FAULTS = {
     "F59": "places in an object as numbers, behind casts like those of the kit's vector macros",
     "F60": "casts, numbered variables and jumps in a header of the project, or by a macro in one or in the kit's",
-    "F61": "selectany with its name in parentheses, moved onto the line of another one, also of one that has the name as a type",
+    "F61": "selectany with its name in parentheses, moved onto the line of another one, also of one that has the name as a type "
+           "or gives it to a macro",
 }
 HEADER_CONTROLS = {
     "C37": "vector loads and stores in headers and where a vector goes, beside a class that takes a reference to one",
@@ -57,6 +58,16 @@ public:
 """
 _REFERENCE = "struct Vec { __vector4 m; Vec(const __vector4& v) : m(v) {} void operator=(const __vector4& v) { m = v; } };\n"
 _MIXED = _XTL + _PASTE + _INCLUDE + "@int Own::mix(__vector4 v) { __stvx(v, this, 32); ? }\n"
+_CONST, _FIRST, _BY_NAME = "typedef const __vector4 CVec;\n", "{ return v.u[0]; }", "return XMFoo(__lvx(this, 16));"
+_IN_THE_MIDDLE, _EXTRACTED = "pick(0, pos(__lvx(self, 16)), 0)", "Extractor ex; return ex.go(this);"
+
+
+def _extractor(head: str, value: str) -> str:
+    """A class with a function that takes a reference, and one that gives a load to it."""
+    pick = "static inline int pick(int, int x, int) { return x; }\n"
+    return f"{_CONST}{pick}struct Extractor {{\n    {head} {_FIRST}\n    int go(const Own* self) {{ return {value}; }}\n}};\n"
+
+
 _PARTS = {  # one number of what the kit's own macro names: what stands before the function, and in it
     "cast to a reference": ("", "return (const int&)__lvx(this, 16);"),
     "cast of a pasted name": ("", "return (const int&)P(__l, vx)(this, 16);"),
@@ -84,6 +95,18 @@ _PARTS = {  # one number of what the kit's own macro names: what stands before t
     "other type by a late typedef": (
         "struct Conv { int i; Conv(const __vector4& v) : i(v.u[0]) {} };\n",
         "Conv typedef XMVECTOR; XMVECTOR t = __lvx(this, 16); return t.i;"),
+    "kit's name in parentheses": (f"template <class T> static inline int (XMFoo(T (&v))) {_FIRST}\n", _BY_NAME),
+    "kit's name in parentheses, of a typedef": (f"{_CONST}static inline int (XMFoo(CVec (&v))) {_FIRST}\n", _BY_NAME),
+    "kit's name in parentheses, of the kit's type": (
+        f"{_CONST}extern INT g_other, ((XMFoo(CVec (&v))));\n"
+        f"__if_exists(Own) {{ inline INT ((XMFoo(CVec (&v)))) {_FIRST} }}\n", _BY_NAME),
+    "kit's name for a member": (_extractor("INT (XMFoo(CVec (&v)) const)", "XMFoo(__lvx(self, 16))"), _EXTRACTED),
+    "kit's name for a parameter of a template": (
+        f"{_CONST}inline INT one(const __vector4& v) {_FIRST}\n"
+        "template <INT (XMFoo(CVec (&)))> struct Q { static int go(const Own* s) { return XMFoo(__lvx(s, 16)); } };\n",
+        "return Q<one>::go(this);"),
+    "function with the name of a vector": (_extractor("INT (pos(CVec (&v)))", _IN_THE_MIDDLE), _EXTRACTED),
+    "function with the name of a vector in parentheses": (_extractor("INT (pos)(CVec (&v))", _IN_THE_MIDDLE), _EXTRACTED),
     "another type of the name": ("", "struct __vector4 { int w; }; return __lvx(this, 16).w;"),
 }
 _WHOLE = (
@@ -92,6 +115,10 @@ _WHOLE = (
     "if (o->a) { __stvx(__lvx(o, 32), this, 32); } else { put(o->load()); }",
     "const __vector4 &r = o->pos, t = __lvx(o, 48); __vector4 q[2] = { r, __lvx(o, 32) }; q[0] = __lvx(o, 48); "
     "this->pos = (rot) = (__lvx(o, 32)); put(__vaddfp(__vaddfp(t, q[a]), Pair(o).two)); put(own(o, b));",
+    "__vector4 t(__vaddfp(__lvx(o, 32), __lvx(o, 48))); put((__vaddfp(t, __lvx(o, 32)))); put(Late(o).two); "
+    "for (int i = 0; i < 4; pos = __lvx(o, 32), ++i) { helper::put_in(this, __vaddfp(pos, __lvx(o, 48))); }",
+    "XMVECTOR t = XMVectorAdd(pos, __lvx(o, 32)); if (XMVector4Equal(t, __lvx(o, 48))) { put(t); } "
+    "pos = XMVectorScale(__lvx(o, 48), float(*(&a)));",
 )
 _HELPERS = """struct Pair {
     __vector4 one, two;
@@ -99,6 +126,12 @@ _HELPERS = """struct Pair {
 };
 static __vector4 const own(const Own* o, int n) { if (n) { return __lvx(o, 32); } return (__lvx(o, 48)); }
 """
+_BESIDE = {  # what only one of these needs
+    "Pair": _HELPERS,
+    "Late": "struct Late { __vector4 one; int n; __vector4 two; explicit Late(const Own* o) throw() : one(__lvx(o, 32)), n(1), "
+            "two(__lvx(o, 48)) {} };\nnamespace helper { inline void put_in(Own* o, __vector4 (v)) { o->put(v); } }\n",
+    "XMV": "#include <xboxmath.h>\n",
+}  # fmt: skip
 
 
 def _vectors(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
@@ -123,7 +156,8 @@ def _vectors(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls:
     rows += [("F59", f"{variant}, {where}", {"offset-cast"}, verdict.kinds) for variant, verdict in found.items()]
     headers = {"own.h": _OBJECT}
     for body in _WHOLE:
-        source = f"{_XTL}{_INCLUDE}{_REFERENCE}{_HELPERS if 'Pair' in body else ''}void Own::two(const Own* o) {{ {body} }}\n"
+        beside = "".join(text for word, text in _BESIDE.items() if word in body)
+        source = f"{_XTL}{_INCLUDE}{_REFERENCE}{beside}void Own::two(const Own* o) {{ {body} }}\n"
         controls.append(made_with(stage, source, "?two@Own@@QAAXPBV1@@Z", is_ltcg, headers)[1]())
     plain = _MIXED.replace("@", "").replace("?", "return e;")
     judged = made_with(stage, plain, "?mix@Own@@QAAHU__vector4@@@Z", is_ltcg, headers)[1]
@@ -188,6 +222,27 @@ _TYPED = {  # what the header has the name for, on the line that the macro chang
     "type in a value": "struct g_n { int a; };\nDECLSPEC_SELECTANY extern const int k_box(sizeof(g_n));\n",
     "type in the second value": "struct g_n { int a; };\nDECLSPEC_SELECTANY extern const int k_one(1), k_box(sizeof(g_n));\n",
 }
+_SUM = "template <int A, int B> struct Sum { enum { res = A + B }; };\n"
+_MAKE_VAR = "struct g_n { int a; };\n#define MAKE_VAR(T) extern const T k_default = { 0 }\n"
+_GIVEN = "DECLSPEC_SELECTANY MAKE_VAR(g_n);\n"
+_REDEFINED = "#undef MAKE_VAR\n#define MAKE_VAR(T) int (g_n) = 0\n"
+_HIDDEN = {  # a header, another one with the line that changes, and the macros between them
+    "second variable between two signs": (
+        _SUM, "DECLSPEC_SELECTANY int k_pair = Sum<0, 1>::res;\n",
+        "#define int int k_pair = (0) < 1, g_n = 1 > (2); void swallow_(int\n#define res res)\n"),
+    "what a macro is given": (_MAKE_VAR, _GIVEN, _REDEFINED),
+    "what a macro on two lines is given": (_MAKE_VAR.replace("#define ", "#/**/define \\\n"), _GIVEN, _REDEFINED),
+    "what a macro of the source is given": (_MAKE_VAR.replace("(T) extern const T", " extern const int"), _GIVEN, _REDEFINED),
+}  # fmt: skip
+_CALLED = """#define MY_ALIGN(n) __declspec(align(n))
+#define MY_TYPE(type) type
+struct Vec3 { int a; };
+DECLSPEC_SELECTANY MY_ALIGN(16) int k_x = 3;
+DECLSPEC_SELECTANY extern MY_ALIGN(16) Vec3 k_vec = { 1 };
+DECLSPEC_SELECTANY extern MY_TYPE(int) k_typed = 5;
+DECLSPEC_SELECTANY int MY_ALIGN(16) k_y = 6;
+DECLSPEC_SELECTANY int k_pair = Sum<0, 1>::res, k_sum = (Sum<1, 2>::res), k_less = 1 < 2;
+"""
 _WITH_PARENTHESES = """__declspec(selectany) extern int (*g_callback)(int count) = 0;
 __declspec(selectany) int (g_paren) = 4;
 DECLSPEC_SELECTANY extern int (* const (g_other))(int) = 0;
@@ -215,6 +270,13 @@ def _selectany(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], control
         found = judged(source=f"{_XTL}#define extern int (g_n) = 0; extern\n{included}{_JUDGED}").kinds
         rows.append(("F61", f"{variant}, {where}", {"policy"}, found))
         controls.append(judged())
+    for variant, (first, second, macros) in _HIDDEN.items():
+        whole = '#include "first.h"\n#include "second.h"\n' if "k_pair" in second else ""  # the original has it
+        judged = made_with(stage, _XTL + whole + _JUDGED, _TARGET, is_ltcg, {"first.h": first, "second.h": second})[1]
+        included = f'#include "first.h"\n{macros}#include "second.h"\n#undef int\n#undef res\n'
+        rows.append(("F61", f"{variant}, {where}", {"policy"}, judged(source=f"{_XTL}{included}{_JUDGED}").kinds))
+    called = {"sum.h": _SUM, "own.h": _CALLED}
+    controls.append(made_with(stage, f'{_XTL}#include "sum.h"\n#include "own.h"\n{_JUDGED}', _TARGET, is_ltcg, called)[1]())
     controls.append(made_with(stage, f'{_XTL}#include "own.h"\n{_JUDGED}', _TARGET, is_ltcg, {"own.h": _WITH_PARENTHESES})[1]())
 
 

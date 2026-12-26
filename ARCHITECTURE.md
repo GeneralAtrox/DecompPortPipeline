@@ -374,7 +374,7 @@ D:\DecompilePipeline\
 │   ├── x360_seventh_plants.py  # Four more, from the first confirmation of B5-1: functions that only a variable leads to, names of another scope or operator, functions in code that is never made, unused variables
 │   ├── x360_pause_plants.py    # Two more, from the same: a db16cyc in a function whose original has none, vector code where nobody names the function
 │   ├── x360_kit_plants.py       # Four more, from the second to the fourth confirmation of B5-1: definitions that a macro puts into the kit's headers, banned intrinsics that a macro of the kit puts together, casts with a number added, and anything else that the lint refuses
-│   ├── x360_header_plants.py    # Three more, from the fifth and sixth confirmation of B5-1: casts like those of the kit's vector macros, code in the project's headers, selectany with parentheses around its name
+│   ├── x360_header_plants.py    # Three more, from the fifth to the seventh confirmation of B5-1: casts like those of the kit's vector macros, code in the project's headers, selectany with parentheses around its name or behind a macro
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
@@ -544,6 +544,7 @@ D:\DecompilePipeline\
 │   ├── x360_vectors.py          # Which casts are from the vector macros of 14.00: the compiler gives the text once more without these, and the rest has to be the same
 │   ├── x360_vector_values.py    # Whether such a load or store is of a whole vector: only where its value surely goes into one, and not to a reference or a class
 │   ├── x360_vector_names.py     # Which names of a project are plain vectors, types of them, or the kit's functions, and which may be anything else
+│   ├── x360_vector_statements.py # Brackets and statements for that: what is between declarations or in a function, the members that a constructor sets, where a function has its body
 │   ├── x360_text.py            # An Xbox 360 source with the project's headers in it, found as the compiler finds them, and each way that its macros can read
 │   ├── x360_macros.py           # The macros of an Xbox 360 source and its flags in the order in which they change, with one choice for each `#if`
 │   ├── x360_pieces.py          # C++ text cut into functions, types and variables, with what each one names

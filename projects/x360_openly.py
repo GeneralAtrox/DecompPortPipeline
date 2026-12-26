@@ -4,10 +4,11 @@ definitions that any other may replace, also by the words that the kit has for t
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Container, Iterable, Iterator, Sequence
 
 from modes.lint_text import Word, closing, line_of, words_of
 from modes.mode_a_lint import ANY_COPY
+from projects.x360_text import code_of
 from projects.x360_used import NAME, angle
 
 # In <winnt.h>, <guiddef.h>, <xobjbase.h>, <comdecl.h>, <xboxmath.h>, <xnamath.h>, <d3d9.h>, <xgraphics.h>
@@ -19,6 +20,7 @@ _KIT_WORDS = {
 }  # fmt: skip
 _KIT_WORD = re.compile(rf"\b(?:{'|'.join(_KIT_WORDS)})\b")
 _ARGUMENT = re.compile(r"\s*\(\s*([A-Za-z_]\w*)\s*[,)]")
+_CALLED = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_$][\w$]*)\(", re.M)
 Row = tuple[str, int, str]  # file, number, code of a line
 # No name of a variable: what a type is made of, and what can stand beside one.
 _CLASS = frozenset("class enum struct typename union __interface".split())  # with a name of its own behind it
@@ -39,38 +41,55 @@ _NO_NAME = _CLASS | _TYPES | _IN_DECLARATOR | _BESIDE | frozenset(
 )  # fmt: skip
 
 
+def called_macros(files: Iterable[str]) -> frozenset[str]:
+    """The macros with arguments that any of these files defines, but for the kit's own words."""
+    found = {name for text in files for name in _CALLED.findall(code_of(text))}
+    return frozenset(found - _KIT_WORDS.keys())
+
+
 def replaceable(code: str) -> Iterator[tuple[int, frozenset[str]]]:
     """(line, the names that it declares) of each definition that any other may replace."""
     for found in ANY_COPY.finditer(code):
         yield line_of(code, found.start()), _around(code, found.start(), _statement_end(code, found.end()) + 1)
 
 
-def _around(code: str, start: int, end: int) -> frozenset[str]:
+def _around(code: str, start: int, end: int, macros: Container[str] = ()) -> frozenset[str]:
     """The names that a statement declares behind the specifier from `start` to `end`."""
     begin = max(code.rfind(mark, 0, start) for mark in ";{}") + 1
-    return declared_names(code[end : _statement_end(code, end)], code[begin:start])
+    return declared_names(code[end : _statement_end(code, end)], code[begin:start], macros)
 
 
-def declared_names(code: str, before: str = "") -> frozenset[str]:
+def declared_names(code: str, before: str = "", macros: Container[str] = ()) -> frozenset[str]:
     """`g_n` and `g_fn` of `int (g_n) = 0, (*g_fn)(int count) = 0`: only what is declared, and neither a type nor
     a name in a value, as in `struct g_type* (*g_fn)(int)` and `const int k_size(sizeof(g_type))`. `before` is
-    what the same statement has in front, maybe its type. "" stands for a name that is missing or not
-    certain, so that no other line of a header can say it."""
+    what the same statement has in front, maybe its type, and `macros` are those that take arguments. "" stands
+    for a name that is missing or not certain, so that no line of a header can say it."""
     words, found, at = words_of(code), set(), 0
     has_type = _has_type(words_of(before))
     while at <= len(words):
-        name, at = _declared(words, at, has_type)
+        name, at = _declared(words, at, has_type, macros)
         found.add(name)
         while at < len(words) and words[at].text != ",":  # the value behind a `=`
             if words[at].text == "<":
-                end = angle(words, at, len(words))
-                if any(word.text == "," for word in words[at:end]):  # `one<1, 2>()`, or two variables
-                    found.add("")
-                at = end
+                at = _behind_arguments(words, at)
             else:
                 at = closing(words, at) + 1 if words[at].text in ("(", "[", "{") else at + 1
         has_type, at = True, at + 1
     return frozenset(found)
+
+
+def _behind_arguments(words: Sequence[Word], at: int) -> int:
+    """What follows the `<...>` of a template at `at`, or the `<` that is only a sign. Between the signs of
+    `one < 1, two = 2 > (3)` another variable gets its value, which no argument of a template does."""
+    end = angle(words, at, len(words))
+    if not at or not NAME.fullmatch(words[at - 1].text) or words[at - 1].text in _NO_NAME:
+        return at + 1
+    inside = at + 1
+    while inside < end - 1:
+        if words[inside].text == "=":
+            return at + 1
+        inside = closing(words, inside) + 1 if words[inside].text in ("(", "[") else inside + 1
+    return end
 
 
 def _has_type(words: Sequence[Word]) -> bool:
@@ -85,19 +104,27 @@ def _has_type(words: Sequence[Word]) -> bool:
     return False
 
 
-def _declared(words: Sequence[Word], at: int, has_type: bool) -> tuple[str, int]:
+def _declared(words: Sequence[Word], at: int, has_type: bool, macros: Container[str]) -> tuple[str, int]:
     """The name in the declarator that begins at `at`, with the type in front of it unless `has_type`, and
     where it ends. The first name is the type if there is none yet. Parentheses behind a name of a variable
     hold its value or parameters, and else they are around the name. A word that a header has behind
-    parentheses shows that these were a macro's."""
+    parentheses shows that these were a macro's. What a known macro is given is no name either, and nobody
+    knows whether what it stands for has a type."""
     name = first = ""
+    is_open = False  # whether a macro was there, so that `one (two)` can be a type and a name, or a name and its value
     while at < len(words) and (text := words[at].text) not in (",", "="):
         if text in _BESIDE and at + 1 < len(words) and words[at + 1].text == "(":
             has_type |= text == "decltype"
             at = closing(words, at + 1) + 1
         elif text == "(":
             end = closing(words, at)
-            name = name or _in_parentheses(words, at + 1, end) or first
+            if at and words[at - 1].text in macros and name in ("", words[at - 1].text):
+                has_type, is_open = has_type and bool(name), True
+                name = first = ""
+            elif is_open and first and not name:
+                return "", _next_variable(words, at)
+            else:
+                name = name or _in_parentheses(words, at + 1, end) or first
             at = end + 1
         elif text in ("[", "{"):
             at = closing(words, at) + 1
@@ -115,6 +142,12 @@ def _declared(words: Sequence[Word], at: int, has_type: bool) -> tuple[str, int]
             has_type |= text in _TYPES
             at += 1
     return name or first, at
+
+
+def _next_variable(words: Sequence[Word], at: int) -> int:
+    while at < len(words) and words[at].text not in (",", "="):
+        at = closing(words, at) + 1 if words[at].text in ("(", "[", "{") else at + 1
+    return at
 
 
 def _path(words: Sequence[Word], at: int) -> tuple[str, int]:
@@ -173,14 +206,15 @@ def _statement_end(code: str, at: int) -> int:
     return len(code)
 
 
-def said_replaceable(code: str) -> dict[int, list[frozenset[str]]]:
-    """For each line of a header as it is written, the names of each such definition that begins there."""
+def said_replaceable(code: str, macros: Container[str] = ()) -> dict[int, list[frozenset[str]]]:
+    """For each line of a header as it is written, the names of each such definition that begins there. `macros`
+    are the names of those that take arguments, wherever the project defines them."""
     said: dict[int, list[frozenset[str]]] = {}
     for found in (*ANY_COPY.finditer(code), *_KIT_WORD.finditer(code)):
         if found[0] not in _KIT_WORDS:
-            names = _around(code, found.start(), _statement_end(code, found.end()) + 1)
+            names = _around(code, found.start(), _statement_end(code, found.end()) + 1, macros)
         elif (before := _KIT_WORDS[found[0]]) is None:
-            names = _around(code, found.start(), found.end())
+            names = _around(code, found.start(), found.end(), macros)
         else:
             given = _ARGUMENT.match(code, found.end())
             names = frozenset({before + given[1]} if given else ())
@@ -190,8 +224,8 @@ def said_replaceable(code: str) -> dict[int, list[frozenset[str]]]:
 
 def not_said(made: Iterable[frozenset[str]], said: Sequence[frozenset[str]]) -> int:
     """How many of the definitions that a line gives, by the names that they declare, it does not say. Each
-    that it says stands for one, and only for one whose names it has."""
-    left, missing = sorted(said, key=len), 0
+    that it says stands for one, and only for one whose names it has. A name that is not certain is never one."""
+    left, missing = sorted((own - {""} for own in said), key=len), 0
     for names in made:
         fitting = next((own for own in left if names <= own), None)
         if fitting is None:

@@ -12,56 +12,27 @@ from functools import cached_property
 
 from modes.lint_text import Word
 from projects.x360_used import NAME, angle
+from projects.x360_vector_statements import (
+    BESIDE, CALLS, CLASS, CONTROL, CV, DECLARATIONS, IN_EXPRESSION, SPECIFIERS, VALUES, Statements,
+)  # fmt: skip
 
 VECTORS = frozenset({"__vector4", "XMVECTOR", "D3DVECTOR4"})  # in the kit of 14.00
 # Of the kit's own, those that work on whole vectors. `XMVectorGetX` and `XMStoreFloat` take a part of one.
 _KIT_FUNCTION = re.compile(r"__(?:v(?!a_|ector)|st)\w+|XM(?!VectorGet|Store)[A-Z]\w+")
+_TYPE, _NAME, _UNKNOWN, _VALUE = "type", "name", "unknown", "value"
 _KIT_MEMBER = "r"  # the vectors of an `XMMATRIX`
-CONTROL = frozenset({"if", "while", "for", "switch", "catch", "__except"})
-CLASS = frozenset({"class", "struct", "union", "enum", "typename", "__interface"})
-SPECIFIERS = frozenset(
-    "const volatile static register extern inline __inline _inline __forceinline virtual explicit friend mutable".split()
-)
-_CV = frozenset({"const", "volatile"})
-BESIDE = frozenset({"__declspec", "_declspec", "__attribute__", "__attribute"})  # with `(...)`
-CALLS = frozenset("__cdecl __stdcall __fastcall __thiscall __clrcall _cdecl _stdcall _fastcall".split())
 _BASIC = frozenset(
     "void bool char short int long float double signed unsigned wchar_t auto __int8 __int16 __int32 __int64 __wchar_t".split()
 )
-_IN_EXPRESSION = frozenset("return else case goto throw delete sizeof do and or not".split())  # no type stands so before a name
-_PAIRS = {")": "(", "]": "[", "}": "{"}
 
 
-class Names:
+class Names(Statements):
     def __init__(self, words: Sequence[Word]) -> None:
-        self.words = words
-        self.texts = [word.text for word in words]
-        self.partner: dict[int, int] = {}  # of each bracket the other one
-        self.outer: list[int] = []  # the innermost bracket that is open around each word, or -1
-        self._places: dict[str, list[int]] = {}
-        self._read_brackets()
+        super().__init__(words)
         self.types = set(VECTORS)
         self.is_open = True  # whether the names of the vector types stand for nothing else
         self._read_types()
         self._known: dict[tuple[str, str], bool] = {}
-
-    def text(self, at: int) -> str:
-        return self.texts[at] if 0 <= at < len(self.texts) else ""
-
-    def is_name(self, at: int) -> bool:
-        return bool(NAME.fullmatch(self.text(at)))
-
-    def _read_brackets(self) -> None:
-        stack: list[int] = []
-        for at, text in enumerate(self.texts):
-            if text in _PAIRS and stack and self.texts[stack[-1]] == _PAIRS[text]:
-                begin = stack.pop()
-                self.partner[begin], self.partner[at] = at, begin
-            self.outer.append(stack[-1] if stack else -1)
-            if text in ("(", "[", "{"):
-                stack.append(at)
-            if NAME.fullmatch(text):
-                self._places.setdefault(text, []).append(at)
 
     # --- types ----------------------------------------------------------------------------------------
 
@@ -70,7 +41,7 @@ class Names:
         end = at + 1
         while end < len(self.texts) and self.texts[end] != ";":
             end = self.partner.get(end, end) + 1 if self.texts[end] in ("(", "[", "{") else end + 1
-        return [text for text in self.texts[at + 1 : end] if text not in _CV]
+        return [text for text in self.texts[at + 1 : end] if text not in CV]
 
     def _read_types(self) -> None:
         """`typedef __vector4 Vec;` gives one more. No typedef with a `*` or a `&` in it does."""
@@ -112,77 +83,6 @@ class Names:
             found |= {text for text in self._typedef(at) if NAME.fullmatch(text)}
         return frozenset(found - self.types)
 
-    # --- statements -----------------------------------------------------------------------------------
-
-    def start(self, at: int) -> int:
-        """Where the statement begins that the word at `at` is in, at its own depth."""
-        at -= 1
-        while at >= 0 and self.texts[at] not in (";", "{", "(", "["):
-            if self.texts[at] in _PAIRS:
-                begin = self.partner.get(at)
-                if begin is None or self.texts[at] == "}" and self.text(begin - 1) != "=":  # `= { ... }` is a value
-                    break
-                at = begin
-            at -= 1
-        return at + 1
-
-    def is_behind_class(self, at: int) -> bool:
-        """Whether the `}` before `at` ends a class, so that what follows declares variables of it."""
-        if self.text(at - 1) != "}" or (begin := self.partner.get(at - 1)) is None:
-            return self.text(at - 1) == "}"
-        return any(self.texts[own] in CLASS for own in self.top(self.start(begin), begin))
-
-    def top(self, at: int, end: int) -> list[int]:
-        """The words from `at` to `end` that are in no bracket there; of each bracket only the opening one."""
-        found = []
-        while at < end:
-            found.append(at)
-            at = self.partner.get(at, at) + 1 if self.texts[at] in ("(", "[", "{") else at + 1
-        return found
-
-    def unlabelled(self, own: list[int]) -> list[int]:
-        """Without what can stand before a statement or a declaration: `else`, `if (...)`, `case 1:`, `public:`."""
-        while own:
-            text, behind = self.texts[own[0]], self.text(own[1]) if len(own) > 1 else ""
-            if text in ("else", "do"):
-                own = own[1:]
-            elif text in CONTROL and behind == "(" or NAME.fullmatch(text) and text != "case" and behind == ":":
-                own = own[2:]
-            elif text == "case":
-                colon = next((at for at, one in enumerate(own) if self.texts[one] == ":"), len(own))
-                own = own[colon + 1 :]
-            elif text == "template" and behind == "<":
-                end = angle(self.words, own[1], len(self.words))
-                own = [one for one in own if one >= end]
-            else:
-                break
-        return own
-
-    def unspecified(self, own: list[int]) -> list[int]:
-        """Without `static`, `const`, `__declspec(...)` and the like in front."""
-        while own:
-            if self.texts[own[0]] in BESIDE and len(own) > 1 and self.texts[own[1]] == "(":
-                own = own[2:]
-            elif self.texts[own[0]] in SPECIFIERS or self.texts[own[0]] == '"':  # `extern "C"`
-                own = own[1:]
-            else:
-                break
-        return own
-
-    def without_directions(self, own: list[int]) -> list[int]:
-        """Without any `__declspec(...)` and calling convention, wherever they stand."""
-        behind = {two for one, two in zip(own, own[1:]) if self.texts[one] in BESIDE and self.texts[two] == "("}
-        return [at for at in own if at not in behind and self.texts[at] not in BESIDE | CALLS]
-
-    def pieces(self, own: list[int], sign: str) -> list[list[int]]:
-        found: list[list[int]] = [[]]
-        for at in own:
-            if self.texts[at] == sign:
-                found.append([])
-            else:
-                found[-1].append(at)
-        return found
-
     def is_expression(self, own: list[int]) -> bool:
         """Whether a statement that begins like this is surely no declaration."""
         while own and self.texts[own[0]] in ("*", "&", "++", "--", "return", "throw"):
@@ -216,29 +116,31 @@ class Names:
         if before in (".", "->", "::"):  # a static member is declared in its class as well
             return None
         kind = at - 1
-        while self.text(kind) in _CV:
+        while self.text(kind) in CV:
             kind -= 1
-        if self.is_name(kind) and self.texts[kind] not in _IN_EXPRESSION:
+        if self.is_name(kind) and self.texts[kind] not in IN_EXPRESSION:
             return self.texts[kind] in self.types and behind in (";", ",", "=", "[", ")")
         if kind != at - 1:
             return False
         if before not in ("*", "&"):
             return self._declares_behind(at - 1, behind != "(", behind == "(")
         first = self.text(at - 2)
-        if self.is_name(at - 2) and first not in _IN_EXPRESSION or first in ("*", "&", ">", "]"):
+        if self.is_name(at - 2) and first not in IN_EXPRESSION or first in ("*", "&", ">", "]"):
             return False
         return self._declares_behind(at - 2, False, False)
 
     def _declares_behind(self, sign: int, is_plain: bool, is_called: bool) -> bool | None:
         """The same for a name, or one with a `*` or a `&`, that stands behind the sign at `sign`."""
         text = self.text(sign)
+        if is_called and self.has_body(sign + 1):
+            return False
         if text == ",":
             return self._declares_in_list(sign, is_plain, is_called)
         if text == "}":
             return False if self.is_behind_class(sign + 1) else None
         if text == ")":  # behind a cast or `if (...)`, but not `__declspec(...)`
             owner = self.partner.get(sign, 0) - 1
-            return False if self.is_name(owner) and self.texts[owner] not in CONTROL | _IN_EXPRESSION else None
+            return False if self.is_name(owner) and self.texts[owner] not in CONTROL | IN_EXPRESSION else None
         if text != "(":
             return False if text in (">", "]") else None
         while self.text(sign - 1) == "(":
@@ -248,10 +150,12 @@ class Names:
             return False if owner in ("*", "&") else self._declares_behind(sign - 1, False, False)
         if owner in self.types:  # a cast, or a plain vector in parentheses
             return None if is_plain else False
-        if owner in CONTROL | _IN_EXPRESSION:
+        if owner in CONTROL | IN_EXPRESSION:
             return None
         is_type = owner in self._others | SPECIFIERS or further in ("::", ">")
-        return False if is_type or self.is_name(sign - 2) and further not in _IN_EXPRESSION else None
+        if self.scope(sign) == DECLARATIONS and self._in_front(sign) in (_TYPE, _UNKNOWN):  # where no function is called
+            return False
+        return False if is_type or self.is_name(sign - 2) and further not in IN_EXPRESSION else None
 
     def _declares_in_list(self, comma: int, is_plain: bool, is_called: bool) -> bool | None:
         around = self.outer[comma]
@@ -261,7 +165,7 @@ class Names:
         if self.is_behind_class(start):
             return False
         first = self.unspecified(self.unlabelled(self.pieces(self.unlabelled(self.top(start, comma)), ",")[0]))
-        if is_called and any(self.texts[one] == "(" and self.text(self.partner.get(one, one) + 1) == ":" for one in first):
+        if is_called and self.is_initializer(comma + 1):
             return None  # `Own(int n) : one(n), name(n)`
         if first and self.texts[first[0]] in self.types:
             return is_plain
@@ -283,14 +187,57 @@ class Names:
         before = self.text(at - 1)
         if self.text(at + 1) != "(" or before in ("*", "&", ">", "::", "~", ".", "->", "]"):
             return True
-        if self.is_name(at - 1) and before not in _IN_EXPRESSION or any(self._parameters(at + 1)):
+        if self.is_name(at - 1) and before not in IN_EXPRESSION or any(self._parameters(at + 1)) or self.has_body(at):
             return True
+        if before == "(":
+            return self._is_in_declarator(at - 1)
         return before in (",", ")", "}") and self._declares_behind(at - 1, True, True) is not None
+
+    def _is_in_declarator(self, sign: int) -> bool:
+        """Whether the parentheses that open at `sign`, right before a call or a function's name, can be a declarator's:
+        `int (own(...))`, and not `use(own(...))`, `Vec v(own(...))` or `v = Vec(own(...))`."""
+        while self.text(sign - 1) == "(":
+            sign -= 1
+        if not self.is_name(sign - 1) and self.text(sign - 1) not in ("*", "&", ">"):
+            return self._declares_behind(sign - 1, False, False) is not None
+        front, scope = self._in_front(sign), self.scope(sign)
+        return front == _TYPE and scope != VALUES or front == _UNKNOWN and scope == DECLARATIONS
+
+    def _in_front(self, sign: int) -> str:
+        """What its statement has before the parenthesis at `sign`: surely a type, a type and a name, a single name that
+        can be a type or a function, or part of a value."""
+        whole = self.without_directions(self.unlabelled(self.top(self.start(sign), sign)))
+        whole = whole[1:] if whole and self.texts[whole[0]] == "[" else whole  # an attribute
+        own = self.unspecified(whole)
+        if own and self.texts[own[0]] == "typedef":
+            own = self.unspecified(own[1:])
+        texts, end = [], 0  # without what is in the `<...>` of a template
+        for one in own:
+            if one >= end:
+                is_angle = self.texts[one] == "<" and (end := angle(self.words, one, sign)) > one + 1
+                texts += [] if is_angle else [self.texts[one]]
+        if any(not NAME.fullmatch(text) and text not in ("::", "*", "&") or text in IN_EXPRESSION | CONTROL for text in texts):
+            return _VALUE
+        if not texts or texts[-1] in self.types | self._others | SPECIFIERS | CALLS | {"*", "&"}:
+            return _TYPE
+        first = len(texts) - 1
+        while first > 0 and texts[first - 1] == "::":
+            first = max(first - 2, 0)
+        if first and texts[first - 1] not in CLASS:
+            return _NAME
+        return _TYPE if first or len(own) < len(whole) else _UNKNOWN
 
     def _parameters(self, opening: int) -> Iterator[bool]:
         """Whether each word directly in these parentheses can only be there in a declaration."""
         inside = self.top(opening + 1, self.partner.get(opening, opening))
         for at, following in zip(inside, [*inside[1:], -1]):
             text = self.texts[at]
-            is_type = text in self.types or text in self._others or text in _CV
-            yield is_type and self.text(following) != "(" or text == "." and self.text(following) == "."
+            is_type = text in self.types or text in self._others or text in CV
+            yield is_type and (self.text(following) != "(" or text not in _BASIC and self._is_declarator(following))
+            yield text == "." and self.text(following) == "."
+
+    def _is_declarator(self, opening: int) -> bool:
+        """Whether these parentheses, behind a type, can be those of `(&own)`, `(* const own)` or `(own)`."""
+        inside = self.texts[opening + 1 : self.partner.get(opening, opening)]
+        others = [text for text in inside if text not in CV | CALLS and text not in ("*", "&", "(", ")")]
+        return len(others) <= 1 and all(map(NAME.fullmatch, others))

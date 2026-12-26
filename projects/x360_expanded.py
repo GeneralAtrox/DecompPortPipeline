@@ -18,7 +18,7 @@ from modes.lint_text import Finding, blanked, joined, line_of
 from modes.mode_a_lint import ANY_COPY, ANY_COPY_TEXT, LintPolicy, lint_source
 from projects.x360_lint import DUPLICATE_TYPE, RAW_BYTES, header_bans, hidden_code, placeholders, type_names
 from projects.x360_macros import TextTooLarge
-from projects.x360_openly import Row, not_said, replaceable, said_replaceable
+from projects.x360_openly import Row, called_macros, not_said, replaceable, said_replaceable
 from projects.x360_preprocessed import KitLine, Preprocessed
 from projects.x360_text import UnreadableText, with_headers, without_loose_joints
 
@@ -72,7 +72,7 @@ def expanded_findings(
     known = {name: file for file, code in written.items() for name in type_names(_DIRECTIVE.sub("", code))}
     known |= {name: files[0] for name, files in shared.items()}
     found = list(_placed(own, _anywhere(_code(own))))
-    found += _placed(own, _not_written(own, read.path, written))
+    found += _placed(own, _not_written(own, read.path, written, called_macros((*headers.values(), text))))
     for file, rows in by_file.items():
         code = _code(rows)
         if file == read.path:
@@ -153,12 +153,14 @@ def _in_functions(rows: Sequence[Row], source: str, words_in: Mapping[str, Conta
     return list(_placed(rows, header_bans(_code(rows), "all.h", (), is_written)))
 
 
-def _not_written(rows: Sequence[Row], source: str, written: Mapping[str, str]) -> Iterator[Finding]:
+def _not_written(
+    rows: Sequence[Row], source: str, written: Mapping[str, str], macros: Container[str]
+) -> Iterator[Finding]:
     """The definitions that any other may replace and the instructions in arrays that the source has, and
     those of a header beyond what the same line of it has as it is written. A header that is included
-    twice has its lines twice, so each is judged by itself."""
+    twice has its lines twice, so each is judged by itself. `macros` are those that take arguments."""
     code, as_written = _code(rows), {file: _DIRECTIVE.sub("", header) for file, header in written.items()}
-    said = {file: said_replaceable(header) for file, header in as_written.items()}
+    said = {file: said_replaceable(header, macros) for file, header in as_written.items()}
     arrays = {file: Counter(one.line for one in hidden_code(header)) for file, header in as_written.items()}
 
     def place(row: int) -> tuple[str, int]:

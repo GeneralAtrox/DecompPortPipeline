@@ -13,7 +13,8 @@ from collections.abc import Sequence
 
 from modes.lint_text import Word
 from projects.x360_used import NAME
-from projects.x360_vector_names import CALLS, CONTROL, Names
+from projects.x360_vector_names import Names
+from projects.x360_vector_statements import CALLS, CONTROL
 
 _ENDS = frozenset({",", ";"})  # behind the value of a variable, or of an assignment
 
@@ -136,8 +137,8 @@ class Values:
         names, at = self._names, opening - 1
         if not names.is_name(at):
             return False
-        if self._text(at - 1) in (":", ",") and behind in (",", "{") and names.is_vector(self._text(at)):
-            return True
+        if names.is_initializer(at):
+            return names.is_vector(self._text(at))
         start = names.start(at)
         pieces = names.pieces(names.unlabelled(names.top(start, opening)), ",")
         first = names.unspecified(pieces[0])

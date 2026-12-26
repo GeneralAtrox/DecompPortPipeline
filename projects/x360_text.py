@@ -187,6 +187,11 @@ def _read(content: str) -> tuple[str, str]:
     return full, re.sub("%:|<%|%>", lambda m: _DIGRAPHS[m[0]], blanked(full))
 
 
+def code_of(content: str) -> str:
+    """The code of a file as the compiler reads it, with its directives."""
+    return _read(content)[1]
+
+
 def _on_one_line(text: str) -> str:
     """The text with each directive on one line, also where a comment in it goes on over several: to
     the compiler a comment is a blank. Every line after the directive keeps its number."""
