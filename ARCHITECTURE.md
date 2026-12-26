@@ -364,7 +364,7 @@ D:\DecompilePipeline\
 │   ├── x360_kit.py              # What the kit's headers give by themselves, without any macro of the project: their lines and their variables
 │   ├── x360_pauses.py           # Whether each db16cyc of a source is in a function whose original has one; one that no code is made of is refused
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 56 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 34 correct inputs it must accept
+│   ├── x360_plants.py           # The 57 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 35 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
 │   ├── x360_confirm_plants.py  # Eleven more, from the third and fourth confirmation and after: neighbours passed beside floats, vectors and returned structures, places outside a variable, also 32 KiB away or outside every section, seven ways past the reader of the source
@@ -373,7 +373,7 @@ D:\DecompilePipeline\
 │   ├── x360_unit_plants.py     # Three more, from batch B5-1: wrong units beside the judged one, emitted opcodes, flags; and the flag sets that the probe has to try
 │   ├── x360_seventh_plants.py  # Four more, from the first confirmation of B5-1: functions that only a variable leads to, names of another scope or operator, functions in code that is never made, unused variables
 │   ├── x360_pause_plants.py    # Two more, from the same: a db16cyc in a function whose original has none, vector code where nobody names the function
-│   ├── x360_kit_plants.py       # Two more, from the second confirmation of B5-1: definitions that a macro puts into the kit's headers, banned intrinsics that a macro of the kit puts together
+│   ├── x360_kit_plants.py       # Three more, from the second and third confirmation of B5-1: definitions that a macro puts into the kit's headers, banned intrinsics that a macro of the kit puts together, and anything else that the lint refuses
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
@@ -538,6 +538,7 @@ D:\DecompilePipeline\
 │   ├── x360_lint.py             # What the source of an Xbox 360 function must not have; the headers and vector intrinsics of the kit are allowed
 │   ├── x360_hints.py            # The one opcode that a source may emit: `__emit(0x7FFFFB78);`, where the original has a db16cyc
 │   ├── x360_preprocessed.py     # An Xbox 360 source as the compiler reads it: the project's own text with all macros replaced, and the lines of the kit that it changes
+│   ├── x360_expanded.py         # What no Xbox 360 source may have, looked for once all macros are replaced: selectany, names of a decompiler, types of a header, code in arrays
 │   ├── x360_text.py            # An Xbox 360 source with the project's headers in it, found as the compiler finds them, and each way that its macros can read
 │   ├── x360_macros.py           # The macros of an Xbox 360 source and its flags in the order in which they change, with one choice for each `#if`
 │   ├── x360_pieces.py          # C++ text cut into functions, types and variables, with what each one names
@@ -604,6 +605,7 @@ D:\DecompilePipeline\
     ├── test_worker_adapter.py
     ├── test_worker_local.py
     ├── test_x360_formats_and_verify.py
+    ├── test_x360_expanded.py
     └── test_x360_names.py
 ```
 

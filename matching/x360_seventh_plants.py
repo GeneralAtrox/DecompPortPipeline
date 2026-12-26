@@ -132,6 +132,10 @@ _SCOPED = {  # what is judged: (source, name, the project's right names for it, 
         "struct Gun { int shots; template <class T> bool operator==(T n) const; };\n"
         "template <class T> bool Gun::operator==(T n) const { return shots == n; }\ntemplate bool Gun::operator==<int>(int) const;\n",
         "??$?8H@Gun@@QBA_NH@Z", ("Gun::operator==", "Gun::operator==<int>"), ("Weapon::operator==", "Gun::operator!=")),
+    "template in scopes of one name": (
+        "namespace math { namespace detail { namespace math {\ntemplate <class T> T calc(T n) { return n * 3 + 1; }\n"
+        "template int calc<int>(int);\n} } }\n", "??$calc@H@math@detail@0@YAHH@Z",
+        ("math::detail::math::calc", "math::detail::math::calc<int>"), ("calc::detail::math::calc", "math::detail::calc")),
     "no template": (
         "struct Gun { int shots; static bool Ready(Gun* gun); };\nbool Gun::Ready(Gun* gun) { return gun->shots > 0; }\n",
         "?Ready@Gun@@SA_NPAU1@@Z", ("Gun::Ready",), ("Gun::Ready<0>", "Gun::(anonymous namespace)::Ready")),

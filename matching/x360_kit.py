@@ -60,15 +60,16 @@ class Kit:
         self._source = "".join(f'#include "{path}"\n' for path in headers)
         self._key = stage.compiler, tuple(self._flags), self._source, is_c
 
-    @property
-    def lines(self) -> frozenset[KitLine]:
+    def lines(self, before: str = "") -> frozenset[KitLine]:
+        """What the compiler reads of the headers, behind some directives."""
+
         def make() -> frozenset[KitLine]:
             try:
-                return frozenset(kit_lines(_chunks(self._stage, self._source, self._flags, {}, self._is_c)))
+                return frozenset(kit_lines(_chunks(self._stage, before + self._source, self._flags, {}, self._is_c)))
             except CompileError:
                 return frozenset()
 
-        return _once(("lines", *self._key), make) if self._source else frozenset()
+        return _once(("lines", before, *self._key), make) if self._source else frozenset()
 
     @property
     def variables(self) -> Mapping[str, Contents]:
@@ -107,7 +108,7 @@ def preprocessed(
     def make() -> tuple[Preprocessed, list[str]]:
         chunks = _chunks(stage, source, flags, headers, is_c, unit)
         included = kit_headers(chunks)
-        lines = Kit(stage, included, flags, is_c).lines
+        lines = Kit(stage, included, flags, is_c).lines()
         return project_text(f"{unit}.{'c' if is_c else 'cpp'}", chunks, lines), included
 
     text, included = _once(("text", stage.compiler, tuple(flags), source, tuple(headers.items()), is_c, unit), make)

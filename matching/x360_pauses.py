@@ -98,12 +98,13 @@ def _calling(
     """The judged functions that have none and name one that does, also in code that can never run.
 
     One of `helpers` has no place of its own in the original, so it can only be a part of its callers.
-    One that has a place may be called, but then the code that was judged has to show the call.
+    One that has a place may be called, but then the code that was judged has to show the call. What
+    any other judged function is made of is its own affair, so nothing is followed through one.
     """
     found = []
     for name in sorted(judged - having) if helpers or having else ():
-        stops = judged - {name}
-        others = remade.named_by({name}, stops - having) & (helpers | having)
-        shown = reached(code, {name} & code.functions.keys(), stops - having) & having if others else set()
+        stops = judged - {name} - having
+        others = remade.named_by({name}, stops, having) & (helpers | having)
+        shown = reached(code, {name} & code.functions.keys(), stops, having) & having if others else set()
         found += [(name, other) for other in sorted(others - shown)]
     return found

@@ -52,7 +52,7 @@ def _duplicates(text: str, shared: Mapping[str, str]) -> Iterator[Finding]:
             yield Finding(DUPLICATE_TYPE, line, f"{name} is already in {known[name]}")
 
 
-def _hidden_code(text: str) -> Iterator[Finding]:
+def hidden_code(text: str) -> Iterator[Finding]:
     """An array of numbers that are instructions."""
     code = blanked(joined(text))
     for array in _ARRAY.finditer(code):
@@ -61,7 +61,7 @@ def _hidden_code(text: str) -> Iterator[Finding]:
             yield Finding(RAW_BYTES, line_of(code, array.start()), "the numbers are PowerPC instructions")
 
 
-def _placeholders(text: str) -> Iterator[Finding]:
+def placeholders(text: str) -> Iterator[Finding]:
     code = blanked(joined(text))
     for match in _NAMES.finditer(code):
         yield Finding(PLACEHOLDER, line_of(code, match.start()), match[0])
@@ -100,7 +100,7 @@ def _intrinsics(
 
 def lint_preprocessed(read: Preprocessed, words: Sequence[int], name: str) -> Iterator[Finding]:
     """What the function called `name` gets from macros, also from those of the kit, and the original
-    with these instructions does not have. `read.findings` is for no function in particular."""
+    with these instructions does not have. What no function may have is for `projects.x360_expanded`."""
     barriers = "|".join(sorted(f"{word:08x}" for word in set(words))) or "none"
     wanted = re.compile(rf"\b(?:{'|'.join([*_absent(words), rf'{BARRIER}(?!{barriers})[0-9a-f]+'])})\b")
     if not wanted.search(read.whole.code):
@@ -123,8 +123,8 @@ def x360_policy(
     def check(text: str, path: str) -> Iterable[Finding]:
         others = {own: header for own, header in shared.items() if own != path}
         yield from _duplicates(text, others)
-        yield from _hidden_code(text)
-        yield from _placeholders(text)
+        yield from hidden_code(text)
+        yield from placeholders(text)
         yield from _intrinsics(text, path, others, words, name, flags)
 
     return LintPolicy(extra_checks=(check,))

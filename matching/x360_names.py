@@ -150,7 +150,7 @@ class _Names(Reader):
         if code:
             *scopes, (own, _) = self._special(code)
             return [*scopes, (own, True)]
-        self._keep(name, True)
+        # Unlike that of a class, the name of a function is no name that a digit in its scopes can repeat.
         return [*self.scope(), (name, True)]
 
     def _special(self, code: str) -> list[Part]:

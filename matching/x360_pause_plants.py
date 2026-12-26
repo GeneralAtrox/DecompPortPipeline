@@ -23,7 +23,7 @@ PAUSE_FAULTS = {
     "F54": "vector intrinsics on scalar code, in a request without the function's name",
 }
 PAUSE_CONTROLS = {
-    "C32": "db16cyc in the judged function, beside it, in one that it calls, in a header and in another unit, with macros that have nothing to do with it",
+    "C32": "db16cyc in the judged function, beside it, in one that it calls, also from a helper of that one, in a header and in another unit, with macros that have nothing to do with it",
     "C33": "scalar function beside a vector function, without the function's name",
 }
 _OF = (OLD, NEW)
@@ -78,8 +78,36 @@ _WRONG = {  # what takes the place of the first line of `target`, and what stand
 }  # fmt: skip
 
 
+_CALLED = f"""#include <xtl.h>
+#include <ppcintrinsics.h>
+#include "spin.h"
+extern volatile int g_go; extern int g_n;
+@void wait_more(int n)
+{{
+    while (g_go != n) spin();
+}}
+{_ALONE.split(chr(10))[1].replace("{ g_n", "{ ? g_n")}
+"""  # a function that has it only from a helper, and one that may call it
+
+
 def _refusal(verdict: Verdict) -> frozenset[str]:
     return verdict.kinds if verdict.verdict == REFUSED else frozenset({verdict.verdict})
+
+
+def _callers(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
+    headers = {"spin.h": _SPIN}
+    for kind in ("", "__declspec(noinline) "):
+        source = _CALLED.replace("@", kind)
+        controls.append(made_with(stage, source.replace("?", "if (n == 77) wait_more(n);"), _TARGET, is_ltcg, headers)[1]())
+        judged = made_with(stage, source.replace("?", ""), _TARGET, is_ltcg, headers)[1]
+        controls.append(judged())
+        for call in ("spin()", "wait_more(n)"):
+            found = _refusal(judged(source=source.replace("?", f"if (0) {call};")))
+            rows.append(("F53", f"{kind}{call} beside it, never called, {where}", {RAW_BYTES}, found))
+        if kind:  # else 16.00 expands it, and the original has one itself
+            judged = made_with(stage, source.replace("?", "if (n == 77) wait_more(n);"), _TARGET, is_ltcg, headers)[1]
+            found = _refusal(judged(source=source.replace("?", "if (0) spin(); if (n == 77) wait_more(n);")))
+            rows.append(("F53", f"spin() beside a call that the original has, {where}", {RAW_BYTES}, found))
 
 
 def _pauses(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
@@ -149,6 +177,6 @@ def _nameless(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls
 
 PAUSE_COMPILED = tuple(
     partial(of_each, compiler_id, judge, control)
-    for judge, control in ((_pauses, "C32"), (_nameless, "C33"))
+    for judge, control in ((_pauses, "C32"), (_callers, "C32"), (_nameless, "C33"))
     for compiler_id in _OF
 )

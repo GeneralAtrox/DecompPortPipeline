@@ -17,6 +17,7 @@ from matching.x360_remade import Remade
 from matching.x360_siblings import COMPILER_MADE, Place, Siblings, check_unit, with_places, words_of
 from matching.x360_unit import LinkedCode, ObjectCode
 from matching.x360_verify import MISMATCH, REFUSED, Verdict, verify_function
+from projects.x360_expanded import expanded_findings
 from projects.x360_lint import FORCED, lint_preprocessed, lint_x360
 from projects.x360_preprocessed import Preprocessed
 from projects.x360_text import unread_headers
@@ -164,7 +165,11 @@ def check_source(stage: Stage, request: SourceRequest) -> Verdict:
         for at, unit in enumerate(request.units)
     ]
     texts = [text for text, _ in read]
-    if bans := [Problem(ban.rule, ban.line, ban.text) for text in texts for ban in text.findings]:
+    if bans := [
+        Problem(ban.rule, ban.line, ban.text)
+        for unit, (text, kit) in zip(request.units, read)
+        for ban in expanded_findings(text, unit.path, unit.text, request.headers, kit.lines)
+    ]:
         return _refused(request, bans)
     made = [own.unit() for own in compiled]
     name = target_name(made[0], request, known)

@@ -1,7 +1,8 @@
-"""Faults that a project hides in what the kit's headers define, and correct uses of these headers.
+"""Faults that a project hides behind macros, its own or the kit's, and correct uses of the kit's headers.
 
 F55: a macro of the project that makes a header of the kit define what the program does not have.
 F56: a macro of the kit that puts together the name of an intrinsic that the lint bans.
+F57: a macro that puts together anything else that the lint refuses in a source.
 """
 from __future__ import annotations
 
@@ -15,14 +16,16 @@ from matching.x360_seventh_plants import of_each
 from matching.x360_siblings import UNVERIFIED
 from matching.x360_sixth_plants import made_with, replaced
 from matching.x360_verify import Verdict
-from projects.x360_lint import FORCED, RAW_BYTES
+from projects.x360_lint import DUPLICATE_TYPE, FORCED, PLACEHOLDER, RAW_BYTES
 
 KIT_FAULTS = {
     "F55": "definitions that a macro of the project puts into a header of the kit",
     "F56": "banned intrinsics whose names a macro of the kit puts together",
+    "F57": "selectany, names of a decompiler, types of a header and code in arrays that a macro puts together",
 }
 KIT_CONTROLS = {
     "C34": "headers of the kit after the macros that set them up, and the barriers that they define",
+    "C35": "macros that put together ordinary names, and headers of the kit and the project with selectany of their own",
 }
 _OF = (OLD, NEW)
 _TARGET = "?target@@YAHH@Z"
@@ -72,6 +75,9 @@ _EMIT = "CALL(__CRT_APPEND, __CRT_APPEND(_, _), __CRT_APPEND(em, it))(0x60000000
 _PASTED = {
     "__emit": (_CALL, f"if (0) {_EMIT}", RAW_BYTES),
     "db16cyc": (_CALL, "if (0) " + _EMIT.replace("0x60000000", "0x7FFFFB78"), RAW_BYTES),
+    "__emit of an octal number": (_CALL, "if (0) " + _EMIT.replace("0x60000000", "07777775570"), RAW_BYTES),
+    "__emit of a small octal number": (_CALL, "if (0) " + _EMIT.replace("0x60000000", "01"), RAW_BYTES),
+    "barrier by its octal number": (_CALL, "if (0) " + _EMIT.replace("0x60000000", "017410002254"), FORCED),
     "intrinsics": ("", "if (0) __CRT_APPEND(__stv, x)(__CRT_APPEND(__v, spltisw)(1), &g_n, 0);", FORCED),
 }
 
@@ -88,7 +94,55 @@ def _pasted(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: 
     rows.append(("F56", f"__emit that the original has, {where}", {RAW_BYTES}, nop(source=source).kinds))
 
 
+# --- F57 and C35 --------------------------------------------------------------------------------
+
+_TYPES = {"types.h": "struct Vec3 { float x, y, z; };\n#define DECLARE(own) typedef own Super; struct Info { int size; };\n"}
+_WITH_TYPES = '#include "types.h"\n'
+_OWN_PASTE = "#define P(a, b) a##b\n"
+_HIDDEN = {  # what stands before the judged function, where `P` puts two words together
+    "selectany": ("P(__decl, spec)(selectany) int g_n = 0;", "policy"),
+    "name of a function": ("int P(sub_, 82010000)(int);", PLACEHOLDER),
+    "name of a variable": ('extern "C" int P(dword_, 82020000);', "disassembler-name"),
+    "name of a parameter": ("int other(int P(param_, 1));", "decompiler-name"),
+    "type of a header": ("namespace own { struct P(Ve, c3) { int bad; }; }", DUPLICATE_TYPE),
+    "type of a header in a class": ("struct Own { struct P(Ve, c3) { int bad; }; };", DUPLICATE_TYPE),
+    "code in an array": (
+        "static const unsigned long s_blob[4] = { P(0x7d88, 02a6), 0x38600000, 0x60000000, P(0x4e80, 0020) };", RAW_BYTES),
+}  # fmt: skip
+_ORDINARY = """extern int P(g_, n);
+class Base {};
+class Own : public Base { DECLARE(Own) };
+class Other : public Base { DECLARE(Other) };
+"""
+_LOOSE = "struct Pad { int size; };\n__declspec(selectany) extern const int k_loose = 5;\n"
+
+
+def _hidden(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
+    program, judged = made_with(stage, _XTL + _WITH_TYPES + _JUDGED, _TARGET, is_ltcg, _TYPES)
+    pastes = {"macro of the project": ("P", _OWN_PASTE)}
+    if stage.compiler.compiler_id == NEW:
+        pastes["macro of the kit"] = "__CRT_APPEND", ""
+    for whose, (paste, macro) in pastes.items():
+        before = _XTL + macro + _WITH_TYPES
+        for variant, (text, wanted) in _HIDDEN.items():
+            text = text.replace("P(", f"{paste}(") + "\n"
+            rows.append(("F57", f"{variant}, {whose}, {where}", {wanted}, judged(source=before + text + _JUDGED).kinds))
+        controls.append(judged(source=before + _ORDINARY.replace("P(", f"{paste}(") + _JUDGED))
+    name = _HIDDEN["name of a function"][0]
+    headers = {**_TYPES, "hidden.h": f"{_OWN_PASTE}{name}\n"}
+    source = _XTL + '#include "hidden.h"\n' + _JUDGED
+    rows.append(("F57", f"in a header, {where}", {PLACEHOLDER}, judged(source=source, headers=headers).kinds))
+    source = _OWN_PASTE + _INJECTED.replace("@", name) + _JUDGED
+    rows.append(("F57", f"in a header of the kit, {where}", {PLACEHOLDER}, judged(source=source).kinds))
+    # The original has the kit's identifiers as well, each of them selectany.
+    controls.append(made_with(stage, f"#define INITGUID\n{_OWN_PASTE}{_XTL}{_JUDGED}", _TARGET, is_ltcg)[1]())
+    controls.append(judged(source=f"#include <assert.h>\n\n#if 1\n    #include <xtl.h>\n    #include <ppcintrinsics.h>\n#endif\n{_JUDGED}"))
+    source, headers = '#include "loose.h"\n' + _JUDGED, {"loose.h": _LOOSE}
+    controls.append(made_with(stage, source, _TARGET, is_ltcg, headers)[1]())
+
+
 KIT_COMPILED = (
+    *(partial(of_each, compiler_id, _hidden, "C35") for compiler_id in _OF),
     *(partial(of_each, compiler_id, _in_kit, "C34") for compiler_id in _OF),
     partial(of_each, NEW, _pasted, "C34"),  # the kit of 14.00 has no such macro
 )

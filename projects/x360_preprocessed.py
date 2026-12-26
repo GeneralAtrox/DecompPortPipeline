@@ -8,11 +8,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Container, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import cached_property
 
-from core.worker_policy import expanded_refusal
-from modes.lint_text import Finding, blanked, line_of, words_of
+from modes.lint_text import blanked, line_of, words_of
 from projects.x360_hints import HINT
 from projects.x360_text import Whole
 from projects.x360_used import NAME
@@ -20,8 +19,6 @@ from projects.x360_used import NAME
 # The compiler refuses a `#` that a macro gives, so no text of a source can look like one of these.
 _MARK = re.compile(r'^#line (\d+) "((?:[^"\\\n]|\\.)*)"[ \t]*$', re.M)
 _EMITTED = re.compile(r"\b__emit\s*\(\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*\)")
-BY_NUMBER = re.compile(r"\b(?:__?emit(?:__)?|_?_?asm(?:__)?)\b")
-_DIRECTED = re.compile(r"pragma|declspec|attribute|\$", re.I)
 _DIRECTIVE = re.compile(r"^[ \t]*#[^\n]*", re.M)
 BARRIER = "__barrier_"  # what stands for an instruction that the kit has a macro for, with its number
 _BARRIERS = frozenset({0x7C0004AC, 0x7C2004AC, 0x7C0006AC})  # sync, lwsync, eieio
@@ -58,26 +55,46 @@ def kit_lines(chunks: Sequence[Chunk]) -> Iterator[KitLine]:
 
 
 def kit_headers(chunks: Sequence[Chunk]) -> list[str]:
-    """The headers of the kit that the project itself includes, in order."""
-    pairs = zip(chunks, chunks[1:])
-    return [after.file for before, after in pairs if after.is_kit and not before.is_kit and after.line == 1]
+    """The headers of the kit that the project itself includes, in order. The first line that the
+    compiler names of one need not be line 1. A file that is still open is gone on with."""
+    found: list[str] = []
+    around: list[Chunk] = []
+    for chunk in chunks:
+        files = [own.file for own in around]
+        if chunk.file in files:
+            del around[files.index(chunk.file) + 1 :]
+            continue
+        if chunk.is_kit and around and not around[-1].is_kit:
+            found.append(chunk.file)
+        around.append(chunk)
+    return found
 
 
 @dataclass(frozen=True)
 class Preprocessed:
     """`whole` has the code of the source and its headers, and then the lines of the kit that the
     project has changed. An instruction that the kit has a macro for has a name in place of
-    `__emit`, and a `db16cyc` is left out: `pauses` are the (file, line) of each."""
+    `__emit`, and a `db16cyc` is left out: `pauses` are the (file, line) of each. The first `own_parts`
+    of `whole` are the project's, and each one behind them is a line of `changed`."""
 
     path: str
     whole: Whole
     pauses: tuple[tuple[str, int], ...]
-    findings: tuple[Finding, ...] = field(default=())
+    own_parts: int
+    changed: tuple[KitLine, ...]
 
     @cached_property
     def names(self) -> frozenset[str]:
         """Every name in the text."""
         return frozenset(word.text for word in words_of(self.whole.code) if NAME.fullmatch(word.text))
+
+
+def _number(literal: str) -> int | None:
+    """What an integer of C is, which is octal behind a zero; None for `08`, which is none."""
+    try:
+        return int(literal, 8 if literal[:1] == "0" and literal.isdigit() else 0)
+    except ValueError:
+        return None
 
 
 def project_text(path: str, chunks: Sequence[Chunk], of_kit: Container[KitLine]) -> Preprocessed:
@@ -86,38 +103,22 @@ def project_text(path: str, chunks: Sequence[Chunk], of_kit: Container[KitLine])
     own = [chunk for chunk in chunks if not chunk.is_kit]
     if not own or own[0].file != path:
         own.insert(0, Chunk(path, False, 1, ""))
-    changed = [Chunk(file, True, line, text + "\n") for file, line, text in kit_lines(chunks) if (file, line, text) not in of_kit]
-    whole, pieces, pauses, findings, size = Whole(), [], [], [], 0
-    for chunk in (*own, *changed):
+    changed = tuple(line for line in kit_lines(chunks) if line not in of_kit)
+    whole, pieces, pauses, size = Whole(), [], [], 0
+    for chunk in (*own, *(Chunk(file, True, line, text + "\n") for file, line, text in changed)):
         code = _DIRECTIVE.sub(lambda found: " " * len(found[0]), blanked(chunk.text))
 
         def named(found: re.Match[str], chunk: Chunk = chunk, code: str = code) -> str:
-            number = int(found[1], 0)
+            number = _number(found[1])
             if number == HINT:
                 pauses.append((chunk.file, chunk.line + line_of(code, found.start()) - 1))
                 return "0".ljust(len(found[0]))
             return f"{BARRIER}{number:08x}".ljust(len(found[0])) if number in _BARRIERS else found[0]
 
         code = _EMITTED.sub(named, code)
-        findings += _refused(chunk, code)
         lines = "\n" * (chunk.line - 1)
         whole.parts.append((size, chunk.file, lines + code, len(lines)))
         pieces.append(code)
         size += len(code)
     whole.code = "".join(pieces)
-    return Preprocessed(path, whole, tuple(dict.fromkeys(pauses)), tuple(findings))
-
-
-def _refused(chunk: Chunk, code: str) -> Iterator[Finding]:
-    """What no source may have, whichever function has it, and here only once the macros are
-    replaced."""
-
-    def said(rule: str, what: str, offset: int) -> Finding:
-        number = chunk.line + line_of(code, offset) - 1
-        return Finding(rule, number, f"{chunk.file}:{number}: a macro gives {what}")
-
-    by_number = list(BY_NUMBER.finditer(code))
-    for found in by_number:
-        yield said("assembler" if "asm" in found[0] else "raw-bytes", found[0], found.start())
-    if (found := _DIRECTED.search(code)) and not by_number and (why := expanded_refusal(code.encode("latin-1", "replace"))):
-        yield said("policy", why, found.start())
+    return Preprocessed(path, whole, tuple(dict.fromkeys(pauses)), len(own), changed)

@@ -18,8 +18,11 @@ from matching.x360_unit import CompiledCode, ObjectCode
 from projects.x360_preprocessed import Preprocessed
 
 
-def reached(code: CompiledCode, roots: Set[str], stops: Set[str] = frozenset()) -> set[str]:
-    """The functions that these refer to, also by way of variables and of others, but not of `stops`."""
+def reached(
+    code: CompiledCode, roots: Set[str], stops: Set[str] = frozenset(), ends: Set[str] = frozenset()
+) -> set[str]:
+    """The functions that these refer to, also by way of variables and of others, but not of `stops`.
+    One of `ends` is found, and what only it refers to is not."""
     waiting, found, seen = sorted(roots), set(roots), set()
     while waiting:
         own = code.function(waiting.pop())
@@ -28,7 +31,8 @@ def reached(code: CompiledCode, roots: Set[str], stops: Set[str] = frozenset()) 
             target = targets.pop()
             if target.kind == "function" and target.name not in found | stops and target.name in code.functions:
                 found.add(target.name)
-                waiting.append(target.name)
+                if target.name not in ends:
+                    waiting.append(target.name)
             elif target.kind == "data" and target.place not in seen:
                 seen.add(target.place)
                 targets += [place.target for place in code.block(target, own, 16).fields]
@@ -72,9 +76,9 @@ class Remade:
         except CompileError:
             return set()
 
-    def named_by(self, roots: Set[str], stops: Set[str] = frozenset()) -> set[str]:
+    def named_by(self, roots: Set[str], stops: Set[str] = frozenset(), ends: Set[str] = frozenset()) -> set[str]:
         """The same with those that are only called in code that can never run. Raises CompileError."""
-        return _reached_in(self.unoptimized, roots, stops)
+        return _reached_in(self.unoptimized, roots, stops, ends)
 
     @cached_property
     def of_kit(self) -> list[Mapping[str, Contents]]:
@@ -82,9 +86,11 @@ class Remade:
         return [kit.variables for kit in self._kits]
 
 
-def _reached_in(units: Sequence[ObjectUnit], roots: Set[str], stops: Set[str]) -> set[str]:
+def _reached_in(
+    units: Sequence[ObjectUnit], roots: Set[str], stops: Set[str], ends: Set[str] = frozenset()
+) -> set[str]:
     found = set()
     for unit in units:
         code = ObjectCode(unit)
-        found |= reached(code, roots & code.functions.keys(), stops)
+        found |= reached(code, roots & code.functions.keys(), stops, ends)
     return found
