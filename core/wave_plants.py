@@ -7,11 +7,11 @@ stands between it and a match.
 from __future__ import annotations
 
 import re
-import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText, TamperError
 from core.stamp import hash_tree, slug
@@ -140,9 +140,9 @@ def seal_plants(folder: Path) -> tuple[Checks, Checks]:
     def checks_itself(request) -> None:
         sandbox = request.sandbox
         sandbox.write_work(include + WANTED.replace("7", "SEVEN"))
-        done = subprocess.run(
+        done = SandboxExec.run(
             [sys.executable, "-B", "check.py"], cwd=sandbox.root, capture_output=True, text=True,
-            timeout=120, shell=False,
+            timeout=120,
         )  # fmt: skip
         said.update(script=sandbox.read_text("check.py"), verdict=done.stdout + done.stderr)
 

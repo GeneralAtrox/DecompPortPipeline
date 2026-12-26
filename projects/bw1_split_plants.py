@@ -7,11 +7,11 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
-import subprocess
 import tarfile
 from collections.abc import Callable
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from projects.bw1_split_check import (
@@ -214,7 +214,7 @@ def options(repo: Path, commit: str) -> dict[str, bool]:
 
 def _git(repo: Path, *words: str) -> str:
     who = ["-c", "user.name=plant", "-c", "user.email=plant@invalid", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
-    done = subprocess.run(["git", *who, *words], cwd=repo, capture_output=True, timeout=60, check=True, shell=False)
+    done = SandboxExec.run(["git", *who, *words], cwd=repo, capture_output=True, timeout=60, check=True)
     return done.stdout.decode().strip()
 
 

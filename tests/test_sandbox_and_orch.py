@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -23,7 +24,7 @@ from core.sandbox_plants import (
     run_session,
 )
 from core.schema import ChangeEvidence, FastVerifyResult, HeaderChangeRequest
-from core.stamp import short_temp_path
+from core.stamp import short_temp_dir
 from core.verdict_memo import VerdictMemo
 from matching.multi_ver import CompileError
 
@@ -56,19 +57,32 @@ def writing(tokens: int = 10, **turn):
     return worker
 
 
-def test_no_planted_fault_survives_the_sandbox():
+@pytest.fixture
+def sandbox_paths(monkeypatch):
+    paths = []
+
+    @contextmanager
+    def tracking(*args, **kwargs):
+        with short_temp_dir(*args, **kwargs) as folder:
+            paths.append(folder)
+            yield folder
+
+    monkeypatch.setattr("core.sandbox.short_temp_dir", tracking)
+    yield
+    assert paths and not any(path.exists() for path in paths)
+
+
+def test_no_planted_fault_survives_the_sandbox(sandbox_paths):
     result = run_sandbox_plants()
     assert result["passed"], (result["survived"], result["correct_answers_refused"])
     assert result["planted"] == result["rejected"] == len(TAMPER_FAULTS) + len(POLICY_SOURCES) + 3
-    keys = [f"t{n}" for n in range(len(TAMPER_FAULTS))] + ["stall", "stall2", "cap", "clean"]
-    left = [k for k in keys if short_temp_path(f"sandbox:plant:{os.getpid()}:{k}").exists()]
-    assert not left
 
 
 def test_sandbox_is_sealed_isolated_and_removed():
     with WorkerSandbox(SEALED, STARTER, key="t4b-isolation") as sandbox:
         root = sandbox.root
-        assert root == short_temp_path("sandbox:t4b-isolation")
+        with WorkerSandbox(SEALED, STARTER, key="t4b-isolation") as other:
+            assert root != other.root and root.is_dir()
         assert sorted(os.listdir(root)) == ["check.py", "dossier.md", "lean_context.h", "work.cpp"]
         assert not (root / "check.py").stat().st_mode & 0o222
         assert sandbox.read_text("dossier.md") == "# f\n"
@@ -362,7 +376,7 @@ def test_settings_come_from_the_config():
     assert settings.ram_brake_pct == 85 and settings.fast_track_ratio == 0.92
 
 
-def test_session_refuses_nonsense_from_a_worker():
+def test_session_refuses_nonsense_from_a_worker(sandbox_paths):
     with WorkerSandbox(SEALED, STARTER, key="t4b-nonsense") as sandbox:
         session = SandboxSession(sandbox, lambda r: WorkerTurn(-1), lambda data: near(0.1))
         with pytest.raises(ValueError, match="token count"):
@@ -370,4 +384,3 @@ def test_session_refuses_nonsense_from_a_worker():
     with pytest.raises(ValueError, match="starter"):
         with WorkerSandbox(SEALED, '#include "../x.h"\n', key="t4b-bad-starter"):
             pass
-    assert not short_temp_path("sandbox:t4b-bad-starter").exists()

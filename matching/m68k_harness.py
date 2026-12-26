@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Hashable, Iterable, Mapping, Sequence
 
+from core.sandbox_exec import SandboxExec
 from formats import ObjectUnit, load_object
 from matching.m68k_answers import Answers, Place, Results
 from matching.m68k_bus import ROM_LIMIT
@@ -257,9 +258,9 @@ class Harness:
             run, given_up, self.trace_words,
         )  # fmt: skip
         try:
-            done = subprocess.run(
+            done = SandboxExec.run(
                 [str(program)], cwd=self.folder, input=head + body + end, capture_output=True,
-                timeout=RUN_LIMIT_S, shell=False,
+                timeout=RUN_LIMIT_S,
             )  # fmt: skip
         except subprocess.TimeoutExpired as error:
             raise OracleError(f"the harness gave no result after {RUN_LIMIT_S:g} s") from error

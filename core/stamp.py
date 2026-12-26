@@ -6,9 +6,11 @@ renamed workspace keeps every cached verdict.
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import warnings
@@ -18,7 +20,7 @@ from typing import Iterable, Iterator, Mapping, Sequence
 
 from core.filelock import PERMISSION_RETRY_S, FileLock, retry_permission_error
 from core.schema import SliceRecord
-from core.short_root import DEFAULT_SHORT_ROOT, check_short_root
+from core.short_root import DEFAULT_SHORT_ROOT, check_short_root, new_child_temp
 
 CLEANUP_RETRY_S = 2.0
 
@@ -158,30 +160,57 @@ def short_temp_path(key: str, root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT)
     return check_short_root(root) / name
 
 
+_serial = itertools.count()
+_nonce = secrets.token_hex(8)
+
+
 @contextmanager
 def short_temp_dir(
-    key: str, root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT, *, timeout_s: float = 30.0
+    key: str, root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT, *,
+    timeout_s: float = 30.0, shared: bool = False,
 ) -> Iterator[Path]:
-    """Create an empty `<root>/dp-<8hex>` for the `with` block, then delete it.
+    """Private fixed-width workspace. Only immutable caches opt into a persistent locked name.
 
-    The same key always gives the same path. A lock beside it makes a second user of that key
-    wait, and lets a directory left by a crashed run be cleared safely.
-
-    A folder that cannot be deleted afterwards (`mspdbsrv` keeps PDBs open) does not fail the run
-    or hide its error; the next user of the key clears it.
+    A cache has its own namespace so even a truncated hash collision cannot reclaim live work.
     """
-    path = short_temp_path(key, root)
-    with FileLock(path.with_name(path.name + ".lock"), timeout_s, remove_on_release=True):
-        _remove_tree(path)
-        path.mkdir()
-        try:
+    if shared:
+        digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
+        path = check_short_root(root) / f"dc-{digest[:8]}"
+        with FileLock(path.with_suffix(".lock"), timeout_s, remove_on_release=True):
+            path.mkdir(mode=0o700, exist_ok=True)
             yield path
-        except BaseException as error:
-            if left := _try_remove_tree(path):
-                error.add_note(left)
-            raise
+        return
+
+    base = check_short_root(root)
+    base.mkdir(parents=True, exist_ok=True)
+    while True:
+        path = short_temp_path(f"{_nonce}:{os.getpid()}:{next(_serial)}:{key}", base)
+        try:
+            path.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            continue  # even a hash collision cannot authorize removing someone else's tree
+    with _owned(path):
+        yield path
+
+
+@contextmanager
+def child_temp_dir() -> Iterator[Path]:
+    """Private TMP/TEMP, independent of the workspace root and its length."""
+    with _owned(new_child_temp()) as path:
+        yield path
+
+
+@contextmanager
+def _owned(path: Path) -> Iterator[Path]:
+    try:
+        yield path
+    except BaseException as error:
         if left := _try_remove_tree(path):
-            warnings.warn(left, RuntimeWarning, stacklevel=3)
+            error.add_note(left)
+        raise
+    if left := _try_remove_tree(path):
+        warnings.warn(left, RuntimeWarning, stacklevel=3)
 
 
 def _try_remove_tree(path: Path) -> str | None:

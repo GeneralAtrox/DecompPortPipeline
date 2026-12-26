@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from pathlib import Path, PureWindowsPath
 
+from core.ram_brake import RamBrake
 from core.stamp import short_temp_dir
 from formats import load_object
 from projects.base import AdapterError, GateCheck, sha1_of
@@ -52,6 +53,7 @@ class BuildLink(ProjectCopy):
     includes: Includes | None = None  # shared by all builds of a checkout
 
     def prepare(self) -> BuildLink:
+        RamBrake().admit()
         self.commit, self.edited = unpack(self.root, None, self.folder, _COPIED)
         config = self.root / "build" / self.build / "config.json"
         if not config.is_file():
@@ -161,6 +163,7 @@ class BuildLink(ProjectCopy):
 
     def link(self, out: Path, objects: Mapping[str, Path] | None = None) -> dict[str, bool]:
         """Link all modules into `out`: {file: whether it is the original}."""
+        RamBrake().admit()
         commands = self.commands(out, self.root / LINKER, objects)
         with ThreadPoolExecutor(len(commands)) as pool:
             list(pool.map(lambda command: run(command, out), commands))

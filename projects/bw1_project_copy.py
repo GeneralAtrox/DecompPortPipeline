@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PureWindowsPath
 
+from core.sandbox_exec import SandboxExec
 from formats.archive import archive_members
 from projects.base import AdapterError
 from projects.ninja_graph import Edge, edge_key, read_graph
@@ -40,8 +41,8 @@ def git_bytes(root: Path, *words: str) -> bytes:
     """What git prints, with the line endings of the commit."""
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     command = ["git", "-c", "core.quotepath=off", "-c", "core.autocrlf=false", *words]
-    done = subprocess.run(
-        command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S, shell=False
+    done = SandboxExec.run(
+        command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S
     )
     if done.returncode:
         raise AdapterError(f"git {' '.join(words)}: {done.stderr.decode('utf-8', 'replace').strip()}")

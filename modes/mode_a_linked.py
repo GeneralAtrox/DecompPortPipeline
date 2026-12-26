@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable, Mapping, Sequence
 
+from core.sandbox_exec import SandboxExec
 from core.broker_zword import TOOL_ROOTS, ToolRefusedError, vet_tool
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
 from core.schema import FastVerifyResult
@@ -104,8 +105,8 @@ class ModeAVerdict:
 
 def run_tool(command: Sequence[str], folder: Path, timeout_s: float) -> tuple[int, str]:
     try:
-        done = subprocess.run(
-            list(command), cwd=folder, capture_output=True, timeout=timeout_s, shell=False
+        done = SandboxExec.run(
+            list(command), cwd=folder, capture_output=True, timeout=timeout_s
         )
     except subprocess.TimeoutExpired:
         return -1, f"no result after {timeout_s:g} s"

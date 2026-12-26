@@ -31,9 +31,9 @@ It must handle **any binary format, CPU architecture, and period compiler** whil
 
 1. **Zero Game Data in `D:\DecompilePipeline`:** No game binaries, retail `.pdb`/`.map` dumps, or game-specific headers live in this repo. Each game is an external workspace directory containing `project.json` and `LOCATIONS.md`.
 2. **`<= 400` Lines Per Source File (`python dp.py sizes`):** Every `.py` file in `D:\DecompilePipeline` must be `<= 400` lines. Split responsibilities cleanly rather than growing monoliths.
-3. **Static-Only Binary Safety:** **Never execute** any target or reference `.exe`, `.dll`, `.xbe`, `.xex`, or `.elf` binary. Only vetted toolchain binaries configured in `config.local.json` (`cl.exe`, `mwcceppc.exe`, `lld-link.exe`, `dtk.exe`, `zword.exe`, `wibo`, `ghidra`) may be executed, always with `subprocess.run([...], shell=False)`.
+3. **Static-Only Binary Safety:** **Never execute** any target or reference `.exe`, `.dll`, `.xbe`, `.xex`, or `.elf` binary. Only vetted toolchain binaries configured in `config.local.json` (`cl.exe`, `mwcceppc.exe`, `lld-link.exe`, `dtk.exe`, `zword.exe`, `wibo`, `ghidra`) may be executed, always with literal `shell=False`. `core/sandbox_exec.py` owns launches. The lint allows only the two existing Mode C calls in `modes/mode_c_zword.py` pending its separate migration.
 4. **Strict Clean-Room Isolation:** Repositories with `CLEANROOM.md` (`ac-decomp`, `melee`, `pikmin`, `pikmin2`, `pso-decomp`, `tp`) are **forbidden** as symbol, type, header, prompt, or starter inputs. If ever used for post-hoc accuracy scoring, the scorer runs offline outside `dp.py` and writes nothing back.
-5. **Short Deterministic Temp Roots (`C:\tmp\dp-<8hex>`):** Never use `tempfile.gettempdir()` (`C:\Users\...\AppData\Local\Temp\...`) for compiler runs. Embedded source/temp path lengths alter MSVC 6 RTTI (`??_R0`..`??_R4`) COMDAT ordering and COFF debug records.
+5. **Short Private Workspaces (`C:\tmp\dp-<8hex>`):** Atomically reserve a new name per process and call. Only explicit shared cache users may request a stable locked name. Every sandbox launch sets `TMP`, `TEMP` and `TMPDIR` to a fresh 15-byte ASCII path (`C:\t\<10hex>` or `/tmp/<10hex>`), removed after tree shutdown. Never use `tempfile.gettempdir()` (`C:\Users\...\AppData\Local\Temp\...`) for compiler runs. Embedded source/temp path lengths alter MSVC 6 RTTI (`??_R0`..`??_R4`) COMDAT ordering and COFF debug records.
 6. **Content-Addressed Stamps Only:** Cache keys (`core/stamp.py`, `core/verdict_memo.py`) hash **content** (compiler binary SHA-256, SDK header tree hash, frozen lean-PCH hash, exact flags, source bytes, target slice bytes + relocations) — never file mtimes or install directory paths. `FAIL` verdicts are never cached across tool/rule updates: the memo holds none, and the sources that `state/attempts.jsonl` calls tried count only under the same headers, compilers, flags, targets, policy and verifier (§4.5).
 7. **Planted-Fault Proof (`--plant`):** Every verifier, relocation comparator, SDK `.lib` matcher, cross-build aligner, and behavioral oracle must expose a `--plant` self-test mode that injects known wrong answers and proves `100%` rejection.
 
@@ -157,6 +157,9 @@ D:\DecompilePipeline\
 │   ├── broker_zword.py           # Zword 0.2.3 as a static parser: content-addressed store, bounded calls
 │   ├── broker_ghidra.py          # Bounded pool of warm headless Ghidra slots that cannot leak or deadlock
 │   ├── ghidra_server.py          # The Ghidra script that answers decompile requests
+│   ├── sandbox_exec.py           # RamBrake, two Global\dp-heavy-link permits, private TEMP and ProcessTree
+│   ├── exec_lint.py              # AST rules for shell, subprocess and temporary directory ownership
+│   ├── exec_plants.py            # dp.py audit --plant --sandbox, four workers and 100 ms tree timeouts
 │   ├── process_tree.py           # Ends a started program with all that it started
 │   ├── ram_brake.py              # 85% host RAM admission brake and slot accounting
 │   ├── onboard_align.py          # Stage 2: which programs of two builds are compared, shared by several processes

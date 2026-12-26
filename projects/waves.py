@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
+from core.sandbox_exec import SandboxExec
 from core.cleanroom import assert_clean_room_path
 from core.schema import FastVerifyResult
 from modes.mode_a_lint import SOURCES, LintPolicy, UnitManifest
@@ -34,9 +35,9 @@ class WaveClaim:
 def _git(root: Path, *arguments: str, given: bytes = b"") -> bytes:
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
     try:
-        done = subprocess.run(
+        done = SandboxExec.run(
             ["git", "-c", "core.fsmonitor=false", *arguments], cwd=root, env=env, input=given,
-            shell=False, capture_output=True, timeout=_TIMEOUT_S,
+            capture_output=True, timeout=_TIMEOUT_S,
         )  # fmt: skip
     except (OSError, subprocess.TimeoutExpired) as error:
         raise AdapterError(f"git: {error}") from error

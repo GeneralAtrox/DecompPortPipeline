@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
 
+from core.sandbox_exec import SandboxExec
 from core.schema import FastVerifyResult
 from formats import FormatError, load_binary
 from modes.mode_a_linked import LinkedWave, Matched, ModeAVerdict, Runner, judge_mode_a
@@ -56,8 +57,8 @@ def execute(
     """(exit code, output). Nothing of Python's or git's own is written beside the inputs."""
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"}
     try:
-        done = subprocess.run(
-            [str(word) for word in command], cwd=folder, env=env, shell=False,
+        done = SandboxExec.run(
+            [str(word) for word in command], cwd=folder, env=env,
             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout_s,
         )  # fmt: skip
     except (OSError, subprocess.TimeoutExpired) as error:

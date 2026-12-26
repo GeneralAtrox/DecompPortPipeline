@@ -137,7 +137,9 @@ class UnitCompiler:
 
     def _compile(self, build: str, unit: str, source: bytes) -> CompiledUnit:
         job = self.job_of(build, unit)
-        with short_temp_dir(f"{build}:{unit}:{self.snapshot_folder}", self._temp_root) as folder:
+        # The original and line-aligned variants can be in flight together.
+        key = f"{build}:{unit}:{self.snapshot_folder}:{hashlib.sha256(source).hexdigest()}"
+        with short_temp_dir(key, self._temp_root) as folder:
             started = time.perf_counter()
             try:
                 path = run_compiler(job, source, folder)

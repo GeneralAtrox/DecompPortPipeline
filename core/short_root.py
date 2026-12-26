@@ -1,7 +1,8 @@
-"""The rule for folders that compilers may use as a temp root."""
+"""Fixed-width compiler workspaces and a separate, stricter limit for child TMP."""
 from __future__ import annotations
 
 import os
+import secrets
 from pathlib import Path
 
 from core.codec import SchemaError
@@ -31,3 +32,18 @@ def check_short_root(root: str | os.PathLike[str]) -> Path:
     if length > MAX_SHORT_PATH:
         raise ShortTempError(f"{base} gives {length}-char paths; the limit is {MAX_SHORT_PATH}")
     return base
+
+
+def new_child_temp() -> Path:
+    """Reserve an ASCII path of at most 15 bytes, including the drive and separators."""
+    base = Path(r"C:\t" if os.name == "nt" else "/tmp")
+    base.mkdir(parents=True, exist_ok=True)
+    while True:
+        path = base / secrets.token_hex(5)
+        if len(os.fsencode(path)) > 15:
+            raise ShortTempError(f"child TMP too long: {path}")
+        try:
+            path.mkdir(mode=0o700)
+            return path
+        except FileExistsError:
+            continue  # never reclaim another invocation's files

@@ -153,9 +153,11 @@ class FileLock:
         os.close(fd)  # closing the descriptor drops the OS lock
         if self.remove_on_release and os.name == "nt":
             try:
-                self.path.unlink(missing_ok=True)
+                # Windows denies delete while any waiter has the file open. Give transient
+                # readers time to close, but leave a new holder to clean up on its release.
+                retry_permission_error(lambda: self.path.unlink(missing_ok=True), 0.25)
             except PermissionError:
-                pass  # another waiter has it open and will remove it
+                pass
 
 
 def _lock_fd(fd: int) -> None:

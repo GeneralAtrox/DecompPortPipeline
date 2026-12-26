@@ -43,6 +43,8 @@ from pathlib import Path
 if not __package__:  # run by its path: the folder above `projects` is what it is imported from
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.ram_brake import RamBrake
+from core.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from projects.bw1_cli import add_bw1_commands
@@ -154,6 +156,7 @@ def run_passes(sandbox: Path, split: Split) -> tuple[SplitPass, ...]:
     """`split` over the sandbox's config, twice, and once more if the second pass is not clean."""
     passes, config = [], sandbox / "config"
     while len(passes) < PASSES or len(passes) < MOST_PASSES and not passes[-1].is_clean:
+        RamBrake().admit()
         before = snapshot(config)
         output = split(sandbox)
         passes.append(read_pass(output, before, snapshot(config)))
@@ -211,8 +214,8 @@ def dtk_split(dtk: Path) -> Split:
         env = {name: value for name, value in os.environ.items() if name != "RUST_LOG"}
         command = [str(dtk), "--no-color", "-L", "info", "coff", "split", "split.yml", "out"]
         try:
-            done = subprocess.run(
-                command, cwd=sandbox, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=_PASS_TIMEOUT_S, shell=False)
+            done = SandboxExec.run(
+                command, cwd=sandbox, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=_PASS_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             raise AdapterError(f"dtk coff split: no answer after {_PASS_TIMEOUT_S:g} s") from None
         text = (done.stdout + done.stderr).decode("utf-8", "replace")
@@ -225,6 +228,7 @@ def dtk_split(dtk: Path) -> Split:
 
 def split_passes(root: Path, built: Path, build: str, ref: str | None, split: Split) -> tuple[SplitPass, ...]:
     """The passes over one build's config, in a temp folder. `built` is the checkout with the originals and the tools."""
+    RamBrake().admit()
     with short_temp_dir(f"dp-split:{root}:{build}:{ref}:{os.getpid()}") as sandbox:
         fill_sandbox(sandbox, root, build, ref)
         config = sandbox / "config" / build / "config.yml"

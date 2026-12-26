@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from core.sandbox_exec import SandboxExec
 from modes.mode_a_linked import LinterHook, lint_tool
 from projects.base import AdapterError, GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
 from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS, config_binaries
@@ -74,8 +75,8 @@ def _checked(root: Path, command: Sequence[str], label: str, limit: float) -> Ga
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"}
     started = time.perf_counter()
     try:
-        done = subprocess.run(
-            list(command), cwd=root, env=env, shell=False,
+        done = SandboxExec.run(
+            list(command), cwd=root, env=env,
             stdin=subprocess.DEVNULL, capture_output=True, timeout=limit,
         )  # fmt: skip
     except subprocess.TimeoutExpired:

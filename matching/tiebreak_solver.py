@@ -21,6 +21,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 
+from core.ram_brake import RamBrake
 from core.schema import PAD_NAME, ChangeEvidence, HeaderChangeRequest
 from matching.cxx_source import SourceError
 from matching.multi_ver import CompileError
@@ -168,6 +169,7 @@ def probe_residues(probe: BuildProbe, target_type: str | None = None) -> frozens
     ]
     found = set()
     for start in range(0, CYCLE, _PROBES_PER_RUN):
+        RamBrake().admit()
         units = probe.backend.compile_each(sources[start : start + _PROBES_PER_RUN])
         for count, unit in enumerate(units, start):
             if isinstance(unit, CompileError):
@@ -191,6 +193,7 @@ def solve_builds(
         found = solve_decl_window(offsets, valid, site=site, known_text=known, refuted=refuted)
         if not found.solvable:
             return found
+        RamBrake().admit()
         results = [
             judge_alone(
                 probe.backend, probe.goal,

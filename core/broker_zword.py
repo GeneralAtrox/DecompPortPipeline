@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
+from core.sandbox_exec import SandboxExec
 from core.cleanroom import assert_clean_room_path
 from core.filelock import atomic_write_bytes
 from core.ram_brake import RamBrake, SlotMeter
@@ -202,8 +203,8 @@ class ZwordPool:
         with self._slot():
             self.store.parent.mkdir(parents=True, exist_ok=True)
             try:
-                done = subprocess.run(
-                    command, capture_output=True, timeout=self.timeout_s, env=env, shell=False
+                done = SandboxExec.run(
+                    command, capture_output=True, timeout=self.timeout_s, env=env
                 )
             except subprocess.TimeoutExpired as error:
                 raise ZwordError(f"zword {arguments[0]} exceeded {self.timeout_s} s") from error

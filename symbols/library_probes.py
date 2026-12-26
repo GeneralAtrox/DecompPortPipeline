@@ -12,6 +12,7 @@ import subprocess
 from pathlib import Path, PureWindowsPath
 from typing import Callable
 
+from core.sandbox_exec import SandboxExec
 from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError
 from core.remote_command import DEFAULT_PYTHON, check_python_command, check_ssh_alias
@@ -72,9 +73,8 @@ class SshRemoteProbe:
             self._alias, f"{self._python} -I -",
         ]  # fmt: skip
         try:
-            done = subprocess.run(
+            done = SandboxExec.run(
                 command, input=script.encode("ascii"), capture_output=True, timeout=_ANSWER_S,
-                shell=False,
             )  # fmt: skip
         except (OSError, subprocess.TimeoutExpired) as error:
             raise HostUnreachable(f"{self._alias} cannot be asked: {error}") from error

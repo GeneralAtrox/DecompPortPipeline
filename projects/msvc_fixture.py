@@ -10,6 +10,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from matching.doctor_fixtures import MSVC_ROOT
 from projects.msvc_layout import split_command
 
@@ -111,9 +112,9 @@ def _absolute_symbol(name: str) -> bytes:
 def _run(*command: str, folder: Path) -> None:
     env = {k: v for k, v in os.environ.items() if k.upper() not in ("CL", "INCLUDE", "LIB", "LINK")}
     env["PATH"] = f"{TOOLS}{os.pathsep}{env.get('PATH', '')}"
-    done = subprocess.run(
+    done = SandboxExec.run(
         command, cwd=folder, env=env, capture_output=True, stdin=subprocess.DEVNULL,
-        timeout=_TIMEOUT_S, check=False, shell=False,
+        timeout=_TIMEOUT_S,
     )  # fmt: skip
     if done.returncode:
         raise RuntimeError(f"{command[0]}: {done.stdout.decode('mbcs', 'replace')[-400:]}")
