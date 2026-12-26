@@ -39,6 +39,15 @@ def reg_swap(fn: TypedFunction) -> Iterator[Edits]:
             if op != "=" and op[:-1] in "+*&|^":
                 yield [fn.edit(stmt.lo, stmt.hi, f"{place} = {place} {op[:-1]} {value};")]
                 yield [fn.edit(stmt.lo, stmt.hi, f"{place} = {value} {op[:-1]} {place};")]
+            elif op == "=" and parts[0][1] == stmt.lo + 1 and fn.toks[stmt.lo].kind == "name":
+                node = next(fn.nodes(*parts[2]), None)
+                kind = fn.type_of(*parts[0])
+                if (kind and (kind.endswith("*") or set(kind.split()) <= {
+                        "signed", "unsigned", "char", "int", "short", "long", "float", "double"
+                    }) and node and node.kind == "binary" and fn.word(node.op) == "+"
+                        and fn.span(*node.parts[0]) == place
+                        and (node.lo, node.hi) == parts[2]):
+                    yield [fn.edit(stmt.lo, stmt.hi, f"{place} += {fn.span(*node.parts[1])};")]
 
 
 def decl_order(fn: TypedFunction) -> Iterator[Edits]:

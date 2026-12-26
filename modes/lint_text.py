@@ -29,7 +29,7 @@ _BESIDE = frozenset(  # words with a parenthesis of their own beside a function'
 _NEEDLESS = re.compile(r"\b(?:const|volatile|struct|class|register|static)\b")
 _POINTER = re.compile(
     r"(?:^|(?<=[;{}(,:]))\s*([A-Za-z_][\w:]*(?:\s+(?:char|int|short|long))*(?:<[^<>;]*>)?)\s*"
-    r"([*&]+)\s*([A-Za-z_]\w*)\s*(?=[=;,)\[:(])"
+    r"((?:[*&]\s*(?:(?:const|volatile)\b\s*)*)+)([A-Za-z_]\w*)\s*(?=[=;,)\[:({])"
 )
 _PLAIN = re.compile(
     r"(?:^|(?<=[;{}(,:]))\s*([A-Za-z_]\w*(?:\s+(?:char|int|short|long))*)\s+([A-Za-z_]\w*)\s*(?=[=;,)\[])"

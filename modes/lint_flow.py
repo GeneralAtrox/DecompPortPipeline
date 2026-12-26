@@ -29,21 +29,35 @@ class _Casts:
         self.aliases: set[str] = set()
         self.constants = facts.constants | fixed_locals(function.body, facts)
         self.words = with_plain_casts(function.words)
+        self.selves = frozenset()
         self.words = expanded(self.words, facts, self._selves())
         self.selves = self._selves()
+        for name in self.selves:
+            base, depth = function.pointers.get(name, ("", 0))
+            if depth == 1 and is_raw(base):
+                self.aliases.add(name)
 
     def _selves(self) -> frozenset[str]:
-        """The variables that are `this`, whatever their type."""
+        """Aliases of this, and object pointers stored in a raw pointer or integer."""
         found: set[str] = set()
         while True:
             before = len(found)
+            self.selves = frozenset(found)
             for at, word in enumerate(self.words):
-                is_start = word.text == "=" or word.text == "(" and self.word(at - 2) == "*"
+                if word.text not in ("=", "(", "{"):
+                    continue
+                star = at - 2
+                while self.word(star) in ("const", "volatile"):
+                    star -= 1
+                is_start = word.text == "=" or self.word(star) == "*"
                 if is_start and _NAME.fullmatch(self.word(at - 1)):
                     chain, end = self._operand(at + 1)
-                    is_self = len(chain) == 1 and (chain[0] == "this" or chain[0] in found)
-                    if is_self and self.word(end) in (";", ",", ")"):
-                        found.add(self.word(at - 1))
+                    if not chain or self.word(end) not in (";", ",", ")", "}"):
+                        continue
+                    name = self.word(at - 1)
+                    dst = known_type(self.function, [name], self.members)
+                    if self._is_self(chain) or dst and is_raw(dst[0]) and self._object(chain):
+                        found.add(name)
             if len(found) == before:
                 return frozenset(found)
 
@@ -67,15 +81,14 @@ class _Casts:
 
     def _operand(self, at: int) -> tuple[list[str], int]:
         """The names of the chain that is cast, and where it ends. Other casts and parentheses
-        around it are passed over; an expression gives no names."""
+        around it are passed over. Keep the origin of an address expression."""
         if cast := self._cast(at):
             return self._operand(cast[0])
         if (self.word(at), self.word(at + 1)) == ("&", "*"):
             return self._operand(at + 2)
         if self.word(at) == "(":
             end = closing(self.words, at)
-            chain, inner = self._operand(at + 1)
-            return (chain if inner == end else []), end + 1
+            return self._expression(at + 1, end), end + 1
         if not _NAME.fullmatch(self.word(at)):
             return [], at + 1
         chain, at = [self.word(at)], at + 1
@@ -87,6 +100,52 @@ class _Casts:
                 chain.append(self.word(at + 1))
                 at += 2
         return chain, at
+
+    def _object(self, chain: list[str]) -> bool:
+        if not chain or chain[-1] in ("[", "("):
+            return False
+        kind = known_type(self.function, chain, self.members)
+        return self._is_self(chain) or kind is not None and kind[1] == 1 and not is_raw(kind[0])
+
+    def _expression(self, lo: int, hi: int) -> list[str]:
+        """Propagate addresses through arithmetic and result arms only. A predicate,
+        a call's arguments, an array index and a pointer difference are not addresses."""
+        if lo >= hi:
+            return []
+        at, question, depth = lo, lo, 0
+        arithmetic = ("+", "-", "|", "^", "&", "*", "/", "%", "<<", ">>")
+        parts = []
+        while at < hi:
+            token = self.word(at)
+            if token in ("(", "[", "{"):
+                at = closing(self.words, at) + 1
+                continue
+            if token == "?":
+                if not depth:
+                    question = at
+                depth += 1
+            elif token == ":" and depth:
+                depth -= 1
+                if not depth:
+                    arms = (self._expression(question + 1, at), self._expression(at + 1, hi))
+                    return next((chain for chain in arms if self._object(chain)), [])
+            elif token in (*arithmetic, "==", "!=", "<", ">", "<=", ">=", "&&", "||", ","):
+                parts.append((at, token))
+            at += 1
+        if not parts:
+            chain, end = self._operand(lo)
+            return chain if end == hi else []
+        if any(op not in arithmetic for _, op in parts):
+            return []
+        origin = []
+        for end, _ in [*parts, (hi, "")]:
+            chain, stop = self._operand(lo)
+            if stop == end and self._object(chain):
+                if origin and self.word(lo - 1) == "-":
+                    return []
+                origin = chain
+            lo = end + 1
+        return origin
 
     def _sum(self, at: int) -> list[list[str]]:
         """The terms of the sum from `at` on."""
@@ -212,12 +271,13 @@ class _Casts:
 
     def _judge(self, at: int, inner: int, _: list[str], stars: int) -> Iterator[Finding]:
         chain, end = self._operand(inner)
-        if not chain:
+        if not chain or self.word(inner) == "(" and self.word(end) not in ("+", "-", "[", ")"):
             yield from self._address_in_a_number(at, inner, stars)
+        if not chain:
             return
         kind = known_type(self.function, chain, self.members) if chain[-1] not in ("[", "(") else None
         is_self = self._is_self(chain)
-        is_object = is_self or kind is not None and kind[1] == 1 and not is_raw(kind[0])
+        is_object = self._object(chain)
         shown = "->".join(name for name in chain if name not in ("[", "("))
         if is_object and stars and self.word(at - 1) == "=" and self.word(end) in (";", ","):
             self.aliases.add(self.word(at - 2))

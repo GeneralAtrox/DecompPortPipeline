@@ -11,7 +11,8 @@ from typing import Callable, Sequence
 from core.onboard_gates import print_gates
 from core.schema import RelocSite, SliceRecord
 from matching.doctor_fixtures import find_mwcc, has_msvc
-from modes.mode_a_lint import LintPolicy
+from modes.lint_steers import ban_findings, classify_steers, has_match_only_steer
+from modes.mode_a_lint import LintPolicy, lint_source
 from modes.mode_b_object import BlockerProvenance, ObjectPair, judge_mode_b
 from modes.plants_mode_a import run_cleanup_plants, run_linked_plants, run_lint_plants
 from modes.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_abi_plants, run_zword_plants
@@ -104,11 +105,52 @@ def run_object_plants() -> PlantReport:
 Authentic = Sequence[tuple[Path, LintPolicy]]
 
 
+def _steer_plants() -> PlantReport:
+    faults, controls = {}, {}
+    for expr in ("(this + 0)", "(0 + (uintptr_t)this)", "(1 ? this : 0)",
+                 "(obj + 0)", "(0 ? 0 : (uintptr_t)obj)", "(n ? buf : (char*)obj)", "p", "q", "v", "o"):
+        source = (
+            "int T::get(T* const obj, char* buf, int n) { void* const p(this); char* const q = (char*)this;"
+            "void* const o(obj);"
+            "void* volatile v = this; return *(int*)((char*)" + expr + " + 0x24); }"
+        )
+        offsets = [f.severity for f in lint_source(source).findings if f.rule == "offset-cast"]
+        faults["offset " + expr] = set(offsets) != {"ban"}
+    for expr in ("(char*)(buf + 0) + 3", "(char*)(this ? buf : buf) + 3",
+                 "(char*)this + n", "(char*)this + sizeof(T)", "buf + 0x24"):
+        source = "char* T::get(char* const buf, int n) { return " + expr + "; }"
+        controls[expr] = lint_source(source).passed
+
+    starter = "int f(int x) { return x; }"
+    for source in (
+        "volatile int g;", "int f(){static volatile int g; return g;}",
+        "void f(){ x = a; x = b; }", "void f(){if(c){use(x);}else use(x);}",
+        "int f(){return c ? x : (x);}", "void f(){__assume(x);}",
+    ):
+        faults[source] = classify_steers(starter, source) != "ban" or not ban_findings(source)
+    for source in (
+        "int f(int x){volatile int y = x; return y;}", "int f(int* p){return *(volatile int*)p;}",
+        "int f(int x){int& r = x; return r;}", "int f(int x){int t = x; return t;}",
+    ):
+        faults[source] = classify_steers(starter, source) != "match_only" or not has_match_only_steer(starter, source)
+        controls["no ban " + source] = not ban_findings(source)
+    for source in (
+        "int f(int x){return x+1;}", "void f(){x=a; x=x+b;}", "void f(){x=a; x=call();}",
+        "int f(int x){int t=x; x++; return t;}", "void f(){if(c) use(1); else use(2);}",
+        'void f(){if(c) use("a"); else use("b");}', "int f(int x){int t=x;return t+t;}",
+    ):
+        controls[source] = classify_steers(starter, source) == "content"
+    controls["unchanged volatile"] = classify_steers("volatile int g;", "volatile int g;" + starter) == "content"
+    controls["only whitespace"] = classify_steers(starter, starter + " // note") == "control"
+    return judge_plants(faults, controls)
+
+
 def suites(authentic: Authentic = ()) -> tuple[dict[str, Callable[[], PlantReport]], tuple[str, ...]]:
     """The suites that this machine can run, and the names of those that lack their compiler.
     `authentic` are real sources that the lint must accept, with their projects' policies."""
     found = {
         "Mode A lint": partial(run_lint_plants, authentic),
+        "Mode A offsets and score steers": _steer_plants,
         "Mode A lint, file scope": run_scope_plants,
         "Mode A linked": run_linked_plants,
         "Mode A data items": run_item_plants,

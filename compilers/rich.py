@@ -11,7 +11,19 @@ from dataclasses import dataclass
 
 from formats.object_unit import ObjectUnit
 
+# UTC LTCG_C / LTCG_CPP pairs, in decimal (richprint/comp_id.txt lists them in hex).
+# In particular 30/31 are linker tools, 97/98 standard editions and 135/136 CVTCIL.
+_LTCG = {
+    product: version
+    for first, version in (
+        (43, "7.0"), (80, "7.1"), (99, "7.1"), (113, "8.0"), (137, "9.0"),
+        (174, "10.0"), (192, "10.1"), (210, "11.0"), (228, "12.0"),
+        (246, "12.1"), (264, "14.x"),
+    )
+    for product in (first, first + 1)
+}
 _C_COMPILERS = {
+    **_LTCG,
     10: "6", 11: "6", 28: "7.0", 29: "7.0", 95: "7.1", 96: "7.1", 109: "8.0", 110: "8.0",
     131: "9.0", 132: "9.0", 170: "10.0", 171: "10.0", 206: "11.0", 207: "11.0",
     224: "12.0", 225: "12.0", 260: "14.x", 261: "14.x",
@@ -38,6 +50,11 @@ class ToolCount:
     product: int
     build: int
     objects: int
+
+    @property
+    def ltcg(self) -> bool:
+        """Whether the object came from the C/C++ link-time code generator."""
+        return self.product in _LTCG
 
     @property
     def compiler_id(self) -> str | None:
@@ -103,13 +120,16 @@ def rich_header(data: bytes) -> tuple[ToolCount, ...]:
     )
 
 
-def compilers_in(data: bytes) -> Counter[str]:
-    """Objects per C or C++ compiler in a program's Rich header."""
+def compilers_in(data: bytes, *, ltcg_only: bool = False) -> Counter[str]:
+    """Objects per C or C++ compiler, optionally just those compiled with /GL."""
     if machine_of(data) == XENON_MACHINE:
-        return Counter({row.compiler_id: row.plain + row.ltcg for row in xenon_objects(data)})
+        return Counter({
+            row.compiler_id: row.ltcg if ltcg_only else row.plain + row.ltcg
+            for row in xenon_objects(data) if not ltcg_only or row.ltcg
+        })
     counts: Counter[str] = Counter()
     for tool in rich_header(data):
-        if tool.compiler_id:
+        if tool.compiler_id and (not ltcg_only or tool.ltcg):
             counts[tool.compiler_id] += tool.objects
     return counts
 

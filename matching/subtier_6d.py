@@ -77,7 +77,7 @@ def proposals(
     except (CompileError, SourceError):
         return  # a source that does not compile gives no difference to work from
     yield Proposal(done.source, done.closed_by or done.stage)
-    if not compiler.startswith("msvc"):  # the tie-breaks are those of its `c2.dll`
+    if not compiler.startswith("msvc6"):  # only VC6 counts parsed declarations modulo 64
         return
     close = {one.source: None for one in (done.start, done.result) if one and _is_tied(one)}
     for text in close:
