@@ -16,6 +16,7 @@ MMIO_READ, MMIO_WRITE = "mmio_rd", "mmio_wr"
 # What a device says when nothing was scripted: the Z80's bus is granted, and the VDP is in VBlank
 # with an empty FIFO.
 STEADY = {0xA11100: 0x0000, 0xC00004: 0x3408}
+PRIVILEGE = "exception 8: privilege violation"
 Script = tuple[tuple[int, ...], int]  # the first values of a word, and what follows them
 Event = tuple[str, tuple[int, ...]]
 

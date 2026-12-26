@@ -69,7 +69,8 @@ class M68kCpu:
         self.d, self.a = [0] * 8, [0] * 8
         self.ccr, self.system = [0], [SUPERVISOR]
         self.other_sp = [0]
-        self.more = [0]  # clocks that depend on the operands
+        self.spent = [0]  # clocks of the instructions so far, with those of the one that runs
+        self.more = [0]  # and what depends on the operands
         self.stub_clocks = 0
         self.low = [0]  # the lowest that the stack pointer was
         self.exit_pc: int | None = None
@@ -140,8 +141,8 @@ class M68kCpu:
         code = Code(pc, words, pc + 2 * shape.words)
         make = control_operation if op >> 12 in (4, 5, 6) else data_operation
         plain = self.operands
-        if self.vint and pc in self.vint.waits:
-            self.operands = self.vint.operands
+        if self.vint:
+            self.operands = self.vint.operands(pc)
         done, clocks = make(self, code, shape) or data_operation(self, code, shape)
         self.operands = plain
         if _may_push(op):
@@ -169,18 +170,18 @@ class M68kCpu:
     def run(self, pc: int, max_steps: int = MAX_STEPS) -> int:
         """From `pc` to one of the exits, which `exit_pc` then has. Returns the routine's own clocks,
         without those of its stubs. Raises Fault if it does not come to an exit."""
-        operations, seen = self._operations, self.seen
+        operations, seen, spent = self._operations, self.seen, self.spent
         self.exit_pc, self.stub_clocks, self.more[0], self.low[0] = None, 0, 0, self.a[7]
         seen.clear()
-        clocks = 0
+        spent[0] = 0
         try:
             for _ in range(max_steps):
                 operation = operations.get(pc)
                 if operation is None:
                     operation = operations[pc] = self._decode(pc)
                 seen.add(pc)
-                clocks += operation[1]
+                spent[0] += operation[1]
                 pc = operation[0]()
         except _Left:
-            return clocks + self.more[0]
+            return spent[0] + self.more[0]
         raise Fault(f"no end after {max_steps} instructions")

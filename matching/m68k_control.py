@@ -117,7 +117,7 @@ def _movem(cpu: M68kCpu, code: Code, shape: Shape) -> Made:
     op, size, after, place = code.words[0], shape.size, code.after, shape.operands[0]
     d, a, mask, reg = cpu.d, cpu.a, code.words[1], place.register
     chosen = [(d if bit < 8 else a, bit & 7) for bit in range(16) if mask >> bit & 1]
-    read, write, low = cpu.bus.read[size], cpu.bus.write[size], (1 << 8 * size) - 1
+    read, write, low = cpu.operands.bus.read[size], cpu.bus.write[size], (1 << 8 * size) - 1
     clocks = _MOVEM[place.kind] + (8 if size == 4 else 4) * len(chosen) + (4 if op & 0x400 else 0)
     if place.kind == PRE:  # from a7 down to d0, and the mask is the other way round
         down = [(a if bit < 8 else d, 7 - (bit & 7)) for bit in range(16) if mask >> bit & 1]
@@ -156,7 +156,7 @@ def _movem(cpu: M68kCpu, code: Code, shape: Shape) -> Made:
 def _stack(cpu: M68kCpu, code: Code) -> Made:
     """LINK, UNLK and the moves of the user's stack pointer."""
     op, a, other, after = code.words[0], cpu.a, cpu.other_sp, code.after
-    reg, read, write = op & 7, cpu.bus.read[4], cpu.bus.write[4]
+    reg, read, write = op & 7, cpu.operands.bus.read[4], cpu.bus.write[4]
     if op & 0xF8 == 0x50:
         room = signed(code.words[1], 16)
 
@@ -198,7 +198,7 @@ def _raise(text: str) -> Callable[[], int]:
 
 def _special(cpu: M68kCpu, code: Code) -> Made:
     """0x4E70 to 0x4E77."""
-    op, a, ccr, after, read = code.words[0], cpu.a, cpu.ccr, code.after, cpu.bus.read
+    op, a, ccr, after, read = code.words[0], cpu.a, cpu.ccr, code.after, cpu.operands.bus.read
 
     def pop() -> int:
         value = read[4](a[7])

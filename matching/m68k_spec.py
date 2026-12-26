@@ -140,10 +140,14 @@ class RangeSpec(Record):
 
 @dataclass(frozen=True, kw_only=True)
 class VintSpec(Record):
-    """The frame interrupt, for a routine that sets `flag` and stops until the handler has cleared it. It comes
-    where an instruction of `waits` reads the flag, and in the callees that wait, which leave with the status
-    `callee_sr`. The first V-Ints of a run, 0 to `max_frames` of them, write `ram`, with new values each time,
-    and all later ones `ram` and then `last`: what ends a loop goes there. `counters` go up by one each time.
+    """The frame interrupt, for a routine that sets `flag` and stops until the handler has cleared it. It comes in
+    the callees that wait, which leave with the status `callee_sr`, and in a routine that waits itself: `waits` are
+    the instructions that look at the flag in a loop. There every read of the flag counts, so C has to read it as
+    often as the original does. A V-Int comes after a few reads, and the turns until then are not in the routine's
+    cycles: C may charge what the original takes for them, or nothing.
+
+    The first V-Ints of a run, 0 to `max_frames` of them, write `ram`, with new values each time, and all later ones
+    `ram` and then `last`: what ends a loop goes there. `counters` go up by one each time.
     What else of the handler's work the routine reads has to be here, since nothing can tell that it is missing."""
 
     flag: int = 0xFFFFF62A
@@ -233,6 +237,7 @@ class M68kRoutineSpec(Record):
         for one in self.ram_visible:
             _ram(one.addr, one.size, "visible range")
         if self.vint:
+            require((self.vint.flag - self.stack + 0x100) & 0xFFFF >= 0x106, "the flag of the V-Int is in the stack")
             require(all(map(self.holds, self.vint.waits)), "a wait for the V-Int is outside of the routine")
             require(set(self.vint.callees) <= set(targets), "a callee that waits for the V-Int has no stub")
             require(not self.defer_vint, "defer_vint keeps the V-Int out until the routine is over: it cannot wait for one")

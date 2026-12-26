@@ -15,7 +15,7 @@ from typing import Any, Iterator, Literal, Mapping
 from matching.m68k_bus import STEADY, Script
 from matching.m68k_cpu import Effect
 from matching.m68k_spec import NUMBER, M68kRoutineSpec, RamFieldSpec, RegInputSpec, VintSpec
-from matching.m68k_vint import Frame
+from matching.m68k_vint import LOOKS, Frame
 from modes.mode_c_vectors import SET_SIZE, Vector, junk
 
 SENTINEL = 0x00FF0000  # where a routine returns to
@@ -45,6 +45,7 @@ class Start:
     effects: Mapping[int, Effect]
     fill: Literal["zero", "junk"]
     frames: tuple[Frame, ...] = ()
+    looks: tuple[int, ...] = ()  # for each of `frames`, how many find the flag set before it comes
 
     def image(self) -> bytearray:
         image = bytearray(ZERO_RAM if self.fill == "zero" else JUNK_RAM)
@@ -132,17 +133,20 @@ def _written(vint: VintSpec, count: int) -> list[tuple[RamFieldSpec, ...]]:
 
 
 def _frames(vint: VintSpec, index: int, *seed: object) -> bytes:
-    """How many V-Ints come before the last kind, and all that they write. Each field has its own seed every time."""
+    """How many V-Ints come before the last kind, the looks that each stays away for, and all that they write. Each
+    field has its own seed every time."""
     count = _turn(range(vint.max_frames + 1), index, *seed, "frames")
-    parts = [bytes([count])]
+    parts = [bytes([count, *(_turn(LOOKS, index, *seed, number, "looks") for number in range(count + 1))])]
     for number, fields in enumerate(_written(vint, count), 1):
         parts += [_argument("field", one, index, *seed[:-1], number << 16 | seed[-1] << 8 | place)
                   for place, one in enumerate(fields)]  # fmt: skip
     return b"".join(parts)
 
 
-def _frames_of(vint: VintSpec, data: bytes) -> tuple[Frame, ...]:
-    found, at = [], 1
+def _frames_of(vint: VintSpec, data: bytes) -> tuple[tuple[Frame, ...], tuple[int, ...]]:
+    """The V-Ints, and the looks of each."""
+    found, first = [], 2 + data[0]
+    at = first
     for fields in _written(vint, data[0]):
         frame = []
         for one in fields:
@@ -150,7 +154,7 @@ def _frames_of(vint: VintSpec, data: bytes) -> tuple[Frame, ...]:
             frame.append((one.addr & 0xFFFF, data[at : at + size]))
             at += size
         found.append(tuple(frame))
-    return tuple(found)
+    return tuple(found), tuple(data[1:first])
 
 
 def _argument(kind: str, one: Any, index: int, *seed: object) -> int | bytes:
@@ -198,6 +202,7 @@ class _Setup:
         self.registers, self.noise = [0] * 16, [0xFFFFFFFF] * 16
         self.ram: list[tuple[int, bytes]] = []
         self.frames: tuple[Frame, ...] = ()
+        self.looks: tuple[int, ...] = ()
         self.scripts: dict[int, Script] = {address: ((), value) for address, value in STEADY.items()}
         self.results = {stub.target: ([], []) for stub in spec.callee_stubs}
 
@@ -212,7 +217,7 @@ class _Setup:
         elif kind == "script":
             self.scripts[one.addr] = (one.busy,) * (value >> 16), value & 0xFFFF
         elif kind == "frames":
-            self.frames = _frames_of(one, value)
+            self.frames, self.looks = _frames_of(one, value)
         elif kind == "result":
             target, reg = one
             self.results[target][0].append((NUMBER[reg.reg], (1 << reg.bits) - 1, value))
@@ -250,5 +255,5 @@ def start_of(spec: M68kRoutineSpec, vector: Vector, fill: Literal["zero", "junk"
     }
     return Start(
         tuple(registers), tuple(setup.noise), spec.initial_sr | codes,
-        (*setup.ram, (spec.stack & 0xFFFF, frame)), setup.scripts, effects, fill, setup.frames,
+        (*setup.ram, (spec.stack & 0xFFFF, frame)), setup.scripts, effects, fill, setup.frames, setup.looks,
     )  # fmt: skip

@@ -28,7 +28,7 @@ from matching.m68k_reach import REACH
 from matching.m68k_runner import FULL, HEAD_WORDS, HUNG, MOST_WORDS, RUNNER
 from matching.m68k_spec import VintSpec
 from matching.m68k_vectors import JUNK_RAM, OTHER_SP, ZERO_RAM, Start
-from matching.m68k_vint import vint_words
+from matching.m68k_vint import played, vint_words
 from modes.lint_text import blanked, functions, joined, views
 from modes.mode_c_oracle import CandidateError, OracleError
 
@@ -65,9 +65,10 @@ def _record(start: Start, entry: int, vint: VintSpec | None) -> bytes:
         one += b"".join(_words(*change) for change in effect.registers)
         one += b"".join(_words(at & 0xFFFF, len(data)) + _padded(data) for at, data in effect.memory)
         parts.append(_words(1 + len(one) // 4) + one)
-    parts.append(_words(*vint_words(vint, start.frames)))
-    for frame in start.frames:
-        parts.append(_words(len(frame)))
+    frames = played(start.frames, start.looks) if vint else []
+    parts.append(_words(*vint_words(vint, len(frames))))
+    for looks, frame in frames:
+        parts.append(_words(looks, len(frame)))
         parts += [_words(at, len(data)) + _padded(data) for at, data in frame]
     whole = b"".join(parts)
     return _words(1 + len(whole) // 4) + whole

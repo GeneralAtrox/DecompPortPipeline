@@ -20,7 +20,7 @@ _PROGRAM = r"""
 enum { HUNG = 3, FULL = 5 };
 
 /* length, entry, fill, sr, other_sp, 16 registers, then counted lists: pieces of RAM, scripts, callees. Then `vint`, and
-   the counted V-Ints, each with its counted pieces of RAM */
+   the counted V-Ints, each with its looks and its counted pieces of RAM */
 static const u32 *prepare(const u32 *in)
 {
     memcpy(ram, fills + in[2] * RAM_SIZE, RAM_SIZE);
@@ -38,10 +38,8 @@ static const u32 *prepare(const u32 *in)
     callees = next;
     for (u32 i = 0; i < callee_count; ++i) next += next[0];
     vint = next;
-    if (vint[0]) {
-        frame = vint + 6 + 2 * vint[4];
-        frames_left = frame[-1];
-    }
+    frames_end = in + in[0];
+    if (vint[0]) next_frame(vint + 6 + 2 * vint[4], vint[5 + 2 * vint[4]]);
     memcpy(before, ram, RAM_SIZE);
     memset(used, 0, sizeof used);
     memset(reached, 0, sizeof reached);

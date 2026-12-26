@@ -9,7 +9,7 @@ from __future__ import annotations
 KIT = r"""#include "gen_native.h"
 
 enum { ENDED, ODD, READ_ONLY, NOTHING_THERE, DEVICE_AS_MEMORY, NO_SCRIPT, NO_CALLEE, ENDLESS, TOO_MUCH, CRASHED,
-       CLOCKS, BAD_SIZE, TOO_LONG, NO_ROOM };
+       CLOCKS, BAD_SIZE, TOO_LONG, NO_ROOM, PRIVILEGE, BAD_FRAME };
 enum { ROM_LIMIT = 0x400000, RAM_SIZE = 0x10000, IN_LIMIT = 0x4000000, OUT_WORDS = 0x2000000, HEAD_WORDS = 33 };
 enum { BUDGET = 0x20000 }; /* uses of the helpers. No routine that the kit takes has time for a third of it. */
 enum { OBSERVED = 1, CALLED, DEVICE_READ, DEVICE_WRITTEN, INTERRUPTED };
@@ -52,10 +52,11 @@ static u32 at, events, most_events, ticks, paid, callee_clocks, fault_code, faul
 static const u32 *scripts, *callees, *visible;
 static u32 script_count, callee_count, visible_count, used[64];
 static const u32 whole[2] = {0, RAM_SIZE};
-/* What a V-Int does: whether there are any, the flag's place, whether a load of it waits, the status behind a callee
-   that waits, and numbers that go up, as (place, size). Then the bytes that this V-Int writes, and those to come. */
-static const u32 *vint, *frame;
-static u32 frames_left;
+/* What a V-Int does: whether there are any, the flag's place, whether loads of it look for one, the status behind a
+   callee that waits, and numbers that go up, as (place, size). Then this V-Int and those to come, up to where the
+   run's input ends: the looks that it stays away for, and the pieces that it writes. `away` are the looks left. */
+static const u32 *vint, *frame, *frames_end;
+static u32 frames_left, away;
 static u32 reached[8]; /* a bit for each place that a run came to, of those that a probe asks about */
 static volatile u32 finished; /* words of `out` that are whole */
 static volatile u32 run_number;
@@ -120,22 +121,49 @@ static u32 checked(u32 a, int size)
     return a;
 }
 
-/* The frame interrupt comes where the routine waits for it, and nowhere else. `m68k_vint` does the same. */
+/* The V-Int that is next. Nothing is read behind the run's input: what is not there writes nothing. */
+static void next_frame(const u32 *at_frame, u32 left)
+{
+    frames_left = at_frame <= frames_end && frames_end - at_frame >= 2 ? left : 0;
+    frame = at_frame;
+    away = frames_left ? frame[0] : 1;
+}
+
+/* The bytes of a V-Int, each piece only where all of it is in the input and has its place in work RAM. */
+static void play_frame(void)
+{
+    if (!frames_left) return;
+    const u32 *one = frame + 2;
+    for (u32 n = frame[1]; n; --n) {
+        if (frames_end - one < 2 || one[0] > RAM_SIZE || one[1] > RAM_SIZE - one[0]) stop(BAD_FRAME, 0);
+        u32 words = (one[1] + 3) / 4;
+        if (frames_end - one - 2 < words) stop(BAD_FRAME, 0);
+        memcpy(ram + one[0], one + 2, one[1]);
+        one += 2 + words;
+    }
+    if (frames_left > 1) next_frame(one, frames_left - 1); /* the last one repeats */
+    else away = frame[0];
+}
+
+/* The frame interrupt comes where the routine looks for it, and nowhere else. `m68k_vint` does the same. */
 static void take_vint(void)
 {
     u32 flag = vint[1];
-    if (!ram[flag] || (m68k.sr >> 8 & 7) >= 6) return;
     put_event(INTERRUPTED, ram[flag], whole, 1);
     ram[flag] = 0;
     const u32 *one = vint + 5;
     for (u32 n = vint[4]; n; --n, one += 2)
         for (u32 i = one[1]; i-- && !++ram[one[0] + i];) {}
-    one = frame + 1;
-    for (u32 n = frame[0]; n; --n, one += 2 + (one[1] + 3) / 4) memcpy(ram + one[0], one + 2, one[1]);
-    if (frames_left > 1) {
-        --frames_left;
-        frame = one;
-    }
+    play_frame();
+}
+
+/* Before a byte or a word of work RAM is read. It finds the flag set as often as this V-Int stays away for. */
+static void look(u32 a, u32 size)
+{
+    if (!vint[0] || !vint[2] || ((vint[1] - a) & 0xffff) >= size) return;
+    if (!ram[vint[1]] || (m68k.sr >> 8 & 7) >= 6) return;
+    if (away) --away;
+    else take_vint();
 }
 
 /* The bus of the MC68000 is 16 bits wide: a long is two words, and each has a place of its own on the 24 address
@@ -144,12 +172,12 @@ u32 gen_load(u32 a, int size)
 {
     u32 value = 0;
     a = checked(a, size);
-    if (vint[0] && vint[2] && a >= 0xe00000 && ((vint[1] - a) & 0xffff) < (u32)size) take_vint();
     for (int done = 0; done < size; done += 2) {
         u32 one = (a + (u32)done) & 0xffffff;
         const u8 *from = ram + (one & 0xffff);
         if (one < ROM_LIMIT) from = rom + one;
         else if (one < 0xe00000) stop(one < 0xa00000 ? NOTHING_THERE : DEVICE_AS_MEMORY, one);
+        else look(one, size == 1 ? 1 : 2);
         value = size == 1 ? from[0] : value << 16 | (u32)from[0] << 8 | from[1];
     }
     return value;
@@ -257,9 +285,10 @@ void gen_call(u32 target)
             const u8 *data = (const u8 *)(effect + 2);
             for (u32 b = 0; b < effect[1]; ++b) ram[(effect[0] + b) & 0xffff] = data[b];
         }
-        if (one[5]) {
+        if (one[5]) { /* it sets the status, which only the supervisor may, and so the stacks stay as they are */
+            if (!(m68k.sr & 0x2000)) stop(PRIVILEGE, 0);
             m68k.sr = (u16)vint[3];
-            take_vint();
+            if (ram[vint[1]]) take_vint();
             m68k.sr = (u16)(vint[3] | 4); /* it saw the flag at zero */
         }
         return;

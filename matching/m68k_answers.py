@@ -9,7 +9,7 @@ import zlib
 from collections import OrderedDict
 from typing import Sequence
 
-from matching.m68k_bus import MMIO_READ, MMIO_WRITE
+from matching.m68k_bus import MMIO_READ, MMIO_WRITE, PRIVILEGE
 from matching.m68k_cpu import CALL, OBSERVE
 from matching.m68k_trace import Moment, Run
 from matching.m68k_vint import VINT
@@ -31,6 +31,8 @@ _TEXTS = {
     10: "clocks were counted without gen_native_charge",
     11: "an access of {0} bytes",
     12: "too much: the trace of one vector alone takes more than {0} words",
+    14: PRIVILEGE,
+    15: "a V-Int of the harness writes outside of work RAM",
 }
 _KINDS = {1: OBSERVE, 2: CALL, 3: MMIO_READ, 4: MMIO_WRITE, 5: VINT}
 Place = tuple[int, int]  # the answer, and the word in it at which the run starts

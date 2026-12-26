@@ -53,6 +53,7 @@ class Run:
     fault: str | None = None
     seen: frozenset[int] = frozenset()
     low: int = 0  # of the stack
+    waited: tuple[int, int] = (0, 0)  # clocks beside its own and its callees', in turns that only waited for a V-Int
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,8 @@ class Reading:
     moments: tuple[_Mask, ...]
     final: _Mask
     codes: int  # the condition codes that stayed
+    clocks: int  # of the original and its callees, and the turns that it waited
+    waited: tuple[int, int]
     inside: range  # the stack that the routine uses while it runs
     dead: range  # and what of it is given back at the end
 
@@ -113,7 +116,7 @@ class Original:
         cpu.system[0], cpu.ccr[0], cpu.other_sp[0] = start.sr >> 8, start.sr & 0x1F, OTHER_SP
         cpu.effects = start.effects
         if cpu.vint:
-            cpu.vint.reset(start.frames)
+            cpu.vint.reset(start.frames, start.looks)
         try:
             clocks = cpu.run(self.entry)
         except Fault as error:
@@ -122,9 +125,10 @@ class Original:
             Moment(*event) if event[0] in _WITH_STATE else Moment(event[0], 0, event[1])
             for event in bus.events
         ]
+        waited = cpu.vint.waited if cpu.vint else (0, 0)
         return Run(
-            (*cpu.d, *cpu.a), cpu.sr, cpu.other_sp[0], cpu.exit_pc or 0, clocks, cpu.stub_clocks,
-            moments, bus.written(), fault, frozenset(cpu.seen), cpu.low[0],
+            (*cpu.d, *cpu.a), cpu.sr, cpu.other_sp[0], cpu.exit_pc or 0, clocks - waited[0],
+            cpu.stub_clocks - waited[1], moments, bus.written(), fault, frozenset(cpu.seen), cpu.low[0], waited,
         )  # fmt: skip
 
     def reading(self, starts: Sequence[Start], runs: Sequence[Run]) -> Reading:
@@ -146,7 +150,8 @@ class Original:
         codes = 0x1F & ~self.spec.live_in_ccr_mask
         for start, run in zip(starts, runs):
             codes &= ~(start.sr ^ run.sr)
-        return Reading(tuple(moments), final, codes, inside, dead)
+        clocks = first.clocks + first.callee_clocks
+        return Reading(tuple(moments), final, codes, clocks, first.waited, inside, dead)
 
 
 class Reader:
@@ -181,11 +186,15 @@ class Reader:
         memory = self._memory(moment.memory, mask.places, hidden, start)
         return Call(f"{moment.kind}:{moment.at:#08x}", (*numbers, moment.system), memory)
 
-    def _clocks(self, run: Run, *, is_original: bool) -> int | str:
-        """The kit adds what a body with fixed clocks did not charge."""
+    def _clocks(self, run: Run, reading: Reading, *, is_original: bool) -> int | str:
+        """The kit adds what a body with fixed clocks did not charge. Of the turns that only waited, a candidate may
+        charge all or none, and what it called in them is no part of its time."""
         total, (low, high) = run.clocks + run.callee_clocks, self.spec.clocks
-        if not is_original and self.spec.cycles_fixed is not None:
-            total = max(total, low)
+        if not is_original:
+            own, callees = reading.waited
+            total -= callees + (own if total - callees - own == reading.clocks else 0)
+            if self.spec.cycles_fixed is not None:
+                total = max(total, low)
         if self.spec.is_strict or not low <= total <= high or total & 1:
             return total
         return "within the budget"
@@ -204,7 +213,7 @@ class Reader:
             *((name, run.registers[one] ^ (start.registers[one] ^ NOISE) & kept[one]) for name, one in self.live),
             ("a7", top), ("other_sp", run.other_sp), ("sr_sys", run.sr >> 8), ("ccr", codes),
             ("exit_kind", kind), ("exit_pc", run.pc & ADDRESS),
-            ("cycles", self._clocks(run, is_original=blocks is not None)),
+            ("cycles", self._clocks(run, reading, is_original=blocks is not None)),
         ]  # fmt: skip
         return Trace(
             writes=self._memory(run.memory, reading.final.places, reading.dead, start),
