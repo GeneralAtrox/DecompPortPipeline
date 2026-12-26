@@ -17,6 +17,7 @@ from pathlib import Path
 from compilers.registry import is_available
 from core.stamp import hash_file
 from formats import FormatError, load_object
+from modes.matched_items import matched_items
 from modes.mode_a_linked import LinkedWave, LinkStep, Matched, hook_script
 from modes.mode_b_object import BlockerProvenance, ModeBVerdict, ObjectPair, judge_mode_b
 from projects.base import AdapterError
@@ -83,6 +84,23 @@ class ModeAWave:
         units = dict.fromkeys(claim.path.removeprefix("src/").removesuffix(".cpp") for claim in claims)
         return {unit: self._object(build, unit) for unit in units}
 
+    def _items(self, claims: Sequence[Claim], is_after: bool) -> Matched:
+        """What of the claims' units is the original's, before the link: in the checkout's objects, or
+        in those of the wave. A unit that the checkout has not split or compiled has nothing to lose."""
+        found = {}
+        for build in WINDOWS_BUILDS:
+            folder, items = self.root / "build" / build, set()
+            for unit in self._objects(build, claims):
+                splits = [folder / "obj" / f"{unit}.o", *folder.glob(f"*/obj/{unit}.o")]
+                split = next((path for path in splits if path.is_file()), None)
+                standing = folder / "src" / f"{unit}.o"
+                if split is None or not standing.is_file():
+                    continue
+                made = self.folder / "compiled" / build / f"{unit}.o" if is_after else standing
+                items |= {f"{item} of {unit}" for item in matched_items(load_object(split, build), load_object(made, build))}
+            found[build] = frozenset(items)
+        return found
+
     def _step(self, build: str, claims: Sequence[Claim]) -> LinkStep:
         listed = self.root / "config" / build / "build.sha1"
         commands = self.links[build].commands(self.folder, self.linker, self._objects(build, claims))
@@ -95,6 +113,7 @@ class ModeAWave:
         steps = tuple(self._step(build, claims) for build in WINDOWS_BUILDS)
         wave = self.adapter.linked_wave(self.root, WaveClaim(
             self.base, files, claimed(claims, WINDOWS_BUILDS), objects_of(claims), steps, self.standing,
+            self._items(claims, False),
         ))  # fmt: skip
         before = {
             path: without_bodies(text, [claim.symbol for claim in claims if claim.path == path])
@@ -162,7 +181,8 @@ class ModeAWave:
 
     def judge(self, claims: Sequence[Claim], texts: Mapping[str, str]) -> WaveOutcome:
         return judge_in_rounds(
-            claims, texts, lambda left: self.wave(left, texts), self.matched_after, self.run, self.isolate
+            claims, texts, lambda left: self.wave(left, texts), self.matched_after, self.run, self.isolate,
+            lambda left: self._items(left, True),
         )  # fmt: skip
 
 

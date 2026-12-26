@@ -1,0 +1,98 @@
+"""The variables of a bw1-decomp source: each one at file scope has an address in the game, and its comment says it.
+
+One without a comment is either not matched to anything or was put there to move the others about. A static member of a
+class has its address in the header of the class, so its definition alone proves nothing. Neither does a variable
+whose `extern` in a header has the address.
+"""
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Iterator, Mapping
+from functools import cache
+from pathlib import Path, PurePosixPath
+
+from modes.lint_scope import file_scope
+from modes.lint_text import Finding, joined
+from projects.bw1_mac_source import Decl, Source
+from projects.bw1_mac_types import base_name
+
+_RULE = "unannotated-data"
+_SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
+_COLON = re.compile(r"\b(BW1[WM]\w+):")
+_DECLARED = re.compile(r"^[ \t]*extern\b[^;{}(]*;", re.MULTILINE)
+_WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|size_t|u?int\d+_t|enum|u?int|DWORD|WORD|BYTE)"
+# `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
+# has one, as `static const float` has: the code loads it from there.
+_CONSTANT = re.compile(rf"(?=[^=]*\bconst\b)\s*(?:{_WORDS}\b[\s(]+)+\w+[\s)]*=(?!=)", re.ASCII)
+
+
+def _read(path: str, text: str) -> Source:
+    return Source(path, _COLON.sub(r"\1 ", joined(text)))
+
+
+def _suffix(path: str) -> str:
+    return PurePosixPath(path.replace("\\", "/")).suffix.lower()
+
+
+def _class_of(d: Decl) -> str:
+    """`Room` of `int Room::Count;`, which only a class or a namespace that a header opened can have. Empty for a
+    variable of the file: `int ::Count;`, `Room::Kind Kind;`, and one inside of a namespace."""
+    own = d.scope[len(d.within) :]
+    return base_name(own[-1]) if own else ""
+
+
+def unplaced(source: Source) -> Iterator[Decl]:
+    """The variables that a source defines at file scope without an address comment above them."""
+    outer = file_scope(source.text)
+    for d in source.decls:
+        if d.kind != "data" or d.comments or d.template or outer[d.offset].isspace():
+            continue  # what stands inside a class has its place there
+        is_extern = bool(re.search(r"\bextern\b", d.head)) and "=" not in d.head
+        if not is_extern and not _CONSTANT.match(d.head):
+            yield d
+
+
+def lint_bw1_data(text: str, path: str = "work.cpp") -> tuple[Finding, ...]:
+    if _suffix(path) not in _SOURCES:
+        return ()
+    found = []
+    for d in unplaced(_read(path, text)):
+        if _class_of(d):
+            found.append(Finding(_RULE, d.start, f"{d.qualified()}: its header has to have its address", "review"))
+        else:
+            found.append(Finding(_RULE, d.start, f"{d.qualified()}: no `// BW1W...` address comment above it"))
+    return tuple(found)
+
+
+def check_wave_members(files: Mapping[str, str], added: Mapping[str, set[int]]) -> dict[str, tuple[Finding, ...]]:
+    """A static member that a wave defines, where the wave's own header declares it without an address too."""
+    bare: dict[tuple[str, str], str] = {}
+    for path, text in files.items():
+        if _suffix(path) not in _SOURCES:
+            for d in _read(path, text).decls:
+                if d.kind == "data" and d.scope and re.search(r"\bstatic\b", d.head) and not d.comments:
+                    bare[base_name(d.scope[-1]), d.name] = path
+    found = {}
+    for path, text in files.items():
+        if bare and _suffix(path) in _SOURCES:
+            members = [(d, (_class_of(d), d.name)) for d in unplaced(_read(path, text)) if d.start in added.get(path, ())]
+            found[path] = tuple(
+                Finding(_RULE, d.start, f"{d.qualified()}: no address here, and none in {bare[member]}")
+                for d, member in members if member in bare
+            )  # fmt: skip
+    return found
+
+
+def placed_in_headers(root: Path) -> Callable[[Finding], bool]:
+    """Whether a header of the project has the address of the variable that a finding speaks of."""
+
+    @cache
+    def placed() -> frozenset[str]:
+        found = set()
+        for path in sorted((root / "src").rglob("*.h")):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if _DECLARED.search(text):
+                found |= {d.qualified() for d in _read(path.as_posix(), text).decls if d.kind == "data" and d.comments}
+        return frozenset(found)
+
+    return lambda finding: finding.rule == _RULE and finding.text.partition(": ")[0] in placed()

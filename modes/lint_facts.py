@@ -4,7 +4,7 @@ like, constants, structs that lay bytes over an object, and macros. One hidden n
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from modes.lint_code import RAW
@@ -61,76 +61,107 @@ def _declared(text: str) -> tuple[list[str], int]:
     return [word for word in words if _NAME.fullmatch(word)], words.count("*")
 
 
+def _names_in(value: str) -> frozenset[str] | None:
+    """The names that a value is made of, or None for one with neither a name nor a number."""
+    words = [word.text for word in words_of(value)]
+    names = frozenset(word for word in words if _NAME.fullmatch(word)) - RAW - {"sizeof"}
+    return names if names or any(map(_NUMBER.fullmatch, words)) else None
+
+
 def is_constant_value(text: str, known: Iterable[str]) -> bool:
     """Whether a value is made of numbers and of constants alone."""
-    words = [word.text for word in words_of(text)]
-    names = {word for word in words if _NAME.fullmatch(word)} - RAW - {"sizeof"}
-    return names <= set(known) and (bool(names) or any(map(_NUMBER.fullmatch, words)))
+    names = _names_in(text)
+    return names is not None and names <= set(known)
 
 
-def _types(code: str) -> dict[str, tuple[tuple[str, ...], int]]:
-    found: dict[str, tuple[tuple[str, ...], int]] = {}
+@dataclass(frozen=True)
+class Declared:
+    """What one text declares, before the texts beside it say what its names stand for. Reading a text is the dear part,
+    and one that stands beside many others is read once."""
+
+    typedefs: tuple[tuple[str, tuple[tuple[str, ...], int]], ...]
+    defines: tuple[tuple[str, bool, tuple[str, ...], int], ...]  # (name, has parameters, words, stars)
+    macros: Mapping[str, Macro]
+    enumerators: frozenset[str]
+    values: tuple[tuple[str, frozenset[str]], ...]  # (constant, the names that its value is made of)
+    structs: tuple[tuple[tuple[str, ...], frozenset[str]], ...]  # (its names, the types of its arrays)
+    bases: frozenset[str]
+
+
+def _typedefs(code: str) -> Iterator[tuple[str, tuple[tuple[str, ...], int]]]:
     for text in _TYPEDEF.findall(code):
         first, *others = text.split(",")
         names, stars = _declared(first)
         if len(names) < 2:
             continue
         base = tuple(names[:-1])
-        found[names[-1]] = base, stars
+        yield names[-1], (base, stars)
         for other in others:
             more, stars = _declared(other)
-            found |= {name: (base, stars) for name in more[:1]}
-    for name, text in _USING.findall(code):
-        names, stars = _declared(text)
-        found[name] = tuple(names), stars
-    for name, parameters, body in _DEFINE.findall(code):
-        names, stars = _declared(body)
-        if not parameters and names and all(word in RAW or word in found for word in names):
-            found[name] = tuple(names), stars
-    return {name: what for name, what in found.items() if name not in RAW and what[0] != (name,)}
+            yield from ((name, (base, stars)) for name in more[:1])
 
 
-def _constants(code: str) -> frozenset[str]:
-    found = {
-        name for body in _ENUM.findall(code) for part in body.split(",") for name in re.findall(r"^\s*(\w+)", part)
-    }  # fmt: skip
-    values = [(one or two, first or second) for one, first, two, second in _CONSTANT.findall(code)]
-    values += [(name, body) for name, parameters, body in _DEFINE.findall(code) if not parameters]
-    for _ in range(_PASSES):  # one constant may be made of others
-        more = {name for name, value in values if is_constant_value(value, found)}
-        if more <= found:
-            break
-        found |= more
-    return frozenset(found)
-
-
-def _overlays(code: str, types: Mapping[str, tuple[tuple[str, ...], int]]) -> frozenset[str]:
-    """Structs with an array of bytes or numbers in them, by every name. A real base class of
-    something is none."""
-    raw, found = Facts(types), set()
+def _structs(code: str) -> Iterator[tuple[tuple[str, ...], frozenset[str]]]:
     for match in _STRUCT.finditer(code):
         words = words_of(code, match.end() - 1)
         end = closing(words, 0)
         if end >= len(words):
             continue
         body = code[match.end() : words[end].start]
-        if any(set(raw.plain([kind], 0)[0]) <= RAW for kind in _ARRAY.findall(body)):
+        if kinds := frozenset(_ARRAY.findall(body)):
             after = [word.text for word in words[end + 1 : end + 8]]
             after = after[: after.index(";")] if ";" in after else []
             is_type = code[: match.start()].rstrip().endswith("typedef")
-            found |= {match[1], *(filter(_NAME.fullmatch, after) if is_type else ())}
-    return frozenset(found - set(_BASE.findall(code)) - {""})
+            yield (match[1], *(filter(_NAME.fullmatch, after) if is_type else ())), kinds
 
 
-def facts_of(codes: Iterable[str]) -> Facts:
-    """From texts without what their comments and literals hold, but with their directives."""
-    code = "\n".join(codes)
-    types = _types(code)
-    macros = {}
+def declared_in(code: str) -> Declared:
+    """From a text without what its comments and literals hold, but with its directives."""
+    macros, defines = {}, []
+    values = [(one or two, first or second) for one, first, two, second in _CONSTANT.findall(code)]
     for name, parameters, body in _DEFINE.findall(code):
-        names = tuple(part.strip() for part in parameters[1:-1].split(",")) if parameters else None
-        macros[name] = Macro(names, tuple(word.text for word in words_of(body)))
-    return Facts(types, _constants(code), _overlays(code, types), macros)
+        names, stars = _declared(body)
+        defines.append((name, bool(parameters), tuple(names), stars))
+        taken = tuple(part.strip() for part in parameters[1:-1].split(",")) if parameters else None
+        macros[name] = Macro(taken, tuple(word.text for word in words_of(body)))
+        if not parameters:
+            values.append((name, body))
+    enumerators = (re.match(r"\s*(\w+)", part) for body in _ENUM.findall(code) for part in body.split(","))
+    named = ((name, _names_in(value)) for name, value in values)
+    # `using` stands behind the typedefs of its own text, and a later name counts.
+    using = ((name, _declared(text)) for name, text in _USING.findall(code))
+    return Declared(
+        (*_typedefs(code), *((name, (tuple(names), stars)) for name, (names, stars) in using)), tuple(defines), macros,
+        frozenset(found[1] for found in enumerators if found),
+        tuple((name, names) for name, names in named if names is not None),
+        tuple(_structs(code)), frozenset(_BASE.findall(code)),
+    )  # fmt: skip
+
+
+def _constants(texts: Sequence[Declared]) -> frozenset[str]:
+    found = set().union(*(text.enumerators for text in texts))
+    values = [value for text in texts for value in text.values]
+    for _ in range(_PASSES):  # one constant may be made of others
+        more = {name for name, names in values if names <= found}
+        if more <= found:
+            break
+        found |= more
+    return frozenset(found)
+
+
+def facts_from(texts: Sequence[Declared]) -> Facts:
+    """What all the texts say together. Where two give one name, the last one counts."""
+    types = {name: what for text in texts for name, what in text.typedefs}
+    for name, has_parameters, names, stars in (one for text in texts for one in text.defines):
+        if not has_parameters and names and all(word in RAW or word in types for word in names):
+            types[name] = names, stars
+    raw = Facts({name: what for name, what in types.items() if name not in RAW and what[0] != (name,)})
+    bytes_ = {kind for text in texts for _, kinds in text.structs for kind in kinds if set(raw.plain([kind], 0)[0]) <= RAW}
+    # An array of bytes or numbers makes a struct one that is laid over an object. A real base class of something is none.
+    overlays = {name for text in texts for names, kinds in text.structs if kinds & bytes_ for name in names}
+    overlays -= {"", *(name for text in texts for name in text.bases)}
+    macros = {name: macro for text in texts for name, macro in text.macros.items()}
+    return Facts(raw.types, _constants(texts), frozenset(overlays), macros)
 
 
 def fixed_locals(body: str, facts: Facts) -> frozenset[str]:

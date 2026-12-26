@@ -172,7 +172,7 @@ D:\DecompilePipeline\
 │   ├── access_plants.py          # Constants and variables of a dump that marks all memory writable, judged as a wave judges them
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
-│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1_mac_null_plants.py`, `projects/bw1_ref_plants.py`, `projects/bw1_split_plants.py` and `projects/msvc_plants.py`
+│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1_mac_null_plants.py`, `projects/bw1_ref_plants.py`, `projects/bw1_split_plants.py`, `projects/bw1_split_input_plants.py`, `projects/bw1_gate_plants.py` and `projects/msvc_plants.py`
 │   ├── audit_checks.py          # The checks of the audit
 │   ├── audit_fixture.py         # One small, sound workspace for those plants and the tests
 │   ├── audit_plants.py          # Tampered workspaces to reject
@@ -383,10 +383,12 @@ D:\DecompilePipeline\
 │   ├── lint_text.py             # C++ without comments and strings, one arm of each `#if` at a time, cut into functions
 │   ├── lint_code.py             # Tricks, decompiler names and hard-coded places that the lint refuses
 │   ├── lint_flow.py             # Member offsets written as numbers, and jumps
+│   ├── lint_scope.py            # What a source has at file scope: inline helpers of its own, and dummy variables
 │   ├── lint_facts.py            # Aliases, constants, overlays and macros that could hide a cast of `this`
 │   ├── mode_a_lint.py           # Carbon lint; what one project allows comes in as its `LintPolicy`
 │   ├── mode_a_cleanup.py        # Clean-ups without a model, each kept only where every build's bytes stay the same
 │   ├── mode_a_linked.py         # Amortized wave link gate (dtk/splat + linker + all-version build.sha1 + lint)
+│   ├── matched_items.py         # Functions and data of one unit that are the original's, by section and name
 │   ├── mode_b_object.py         # Object-level byte+relocation proof + explicit link-blocker provenance
 │   ├── mode_b_evidence.py       # Whether the words of a Mode B blocker show anything: filler and excuses do not
 │   ├── mode_b_records.py        # `state/mode_b.json`: accepted Mode B verdicts, read by the audit and the monitor
@@ -405,6 +407,7 @@ D:\DecompilePipeline\
 │   ├── mode_c_portpipeline.py   # Backend for PowerPC through PortPipeline's emulator and judge
 │   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword's emulator
 │   ├── plants_mode_a.py         # Faults that the lint, the clean-up and the link gate must reject
+│   ├── plants_scope.py          # Faults at file scope and in the data of a unit, to reject
 │   ├── plants_mode_c.py         # Candidates that behave otherwise, to reject
 │   ├── plants_mode_c_code.py    # Faults behind jump tables and in the memory that callees see, to reject
 │   └── mode_plants.py           # All of these in one table, for `dp.py audit --plant`
@@ -415,6 +418,9 @@ D:\DecompilePipeline\
 │   ├── bw1_layout.py            # Its builds, units and symbols, read from the checkout
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
 │   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage
+│   ├── bw1_minmax_check.py      # Fails on the hand-written min/max that the project's own minmax-scan.py only lists; writes nothing
+│   ├── bw1_data_lint.py         # Variables at file scope without an address comment
+│   ├── bw1_gate_plants.py       # Planted faults and controls for its gates and variables, for `dp.py audit --plant`
 │   ├── bw1_mac_crosscheck.py    # Its Mac cross-check by command line, which `bw1_gates.py` runs where the checkout has none of its own
 │   ├── bw1_mac_check.py         # Every address comment, declaration and body that a change touches, against the Mac symbols
 │   ├── bw1_mac_absent.py        # Whether a `null` or `inlined` is false: which Mac symbols could be the same item
@@ -422,6 +428,7 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_pe.py            # What refers to an address of the Windows programs and DLLs, read as data
 │   ├── bw1_mac_callees.py       # What the Mac body of a function calls against what ours names
 │   ├── bw1_mac_source.py        # Declarations, bodies and address comments of one C++ file, without a compiler
+│   ├── bw1_mac_statement.py     # What one statement of such a file declares: names, pointers to functions, types defined with a variable
 │   ├── bw1_mac_symbols.py       # What the Windows and Mac symbols.txt name at each address
 │   ├── bw1_mac_types.py         # CodeWarrior's mangled names, C++ types, and whether two of them agree
 │   ├── bw1_mac_pef.py           # The Mac executable's PEF containers as data: code and imports
@@ -429,6 +436,8 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_virtual.py       # Whether a wrong signature is inherited: the virtual of a base class that a declaration overrides
 │   ├── bw1_ref_plants.py        # Planted faults and positive controls for the cross-check of a revision and of overrides, for `dp.py audit --plant`
 │   ├── bw1_split_check.py       # `dp.py bw1-split`: whether a second `dtk coff split` leaves a build's config alone, in a temp folder
+│   ├── bw1_split_inputs.py      # What dtk splits a build from, and for which builds a change of config/, configure.py or its tools made that another
+│   ├── bw1_split_input_plants.py # Planted faults and controls for it, for `dp.py audit --plant`
 │   ├── bw1_split_edits.py       # The line edits of a split pass, and whether another pass made them too
 │   ├── bw1_split_plants.py      # Planted faults and positive controls for it, for `dp.py audit --plant`
 │   ├── bw1_cli.py               # `dp.py bw1-split` (`--repo`, `--base`, `--build`)
@@ -436,6 +445,10 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_null.py          # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `bw1_mac_usage.py`
 │   ├── bw1_mac_data_use.py      # Whether a name in a function body is a use of a global or class `static`, for `bw1_mac_null.py`
 │   ├── bw1_mac_null_plants.py   # Planted faults and positive controls for `bw1_mac_null.py`, wired into `dp.py audit --plant`
+│   ├── bw1_project_copy.py      # Its project files at a commit or as they stand, configured in a temp folder; the shared libraries made again
+│   ├── bw1_link_inputs.py       # Which of its builds are older than their sources, headers or split, the objects in its libraries included
+│   ├── bw1_includes.py          # Which files a source reads through `#include`, from the texts alone, for `bw1_link_inputs.py`
+│   ├── bw1_relink_plants.py     # Planted faults and controls for stale objects, a wave's object in a library, and the copy of the project
 │   ├── bw1_relink.py            # Its five Windows builds linked again in a temp folder, against 25 SHA-1s
 │   ├── bw1_judges.py            # Ground A before the real Mode A and Mode B judges
 │   ├── ninja_graph.py           # The build edges of a `build.ninja`
@@ -562,6 +575,7 @@ D:\DecompilePipeline\
     ├── test_broker_and_starter.py
     ├── test_bw1_mac_crosscheck.py
     ├── test_bw1_change_checks.py
+    ├── test_bw1_split_check.py
     ├── test_bw1_mac_null.py
     ├── test_cleanroom_plants.py
     ├── test_compilers_and_polish.py
@@ -571,6 +585,7 @@ D:\DecompilePipeline\
     ├── test_fast_verify_plants.py
     ├── test_formats_and_arch.py
     ├── test_header_snapshot.py
+    ├── test_mode_a_gates.py
     ├── test_idiom_index.py
     ├── test_modes_and_carbon_lint.py
     ├── test_m68k_verify_plants.py

@@ -16,11 +16,9 @@ from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from projects.bw1_split_check import (
     BAD_INPUT,
-    changed_builds,
     check_build,
     fill_sandbox,
     is_inherited,
-    lib_objects,
     merge_base,
     problems_of,
     read_pass,
@@ -28,6 +26,7 @@ from projects.bw1_split_check import (
     sandbox_config,
 )
 from projects.bw1_split_edits import edits_of
+from projects.bw1_split_inputs import changed_builds, lib_objects
 from symbols.plant_report import PlantReport, judge_plants
 
 BUILD = "BW1W130"
@@ -37,6 +36,20 @@ _COPY = "?CopyTemporarySavePicture@SaveGameRoom@@SAXK@Z = .text:0x00797270; // t
 _STALE = "fn_0079726B = .text:0x0079726B; // type:function size:0x5\n"
 CLEAN, STALE = _CREATE.format("30") + _COPY.format("function size:0x276"), _CREATE.format("2B") + _COPY.format("function size:0x276")
 _CONFIG = f"object_base: orig/{BUILD}\nname: runblack\nobject: ../../build/{BUILD}/pre.exe\nsymbols: {SYMBOLS}\nmodules:\n- object: L.dll\n  name: LHLog\n"
+# What configure.py writes: the config with the library objects that this commit names, and how each file is made.
+CONFIGURE = '''"""Configures one build."""
+import sys
+from pathlib import Path
+
+NAMES, build = ["{}"], sys.argv[sys.argv.index("--version") + 1]
+folder = Path("build") / build
+folder.mkdir(parents=True, exist_ok=True)
+rows = "".join(f"- unit: lib/{{name}}.obj\\n  object: build/lib/{{name}}.obj\\n" for name in NAMES)
+folder.joinpath("config.yml").write_text(Path(f"config/{{build}}/config.yml").read_text().replace("modules:", "lib_objects:\\n" + rows + "modules:"))
+edges = "".join(f"build build/lib/{{name}}.obj: copy_lib orig/libs/{{name}}.lib\\n" for name in NAMES)
+Path("build.ninja").write_text(edges + f"build build/{{build}}/pre.exe: predtk orig/{{build}}/game.exe\\n")
+'''
+_PATCH = "import shutil, sys\nshutil.copyfile(sys.argv[1], sys.argv[2])\n"
 _GENERATED = _CONFIG.replace("modules:", "lib_objects:\n- unit: lib/a.obj\n  object: build/lib/a.obj\nmodules:") + (
     "  lib_objects:\n  - unit: lib/b.obj\n    object: build/lib/b.obj\n")
 
@@ -206,20 +219,61 @@ def _git(repo: Path, *words: str) -> str:
 
 
 def split_repository(repo: Path) -> dict[str, str]:
-    """A checkout with a commit for each symbols.txt: {name: commit}. The working tree has the stale one."""
+    """A checkout with a commit for each symbols.txt: {name: commit}. The working tree has the stale one. The library
+    object is b.obj in the first commit and a.obj after it. The host's build/ was configured for neither."""
     texts = {"clean": CLEAN, "settles": CLEAN + "late1 = .text:0x1;\n", "late": CLEAN + "late2 = .text:0x1;\n",
              "late too": CLEAN + "late2 = .text:0x1;\nNew = .text:0x2;\n", "late and stale": STALE + "late2 = .text:0x1;\n", "stale": STALE}
-    for name, text in {f"config/{BUILD}/config.yml": _CONFIG, ".gitignore": "build/\n", f"build/{BUILD}/config.yml": _GENERATED}.items():
+    host = _GENERATED.replace("lib/a.obj", "lib/host.obj")
+    originals = {f"orig/{BUILD}/game.exe": "never started", "orig/libs/a.lib": "a", "orig/libs/b.lib": "b"}
+    for name, text in {
+        f"config/{BUILD}/config.yml": _CONFIG, ".gitignore": "build/\norig/\n", f"build/{BUILD}/config.yml": host,
+        "tools/pre_dtk_patch.py": _PATCH, **originals}.items():
         (repo / name).parent.mkdir(parents=True, exist_ok=True)
         (repo / name).write_text(text, encoding="utf-8", newline="\n")
     _git(repo, "init", "-q")
     commits = {}
     for name, text in texts.items():
         (repo / SYMBOLS).write_text(text, encoding="utf-8", newline="\n")
+        (repo / "configure.py").write_text(CONFIGURE.format("a" if commits else "b"), encoding="utf-8", newline="\n")
         _git(repo, "add", ".")
         _git(repo, "commit", "-q", "-m", name)
         commits[name] = _git(repo, "rev-parse", "HEAD")
     return commits
+
+
+def _of_the_commit(repo: Path, commits: dict[str, str]) -> tuple[dict[str, bool], dict[str, bool]]:
+    """What dtk is given: the library objects of the commit that is checked, and not those of the host's last build."""
+    def given(ref: str | None) -> tuple[bool | None, str, list[str]]:
+        texts, held = [], []
+
+        def split(sandbox: Path) -> str:
+            texts.append((sandbox / "split.yml").read_text(encoding="utf-8"))
+            held.extend(Path(line.split(": ", 1)[1]).read_text(encoding="utf-8") for line in texts[-1].splitlines()
+                        if line.strip().startswith("object: ") and line.endswith((".obj", ".exe")))
+            return like_dtk(sandbox)
+
+        return check_build(repo, BUILD, commits[ref] if ref else None, split).passed, "".join(texts), held
+
+    first, later = given("clean"), given("settles")
+    (repo / f"build/{BUILD}/config.yml").unlink()
+    without = given("clean")
+    (repo / "configure.py").write_text(CONFIGURE.format("b"), encoding="utf-8", newline="\n")
+    tree = given(None)
+    (repo / "configure.py").write_text("raise SystemExit('broken')\n", encoding="utf-8", newline="\n")
+    broken = check_build(repo, BUILD, None, like_dtk)
+    (repo / "configure.py").write_text(CONFIGURE.format("a"), encoding="utf-8", newline="\n")
+    faults = {
+        "the library objects of the host's build": any("host.obj" in text for _, text, _ in (first, later, without)),
+        "the library objects of another commit": "lib/b.obj" not in first[1] or "lib/a.obj" in first[1] or "lib/b.obj" in later[1],
+        "a configure.py that fails, and a verdict": broken.passed is not None,
+        "an original that is not here, and a verdict": check_build(repo, "BW1W100", None, like_dtk).passed is not None,
+    }
+    controls = {
+        "a checkout that never ran configure.py": without[0] is True,
+        "the working tree's own configure.py": "lib/b.obj" in tree[1],
+        "objects and program made from the originals": sorted(set(first[2])) == ["b", "never started"],
+    }
+    return faults, controls
 
 
 def _checked(repo: Path, commits: dict[str, str]) -> tuple[dict[str, bool], dict[str, bool]]:
@@ -274,7 +328,9 @@ def run_bw1_split_plants() -> PlantReport:
         commits = split_repository(repo)
         more_faults, more_controls = _checked(repo, commits)
         more_faults |= options(repo, commits["stale"])
-        more_controls["the build whose config changed"] = changed_builds(repo, commits["clean"], commits["stale"]) == (BUILD,)
+        own_faults, own_controls = _of_the_commit(repo, commits)
+        more_faults, more_controls = more_faults | own_faults, more_controls | own_controls
+        more_controls["the build whose config changed"] = changed_builds(repo, commits["settles"], commits["stale"]) == (BUILD,)
     for own_faults, own_controls in (inheritance(), coupled()):
         faults, controls = faults | own_faults, controls | own_controls
     return judge_plants(faults | more_faults, controls | more_controls)

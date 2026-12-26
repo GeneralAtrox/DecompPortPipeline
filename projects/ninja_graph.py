@@ -11,12 +11,14 @@ _WORD = re.compile(r"(?:\$.|[^\s$])+")
 
 @dataclass(frozen=True)
 class Edge:
-    """`inputs` are the explicit ones, which are `$in`. `output` is the first."""
+    """`inputs` are the explicit ones, which are `$in`. `output` is the first. `others` are the implicit inputs and
+    those that only have to be there before."""
 
     rule: str
     output: str
     inputs: tuple[str, ...]
     variables: dict[str, str] = field(default_factory=dict)
+    others: tuple[str, ...] = ()
 
     def words(self, name: str) -> list[str]:
         return self.variables.get(name, "").split()
@@ -33,12 +35,9 @@ def _edge(head: str) -> tuple[Edge, list[str]]:
         raise ValueError(f"no build line: {head[:80]!r}")
     outputs = [_plain(word) for word in _WORD.findall(head[: colon.start()]) if word != "|"]
     rule, *words = _WORD.findall(head[colon.end() :])
-    inputs = []
-    for word in words:
-        if word in ("|", "||"):
-            break
-        inputs.append(_plain(word))
-    return Edge(rule, outputs[0], tuple(inputs)), outputs
+    explicit = next((at for at, word in enumerate(words) if word in ("|", "||")), len(words))
+    others = tuple(_plain(word) for word in words[explicit:] if word not in ("|", "||"))
+    return Edge(rule, outputs[0], tuple(map(_plain, words[:explicit])), others=others), outputs
 
 
 def edge_key(path: str) -> str:

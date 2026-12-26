@@ -5,16 +5,19 @@ import bisect
 import re
 from functools import cached_property
 
-from projects.bw1_mac_types import (
-    FIXED,
-    OPERATORS,
-    Mangled,
-    base_name,
-    cpp_type,
-    split_args,
-    split_scope,
-    strip_top_const,
+from projects.bw1_mac_statement import (  # noqa: F401 - FUNCTION is for this module's readers
+    CLASS_HEAD,
+    ENUM_CLASS,
+    FUNCTION,
+    PP_ELSE,
+    PP_END,
+    PP_IF,
+    inline_bodies,
+    match_close,
+    parse_decl,
+    without_bodies,
 )
+from projects.bw1_mac_types import OPERATORS, base_name, split_args, split_scope
 
 WORDS = ("inlined", "purecall", "null")
 MAC_OF = {"BW1WCI": "BW1MCI119"}  # every other Windows version pairs with BW1M119
@@ -22,14 +25,12 @@ COMMENT = re.compile(r"^\s*//\s*(?P<win>BW1W(?:\d{3}|CI)|win1\.\d+)\s+(?P<waddr>
 MAC_SLOT = re.compile(r"\b(?P<ver>BW1M(?:CI)?\d{3})\s+(?P<addr>[0-9a-fA-F]{8}|inlined|purecall|null)\b(?:\s*\((?P<mod>[^)]+)\))?")
 
 
-PP_IF, PP_ELSE, PP_END = "\x01", "\x02", "\x03"
+def blank(text):
+    return re.sub(r"[^\n]", " ", text)
 
 
 def mask(text):
     """Blank comments, literals and preprocessor lines, keeping offsets; #if/#else/#endif leave a marker."""
-
-    def blank(s):
-        return re.sub(r"[^\n]", " ", s)
 
     def repl(m):
         s = m.group()
@@ -47,9 +48,10 @@ def mask(text):
 
 
 class Decl:
-    """A declaration or definition. kind is function, data or other."""
+    """A declaration or definition. kind is function, data or other. `scope` is the `within` that the statement stands
+    in, and after it what its own name is qualified with. The bodies of types that `head` defines are blank."""
 
-    __slots__ = ("path", "start", "head_end", "end", "scope", "name", "params", "const", "kind", "body", "init", "head",
+    __slots__ = ("path", "within", "start", "head_end", "end", "scope", "name", "params", "const", "kind", "body", "init", "head",
                  "comments", "virtual", "template", "fixed", "tparams", "c_linkage", "offset")
 
     def qualified(self):
@@ -80,90 +82,7 @@ def word_offsets(text, word):
         at = text.find(word, end)
 
 
-def match_close(text, at, open_, close):
-    depth, saved = 0, []
-    for m in re.compile(f"[{re.escape(open_ + close)}{PP_IF}{PP_ELSE}{PP_END}]").finditer(text, at):
-        c = m.group()
-        if c == open_:
-            depth += 1
-        elif c == close:
-            depth -= 1
-            if depth == 0:
-                return m.start()
-        elif c == PP_IF:
-            saved.append(depth)
-        elif c == PP_ELSE and saved:
-            depth = saved[-1]
-        elif c == PP_END and saved:
-            saved.pop()
-    return len(text) - 1
-
-
-FUNCTION = re.compile(
-    r"(?P<name>(?:[A-Za-z_]\w*(?:<[^()]*?>)?\s*::\s*)*"
-    r"(?:operator\s*(?:\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|[^\s\w(]{1,3}|[\w:<>*& ]+?)|~?\s*[A-Za-z_]\w*))\s*\(")
 BASE = re.compile(r"(?:\b(?:public|private|protected|virtual)\b\s*)*((?:::\s*)?[A-Za-z_][\w:]*)")
-CLASS_HEAD = re.compile(r"\b(?:class|struct|union)\s+(?:__declspec\s*\([^)]*\)\s*|[A-Z][A-Z_0-9]+\s+)?([A-Za-z_][\w:]*(?:<[^{]*?>)?)\s*(?::[^:(][^()]*)?$")
-
-
-def parse_decl(head, scope):
-    """(kind, scope, name, params, const, virtual, template, fixed) of a statement head, or None."""
-    text = re.sub(f"[{PP_IF}{PP_ELSE}{PP_END}]", " ", head)
-    text = re.sub(r"^\s*(?:(?:public|private|protected)\s*:\s*)+", "", text)
-    text = re.sub(r"__declspec\s*\([^)]*\)|\b(?:__stdcall|__cdecl|__fastcall|__forceinline|WINAPI|CALLBACK)\b", " ", text)
-    template = False
-    m = re.match(r"\s*template\s*<", text)
-    if m:
-        template = True
-        text = text[match_close(text, m.end() - 1, "<", ">") + 1:]
-    text = text.strip()
-    if not text or re.match(r"(?:typedef|using|friend|return|static_assert|if|for|while|switch|else|do|case|delete)\b", text):
-        return None
-    if re.match(r"(?:class|struct|union|enum)\s+[\w:]+\s*$", text):
-        return None
-    virtual = bool(re.match(r"virtual\b", text))
-    m = FUNCTION.search(text)
-    equals = re.search(r"(?<![=!<>+\-*/&|^%])=(?!=)", text)
-    if m and "operator" not in m.group("name") and equals and equals.start() < m.start():
-        m = None
-    if m:
-        close = match_close(text, m.end() - 1, "(", ")")
-        inside = text[m.end():close]
-        if re.match(r"\s*(?:[\w:]+\s*::)?\s*\*", inside) and re.match(r"\s*\(", text[close + 1:]):
-            name = re.search(r"([\w:]+)\s*(?:\[[^\]]*\]\s*)?$", inside)  # pointer to function
-            return ("data", scope, name.group(1) if name else "?", None, False, False, template, ())
-        name = re.sub(r"\s+", "", m.group("name")) if "operator" not in m.group("name") else m.group("name").strip()
-        parts, at = [], 0
-        depth = 0
-        for i, c in enumerate(name):
-            depth += (c == "<") - (c == ">") if "operator" not in name[:i + 1] else 0
-            if name.startswith("::", i) and depth == 0:
-                parts.append(name[at:i])
-                at = i + 2
-        last = name[at:].strip()
-        full = (*scope, *(p for p in parts if p))
-        if last.startswith("operator"):
-            op = re.sub(r"\s+", "", last[len("operator"):])
-            last = OPERATORS.get(op, "__op")
-        elif last.startswith("~"):
-            last = "__dt"
-        elif full and last == base_name(full[-1]):
-            last = "__ct"
-        elif not text[:m.start()].strip():
-            return None  # a macro invocation
-        try:
-            params = [strip_top_const(cpp_type(p)) for p in split_args(inside)]
-        except Mangled:
-            params = None
-        fixed = tuple(bool(FIXED.search(p)) for p in split_args(inside))
-        const = bool(re.match(r"\s*const\b", text[close + 1:]))
-        return ("function", full, last, params, const, virtual, template, fixed)
-    text = (text[:equals.start()] if equals else text).strip()
-    m = re.search(r"(?P<name>[A-Za-z_][\w:]*)\s*(?:\[[^\]]*\]\s*)*(?::\s*\d+\s*)?$", text)
-    if not m or not text[:m.start()].strip():
-        return None
-    parts = m.group("name").split("::")
-    return ("data", (*scope, *parts[:-1]), parts[-1], None, False, False, template, ())
 
 
 IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
@@ -182,10 +101,14 @@ def template_params(head):
 
 
 class Level(tuple):
-    """An open class or namespace: its name's parts, and its template parameters."""
+    """An open class or namespace: its name's parts, its template parameters, and where the statement of a class starts."""
 
+    start = None
     tparams = frozenset()
     c_linkage = False
+
+
+GOES_ON = re.compile(rf"[\s{PP_IF}{PP_ELSE}{PP_END}]*[^\s{PP_IF}{PP_ELSE}{PP_END};}}]")  # `struct Pair {...} g_pair;`
 
 
 class Source:
@@ -263,10 +186,13 @@ class Source:
             first += 1
         comment_lines = self.comment_list[bisect.bisect_left(self.comment_list, self.line_of(orphan_from)):
                                           bisect.bisect_right(self.comment_list, self.line_of(max(first, head_end - 1)))]
+        bodies = inline_bodies(self.text, start, head_end)
+        for open_, close in bodies:  # what stands in there is about members
+            comment_lines = [n for n in comment_lines if not self.line_of(open_) < n <= self.line_of(close)]
         if comment_lines:
             # The declaration starts after the last address comment: whatever precedes it is a macro without `;`.
             after = self.starts[comment_lines[-1]]
-            if after < head_end:
+            if after < (bodies[0][0] if bodies else head_end):
                 first = after
                 while first < head_end and (self.text[first].isspace() or self.text[first] in PP_IF + PP_ELSE + PP_END):
                     first += 1
@@ -278,12 +204,15 @@ class Source:
                     break
             comment_lines = run
         head = self.text[first:head_end]
+        for open_, close in bodies:
+            head = head[:open_ + 1 - first] + blank(head[open_ + 1 - first:close - first]) + head[close - first:]
         parsed = parse_decl(head, scope)
         if parsed is None:
             return
         d = Decl()
         d.path, d.start, d.head_end, d.end = self.path, self.line_of(first), self.line_of(head_end), self.line_of(end)
         d.kind, d.scope, d.name, d.params, d.const, d.virtual, d.template, d.fixed = parsed
+        d.within = scope
         d.head, d.body, d.comments, d.offset = head, body, sorted(comment_lines), first
         d.tparams = tparams | template_params(head)
         d.c_linkage = c_linkage or self.path.lower().endswith(".c") or bool(re.search(r"\bextern\s*\"", self.text[start:head_end]))
@@ -319,16 +248,16 @@ class Source:
                 self.add(begin, i, i, scope, None, begin, tparams, c_linkage)
                 begin = at
             elif c == "}":
-                if stack:
-                    stack.pop()
-                begin = at
+                start = stack.pop().start if stack else None
+                goes_on = GOES_ON.match(text, at)
+                begin = start if start is not None and goes_on else at
             elif c == "{":
                 head = text[begin:i]
-                clean = re.sub(f"[{PP_IF}{PP_ELSE}{PP_END}]", " ", head)
+                clean = ENUM_CLASS.sub("enum", without_bodies(re.sub(f"[{PP_IF}{PP_ELSE}{PP_END}]", " ", head)))
                 m = CLASS_HEAD.search(clean)
                 if m and "(" not in clean[m.end(1):] and not re.search(r"\)\s*(?:const\s*)?$", clean):
                     stack.append(Level(split_scope(re.sub(r"\s+", "", m.group(1)))))
-                    stack[-1].tparams = frozenset(template_params(clean))
+                    stack[-1].start, stack[-1].tparams = begin, frozenset(template_params(clean))
                     listed = re.search(r"(?<!:):(?!:)", clean[m.end(1):])
                     parents = split_args(clean[m.end(1) + listed.end():]) if listed else []
                     self.bases.setdefault(tuple(base_name(p) for p in (*scope, *stack[-1])), []).extend(

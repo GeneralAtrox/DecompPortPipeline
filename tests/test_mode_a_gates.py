@@ -1,0 +1,48 @@
+"""What Mode A refuses at file scope and in the data of a unit, and the policy that bw1-decomp has for it. The faults are
+in the suites that `dp.py audit --plant` runs too."""
+from __future__ import annotations
+
+import pytest
+
+from formats import load_object
+from modes.matched_items import matched_items
+from modes.mode_a_lint import lint_source
+from modes.plants_scope import run_item_plants, run_scope_plants
+from projects.authentic import authentic_sources
+from projects.base import get_adapter
+from projects.bw1_layout import BW1_ROOT, WINDOWS_BUILDS
+
+_RULES = {"foreign-inline", "dummy-declaration", "unannotated-data"}
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("suite, faults, controls", [(run_scope_plants, 31, 22), (run_item_plants, 12, 6)])
+def test_plant_suites(suite, faults, controls):
+    report = suite()
+    assert (report.survived, report.refused_controls) == ((), ())
+    assert report.planted >= faults and report.controls >= controls
+
+
+@pytest.mark.plant
+def test_plant_bw1_policy_refuses_what_moves_the_data():
+    policy = get_adapter("bw1_adapter").lint_policy()
+    text = "static int UnusedStatic;\nstatic const float Scale = 2.0f;\nstatic inline int Square(int k)\n{\n    return k * k;\n}\n"
+    assert {one.rule for one in lint_source(text, "src/Black/Any.cpp", policy).bans} == _RULES
+    assert not {one.rule for one in lint_source(text, "src/Black/Any.h", policy).bans} & _RULES
+
+
+def test_real_sources_of_the_time_pass():
+    for path, policy in authentic_sources():
+        if path.is_file():
+            report = lint_source(path.read_text(encoding="utf-8", errors="replace"), str(path), policy)
+            assert report.passed, (path, report.bans[:3])
+
+
+def test_the_items_of_a_real_unit():
+    pairs = [[BW1_ROOT / "build" / build / kind / "Black/Abode.o" for kind in ("obj", "src")] for build in WINDOWS_BUILDS]
+    pair = next((one for one in pairs if all(path.is_file() for path in one)), None)
+    if pair is None:
+        pytest.skip(f"no build of Black/Abode in {BW1_ROOT}")
+    target, compiled = (load_object(path, "BW1") for path in pair)
+    sections = {item.split()[0] for item in matched_items(target, compiled)}
+    assert {".text", ".data", ".rdata", ".rdata$r", ".bss"} <= sections

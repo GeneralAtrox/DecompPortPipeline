@@ -8,10 +8,12 @@ import subprocess
 import pytest
 
 import dp
-from projects.bw1_gates import SPLIT_CHECK, run_tool, static_checks, wave_hooks
+from projects.bw1_gate_plants import run_bw1_gate_plants
+from projects.bw1_gates import MINMAX_CHECK, SPLIT_CHECK, run_tool, static_checks, wave_hooks
 from projects.bw1_layout import BW1_ROOT
 from projects.bw1_ref_plants import crosscheck, run_bw1_ref_plants
 from projects.bw1_split_check import DTK, check_build
+from projects.bw1_split_input_plants import run_bw1_split_input_plants
 from projects.bw1_split_plants import BUILD, run_bw1_split_plants, split_repository
 
 STALE_SPLIT = "b490c551c"  # PR #2314 with CreateSaveGameFiles at 0x2B
@@ -19,10 +21,12 @@ DIE = "af0622b9be4eb2c2e76ea3f0cd9670ac122469ba"  # PR #2281
 
 
 @pytest.mark.plant
-@pytest.mark.parametrize("suite, least", [(run_bw1_ref_plants, 45), (run_bw1_split_plants, 75)])
-def test_plant_suites(suite, least):
+@pytest.mark.parametrize("suite, least, controls", [
+    (run_bw1_ref_plants, 45, 13), (run_bw1_split_plants, 95, 13), (run_bw1_split_input_plants, 13, 8), (run_bw1_gate_plants, 169, 125),
+])
+def test_plant_suites(suite, least, controls):
     report = suite()
-    assert (report.survived, report.refused_controls) == ((), ()) and report.planted >= least and report.controls >= 13
+    assert (report.survived, report.refused_controls) == ((), ()) and report.planted >= least and report.controls >= controls
 
 
 def test_the_split_check_is_a_gate(work, capsys):
@@ -32,7 +36,7 @@ def test_the_split_check_is_a_gate(work, capsys):
     assert {check.name: check.passed for check in static_checks(work)}["dtk split"] is True
     (hook,) = (one for one in wave_hooks("origin/main", []) if one.name == "dtk-split")
     assert hook.required and hook.bundled.name == SPLIT_CHECK
-    found = run_tool(work, SPLIT_CHECK, ["--base", commits["clean"]])
+    found = run_tool(work, SPLIT_CHECK, ["--base", commits["settles"]])
     assert found.passed is None and "dtk.exe is not here" in found.detail, "a config changed, and there is no dtk"
     assert dp.main(["bw1-split", "--repo", str(work), "--build", BUILD, "--json"]) == 4
     assert json.loads(capsys.readouterr().out)["passed"] is None
@@ -45,6 +49,16 @@ def needs(commit: str) -> None:
         pytest.skip(f"{BW1_ROOT} is not on this machine")
     if subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=BW1_ROOT, capture_output=True, timeout=60, shell=False).returncode:
         pytest.skip(f"{BW1_ROOT} does not have {commit}")
+
+
+def test_a_real_source_with_hand_written_max():
+    needs("HEAD")
+    probes = BW1_ROOT / "build/probe-minmax"
+    before = {path: path.stat().st_mtime_ns for path in probes.rglob("*")}
+    found = run_tool(BW1_ROOT, MINMAX_CHECK, ["src/Black/Abode.cpp"])
+    assert found.passed is False and "max(" in found.detail, found.detail
+    assert run_tool(BW1_ROOT, MINMAX_CHECK, ["src/Black/Abode.h"]).passed is True
+    assert {path: path.stat().st_mtime_ns for path in probes.rglob("*")} == before, "it compiles nothing"
 
 
 def test_the_real_change_of_mac_symbols():
