@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from projects.bw1_mac_types import FIXED, OPERATORS, Mangled, base_name, cpp_type, split_args, strip_top_const
+from projects.bw1_mac_types import FIXED, OPERATORS, TYPEDEFS, Mangled, base_name, cpp_type, split_args, strip_top_const
 
 PP_IF, PP_ELSE, PP_END = "\x01", "\x02", "\x03"  # what `bw1_mac_source.mask` leaves of #if, #else and #endif
 
@@ -30,18 +30,38 @@ def match_close(text, at, open_, close):
 FUNCTION = re.compile(
     r"(?P<name>(?:[A-Za-z_]\w*(?:<[^()]*?>)?\s*::\s*)*"
     r"(?:operator\s*(?:\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|[^\s\w(]{1,3}|[\w:<>*& ]+?)|~?\s*[A-Za-z_]\w*))\s*\(")
-CLASS_HEAD = re.compile(r"\b(?:class|struct|union)\s+(?:__declspec\s*\([^)]*\)\s*|[A-Z][A-Z_0-9]+\s+)?([A-Za-z_][\w:]*(?:<[^{]*?>)?)\s*(?::[^:(][^()]*)?$")
+_DECLSPEC = r"__declspec\s*\((?:[^()]|\([^()]*\))*\)"
+_ATTRIBUTE = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
+# The name is whole and only bases follow it: `struct Foo::Info Info = {` is no class `Foo` with a base `Info Info =`.
+CLASS_HEAD = re.compile(
+    rf"\b(?:class|struct|union)\s+(?:(?:{_DECLSPEC}|{_ATTRIBUTE.pattern})\s*)*(?:[A-Z][A-Z_0-9]+\s+)?"
+    r"([A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*(?:<[^{]*?>)?)\s*(?:(?<!:):(?!:)[^:(=][^(=]*)?$"
+)
 ENUM_CLASS = re.compile(r"\benum\s+(?:class|struct)\b")
 # The head of a type whose body stands in the statement that declares a variable of it.
-_INLINE_TYPE = re.compile(r"\b(?:enum|class|struct|union)\b[^;{}()=]*\{")
+_INLINE_TYPE = re.compile(rf"\b(?:enum|class|struct|union)\b(?:{_DECLSPEC}|{_ATTRIBUTE.pattern}|[^;{{}}()=])*\{{")
 _TYPE_ALONE = re.compile(r"(?:class|struct|union)\s+[\w:]+\s*$|enum\s+[\w:]+\s*(?::[\w:\s]+)?$")
-_ATTRIBUTE = re.compile(r"__attribute__\s*\(\((?:[^()]|\([^()]*\))*\)\)")
+_NO_PART_OF_IT = re.compile(
+    rf"{_DECLSPEC}|{_ATTRIBUTE.pattern}|\b(?:__stdcall|__cdecl|__fastcall|__thiscall|__forceinline|WINAPIV?|CALLBACK"
+    r"|APIENTRY|PASCAL|CDECL|STDMETHODCALLTYPE)\b"
+)
 # `Room :: Count` as `Room::Count`, but not `int ::Count`, which is no member of `int`.
-BUILTIN = frozenset("void bool char short int long float double signed unsigned const volatile static extern __int64".split())
+BUILTIN = frozenset("void bool char short int long float double signed unsigned const volatile static extern __int64 wchar_t".split())
 QUALIFIER = re.compile(r"(\w*)(\s*)::\s*")
 # What makes `(*Name)(int)` or `(Room::*const Name)(int)` no list of parameters.
 _POINTS = re.compile(r"(?:(?:[\w:<>,*&\s]*::)?\s*[*&]\s*(?:(?:const|volatile)\b\s*)*)+")
+# The same with the name of a calling convention that is not known here, as in `(AILCALLBACK* Name)(int)`.
+_CALLED = re.compile(rf"(?:\s*[A-Za-z_]\w*\s*(?=\*))?{_POINTS.pattern}")
 _ARRAYS = r"\s*(?:\[[^\]]*\]\s*)*"
+# What a declarator in parentheses starts with after its `*`: a name that is whole, or parentheses again.
+_DECLARED = re.compile(
+    r"\s*(?:\(|(?P<name>(?:::\s*)?(?:[A-Za-z_]\w*(?:<[^()]*?>)?\s*::\s*)*[A-Za-z_]\w*)\s*(?:[\[(]|$))"
+)
+# A type of one word that nothing else tells from a macro or a constructor.
+_ONE_WORD = re.compile(
+    r"(?P<sure>(?:(?:(?:static|extern|const|volatile|register|mutable|class|struct|union|enum)\b|\"[^\"]*\")\s*)*)"
+    r"(?:::\s*)?\w+(?:\s*::\s*\w+)*"
+)
 _BEFORE_PAREN = re.compile(r"\boperator\b|[<>(\[=]")
 
 
@@ -109,11 +129,55 @@ def _first_paren(text):
     return None
 
 
+def _is_word(name):
+    return name in BUILTIN or name in TYPEDEFS
+
+
+def _is_type(before):
+    """Whether a declarator follows what stands before a `(`, and not the parameters of a function or a macro. None if
+    only what comes after can tell."""
+    plain, was = before.strip(), None
+    while "<" in plain and plain != was:
+        was, plain = plain, re.sub(r"<[^<>]*>", " ", plain).strip()
+    last = re.search(r"\w+$", plain)
+    if plain.endswith(("*", "&", ",")) or last and _is_word(last[0]):
+        return True
+    word = _ONE_WORD.fullmatch(plain)
+    return False if word is None else True if word["sure"] or "<" in before else None
+
+
+def _unwrapped(text):
+    """The statement with blanks for the parentheses of a declarator that say nothing, and what `_first_paren` has of it.
+    Those of `int (Count) = 5` say nothing, and of `int (*(Hook))(int)` the inner ones, but those of `int (*Rows)[4]` do."""
+    given, first = text, _first_paren(text)
+    at = first
+    while at and text[at] == "(" and text[:at].strip() and (is_type := _is_type(text[:at])) is not False:
+        close = match_close(text, at, "(", ")")
+        inner, after = text[at + 1:close], text[close + 1:]
+        points, is_value = _POINTS.match(inner), re.match(r"\s*(?:\[|=(?!\s*(?:default|delete)\b))", after)
+        if not re.match(r"\s*(?:[=()\[:,]|$)", after) or not (is_type or points or is_value):
+            break
+        start = points.end() if points else 0
+        found = _DECLARED.match(inner, start)
+        if not found or found["name"] and _is_word(found["name"]):
+            break
+        is_needed = points and re.match(r"\s*[(\[]", after)
+        if not is_needed:
+            text = f"{text[:at]} {inner} {after}"
+        if not found["name"]:
+            at += found.end()
+        elif is_needed:
+            break
+        else:
+            at = _first_paren(text)
+    return text, first if text == given else _first_paren(text)
+
+
 def _pointer(text, open_):
     """Of a declarator in parentheses that is called: the parts of the variable's name, or the offset of the
     name of a function that returns such a pointer. None if the `(` at the offset opens no declarator."""
     close = match_close(text, open_, "(", ")")
-    points = _POINTS.match(text, open_ + 1, close)
+    points = _CALLED.match(text, open_ + 1, close)
     if not points or not re.match(r"\s*\(", text[close + 1:]):
         return None
     if text.startswith("(", points.end()):
@@ -128,8 +192,7 @@ def parse_decl(head, scope):
     """(kind, scope, name, params, const, virtual, template, fixed) of a statement head, or None."""
     text = re.sub(f"[{PP_IF}{PP_ELSE}{PP_END}]", " ", head)
     text = re.sub(r"^\s*(?:(?:public|private|protected)\s*:\s*)+", "", text)
-    text = re.sub(r"__declspec\s*\([^)]*\)|\b(?:__stdcall|__cdecl|__fastcall|__forceinline|WINAPI|CALLBACK)\b", " ", text)
-    text = _ATTRIBUTE.sub(" ", text)
+    text = _NO_PART_OF_IT.sub(" ", text)
     bodies = inline_bodies(text)
     if bodies and not text[bodies[-1][1] + 1:].strip():
         return None  # a type alone
@@ -145,12 +208,12 @@ def parse_decl(head, scope):
     if _TYPE_ALONE.match(text):
         return None
     virtual = bool(re.match(r"virtual\b", text))
-    paren = _first_paren(text)
+    text, paren = _unwrapped(text)
     pointer = _pointer(text, paren) if paren and text[paren] == "(" and text[:paren].strip() else None
     if isinstance(pointer, list):
         return ("data", (*scope, *pointer[:-1]), pointer[-1], None, False, False, template, ())
     m = FUNCTION.search(text, pointer) if pointer else next(
-        (m for m in FUNCTION.finditer(text) if paren is not None and m.end() > paren), None)
+        (m for m in FUNCTION.finditer(text) if paren is not None and m.end() > paren and m["name"].strip() not in BUILTIN), None)
     equals = re.search(r"(?<![=!<>+\-*/&|^%])=(?!=)", text)
     if m and "operator" not in m.group("name") and equals and equals.start() < m.start():
         m = None

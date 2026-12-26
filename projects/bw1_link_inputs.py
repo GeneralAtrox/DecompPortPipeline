@@ -97,15 +97,16 @@ def newer_headers(
     root: Path, graph: Mapping[str, Edge], inputs: Sequence[str], includes: Includes | None = None
 ) -> tuple[str, ...]:
     """The headers that were written, or deleted, after an object or a precompiled header that reads them was made, each
-    with the number of those."""
+    with the number of those. One that is gone and that no other file stands in for is newer than all of them."""
     includes, behind = includes or Includes(root), {}
     compiles = _compiles(graph, inputs)
     for name, edge in (compiles | _precompiled(graph, compiles)).items():
         if (made := _time(root / name)) is None:
             continue
-        for header in includes.below(edge.inputs[0], _FORCED.findall(edge.variables.get("cflags", ""))):
-            written = includes.written(header)
-            if written is None or written > made:
+        forced = _FORCED.findall(edge.variables.get("cflags", ""))
+        lost = includes.lost(edge.inputs[0], forced)
+        for header in includes.below(edge.inputs[0], forced):
+            if header in lost or includes.changed_at(header) > made:
                 behind.setdefault(header, []).append(name)
     return tuple(
         f"{includes.name(header)} is {'gone' if includes.written(header) is None else 'newer than what was compiled with it'}"

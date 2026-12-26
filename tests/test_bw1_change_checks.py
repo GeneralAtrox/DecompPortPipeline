@@ -22,7 +22,7 @@ DIE = "af0622b9be4eb2c2e76ea3f0cd9670ac122469ba"  # PR #2281
 
 @pytest.mark.plant
 @pytest.mark.parametrize("suite, least, controls", [
-    (run_bw1_ref_plants, 45, 13), (run_bw1_split_plants, 95, 13), (run_bw1_split_input_plants, 13, 8), (run_bw1_gate_plants, 117, 94),
+    (run_bw1_ref_plants, 45, 13), (run_bw1_split_plants, 95, 13), (run_bw1_split_input_plants, 13, 8), (run_bw1_gate_plants, 169, 125),
 ])
 def test_plant_suites(suite, least, controls):
     report = suite()

@@ -75,7 +75,7 @@ _SOURCES = {
     "src/Black/BlackPCH.cpp": '#include "BlackPCH.h"\n', "src/Black/BlackPCH.h": '#include "../Shared/Types.h"\n',
     "src/Black/Abode.h": "#ifdef VERSION_BW1W120\n#include <Shared/Town.h>\n#endif\n", "src/Black/Any.h": "",
     "src/Shared/Types.h": '#include "BlackPCH.h"\n', "src/Shared/Town.h": "", "src/LHFile/Town.h": "",
-    "src/Black/Local.h": "", "src/LHFile/Local.h": "", "src/Shared/Twin.h": "", "src/LHFile/Twin.h": "",
+    "src/Black/Local.h": "", "src/LHFile/Local.h": '#include "Sub.h"\n', "src/LHFile/Sub.h": "", "src/Shared/Twin.h": "", "src/LHFile/Twin.h": "",
     "src/LHFile/LHOSFile.cpp": '#include "LHOSFile.h"\n', "src/LHFile/LHOSFile.h": "", "src/LHFile/Version.cpp": _NONE,
 }
 
@@ -174,6 +174,82 @@ def stale(root: Path) -> Table:
     controls["split that ran after the edit"] = missed(symbols, late - 5, split)
     faults["edit after the last split"] = missed(symbols, late + 5, split)
     (root / ".ninja_log").unlink()
+    return faults, controls
+
+
+def _gone_at(root: Path, name: str) -> int:
+    """Deletes a file, and says when its folder changed."""
+    (root / name).unlink()
+    return (root / name).parent.stat().st_mtime_ns
+
+
+def _build_again(root: Path, at: int) -> None:
+    for name in _OBJECTS:
+        os.utime(root / name, ns=(at, at))
+
+
+def moved(root: Path) -> Table:
+    """A header is deleted while another of its name stays, and then all is compiled again: the readers are as new as
+    their files. Everything is compiled at the very time at which the folder changed, or a second after an edit."""
+    _built_repository(root)
+    graph, local, twin, abode, second = read_graph(_NINJA), "src/Black/Local.h", "src/Shared/Twin.h", "src/Black/Abode.h", 10**9
+    faults, controls = {}, {}
+
+    def objects(*changed: str) -> str:
+        return str(stale_objects(root, _BUILD, graph, _INPUTS, Includes(root, changed)) or "")
+
+    def judged(*changed: str) -> str:
+        """Why the build with the objects is not linked; empty if the gate goes on to the linker, which is not here."""
+        result = Bw1Adapter().run_link_gate(root, changed=changed, tools=False)
+        why = "".join(one.detail for one in result.checks if one.name == f"{_BUILD} is up to date" and one.passed is False)
+        return why or ("" if "lld-link" in result.detail else f"no link: {result.detail}")
+
+    for name, reader in ((local, "GJPersistent.o"), (twin, "Folded.o")):
+        gone = _gone_at(root, name)
+        before = objects(name)
+        faults[f"{name} deleted, and nothing compiled again"] = f"{name} is gone" not in before or reader not in before
+        _build_again(root, gone - 1)
+        faults[f"{name} deleted, and compiled just before"] = f"{name} is gone" not in objects(name)
+        _build_again(root, gone)
+        controls[f"{name} deleted, and all compiled again"] = objects(name) == ""
+    controls["header deleted and all compiled again, at the gate"] = judged() == ""
+    controls["header deleted and all compiled again, at the gate that knows of it"] = judged(local) == ""
+    for name in ("src/LHFile/Local.h", "src/LHFile/Sub.h"):
+        _build_again(root, gone)
+        os.utime(root / name, ns=(gone + second, gone + second))
+        found = objects(local)
+        faults[f"{name} edited, which is read in place of the deleted one"] = f"{name} is newer" not in found or "GJPersistent.o" not in found
+        _build_again(root, gone + 2 * second)
+        controls[f"{name} edited, and all compiled again"] = objects(local) == ""
+        os.utime(root / name, (1000, 1000))
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "moved")
+    controls["deletion that is committed, at the gate that knows of it"] = judged(local, twin) == ""
+
+    folder, wide = "src/Black/Deep/Down", "src/Black/Deep/Down/Wide.h"
+    _write(root, {wide: "", "src/Shared/Wide.h": "", "src/Black/Ordered.cpp": '#include "Deep/Down/Wide.h"\n#include <Wide.h>\n'})
+    (root / wide).unlink()
+    (root / folder).rmdir()
+    (root / folder).parent.rmdir()
+    gone = (root / "src/Black").stat().st_mtime_ns
+    _build_again(root, gone + second)
+    faults["header deleted with its folders, and one `#include` that names them"] = f"{wide} is gone" not in objects(wide)
+    _write(root, {"src/Black/Ordered.cpp": "#include <Wide.h>\n"})
+    os.utime(root / "src/Black/Ordered.cpp", (1000, 1000))
+    controls["header deleted with its folders, and all compiled again"] = objects(wide) == ""
+    _build_again(root, gone - 1)
+    faults["header deleted with its folders, and nothing compiled again"] = f"{wide} is gone" not in objects(wide)
+
+    gone = _gone_at(root, abode)
+    _build_again(root, gone + 3600 * second)
+    faults["object touched after the only header of a name was deleted"] = f"{abode} is gone" not in objects(abode)
+    faults["object touched after the only header of a name was deleted, at the gate"] = f"{abode} is gone" not in judged()
+    (root / "src/Black/BlackPCH.h").unlink()
+    faults["precompiled header touched after the header that is forced was deleted"] = "src/Black/BlackPCH.h is gone" not in objects(
+        "src/Black/BlackPCH.h")
+    (root / "src/LHFile/Local.h").unlink()
+    faults["object touched after both headers of a name were deleted"] = any(
+        f"{name} is gone" not in objects(local, "src/LHFile/Local.h") for name in (local, "src/LHFile/Local.h"))
     return faults, controls
 
 
@@ -318,4 +394,6 @@ def gate(root: Path) -> Table:
 
 def relink_tables() -> list[Table]:
     with short_temp_dir("dp-plants:bw1-stale") as root:
-        return [stale(root), archived(root), gate(root), copies(root)]
+        tables = [stale(root), archived(root), gate(root), copies(root)]
+    with short_temp_dir("dp-plants:bw1-moved") as root:
+        return [*tables, moved(root)]

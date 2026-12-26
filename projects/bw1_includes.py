@@ -23,7 +23,8 @@ def _key(path: str) -> str:
 
 class Includes:
     """`changed` are files of a change, by their path in the project. One that is gone is still found as if it were there,
-    beside its reader or among all that answer to its name: that another file does so too is no proof that it was not read."""
+    beside its reader or among all that answer to its name: that another file does so too is no proof that it was not read.
+    That other file is found with it, as the one that the next compile reads."""
 
     def __init__(self, root: Path, changed: Collection[str] = ()) -> None:
         self.root = root
@@ -32,6 +33,7 @@ class Includes:
         self._gone: set[str] = set()
         self._read: dict[str, tuple[str, ...]] = {}
         self._below: dict[tuple[str, tuple[str, ...]], frozenset[str]] = {}
+        self._lost: dict[str, frozenset[str]] = {}  # reader -> what it asks for and nothing answers to
         for tree in TREES:
             for folder, _, names in os.walk(root / tree):
                 for name in names:
@@ -57,21 +59,46 @@ class Includes:
             self._times[key] = path.stat().st_mtime_ns if key not in self._gone and path.is_file() else None
         return self._times[key]
 
+    def changed_at(self, key: str) -> int:
+        """When the file was written or, if it is gone, the latest time at which it can have gone: when a file last came to
+        or went from its folder, or from the nearest one above that is still there."""
+        if (written := self.written(key)) is not None:
+            return written
+        folder = (self.root / self._names[key]).parent
+        while folder != self.root and not folder.is_dir():
+            folder = folder.parent
+        return folder.stat().st_mtime_ns
+
     def _named(self, name: str, reader: str, is_quoted: bool) -> list[str]:
         beside = _key(os.path.normpath(f"{reader.rpartition('/')[0]}/{name}"))
-        if is_quoted and beside in self._names:
+        is_beside = is_quoted and beside in self._names
+        if is_beside and beside not in self._gone:
             return [beside]
         tail = _UPWARDS.sub("", _key(name))
-        return [key for key in self._by_name.get(tail.rpartition("/")[2], ()) if f"/{key}".endswith(f"/{tail}")]
+        found = [key for key in self._by_name.get(tail.rpartition("/")[2], ()) if f"/{key}".endswith(f"/{tail}")]
+        return [beside, *(key for key in found if key != beside)] if is_beside else found
 
     def _includes(self, key: str) -> tuple[str, ...]:
         if key not in self._read:
             text = ""
             if self.written(key) is not None:
                 text = (self.root / self._names[key]).read_text(encoding="utf-8", errors="replace")
-            found = (one for quoted, angled in _INCLUDE.findall(text) for one in self._named(quoted or angled, key, bool(quoted)))
-            self._read[key] = tuple(dict.fromkeys(found))
+            found = [self._named(quoted or angled, key, bool(quoted)) for quoted, angled in _INCLUDE.findall(text)]
+            if lost := self._without_file(found):
+                self._lost[key] = lost
+            self._read[key] = tuple(dict.fromkeys(one for named in found for one in named))
         return self._read[key]
+
+    def _without_file(self, found: Iterable[Collection[str]]) -> frozenset[str]:
+        return frozenset(key for named in found if self._gone.issuperset(named) for key in named)
+
+    def lost(self, source: str, forced: Iterable[str] = ()) -> frozenset[str]:
+        """Those of `below` that are gone and that an `#include` still asks for with no other file to answer: nothing that
+        reads them can have been compiled since, whatever its time says."""
+        start, forced = _key(source), tuple(forced)
+        readers = self.below(source, forced) | {start}
+        named = self._without_file(self._named(name, start, True) for name in forced)
+        return named.union(*(lost for reader, lost in self._lost.items() if reader in readers))
 
     def below(self, source: str, forced: Iterable[str] = ()) -> frozenset[str]:
         """The keys of all that a source reads, itself left out. `forced` are the names given with /FI."""

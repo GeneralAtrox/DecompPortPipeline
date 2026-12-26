@@ -166,7 +166,18 @@ BARE = {
     "global of a type of a class, with its name": "Foo::Info Info = { 0 };\n",
     "variable in a namespace with a name": "namespace Game\n{\nint Count;\n}\n",
     "template of a function type": "Box<int (*)(int)> Hook;\n",
-} | {f"pointer to a function that returns {name}": text for name, text in {
+    "global of a type of a class, by the word struct": "struct Foo::Info Info = { 0 };\n",
+    "table of a type of a class, by the word struct": "static const struct Foo::Info Infos[2] = { { 0 }, { 1 } };\n",
+    "variable of an aligned struct defined with it": "struct __declspec(align(16)) Pair { int x; } g_pair = { 1 };\n",
+} | {f"in parentheses: {text}": text + "\n" for text in (
+    "static int (g_paren) = 5;", "static const float (g_float) = 1.0f;", "int (g_uninit);", "int ((g_var)) = 1;",
+    "int (g_table)[2] = { 1, 2 };", "int (::Count) = 0;", "unsigned long (g_long);", "uint32_t (g_word);",
+    "Box<int> (g_box);", "static Foo (g_foo);", "struct Foo (g_foo) = { 0 };", "Foo (g_foo) = Foo::One;", "int (g_a), (g_b);",
+    "void* (*g_paren_ptr) = 0;", "int (*(g_ptr)) = 0;", "int (*g_ptrs[2]) = { 0, 0 };", "int (Room::*g_offset) = 0;",
+    "void* (*(g_fn))(int) = 0;", "int ((*g_fn)(int)) = 0;", "int (*(g_fns[2]))(int) = { 0, 0 };", "int (*(*(g_fn))(int))(int) = 0;",
+)} | {f"pointer to a function with {word}": f"long ({word}* g_hook)(void*) = 0;\n" for word in (
+    "__thiscall", "WINAPIV", "APIENTRY", "PASCAL", "CDECL", "STDMETHODCALLTYPE", "AILCALLBACK",
+)} | {f"pointer to a function that returns {name}": text for name, text in {
     "a pointer": "void* (*Hook)(int) = 0;\n",
     "a pointer to const": "const char* (*Hook)(int) = 0;\n",
     "a pointer, const": "char* const (*Hook)(int) = 0;\n",
@@ -193,6 +204,13 @@ PLACED = {
     "pointer to a function that returns a pointer, with its address": _ADDRESS + "void* (*Hook)(int) = 0;\n",
     "function that returns a pointer to a function": "void* (*GetHook(int id))(int)\n{\n    return 0;\n}\nint (*Other(int id))(int);\n",
     "functions that take a pointer to a function": "void* Set(void* (*hook)(int));\nvoid Reset(void* (*hook)(int) = 0);\n",
+    "aligned struct": "struct __declspec(align(16)) Aligned { int x; };\n",
+    "aligned struct with a base": "struct __declspec(align(16)) __declspec(novtable) Aligned : public Pair { int x; };\n",
+    "variable in parentheses, with its address": _ADDRESS + "static int (Count) = 5;\n",
+    "extern in parentheses": "extern int (Count);\n",
+    "const int in parentheses, which the compiler folds": "static const int (kCount) = 5;\n",
+    "functions with their names in parentheses": "int (Get)(int k);\nint (Max)(int a, int b)\n{\n    return a;\n}\nvoid* (*(GetHook)(int id))(int);\n",
+    "constructors and a macro": "class Town\n{\n    Town(Foo);\n    static Foo Get(Bar);\n};\nTown::Town(Foo)\n{\n}\nDECLARE(Town);\nstaticInit(Town);\n",
     "enumeration with a guard": "enum Kind\n{\n    One = 0,\n#ifdef VERSION_BW1WCI\n    Two = 1,\n#endif\n};\n",
 } | {f"member: {name}": text for name, text in {
     "function pointer": "int (*Room::Count)(int) = 0;\n",
@@ -211,6 +229,9 @@ PLACED = {
     "pointer to a member function that returns a pointer": "void* (Room::*Room::Count)(int) = 0;\n",
     "pointer to a function, of a template": "int (*Room<Pair<int> >::Count)(int) = 0;\n",
     "of a struct defined with it": "struct Pair { int x; } Room::Count = { 1 };\n",
+    "of an aligned struct defined with it": "struct __declspec(align(16)) Aligned { int x; } Room::Count;\n",
+    "in parentheses": "int (Room::Count) = 0;\n",
+    "pointer to a function, in parentheses": "int (*(Room::Count))(int) = 0;\n",
 }.items()}
 
 
@@ -236,7 +257,12 @@ def variables(root: Path) -> Table:
     hooks = {"a word": "int (*Hook)(int)", "a pointer": "void* (*Hook)(int)", "a template": "Box<int> (*Hook)(int)"}
     faults |= {f"`inlined` on a pointer to a function that returns {name}": "data_marked_inlined" not in {
         one.rule for one in lint_bw1_mac_null(marked.format(text), _CPP)} for name, text in hooks.items()}
+    typed = Source(_CPP, "struct Foo::Info Info = { 0 };\nclass Pair : public ns::Base\n{\n};\n")
+    rows = Source(_CPP, "static int (*Rows)[4] = 0;\nint (*(Rows))[4] = 0;\nconst int (*Room::Get())[4]\n{\n    return 0;\n}\n")
+    named = Source(_CPP, PLACED["functions with their names in parentheses"] + PLACED["constructors and a macro"])
     faults |= {
+        "type of a variable among the classes with a base": ("Foo",) in typed.bases or ("Foo:",) in typed.bases,
+        "word of a type taken for a function": any(d.name == "int" for d in rows.decls),
         "enum class among the classes with a base": bool(Source(_CPP, "enum class Kind : int { X = 0 };\n").bases),
         "address of a member taken for that of the variable": bool(
             Source(_CPP, BARE["variable of a struct whose member has an address"]).decls[-1].comments),
@@ -252,6 +278,11 @@ def variables(root: Path) -> Table:
         "address in the wave's header": passes({_CPP: member, _HEADER: _ROOM.format("    " + _ADDRESS)}),
         "address at the header's extern": passes({_CPP: "int Count;\n"}, policy=placed),
         "old variable in a changed file": passes({_CPP: "int Count;\n" + _NONE}, {_CPP: "int Count;\n"}),
+        "class with a base in a namespace": {name: [base for _, base in found] for name, found in typed.bases.items()} == {
+            ("Pair",): ["ns::Base"]},
+        "pointer to a table, which is not read, and a function that returns one": [str(d) for d in rows.decls] == ["Room::Get()"],
+        "functions with their names in parentheses, by name": [(d.kind, d.name) for d in named.decls] == [
+            ("function", name) for name in ("Get", "Max", "GetHook", "__ct", "Get", "__ct")],
         "header": passes({_HEADER: "extern int Count;\nconst int kCount = 5;\n"}),
     }
     return faults, controls
