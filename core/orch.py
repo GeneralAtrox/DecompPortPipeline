@@ -1,15 +1,17 @@
 """Run one wave: functions leaf first by Louvain community, the next one prefetched, admissions
 held back by the RAM brake, and every outcome written to the workspace's ledger. What an earlier
-wave matched is taken over, not matched again."""
+wave matched is taken over, not matched again; what it left open goes on from its best source."""
 from __future__ import annotations
 
 import os
 import time
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 from core.louvain import bottom_up_order
+from core.orch_attempts import AttemptLedger, Resume
 from core.orch_loop import Match, match_function
 from core.orch_matched import MatchedSources, RetryLater, keys_of, stamped, try_again
 from core.orch_support import Prefetcher, RateLimitError, read_ledger, record_entry
@@ -41,6 +43,7 @@ class Orchestrator:
         self.settings = settings or OrchSettings()
         self.memo = memo or VerdictMemo(self.workspace / "state" / "verdicts")
         self.sources = MatchedSources(self.workspace, self.settings.matched_dir)
+        self.attempts = AttemptLedger(self.workspace)
         self.ram_brake = ram_brake or RamBrake(self.settings.ram_brake_pct)
         self._sleep = sleep
         self._start: Candidate | None = None  # the current function's refuted match
@@ -101,11 +104,18 @@ class Orchestrator:
         return again.entry
 
     def _run(self, task: FunctionTask, packet: Callable) -> LedgerEntry:
+        prepared, resume = packet(), Resume(self._start)
+        if self._start is None:
+            resume = self.attempts.resume(task, self.hooks)
         match: Match = match_function(
-            task, packet(), self.hooks, self.settings, workspace=self.workspace,
-            sleep=self._sleep, start=self._start,
+            task, prepared, self.hooks, self.settings, workspace=self.workspace,
+            sleep=self._sleep, start=resume.start, dead_ends=resume.dead_ends,
         )  # fmt: skip
         if match.check is None:
+            try:
+                self.attempts.save(task, match, self.hooks, resume.unchecked)
+            except OSError as error:  # it costs the next wave its start, not this one its outcome
+                warnings.warn(f"{task.fn_id}: its best source is not kept: {error}", stacklevel=2)
             return match.entry
         # Only a match is remembered, and its source before anything that speaks of it.
         path, digest = self.sources.save(task.fn_id, match.source)

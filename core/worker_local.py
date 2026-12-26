@@ -239,7 +239,7 @@ class _LocalRunner:
             dossier.encode("utf-8")[:MAX_DOSSIER_BYTES].decode("utf-8", "ignore"),
             f"{WORK_FILE} as it stands:\n```cpp\n{tools.read_text(WORK_FILE)}\n```",
         ]
-        if context.attempt > 1:
+        if context.attempt > 1 or context.last_detail:
             if note:
                 parts.append(f"Your last reply was not used: {note}.")
             said = clip_detail(context.last_detail, MAX_FEEDBACK) or "it does not match"

@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 from pathlib import Path
 
+from core.attempt_plants import ATTEMPT_GROUPS
 from core.baseline_plants import baseline_plants
 from core.control_plants import control_plants
 from core.definition_plants import form_plants
@@ -213,7 +214,7 @@ GROUPS = {
     "source": source_plants, "seal": seal_plants, "object": object_plants,
     "ledger": ledger_plants, "stamps": stamp_plants, "shared": shared_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
     "control bytes": lambda _: control_plants(), "includes": include_plants, "defined": definition_plants, "forms": form_plants,
-    "headers": live_header_plants, "retry": retry_plants, "baseline": baseline_plants,
+    "headers": live_header_plants, "retry": retry_plants, "baseline": baseline_plants, **ATTEMPT_GROUPS,
 }  # fmt: skip
 
 

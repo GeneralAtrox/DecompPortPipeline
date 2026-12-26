@@ -5,6 +5,7 @@ bounded worker a sealed sandbox and 6D runs the deterministic tools. Only 6C cos
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from collections.abc import Callable
@@ -28,11 +29,17 @@ from core.short_root import DEFAULT_SHORT_ROOT
 @dataclass(frozen=True)
 class Match:
     """`check` and `source` are set only when the function matched: the source is then to be saved,
-    and the check's memo entries may be remembered."""
+    and the check's memo entries may be remembered.
+
+    Without a match `best_source` came closest, `best_check` is what this wave's verifier said of it
+    and `tried` are the SHA-256 of all that was compiled in vain. After tampering they are empty."""
 
     entry: LedgerEntry
     check: CheckResult | None = None
     source: bytes = b""
+    best_source: bytes = b""
+    best_check: CheckResult | None = None
+    tried: tuple[str, ...] = ()
 
 
 def match_function(
@@ -44,26 +51,49 @@ def match_function(
     workspace: str | os.PathLike[str],
     sleep: Callable[[float], None] = time.sleep,
     start: Candidate | None = None,
+    dead_ends: frozenset[bytes] = frozenset(),
 ) -> Match:
-    """`start` is an earlier source of the function, used if it comes closer than the starter."""
+    """`start` is an earlier source of the function with this wave's check of it, used if it matches
+    or comes closer than the starter. `dead_ends` are sources that a worker need not try again."""
+    tried: list[str] = []
     spent = {"attempts": 0, "output_tokens": 0}
     absent = f"no compiler here for {', '.join(task.missing_builds)}" if task.missing_builds else ""
 
     def matched(outcome: Outcome, source: bytes, check: CheckResult, closed_by: str) -> Match:
         if absent:
-            return stopped("MODE_B_CAPPED", 1.0, f"it matches in the other builds, but {absent}")
+            reason = f"it matches in the other builds, but {absent}"
+            return stopped("MODE_B_CAPPED", 1.0, reason, best=Candidate(source, check))
         closed = tuple(sorted({*check.builds, *task.twin_builds}))
         entry = LedgerEntry(outcome, 1.0, closed, closed_by=closed_by, **spent)
         return Match(entry, check, source)
 
-    def stopped(outcome: Outcome, ratio: float, reason: str = "", padding: int = 0) -> Match:
-        return Match(LedgerEntry(outcome, ratio, reason=reason, padding_count=padding, **spent))
+    def stopped(
+        outcome: Outcome, ratio: float, reason: str = "", padding: int = 0,
+        best: Candidate | None = None,
+    ) -> Match:  # fmt: skip
+        entry = LedgerEntry(outcome, ratio, reason=reason, padding_count=padding, **spent)
+        if best is None:
+            return Match(entry)
+        hashes = tuple(dict.fromkeys(tried))
+        return Match(entry, best_source=best.source, best_check=best.check, tried=hashes)
+
+    def note(source: bytes, check: CheckResult) -> None:
+        if not (check.verified or check.is_transient):
+            tried.append(hashlib.sha256(source).hexdigest())
 
     # 6A
     source = prepared.starter.encode("utf-8")
-    check = run_check(lambda data: hooks.check(task, data), source)
+    if start is not None:
+        if start.check.verified:
+            return matched("MATCHED_6A", start.source, start.check, "best_source")
+        note(start.source, start.check)
+    if start is not None and start.source == source:
+        check = start.check
+    else:
+        check = run_check(lambda data: hooks.check(task, data), source)
     if check.verified:
         return matched("MATCHED_6A", source, check, "starter")
+    note(source, check)
     if start is not None and start.check.match_ratio > check.match_ratio:
         source, check = start.source, start.check
     fast_track = check.cfg_matches and check.match_ratio >= settings.fast_track_ratio
@@ -82,22 +112,26 @@ def match_function(
         if found is not None:
             if found.check.verified:
                 return matched("MATCHED_6B", found.source, found.check, found.closed_by or name)
+            note(found.source, found.check)
             if found.check.match_ratio > check.match_ratio:
                 source, check = found.source, found.check
 
     # 6C
     if has_worker:
-        session = _worker_session(task, prepared, source, check, hooks, settings, workspace, sleep)
+        session = _worker_session(
+            task, prepared, source, check, hooks, settings, workspace, sleep, dead_ends
+        )
         spent = {"attempts": session.attempts, "output_tokens": session.output_tokens}
         if session.outcome == "MATCHED":
             return matched("MATCHED_6C", session.source, session.check, "worker")
         if session.outcome == "TAMPER":
             return stopped("TAMPER", check.match_ratio, session.tamper_reason or "")
-        if session.outcome == "HEADER_REQUEST":
-            request = session.header_request.request_id
-            return stopped("HEADER_REQUEST", session.best_ratio, request)
+        tried += session.tried
         if session.best_check is not None:
             source, check = session.best_source, session.best_check
+        if session.outcome == "HEADER_REQUEST":
+            request, best = session.header_request.request_id, Candidate(source, check)
+            return stopped("HEADER_REQUEST", session.best_ratio, request, best=best)
 
     # 6D
     ratio = check.match_ratio
@@ -106,18 +140,21 @@ def match_function(
         if found is not None:
             if found.check.verified:
                 return matched("MATCHED_6D", found.source, found.check, found.closed_by or "6d")
-            ratio = max(ratio, found.check.match_ratio)
+            note(found.source, found.check)
+            if found.check.match_ratio > ratio:
+                source, check, ratio = found.source, found.check, found.check.match_ratio
             if found.request is not None:  # it lacks declarations, not a better source
                 enqueue_request(workspace, found.request)
                 name = found.request.request_id
-                return stopped("HEADER_REQUEST", ratio, name, found.padding)
-    return stopped("MODE_B_CAPPED" if task.is_capped else "UNMATCHED", ratio, absent)
+                return stopped("HEADER_REQUEST", ratio, name, found.padding, Candidate(source, check))
+    outcome = "MODE_B_CAPPED" if task.is_capped else "UNMATCHED"
+    return stopped(outcome, ratio, absent, best=Candidate(source, check))
 
 
 def _worker_session(
     task: FunctionTask, prepared: Prepared, source: bytes, check: CheckResult, hooks: Hooks,
     settings: OrchSettings, workspace: str | os.PathLike[str],
-    sleep: Callable[[float], None],
+    sleep: Callable[[float], None], dead_ends: frozenset[bytes],
 ) -> SessionResult:  # fmt: skip
     def worker(request):
         return with_backoff(
@@ -130,5 +167,5 @@ def _worker_session(
     with WorkerSandbox(prepared.sealed_files(), source, key=key, root=root, policy=task.policy) as sandbox:
         return SandboxSession(
             sandbox, worker, lambda data: hooks.check(task, data), settings.limits,
-            check, workspace,
+            check, workspace, dead_ends,
         ).run()  # fmt: skip

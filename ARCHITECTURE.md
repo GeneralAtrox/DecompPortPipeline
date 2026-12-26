@@ -34,7 +34,7 @@ It must handle **any binary format, CPU architecture, and period compiler** whil
 3. **Static-Only Binary Safety:** **Never execute** any target or reference `.exe`, `.dll`, `.xbe`, `.xex`, or `.elf` binary. Only vetted toolchain binaries configured in `config.local.json` (`cl.exe`, `mwcceppc.exe`, `lld-link.exe`, `dtk.exe`, `zword.exe`, `wibo`, `ghidra`) may be executed, always with `subprocess.run([...], shell=False)`.
 4. **Strict Clean-Room Isolation:** Repositories with `CLEANROOM.md` (`ac-decomp`, `melee`, `pikmin`, `pikmin2`, `pso-decomp`, `tp`) are **forbidden** as symbol, type, header, prompt, or starter inputs. If ever used for post-hoc accuracy scoring, the scorer runs offline outside `dp.py` and writes nothing back.
 5. **Short Deterministic Temp Roots (`C:\tmp\dp-<8hex>`):** Never use `tempfile.gettempdir()` (`C:\Users\...\AppData\Local\Temp\...`) for compiler runs. Embedded source/temp path lengths alter MSVC 6 RTTI (`??_R0`..`??_R4`) COMDAT ordering and COFF debug records.
-6. **Content-Addressed Stamps Only:** Cache keys (`core/stamp.py`, `core/verdict_memo.py`) hash **content** (compiler binary SHA-256, SDK header tree hash, frozen lean-PCH hash, exact flags, source bytes, target slice bytes + relocations) — never file mtimes or install directory paths. `FAIL` verdicts are never cached across tool/rule updates.
+6. **Content-Addressed Stamps Only:** Cache keys (`core/stamp.py`, `core/verdict_memo.py`) hash **content** (compiler binary SHA-256, SDK header tree hash, frozen lean-PCH hash, exact flags, source bytes, target slice bytes + relocations) — never file mtimes or install directory paths. `FAIL` verdicts are never cached across tool/rule updates: the memo holds none, and the sources that `state/attempts.jsonl` calls tried count only under the same headers, compilers, flags, targets, policy and verifier (§4.5).
 7. **Planted-Fault Proof (`--plant`):** Every verifier, relocation comparator, SDK `.lib` matcher, cross-build aligner, and behavioral oracle must expose a `--plant` self-test mode that injects known wrong answers and proves `100%` rejection.
 
 ---
@@ -128,6 +128,7 @@ D:\DecompilePipeline\
 │   ├── wave_check.py             # What a source scores in every build, alone or as a whole unit against its baseline; also behind the worker's `check.py`
 │   ├── wave_fixture.py           # A small linked game and a wave over it, for the plants
 │   ├── wave_plants.py            # Hostile sources, broken seals and invented definitions to reject
+│   ├── attempt_plants.py         # Best sources that were changed or come from tampering, noted ratios and old failures that must not be believed
 │   ├── escape_plants.py          # Sources that include themselves, and inline functions of their own, to reject
 │   ├── definition_plants.py      # Definitions in unusual forms to reject, and headers' functions of the same name to accept
 │   ├── live_header_plants.py     # Headers edited during or after a match, and compilers without an answer
@@ -177,6 +178,7 @@ D:\DecompilePipeline\
 │   ├── worker_local_plants.py    # Addresses, replies and clean-room texts that it must reject, on a planted server
 │   ├── orch_loop.py              # The subtiers of one function: 6A, 6B, 6C, 6D
 │   ├── orch_matched.py           # Matched sources on disk, and which of them still hold
+│   ├── orch_attempts.py          # What earlier waves tried on an open function: its best source, checked again before use, and what failed under the same headers
 │   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
 │
 ├── formats/
@@ -679,6 +681,12 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 - `header_wave_id` is the content ID of the headers that a match was verified with (of the frozen copies with `--wave`, else of the live ones), and the `allow_*` are its source policy. A match that is taken over or compiled again gets those of the present wave. Older entries lack them and still load. `core/idiom_index.py` shows a match only under the headers that its entry names, and none that was allowed anything.
 - The source of every match is kept in `.work/wave/matched/<safe_id>.cpp`. The next wave takes it without a compile or a token if its SHA-256 is the ledger's and the memo holds a PASS for every target build. If only the keys changed, it is compiled once more before anything else is tried. A match is taken from the ledger only when its own source fails. If the host can't check it, this wave says `RETRY` and the entry stays.
 
+### 4.5 `AttemptRecord` (`state/attempts.jsonl`, append-only) and `state/best/<safe_id>.cpp`
+- `{fn_id, header_wave_id, outcome, best_ratio, timestamp_utc, best_source_sha256, tried_sha256s, check_scope, detail, is_transient, attempts, output_tokens}`, one line for each wave that ended a function without a match. It holds hashes, numbers and at most 2,000 characters of what the verifier said, never a worker's text. A wave that ended in `TAMPER` writes no line and no source.
+- The next wave takes the best source only if its SHA-256 is that of the newest line that names one and `source_escape` and `source_doubt` let it through under the present policy. It is then compiled again; the noted ratio decides nothing. A match closes the function as `MATCHED_6A` (`closed_by` is `best_source`) with no token. Otherwise 6B, 6C and 6D begin with it if it comes closer than the starter. If anything is wrong with it, the starter is used as before.
+- `check_scope` is a hash of `header_wave_id`, the policy, the builds without a compiler and the verdict keys of an empty source, which cover compilers, flags, headers, targets and the verifier. Only under the same one does a source in `tried_sha256s` count as a stall without a compile. It is empty, and nothing counts, where the headers have no ID or changed during the wave.
+- A compiler that gives no answer (`is_transient`) makes no source a failed one and costs no best source.
+
 ---
 
 ## 5. Stage-by-Stage Execution Contracts
@@ -718,9 +726,9 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 
 ### Stage 5 & 6: `< 50 ms` Fast Verifier & 4-Subtier Matching Loop (`dp.py wave`)
 For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-only wave `.pch`):
-1. **Subtier 6A (`0` tokens, `< 1.5 s`):** Compile starter C/C++ (or sibling twin port) across all active versions in parallel via `multi_ver.py` + `fast_verify.py`. If 100%, auto-close all twin versions. If `>= 92%` byte similarity with matching CFG, jump straight to **Subtier 6D**.
+1. **Subtier 6A (`0` tokens, `< 1.5 s`):** Compile starter C/C++ (or sibling twin port) across all active versions in parallel via `multi_ver.py` + `fast_verify.py`. If 100%, auto-close all twin versions. The best source of an earlier wave (§4.5) is compiled too, and the closer of the two goes on. If `>= 92%` byte similarity with matching CFG, jump straight to **Subtier 6D**.
 2. **Subtier 6B (`0` tokens, `1–5 s`):** Deterministic compiler pre-probes (inline-budget/pragma sweep, calling-convention flip `__stdcall` ↔ member `__thiscall`, float-contract flag check). If 6A was `>= 75%`, one round of the Doctor comes before any model tokens are spent.
-3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`, and `target.asm` with the whole disassembly; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 85%` near-miss plateau, **2 consecutive attempts that gain less than 1 point**, 5 attempts, 12,000 output tokens, or a `HeaderChangeRequest`. `dp.py wave --local-provider {ollama,lmstudio,llama-server} --local-model <model> [--local-url <url>]` gives the turns to a model on this machine (`core/worker_local.py`); without them no worker is asked.
+3. **Subtier 6C (`15–90 s`, strict token & 2-stall cap):** Locked-down worker agent in `core/sandbox.py` (read-only hashed `check.py`, `dossier.md`, `lean_context.h`, and `target.asm` with the whole disassembly; only `work.cpp` writable; lean constant system prompt; hard output-token cap). Stops immediately on `100%` match, `>= 85%` near-miss plateau, **2 consecutive attempts that gain less than 1 point**, 5 attempts, 12,000 output tokens, or a `HeaderChangeRequest`. The first turn is already told what the host's check said of `work.cpp`. `dp.py wave --local-provider {ollama,lmstudio,llama-server} --local-model <model> [--local-url <url>]` gives the turns to a model on this machine (`core/worker_local.py`); without them no worker is asked.
 4. **Subtier 6D (`0` tokens, `5–45 s`):**
    - `matching/doctor.py` classifies the exact instruction/register/frame diff (`bool-result`, `exit-order`, `store-run`, `ftol`, `hoisted-load`, `reg-swap`, `const-fold`, `setcc`, `r_self_this`, `r_store_via_ref`, `minmax`, PPC `cror`/`fmadds`/`lwzu`/const-slab) and applies targeted AST rewrites first.
    - `matching/permuter.py` runs `compile_many` (`8–16` variants per single compiler startup) guided by the Doctor's top candidates.

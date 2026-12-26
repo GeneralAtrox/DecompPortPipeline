@@ -37,6 +37,9 @@ SessionOutcome = Literal[
     "MATCHED", "TAMPER", "HEADER_REQUEST", "STALL_CUTOFF", "TOKEN_CAP", "NEAR_MISS_PLATEAU",
     "ATTEMPT_CAP",
 ]  # fmt: skip
+MAX_DETAIL = 6000  # characters of what a check said
+_CUT = "\n... [the middle is left out]\n"
+ALREADY_TRIED = "already tried on this header wave without improvement; it was not compiled again"
 _HANDOFFS = frozenset({"STALL_CUTOFF", "TOKEN_CAP", "NEAR_MISS_PLATEAU", "ATTEMPT_CAP"})
 
 
@@ -72,6 +75,20 @@ def run_check(check_fn: Callable[[bytes], CheckResult], source: bytes) -> CheckR
     except CompileError as error:
         is_transient = isinstance(error, CompilerUnavailable)
         return CheckResult(0.0, detail=f"compile failed: {error}", is_transient=is_transient)
+
+
+def clip_detail(text: str, limit: int = MAX_DETAIL) -> str:
+    """The start and the end of what a check said, in whole lines where they are not too long."""
+    if len(text) <= limit:
+        return text
+    room = limit - len(_CUT)
+    front = room * 7 // 10
+    head, tail = text[:front], text[len(text) - (room - front) :]
+    if (end := head.rfind("\n")) > front - 400:
+        head = head[:end]
+    if 0 <= (start := tail.find("\n")) < 400:
+        tail = tail[start + 1 :]
+    return f"{head}{_CUT}{tail}"
 
 
 class SourceRefused(CompileError):
@@ -182,7 +199,7 @@ def _bytes(data: str | bytes) -> bytes:
 @dataclass(frozen=True)
 class WorkerRequest:
     """One turn. `max_output_tokens` is what is left of the cap; the worker's model call must not
-    ask for more."""
+    ask for more. `last_detail` is what the host's check said of `work.cpp` as it stands."""
 
     sandbox: WorkerSandbox
     attempt: int
@@ -221,7 +238,8 @@ class SessionLimits:
 @dataclass(frozen=True)
 class SessionResult:
     """`best_source` is what Subtier 6D should start from, with `best_check` unless it is still the
-    starter. `source` and `check` are only set for a match, and are exactly what was verified."""
+    starter. `source` and `check` are only set for a match, and are exactly what was verified.
+    `tried` are the SHA-256 of the sources that were compiled and did not match."""
 
     outcome: SessionOutcome
     attempts: int
@@ -234,6 +252,7 @@ class SessionResult:
     tamper_reason: str | None = None
     header_request: HeaderChangeRequest | None = None
     history: tuple[float, ...] = ()
+    tried: tuple[str, ...] = ()
 
     @property
     def accepted(self) -> bool:
@@ -246,7 +265,9 @@ class SessionResult:
 
 @dataclass
 class SandboxSession:
-    """Run worker turns against one sandbox until a stopping rule holds."""
+    """Run worker turns against one sandbox until a stopping rule holds. `dead_ends` are the SHA-256
+    of sources that an earlier wave compiled in vain under what is still the same to the last bit:
+    one of them is a stall, and is not compiled."""
 
     sandbox: WorkerSandbox
     worker: Callable[[WorkerRequest], WorkerTurn]
@@ -254,6 +275,7 @@ class SandboxSession:
     limits: SessionLimits = field(default_factory=SessionLimits)
     baseline: CheckResult | None = None  # of the starter, if it was checked already
     workspace: str | os.PathLike[str] | None = None  # takes header requests
+    dead_ends: frozenset[bytes] = frozenset()
 
     def run(self) -> SessionResult:
         self.attempts = self.tokens = 0
@@ -261,13 +283,14 @@ class SandboxSession:
         self.best_source = self.sandbox.starter
         self.best_check = self.baseline
         self.history: list[float] = []
+        self.tried: list[str] = []
         try:
             return self._turns()
         except TamperError as error:
             # Nothing that a tampering worker wrote goes on, its best source included.
             return self._result(
                 "TAMPER", best_source=self.sandbox.starter, best_check=None,
-                tamper_reason=str(error),
+                tamper_reason=str(error), tried=(),
             )  # fmt: skip
 
     def _result(self, outcome: SessionOutcome, **extra: object) -> SessionResult:
@@ -275,6 +298,7 @@ class SandboxSession:
             "outcome": outcome, "attempts": self.attempts, "output_tokens": self.tokens,
             "best_ratio": self.best, "best_source": self.best_source,
             "history": tuple(self.history), "best_check": self.best_check,
+            "tried": tuple(self.tried),
         }  # fmt: skip
         return SessionResult(**(values | extra))
 
@@ -282,7 +306,7 @@ class SandboxSession:
         self.sandbox.verify_integrity()
         request = WorkerRequest(
             self.sandbox, self.attempts, self.limits.output_token_cap - self.tokens,
-            self.best, detail,
+            self.best, clip_detail(detail),
         )  # fmt: skip
         try:
             turn = self.worker(request)
@@ -299,7 +323,8 @@ class SandboxSession:
         return gain > self.limits.min_ratio_delta - 1e-9
 
     def _turns(self) -> SessionResult:
-        stalls, detail, seen, mark = 0, "", {}, self.best
+        stalls, detail, mark = 0, self.baseline.detail if self.baseline else "", self.best
+        seen = {digest: CheckResult(0.0, detail=ALREADY_TRIED) for digest in self.dead_ends}
         if self.baseline is not None:
             seen[hashlib.sha256(self.sandbox.starter).digest()] = self.baseline
         while self.attempts < self.limits.max_attempts:
@@ -314,6 +339,8 @@ class SandboxSession:
                 digest = hashlib.sha256(source).digest()
                 if digest not in seen:  # the same source is not compiled twice
                     seen[digest] = run_check(self.check_fn, source)
+                    if not (seen[digest].verified or seen[digest].is_transient):
+                        self.tried.append(digest.hex())
                 check = seen[digest]
             detail = check.detail
             self.sandbox.verify_integrity()  # again, before anything is accepted

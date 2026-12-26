@@ -11,13 +11,11 @@ from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from core.orch_types import FunctionTask
-from core.sandbox import CheckResult, WorkerRequest, WorkerSandbox, WorkerTurn, run_check
+from core.sandbox import CheckResult, WorkerRequest, WorkerSandbox, WorkerTurn, clip_detail, run_check
 from core.schema import HeaderChangeRequest
 from matching.multi_ver import CompileError
 
 MAX_CHECKS = 6  # compiles that one turn may ask for
-_DETAIL = 6000  # characters of what a check said
-_CUT = "\n... [the middle is left out]\n"
 TARGET_LISTING = "target.asm"  # the whole disassembly, where the dossier may show a part
 
 TOOL_SPECS: dict[str, str] = {
@@ -37,20 +35,6 @@ def tool_prompt(sealed_files: Collection[str]) -> str:
             "Read it where dossier.md says that lines are omitted."
         )
     return "\n".join(lines)
-
-
-def clip_detail(text: str, limit: int = _DETAIL) -> str:
-    """The start and the end of what a check said, in whole lines where they are not too long."""
-    if len(text) <= limit:
-        return text
-    room = limit - len(_CUT)
-    front = room * 7 // 10
-    head, tail = text[:front], text[len(text) - (room - front) :]
-    if (end := head.rfind("\n")) > front - 400:
-        head = head[:end]
-    if 0 <= (start := tail.find("\n")) < 400:
-        tail = tail[start + 1 :]
-    return f"{head}{_CUT}{tail}"
 
 
 class ToolRefused(RuntimeError):
