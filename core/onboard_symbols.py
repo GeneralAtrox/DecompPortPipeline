@@ -20,6 +20,7 @@ from formats.base import BinaryImage, FormatError
 from symbols.cross_build import BuildAlignment
 from symbols.cross_game import Donor, transplant
 from symbols.function_facts import ProgramFacts
+from symbols.function_ranges import LostFunctionsError, check_known
 from symbols.function_starts import fixed_registers
 from symbols.graph import STREAMS, SymbolGraph
 from symbols.pef_pointers import resolve_pointers
@@ -184,6 +185,16 @@ class _Unifier:
                 self.warn(f"{key}: its functions could not be read: {found}")
             self._facts[key] = None if isinstance(found, str) else found
 
+    def lost_functions(self) -> None:
+        """Warn of the programs whose known functions all lie outside their code, as `read_facts`
+        does of those that streams 4 and 5 read. A project of one build has none of these."""
+        for binary in self.workspace.binaries:
+            if binary.image is not None and binary.key not in self._facts:
+                try:
+                    check_known(binary.image, self.sizes.get(binary.key, {}))
+                except LostFunctionsError as error:
+                    self.warn(f"{binary.key}: its functions could not be read: {error}")
+
     def cross_build(self) -> None:
         names = {b.key: self.names(b.key) for b in self.workspace.binaries}
         programs = [b for b in self.workspace.binaries if b.image is not None]
@@ -275,6 +286,7 @@ def unify(workspace: Workspace, ingest_key: str) -> dict[str, Any]:
     run.own_streams()
     run.cross_build()
     skipped = run.cross_game()
+    run.lost_functions()
     claims = run.graph.to_json()
     builds = {}
     for binary in workspace.binaries:

@@ -81,9 +81,9 @@ def load_programs(
 
 
 def _debug_functions(workspace: Workspace, binary: Binary):
-    """Sizes and units of the functions that debug information bounds, and the addresses that it
-    says hold data."""
-    sizes, units, data = {}, {}, set()
+    """Sizes and units of the functions that debug information bounds, the addresses that it says
+    hold data, and those of the functions that it gives no size."""
+    sizes, units, data, unsized = {}, {}, set(), set()
     for _, extraction in workspace.debug_info(binary):
         for va, symbol in placed(extraction, binary)[0]:
             if symbol.kind != "func":
@@ -91,9 +91,11 @@ def _debug_functions(workspace: Workspace, binary: Binary):
                 continue
             if symbol.size > 0:
                 sizes[va] = max(sizes.get(va, 0), symbol.size)
+            else:
+                unsized.add(va)
             if symbol.unit:
                 units.setdefault(va, symbol.unit)
-    return sizes, units, data - sizes.keys()
+    return sizes, units, data - sizes.keys(), unsized - sizes.keys()
 
 
 def _program(
@@ -102,8 +104,13 @@ def _program(
     image = binary.image
     program = Program(binary)
     program.names = {int(row["symbol_id"], 16): row["name"] for row in entry.get("names", ())}
-    sizes, units, data = _debug_functions(workspace, binary)
-    ranges = dict(function_ranges(image, sizes))
+    sizes, units, data, unsized = _debug_functions(workspace, binary)
+    ranges = dict(function_ranges(image, sizes, unsized))
+    if unsized and not sizes and unsized.isdisjoint(ranges):
+        warnings.append(
+            f"{binary.key}: none of its {len(unsized)} known functions has a size, and no function "
+            "was found where they begin; left out"
+        )
     splits = workspace.splits.get(binary.build.id) if binary.primary else None
     splits = read_splits(splits) if splits else []
     details = entry.get("functions", {})

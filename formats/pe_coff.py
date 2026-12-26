@@ -9,7 +9,13 @@ import pefile
 
 from core.schema import RelocSite
 from formats.archive import archive_members
-from formats.base import BinaryImage, FormatError, SectionView, address_site
+from formats.base import (
+    READ_ONLY_NAMES,
+    BinaryImage,
+    FormatError,
+    SectionView,
+    address_site,
+)
 from formats.coff_object import (
     MACHINES,
     import_member_unit,
@@ -76,15 +82,18 @@ def _section_view(data: bytes, index: int, header, base: int) -> SectionView:
     if len(content) < stored:
         raise FormatError(f"section {index} runs past the end of the file")
     flags = header.Characteristics
+    name = header.Name.rstrip(b"\0").decode("utf-8", "surrogateescape")
+    # A dump from SafeDisc has its constants marked writable. By name they are not.
+    is_constant = stored > 0 and name.casefold() in READ_ONLY_NAMES
     return SectionView(
         index=index,
-        name=header.Name.rstrip(b"\0").decode("utf-8", "surrogateescape"),
+        name=name,
         va=base + header.VirtualAddress,
         size=size,
         file_offset=header.PointerToRawData,
         data=content,
         executable=bool(flags & (_CNT_CODE | _EXECUTE)),
-        readonly=not flags & _WRITE,
+        readonly=is_constant or not flags & _WRITE,
         bss=not stored,
     )
 
@@ -93,16 +102,18 @@ def _unflagged_code(
     sections: tuple[SectionView, ...], entry: int | None
 ) -> tuple[SectionView, ...]:
     """The sections of a program that flags none of them as code, as one does that was dumped from
-    SafeDisc: `.text` and the section with the entry point are code. A file with neither, such as
-    a DLL of resources, has none."""
+    SafeDisc: `.text` and the section with the entry point are code, and as such read-only. A file
+    with neither, such as a DLL of resources, has none."""
 
     def is_code(section: SectionView) -> bool:
         if section.bss or section.name.casefold() in _DATA_NAMES:
             return False
         has_entry = entry is not None and section.va <= entry < section.va + section.size
-        return has_entry or section.name == ".text"
+        return has_entry or section.name.casefold() == ".text"
 
-    return tuple(dataclasses.replace(s, executable=True) if is_code(s) else s for s in sections)
+    return tuple(
+        dataclasses.replace(s, executable=True, readonly=True) if is_code(s) else s for s in sections
+    )
 
 
 def _base_relocs(image: BinaryImage, table: bytes, base: int) -> Iterator[tuple[int, RelocSite]]:

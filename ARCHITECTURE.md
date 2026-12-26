@@ -165,7 +165,8 @@ D:\DecompilePipeline\
 │   ├── idiom_index.py            # `state/idiom_index.json`: matches of all units by types and callees, pinned to their headers
 │   ├── idiom_plants.py           # Stale, tampered, permissive and clean-room examples that no dossier may show
 │   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
-│   ├── input_plants.py           # Builds whose known functions may not be left out without a word
+│   ├── input_plants.py           # Builds whose known functions neither `prepare` nor `onboard` may leave out without a word
+│   ├── access_plants.py          # Constants and variables of a dump that marks all memory writable, judged as a wave judges them
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
 │   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1_mac_null_plants.py`, `projects/bw1_ref_plants.py`, `projects/bw1_split_plants.py` and `projects/msvc_plants.py`
@@ -184,7 +185,7 @@ D:\DecompilePipeline\
 │   ├── base.py                   # SectionView, SymbolDef, BinaryImage (slices by address)
 │   ├── object_unit.py            # ObjectUnit: slices by symbol, relocations resolved down to constant bytes
 │   ├── archive.py                # `ar` members: Windows .lib, GNU and BSD .a
-│   ├── pe_coff.py                # PE32/PE32+, DLLs, base relocations, .lib; finds the code of a dump that flags none (SafeDisc)
+│   ├── pe_coff.py                # PE32/PE32+, DLLs, base relocations, .lib; finds the code and the constants of a dump that flags neither (SafeDisc)
 │   ├── coff_object.py            # COFF .obj and /bigobj, COMDATs, associative .rdata$r/.xdata
 │   ├── xbox_xbe_xex.py           # Original Xbox .xbe & Xbox 360 .xex / Xenon PE
 │   ├── coff_ppc.py              # Relocations of Xbox 360 COFF objects (machine 0x01F2): split addresses, branches, DS fields
@@ -245,7 +246,7 @@ D:\DecompilePipeline\
 │   ├── sdk_matcher.py            # Relocation-masked static .lib/.a matcher (neighbor & range guards)
 │   ├── cross_build.py            # Same-game patch & cross-OS aligner (strings -> RTTI/vtables -> consts -> call graph)
 │   ├── function_ranges.py        # Where each function of a program begins and ends, without its padding; an error if all known ones would be lost
-│   ├── range_plants.py           # Data that must not pass for code, and known functions that must not get lost, for `dp.py onboard --plant`
+│   ├── range_plants.py           # Data that must not pass for code or constants, and known functions that must not get lost, for `dp.py onboard --plant`
 │   ├── symbol_library.py         # Catalogue of a PDB library: builds, their files and names, here or on another host
 │   ├── library_probes.py         # How a library on another host is read: ssh (read-only script on stdin) or a mount
 │   ├── cross_game.py             # Laptop2 242-build library matcher (blind callee >=50 pairs, >=90%, MIN_OWN=50)
