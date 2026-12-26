@@ -76,6 +76,10 @@ def homes(programs: Sequence[Program], primary: str) -> dict[str, tuple[Program,
     return found
 
 
+def _refusal(unit: str | None, prefix: str | None) -> str:
+    return f"unit {unit!r} is third-party: ignored_unit_prefixes has {prefix!r}"
+
+
 def _verdict(ingested: dict[str, Any], function: Function) -> tuple[str, str | None]:
     """The compiler of a function's unit and the mode that it caps the unit at. The project's word
     on the compiler counts; a gap found either way caps."""
@@ -219,6 +223,9 @@ def prepare(
 ) -> dict[str, Any]:
     """Write the clusters and the packets; returns a summary of the run."""
     workspace = open_workspace(project_json)
+    project = workspace.project
+    prefix = project.ignored_prefix(unit) if unit else None
+    require(prefix is None, _refusal(unit, prefix))
     folder = assert_clean_room_path(workspace.root / OUTPUT)
     warnings: list[str] = []
     roots, frozen_wave = type_roots(workspace, wave_id, warnings)
@@ -228,16 +235,22 @@ def prepare(
     clusters = cluster(programs, ingested)
     write_clusters(folder / "clusters.json", clusters)
     by_name = {c.symbol_id: c for c in clusters}
-    primary = workspace.project.primary_build
-    placed = homes(programs, primary)
+    primary = project.primary_build
+    every = homes(programs, primary)
+    ignored = {n: found for n, pair in every.items() if (found := project.ignored_prefix(pair[1].unit))}
+    placed = {name: pair for name, pair in every.items() if name not in ignored}
     work = [
         pair
         for name, pair in sorted(placed.items())
         if unit is None or _matches_unit(pair[1], unit)
     ]
+    if unit is not None and not work:
+        for name, prefix in ignored.items():
+            require(not _matches_unit(every[name][1], unit), _refusal(every[name][1].unit, prefix))
     require(unit is None or bool(work), f"no named function belongs to unit {unit!r}")
-    require(bool(work), "no build has a named function: onboard found no symbols")
-    primary_build = next(b for b in workspace.project.builds if b.id == primary)
+    require(bool(every), "no build has a named function: onboard found no symbols")
+    require(bool(work), "every named function belongs to a unit of ignored_unit_prefixes")
+    primary_build = next(b for b in project.builds if b.id == primary)
     types = Types(roots, flag_defines(primary_build.base_cflags))
     reference = Reference.of(programs)
     index = open_index(
@@ -285,7 +298,7 @@ def prepare(
 
     written = {
         "schema": INDEX_SCHEMA,
-        "project": workspace.project.name,
+        "project": project.name,
         "ingest_key": ingested["key"],
         "wave_id": frozen_wave,
         "unit": unit,
@@ -298,6 +311,7 @@ def prepare(
         "wave_id": frozen_wave,
         "functions": len(rows),
         "units": len({row["unit"] for row in rows}),
+        "ignored_third_party": len(ignored),
         "clusters": {
             klass: sum(c.klass == klass for c in clusters)
             for klass in ("identical_twin", "compiler_variant_twin", "patch_delta")
@@ -352,7 +366,8 @@ def run_prepare(
     print(
         f"{summary['functions']} packets in {summary['units']} units under {summary['output']}; "
         f"largest dossier {summary['largest_dossier_bytes']} bytes\n"
-        f"clusters: {counts}; types from {summary['wave_id'] or 'the live headers'}"
+        f"clusters: {counts}; types from {summary['wave_id'] or 'the live headers'}\n"
+        f"ignored_third_party: {summary['ignored_third_party']} functions of ignored_unit_prefixes"
     )
     for source, count in summary["notes"].items():
         print(f"  {count} functions without {source}")

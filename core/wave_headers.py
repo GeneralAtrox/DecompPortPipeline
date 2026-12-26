@@ -14,16 +14,17 @@ from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 from core.cleanroom import assert_clean_room_path
-from core.codec import SchemaError
+from core.codec import SchemaError, require
 from core.header_compile import redirect
 from core.header_escape import absolute_folders, include_folders
 from core.header_snapshot import assert_intact, frozen, load_snapshot
 from core.onboard import Workspace
-from core.onboard_headers import header_roots, outermost, refuse_whole_workspace
+from core.onboard_headers import compile_flags, header_roots, outermost, refuse_whole_workspace
+from core.schema import BuildSpec
 from core.sealed_text import TamperError
 from core.snapshot_model import SnapshotError
 from core.stamp import hash_file, hash_tree
-from matching.multi_ver import CompileJob
+from matching.multi_ver import CompileJob, Toolchain
 
 Hashed = tuple[tuple[Path, str], ...]  # files and folders with what they hash to
 _FILE = re.compile(r"(?:[-/](?:FI|Fp)|-(?:include|prefix)(?![\w-]))[ =]*(.*)", re.DOTALL)
@@ -78,6 +79,23 @@ class WaveHeaders:
             except SchemaError:  # `type_roots` has warned of it
                 pass
 
+    def flags_of(self, build: BuildSpec, toolchain: Toolchain) -> tuple[str, ...]:
+        """The build's flags, and with a frozen PCH by this compiler those that read it. What `/Zi`
+        writes goes to the temp folder, where the PDB that belongs to the PCH is copied to."""
+        flags, pdb = build.base_cflags, "work.pdb"
+        for entry in self._frozen.pch if self._frozen and build.pch else ():
+            if (entry.build_id, entry.compiler_stamp) == (build.id, toolchain.stamp):
+                flags = compile_flags(self._workspace, build, header_roots(self._workspace))
+                require(
+                    flags == entry.cflags,
+                    f"{self._frozen.wave_id} was frozen with other flags of {build.id}: "
+                    "run `dp.py onboard --until headers` again",
+                )
+                pdb = next((Path(file.path).name for file in entry.companions), pdb)
+        if {"/Zi", "/ZI"} & set(flags) and not any(flag.startswith("/Fd") for flag in flags):
+            flags = (*flags, rf"/Fd{{tmp}}\{pdb}")
+        return flags
+
     def _live(self, flags: Sequence[str]) -> list[Path]:
         """What the compiler can still read outside the snapshot."""
         found = list(self._own)
@@ -91,14 +109,14 @@ class WaveHeaders:
             found.append(path)
         return outermost(list(dict.fromkeys(found)))
 
-    def seal(self, job: CompileJob, stamp: str) -> tuple[CompileJob, Hashed]:
-        """The job as it is compiled, its key covering all that it reads and `stamp`, and what has
-        to stay as it is on the disk."""
+    def seal(self, job: CompileJob, stamp: str, build: str) -> tuple[CompileJob, Hashed]:
+        """The job of a `build` as it is compiled, its key covering all that it reads and `stamp`,
+        and what has to stay as it is on the disk."""
         job = dataclasses.replace(job, flags=absolute_folders(job.flags, self._workspace.root))
         stamps = []
         if self._frozen:
             if any(flag.startswith("/Fp") for flag in job.flags):
-                job = frozen(self._snapshot, self._frozen, job)
+                job = frozen(self._snapshot, self._frozen, job, build)
             else:
                 job = redirect(job, self._frozen.places(self._snapshot))
             stamps.append(self._frozen.content_id)

@@ -24,6 +24,23 @@ BW1_ROOT = Path("D:/bw1-decomp")
 WINDOWS_BUILDS = ("BW1W100", "BW1W110", "BW1W120", "BW1W130", "BW1WCI")
 MAC_BUILDS = ("BW1M110", "BW1M115", "BW1M119", "BW1MCI119")
 PRIMARY = "BW1W120"
+# What the game links but Lionhead did not write, as `ignored_unit_prefixes`: libraries with their
+# sources below `src`, and those that are only linked, by the names of their folders and archives.
+_LIBRARY_FOLDERS = tuple(
+    "zlib/ GameSpy/ jpeg/ bink/ delayimp/ IFC/ MFC/ mpg123/ P5/ slim/ lib/".split()
+)
+_ARCHIVES = tuple(
+    "d3d dinput dxguid directx libc libcmt libcpmt libcimt libircmt msvcrtd OLDNAMES amaths IFC22 "
+    "qmixer LHJpeg".split()
+)
+# A DLL's own copy of a library is named below the DLL: `LHAudio/zlib/inflate.c`.
+_MODULES = ("LHAudio", "LHDialog", "LHLog", "LHMultiplayer")
+# The two files of `slim` and the one that configure.py counts to libjpeg lie among LHLib's own.
+_AMONG_OURS = ("Lionhead/LHLib/ver5.0/LHJpeg", "Lionhead/LHLib/ver5.0/TbIME")
+THIRD_PARTY = (
+    *_LIBRARY_FOLDERS, *_ARCHIVES, *_AMONG_OURS,
+    *(f"{module}/{folder}" for module in _MODULES for folder in _LIBRARY_FOLDERS),
+)  # fmt: skip
 _TABLES = frozenset(
     "VERSIONS OriginalDirectory SOURCE_TREES game library released_headers paths "
     "ORIGINAL_SOURCE_DIRECTORIES".split()

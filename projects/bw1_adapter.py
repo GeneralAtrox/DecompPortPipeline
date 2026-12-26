@@ -9,8 +9,16 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from compilers.catalogue import CATALOGUE
 from compilers.fingerprint import fingerprint_file, fingerprint_object
-from core.schema import PROJECT_SCHEMA, BinarySpec, BuildSpec, PchSpec, ProjectConfig
+from core.schema import (
+    PROJECT_SCHEMA,
+    BinarySpec,
+    BuildSpec,
+    PchSpec,
+    ProjectConfig,
+    matching_prefix,
+)
 from formats import load_binary, load_object
 from modes.mode_a_lint import LintPolicy
 from modes.mode_a_linked import LinkedWave
@@ -29,6 +37,7 @@ from projects.bw1_mac_null import check_wave_mac_annotations, lint_bw1_mac_null
 from projects.bw1_layout import (
     MAC_BUILDS,
     PRIMARY,
+    THIRD_PARTY,
     WINDOWS_BUILDS,
     config_binaries,
     original_files,
@@ -59,6 +68,7 @@ _STYLE = StyleCard((
     "Vectors are LHPoint, matrices LHMatrix, with their operators; no float[3].",
     "No `extern`: include the header that declares it.",
     "No // comments but the header's address comments. No casts of `this`, no invented files.",
+    "Third-party libraries (zlib, GameSpy, jpeg, CRT, DirectX) are excluded.",
 ))  # fmt: skip
 _LINT = LintPolicy(
     strict_no_quirk_comments=True,
@@ -68,6 +78,11 @@ _LINT = LintPolicy(
 )
 _RTTI_NAME = re.compile(rb"\.\?A[VU](\w+)@@\x00")
 _HEADER_FOLDER = "src/Black"
+# configure.py's `includes_project`, in its order; the build's own folder and the compiler's follow.
+_INCLUDES = (
+    "include", "orig/directx7.0/include", "src", "build/{build}/include",
+    "src/LHALL/Released/Headers", "src/Lionhead/LH3DLib/development", "build/compilers/{msvc}/include",
+)  # fmt: skip
 
 
 def retail_binaries(root: Path) -> dict[str, Path]:
@@ -84,7 +99,8 @@ class Bw1Adapter:
 
     def discover_project(self, workspace: Folder) -> ProjectConfig:
         root = workspace_path(workspace)
-        builds = [self._windows_build(root, build) for build in WINDOWS_BUILDS]
+        trees = source_trees(root)
+        builds = [self._windows_build(root, build, trees[build].game) for build in WINDOWS_BUILDS]
         for build in MAC_BUILDS:
             path, digest = config_binaries(root, build)[0]
             binary = BinarySpec(Path(path).name, str(root / path), digest)
@@ -93,9 +109,12 @@ class Bw1Adapter:
         return ProjectConfig(
             PROJECT_SCHEMA, "bw1-decomp", self.adapter_id, PRIMARY, tuple(builds),
             header_roots=(str(root / "src"), str(root / "include")),
+            ignored_unit_prefixes=THIRD_PARTY,
         )  # fmt: skip
 
-    def _windows_build(self, root: Path, build: str) -> BuildSpec:
+    def _windows_build(self, root: Path, build: str, sources: str) -> BuildSpec:
+        """configure.py's `cflags_gamecode`. `sources` is where the developers had the game's files:
+        its headers make the paths of their `__FILE__` from it."""
         listed = expected_hashes(root, build).items()
         binaries = tuple(
             BinarySpec(Path(name).name, str(root / name), digest)
@@ -103,15 +122,23 @@ class Bw1Adapter:
             if name.startswith("orig/")
         )
         version = WINDOWS_BUILDS.index(build)
-        flags = ["/nologo", "/W0", "/O2", "/Og", "/Ob1", "/MT", "/GR", "/G6"]
+        msvc = CATALOGUE[_COMPILERS[build]].places[0]
+        flags = ["/nologo", "/W0", "/O2", "/Og", "/Ob1", "/MT", "/GR"]
+        for folder in _INCLUDES:
+            flags += ["/I", str(root / folder.format(build=build, msvc=msvc))]
         flags += [f"/DBUILD_VERSION={version}", f"/DVERSION_{build}", "/DNDEBUG=1", "/Zi"]
+        flags += ["/D_GOLD", "/D_GOLD_", "/G6", *(["/Gy"] if build == "BW1W100" else [])]
+        flags.append('/DSOURCE_DIRECTORY="{}"'.format(f"{sources}\\".replace("\\", "\\\\")))
         return BuildSpec(
             build, "target", "pe", "x86_32", binaries, _COMPILERS[build],
-            {LHDLL: "msvc6.0_rtm_sp3"}, tuple(flags), PchSpec("BlackPCH.h", "BlackPCH.pch"),
+            {LHDLL: "msvc6.0_rtm_sp3"}, tuple(flags),
+            PchSpec(str(root / _HEADER_FOLDER / "BlackPCH.h"), "BlackPCH.pch"),
             str(root / "config" / build / "symbols.txt"),
         )  # fmt: skip
 
-    def list_units(self, workspace: Folder) -> list[AdapterUnit]:
+    def list_units(
+        self, workspace: Folder, *, include_third_party: bool = False
+    ) -> list[AdapterUnit]:
         root = workspace_path(workspace)
         caps = self.preflight_mode_caps(root)
         builds_of: dict[str, list[str]] = {}
@@ -124,7 +151,9 @@ class Bw1Adapter:
                     builds_of.setdefault(name, []).append(build)
         units = []
         for unit in configured_units(root):
-            if unit.is_source:
+            if unit.is_source and (
+                include_third_party or matching_prefix(THIRD_PARTY, unit.name, unit.lib) is None
+            ):
                 mode, reason = caps.get(unit.name, (None, ""))
                 units.append(AdapterUnit(
                     unit.name, f"src/{unit.name}", unit.lib, unit.state == "Matching",

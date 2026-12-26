@@ -14,10 +14,11 @@ from arch import ArchError
 from core.codec import SchemaError
 from core.filelock import read_json
 from core.onboard import Binary, Workspace, placed
-from core.onboard_symbols import SYMBOLS_SCHEMA, function_ranges, unify
+from core.onboard_symbols import SYMBOLS_SCHEMA, unify
 from core.onboard_units import read_splits
 from core.schema import SliceRecord
 from formats.base import FormatError
+from symbols.function_ranges import function_ranges
 from symbols.neutral_names import neutral_name
 
 NO_UNIT = "_unassigned"

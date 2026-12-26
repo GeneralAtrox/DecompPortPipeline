@@ -274,11 +274,11 @@ def load_wave(
                 missing.append(build.id)
                 continue
             job = CompileJob(
-                toolchain, compile_flags(build.base_cflags, family),
+                toolchain, compile_flags(headers.flags_of(build, toolchain), family),
                 "not sealed yet", function.record,
                 working_dir=workspace.root,
             )  # fmt: skip
-            job, live = headers.seal(job, stamps[program.binary.key])
+            job, live = headers.seal(job, stamps[program.binary.key], build.id)
             hashed |= dict(live)
             builds.append(Build(
                 job, linked[program.binary.key], function.va, len(function.record.raw_bytes),
