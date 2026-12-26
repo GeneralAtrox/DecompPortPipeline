@@ -10,7 +10,7 @@ Notes below catalogue the existing decompilation repositories, symbol libraries,
 
 ## Safety & Clean-Room Rules
 
-- **Clean-room truth clones:** Repos in `C:\Projects\Phangrade\External` that contain a `CLEANROOM.md` (`ac-decomp`, `melee`, `pikmin`, `pikmin2`, `pso-decomp`, `tp`, `halo2-decompiled`, `nfsu2-gba`) are **test truth only**. Do not copy their C, names, or types into DecompPipeline, and never pass them as hints to agents or translators.
+- **Clean-room truth clones:** Repos in `C:\Projects\Phangrade\External` that contain a `CLEANROOM.md` (`ac-decomp`, `halo2-decompiled`, `lom-decomp`, `melee`, `nfsu2-gba`, `pikmin`, `pikmin2`, `pso-decomp`, `radiant-dawn-decomp`, `rb3-xenon`, `smt4-decomp`, `so3-decomp`, `tlg`, `tp`, `White-Knight-Chronicles-2-JP-Byte-Match`, `xc2-decomp`) are **test truth only**. Do not copy their C, names, or types into DecompPipeline, and never pass them as hints to agents or translators.
 - **Shipped binaries / PDB libraries:** Treat all `.exe`/`.dll`/binary artifacts in `Laptop2`'s PDB library and `C:\Projects\Phangrade` as **read-only static-analysis data — never execute them**.
 - **Custom local branches:** Do not blindly pull/overwrite `dp-fixes` branches on `dcrecomp`, `xboxrecomp`, or `XenonRecomp`.
 
@@ -57,17 +57,21 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
 
 ---
 
-## 2. External Reference Corpus (`C:\Projects\Phangrade\External` — 82 directories)
+## 2. External Reference Corpus (`C:\Projects\Phangrade\External` — 90 directories)
 
-- **GameCube / Wii (PPC):** `ac-decomp`, `melee`, `pikmin`, `pikmin2`, `tp`, `oot-gc`, `forecast`, `dolsdk2004`, `pso-decomp` *(WIP)*
+- **GameCube / Wii (PPC):** `ac-decomp`, `melee`, `pikmin`, `pikmin2`, `tp`, `oot-gc`, `forecast`, `dolsdk2004`, `pso-decomp` *(WIP)*, `radiant-dawn-decomp` (Wii PPC CW GC/3.0a5.2, 100% byte-exact `main.dol`, CC0, `CLEANROOM.md`)
 - **N64 (MIPS):** `oot`, `mm`, `conker-decomp`, `libreultra`
 - **NES / SNES / GB / GBA / NDS / 3DS / Switch / PC Engine:**
   - `zelda1-disassembly` (NES 6502 ASM), `stuntracefx` (SNES 65816 + Super FX), `rondoofblood` (PC Engine / TurboGrafx-16 CD HuC6280, bit-exact), `pokered` (GB SM83 ASM), `tmc` (GBA ARM7TDMI), `nfsu2-gba` (GBA ARM7TDMI + IWRAM ARM, `agbcc`/`old_agbcc`/`agbcc_arm`, 100% SHA-256 rebuild, `CLEANROOM.md`)
-  - `kh-recoded-decomp` (NDS ARM9/ARM7, EU 100%), `albw-decomp-ai` (3DS ARMv6K, 73.2% per-function — note caveats)
-  - `ssbu-decomp` (Switch AArch64, ~25.3%), `botw` (Switch AArch64, ~20.8%)
-- **PlayStation (PS1 / PS2 / PSP):** `lain` (PS1), `psx-bios-decomp` (25 PS1 BIOS images), `sly1-decomp` (PS2), `sotn-decomp` (PS1/Saturn/PSP WIP), `ridgeracerpsp` (PSP Allegrex SCE GCC 3.3.3, **100% M1 byte-exact & 100% M2 symbolic** + `docs/HANDBOOK.md`), `LBP-PSP-Decomp` (PSP, 20.1%), `psp-decomp-tools`
+  - `kh-recoded-decomp` (NDS ARM9/ARM7, EU 100%), `albw-decomp-ai` (3DS ARMv6K, 73.2% per-function — note caveats), `smt4-decomp` (3DS ARMv6K `armcc 4.1`, ~70% 1st-party fns / byte-identical `.code` relink, `CLEANROOM.md`)
+  - `xc2-decomp` (Switch AArch64 Clang 3.9.1, 88.1% code / 98.0% fns per-fn, CC0, `CLEANROOM.md`), `ssbu-decomp` (Switch AArch64, ~25.3%), `botw` (Switch AArch64, ~20.8%)
+- **PlayStation (PS1 / PS2 / PS3 / PS4 / PSP):**
+  - `lom-decomp` (PS1 MIPS R3000 4-compiler routing, 100% byte-exact disc image, MIT, `CLEANROOM.md`), `lain` (PS1), `psx-bios-decomp` (25 PS1 BIOS images)
+  - `so3-decomp` (PS2 EE CodeWarrior 3.0 b38, 100% matched & linked, MIT, `CLEANROOM.md`), `sly1-decomp` (PS2), `sotn-decomp` (PS1/Saturn/PSP WIP)
+  - `White-Knight-Chronicles-2-JP-Byte-Match` (PS3 Cell PPU Sony GCC 4.1.1, 21.7% code / 67.8% fns, MIT, `CLEANROOM.md`), `tlg` (PS4 x86-64 Orbis Clang LLVM 3.3/3.7.1, 82.5% fns / 34.6% text, `CLEANROOM.md`)
+  - `ridgeracerpsp` (PSP Allegrex SCE GCC 3.3.3, **100% M1 byte-exact & 100% M2 symbolic** + `docs/HANDBOOK.md`), `LBP-PSP-Decomp` (PSP, 20.1%), `psp-decomp-tools`
 - **Sega (Genesis / Saturn / Dreamcast / Arcade):** `toejam-earl-decomp` (Genesis 68k+Z80), `atolm` (Saturn SH-2), `sonic-adventure`, `sonic-adventure-2`, `jet-set-radio` (DC SH-4), `cvs2-naomi-dc` (NAOMI/DC SH-4), `sfIII-cps3-decomp` (CPS3 SH-2)
-- **Xbox / Embedded:** `Jet2Decomp` (Original Xbox XBE, 100%), `halo2-decompiled` (Original Xbox XBE MSVC 7.1 `/GL` + `/GL-`, 100% byte-exact 11,326 game + 1,436 Havok fns, GPL-3.0, `CLEANROOM.md`), `pw` (H8/300H Pokéwalker firmware)
+- **Xbox / Xbox 360 / Embedded:** `Jet2Decomp` (Original Xbox XBE, 100%), `halo2-decompiled` (Original Xbox XBE MSVC 7.1 `/GL` + `/GL-`, 100% byte-exact 11,326 game + 1,436 Havok fns, GPL-3.0, `CLEANROOM.md`), `rb3-xenon` (Xbox 360 Xenon PPC MSVC 16.00.10224, 57.9% bytes / 77.7% fns / 98.9% game fns, CC0, `CLEANROOM.md`), `pw` (H8/300H Pokéwalker firmware)
 - **Windows / DOS / Linux / Mac / Mobile / WASM:**
   - `homm2-decomp` (Win32 MSVC, 100%), `Lemmings-For-Windows-95` (Win32 MSVC 2.2, 1 EXE + 7 DLLs, 100%), `scarface_decomp` (Win32 MSVC 7.1, 100%* PC `Scarface.exe` 1.00.2 — 23,809/23,819 fns)
   - `f4_decomp` (Win64 MSVC 2012 Update 5 + 2010/2008/2005, PC `Fallout4.exe` 1.10.163 — 273,058/273,101 fns matched, per-fn `f4m_<addr>` namespaces) & `f4_decomp_exe` (full/custom EXE linker & verifier tools for `f4_decomp`)
