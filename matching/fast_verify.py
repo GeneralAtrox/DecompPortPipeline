@@ -19,6 +19,7 @@ from arch.base import FrameInfo, PcRelField
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
+from matching.address_proof import KnownSymbols
 from matching.alignment import Alignment, Listing, align, diff_lines
 from matching.linked_target import (
     SMALL_DATA_KIND,
@@ -48,8 +49,10 @@ class VerifyReport(FastVerifyResult):
 class _Side:
     """One function with its linker-written fields zeroed."""
 
-    def __init__(self, record: SliceRecord, adapter: ArchAdapter) -> None:
-        self.record, self.adapter = record, adapter
+    def __init__(
+        self, record: SliceRecord, adapter: ArchAdapter, known: KnownSymbols | None = None
+    ) -> None:
+        self.record, self.adapter, self.known = record, adapter, known
         self.relocs = record.relocs
         self.code = record.raw_bytes
         self.masked = self._without_fields(self.code)
@@ -142,7 +145,7 @@ def _compare_references(
         ]
         target_place = moved.__getitem__
     functions = target.record, compiled.record
-    comparer = RelocComparer(target.adapter, compiled.adapter, functions)
+    comparer = RelocComparer(target.adapter, compiled.adapter, functions, compiled.known)
     for one, other, reason in comparer.compare(ours, theirs, target_place):
         found.add(reason, one and one.offset, other and other.offset)
 
@@ -190,6 +193,7 @@ def _without_alignment(record: SliceRecord) -> SliceRecord:
 def verify_slice(
     target: SliceRecord, compiled: SliceRecord, *, arch_adapter: ArchAdapter | None = None,
     sides: TargetSides | None = None, probe: Probe | None = None,
+    known_symbols: KnownSymbols | None = None,
 ) -> VerifyReport:  # fmt: skip
     """Compare two function slices. `verified` means every byte and every reference is the same.
 
@@ -197,6 +201,7 @@ def verify_slice(
     So they are left out where the sizes differ; anything else at the end, `int3` too, is compared.
     Give the same `sides` with every candidate for a target, so that it is decoded only once.
     `probe` names what moved code of a linked target refers to. It is for the listing alone.
+    `known_symbols` give the linked addresses of an object's names; a linked target has its own.
     """
     started = time.perf_counter()
     if target.size != compiled.size:
@@ -208,7 +213,7 @@ def verify_slice(
         if sides is not None:
             sides[target] = ours
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
-    theirs = _Side(compiled, adapter)
+    theirs = _Side(compiled, adapter, None if target.linked else known_symbols)
     same_bytes = same_arch and ours.masked == theirs.masked
     found = _compare_references(ours, theirs)
     exact_bytes = same_bytes and not found.wrong_register
@@ -369,6 +374,7 @@ def verify_object_against_target(
     va: int | None = None,
     size: int | None = None,
     sides: TargetSides | None = None,
+    known_symbols: KnownSymbols | None = None,
 ) -> VerifyReport:
     """Slice `symbol` from both files and compare. The time includes the slicing.
 
@@ -390,5 +396,5 @@ def verify_object_against_target(
         def probe(record: SliceRecord) -> SliceRecord:
             return linked.slice_for(record, va=va, size=size)
 
-    report = verify_slice(wanted, ours, sides=sides, probe=probe)
+    report = verify_slice(wanted, ours, sides=sides, probe=probe, known_symbols=known_symbols)
     return dataclasses.replace(report, elapsed_ms=(time.perf_counter() - started) * 1000)

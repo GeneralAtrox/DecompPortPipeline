@@ -180,27 +180,24 @@ def run_bench(rounds: int | None, as_json: bool) -> int:
 def run_verify(args: argparse.Namespace) -> int:
     """Exit code 0 for a match, 1 for a mismatch, 2 when the files cannot be compared."""
     from arch import ArchError
-    from formats import FormatError, load_binary, load_object
     from matching.fast_verify import verify_object_against_target
+    from matching.verify_inputs import load_inputs
 
     try:
-        compiled = load_object(args.compiled)
-        try:
-            target = load_object(args.target)
-        except FormatError as not_object:
-            try:
-                target = load_binary(args.target)
-            except FormatError as not_binary:
-                raise FormatError(f"{not_binary}; as an object: {not_object}") from None
+        given = load_inputs(
+            args.target, args.compiled, args.target_symbol or args.symbol, symbols=args.symbols,
+            project=args.project, build=args.build, va=args.va, size=args.size,
+        )  # fmt: skip
         report = verify_object_against_target(
-            target,
-            compiled,
+            given.target,
+            given.compiled,
             args.symbol,
             target_symbol=args.target_symbol,
             va=args.va,
-            size=args.size,
+            size=given.size,
+            known_symbols=given.known,
         )
-    except (OSError, FormatError, ArchError) as error:
+    except (OSError, ValueError, ArchError) as error:
         print(f"verify: {error}", file=sys.stderr)
         return EXIT_BAD_INPUT
     if args.json:
@@ -237,6 +234,9 @@ def add_verify_command(commands: argparse._SubParsersAction) -> argparse.Argumen
     parser.add_argument("--target-symbol", help="its name in the target, if that differs")
     parser.add_argument("--va", help="its address, for a linked target without symbols", **number)
     parser.add_argument("--size", help="its size there in bytes", **number)
+    parser.add_argument("--symbols", help="names, addresses and sizes: a map, a symbols.txt or a symbols.json")
+    parser.add_argument("--project", help="project.json that names the linked program and its symbols")
+    parser.add_argument("--build", help="which build of --project, or of a symbols.json")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     return parser
 
@@ -340,8 +340,8 @@ def main(argv: list[str] | None = None) -> int:
             return run_plants(args.json)
         if args.bench_5ver:
             return run_bench(args.rounds, args.json)
-        if not (args.target and args.compiled and args.symbol):
-            verify.error("give --target, --compiled and --symbol, or --plant or --bench-5ver")
+        if not ((args.target or args.project) and args.compiled and args.symbol):
+            verify.error("give --target or --project, --compiled and --symbol, or --plant or --bench-5ver")
         return run_verify(args)
     return run_sizes() if args.command == "sizes" else run_doctor()
 

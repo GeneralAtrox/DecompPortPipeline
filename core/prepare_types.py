@@ -320,16 +320,22 @@ class Types:
         return value + max(near, default=0)
 
 
+def frozen_wave(root: Path, wave_id: str) -> Path:
+    """The folder of a wave that is asked for, which has to be intact."""
+    require(bool(_WAVE_ID.fullmatch(wave_id)), f"wave {wave_id!r} is no plain name")
+    folder = assert_clean_room_path(snapshot_root(root) / wave_id)
+    problems = verify_snapshot_intact(folder).problems
+    require(not problems, f"wave {wave_id}: {'; '.join(problems[:3])}")
+    return folder
+
+
 def type_roots(
     workspace: Workspace, wave_id: str | None, warnings: list[str]
 ) -> tuple[list[Path], str | None]:
     """The folders to read types from, and the wave they are frozen in. A wave that is asked for
     has to be intact. Without one the last frozen wave is taken, else the project's own headers."""
-    if wave_id:
-        require(bool(_WAVE_ID.fullmatch(wave_id)), f"wave {wave_id!r} is no plain name")
-        folder = assert_clean_room_path(snapshot_root(workspace.root) / wave_id)
-        problems = verify_snapshot_intact(folder).problems
-        require(not problems, f"wave {wave_id}: {'; '.join(problems[:3])}")
+    if wave_id is not None:
+        folder = frozen_wave(workspace.root, wave_id)
     else:
         folder, known = current_wave(workspace)
         if folder is None:

@@ -12,14 +12,21 @@ from symbols.code_xrefs import function_starts
 from symbols.rtti import extract_rtti
 
 _PPC_BLR = 0x4E800020
+SH4_ARCHES = ("sh4_le", "sh4")  # the first is the name of the adapter
 _SH4_RTS, _SH4_NOP = 0x000B, 0x0009
 _X86_PADDING = (0xCC, 0x90)
 
 
+def adapter_arch(arch: str) -> str:
+    """The name that `arch` has the processor under. Projects also say `sh4`."""
+    return SH4_ARCHES[0] if arch in SH4_ARCHES else arch
+
+
 def flat_image(data: bytes, va: int, arch: str, build_id: str) -> BinaryImage:
     """A program that is stored as it lies in memory, such as the Dreamcast's 1ST_READ.BIN."""
+    arch = adapter_arch(arch)
     section = SectionView(1, "image", va, len(data), 0, data, executable=True)
-    order = "little" if arch in ("sh4", "x86_32") else "big"
+    order = "little" if arch in (SH4_ARCHES[0], "x86_32") else "big"
     return BinaryImage("flat", arch, order, (section,), va, build_id=build_id)
 
 
@@ -151,7 +158,7 @@ def _x86_starts(image: BinaryImage) -> set[int]:
 def find_starts(image: BinaryImage) -> set[int]:
     if image.arch.startswith("x86"):
         return _x86_starts(image)
-    if image.arch == "sh4":
+    if image.arch in SH4_ARCHES:
         return _sh4_starts(image)
     if image.arch.startswith("ppc"):
         return _ppc_starts(image)

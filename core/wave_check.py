@@ -74,7 +74,7 @@ class Program:
         assert_clean_room_path(self.path)
         image: BinaryImage
         if self.format == "flat":
-            image = flat_image(self.path.read_bytes(), DREAMCAST_BASE, "sh4", self.key)
+            image = flat_image(self.path.read_bytes(), DREAMCAST_BASE, "sh4_le", self.key)
         else:
             image = load_binary(self.path, self.key)
         return LinkedTarget(image, {name: set(vas) for name, vas in self.symbols.items()})

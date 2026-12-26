@@ -17,6 +17,7 @@ from core.broker import AnalysisBroker
 from core.broker_ghidra import GhidraError, GhidraSlotPool
 from core.broker_zword import ZWORD_NAMES, ToolRefusedError, vet_binary, vet_tool
 from core.cleanroom import CleanRoomViolation
+from core.prepare_plants import prepare_controls, prepare_faults
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
 from core.schema import RelocSite, SliceRecord
 from core.stamp import short_temp_dir
@@ -288,6 +289,7 @@ def run_broker_controls() -> dict[str, bool]:
             "a vetted tool is accepted": vet_tool(root / "zword.exe", ZWORD_NAMES, (root,)).is_file(),
             "a healthy warm slot answers": "k_1(" in pool.decompile("k", 1, timeout=1),
             "a small dossier is whole": not small.truncated_sections and "int x;" in small.markdown,
+            **prepare_controls(),
         }
 
 
@@ -307,6 +309,7 @@ def run_broker_plants() -> dict:
             "shifted code of a linked target": _plant_shifted_target(),
             "clean-room binary path": _plant_clean_room(root, broker),
             "RAM above the 85% brake": _plant_ram_pressure(),
+            **prepare_faults(),
             "crash inside a warm slot": _plant_crashes(),
             "unvetted tool path": _plant_tool_paths(root),
         }

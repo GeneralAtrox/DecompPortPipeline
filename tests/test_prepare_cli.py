@@ -224,6 +224,7 @@ def test_prepare_writes_clusters_and_packets(work):
     assert len(clusters) == len(every)  # a unit's run keeps the clusters of the whole project
 
 
+@quiet_host
 @pytest.mark.parametrize("extra", [("--unit", "Nothing"), ("--wave", "wave-009"),
                                    ("--wave", "../..")])  # fmt: skip
 def test_prepare_refuses_what_is_not_there(work, extra):

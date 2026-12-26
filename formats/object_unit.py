@@ -321,12 +321,12 @@ class ObjectUnit:
             symbol = self._covering(section.index, address)
         low, high = self._extent(section, address, symbol)
         name, addend = symbol.name if symbol else f"{section.name}+{address:#x}", address - low
+        is_static = symbol is not None and symbol.storage_class != "external"
         if section.bss:
-            return RelocSite(offset, kind, "bss", name, addend)
+            return RelocSite(offset, kind, "bss", name, addend, is_local=is_static)
         if section.executable and not _is_anonymous(symbol):
             return RelocSite(offset, kind, "function", name, addend)
         target_kind = "code" if section.executable else "const" if section.readonly else "data"
-        is_static = symbol is not None and symbol.storage_class != "external"
         is_local = symbol is None or is_static
         if not is_local and (depth or not section.readonly):
             return RelocSite(offset, kind, target_kind, name, addend)

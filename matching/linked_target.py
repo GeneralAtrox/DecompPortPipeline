@@ -9,7 +9,7 @@ import base64
 import bisect
 import dataclasses
 from collections import defaultdict
-from typing import Callable, Collection, Mapping, Sequence
+from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 from arch import ArchError, get_adapter
 from core.schema import RelocSite, SliceRecord
@@ -22,6 +22,7 @@ from formats.base import (
     SectionView,
     address_site,
 )
+from matching.address_proof import ABSOLUTE_KINDS
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.linked_addrs import (
     HIGH_HALF as _HIGH,
@@ -30,15 +31,13 @@ from matching.linked_addrs import (
     signed16 as _signed16,
     small_data_bases as _small_data_bases,
 )
-from matching.reloc_compare import is_real_name, stated_address, without_local_index
+from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
-_ABSOLUTE = frozenset(
-    "IMAGE_REL_I386_DIR32 R_386_32 IMAGE_REL_AMD64_ADDR32 IMAGE_REL_AMD64_ADDR64 "
-    "R_X86_64_64 R_X86_64_32 R_X86_64_32S R_PPC_ADDR32 R_PPC_UADDR32 R_PPC64_ADDR64".split()
-)
 _LOW = "R_PPC_ADDR16_LO"
 _UNKNOWN = "unresolved"
+# The sections that a linker reaches through each register of small data.
+_SMALL_DATA_BANKS = {2: frozenset({".sdata2", ".sbss2"}), 13: frozenset({".sdata", ".sbss"})}
 # Offsets in the thread's block, which `fs` leads to. The C run-time defines the names, and no map
 # lists them.
 _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
@@ -61,6 +60,7 @@ class LinkedTarget:
     `inferred` are the names whose address is only concluded from that of others, with the size of
     each: see `_strays`. `outside` gives the offsets of the sites that lead out of the variable that they
     name. It is told the linked bytes, the sites in them, and the function's name, or None of data.
+    `sizes` are (address, name, size) of what a list of symbols knows beside the image itself.
     """
 
     def __init__(
@@ -70,6 +70,7 @@ class LinkedTarget:
         sections: Mapping[str, tuple[int, int]] | None = None,
         inferred: Mapping[str, int] | None = None,
         outside: Callable[[bytes, Sequence[RelocSite], str | None], Collection[int]] | None = None,
+        sizes: Iterable[tuple[int, str, int]] = (),
     ) -> None:
         self.image = image
         self._adapter = get_adapter(image.arch)
@@ -83,11 +84,15 @@ class LinkedTarget:
         self._wrap = (1 << (64 if "_64" in image.arch else 32)) - 1
         self._vas_of: dict[str, set[int]] = defaultdict(set)  # local names may come up repeatedly
         for symbol in defined:
-            self._vas_of[symbol.name].add(symbol.va)
+            if is_named(symbol.name):
+                self._vas_of[symbol.name].add(symbol.va)
             if symbol.size:
                 self._sizes_at[symbol.va].add((symbol.name, symbol.size))
+        for va, name, known_size in sizes:
+            self._sizes_at[va].add((name, known_size))
         for name, known in (symbols or {}).items():
-            self._vas_of[name] = {known} if isinstance(known, int) else set(known)
+            if is_named(name):
+                self._vas_of[name] = {known} if isinstance(known, int) else set(known)
         self._name_at: dict[int, str] = {}
         for name, vas in self._vas_of.items():
             for va in vas:
@@ -108,8 +113,8 @@ class LinkedTarget:
         """
         name = compiled.symbol_id
         va = self._address_of(name) if va is None else va
-        size = size or self._size_at(name, va)
-        if va is None or not size:
+        size = self._size_at(name, va) if size is None else size
+        if va is None or size is None or size <= 0:
             missing = "address" if va is None else "size"
             raise FormatError(f"the {missing} of {name} in {self.image.binary_id} is not known")
         code = self.image.read_va(va, size)
@@ -222,7 +227,7 @@ class LinkedTarget:
                 base = self._bases.get(small_data_register(code, start))
                 if base is not None:
                     found[site.offset] = base + _signed16(field & 0xFFFF) & self._wrap
-            elif site.kind in _ABSOLUTE:
+            elif site.kind in ABSOLUTE_KINDS:
                 found[site.offset] = field
         for name in highs.keys() & lows.keys():
             found |= _join_halves(highs[name], lows[name])
@@ -247,6 +252,10 @@ class LinkedTarget:
             )  # fmt: skip
         base = address - site.addend & self._wrap
         section = self._section(base, len(site.target_const_bytes or b""))
+        bank, held_by = _SMALL_DATA_BANKS.get(register), self._section_name(base, section)
+        if bank and held_by and held_by not in bank:
+            # No linker writes that. It is no address either, which a name such as `lbl_80310B3C` would match.
+            return RelocSite(site.offset, site.kind, "address", f"{held_by} through r{register}")
         storage = self._storage(site, base, section, register)
         # Each file has its own copy of a `static` constant, and symbols.txt may not list them all.
         has_copies = site.is_local and storage == "const"
@@ -280,6 +289,16 @@ class LinkedTarget:
         except FormatError:
             return None
 
+    def _listed_section(self, address: int) -> str | None:
+        places = self._sections.items()
+        return next((name for name, (start, size) in places if start <= address < start + size), None)
+
+    def _section_name(self, address: int, section: SectionView | None) -> str | None:
+        """The original name of the section at `address`, where that is known. A .dol does not tell:
+        its `.bss` may hold `.sbss` and `.sbss2` too."""
+        is_named = section is not None and section.access_known and self.image.format_name != "dol"
+        return self._listed_section(address) or (section.name if is_named else None)
+
     def _storage(
         self, site: RelocSite, address: int, section: SectionView | None, register: int | None
     ) -> str:
@@ -290,9 +309,8 @@ class LinkedTarget:
             return "bss"
         if section.executable and site.target_kind not in ("const", "data"):
             return "code" if site.target_const_bytes else "address"
-        for name, (start, size) in self._sections.items():
-            if start <= address < start + size:
-                return "const" if name in READ_ONLY_NAMES else "data"
+        if name := self._listed_section(address):
+            return "const" if name in READ_ONLY_NAMES else "data"
         if section.access_known:
             return "const" if section.readonly else "data"
         if register in SMALL_DATA_REGISTERS:
