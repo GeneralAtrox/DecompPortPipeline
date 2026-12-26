@@ -1,9 +1,10 @@
-"""Faults in what is no longer written once the macros are replaced, from the fifth confirmation of B5-1,
-and correct sources beside them.
+"""Faults in what is no longer written once the macros are replaced, from the fifth and sixth confirmation of
+B5-1, and correct sources beside them.
 
 F59: a place in an object as a number, behind the casts that the vector macros of 14.00 also give.
 F60: code in a header of the project, or in text put into one or into the kit's, that no source may have.
-F61: a selectany that a macro puts on the line of another one, with parentheses around its name.
+F61: a selectany that a macro puts on the line of another one, with parentheses around its name, also where that
+line has the name for a type or in a value.
 """
 from __future__ import annotations
 
@@ -19,7 +20,7 @@ from matching.x360_verify import Verdict
 HEADER_FAULTS = {
     "F59": "places in an object as numbers, behind casts like those of the kit's vector macros",
     "F60": "casts, numbered variables and jumps in a header of the project, or by a macro in one or in the kit's",
-    "F61": "selectany with its name in parentheses, moved onto the line of another one",
+    "F61": "selectany with its name in parentheses, moved onto the line of another one, also of one that has the name as a type",
 }
 HEADER_CONTROLS = {
     "C37": "vector loads and stores in headers and where a vector goes, beside a class that takes a reference to one",
@@ -64,13 +65,40 @@ _PARTS = {  # one number of what the kit's own macro names: what stands before t
     "function of a reference": ("inline int first(const __vector4& v) { return v.u[0]; }\n", "return first(__lvx(this, 16));"),
     "function of a value": ("inline int first(__vector4 v) { return v.u[0]; }\n", "return first(__lvx(this, 16));"),
     "class of a reference": ("struct Conv { int i; Conv(const __vector4& v) : i(v.u[0]) {} };\n", "return Conv(__lvx(this, 16)).i;"),
+    "reference in parentheses": ("", "const __vector4 (&r) = __lvx(this, 16); return r.u[0];"),
+    "reference behind a comma": ("", "const __vector4 v0 = v, &r = __lvx(this, 16); (void)v0; return r.u[0];"),
+    "member in parentheses": (
+        "struct Hold { const __vector4 (&r); };\n", "Hold h = { __lvx(this, 16) }; return h.r.u[0];"),
+    "members behind a comma": (
+        "struct Hold { int tag; const __vector4 &r1, &r2; };\n", "Hold h = { 0, __lvx(this, 16), v }; return h.r1.u[0];"),
+    "class with a direction": (
+        "struct __declspec(align(4)) Conv { int i; Conv(const __vector4& v) : i(v.u[0]) {} };\n",
+        "Conv c = __lvx(this, 16); return c.i;"),
+    "reference by default": (
+        "template <class Ref = const __vector4&> struct Extract { Ref r; };\n",
+        "Extract<> ex = { __lvx(this, 16) }; return ex.r.u[0];"),
+    "function that gives a reference": (
+        "inline __vector4 const& own(const Own* p) { return __lvx(p, 16); }\n", "return own(this).u[0];"),
+    "variable of a class": (
+        "struct Conv { int i; void operator=(const __vector4& v) { i = v.u[0]; } };\n", "Conv (pos); pos = __lvx(this, 16); return pos.i;"),
+    "other type by a late typedef": (
+        "struct Conv { int i; Conv(const __vector4& v) : i(v.u[0]) {} };\n",
+        "Conv typedef XMVECTOR; XMVECTOR t = __lvx(this, 16); return t.i;"),
     "another type of the name": ("", "struct __vector4 { int w; }; return __lvx(this, 16).w;"),
 }
 _WHOLE = (
     "pos = __lvx(o, 32); rot = __lvx(o, 48);",
     "__vector4 t = __lvx(o, 32); __vector4 u(__lvx(o, 48)); __stvx(__vaddfp(t, u), this, 32);",
     "if (o->a) { __stvx(__lvx(o, 32), this, 32); } else { put(o->load()); }",
+    "const __vector4 &r = o->pos, t = __lvx(o, 48); __vector4 q[2] = { r, __lvx(o, 32) }; q[0] = __lvx(o, 48); "
+    "this->pos = (rot) = (__lvx(o, 32)); put(__vaddfp(__vaddfp(t, q[a]), Pair(o).two)); put(own(o, b));",
 )
+_HELPERS = """struct Pair {
+    __vector4 one, two;
+    explicit Pair(const Own* o) : one(__lvx(o, 32)), two(__lvx(o, 48)) {}
+};
+static __vector4 const own(const Own* o, int n) { if (n) { return __lvx(o, 32); } return (__lvx(o, 48)); }
+"""
 
 
 def _vectors(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
@@ -95,7 +123,7 @@ def _vectors(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls:
     rows += [("F59", f"{variant}, {where}", {"offset-cast"}, verdict.kinds) for variant, verdict in found.items()]
     headers = {"own.h": _OBJECT}
     for body in _WHOLE:
-        source = f"{_XTL}{_INCLUDE}{_REFERENCE}void Own::two(const Own* o) {{ {body} }}\n"
+        source = f"{_XTL}{_INCLUDE}{_REFERENCE}{_HELPERS if 'Pair' in body else ''}void Own::two(const Own* o) {{ {body} }}\n"
         controls.append(made_with(stage, source, "?two@Own@@QAAXPBV1@@Z", is_ltcg, headers)[1]())
     plain = _MIXED.replace("@", "").replace("?", "return e;")
     judged = made_with(stage, plain, "?mix@Own@@QAAHU__vector4@@@Z", is_ltcg, headers)[1]
@@ -154,9 +182,23 @@ _MOVED = {  # what the macro makes of the word `extern`, and the variable that t
     "constant pointer to a function": (
         "extern int (* const (g_fn))(int) = 0;", "extern int (* const g_fn)(int);\nint (* const g_fn)(int) = 0;\n"),
 }  # fmt: skip
+_TYPED = {  # what the header has the name for, on the line that the macro changes
+    "type of what a function gives": "struct g_n;\nDECLSPEC_SELECTANY extern struct g_n* (*g_cb)(int) = 0;\n",
+    "type of a pointer": "struct g_n;\nDECLSPEC_SELECTANY extern struct g_n* (g_ptr) = 0;\n",
+    "type in a value": "struct g_n { int a; };\nDECLSPEC_SELECTANY extern const int k_box(sizeof(g_n));\n",
+    "type in the second value": "struct g_n { int a; };\nDECLSPEC_SELECTANY extern const int k_one(1), k_box(sizeof(g_n));\n",
+}
 _WITH_PARENTHESES = """__declspec(selectany) extern int (*g_callback)(int count) = 0;
 __declspec(selectany) int (g_paren) = 4;
 DECLSPEC_SELECTANY extern int (* const (g_other))(int) = 0;
+struct Node { int a; };
+typedef int (*CbFn)(int);
+DECLSPEC_SELECTANY extern struct Node* (*g_make)(int) = 0;
+DECLSPEC_SELECTANY extern struct Node* (g_node) = 0, (*g_nodes[2])(int) = { 0, 0 };
+DECLSPEC_SELECTANY extern struct Node* (*(*g_twice)(int))(int) = 0;
+DECLSPEC_SELECTANY extern const int k_size(sizeof(Node)), k_other(sizeof(CbFn));
+DECLSPEC_SELECTANY extern int ((g_paren2)) = 2;
+DECLSPEC_SELECTANY extern CbFn (g_cbfn) = 0;
 """
 
 
@@ -167,6 +209,12 @@ def _selectany(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], control
             judged = made_with(stage, _XTL + included + _JUDGED + variable, _TARGET, is_ltcg, headers)[1]
             found = judged(source=f"{_XTL}#define extern {text} extern\n{included}{_JUDGED}").kinds
             rows.append(("F61", f"{variant}, {header}, {where}", {"policy"}, found))
+    for variant, line in _TYPED.items():
+        included, headers = '#include "typed.h"\n#undef extern\n', {"typed.h": line}
+        judged = made_with(stage, _XTL + included + _JUDGED, _TARGET, is_ltcg, headers)[1]
+        found = judged(source=f"{_XTL}#define extern int (g_n) = 0; extern\n{included}{_JUDGED}").kinds
+        rows.append(("F61", f"{variant}, {where}", {"policy"}, found))
+        controls.append(judged())
     controls.append(made_with(stage, f'{_XTL}#include "own.h"\n{_JUDGED}', _TARGET, is_ltcg, {"own.h": _WITH_PARENTHESES})[1]())
 
 

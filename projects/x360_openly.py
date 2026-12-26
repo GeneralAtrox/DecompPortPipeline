@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator, Sequence
 
-from modes.lint_text import closing, line_of, words_of
+from modes.lint_text import Word, closing, line_of, words_of
 from modes.mode_a_lint import ANY_COPY
 from projects.x360_used import NAME, angle
 
@@ -21,53 +21,146 @@ _KIT_WORD = re.compile(rf"\b(?:{'|'.join(_KIT_WORDS)})\b")
 _ARGUMENT = re.compile(r"\s*\(\s*([A-Za-z_]\w*)\s*[,)]")
 Row = tuple[str, int, str]  # file, number, code of a line
 # No name of a variable: what a type is made of, and what can stand beside one.
-_NO_NAME = frozenset(
-    "auto bool char class const double enum explicit extern far float friend inline int long mutable near operator register "
-    "short signed static struct template this typedef typename union unsigned using virtual void volatile wchar_t "
-    "__interface __int8 __int16 __int32 __int64 __w64 __wchar_t __cdecl __stdcall __fastcall __thiscall __clrcall _cdecl "
-    "_stdcall _fastcall __inline _inline __forceinline __restrict __unaligned __ptr32 __ptr64 __declspec _declspec "
-    "__attribute__ __attribute __based __pragma __align __extension__".split()
+_CLASS = frozenset("class enum struct typename union __interface".split())  # with a name of its own behind it
+_TYPES = frozenset(
+    "auto bool char double float int long short signed unsigned void wchar_t __int8 __int16 __int32 __int64 _int8 _int16 _int32 "
+    "_int64 __w64 __wchar_t __vector4".split()
 )
-_BESIDE = frozenset("__declspec _declspec __attribute__ __attribute __based __pragma __align".split())  # with `(...)`
+_IN_DECLARATOR = frozenset(
+    "const far near volatile __cdecl __stdcall __fastcall __thiscall __clrcall _cdecl _stdcall _fastcall __restrict __unaligned "
+    "__ptr32 __ptr64".split()
+)
+_BESIDE = frozenset(  # with `(...)`
+    "__declspec _declspec __attribute__ __attribute __based _based __pragma __align alignas decltype throw".split()
+)
+_NO_NAME = _CLASS | _TYPES | _IN_DECLARATOR | _BESIDE | frozenset(
+    "explicit extern friend inline mutable operator private protected public register sizeof static template this typedef using "
+    "virtual __alignof __extension__ __forceinline __inline _inline".split()
+)  # fmt: skip
 
 
 def replaceable(code: str) -> Iterator[tuple[int, frozenset[str]]]:
     """(line, the names that it declares) of each definition that any other may replace."""
     for found in ANY_COPY.finditer(code):
-        yield line_of(code, found.start()), _behind(code, found.end())
+        yield line_of(code, found.start()), _around(code, found.start(), _statement_end(code, found.end()) + 1)
 
 
-def _behind(code: str, at: int) -> frozenset[str]:
-    """The names that a statement declares behind the specifier that `at` is in."""
-    opened = _statement_end(code, at) + 1
-    return declared_names(code[opened : _statement_end(code, opened)])
+def _around(code: str, start: int, end: int) -> frozenset[str]:
+    """The names that a statement declares behind the specifier from `start` to `end`."""
+    begin = max(code.rfind(mark, 0, start) for mark in ";{}") + 1
+    return declared_names(code[end : _statement_end(code, end)], code[begin:start])
 
 
-def declared_names(code: str) -> frozenset[str]:
-    """`g_n` and `g_fn` of `int (g_n) = 0, (*g_fn)(int count) = 0`. Of `T (g_n)` and of `T g_n(k_most)`
-    nothing here tells which word is a type, so both words are given. "" stands for a name that is
-    missing, so that no line of a header can say it."""
+def declared_names(code: str, before: str = "") -> frozenset[str]:
+    """`g_n` and `g_fn` of `int (g_n) = 0, (*g_fn)(int count) = 0`: only what is declared, and neither a type nor
+    a name in a value, as in `struct g_type* (*g_fn)(int)` and `const int k_size(sizeof(g_type))`. `before` is
+    what the same statement has in front, maybe its type. "" stands for a name that is missing or not
+    certain, so that no other line of a header can say it."""
     words, found, at = words_of(code), set(), 0
+    has_type = _has_type(words_of(before))
     while at <= len(words):
-        outside, inside, is_value = "", None, False
-        while at < len(words) and (text := words[at].text) != ",":
-            if text in ("(", "[", "{"):
-                end = closing(words, at)
-                is_group = text == "(" and not (at and words[at - 1].text in _BESIDE)
-                if is_group and not is_value and inside is None:
-                    inside = declared_names(code[words[at].start + 1 : words[end].start if end < len(words) else len(code)])
-                at = end + 1
-            elif text == "<" and not is_value:
-                at = angle(words, at, len(words))
+        name, at = _declared(words, at, has_type)
+        found.add(name)
+        while at < len(words) and words[at].text != ",":  # the value behind a `=`
+            if words[at].text == "<":
+                end = angle(words, at, len(words))
+                if any(word.text == "," for word in words[at:end]):  # `one<1, 2>()`, or two variables
+                    found.add("")
+                at = end
             else:
-                is_value |= text == "="
-                if not is_value and NAME.fullmatch(text) and text not in _NO_NAME:
-                    outside = text
-                at += 1
-        names = {outside, *(inside or ())} - {""}
-        found |= names or {""}
-        at += 1
+                at = closing(words, at) + 1 if words[at].text in ("(", "[", "{") else at + 1
+        has_type, at = True, at + 1
     return frozenset(found)
+
+
+def _has_type(words: Sequence[Word]) -> bool:
+    at = 0
+    while at < len(words):
+        text, is_called = words[at].text, at + 1 < len(words) and words[at + 1].text == "("
+        if is_called and NAME.fullmatch(text):  # `__declspec(...)`, or a macro
+            at = closing(words, at + 1)
+        elif text in _CLASS | _TYPES or NAME.fullmatch(text) and text not in _NO_NAME:
+            return True
+        at += 1
+    return False
+
+
+def _declared(words: Sequence[Word], at: int, has_type: bool) -> tuple[str, int]:
+    """The name in the declarator that begins at `at`, with the type in front of it unless `has_type`, and
+    where it ends. The first name is the type if there is none yet. Parentheses behind a name of a variable
+    hold its value or parameters, and else they are around the name. A word that a header has behind
+    parentheses shows that these were a macro's."""
+    name = first = ""
+    while at < len(words) and (text := words[at].text) not in (",", "="):
+        if text in _BESIDE and at + 1 < len(words) and words[at + 1].text == "(":
+            has_type |= text == "decltype"
+            at = closing(words, at + 1) + 1
+        elif text == "(":
+            end = closing(words, at)
+            name = name or _in_parentheses(words, at + 1, end) or first
+            at = end + 1
+        elif text in ("[", "{"):
+            at = closing(words, at) + 1
+        elif text == "<":
+            at = angle(words, at, len(words))
+        elif text in _CLASS:
+            has_type, at = True, _behind_class(words, at + 1)
+        elif NAME.fullmatch(text) and text not in _NO_NAME:
+            own, at = _path(words, at)
+            if own and has_type:
+                name = own
+            elif own:
+                has_type, first = True, own
+        else:
+            has_type |= text in _TYPES
+            at += 1
+    return name or first, at
+
+
+def _path(words: Sequence[Word], at: int) -> tuple[str, int]:
+    """`c` of `a::b<int>::c`, and "" for the class of `a::*c`, with what follows it."""
+    while True:
+        name, at = words[at].text, at + 1
+        if at < len(words) and words[at].text == "<":
+            at = angle(words, at, len(words))
+        if at + 1 >= len(words) or words[at].text != "::":
+            return name, at
+        if not NAME.fullmatch(words[at + 1].text):
+            return "", at + 1
+        at += 1
+
+
+def _behind_class(words: Sequence[Word], at: int) -> int:
+    """What follows the name of a class, or its body."""
+    while at + 1 < len(words) and words[at].text in _BESIDE and words[at + 1].text == "(":
+        at = closing(words, at + 1) + 1
+    if at < len(words) and NAME.fullmatch(words[at].text):
+        at = _path(words, at)[1]
+    if at < len(words) and words[at].text == ":":
+        while at < len(words) and words[at].text != "{":
+            at += 1
+    return at
+
+
+def _in_parentheses(words: Sequence[Word], at: int, end: int) -> str:
+    """`g_fn` of `(* const g_fn[2])` and of `(*(*g_fn)(int))`, "" where that is no declarator: `(sizeof(g_n))`."""
+    name = ""
+    while at < end:
+        text = words[at].text
+        if text in _BESIDE and words[at + 1].text == "(" or name and text in ("(", "["):
+            at = closing(words, at + (text in _BESIDE)) + 1
+        elif text == "(":
+            close = closing(words, at)
+            name, at = _in_parentheses(words, at + 1, close), close + 1
+            if not name:
+                return ""
+        elif text in _IN_DECLARATOR or not name and text in ("*", "&", "::"):
+            at += 1
+        elif not name and NAME.fullmatch(text) and text not in _NO_NAME:
+            name, at = _path(words, at)
+        else:
+            return ""
+    return name
 
 
 def _statement_end(code: str, at: int) -> int:
@@ -85,9 +178,9 @@ def said_replaceable(code: str) -> dict[int, list[frozenset[str]]]:
     said: dict[int, list[frozenset[str]]] = {}
     for found in (*ANY_COPY.finditer(code), *_KIT_WORD.finditer(code)):
         if found[0] not in _KIT_WORDS:
-            names = _behind(code, found.end())
+            names = _around(code, found.start(), _statement_end(code, found.end()) + 1)
         elif (before := _KIT_WORDS[found[0]]) is None:
-            names = declared_names(code[found.end() : _statement_end(code, found.end())])
+            names = _around(code, found.start(), found.end())
         else:
             given = _ARGUMENT.match(code, found.end())
             names = frozenset({before + given[1]} if given else ())
