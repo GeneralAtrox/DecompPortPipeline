@@ -9,12 +9,12 @@ SOURCE, HEADER, KIT = "unit.cpp", "own.h", "c:\\kit\\xtl.h"
 VEC = "struct Vec3 { int a; };\n"
 
 
-def rules(source="", header="", written="", kit="", of_kit=(), behind=()):
-    """`written` is the header before its macros were replaced, `of_kit` and `behind` are what the kit
-    has by itself, and behind the plain macros of the project."""
+def rules(source="", header="", written="", kit="", of_kit=(), behind=(), text=""):
+    """`written` is the header before its macros were replaced, `text` the source, `of_kit` and `behind` are
+    what the kit has by itself, and behind the plain macros of the project."""
     chunks = [Chunk(SOURCE, False, 1, ""), Chunk(HEADER, False, 1, header), Chunk(KIT, True, 7, kit), Chunk(SOURCE, False, 3, source)]
     read = project_text(SOURCE, chunks, {(KIT, 7, line) for line in of_kit})
-    found = expanded_findings(read, SOURCE, "", {HEADER: written}, lambda _: {(KIT, 7, line) for line in behind})
+    found = expanded_findings(read, SOURCE, text, {HEADER: written}, lambda _: {(KIT, 7, line) for line in behind})
     return {finding.rule for finding in found}
 
 
@@ -59,7 +59,9 @@ def test_usual_macros_are_no_trick():
     macro = "#define DECLARE(own) typedef own Super; struct Info { int size; };\n"
     assert not rules(own.format("A"), header=own.format("B") + own.format("C"), written=macro)
     assert not rules(header="template <class A> void call(A arg0, A arg1);\n", written="#define ARGUMENT(n) A arg##n\n")
-    assert not rules("void A::f(V v) { *((__vector4*)((char*)(this) + (16))) = (v); }\n")  # `__stvx` of 14.00
+    store = "void A::f(V v) { *((__vector4*)((char*)(this) + (16))) = (v); }\n"  # `__stvx` of 14.00
+    assert not rules(store, text="\n\nvoid A::f(V v) { __stvx(v, this, 16); }\n")
+    assert rules(store, text="\n\nvoid A::f(V v) { P(__st, vx)(v, this, 16); }\n") == {"offset-cast"}
 
 
 def test_a_header_is_known_by_the_file_that_includes_it():

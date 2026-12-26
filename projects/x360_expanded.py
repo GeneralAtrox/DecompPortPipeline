@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+from collections import Counter
 from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 
 from core.worker_policy import expanded_refusal
@@ -17,6 +18,7 @@ from modes.lint_text import Finding, blanked, joined, line_of
 from modes.mode_a_lint import ANY_COPY, LintPolicy, lint_source
 from projects.x360_lint import DUPLICATE_TYPE, RAW_BYTES, hidden_code, placeholders, type_names
 from projects.x360_macros import TextTooLarge
+from projects.x360_openly import Row, not_said, replaceable, said_replaceable, with_vector_words
 from projects.x360_preprocessed import KitLine, Preprocessed
 from projects.x360_text import UnreadableText, with_headers, without_loose_joints
 
@@ -29,10 +31,9 @@ _PLAIN_MACRO = re.compile(
 )
 _DIRECTIVE = re.compile(r"^[ \t]*#[^\n]*", re.M)
 _CLASS = re.compile(r"\b(?:struct|class|union)\b(?:[^;{}()=]|\((?:[^()]|\([^()]*\))*\))*\{")
-_KIT_CASTS = "offset-cast"  # the kit's `__lvx` and `__stvx` are macros of such casts in 14.00
+_CASTS, _ANY_COPY = "offset-cast", "a definition that any other may replace: selectany"
 _COUNTED = re.compile(r"arg\d+")  # what a macro calls the arguments of one template after the other
 _BRACE = re.compile(r"[{}]")
-Row = tuple[str, int, str]  # file, number, code of a line
 
 
 def plain_macros(text: str, path: str, headers: Mapping[str, str]) -> str:
@@ -53,8 +54,9 @@ def expanded_findings(
 ) -> list[Finding]:
     """`text` is the source, which the lint calls `path` and has passed, and `kit_behind` gives the
     lines of the kit's headers behind some directives. A name, a type, an array or a selectany that a
-    header has as it is written is no matter of the one source that is judged here, and neither is a type
-    that a macro puts into one class after the other, such as `Super`."""
+    header has as it is written, or by the kit's own word for it, is no matter of the one source that is
+    judged here, and neither is a type that a macro puts into one class after the other, such as `Super`.
+    A type of any header of the project counts as known, also of one that this source does not include."""
     own, of_kit = _rows(read, 0, read.own_parts), _rows(read, read.own_parts, len(read.whole.parts))
     by_file: dict[str, list[Row]] = {}
     for row in own:
@@ -63,26 +65,28 @@ def expanded_findings(
     shared: dict[str, list[str]] = {}
     for file, rows in by_file.items():
         for name in type_names(_outside_classes(_code(rows))) if file != read.path else ():
-            shared.setdefault(name, []).append(file)
+            shared.setdefault(name, []).append(_plain(file))
+    everywhere = {name: list(files) for name, files in shared.items()}
+    for file, code in written.items():
+        for name in type_names(_outside_classes(_DIRECTIVE.sub("", code))):
+            everywhere.setdefault(name, []).append(file)
     known = {name: file for file, code in written.items() for name in type_names(_DIRECTIVE.sub("", code))}
     known |= {name: files[0] for name, files in shared.items()}
     found = list(_placed(own, _anywhere(_code(own))))
-    for line in _copies_and_code(_code(own)):
-        file, number, _ = own[line.line - 1]
-        as_written = _copies_and_code(_DIRECTIVE.sub("", written.get(_plain(file), "")))
-        if file == read.path or (line.rule, number) not in {(one.rule, one.line) for one in as_written}:
-            found += _placed(own, [line])
+    found += _placed(own, _not_written(own, read.path, written))
     for file, rows in by_file.items():
         code = _code(rows)
         if file == read.path:
             beside = [_code(others) for other, others in by_file.items() if other != file]
             policy = LintPolicy(extra_checks=(lambda whole, _: (*_types(whole, known), *placeholders(whole)),))
-            found += _placed(rows, (one for one in lint_source(code, path, policy, beside).bans if one.rule != _KIT_CASTS))
+            if read.has_vector_macros:
+                code = with_vector_words(rows, _written(text), {own: _written(header) for own, header in headers.items()})
+            found += _placed(rows, lint_source(code, path, policy, beside).bans)
             continue
         as_written = written.get(_plain(file), "")
         types, words = type_names(as_written), set(re.findall(r"\w+", as_written))
         others = {
-            name: other for name, files in shared.items() if name not in types for other in files if other != file
+            name: other for name, files in everywhere.items() if name not in types for other in files if other != _plain(file)
         }  # fmt: skip
         names = [one for one in _names(code) if one.text not in words and not _COUNTED.fullmatch(one.text)]
         found += _placed(rows, (*_types(code, others), *names))
@@ -132,7 +136,34 @@ def _placed(rows: Sequence[Row], findings: Iterator[Finding] | Sequence[Finding]
 
 def _in_kit(rows: Sequence[Row], known: Mapping[str, str]) -> Iterator[Finding]:
     code = _code(rows)
-    return _placed(rows, (*_anywhere(code), *_copies_and_code(code), *_types(code, known), *_names(code)))
+    casts = (one for one in lint_source(code).bans if one.rule == _CASTS)
+    return _placed(rows, (*_anywhere(code), *_copies_and_code(code), *_types(code, known), *_names(code), *casts))
+
+
+def _not_written(rows: Sequence[Row], source: str, written: Mapping[str, str]) -> Iterator[Finding]:
+    """The definitions that any other may replace and the instructions in arrays that the source has, and
+    those of a header beyond what the same line of it has as it is written. A header that is included
+    twice has its lines twice, so each is judged by itself."""
+    code, as_written = _code(rows), {file: _DIRECTIVE.sub("", header) for file, header in written.items()}
+    said = {file: said_replaceable(header) for file, header in as_written.items()}
+    arrays = {file: Counter(one.line for one in hidden_code(header)) for file, header in as_written.items()}
+
+    def place(row: int) -> tuple[str, int]:
+        file, number, _ = rows[row - 1]
+        return "" if file == source else _plain(file), number
+
+    copies: dict[int, list[frozenset[str]]] = {}
+    for row, names in replaceable(code):
+        copies.setdefault(row, []).append(names)
+    for row, made in copies.items():
+        file, number = place(row)
+        if not_said(made, said.get(file, {}).get(number, ())):
+            yield Finding("policy", row, _ANY_COPY)
+    hidden = list(hidden_code(code))
+    for row, count in Counter(one.line for one in hidden).items():
+        file, number = place(row)
+        if count > arrays.get(file, {}).get(number, 0):
+            yield next(one for one in hidden if one.line == row)
 
 
 def _anywhere(code: str) -> Iterator[Finding]:
@@ -147,7 +178,7 @@ def _anywhere(code: str) -> Iterator[Finding]:
 def _copies_and_code(code: str) -> Iterator[Finding]:
     """Definitions that any other may replace, and instructions in arrays."""
     for found in ANY_COPY.finditer(code):
-        yield Finding("policy", line_of(code, found.start()), "a definition that any other may replace: selectany")
+        yield Finding("policy", line_of(code, found.start()), _ANY_COPY)
     yield from hidden_code(code)
 
 

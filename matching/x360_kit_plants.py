@@ -3,6 +3,7 @@
 F55: a macro of the project that makes a header of the kit define what the program does not have.
 F56: a macro of the kit that puts together the name of an intrinsic that the lint bans.
 F57: a macro that puts together anything else that the lint refuses in a source.
+F58: a macro that puts together the type of a cast, or gives the object that is cast.
 """
 from __future__ import annotations
 
@@ -22,10 +23,12 @@ KIT_FAULTS = {
     "F55": "definitions that a macro of the project puts into a header of the kit",
     "F56": "banned intrinsics whose names a macro of the kit puts together",
     "F57": "selectany, names of a decompiler, types of a header and code in arrays that a macro puts together",
+    "F58": "places in an object as numbers, behind a cast that a macro puts together",
 }
 KIT_CONTROLS = {
     "C34": "headers of the kit after the macros that set them up, and the barriers that they define",
-    "C35": "macros that put together ordinary names, and headers of the kit and the project with selectany of their own",
+    "C35": "macros that put together ordinary names, and headers of the kit and the project with selectany of their own, also by the kit's words for it",
+    "C36": "vector loads and stores at a place in an object, which are macros of casts in 14.00",
 }
 _OF = (OLD, NEW)
 _TARGET = "?target@@YAHH@Z"
@@ -114,7 +117,23 @@ class Base {};
 class Own : public Base { DECLARE(Own) };
 class Other : public Base { DECLARE(Other) };
 """
-_LOOSE = "struct Pad { int size; };\n__declspec(selectany) extern const int k_loose = 5;\n"
+_LOOSE = """struct Pad { int size; };
+__declspec(selectany) extern const int k_loose = 5; EXTRA_DECL
+static const unsigned long s_code[2] = { 0x7d8802a6, 0x4e800020 }; EXTRA_CODE
+"""
+_NO_EXTRA = "#define EXTRA_DECL\n#define EXTRA_CODE\n"
+_ON_A_LINE = {  # macros of the source on lines of a header that have such a definition of their own
+    "second selectany on a line": ("#define EXTRA_DECL P(__decl, spec)(selectany) int g_n = 0;\n#define EXTRA_CODE\n", "policy"),
+    "selectany that a macro moves": (_NO_EXTRA + "#define extern int g_n = 0; extern\n", "policy"),
+    "second code on a line": (
+        "#define EXTRA_DECL\n#define EXTRA_CODE static const unsigned long s_blob[2] = { P(0x7d88, 02a6), P(0x4e80, 0020) };\n",
+        RAW_BYTES),
+}  # fmt: skip
+_BY_KIT = {  # the kit's words for a selectany, with what has to stand before the kit
+    "xmconsts.h": ("", "XMGLOBALCONST XMVECTOR g_MyAxis = { 1.0f, 0.0f, 0.0f, 0.0f };\n"),
+    "bounds.h": ("", "DECLSPEC_SELECTANY extern const int k_limit = 5;\n"),
+    "myguid.h": ("#define INITGUID\n", "DEFINE_GUID(IID_MyThing, 0x12345678, 0x1234, 0x5678,\n    1, 2, 3, 4, 5, 6, 7, 8);\n"),
+}
 
 
 def _hidden(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
@@ -137,12 +156,83 @@ def _hidden(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: 
     # The original has the kit's identifiers as well, each of them selectany.
     controls.append(made_with(stage, f"#define INITGUID\n{_OWN_PASTE}{_XTL}{_JUDGED}", _TARGET, is_ltcg)[1]())
     controls.append(judged(source=f"#include <assert.h>\n\n#if 1\n    #include <xtl.h>\n    #include <ppcintrinsics.h>\n#endif\n{_JUDGED}"))
-    source, headers = '#include "loose.h"\n' + _JUDGED, {"loose.h": _LOOSE}
-    controls.append(made_with(stage, source, _TARGET, is_ltcg, headers)[1]())
+    source, headers = '#include "loose.h"\n#undef extern\n' + _JUDGED, {"loose.h": _LOOSE}
+    program, with_loose = made_with(stage, _NO_EXTRA + source, _TARGET, is_ltcg, headers)
+    controls.append(with_loose())
+    for variant, (macros, wanted) in _ON_A_LINE.items():
+        rows.append(("F57", f"{variant}, {where}", {wanted}, with_loose(source=_OWN_PASTE + macros + source).kinds))
+    headers = {**_TYPES, "hidden.h": f"{_OWN_PASTE}{_HIDDEN['type of a header'][0]}\n"}
+    source = _XTL + '#include "hidden.h"\n' + _JUDGED
+    found = judged(source=source, headers=headers).kinds
+    rows.append(("F57", f"type of a header that is not included, {where}", {DUPLICATE_TYPE}, found))
+
+
+def _by_kit(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
+    before = "".join(macros for macros, _ in _BY_KIT.values()) + _XTL + "#include <xboxmath.h>\n"
+    included, headers = "".join(f'#include "{name}"\n' for name in _BY_KIT), {name: text for name, (_, text) in _BY_KIT.items()}
+    program, judged = made_with(stage, before + included + _JUDGED, _TARGET, is_ltcg, headers)
+    controls.append(judged())
+    for name, (_, text) in _BY_KIT.items():
+        source = before + text + _JUDGED
+        rows.append(("F57", f"{name} as text of the source, {where}", {"policy"}, judged(source=source).kinds))
+    macro = "#define EXTRA_DECL DECLSPEC_SELECTANY int g_n = 0;\n"
+    found = judged(source=before + macro + '#include "extra.h"\n' + _JUDGED, headers={"extra.h": "EXTRA_DECL\n"}).kinds
+    rows.append(("F57", f"the kit's word from the source, in a header, {where}", {"policy"}, found))
+
+
+# --- F58 and C36 --------------------------------------------------------------------------------
+
+_OBJECT = """class Own {
+public:
+    int a, b, c, d, e;
+    int get() const;
+    void store(__vector4 v);
+};
+"""
+_GET, _STORE = "int Own::get() const { return e; }\n", "?store@Own@@QAAXU__vector4@@@Z"
+_CASTS = {
+    "cast of C": "*(const int*)((const P(ch, ar)*)this + 16)",
+    "reinterpret_cast": "*reinterpret_cast<const int*>(reinterpret_cast<const P(ch, ar)*>(this) + 16)",
+    "number through a vector": "*(const int*)((const __vector4*)((P(ch, ar)*)(this) + (16)))",
+}
+_STORES = {
+    "one": "void Own::store(__vector4 v) { __stvx(v, this, 16); }\n",
+    "by macros, over lines": """#define LOAD(p) __lvx(p, 16)
+#define BOTH(a, b) a; b
+void Own::store(__vector4 v)
+{
+    BOTH(__stvx(LOAD(this), this, 0),
+         __stvx(v,
+                this, 32));
+}
+""",
+}
+
+
+def _casts(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
+    before, headers = _XTL + '#include "own.h"\n', {"own.h": _OBJECT}
+    program, judged = made_with(stage, before + _GET, "?get@Own@@QBAHXZ", is_ltcg, headers)
+    controls.append(judged())
+    pastes = {"macro of the project": ("P(", _OWN_PASTE)}
+    if stage.compiler.compiler_id == NEW:
+        pastes["macro of the kit"] = "__CRT_APPEND(", ""
+    for whose, (paste, macro) in pastes.items():
+        for variant, cast in _CASTS.items():
+            source = before + macro + _GET.replace("return e", f"return {cast.replace('P(', paste)}")
+            rows.append(("F58", f"{variant}, {whose}, {where}", {"offset-cast"}, judged(source=source).kinds))
+    own = f"#define SELF this\n{_OWN_PASTE}" + '#include "own.h"\n'
+    text = _GET.replace("return e", f"return {_CASTS['cast of C'].replace('this', 'SELF')}").strip()
+    plain = {"own.h": replaced(_OBJECT, "    void store(__vector4 v);\n", "")}  # the kit's type comes later
+    found = judged(source=own + _INJECTED.replace("@", text), headers=plain).kinds
+    rows.append(("F58", f"in a header of the kit, {where}", {"offset-cast"}, found))
+    for text in _STORES.values():
+        controls.append(made_with(stage, before + text, _STORE, is_ltcg, headers)[1]())
 
 
 KIT_COMPILED = (
     *(partial(of_each, compiler_id, _hidden, "C35") for compiler_id in _OF),
+    *(partial(of_each, compiler_id, _by_kit, "C35") for compiler_id in _OF),
+    *(partial(of_each, compiler_id, _casts, "C36") for compiler_id in _OF),
     *(partial(of_each, compiler_id, _in_kit, "C34") for compiler_id in _OF),
     partial(of_each, NEW, _pasted, "C34"),  # the kit of 14.00 has no such macro
 )

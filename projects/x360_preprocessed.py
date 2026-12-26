@@ -20,6 +20,7 @@ from projects.x360_used import NAME
 _MARK = re.compile(r'^#line (\d+) "((?:[^"\\\n]|\\.)*)"[ \t]*$', re.M)
 _EMITTED = re.compile(r"\b__emit\s*\(\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*\)")
 _DIRECTIVE = re.compile(r"^[ \t]*#[^\n]*", re.M)
+_VECTOR_FUNCTION = re.compile(r"\b__lvx\s*\(")
 BARRIER = "__barrier_"  # what stands for an instruction that the kit has a macro for, with its number
 _BARRIERS = frozenset({0x7C0004AC, 0x7C2004AC, 0x7C0006AC})  # sync, lwsync, eieio
 KitLine = tuple[str, int, str]  # file, number, text
@@ -75,13 +76,15 @@ class Preprocessed:
     """`whole` has the code of the source and its headers, and then the lines of the kit that the
     project has changed. An instruction that the kit has a macro for has a name in place of
     `__emit`, and a `db16cyc` is left out: `pauses` are the (file, line) of each. The first `own_parts`
-    of `whole` are the project's, and each one behind them is a line of `changed`."""
+    of `whole` are the project's, and each one behind them is a line of `changed`. `has_vector_macros` is
+    whether `__lvx` and `__stvx` can be macros of casts, as in 14.00: the kit of 16.00 declares functions."""
 
     path: str
     whole: Whole
     pauses: tuple[tuple[str, int], ...]
     own_parts: int
     changed: tuple[KitLine, ...]
+    has_vector_macros: bool = True
 
     @cached_property
     def names(self) -> frozenset[str]:
@@ -121,4 +124,5 @@ def project_text(path: str, chunks: Sequence[Chunk], of_kit: Container[KitLine])
         pieces.append(code)
         size += len(code)
     whole.code = "".join(pieces)
-    return Preprocessed(path, whole, tuple(dict.fromkeys(pauses)), len(own), changed)
+    has_macros = not any(chunk.is_kit and _VECTOR_FUNCTION.search(chunk.text) for chunk in chunks)
+    return Preprocessed(path, whole, tuple(dict.fromkeys(pauses)), len(own), changed, has_macros)

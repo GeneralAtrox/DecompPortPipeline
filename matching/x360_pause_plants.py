@@ -23,7 +23,7 @@ PAUSE_FAULTS = {
     "F54": "vector intrinsics on scalar code, in a request without the function's name",
 }
 PAUSE_CONTROLS = {
-    "C32": "db16cyc in the judged function, beside it, in one that it calls, also from a helper of that one, in a header and in another unit, with macros that have nothing to do with it",
+    "C32": "db16cyc in the judged function, beside it, in one that it calls, also from a helper of that one, in a header, in another unit and in one of another unit that it calls, with macros that have nothing to do with it",
     "C33": "scalar function beside a vector function, without the function's name",
 }
 _OF = (OLD, NEW)
@@ -140,13 +140,30 @@ def _pauses(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: 
         rows.append(("F53", f"{variant}, {where}", {RAW_BYTES, FORCED}, _refusal(judged(source=source, headers=own))))
     controls.append(judged(source=_ALONE, headers=headers))
     if is_ltcg:
-        beside = (SourceUnit("loops.cpp", replaced(_LOOPS, "int target(", "int other(")),)
-        _, judged = made_with(stage, _ALONE, _TARGET, True, headers, others=beside)
-        controls.append(judged())
+        _across_units(stage, where, rows, controls)
     if stage.compiler.compiler_id == NEW:  # its kit has a macro that puts two words together
         source = replaced(_LOOPS, f"        {_PAUSE}\n", f"        {_PAUSE}\n        __CRT_APPEND(__em, it)(0x60000000);\n")
         program, judged = made_with(stage, _LOOPS, _FOR, is_ltcg, headers)
         rows.append(("F47", f"pasted by a macro of the kit, {where}", {RAW_BYTES, FORCED}, _refusal(judged(source=source))))
+
+
+def _across_units(stage: Stage, where: str, rows: list[Row], controls: list[Verdict]) -> None:
+    """The functions that have one are in another unit than the judged one."""
+    table = "extern void (*g_calls[1])();\nvoid (*g_calls[1])() = { &wait_for };\n"
+    beside = (SourceUnit("loops.cpp", replaced(_LOOPS, "int target(", "int other(") + table),)
+    alone = "void wait_for();\nvoid wait_more();\nextern void (*g_calls[1])();\n" + replaced(_ALONE, "{ g_n", "{ ? g_n")
+
+    def with_first(statement: str) -> str:
+        return alone.replace("?", statement)
+
+    _, judged = made_with(stage, with_first(""), _TARGET, True, {"spin.h": _SPIN}, others=beside)
+    controls.append(judged())
+    for call in ("wait_for()", "wait_more()", "g_calls[0]()"):
+        found = _refusal(judged(source=with_first(f"if (0) {call};")))
+        rows.append(("F53", f"{call} of another unit, never called, {where}", {RAW_BYTES}, found))
+    for call in ("wait_for()", "wait_more()"):
+        source = with_first(f"if (n == 77) {call};")
+        controls.append(made_with(stage, source, _TARGET, True, {"spin.h": _SPIN}, others=beside)[1]())
 
 
 # --- F54 and C33 --------------------------------------------------------------------------------
