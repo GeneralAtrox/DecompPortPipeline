@@ -16,6 +16,7 @@ from modes.mode_b_object import BlockerProvenance, ObjectPair, judge_mode_b
 from modes.plants_mode_a import run_cleanup_plants, run_linked_plants, run_lint_plants
 from modes.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_plants
 from modes.plants_mode_c_code import run_ppc_code_plants, run_x64_code_plants
+from modes.plants_scope import run_item_plants, run_scope_plants
 from symbols.plant_report import PlantReport, judge_plants
 
 _CODE = bytes.fromhex("e80000000033c0c3")  # call Next; xor eax, eax; ret
@@ -108,7 +109,9 @@ def suites(authentic: Authentic = ()) -> tuple[dict[str, Callable[[], PlantRepor
     `authentic` are real sources that the lint must accept, with their projects' policies."""
     found = {
         "Mode A lint": partial(run_lint_plants, authentic),
+        "Mode A lint, file scope": run_scope_plants,
         "Mode A linked": run_linked_plants,
+        "Mode A data items": run_item_plants,
         "Mode B object": run_object_plants,
         "Mode C oracle": run_oracle_plants,
     }

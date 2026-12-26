@@ -2,114 +2,73 @@
 
 Everything is written into a temp folder; the checkout is only read. Its `build.ninja` is that of
 one build, so each build gets a graph of its own from the project's `configure.py`, run in a copy
-of the commit that the objects of the build were made at. The libraries that all builds share in
-`build/lib` are made again too, since they are those of the last build.
+of the commit that is checked out, with what is not committed on top. The libraries that all builds
+share in `build/lib` are made again too, since they are those of the last build.
+
+The objects are those of the checkout's `build/`. The gate says which of them are older than what
+they are made from, by the rule of ninja, and does not link such a build: that would judge another
+source than the one that stands there.
 """
 from __future__ import annotations
 
-import io
-import re
 import shutil
 import sys
-import tarfile
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from functools import cached_property
+from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
 from core.stamp import short_temp_dir
 from formats import load_object
-from formats.archive import archive_members
-from projects.base import AdapterError, GateCheck, read_input, sha1_of
+from projects.base import AdapterError, GateCheck, sha1_of
 from projects.bw1_gates import Relinked, expected_hashes
 from projects.bw1_layout import WINDOWS_BUILDS
-from projects.ninja_graph import Edge, edge_key, read_graph
-from projects.wave_judge import execute, mutated
-from projects.waves import _git
+from projects.bw1_link_inputs import StaleBuild, newer_headers, stale_config, stale_objects, unit_of
+from projects.bw1_project_copy import ProjectCopy, run, unpack
+from projects.ninja_graph import Edge, edge_key
+from projects.wave_judge import mutated
 
 PROGRAM = "runblack-linked.exe"
 MODULES = (
     "LHAudio-linked.dll", "LHLog-linked.dll", "LHMultiplayer-linked.dll", "LHDialog-linked.dll",
     PROGRAM,  # the last: the project's post-link step reads all of them
 )  # fmt: skip
-# The original's own object is linked for these. configure.py calls the unit Matching, but no object
-# of it links to the original's bytes: not the one in build/, and not a fresh compile.
-SPLIT_INSTEAD: Mapping[str, tuple[str, ...]] = {"BW1W120": ("Black/GJPersistent",)}
 _MUTANT = ("BW1WCI", "Black/Camera")  # the smallest link, and an object of the project's source in it
 _COPIED = ("configure.py", "tools", "config", "src")
-_EXPORTS = ("lhlogr.dll", "lhaudiodllr.dll")  # configure.py reads what these export
 LINKER = Path("build/tools/llvm/bin/lld-link.exe")
 _DTK = Path("build/tools/dtk.exe")
-_ARCHIVER = Path("build/compilers/MSVC/6.5/lib.exe")
-_REMADE = frozenset({"copy_lib", "extract_lib_obj", "archive"})
-_UNIT = re.compile(r"(?:^|/)build/[^/]+/(?:[^/]+/)?(?:src|obj)/(.+?)(?:\.fold)?\.o$", re.IGNORECASE)
-_TIMEOUT_S = 120.0
-
-
-def run(command: Sequence[str | Path], folder: Path, timeout_s: float = _TIMEOUT_S) -> None:
-    """A tool of the project, which has to end well."""
-    code, text = execute(command, folder, timeout_s)
-    if code:
-        raise AdapterError(f"{Path(command[0]).name} gave code {code}: {text[-400:]}")
-
-
-def unit_of(path: str) -> str:
-    """`Black/Camera` for its object, compiled, folded or split; empty for any other file."""
-    found = _UNIT.search(path.replace("\\", "/"))
-    return found[1] if found else ""
-
-
-def built_at(root: Path, build: str) -> str:
-    """The commit that the checkout stood at when the build was last configured."""
-    stamps = [(root / "build" / build / "config.json").stat().st_mtime]
-    graph = root / "build.ninja"
-    if graph.is_file() and f"post_link_patch.py --version {build} " in read_input(graph):
-        stamps.append(graph.stat().st_mtime)
-    when = datetime.fromtimestamp(max(stamps), UTC).strftime("%Y-%m-%d %H:%M:%S +0000")
-    return _git(root, "rev-parse", "--verify", f"HEAD@{{{when}}}").decode("ascii").strip()
 
 
 @dataclass
-class BuildLink:
+class BuildLink(ProjectCopy):
     """How one build is linked. `folder` is its own, for the copy of the project and all that is
-    made anew for it."""
+    made anew for it. `edited` counts the files of the copy that no commit has."""
 
-    root: Path
-    build: str
-    folder: Path
     commit: str = ""
-    _made: dict[str, Path] = field(default_factory=dict)
-    _members: dict[Path, dict[str, bytes]] = field(default_factory=dict)
+    edited: int = 0
 
     def prepare(self) -> BuildLink:
-        self.commit = built_at(self.root, self.build)
-        data = _git(self.root, "archive", "--format=tar", self.commit, *_COPIED)
-        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-            archive.extractall(self.folder, filter="data")
-        original = self.root / "orig"
-        libraries = [p for name in ("libs", "directx7.0") for p in (original / name).rglob("*.lib")]
-        dlls = [p for p in (original / self.build).glob("*.dll") if p.name.lower() in _EXPORTS]
+        self.commit, self.edited = unpack(self.root, None, self.folder, _COPIED)
         config = self.root / "build" / self.build / "config.json"
-        for path in (*libraries, *dlls, config):
-            copy = self.folder / path.relative_to(self.root)
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, copy)
-        run([sys.executable, "-B", "configure.py", "--version", self.build], self.folder)
+        if not config.is_file():
+            raise AdapterError(f"no build/{self.build}/config.json: run configure.py --version {self.build} and ninja")
+        copy = self.folder / config.relative_to(self.root)
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(config, copy)
+        self.configure()
         for name in self.libraries:
             self.input(name)
-        for module in MODULES:
-            for path in self.edge(module).inputs:
-                self.input(path)
+        for path in self.inputs:
+            self.input(path)
         return self
 
-    @cached_property
-    def graph(self) -> dict[str, Edge]:
-        return read_graph((self.folder / "build.ninja").read_text(encoding="utf-8"))
+    @property
+    def inputs(self) -> list[str]:
+        """All that the modules are linked from, as the graph names it."""
+        return [name for module in MODULES for name in self.edge(module).inputs]
 
-    @cached_property
+    @property
     def wanted(self) -> dict[str, str]:
         """{file: SHA-1} of what the project's list says is built."""
         listed = expected_hashes(self.root, self.build)
@@ -120,35 +79,10 @@ class BuildLink:
         return [name for name in self.wanted if name.startswith("build/lib/")]
 
     def edge(self, module: str) -> Edge:
-        return self.graph[f"build/{self.build}/{module}".casefold()]
-
-    def input(self, name: str) -> Path:
-        """The file to link: that of the checkout, or one of the shared libraries, made again."""
-        edge = self.graph.get(edge_key(name))
-        if edge is None or edge.rule not in _REMADE:
-            return self.root / name
-        if name in self._made:
-            return self._made[name]
-        made = self._made[name] = self.folder / PureWindowsPath(name)
-        made.parent.mkdir(parents=True, exist_ok=True)
-        match edge.rule:
-            case "copy_lib":
-                shutil.copyfile(self.root / edge.inputs[0], made)
-            case "extract_lib_obj":
-                made.write_bytes(self._library(self.input(edge.inputs[0]))[edge.variables["member"]])
-            case "archive":
-                parts = made.with_suffix(".rsp")
-                parts.write_text("\n".join(str(self.input(part)) for part in edge.inputs))
-                tool = self.root / _ARCHIVER
-                run([tool, "/nologo", "/ignore:4078", f"/out:{made}", f"@{parts}"], self.folder)
-        return made
-
-    def _library(self, path: Path) -> dict[str, bytes]:
-        if path not in self._members:
-            members = self._members[path] = {}
-            for name, content in archive_members(path.read_bytes()):
-                members.setdefault(name, content)
-        return self._members[path]
+        found = self.graph.get(f"build/{self.build}/{module}".casefold())
+        if found is None:
+            raise AdapterError(f"{self.build}: configure.py gives no link of {module}; its split is that of another commit")
+        return found
 
     def fold(self, unit: str, compiled: Path, out: Path) -> bool:
         """What the project does with a compiled object before the link, for the builds that need
@@ -174,7 +108,6 @@ class BuildLink:
         target = out / "build" / self.build
         target.mkdir(parents=True, exist_ok=True)
         given = {unit.casefold(): path for unit, path in (objects or {}).items()}
-        split = {unit.casefold() for unit in SPLIT_INSTEAD.get(self.build, ())} - given.keys()
         used, found = set(), []
         for module in modules:
             edge, paths = self.edge(module), []
@@ -183,8 +116,6 @@ class BuildLink:
                 if unit in given:
                     path = given[unit]
                     used.add(unit)
-                elif unit in split:
-                    path = self.root / "build" / self.build / "obj" / f"{unit_of(name)}.o"
                 paths.append(str(path))
             listed = target / f"{module}.rsp"
             listed.write_text("\n".join([*paths, edge.variables.get("rspflags", "")]), encoding="utf-8")
@@ -247,27 +178,46 @@ def refuses_a_mutant(link: BuildLink, unit: str, folder: Path) -> GateCheck:
     return GateCheck("a mutated object is refused", is_refused, detail, time.perf_counter() - started)
 
 
-def relink_with(links: Mapping[str, BuildLink], folder: Path) -> Relinked:
-    """Link every build from the checkout's objects, and one of them with a mutant."""
+def relink_with(links: Mapping[str, BuildLink], folder: Path, stale: Sequence[StaleBuild] = ()) -> Relinked:
+    """Link every build from the checkout's objects, and one of them with a mutant. `stale` are the
+    builds that are not in `links`, each of which is a check that fails."""
     build, unit = _MUTANT
+    checks = [GateCheck(f"{one.build} is up to date", False, str(one)) for one in stale]
     with ThreadPoolExecutor(len(links) + 1) as pool:
         futures = {b: pool.submit(link.link, folder / "o" / b) for b, link in links.items()}
-        mutant = pool.submit(refuses_a_mutant, links[build], unit, folder)
+        if build in links:
+            mutant = pool.submit(refuses_a_mutant, links[build], unit, folder)
         found = {b: future.result() for b, future in futures.items()}
-        checks = [mutant.result()]
+        why = f"{build} is stale and was not linked"
+        checks.append(mutant.result() if build in links else GateCheck("a mutated object is refused", None, why))
     sha1: dict[str, bool] = {}
     for b, verdicts in found.items():
         shared = [verdicts.pop(name) for name in links[b].libraries]
         checks.append(GateCheck(f"{b} build/lib", all(shared), f"{sum(shared)}/{len(shared)}"))
         sha1 |= verdicts
-    split = [f"{b} {name}" for b, names in SPLIT_INSTEAD.items() for name in names]
-    commits = ", ".join(f"{b} {link.commit[:9]}" for b, link in links.items())
-    detail = f"linked by lld-link from the objects in build/, with the project files of {commits}"
-    detail += f"; from the split original instead: {', '.join(split)}"
+    if not links:
+        return Relinked(sha1, tuple(checks), f"nothing was linked: {len(stale)} stale builds")
+    commits = ", ".join(sorted({link.commit[:9] for link in links.values()}))
+    detail = f"{len(links)} builds linked by lld-link from the objects in build/, with the project files of {commits}"
+    if edited := max(link.edited for link in links.values()):
+        detail += f" and {edited} uncommitted files on top"
+    if stale:
+        detail += f"; not linked, as stale: {', '.join(one.build for one in stale)}"
+    for b, link in links.items():
+        if newer := newer_headers(link.root, link.graph, link.inputs):
+            detail += f"; {b}: {newer}"
     return Relinked(sha1, tuple(checks), detail)
 
 
 def relink_checkout(root: Path) -> Relinked:
-    """All five builds in a temp folder, which is gone afterwards."""
+    """All five builds in a temp folder, which is gone afterwards. A build whose objects or whose
+    split are older than what they are made from is not linked."""
     with short_temp_dir(f"dp-relink:{root}") as folder:
-        return relink_with(prepare_links(root, folder, WINDOWS_BUILDS), folder)
+        stale = [one for build in WINDOWS_BUILDS if (one := stale_config(root, build))]
+        fresh = [build for build in WINDOWS_BUILDS if build not in {one.build for one in stale}]
+        links = prepare_links(root, folder, fresh) if fresh else {}
+        for build in fresh:
+            if one := stale_objects(root, build, links[build].graph, links[build].inputs):
+                stale.append(one)
+                del links[build]
+        return relink_with(links, folder, stale)

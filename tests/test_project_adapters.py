@@ -99,10 +99,16 @@ def test_bw1_gate_links_all_five_builds():
     needs(BW1_ROOT)
     before = git(BW1_ROOT, "--no-optional-locks", "status", "--porcelain")
     gate = get_adapter("bw1_adapter").run_link_gate(BW1_ROOT)
-    assert gate.passed and gate.relinked and gate.failed == (), gate.detail
-    assert len(gate.sha1) == 25 and all(gate.sha1.values())
-    assert {name.split("/")[1] for name in gate.sha1} == set(WINDOWS_BUILDS)
-    assert {check.name: check.passed for check in gate.checks}["a mutated object is refused"] is True
+    checks = {check.name: check.passed for check in gate.checks}
+    stale = {build for build in WINDOWS_BUILDS if checks.get(f"{build} is up to date") is False}
+    # What is linked is the original, whatever else the checkout's own tools say of its present state.
+    assert gate.relinked and len(gate.sha1) == 5 * len(set(WINDOWS_BUILDS) - stale) and all(gate.sha1.values())
+    assert {name.split("/")[1] for name in gate.sha1} == set(WINDOWS_BUILDS) - stale
+    if stale:
+        assert not gate.passed and ("not linked, as stale" in gate.detail or "nothing was linked" in gate.detail)
+    else:
+        assert gate.passed and gate.failed == (), gate.detail
+    assert checks["a mutated object is refused"] is (None if "BW1WCI" in stale else True)
     assert git(BW1_ROOT, "--no-optional-locks", "status", "--porcelain") == before
 
 

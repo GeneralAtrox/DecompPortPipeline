@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from core.cleanroom import assert_clean_room_path
@@ -28,6 +28,7 @@ class WaveClaim:
     objects: Mapping[tuple[str, str], FastVerifyResult]
     steps: tuple[LinkStep, ...]
     matched_before: Matched
+    items_before: Matched = field(default_factory=dict)
 
 
 def _git(root: Path, *arguments: str, given: bytes = b"") -> bytes:
@@ -95,5 +96,5 @@ def open_wave(
             hooks = hooks_since(commit, tuple(claim.files))
     return LinkedWave(
         root, versions, claim.files, UnitManifest.read(root, present), claim.functions, claim.objects,
-        claim.steps, claim.matched_before, policy, hooks, before,
+        claim.steps, claim.matched_before, policy, hooks, before, claim.items_before,
     )  # fmt: skip

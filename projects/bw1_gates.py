@@ -14,11 +14,12 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from modes.mode_a_linked import LinterHook
+from modes.mode_a_linked import LinterHook, lint_tool
 from projects.base import AdapterError, GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
 from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS, config_binaries
+from projects.bw1_minmax_check import scanned
 from projects.bw1_split_check import TIMEOUT_S as _SPLIT_TIMEOUT_S
 
 
@@ -37,10 +38,18 @@ WRITING = frozenset({"--fix", "--apply", "--verify"})  # these change or compile
 _TOOL_FOLDERS = ("tools", ".work/tools")
 # Tools that a public checkout does not have, and the pipeline's own copies of them.
 SPLIT_CHECK = "bw1_split_check.py"
+MINMAX_CHECK = "bw1_minmax_check.py"  # over the project's own minmax-scan.py, which never fails
 BUNDLED = {
     "mac-crosscheck.py": Path(__file__).resolve().with_name("bw1_mac_crosscheck.py"),
     SPLIT_CHECK: Path(__file__).resolve().with_name(SPLIT_CHECK),
+    MINMAX_CHECK: Path(__file__).resolve().with_name(MINMAX_CHECK),
 }
+CLANG_FORMAT = "clang-format.exe"
+_FORMATTED = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl"})
+# What the project's CI formats: only its own tree, and in it not the vendored GameSpy sources.
+_OWN_TREE, _VENDORED = "src/", "src/GameSpy/src/GameSpy/"
+# A review item fails too. The comparison of callees only ever gives review items, on most clean changes.
+_MAC_STRICT = ("--strict", "--no-callees")
 _TIMEOUT_S = 90.0
 _TIMEOUTS_S = {SPLIT_CHECK: _SPLIT_TIMEOUT_S}  # it runs dtk, but only over a config that changed
 _SHARED = "build/lib/"
@@ -57,11 +66,16 @@ def run_tool(root: Path, name: str, arguments: Sequence[str] = (), label: str = 
     script = next((p for f in _TOOL_FOLDERS if (p := root / f / name).is_file()), BUNDLED.get(name))
     if script is None:
         return GateCheck(label, None, "not in this checkout")
+    return _checked(root, [sys.executable, "-B", str(script), *arguments], label, _TIMEOUTS_S.get(name, _TIMEOUT_S))
+
+
+def _checked(root: Path, command: Sequence[str], label: str, limit: float) -> GateCheck:
+    """A command that says with 0 or 1 whether the check passed. Any other code is no verdict."""
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"}
-    started, limit = time.perf_counter(), _TIMEOUTS_S.get(name, _TIMEOUT_S)
+    started = time.perf_counter()
     try:
         done = subprocess.run(
-            [sys.executable, "-B", str(script), *arguments], cwd=root, env=env, shell=False,
+            list(command), cwd=root, env=env, shell=False,
             stdin=subprocess.DEVNULL, capture_output=True, timeout=limit,
         )  # fmt: skip
     except subprocess.TimeoutExpired:
@@ -73,6 +87,24 @@ def run_tool(root: Path, name: str, arguments: Sequence[str] = (), label: str = 
     return GateCheck(label, done.returncode == 0, text[-_TAIL:], seconds)
 
 
+def formatted(paths: Sequence[str]) -> tuple[str, ...]:
+    """Those of the paths that clang-format can read and that the project's CI gives it."""
+    plain = ((path, PurePosixPath(path.replace("\\", "/")).as_posix()) for path in paths)
+    return tuple(
+        path for path, name in plain
+        if PurePosixPath(name).suffix.lower() in _FORMATTED
+        and name.startswith(_OWN_TREE) and not name.startswith(_VENDORED)
+    )  # fmt: skip
+
+
+def format_check(root: Path, changed: Sequence[str]) -> GateCheck:
+    """clang-format over the changed files that are still there, as a dry run."""
+    tool = lint_tool(CLANG_FORMAT, root)
+    if tool is None:
+        return GateCheck("clang-format", None, f"no {CLANG_FORMAT} in a vetted folder: pip install clang-format")
+    return _checked(root, [str(tool), "--dry-run", "--Werror", *changed], "clang-format", _TIMEOUT_S)
+
+
 def split_checks(root: Path) -> list[tuple[str, ...]]:
     """The arguments of each split-gaps.py line in the project's CI, which names the ranges."""
     workflow = root / ".github/workflows/lint.yml"
@@ -82,37 +114,46 @@ def split_checks(root: Path) -> list[tuple[str, ...]]:
 
 
 def static_checks(root: Path, changed: Sequence[str] = ()) -> tuple[GateCheck, ...]:
-    """Every tool, side by side. `changed` are the sources that minmax-scan.py reads."""
+    """Every tool, side by side. `changed` are the files of the change, which min/max and the format are checked in;
+    a file that it deleted is left out."""
+    there = [path for path in changed if (root / path).is_file()]
     calls: list[tuple[str, Sequence[str], str]] = [
         ("review-lint.py", ("--fail",), ""),
         ("check_addr_comments.py", (), ""),
         ("check-symbols-order.py", (), ""),
         ("check-tables.py", (), ""),
-        ("mac-crosscheck.py", ("--no-callees",), ""),
+        ("mac-crosscheck.py", ("--repo", ".", "--base", "origin/main", *_MAC_STRICT), ""),
         (SPLIT_CHECK, ("--base", "origin/main"), "dtk split"),
     ]
-    if changed:
-        calls.append(("minmax-scan.py", tuple(changed), ""))
+    if sources := scanned(there):
+        calls.append((MINMAX_CHECK, ("--repo", ".", *sources), "minmax-scan"))
     for arguments in split_checks(root):
         label = " ".join(["split-gaps.py", *(word for word in arguments if word != "--check")])
         calls.append(("split-gaps.py", arguments, label))
     with ThreadPoolExecutor(6) as pool:
-        return tuple(pool.map(lambda call: run_tool(root, *call), calls))
+        form = [pool.submit(format_check, root, files)] if (files := formatted(there)) else []
+        return (*pool.map(lambda call: run_tool(root, *call), calls), *(one.result() for one in form))
 
 
 def wave_hooks(base: str, paths: Sequence[str]) -> tuple[LinterHook, ...]:
-    """The checks that the project asks of every change since the commit `base`, for Mode A."""
-    return (
+    """The checks that the project asks of every change since the commit `base`, for Mode A. A wave that changes no
+    source has no min/max to look for, and one without a file that the project formats has nothing to format."""
+    hooks = [
         LinterHook("review-lint", ("tools/review-lint.py", base, *paths, "--fail"), required=True),
-        LinterHook("minmax-scan", ("tools/minmax-scan.py", "--verify")),
         LinterHook("mac-crosscheck", (
-            "tools/mac-crosscheck.py", "--repo", ".", "--base", base,
+            "tools/mac-crosscheck.py", "--repo", ".", "--base", base, *_MAC_STRICT,
         ), required=True, bundled=BUNDLED["mac-crosscheck.py"]),
         LinterHook("dtk-split", (
             f"tools/{SPLIT_CHECK}", "--repo", ".", "--base", base,
         ), required=True, timeout_s=_SPLIT_TIMEOUT_S, bundled=BUNDLED[SPLIT_CHECK]),
-        LinterHook("clang-format", ("clang-format.exe", "--dry-run", "--Werror", *paths)),
-    )  # fmt: skip
+    ]  # fmt: skip
+    if sources := scanned(paths):
+        hooks.append(LinterHook("minmax-scan", (
+            f"tools/{MINMAX_CHECK}", "--repo", ".", "--base", base, *sources,
+        ), required=True, bundled=BUNDLED[MINMAX_CHECK]))  # fmt: skip
+    if files := formatted(paths):
+        hooks.append(LinterHook("clang-format", (CLANG_FORMAT, "--dry-run", "--Werror", *files), required=True))
+    return tuple(hooks)
 
 
 def expected_hashes(root: Path, build: str) -> dict[str, str]:

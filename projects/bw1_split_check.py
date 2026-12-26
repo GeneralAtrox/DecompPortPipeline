@@ -17,8 +17,11 @@ index included, and no game program is run: dtk reads the original as data.
   python dp.py bw1-split --repo C:/path/to/checkout --build BW1W130 --ref my-branch
   python dp.py bw1-split --repo C:/path/to/checkout --base origin/main            # each build whose config changed
 
-Exit codes: 0 idempotent, or no build's config changed; 1 not idempotent; 2 bad input; 4 no verdict: dtk, the
-original or what configure.py writes is not here, or dtk failed.
+The library objects that dtk is given are those that the configure.py of the same commit names, made again from the
+libraries in orig. So a checkout that never ran configure.py for a build, or ran it at another commit, is checked too.
+
+Exit codes: 0 idempotent, or no build's config changed; 1 not idempotent; 2 bad input; 4 no verdict: dtk or the
+original is not here, or configure.py or dtk failed.
 """
 from __future__ import annotations
 
@@ -44,6 +47,8 @@ from projects.base import AdapterError, GateCheck
 from projects.bw1_cli import add_bw1_commands
 from projects.bw1_layout import WINDOWS_BUILDS
 from projects.bw1_mac_tree import ref_problem
+from projects.bw1_project_copy import ProjectCopy, unpack
+from projects.bw1_project_copy import git_bytes as _git
 from projects.bw1_split_edits import FileEdits, edits_of
 
 DTK = "build/tools/dtk.exe"
@@ -52,7 +57,6 @@ MOST_PASSES = 3  # after a bad second one
 BAD_INPUT, NO_VERDICT = 2, 4
 TIMEOUT_S = 1200.0  # of the whole check, for the gates that run it: five builds and their merge base
 _PASS_TIMEOUT_S = 180.0
-_GIT_TIMEOUT_S = 120.0
 _AT_ONCE = 2  # builds: dtk uses every core by itself
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _WROTE = re.compile(r"\bWriting updated\s+(\S.*?)\s*$", re.MULTILINE)
@@ -160,15 +164,6 @@ def run_passes(sandbox: Path, split: Split) -> tuple[SplitPass, ...]:
 # --- the sandbox -------------------------------------------------------------------------------
 
 
-def _git(root: Path, *words: str) -> bytes:
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
-    command = ["git", "-c", "core.quotepath=off", "-c", "core.autocrlf=false", *words]
-    done = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=_GIT_TIMEOUT_S, shell=False)
-    if done.returncode:
-        raise AdapterError(f"git {' '.join(words)}: {done.stderr.decode('utf-8', 'replace').strip()}")
-    return done.stdout
-
-
 def _refuse_options(*refs: str | None) -> None:
     """Before git sees them: it would take `--output=<file>` for an option and write the file. None is the working tree."""
     for ref in refs:
@@ -202,9 +197,10 @@ def lib_objects(generated: str) -> dict[str | None, list[tuple[str, str]]]:
     return found
 
 
-def sandbox_config(text: str, objects: Mapping[str | None, Sequence[tuple[str, str]]], built: Path) -> str:
+def sandbox_config(
+    text: str, objects: Mapping[str | None, Sequence[tuple[str, str]]], built: Path, program: Path | None = None) -> str:
     """A build's config.yml for a run in another folder: whole paths to what is only read, and the library objects.
-    `symbols` and `splits` stay relative, so dtk finds and writes the copies."""
+    `symbols` and `splits` stay relative, so dtk finds and writes the copies. `program` stands in for the main one."""
     base = m[1] if (m := re.search(r"^object_base:\s*(\S+)", text, re.MULTILINE)) else "."
     whole = Path(os.path.abspath(built / base))
 
@@ -219,7 +215,7 @@ def sandbox_config(text: str, objects: Mapping[str | None, Sequence[tuple[str, s
         if line.startswith("object_base:"):
             line = f"object_base: {whole.as_posix()}"
         elif m := re.match(r"object:\s*(\S+)", line):
-            line = f"object: {Path(os.path.abspath(whole / m[1])).as_posix()}"
+            line = f"object: {(program or Path(os.path.abspath(whole / m[1]))).as_posix()}"
         elif line.startswith("modules:"):
             out += block(None)
             is_placed = True
@@ -261,15 +257,34 @@ def dtk_split(dtk: Path) -> Split:
     return split
 
 
+def split_inputs(root: Path, built: Path, build: str, ref: str | None, folder: Path) -> tuple[dict, Path | None]:
+    """The library objects that the configure.py of `ref` gives dtk, and the program that it reads, both made in `folder`
+    from the originals in `built`."""
+    unpack(root, ref, folder, ("configure.py", "tools", "config"))
+    copy = ProjectCopy(built, build, folder)
+    copy.configure()
+    listed = lib_objects((folder / "build" / build / "config.yml").read_text(encoding="utf-8"))
+    objects = {module: [(unit, copy.input(path)) for unit, path in found] for module, found in listed.items()}
+    if missing := [str(path) for found in objects.values() for _, path in found if not path.is_file()]:
+        raise AdapterError(f"{len(missing)} library objects are not here: {', '.join(missing[:3])}")
+    texts = {module: [(unit, path.as_posix()) for unit, path in found] for module, found in objects.items()}
+    return texts, copy.patched_program()
+
+
+def _built(root: Path, build: str) -> Path | None:
+    """The checkout with the build's original program: a worktree of the project has none."""
+    return next((r for r in (root, main_checkout(root)) if any((r / "orig" / build).glob("*.exe"))), None)
+
+
 def split_passes(root: Path, built: Path, build: str, ref: str | None, split: Split) -> tuple[SplitPass, ...]:
-    """The passes over one build's config, in a temp folder. `built` is the checkout with the originals and build/."""
+    """The passes over one build's config, in a temp folder. `built` is the checkout with the originals and the tools."""
     with short_temp_dir(f"dp-split:{root}:{build}:{ref}:{os.getpid()}") as sandbox:
         fill_sandbox(sandbox, root, build, ref)
         config = sandbox / "config" / build / "config.yml"
         if not config.is_file():
             raise AdapterError(f"no config/{build}/config.yml in {ref or 'the working tree'}")
-        objects = lib_objects((built / "build" / build / "config.yml").read_text(encoding="utf-8"))
-        text = sandbox_config(config.read_text(encoding="utf-8"), objects, built)
+        objects, program = split_inputs(root, built, build, ref, sandbox / "project")
+        text = sandbox_config(config.read_text(encoding="utf-8"), objects, built, program)
         (sandbox / "split.yml").write_text(text, encoding="utf-8", newline="\n")
         return run_passes(sandbox, split)
 
@@ -280,9 +295,8 @@ def check_build(root: Path, build: str, ref: str | None = None, split: Split | N
     _refuse_options(ref, base)
     label, started = f"dtk split {build}", time.perf_counter()
     try:
-        built = next((r for r in (root, main_checkout(root)) if (r / "build" / build / "config.yml").is_file()), None)
-        if built is None:
-            return GateCheck(label, None, f"no build/{build}/config.yml: run configure.py --version {build} and ninja first")
+        if (built := _built(root, build)) is None:
+            return GateCheck(label, None, f"no orig/{build}/*.exe: the original is not here")
         dtk = built / DTK
         if split is None and not dtk.is_file():
             return GateCheck(label, None, f"{dtk} is not here")

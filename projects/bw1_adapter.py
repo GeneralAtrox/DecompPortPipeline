@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 
 from compilers.catalogue import CATALOGUE
@@ -32,6 +33,7 @@ from projects.base import (
     workspace_path,
 )
 from projects.bw1_comments import COMMENTS
+from projects.bw1_data_lint import check_wave_members, lint_bw1_data, placed_in_headers
 from projects.bw1_gates import Relink, expected_hashes, game_binaries, link_gate, wave_hooks
 from projects.bw1_mac_null import check_wave_mac_annotations, lint_bw1_mac_null
 from projects.bw1_layout import (
@@ -73,8 +75,9 @@ _STYLE = StyleCard((
 _LINT = LintPolicy(
     strict_no_quirk_comments=True,
     comments=COMMENTS,
-    extra_checks=(lint_bw1_mac_null,),
-    wave_checks=(check_wave_mac_annotations,),
+    extra_checks=(lint_bw1_mac_null, lint_bw1_data),
+    wave_checks=(check_wave_mac_annotations, check_wave_members),
+    allow_tu_local_inline=False,
 )
 _RTTI_NAME = re.compile(rb"\.\?A[VU](\w+)@@\x00")
 _HEADER_FOLDER = "src/Black"
@@ -193,7 +196,8 @@ class Bw1Adapter:
         root = workspace_path(workspace)
         if claim.base is None:
             raise AdapterError("a wave of this project starts from a commit")
-        return open_wave(root, claim, WINDOWS_BUILDS, _LINT, wave_hooks)
+        policy = replace(_LINT, excuse=placed_in_headers(root))
+        return open_wave(root, claim, WINDOWS_BUILDS, policy, wave_hooks)
 
     def run_link_gate(
         self, workspace: Folder, *, changed: Sequence[str] = (),

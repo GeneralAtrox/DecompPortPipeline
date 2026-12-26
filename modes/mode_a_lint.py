@@ -21,6 +21,7 @@ from core.worker_policy import SourcePolicy, expanded_refusal
 from modes import lint_code
 from modes.lint_facts import facts_of
 from modes.lint_flow import casts, jumps
+from modes.lint_scope import dummies
 from modes.lint_text import Finding, blanked, comments, functions, joined, line_of, views
 
 SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".inl"})
@@ -53,7 +54,9 @@ class LintPolicy:
     function that was proven to need CodeWarrior's pragmas. `members` maps the name of a member to
     its type, which decides whether a cast of it hides a place in an object. `comments` are regular
     expressions, each for a whole comment, of what the project itself keeps: its version guards, its
-    macros, its headings. They only matter with `strict_no_quirk_comments`."""
+    macros, its headings. They only matter with `strict_no_quirk_comments`. Without
+    `allow_tu_local_inline` a source may add no inline function of its own. `excuse` knows a finding
+    that the rest of the project, which a text does not show, makes a note of."""
 
     strict_no_quirk_comments: bool = False
     allow_asm_opcodes: frozenset[str] = frozenset()
@@ -62,6 +65,8 @@ class LintPolicy:
     comments: tuple[str, ...] = ()
     extra_checks: tuple[ExtraCheck, ...] = ()
     wave_checks: tuple[WaveCheck, ...] = ()
+    allow_tu_local_inline: bool = True
+    excuse: Callable[[Finding], bool] | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -149,7 +154,8 @@ def lint_source(
         defined = list(functions(view))
         found += lint_code.stubs(view, defined)
         if suffix not in _INCLUDED:
-            found += lint_code.foreign_inlines(code, view, defined)
+            found += lint_code.foreign_inlines(code, view, defined, policy.allow_tu_local_inline)
+            found += dummies(whole, view)
         for function in defined:
             found += lint_code.numbered_locals(view, function)
             found += casts(view, function, policy.members, facts)
@@ -219,6 +225,8 @@ def _only_added(
     for key, one in keyed(text):
         if left[key]:
             left[key] -= 1
+            one = replace(one, severity="review")
+        elif one.severity == "ban" and policy.excuse is not None and policy.excuse(one):
             one = replace(one, severity="review")
         result.append(one)
     return tuple(result)

@@ -26,6 +26,8 @@ LINK_TOOLS = frozenset({
     "lld-link.exe", "mwldeppc.exe", "dtk.exe", "dtk-windows-x86_64.exe", "objdiff-cli.exe",
 })  # fmt: skip
 LINT_TOOLS = frozenset({"clang-format.exe"})
+_PYTHON = Path(sys.executable).parent  # of a virtual environment, it is the folder of the scripts itself
+LINT_ROOTS = (_PYTHON if _PYTHON.name.lower() == "scripts" else _PYTHON / "Scripts", *TOOL_ROOTS)  # only for LINT_TOOLS
 HOOK_FOLDERS = ("tools", ".work/tools")
 BUNDLED_FOLDER = Path(__file__).resolve().parents[1] / "projects"  # the pipeline's own copies of hooks
 SPLIT_FOLDER = "obj"  # of `build/<version>`: the objects cut out of the original
@@ -68,7 +70,9 @@ class LinterHook:
 class LinkedWave:
     """`files` are the sources and headers that the wave changed, by their path in the project.
     `functions` are what it claims in each version, and `objects` the verdict on each of them.
-    `before` are the texts of its files in the commit that it started from, see `lint_change`."""
+    `before` are the texts of its files in the commit that it started from, see `lint_change`.
+    `items_before` are the `matched_items` of its units before it, data and functions: a linked
+    program tells of functions alone, and a variable that broke keeps them all as they were."""
 
     root: Path
     versions: tuple[str, ...]
@@ -81,6 +85,7 @@ class LinkedWave:
     policy: LintPolicy = LintPolicy()
     hooks: tuple[LinterHook, ...] = ()
     before: Mapping[str, str] = field(default_factory=dict)
+    items_before: Matched = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -219,23 +224,48 @@ def hook_script(root: Path, hook: LinterHook) -> Path | None:
     return None
 
 
+def lint_tool(name: str, root: Path) -> Path | None:
+    """One of `LINT_TOOLS`, by its bare name or its whole path, from the folders that may hold it."""
+    roots = (*LINT_ROOTS, root / "build" / "tools")
+    for path in [Path(name)] if Path(name).is_absolute() else [folder / name for folder in roots]:
+        try:
+            return vet_tool(path, LINT_TOOLS, roots)
+        except ToolRefusedError:
+            continue
+    return None
+
+
 def _hook_command(root: Path, hook: LinterHook) -> list[str] | None:
     """The hook's command, or None where this machine or project does not have it."""
     first = hook.command[0]
     if not first.endswith(".py"):
-        try:
-            tool = vet_tool(first, LINT_TOOLS, (*TOOL_ROOTS, root / "build" / "tools"))
-        except ToolRefusedError:
-            return None
-        return [str(tool), *hook.command[1:]]
+        tool = lint_tool(first, root)
+        return None if tool is None else [str(tool), *hook.command[1:]]
     script = hook_script(root, hook)
     return None if script is None else [sys.executable, "-B", str(script), *hook.command[1:]]
 
 
+def item_problems(before: Matched, after: Matched | None) -> list[str]:
+    """What matched before the wave and does not now, by the section that it stands in."""
+    if after is None:
+        return ["what matched in the objects before the wave was not compared again"] if any(before.values()) else []
+    found = []
+    for version, names in before.items():
+        lost: dict[str, list[str]] = {}
+        for item in sorted(names - after.get(version, frozenset())):
+            section, _, name = item.partition(" ")
+            lost.setdefault(section, []).append(name)
+        for section, gone in lost.items():
+            found.append(f"{version}: {len(gone)} in {section} matched before and are broken: {', '.join(gone[:5])}")
+    return found
+
+
 def judge_mode_a(
-    wave: LinkedWave, matched_after: Callable[[], Matched], *, run: Runner = run_tool
-) -> ModeAVerdict:
-    """`matched_after` is asked after the link what matches now, as the project's report says."""
+    wave: LinkedWave, matched_after: Callable[[], Matched], *, run: Runner = run_tool,
+    items_after: Callable[[], Matched] | None = None,
+) -> ModeAVerdict:  # fmt: skip
+    """`matched_after` is asked after the link what matches now, as the project's report says, and
+    `items_after` what the wave's `items_before` are now. A wave with these needs both."""
     problems, lint = _cheap_problems(wave)
     if problems:
         return ModeAVerdict(False, tuple(problems), lint=lint)
@@ -245,6 +275,7 @@ def judge_mode_a(
     for version, names in wave.matched_before.items():
         if lost := sorted(names - after.get(version, frozenset())):
             problems.append(f"{version}: {len(lost)} matched before and are broken: {', '.join(lost[:5])}")
+    problems += item_problems(wave.items_before, items_after() if items_after is not None else None)
     for version in wave.versions:
         if missing := sorted(wave.functions[version] - after.get(version, frozenset())):
             problems.append(f"{version}: the report does not count {', '.join(missing[:5])}")

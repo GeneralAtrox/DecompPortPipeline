@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Iterable, Iterator, Mapping
 
+from modes.lint_scope import free_inlines
 from modes.lint_text import Finding, Function, blanked, closing, line_of, words_of
 
 ASM = re.compile(r"\b(?:asm|_asm|__asm|__asm__)\b")
@@ -66,10 +67,15 @@ def _inline_words(code: str) -> set[str]:
     return words
 
 
-def foreign_inlines(code: str, view: str, defined: Iterable[Function]) -> Iterator[Finding]:
+def foreign_inlines(
+    code: str, view: str, defined: Iterable[Function], allow_free: bool = True
+) -> Iterator[Finding]:
     """`inline int Abode::Get() {...}` in a source: the original had it in the header of the class,
-    where every other file sees it too. A class of the source's own may have such methods."""
+    where every other file sees it too. A class of the source's own may have such methods. With
+    `allow_free` off, no function of the source itself may be inline either."""
     words = _inline_words(code)
+    if not allow_free:
+        yield from free_inlines(view, defined, words)
     for function in defined:
         start = max(view.rfind(mark, 0, function.offset) for mark in ";{}") + 1
         head = view[start : view.find(function.body, function.offset)]

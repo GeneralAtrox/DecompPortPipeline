@@ -376,10 +376,12 @@ D:\DecompilePipeline\
 │   ├── lint_text.py             # C++ without comments and strings, one arm of each `#if` at a time, cut into functions
 │   ├── lint_code.py             # Tricks, decompiler names and hard-coded places that the lint refuses
 │   ├── lint_flow.py             # Member offsets written as numbers, and jumps
+│   ├── lint_scope.py            # What a source has at file scope: inline helpers of its own, and dummy variables
 │   ├── lint_facts.py            # Aliases, constants, overlays and macros that could hide a cast of `this`
 │   ├── mode_a_lint.py           # Carbon lint; what one project allows comes in as its `LintPolicy`
 │   ├── mode_a_cleanup.py        # Clean-ups without a model, each kept only where every build's bytes stay the same
 │   ├── mode_a_linked.py         # Amortized wave link gate (dtk/splat + linker + all-version build.sha1 + lint)
+│   ├── matched_items.py         # Functions and data of one unit that are the original's, by section and name
 │   ├── mode_b_object.py         # Object-level byte+relocation proof + explicit link-blocker provenance
 │   ├── mode_b_evidence.py       # Whether the words of a Mode B blocker show anything: filler and excuses do not
 │   ├── mode_b_records.py        # `state/mode_b.json`: accepted Mode B verdicts, read by the audit and the monitor
@@ -398,6 +400,7 @@ D:\DecompilePipeline\
 │   ├── mode_c_portpipeline.py   # Backend for PowerPC through PortPipeline's emulator and judge
 │   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword's emulator
 │   ├── plants_mode_a.py         # Faults that the lint, the clean-up and the link gate must reject
+│   ├── plants_scope.py          # Faults at file scope and in the data of a unit, to reject
 │   ├── plants_mode_c.py         # Candidates that behave otherwise, to reject
 │   ├── plants_mode_c_code.py    # Faults behind jump tables and in the memory that callees see, to reject
 │   └── mode_plants.py           # All of these in one table, for `dp.py audit --plant`
@@ -408,6 +411,9 @@ D:\DecompilePipeline\
 │   ├── bw1_layout.py            # Its builds, units and symbols, read from the checkout
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
 │   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage
+│   ├── bw1_minmax_check.py      # Fails on the hand-written min/max that the project's own minmax-scan.py only lists; writes nothing
+│   ├── bw1_data_lint.py         # Variables at file scope without an address comment
+│   ├── bw1_gate_plants.py       # Planted faults and controls for its gates, stale objects and variables, for `dp.py audit --plant`
 │   ├── bw1_mac_crosscheck.py    # Its Mac cross-check by command line, which `bw1_gates.py` runs where the checkout has none of its own
 │   ├── bw1_mac_check.py         # Every address comment, declaration and body that a change touches, against the Mac symbols
 │   ├── bw1_mac_absent.py        # Whether a `null` or `inlined` is false: which Mac symbols could be the same item
@@ -429,6 +435,8 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_null.py          # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `bw1_mac_usage.py`
 │   ├── bw1_mac_data_use.py      # Whether a name in a function body is a use of a global or class `static`, for `bw1_mac_null.py`
 │   ├── bw1_mac_null_plants.py   # Planted faults and positive controls for `bw1_mac_null.py`, wired into `dp.py audit --plant`
+│   ├── bw1_project_copy.py      # Its project files at a commit or as they stand, configured in a temp folder; the shared libraries made again
+│   ├── bw1_link_inputs.py       # Which of its builds are older than their sources or their split
 │   ├── bw1_relink.py            # Its five Windows builds linked again in a temp folder, against 25 SHA-1s
 │   ├── bw1_judges.py            # Ground A before the real Mode A and Mode B judges
 │   ├── ninja_graph.py           # The build edges of a `build.ninja`
@@ -564,6 +572,7 @@ D:\DecompilePipeline\
     ├── test_fast_verify_plants.py
     ├── test_formats_and_arch.py
     ├── test_header_snapshot.py
+    ├── test_mode_a_gates.py
     ├── test_idiom_index.py
     ├── test_modes_and_carbon_lint.py
     ├── test_m68k_verify_plants.py

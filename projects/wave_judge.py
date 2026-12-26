@@ -11,6 +11,7 @@ import re
 import subprocess
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 from core.schema import FastVerifyResult
@@ -144,11 +145,14 @@ def blamed(verdict: ModeAVerdict, claims: Sequence[Claim], texts: Texts) -> dict
 def judge_in_rounds(
     claims: Sequence[Claim], texts: Texts, make: MakeWave, matched_after: Callable[[], Matched],
     run: Runner, isolate: Callable[[Sequence[Claim]], Mapping[str, str]],
+    items_after: Callable[[Sequence[Claim]], Matched] | None = None,
 ) -> WaveOutcome:  # fmt: skip
-    """`isolate` finds which units a failed link is owed to: {function: reason}."""
+    """`isolate` finds which units a failed link is owed to: {function: reason}. `items_after` is
+    what matches now in the objects of the claims' units, see `LinkedWave.items_before`."""
     left, refused, rounds = list(claims), {}, []
     while left and len(rounds) < _MOST_ROUNDS:
-        verdict = judge_mode_a(make(left), matched_after, run=run)
+        items = partial(items_after, tuple(left)) if items_after is not None else None
+        verdict = judge_mode_a(make(left), matched_after, run=run, items_after=items)
         rounds.append(verdict)
         if verdict.accepted:
             return WaveOutcome(tuple(left), refused, tuple(rounds))
