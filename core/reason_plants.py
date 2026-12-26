@@ -1,19 +1,29 @@
 """Faults of what a wave says of a function that stays open: a failure without its reason, one that is
-told as another, and a reason that takes the place of what an outcome already says. All but the last
-group need no compiler: the check here is a table that answers as the real one does."""
+told as another, one that is too long for the ledger, one that takes the place of what an outcome already
+says, and a tool of Subtier 6D whose error costs all of that. All but the last two groups need no compiler:
+the check here is a table that answers as the real one does."""
 from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from arch import ArchError
 from core.attempt_fixture import OTHER, REQUEST, STARTER, Checks, Seen, wave
-from core.failure_reason import LAST_CHECK, MAX_REASON, blocker_of
+from core.failure_reason import LAST_CHECK, MAX_REASON, blocker_of, open_reason
 from core.orch import Orchestrator
+from core.orch_attempts import AttemptLedger
+from core.orch_support import read_ledger
 from core.orch_types import FunctionTask, Hooks, OrchSettings, Prepared
 from core.ram_brake import RamBrake
 from core.sandbox import CheckResult
 from core.wave_fixture import run_wave, small_spec, writes
 from formats import FormatError
+from matching import subtier_6d
+from matching.cxx_source import SourceError
+from matching.multi_ver import CompileError
+from matching.variant_compile import FunctionBackend, MatchGoal
 
 _MSVC = "work.cpp\nC:\\tmp\\dp-1a2b\\work.cpp(3) : error C2065: 'param_2' : undeclared identifier"
 _DIFF = "V1: 41.50% match\nreloc 0x4: `_a` in place of `_b`\n\n  mov eax, 1 | mov eax, 2"
@@ -45,6 +55,11 @@ _ANSWERS = {
 }  # fmt: skip
 
 
+def _is_reason(text: str) -> bool:
+    """Whether the ledger can hold it as one line."""
+    return 0 < len(text) <= MAX_REASON and text.isascii() and text.isprintable()
+
+
 def _wave(folder: Path, name: str, detail: str, ratio: float = 0.0, *script: str, **options: object) -> Seen:
     home = folder / name
     home.mkdir()
@@ -72,8 +87,7 @@ def kind_plants(folder: Path) -> tuple[Checks, Checks]:
     }
     for number, (name, detail) in enumerate(odd.items()):
         reason = _wave(folder, f"o{number}", detail).entry.reason
-        is_line = len(reason) <= MAX_REASON and reason.isascii() and reason.isprintable()
-        faults[f"{name} is told as it came"] = not is_line
+        faults[f"{name} is told as it came"] = not _is_reason(reason)
         controls[f"{name}: the error is told"] = "error C2065" in reason
         faults[f"{name} is told another way the next time"] = (
             _wave(folder, f"again{number}", detail).entry.reason != reason
@@ -113,18 +127,123 @@ def kept_plants(folder: Path) -> tuple[Checks, Checks]:
     return faults, controls
 
 
+def absent_plants(folder: Path) -> tuple[Checks, Checks]:
+    """Absent compilers together with what the last source did: neither may cost the other its place."""
+    faults, controls = {}, {}
+    error = f"V1: exit code 2: work.cpp(1) : error C2065: {'x' * 500}"
+    for count in (1, 12, 30, 200):
+        absent = f"no compiler here for {', '.join(f'V{number}' for number in range(count))}"
+        for name, check in (
+            ("a long error", CheckResult(0.0, builds=("W1",), detail=error)),
+            ("a refusal", CheckResult(0.0, detail="compile failed: not compiled: inline assembler: __asm")),
+            ("a near miss", CheckResult(0.4, builds=("W1",), detail=_DIFF)),
+        ):
+            reason, shown = open_reason(absent, check), f"{count} absent compilers and {name}"
+            faults[f"{shown}: too long a reason"] = not _is_reason(reason)
+            is_told = f"; {LAST_CHECK}" in reason
+            faults[f"{shown}: the last check is lost or made up"] = is_told != (name != "a near miss")
+            controls[f"{shown}: the compilers come first"] = absent.startswith(blocker_of(reason).rstrip("."))
+    refusal = "not compiled: inline assembler: __asm"
+    names = tuple(f"V{number}" for number in range(9, 60))
+    for name, missing in (("one", names[:1]), ("many", names)):
+        entry = _wave(folder, f"refused {name}", f"compile failed: {refusal}", missing_builds=missing).entry
+        faults[f"{name} absent: the refusal is not told"] = not entry.reason.endswith(LAST_CHECK + refusal)
+        entry = _wave(folder, f"exact {name}", "", 1.0, missing_builds=missing).entry
+        faults[f"{name} absent: too long a reason of an exact source"] = not _is_reason(entry.reason)
+        controls[f"{name} absent: it is capped"] = entry.outcome == "MODE_B_CAPPED"
+    nothing = "no build of it has a compiler on this machine"
+    entry = _wave(folder, "no build", nothing, missing_builds=("V9",)).entry
+    controls["that nothing was compiled is said once"] = entry.reason == "no compiler here for V9"
+    return faults, controls
+
+
 def raised_plants(folder: Path) -> tuple[Checks, Checks]:
     """The check of a real wave raises where an object has no such function."""
+    faults, controls = {}, {}
+    for number, (name, text) in enumerate({
+        "a short error": "no symbol 'f' in work.obj",
+        "a long error": "no symbol 'f' in work.obj" + ", nor in another" * 90,
+        "an error of many lines": "no symbol 'f' in work.obj\r\n\tb\xe4d \u202e\x1b[31m\nmore",
+    }.items()):  # fmt: skip
 
-    def check(task: FunctionTask, data: bytes) -> CheckResult:
-        raise FormatError("no symbol 'f' in work.obj")
+        def check(task: FunctionTask, data: bytes, text: str = text) -> CheckResult:
+            raise FormatError(text)
 
-    hooks = Hooks(lambda task: Prepared(STARTER, "# f\n", "", "pass\n"), check)
-    waves = Orchestrator(hooks, folder, OrchSettings(), ram_brake=RamBrake(sampler=lambda: 10.0))
-    entry = waves.run_wave([FunctionTask("f")]).entries["f"]
-    return {"the error is swallowed": "no symbol 'f'" not in entry.reason}, {
-        "the function is open": not entry.is_match
-    }
+        hooks = Hooks(lambda task: Prepared(STARTER, "# f\n", "", "pass\n"), check)
+        home = folder / str(number)
+        home.mkdir()
+        waves = Orchestrator(hooks, home, OrchSettings(), ram_brake=RamBrake(sampler=lambda: 10.0))
+        entry = waves.run_wave([FunctionTask("f")]).entries["f"]
+        faults[f"{name} is swallowed"] = "FormatError: no symbol 'f' in work.obj" not in entry.reason
+        faults[f"{name} is no line of the ledger"] = not _is_reason(entry.reason)
+        controls[f"{name}: the function is open"] = not entry.is_match
+    return faults, controls
+
+
+def tool_plants(folder: Path) -> tuple[Checks, Checks]:
+    """What a source makes the tools of 6B and 6D raise is no failure of these tools."""
+    faults, controls = {}, {}
+
+    def raised(call: Callable[[], object]) -> object:
+        try:
+            return call()
+        except Exception as error:
+            return error
+
+    known = {"arch": "x86_32", "compiler": "msvc6.5_sp5"}
+    tied = SimpleNamespace(source=STARTER, closed_by=None, stage="none", start=None)
+    for error in (CompileError("C2065"), SourceError("f"), FormatError("no symbol 'f'"), ArchError("bad code")):
+
+        def fails(*_: object, error: Exception = error, **__: object) -> None:
+            raise error
+
+        name, first = type(error).__name__, subtier_6d.BuildInput("V1", FunctionBackend(fails), MatchGoal(None, "f"))
+        offered = raised(lambda: list(subtier_6d.proposals(STARTER, [first], **known)))
+        faults[f"{name} of the first compile ends the wave of the function"] = offered != []
+        faults[f"{name} of the doctor's compile does"] = (
+            raised(lambda: subtier_6d.doctor_round(STARTER, first, **known)) is not None
+        )
+        tied.result = SimpleNamespace(source=STARTER)
+        with (
+            patch.object(subtier_6d, "permute_near_miss", lambda *_, **__: tied),
+            patch.object(subtier_6d, "_is_tied", lambda _: True),
+            patch.object(subtier_6d, "_site", lambda *_: None),
+            patch.object(subtier_6d, "solve_builds", fails),
+        ):
+            offered = raised(lambda: list(subtier_6d.proposals(STARTER, [first], **known)))
+        faults[f"{name} of the tie-break solver costs what the permuter found"] = (
+            not isinstance(offered, list) or [one.source for one in offered] != [STARTER]
+        )
+    with patch.object(subtier_6d, "permute_near_miss", side_effect=KeyError("a bug")):
+        controls["a fault of the tools' own is not hidden"] = isinstance(
+            raised(lambda: list(subtier_6d.proposals(STARTER, [first], **known))), KeyError
+        )
+    return faults, controls
+
+
+def lost_plants(folder: Path) -> tuple[Checks, Checks]:
+    """MSVC 6 and Subtier 6D over sources that compile to an object without the function."""
+    wanted, starter = "int f(int a) { return a * 3 + 7; }\n", "int g;\n"
+    faults, controls = {}, {}
+    for number, (name, facts) in enumerate({
+        "an open function": {}, "a capped one": {"mode_cap": "mode_b"}, "one that lacks a compiler": {"missing_builds": ("V9",)},
+    }.items()):  # fmt: skip
+        home = folder / str(number)
+        worker = writes("int f(float a) { return 0; }\n") if not facts else None
+        seen = run_wave(home, small_spec(home, wanted, starter, **facts), worker, tools=True)
+        entry, said = seen.entry, f"{LAST_CHECK}V1: FormatError: no symbol '?f@@YAHH@Z' in work.obj"
+        absent = "no compiler here for V9; " if "missing_builds" in facts else ""
+        faults[f"{name}: the error takes the place of the last check"] = entry.reason != absent + said
+        faults[f"{name}: it changes the outcome"] = entry.outcome != ("MODE_B_CAPPED" if facts else "UNMATCHED")
+        faults[f"{name}: its best source is not kept"] = not AttemptLedger(home).history(_only_id(home))
+        controls[f"{name}: the ledger has the same"] = seen.kept == entry
+        if worker:
+            faults["what the worker spent is forgotten"] = not (entry.attempts and entry.output_tokens)
+    return faults, controls
+
+
+def _only_id(home: Path) -> str:
+    return next(iter(read_ledger(home).functions))
 
 
 def compiled_reason_plants(folder: Path) -> tuple[Checks, Checks]:
@@ -149,6 +268,7 @@ def compiled_reason_plants(folder: Path) -> tuple[Checks, Checks]:
 
 
 REASON_GROUPS: dict[str, Callable[[Path], tuple[Checks, Checks]]] = {
-    "reason kinds": kind_plants, "reason kept": kept_plants, "reason raised": raised_plants,
+    "reason kinds": kind_plants, "reason kept": kept_plants, "reason absent": absent_plants,
+    "reason raised": raised_plants, "reason tools": tool_plants, "reason lost msvc": lost_plants,
     "reason msvc": compiled_reason_plants,
 }  # fmt: skip

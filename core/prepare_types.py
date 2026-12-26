@@ -16,7 +16,7 @@ from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError, require
 from core.header_index import HeaderTree
 from core.header_members import KEYWORDS, type_refs
-from core.header_parse import Decl, Macro, declarator_names
+from core.header_parse import UNREAD, Decl, Macro, declarator_names
 from core.header_snapshot import load_snapshot, snapshot_root, verify_snapshot_intact
 from core.header_sources import HeaderSources
 from core.idiom_index import Features
@@ -26,6 +26,7 @@ from core.onboard_headers import current_wave, header_roots
 from core.prepare_inputs import scope_of
 from matching.dossier import MAX_HINT_BYTES, InlineFunction, inline_functions, inline_hint, macro_hint
 from matching.starter import codewarrior_parameters, pretty_name
+from matching.starter_signature import is_operator, name_pattern
 from symbols.neutral_names import neutral_name
 
 MAX_TYPE_LINES = 60
@@ -175,16 +176,22 @@ class Types:
         return self._lines(scope_of(name))
 
     def header_of(self, name: str) -> tuple[str, ...]:
-        """The same header uncut, or the headers that write of a function without a class. That is no
-        text for a dossier: a starter's prototype is looked for in it."""
+        """The same header uncut, or the active code of the headers that declare or call a function
+        without a class. That is no text for a dossier: a starter's prototype is looked for in it."""
         if scope := scope_of(name):
             self._lines(scope)
             return self._uncut.get(scope, ())
-        sources, own = self._tree and self._tree.sources, neutral_name(name) or name
-        if sources and own not in self._uncut:
-            found = [sources.texts[path] for path, words in sources.words.items() if own in words]
-            self._uncut[own] = tuple(line for text in found for line in text.splitlines())
-        return self._uncut.get(own, ())
+        own = neutral_name(name)
+        if self._tree is None or not own:
+            return ()
+        key = f"{own}()"  # a class may have the same name
+        if key not in self._uncut:
+            word, named = "operator" if is_operator(own) else own, re.compile(name_pattern(own))
+            files = [path for path, words in self._tree.sources.words.items() if word in words]
+            codes = [self._tree.files[path].code.replace(UNREAD, " ") for path in files]
+            lines = (line for code in codes if named.search(code) for line in code.splitlines())
+            self._uncut[key] = tuple(line for line in lines if line.strip())
+        return self._uncut[key]
 
     def _lines(self, scope: str) -> tuple[str, ...]:
         if self._tree is None or not scope:

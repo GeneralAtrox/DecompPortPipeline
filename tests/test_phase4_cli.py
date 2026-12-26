@@ -30,10 +30,10 @@ CASE = next(case for case in NEAR_MISSES if case.name == "store-run")  # it refe
 pytestmark = pytest.mark.skipif(not has_msvc(), reason="MSVC 6 of bw1-decomp is not here")
 
 
-def run(*args: str) -> subprocess.CompletedProcess:
+def run(*args: str, timeout_s: float = 600) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-B", str(REPO / "dp.py"), *args],
-        capture_output=True, text=True, timeout=600, shell=False, cwd=REPO,
+        capture_output=True, text=True, timeout=timeout_s, shell=False, cwd=REPO,
     )  # fmt: skip
 
 
@@ -76,7 +76,8 @@ def passes(memo: VerdictMemo) -> int:
 @pytest.mark.plant
 @pytest.mark.parametrize("command", ["permute", "wave"])
 def test_plant_gate_rejects_every_fault(command):
-    result = run(command, "--plant", "--json")
+    # Thousands of compiles, one after the other: 1,000 to 1,500 s on a busy host.
+    result = run(command, "--plant", "--json", timeout_s=3600)
     assert result.returncode == 0, result.stdout + result.stderr
     report = json.loads(result.stdout)
     assert report["passed"] and report["planted"] >= 48
@@ -182,7 +183,7 @@ def test_dp_wave_says_why_a_function_stays_open(work):
     row = json.loads((packets / "index.json").read_bytes())["functions"][0]
     for starter, said in (
         ("int f(Town* town) { return 0; }\n", "last check: V1: compile error: work.cpp(1) : error C"),
-        ("int g;\n", "FormatError: no symbol "),  # 6D raises it
+        ("int g;\n", "last check: V1: FormatError: no symbol "),
     ):
         (packets / row["starter"]).write_text(starter, encoding="utf-8")
         shown = run("wave", "--project", str(path))

@@ -271,3 +271,18 @@ def test_a_prototype_is_found_behind_the_lines_that_a_dossier_has_room_for(work)
         assert prototype_of(symbol, pretty_name(symbol), types.header_of(symbol)).head == wanted
     assert types.header_of("?Make@Nowhere@@SA_NXZ") == () == types.header_of("?Nothing@@YAXXZ")
     assert Types([], {}).header_of("?IsNear@@YA_NPAVTown@@M@Z") == ()
+
+
+def test_a_prototype_is_not_taken_from_a_comment_or_from_the_body_of_a_macro(work):
+    text = (
+        "/* int Go(int old); */\n#define DECLARE \\\n    int Go(int broken); \\\n    void* operator new(size_t broken);\n"
+        "// void* operator new(size_t older);\nint Go(int /* int Go(int no); */ now);\nvoid* operator new(size_t size);\n"
+    )
+    (work / "Go.h").write_text(text, encoding="utf-8")
+    (work / "Only.h").write_text("// int Gone(int a);\nint Goner(int a);\n", encoding="utf-8")
+    types = Types([work], {})
+    for symbol, wanted in (("?Go@@YAHH@Z", "int Go(int now)"), ("??2@YAPAXI@Z", "void* operator new(size_t size)")):
+        lines = types.header_of(symbol)
+        assert "broken" not in "".join(lines) and "old" not in "".join(lines), lines
+        assert prototype_of(symbol, pretty_name(symbol), lines).head == wanted
+    assert types.header_of("?Gone@@YAHH@Z") == ()

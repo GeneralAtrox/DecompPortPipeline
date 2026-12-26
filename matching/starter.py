@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from typing import Mapping, Sequence
 
 from core.broker_zword import is_placeholder_pseudocode
-from matching.starter_body import WRITTEN, with_prototype
-from matching.starter_signature import prototype_of
+from matching.starter_body import WRITTEN, masked, restored, with_prototype
+from matching.starter_signature import prototype_of, shape_of
 from symbols.neutral_names import neutral_name
 
 _PLACE = re.compile(
@@ -28,6 +28,11 @@ _GHIDRA_TYPES = {
 }  # fmt: skip
 _GHIDRA_TYPE = re.compile(r"\b(" + "|".join(_GHIDRA_TYPES) + r")\b")
 _MSVC_THISCALL = re.compile(r"@@[A-V][A-D]?E")
+_PLACE_OF_THIS = r"\(\s*((?:%s)*)([A-Za-z_][\w: ]*?[\s*&]+)(%s)\s*(?:,\s*|(?=\)))"
+_THIS_IN_REGISTER = re.compile(_PLACE_OF_THIS % ("(?!)", "param_1|ecx"))
+# On the stack it is the first word, whatever registers a draft lists ahead of it.
+_THIS_ON_STACK = re.compile(_PLACE_OF_THIS % (r"[^(),]*\b(?:ecx|edx)\s*,\s*", r"[A-Za-z_]\w*"))
+_NO_FIRST_WORD = re.compile(r"ecx|edx|this|stack_(?!4$)\w+|param_(?!1$)\d+|arg(?!_?0$)\w+")
 _UNSURE = re.compile(r"__opaque|unknown_\w+|/\* WARNING|halt_baddata|unaff_|in_[A-Z]{2,3}\b")
 _CW_BASIC = {
     "v": "void", "b": "bool", "c": "char", "s": "short", "i": "int", "l": "long",
@@ -157,14 +162,17 @@ def _split_signature(code: str) -> tuple[str, str]:
     return (head, brace + body) if brace else ("", code)
 
 
-def _give_this(code: str) -> str:
-    """Make a member function of it: the first parameter becomes `this`."""
+def _give_this(code: str, is_on_stack: bool = False) -> str:
+    """Make a member function of it: the first parameter becomes `this`. That is one in a register,
+    unless the function has it `is_on_stack`."""
     head, body = _split_signature(code)
-    declared = re.search(r"\(\s*([A-Za-z_][\w ]*?[\s*]+)(param_1|ecx)\s*(?:,\s*|(?=\)))", head)
-    if not declared:
+    declared = (_THIS_ON_STACK if is_on_stack else _THIS_IN_REGISTER).search(head)
+    if not declared or re.search(r"\bthis\b", head) or _NO_FIRST_WORD.fullmatch(declared[3]) and is_on_stack:
         return code
-    kind, name = declared[1].strip(), declared[2]
-    head = head[: declared.start()] + "(" + head[declared.end() :]
+    if not is_on_stack and "__stdcall" in head:  # Ghidra found nothing in `ecx`: all that it lists is real
+        return code
+    kind, name = declared[2].strip(), declared[3]
+    head = re.sub(r",\s*\)", ")", f"{head[: declared.start()]}({declared[1]}{head[declared.end() :]}")
     head = re.sub(r"__(?:thiscall|fastcall)\s+", "", head)
     if re.search(WRITTEN.format(name=name), body):  # `this` itself cannot be written
         body = re.sub(rf"\b{name}\b", "cursor", body)
@@ -306,16 +314,20 @@ def synthesize_starter(
         unsure = bool(_UNSURE.search(code))
         own = re.compile(rf"\b(?:FUN_|sub_)0*{va:x}\b", re.IGNORECASE)
         code = own.sub(lambda _: display, code)
-        if symbol_name.startswith("?"):  # the mangled name says; a decompiler only guesses
+        code, aside = masked(code)  # a word in a comment or a literal is no parameter and no type
+        shape = shape_of(symbol_name) if symbol_name.startswith("?") else None
+        if shape:  # the mangled name says; a decompiler only guesses
+            member = bool(class_name) and shape.is_member
+        elif symbol_name.startswith("?"):
             member = bool(class_name) and bool(_MSVC_THISCALL.search(symbol_name))
         else:
             member = bool(class_name) and ("__thiscall" in code or bool(prototype and prototype.is_member))
         if member:
-            code = _give_this(code)
+            code = _give_this(code, bool(shape and shape.has_this_on_stack))
         if prototype is None:
             known = declared_names(types, display, None if parameters is None else len(parameters))
             code = _name_parameters(code, member, known, parameters or (), local_names or {})
-        code = _GHIDRA_TYPE.sub(lambda m: _GHIDRA_TYPES[m[1]], code)
+        code = restored(_GHIDRA_TYPE.sub(lambda m: _GHIDRA_TYPES[m[1]], code), aside)
         code = name_places(code, symbols)
         confidence -= 0.15 if unsure else 0.0
     if prototype is not None:  # last, as nothing above may touch the words of a header

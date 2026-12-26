@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from core.failure_reason import open_reason
+from core.failure_reason import clipped, open_reason
 from core.header_requests import enqueue_request
 from core.orch_support import with_backoff
 from core.orch_types import (
@@ -65,7 +65,7 @@ def match_function(
 
     def matched(outcome: Outcome, source: bytes, check: CheckResult, closed_by: str) -> Match:
         if absent:
-            reason = f"it matches in the other builds, but {absent}"
+            reason = clipped(f"it matches in the other builds, but {absent}")
             return stopped("MODE_B_CAPPED", 1.0, reason, best=Candidate(source, check))
         closed = tuple(sorted({*check.builds, *task.twin_builds}))
         entry = LedgerEntry(outcome, 1.0, closed, closed_by=closed_by, **spent)
