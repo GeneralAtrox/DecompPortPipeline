@@ -3,16 +3,23 @@
 The brake is waited for before a slot is taken, never while one is held, so a waiting caller cannot
 block the workers whose exit would free memory. With a slot in hand, a caller only looks once more
 whether the RAM is still clear, and gives the slot back if not.
+
+A refusal names the processes that hold the most RAM, as the hog is often not one of ours. They are
+only read, never touched.
 """
 from __future__ import annotations
 
+import re
 import threading
 import time
-from typing import Callable
+from collections import defaultdict
+from typing import Callable, Sequence
 
 import psutil
 
 DEFAULT_RAM_BRAKE_PCT = 85.0
+_GB = 1 << 30
+_MAX_NAME = 40
 
 
 class RamBrakeTimeoutError(TimeoutError):
@@ -23,14 +30,68 @@ def host_ram_percent() -> float:
     return psutil.virtual_memory().percent
 
 
+def _plain_name(name: str | None) -> str:
+    """A process name as short printable ASCII, so that it cannot break up a one-line message."""
+    text = re.sub(r"[^ -~]", "?", name or "").strip() or "?"
+    return text if len(text) <= _MAX_NAME else text[: _MAX_NAME - 3] + "..."
+
+
+def top_ram_consumers(limit: int = 5) -> tuple[tuple[str, int], ...]:
+    """The largest holders of RAM and their resident bytes, largest first. Processes of one name
+    count as one, `python.exe x12`, which tells one hog from many workers.
+
+    It takes seconds on a busy Windows host, as psutil reads each protected process the slow way.
+    Those are kept, for the hog may be a service: call this only to explain a refusal."""
+    sizes: dict[str, list[int]] = defaultdict(list)
+    # Without `attrs`: an error those raise inside process_iter would end the whole iteration.
+    for process in psutil.process_iter():
+        try:
+            name, rss = _plain_name(process.name()), process.memory_info().rss
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+            continue  # it ended, or is protected
+        if rss > 0:
+            sizes[name].append(rss)
+    totals = [
+        (f"{name} x{len(each)}" if len(each) > 1 else name, sum(each))
+        for name, each in sizes.items()
+    ]
+    return tuple(sorted(totals, key=lambda item: (-item[1], item[0]))[: max(limit, 0)])
+
+
+def format_ram_pressure(
+    *,
+    top_consumers: Callable[[], Sequence[tuple[str, int]]] = top_ram_consumers,
+    vm: Callable[[], object] = psutil.virtual_memory,
+) -> str:
+    """`2.08 GB free / 31.46 GB total; top RSS: a.exe=14.1 GB, ...`. It explains an error that is
+    about to be raised, so a part that cannot be read is left out instead of raising."""
+    parts = []
+    try:
+        memory = vm()
+        parts.append(f"{memory.available / _GB:.2f} GB free / {memory.total / _GB:.2f} GB total")
+    except Exception:
+        pass
+    try:
+        if top := ", ".join(f"{name}={rss / _GB:.1f} GB" for name, rss in top_consumers()):
+            parts.append(f"top RSS: {top}")
+    except Exception:
+        pass
+    return "; ".join(parts)
+
+
 class RamBrake:
-    """Hold back new work while the host's RAM use is at or above `threshold_pct`."""
+    """Hold back new work while the host's RAM use is at or above `threshold_pct`.
+
+    `diagnostic` gives the text that a refusal adds in brackets. Its default reads the live host,
+    and only for the live sampler: a made-up RAM use has nothing to do with the host's processes.
+    """
 
     def __init__(
         self,
         threshold_pct: float = DEFAULT_RAM_BRAKE_PCT,
         sampler: Callable[[], float] = host_ram_percent,
         *,
+        diagnostic: Callable[[], str] | None = None,
         timeout_s: float = 60.0,
         first_delay_s: float = 0.05,
         max_delay_s: float = 1.0,
@@ -43,6 +104,9 @@ class RamBrake:
             raise ValueError("RAM brake timeout and delays must be positive and ordered")
         self.threshold_pct, self.timeout_s = float(threshold_pct), timeout_s
         self._sampler, self._clock, self._sleep = sampler, clock, sleep
+        if diagnostic is None and sampler is host_ram_percent:
+            diagnostic = format_ram_pressure
+        self._diagnostic = diagnostic
         self._first_delay, self._max_delay = first_delay_s, max_delay_s
         self._lock = threading.Lock()
         self._reliefs: list[Callable[[], object]] = []
@@ -59,6 +123,14 @@ class RamBrake:
     def is_clear(self) -> bool:
         """Whether RAM is below the limit now, without waiting."""
         return self._sampler() < self.threshold_pct
+
+    def describe_pressure(self) -> str:
+        """` (what holds the RAM)` to end an error message with, or nothing. Never raises."""
+        try:
+            text = self._diagnostic() if self._diagnostic else ""
+        except Exception:
+            return ""  # the refusal matters more than its explanation
+        return f" ({text})" if text else ""
 
     def admit(self, timeout_s: float | None = None) -> float:
         """Return the seconds waited once RAM is below the limit, else RamBrakeTimeoutError."""
@@ -83,7 +155,7 @@ class RamBrake:
                     self.waited_s += waited
                 raise RamBrakeTimeoutError(
                     f"host RAM at {used:.1f}% stayed at or above {self.threshold_pct:.0f}% "
-                    f"for {waited:.1f} s"
+                    f"for {waited:.1f} s{self.describe_pressure()}"
                 )
             self._sleep(min(delay, max(limit - waited, 0.001)))
             delay = min(delay * 2, self._max_delay)
