@@ -15,8 +15,10 @@ from functools import cached_property
 from typing import Mapping
 
 from formats.base import FormatError
+from formats.xenon_names import STATED
 from formats.xenon_pe import SymbolOverlay, XenonImage
 from matching.x360_code import POOL, CompiledFunction, Target, is_anonymous, is_literal
+from matching.x360_names import SourceName, labelled_name
 from matching.x360_unit import CompiledCode, is_same_code
 
 INSTRUCTION, DS_FORM = "insn_mismatch", "ds_subopcode_mismatch"
@@ -27,7 +29,6 @@ UNPROVEN, OVERLAP = "unproven_static_address", "overlapping_data"
 ANCHOR = "anchor_offset_mismatch"
 
 _ALIGNED = re.compile(r"__(?:xmm|vmx)@")
-STATED = re.compile(r"(?:lbl|fn|sub|FUN|DAT|PTR|dword|unk|loc|data|off|flt|byte)_(?:0x)?(8[0-9A-Fa-f]{7})(?![0-9A-Fa-f])")
 HASH = re.compile(r"\?A0x[0-9a-fA-F]+")  # of an unnamed namespace: made from the path of the file
 
 
@@ -61,11 +62,13 @@ class KnownNames:
         return found
 
     @cached_property
-    def labelled(self) -> Mapping[str, tuple[int, ...]]:
-        """Addresses by the name in the source, for functions of which that is all that is known."""
-        found: dict[str, tuple[int, ...]] = {}
+    def labelled(self) -> Mapping[str | SourceName, tuple[int, ...]]:
+        """Addresses by the name in the source, for functions of which that is all that is known: as
+        the project writes it, and as it is read."""
+        found: dict[str | SourceName, tuple[int, ...]] = {}
         for va, label in self.overlay.labels.items():
-            found[label] = (*found.get(label, ()), va)
+            for name in {label, labelled_name(label)} - {None}:
+                found[name] = (*found.get(name, ()), va)
         return found
 
     def mapped(self, name: str) -> int | None:

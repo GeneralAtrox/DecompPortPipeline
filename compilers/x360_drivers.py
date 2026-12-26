@@ -43,8 +43,8 @@ _HEADERS, _SOURCES = "i", "s"  # apart, so that `#include` only finds a header b
 _INCLUDED = re.compile(r"^Note: including file:[ \t]*(.*?)[ \t]*\r?(?:\n|\Z)", re.M)
 _UNIT, _MAP, _DLL, _PDB = "unit", "out.map", "out.dll", "out.pdb"
 _FLAG = re.compile(
-    r"/(?:O[12xdstiygb][0-9a-z-]*|O[uzc]|G[A-Za-z][0-9A-Za-z-]*|fp:(?:fast|precise|strict|except-?)"
-    r"|EH[a-z-]+|QV[A-Z0-9]+|Q[a-z][A-Za-z0-9-]*|Z7|Zp\d*|Z[acel][A-Za-z:_-]*|J|W[0-4Xx]|wd\d+|T[CP]"
+    r"/(?:O[12xdstiygb][0-9a-z-]*|O[uzc]|G(?:[yLSFRXT]-?|[defrzAZ]|s\d*)|fp:(?:fast|precise|strict|except-?)"
+    r"|EH[a-z-]+|QV[A-Z0-9]+|Q[a-z][A-Za-z0-9-]*|Z7|Zp(?:1|2|4|8|16)?|Z[ael]|Zc:(?:wchar_t|forScope|auto|trigraphs)-?|J|W[0-4Xx]|wd\d+|T[CP]"
     r"|D[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_.]*)?|U[A-Za-z_][A-Za-z0-9_]*|vm[a-z]|arch:[A-Za-z0-9]+)"
 )
 _LINK_FLAGS = (
@@ -229,12 +229,13 @@ class Stage:
         headers: Mapping[str, str | bytes] | None = None,
         *,
         is_c: bool = False,
+        unit: str = _UNIT,
     ) -> Compiled:
-        """`headers` are by the name in `#include`. Raises CompileError with the messages, or
-        CompilerUnavailable if the compiler itself fails."""
+        """`headers` are by the name in `#include`, and `unit` is what the file is called. Raises
+        CompileError with the messages, or CompilerUnavailable if the compiler itself fails."""
         check_flags(flags)
         with self._lock:
-            return self._compile(source, flags, headers or {}, is_c)
+            return self._compile(source, flags, headers or {}, is_c, unit)
 
     def compile_ltcg_harness(
         self,

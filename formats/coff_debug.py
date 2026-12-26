@@ -74,12 +74,12 @@ def declared_variables(unit: ObjectUnit) -> tuple[tuple[str, str, str], ...]:
 
 def function_files(unit: ObjectUnit) -> dict[str, str]:
     """The source file of each function that has lines in the debug data (/Z7), in lower case."""
-    files, lines = _files(unit)
-    return {name: files[file] for name, file in lines.items() if file in files}
+    return {name: file for name, (file, _, _) in function_lines(unit).items()}
 
 
-def _files(unit: ObjectUnit) -> tuple[Mapping[int, str], Mapping[str, int]]:
-    """({file: path}, {function: file of its first line})."""
+def function_lines(unit: ObjectUnit) -> dict[str, tuple[str, int, int]]:
+    """(source file, first line, last line) of each function that has lines in the debug data. Those
+    of other files, which code that was expanded into it has, do not count."""
     strings, checksums, lines = b"", b"", {}
     for index, data, kind, start, size in _parts(unit):
         places = unit.debug_places.get(index, {})
@@ -88,11 +88,29 @@ def _files(unit: ObjectUnit) -> tuple[Mapping[int, str], Mapping[str, int]]:
         elif kind == _CHECKSUMS:
             checksums = data[start : start + size]
         elif kind == _LINES and size >= 24 and start in places:
-            lines[unit.symbols[places[start]].name] = struct.unpack_from("<I", data, start + 12)[0]
+            lines[unit.symbols[places[start]].name] = _line_range(data, start + 12, min(start + size, len(data)))
+    files = _files(strings, checksums)
+    return {name: (files[file], *rest) for name, (file, *rest) in lines.items() if file in files}
+
+
+def _line_range(data: bytes, at: int, end: int) -> tuple[int, int, int]:
+    """(file of the first line, first line, last line). Each block has a file, how many lines and
+    how many bytes, and then an offset and a line for each."""
+    own, found = struct.unpack_from("<I", data, at)[0], []
+    while at + 12 <= end:
+        file, count, size = struct.unpack_from("<III", data, at)
+        rows = range(at + 12, min(at + 12 + 8 * count, end - 7), 8)
+        if file == own:
+            found += [struct.unpack_from("<I", data, row + 4)[0] & 0xFFFFFF for row in rows]
+        at += max(size, 12)
+    return own, found[0] if found else 0, max(found, default=0)
+
+
+def _files(strings: bytes, checksums: bytes) -> dict[int, str]:
     files, at = {}, 0
     while at + 6 <= len(checksums):
         offset, length = struct.unpack_from("<IB", checksums, at)
         end = strings.find(b"\0", offset)
         files[at] = strings[offset:end].decode("latin-1").replace("/", "\\").casefold()
         at += 6 + length + 3 & ~3
-    return files, lines
+    return files

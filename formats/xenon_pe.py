@@ -17,6 +17,7 @@ from typing import Iterable, Iterator, Mapping
 from core.cleanroom import assert_clean_room_path
 from formats.base import BinaryImage, FormatError, SectionView, SymbolDef, take
 from formats.coff_ppc import ARCH, MACHINE
+from formats.xenon_names import is_placeholder
 from formats.xenon_pdata import PdataTable, millicode_symbols, parse_pdata
 
 LOAD_BASE = 0x82000000  # where every title runs
@@ -279,7 +280,7 @@ def read_overlays(paths: Iterable[str | Path]) -> SymbolOverlay:
                     functions.setdefault(va, int(value.get("size") or 0))
                     for name in value.get("public") or ():
                         add(name, va)
-                    if value.get("name") and not value.get("public"):
+                    if value.get("name") and all(map(is_placeholder, value.get("public") or ())):
                         labels[va] = str(value["name"])
         except (KeyError, TypeError, ValueError, AttributeError) as error:
             raise FormatError(f"{source}: not a symbol file that is understood: {error!r}") from error

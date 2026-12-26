@@ -16,6 +16,7 @@ from projects.x360_text import readings, with_headers
 from projects.x360_used import OBJECT, POINTER, VALUE, Used
 
 _DECORATED = re.compile(r"\?\?(?:_[GE]|([01]))(?:\?\$)?(\w+)@|\?(?:\?\$)?(\w+)@")
+_OPERATOR = re.compile(r"\?\?(?:\$\?)?(?:[2-9A-Z]|_[0-6UV])")
 
 
 @dataclass(frozen=True)
@@ -27,9 +28,12 @@ class Use:
 
 
 def simple_name(name: str) -> str:
-    """`Get` of `?Get@Abode@@QAAHXZ`, `Abode` of its constructor and `~Abode` of its destructor."""
+    """`Get` of `?Get@Abode@@QAAHXZ`, `Abode` of its constructor and `~Abode` of its destructor.
+    Which operator one is does not count."""
     if found := _DECORATED.match(name):
         return found[3] or ("" if found[1] == "0" else "~") + found[2]
+    if _OPERATOR.match(name):
+        return "operator"
     return name.removeprefix("?").split("@")[0]
 
 

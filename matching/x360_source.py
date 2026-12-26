@@ -3,23 +3,24 @@ defines, and the code that the period compiler makes of it."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import Mapping, Sequence
+from typing import Collection, Mapping, Sequence
 
 from compilers.x360_drivers import Stage, unit_name
 from formats.coff_debug import function_files
 from formats.object_unit import ObjectUnit
 from formats.xenon_pe import SymbolOverlay, XenonImage
 from matching.x360_binding import KnownNames, Problem
-from matching.x360_siblings import Place, Siblings, check_functions, check_variables, with_places, words_of
+from matching.x360_identity import places_of
+from matching.x360_pauses import pause_problems
+from matching.x360_remade import Remade
+from matching.x360_siblings import COMPILER_MADE, Place, Siblings, check_unit, with_places, words_of
 from matching.x360_unit import LinkedCode, ObjectCode
 from matching.x360_verify import MISMATCH, REFUSED, Verdict, verify_function
-from projects.x360_hints import without_hints
 from projects.x360_lint import FORCED, lint_x360
 from projects.x360_text import unread_headers
 
 EXTRA_FUNCTION = "unexpected_tu_function"
 _SOURCE_NAMES = tuple(f"{unit_name(at)}.{end}" for at in range(100) for end in ("c", "cpp"))
-_COMPILER_MADE = ("??__E", "??__F", "??_G", "??_E", "$")
 # An `lvx128` and a `vaddfp128`: what an original with every kind of vector code has.
 _ALL_VECTORS = (0x100000C3, 0x14000010)
 
@@ -59,10 +60,13 @@ class SourceRequest:
         return SourceUnit(self.path, self.source), *self.others
 
 
-def extra_functions(unit: ObjectUnit, name: str, known: KnownNames, path: str = "unit.cpp") -> list[Problem]:
+def extra_functions(
+    unit: ObjectUnit, name: str, known: KnownNames, path: str = "unit.cpp", judged: Collection[str] = ()
+) -> list[Problem]:
     """Functions that the source adds to the program without the program having them.
 
     What a header defines is the header's, and what the compiler makes by itself is nobody's.
+    `judged` are those that were found in the program, or in functions of it.
     """
     sections = {section.index: section for section in unit.sections}
     files, source = function_files(unit), "\\" + path.casefold().rsplit("/", 1)[-1]
@@ -70,8 +74,9 @@ def extra_functions(unit: ObjectUnit, name: str, known: KnownNames, path: str = 
     for own, symbol in ObjectCode(unit).functions.items():
         file = files.get(own)
         is_from_header = file is not None and not file.endswith(source)
-        is_made = own.startswith(_COMPILER_MADE) or file is None and sections[symbol.section_index].is_replaceable
-        if own != name and not is_made and not is_from_header and known.address(own) is None:
+        is_made = own.startswith(COMPILER_MADE) or file is None and sections[symbol.section_index].is_replaceable
+        is_known = own == name or own in judged or known.address(own) is not None
+        if not is_known and not is_made and not is_from_header:
             found.append(Problem(EXTRA_FUNCTION, 0, f"nothing in the program is known as {own}"))
     return found
 
@@ -84,6 +89,7 @@ def target_name(unit: ObjectUnit, request: SourceRequest, known: KnownNames) -> 
             raise ValueError(f"the source has no {request.name}; it has {', '.join(own) or 'none'}")
         return request.name
     here = [name for name in own if known.address(name) == request.va]
+    here = here or [name for name in own if request.va in places_of(known, name)]
     files = function_files(unit)
     free = [n for n in own if known.address(n) is None and files.get(n, "").endswith(("\\unit.cpp", "\\unit.c"))]
     candidates = here or free
@@ -93,7 +99,7 @@ def target_name(unit: ObjectUnit, request: SourceRequest, known: KnownNames) -> 
 
 
 def _bans(unit: SourceUnit, request: SourceRequest, words: Sequence[int], name: str) -> tuple[Problem, ...]:
-    bans = lint_x360(unit.text, unit.path, request.headers, words, name, request.flags).bans
+    bans = lint_x360(unit.text, unit.path, request.headers, words, name, request.flags, may_pause=True).bans
     return tuple(Problem(ban.rule, ban.line, ban.text) for ban in bans)
 
 
@@ -102,18 +108,17 @@ def _refused(request: SourceRequest, problems: Sequence[Problem]) -> Verdict:
 
 
 def _beside(
-    units: Sequence[ObjectUnit], request: SourceRequest, words: Sequence[int], known: KnownNames, siblings: Siblings
+    units: Sequence[ObjectUnit], request: SourceRequest, known: KnownNames, siblings: Siblings
 ) -> list[Problem]:
     """What the lint says of each unit once it is known which functions of the original its own are."""
     found = []
     for unit, made in zip(request.units, units):
-        clean = replace(unit, text=without_hints(unit.text, request.headers, words, request.flags))
         files = function_files(made)
         ours = tuple("\\" + own.replace("/", "\\").casefold() for own in (*_SOURCE_NAMES, *request.headers))
         for name in sorted(ObjectCode(made).functions.keys() & siblings.verified.keys()):
             # Of a function in a header of the kit there is nothing to read.
-            if files.get(name, "").endswith(ours) and not name.startswith(_COMPILER_MADE):
-                found += _bans(clean, request, words_of(known, siblings.verified[name]), name)
+            if files.get(name, "").endswith(ours) and not name.startswith(COMPILER_MADE):
+                found += _bans(unit, request, words_of(known, siblings.verified[name]), name)
     return list(dict.fromkeys(found))
 
 
@@ -127,10 +132,10 @@ def check_source(stage: Stage, request: SourceRequest) -> Verdict:
         raise ValueError("other units only count where the linker generates the code, as with /GL")
     known = KnownNames(image, with_places(image, request.known, request.places))
     words = words_of(known, (va, size))
-    if bans := _bans(request.units[0], request, words, request.name):
+    # Which functions of the original a unit has is only known once it is compiled, as is which one is
+    # meant if nobody says it. Until then it may have any vector code, and nothing else that the lint bans.
+    if bans := _bans(request.units[0], request, words if request.name else _ALL_VECTORS, request.name):
         return _refused(request, bans)
-    # Which functions of the original another unit has is only known once it is compiled. Until then
-    # it may have any vector code, and nothing else that the lint bans.
     if bans := [ban for unit in request.others for ban in _bans(unit, request, _ALL_VECTORS, "")]:
         return _refused(request, bans)
     is_c = request.units[0].is_c
@@ -147,12 +152,18 @@ def check_source(stage: Stage, request: SourceRequest) -> Verdict:
             return _refused(request, [Problem(FORCED, 0, why)])
     made = [own.unit() for own in compiled]
     name = target_name(made[0], request, known)
+    if not request.name and (bans := _bans(request.units[0], request, words, name)):
+        return _refused(replace(request, name=name), bans)
     verdict = verify_function(code, name, image, va, size, known)
-    siblings = check_functions(code, verdict, known, verify_function)
-    found = [*siblings.problems, *check_variables(code, verdict, known, siblings.tied)]
-    found += _beside(made, request, words, known, siblings)
-    for number, (unit, own) in enumerate(zip(request.units, made)):
-        found += extra_functions(own, name, known, f"{unit_name(number)}.{'c' if unit.is_c else 'cpp'}")
+    remade = Remade(stage, [(unit.text, unit.is_c) for unit in request.units], request.flags, request.headers)
+    siblings = check_unit(code, made, verdict, known, verify_function, remade)
+    texts = [(f"{unit_name(at)}.{'c' if unit.is_c else 'cpp'}", unit.text) for at, unit in enumerate(request.units)]
+    originals = {own: words_of(known, place) for own, place in siblings.verified.items()} | {name: words}
+    if bans := pause_problems(code, made, texts, request.headers, originals, siblings.expanded, remade):
+        return _refused(replace(request, name=name), bans)
+    found = [*siblings.problems, *_beside(made, request, known, siblings)]
+    for own, (path, _) in zip(made, texts):
+        found += extra_functions(own, name, known, path, {*siblings.verified, *siblings.expanded})
     evidence = dict(verdict.evidence)
     if siblings.verified:
         evidence["siblings"] = {own: f"{place:#x}" for own, (place, _) in sorted(siblings.verified.items())}

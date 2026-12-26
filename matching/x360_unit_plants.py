@@ -100,8 +100,11 @@ def _units(compiler_id: str) -> tuple[list[Row], dict[str, list[Verdict]]]:
             ("without /GL", {"ltcg": False}),
         ):
             rows.append(("F46", f"{variant}, {compiler_id}", {"ValueError"}, outcome(stage, program, **changes)))
-        # The kit's own headers have static variables, which then are in both.
-        kit = "#include <xtl.h>\n#include <new>\nstatic const char* s_shared = \"shared\";\n"
+        # The kit's own headers have static variables, which then are in both. One of the source's own
+        # in both is refused: nothing tells which address is that of which.
+        kit, shared = "#include <xtl.h>\n#include <new>\n", "static const char* s_shared = \"shared\";\n"
+        rows.append(("F46", f"one unused static variable in two units, {compiler_id}", {UNPROVEN}, judged(
+            source=kit + shared + _MAIN, others=(SourceUnit(_PATH, kit + shared + own),)).kinds))
         with_kit = (SourceUnit(_PATH, kit + own),)
         controls = [judged(), judged(others=beside), judged(source=kit + _MAIN, others=with_kit)]
     return rows, {"C25": controls}
@@ -185,8 +188,9 @@ def _hints(compiler_id: str) -> tuple[list[Row], dict[str, list[Verdict]]]:
 _REFUSED_FLAGS = (
     "/Zi", "/ZI", "/Fdunit.pdb", "/Founit.obj", "/Feunit.exe", "/Faunit.asm", "/FIunit.h", "/Fpunit.pch", "/Yuunit.h",
     "/IC:/include", "/link", "@flags.txt", "/MP", "/analyze", "/Ouz", "/Oz=1", "/Oc:unit.obj", "/Ou unit.obj", "-Ou",
+    "/Zli", "/ZlI", "/ZeZi", "/Zai", "/ZaZi", "/Zc:wchar_tZi", "/Zc:other", "/Zp3", "/Gm", "/Gh", "/GH", "/GyZi", "/Gsm",
 )  # fmt: skip
-_CODE_FLAGS = ("/Ou", "/Oz", "/Oc")
+_CODE_FLAGS = ("/Ou", "/Oz", "/Oc", "/Zc:wchar_t-", "/Zc:forScope", "/Zp8", "/Zl", "/Gy", "/GR-", "/GS-", "/Gs4096")
 _NEEDED_SETS = (
     ("/O1", "/Ob1", "/GL"), ("/O2", "/fp:fast", "/GL"), ("/O1", "/Ob1", "/Zc:wchar_t", "/GL"), ("/O2", "/Ob2", "/GL"),
     ("/O2", "/fp:precise", "/GL"),

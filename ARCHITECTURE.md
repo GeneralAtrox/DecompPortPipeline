@@ -356,15 +356,21 @@ D:\DecompilePipeline\
 │   ├── x360_verify.py           # Byte-exact check of one Xbox 360 function: code, linked fields, tables, literals, unwind record
 │   ├── x360_source.py           # Judges a source file: how it is written, what else it defines, and the code it gives
 │   ├── x360_identity.py         # Whether the decorated name of a function is the one that the project has at its address
+│   ├── x360_names.py            # Scope, name and operator of a decorated name and of a name that a project wrote, to compare the two
 │   ├── x360_siblings.py         # The other functions and variables of the source: each has to match the original at its own address
+│   ├── x360_variables.py        # The variables of the source against the program's, also unused ones, and the functions that they lead to
+│   ├── x360_remade.py           # The source compiled without expansion, or with only its preprocessor lines: what was expanded, and what is the kit's
+│   ├── x360_pauses.py           # Whether each db16cyc of a source is in a function whose original has one
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 48 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 27 correct inputs it must accept
+│   ├── x360_plants.py           # The 54 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 33 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
 │   ├── x360_confirm_plants.py  # Eleven more, from the third and fourth confirmation and after: neighbours passed beside floats, vectors and returned structures, places outside a variable, also 32 KiB away or outside every section, seven ways past the reader of the source
 │   ├── x360_fifth_plants.py    # Two more, from the fifth confirmation: comments that end in a backslash with something behind it, vectors below a variable by an address in one register
 │   ├── x360_sixth_plants.py    # Four more, from batch B5-1: names of another function, wrong functions beside the judged one, variables and constants at a wrong distance
 │   ├── x360_unit_plants.py     # Three more, from batch B5-1: wrong units beside the judged one, emitted opcodes, flags; and the flag sets that the probe has to try
+│   ├── x360_seventh_plants.py  # Four more, from the first confirmation of B5-1: functions that only a variable leads to, names of another scope or operator, functions in code that is never made, unused variables
+│   ├── x360_pause_plants.py    # Two more, from the same: a db16cyc in a function whose original has none, vector code where nobody names the function
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter

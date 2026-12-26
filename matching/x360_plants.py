@@ -27,10 +27,12 @@ from matching.x360_fifth_plants import FIFTH_CONTROLS, FIFTH_FAULTS, FIFTH_GROUP
 from matching.x360_gate_plants import (
     GATE_COMPILED, GATE_CONTROLS, GATE_FAULTS, GATE_GROUPS, gate_controls,
 )  # fmt: skip
+from matching.x360_pause_plants import PAUSE_COMPILED, PAUSE_CONTROLS, PAUSE_FAULTS
 from matching.x360_programs import CONTROLS as PROGRAMS, OLD, Program, build_programs
 from matching.x360_review_plants import (
     REVIEW_CONTROLS, REVIEW_FAULTS, REVIEW_GROUPS, forged_controls,
 )  # fmt: skip
+from matching.x360_seventh_plants import SEVENTH_COMPILED, SEVENTH_CONTROLS, SEVENTH_FAULTS
 from matching.x360_sixth_plants import SIXTH_COMPILED, SIXTH_CONTROLS, SIXTH_FAULTS
 from matching.x360_source import EXTRA_FUNCTION, check_source
 from matching.x360_code import CompiledFunction
@@ -61,10 +63,12 @@ FAULTS = {
     **FIFTH_FAULTS,
     **SIXTH_FAULTS,
     **UNIT_FAULTS,
+    **SEVENTH_FAULTS,
+    **PAUSE_FAULTS,
 }
 CONTROLS = {
     **PROGRAMS, **REVIEW_CONTROLS, **GATE_CONTROLS, **CONFIRM_CONTROLS, **FIFTH_CONTROLS, **SIXTH_CONTROLS,
-    **UNIT_CONTROLS,
+    **UNIT_CONTROLS, **SEVENTH_CONTROLS, **PAUSE_CONTROLS,
 }  # fmt: skip
 
 
@@ -338,7 +342,7 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
         return found
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        apart = (*GATE_COMPILED.values(), *CONFIRM_COMPILED, *SIXTH_COMPILED, *UNIT_COMPILED)
+        apart = (*GATE_COMPILED.values(), *CONFIRM_COMPILED, *SIXTH_COMPILED, *UNIT_COMPILED, *SEVENTH_COMPILED, *PAUSE_COMPILED)
         compiled = [pool.submit(own) for own in apart]
         others = [pool.submit(own, programs) for own in (gate_controls, confirm_controls, fifth_controls)]
         parts = [pool.submit(lambda group=group: list(group(programs))) for group in groups]

@@ -12,7 +12,7 @@ from typing import Iterable, Iterator, Mapping, Sequence
 from arch.ppc_vmx128 import is_vector
 from modes.lint_text import Finding, blanked, joined, line_of
 from modes.mode_a_lint import LintPolicy, LintReport, lint_source
-from projects.x360_hints import without_hints
+from projects.x360_hints import HINT, without_hints
 from projects.x360_reach import TextTooLarge, vector_uses
 from projects.x360_text import UnreadableText, without_loose_joints
 
@@ -23,7 +23,8 @@ _TYPE = re.compile(r"\b(?:struct|class|union|enum)\s+(?:__declspec\s*\([^;{]*?\)
 _TYPEDEF = re.compile(r"\btypedef\b[^;{}]*(?:\{[^{}]*\})?[^;{}]*?([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*;")
 _MEMORY = r"__(?:lv|stv)\w+|XM(?:Load|Store)\w+"
 _ARITHMETIC = r"__v(?!a_|ector|oid|olatile|irtual|alue)[a-z]\w*|XM(?:Vector|Matrix|Quaternion|Plane|Color)\w+"
-_BY_NUMBER = r"_?_?emit(?:__)?|_?_?asm(?:__)?"  # what every source must not have, here behind a macro
+# What every source must not have, here behind a macro. The third is what a macro of the kit can paste.
+_BY_NUMBER = r"__?emit(?:__)?|_?_?asm(?:__)?|__(?:e(?:mi?)?)?"
 _ARRAY = re.compile(r"\[[^\]]*\]\s*=\s*\{([^{}]*)\}")
 _HEX = re.compile(r"\b0[xX]([0-9a-fA-F]{8})[uUlL]*\b")
 _NAMES = re.compile(
@@ -109,9 +110,13 @@ def x360_policy(
 
 
 def lint_x360(
-    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str = "", flags: Sequence[str] = ()
-) -> LintReport:
-    """Judge one source for the function that it is to match."""
-    text = without_loose_joints(without_hints(text, shared, words, flags))
+    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str = "",
+    flags: Sequence[str] = (), may_pause: bool | None = None,
+) -> LintReport:  # fmt: skip
+    """Judge one source for the function that it is to match. `may_pause` is whether it can have a
+    `db16cyc`, for a caller that finds out by itself which function has it."""
+    if may_pause or may_pause is None and HINT in words:
+        text, shared = without_hints(text, path, shared, flags)
+    text = without_loose_joints(text)
     shared = {own: without_loose_joints(header) for own, header in shared.items()}
     return lint_source(text, path, x360_policy(shared, words, name, flags), beside=shared.values())
