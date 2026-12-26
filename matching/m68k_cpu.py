@@ -9,7 +9,7 @@ and PortPipeline charges that too.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Iterable, Mapping, Sequence
 
 from arch.m68k_decode import shape_of
@@ -44,6 +44,20 @@ class Effect:
     memory: tuple[tuple[int, bytes], ...] = ()
     clocks: int = 0
     waits: bool = False
+    ccr: int | None = None
+
+
+@dataclass
+class EffectStream:
+    """Materialize only ordinals reached by the original. The harness replays this exact prefix."""
+
+    make: Callable[[int], Effect]
+    calls: list[Effect] = field(default_factory=list)
+
+    def at(self, ordinal: int) -> Effect:
+        while len(self.calls) <= ordinal:
+            self.calls.append(self.make(len(self.calls)))
+        return self.calls[ordinal]
 
 
 class M68kCpu:
@@ -74,7 +88,8 @@ class M68kCpu:
         self.stub_clocks = 0
         self.low = [0]  # the lowest that the stack pointer was
         self.exit_pc: int | None = None
-        self.effects: Mapping[int, Effect] = {}
+        self.effects: Mapping[int, EffectStream] = {}
+        self._ordinals: dict[int, int] = {}
         self.seen: set[int] = set()
         self.operands = Operands(self.d, self.a, bus)
         self.vint = FrameInterrupt(self, vint) if vint else None
@@ -114,7 +129,11 @@ class M68kCpu:
             back = bus.read[4](a[7])
             a[7] = a[7] + 4 & WRAP
             self.note(CALL, at)
-            effect = self.effects.get(at, Effect())
+            ordinal = self._ordinals.get(at, 0)
+            self._ordinals[at] = ordinal + 1
+            effect = self.effects[at].at(ordinal) if at in self.effects else Effect()
+            if effect.ccr is not None:
+                self.ccr[0] = effect.ccr
             for number, bits, value in effect.registers:
                 bank, number = (d, number) if number < 8 else (a, number - 8)
                 bank[number] = bank[number] & ~bits | value
@@ -173,6 +192,7 @@ class M68kCpu:
         operations, seen, spent = self._operations, self.seen, self.spent
         self.exit_pc, self.stub_clocks, self.more[0], self.low[0] = None, 0, 0, self.a[7]
         seen.clear()
+        self._ordinals.clear()
         spent[0] = 0
         try:
             for _ in range(max_steps):

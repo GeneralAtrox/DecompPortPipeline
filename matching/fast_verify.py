@@ -20,13 +20,8 @@ from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
 from matching.address_proof import KnownSymbols
-from matching.alignment import Alignment, Listing, align, diff_lines
-from matching.linked_target import (
-    SMALL_DATA_KIND,
-    SMALL_DATA_REGISTERS,
-    LinkedTarget,
-    small_data_register,
-)
+from matching.alignment import Alignment, Listing, MismatchClass, align, diff_lines
+from matching.linked_target import SMALL_DATA_KIND, SMALL_DATA_REGISTERS, LinkedTarget, small_data_register
 from matching.reloc_compare import RelocComparer
 
 UNRESOLVED = "unresolved"  # `LinkedTarget`'s name for a field that gives no address
@@ -44,6 +39,7 @@ class VerifyReport(FastVerifyResult):
 
     diff_lines: tuple[str, ...] = ()
     shifted_at: int | None = None
+    mismatch_class: MismatchClass | None = None
 
 
 class _Side:
@@ -360,6 +356,7 @@ def _explain(
         "saved_reg_diff": saved,
         "reloc_mismatches": tuple(messages),
         "diff_shapes": (*(name for name, seen in shapes.items() if seen), *alignment.shapes),
+        "mismatch_class": shown.mismatch_class,
         "diff_lines": diff_lines(shown, notes),
         "shifted_at": shifted_at,
     }

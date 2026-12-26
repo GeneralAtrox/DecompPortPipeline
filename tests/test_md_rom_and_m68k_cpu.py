@@ -15,10 +15,11 @@ from formats import FormatError, load_binary
 from formats.md_rom import parse_md_rom
 from matching.m68k_bus import Fault, MdBus
 from matching.m68k_cpu import M68kCpu
-from matching.m68k_plant_code import BASE, LEAVES, Routine, cartridge
+from matching.m68k_plant_code import BASE, LEAVES, STREAM, Routine, cartridge
 from matching.m68k_harness import Harness
 from matching.m68k_msvc import installed_toolset
 from matching.m68k_plant_controls import CONTROLS, SPRITES, VBLANK
+from matching.m68k_vectors import start_of, synthesize_m68k_vectors
 from matching.m68k_verify import FILLS, M68kOriginal
 from matching.multi_ver import CompilerUnavailable
 
@@ -26,6 +27,17 @@ SEMANTICS = Path("C:/Tools/zword/tests/fixtures/m68k/semantics.txt")
 RAM, STACK, BACK = 0xFFFF9000, 0xFFFFFE00, 0x00FF0000
 X, N, Z, V, C = 16, 8, 4, 2, 1
 WRAP = 0xFFFFFFFF
+
+
+def test_stub_outputs_follow_the_call_ordinal_and_stay_in_their_domains():
+    spec = STREAM.spec
+    for vector in synthesize_m68k_vectors(spec, BASE):
+        zero, junk = [start_of(spec, vector, fill).effects[0x700] for fill in FILLS]
+        assert zero.at(31) == junk.at(31) and zero.calls == junk.calls
+        assert len({one.ccr for one in zero.calls}) == 32
+        assert len({one.registers for one in zero.calls}) == 32
+        values = {int.from_bytes(one.memory[0][1], "big", signed=True) for one in zero.calls}
+        assert values == set(range(-6, 7, 2))
 
 
 def machine(code: str, *, d=(), a=(), ccr=0, ram=b"", sr=0x2000, **options) -> M68kCpu:

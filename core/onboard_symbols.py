@@ -17,6 +17,7 @@ from core.onboard_align import align_pairs, counterparts, gather_all
 from core.onboard_priors import Priors
 from core.schema import ProvenanceRecord
 from formats.base import BinaryImage, FormatError
+from formats.coff_ppc import ARCH as XENON
 from symbols.cross_build import BuildAlignment
 from symbols.cross_game import Donor, transplant
 from symbols.function_facts import ProgramFacts
@@ -73,7 +74,7 @@ class _Unifier:
             if image.format_name == "apple_pef":
                 image, toc = resolve_pointers(binary.data, image)
                 registers = {2: toc} if toc is not None else None
-            elif image.arch.startswith("ppc"):
+            elif image.arch.startswith("ppc") and image.arch not in (XENON, "ppc_32_xenon"):
                 registers = fixed_registers(image)
             self._images[binary.key] = image, registers
         return self._images[binary.key]

@@ -60,11 +60,17 @@ def _record(start: Start, entry: int, vint: VintSpec | None) -> bytes:
         *(_words(at, len(first), after, *first) for at, (first, after) in start.scripts.items()),
         _words(len(start.effects)),
     ]
-    for target, effect in start.effects.items():
-        one = _words(target, effect.clocks, len(effect.registers), len(effect.memory), int(effect.waits))
-        one += b"".join(_words(*change) for change in effect.registers)
-        one += b"".join(_words(at & 0xFFFF, len(data)) + _padded(data) for at, data in effect.memory)
-        parts.append(_words(1 + len(one) // 4) + one)
+    for target, stream in start.effects.items():
+        # Fixed stride per target. Only the ordinal cursor is writable, reset by prepare.
+        calls = []
+        for effect in stream.calls:
+            one = _words(effect.ccr, len(effect.registers), len(effect.memory), effect.clocks, int(effect.waits))
+            one += b"".join(_words(*change) for change in effect.registers)
+            one += b"".join(_words(at & 0xFFFF, len(data)) + _padded(data) for at, data in effect.memory)
+            calls.append(one)
+        stride = len(calls[0]) // 4 if calls else 0
+        parts.append(_words(5 + stride * len(calls), target, len(calls), stride, 0))
+        parts.extend(calls)
     frames = played(start.frames, start.looks) if vint else []
     parts.append(_words(*vint_words(vint, len(frames))))
     for looks, frame in frames:

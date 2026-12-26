@@ -6,10 +6,16 @@ from __future__ import annotations
 import struct
 from collections.abc import Collection
 from dataclasses import dataclass, replace
+from types import SimpleNamespace
 
-from formats.base import BinaryImage, SymbolDef
+from formats.base import BinaryImage, FormatError, SectionView, SymbolDef
+from formats.coff_object import parse_coff_object
+from formats.coff_ppc import ARCH as XENON
 from formats.pe_coff import parse_pe
+from formats.xenon_pdata import parse_pdata
+from formats.xenon_pe import XenonImage
 from symbols.function_ranges import LostFunctionsError, function_ranges
+from symbols.function_starts import find_starts, fixed_registers
 from symbols.plant_report import PlantReport, judge_plants
 
 BASE, TEXT_VA, RDATA_VA, DATA_VA = 0x400000, 0x401000, 0x402000, 0x403000
@@ -111,13 +117,69 @@ def _is_silent(
     return True
 
 
+def _xenon() -> XenonImage:
+    # A leading leaf calls into the first record. Its early blr, inline table (a fake
+    # call into the following leaf), SDA lookalike and final nop are all inside it.
+    words = (
+        0x4800000D, 0x4E800020,
+        0x4E800020, 0x4800001D, 0x3C408000, 0x60421000, 0x3DA08000, 0x61AD2000, 0x60000000,
+        0x38600001, 0x4E800020, 0x38600002, 0x4E800020,
+        0x4E800020, 0x4800000D,  # handler and data
+        0x4E800020, 0x60000000,
+        0x38600003, 0x4E800020,
+    )
+    code = struct.pack(f">{len(words)}I", *words)
+    section = SectionView(1, ".text", TEXT_VA, len(code), 0, code, executable=True)
+    table = parse_pdata(struct.pack(">4I", TEXT_VA + 8, 0x40000700, TEXT_VA + 60, 0xC0000200))
+    return XenonImage("pe", XENON, "big", (section,), TEXT_VA, pdata=table)
+
+
+def _reloc_block(data: bytes) -> BinaryImage:
+    pe = bytearray(pe_program([Section(".text", TEXT_VA, CODE_FLAGS, _CODE),
+                               Section(".reloc", RDATA_VA, RDATA_FLAGS, data)]))
+    struct.pack_into("<II", pe, 0x40 + 24 + 96 + 5 * 8, RDATA_VA - BASE, len(data))
+    return parse_pe(bytes(pe))
+
+
+def _extended(table: bytes) -> None:
+    head = struct.pack("<HHIIIHH", 0x14C, 1, 0, 0, 0, 0, 0)
+    section = struct.pack("<8s6I2HI", b".text", 0, 0, 0, 0, 60, 0, 0xFFFF, 0, CODE_FLAGS | 0x01000000)
+    parse_coff_object(head + section + table)
+
+
+def _accepted(parse, table: bytes) -> bool:
+    try:
+        parse(table)
+    except FormatError:
+        return False
+    return True
+
+
 def run_range_plants() -> PlantReport:
+    from core.onboard_symbols import _Unifier
+
+    image = _xenon()
+    expected = {TEXT_VA + at: size for at, size in ((0, 8), (8, 28), (36, 8), (44, 8), (60, 8), (68, 8))}
+    labels_in_pdata = {TEXT_VA + at: 4 for at in (8, 12, 52, 56, 64)}
+    unifier = _Unifier(None)
+    registers = [unifier.analysis(SimpleNamespace(key=arch, image=replace(image, arch=arch)))[1]
+                 for arch in (XENON, "ppc_32_xenon")]
     unstored = [Section(".text", TEXT_VA, UNFLAGGED, is_stored=False)]
     unstored_rdata = [*unstored, Section(".rdata", RDATA_VA, UNFLAGGED, is_stored=False)]
     plain, beside = program(name="plain", entry=None), program(extra=CODE_FLAGS)
     stub = DATA_VA + 0x1000
     labels = [va + LABEL for va in SIZES]
     faults = {
+        "Xenon SDA scan": any(value is not None for value in registers),
+        "Xenon split or shortened record": dict(function_ranges(image, labels_in_pdata)) != expected,
+        "Xenon false leaf or exception header": find_starts(image) != set(expected),
+        **{f"bad PE relocation block {i}": _accepted(_reloc_block, table) for i, table in enumerate((
+            bytes(7), bytes(8), struct.pack("<II", 0, 6), struct.pack("<IIx", 0, 9),
+            struct.pack("<II", 0, 10), struct.pack("<4I", 0, 8, 0, 10),
+        ))},
+        **{f"bad extended COFF table {i}": _accepted(_extended, table) for i, table in enumerate((
+            bytes(2), struct.pack("<I", 1), bytes(10), struct.pack("<I6x", 2),
+        ))},
         "resources that pass for code": bool(_code(resources())),
         "an entry point in .data that makes it code": bool(_code(program(name="a", entry=DATA_VA))),
         "an entry point in .rdata that makes it code": bool(
@@ -147,6 +209,11 @@ def run_range_plants() -> PlantReport:
         "functions lost, though a label lies in code": _is_silent(beside, SIZES, [stub]),
     }
     controls = {
+        "Xenon leaves and exact records": dict(function_ranges(image, {})) == expected,
+        "SDA pattern would match on GameCube": fixed_registers(replace(image, arch="ppc_32_be"))
+        == {2: 0x80001000, 13: 0x80002000},
+        "valid PE relocation": len(_reloc_block(struct.pack("<IIHH", 0x1000, 12, 0x3000, 0)).fixups) == 1,
+        "empty extended COFF table": _accepted(_extended, struct.pack("<I6x", 1)),
         "flagged code alone": _code(program(CODE_FLAGS)) == [".text"],
         "functions of flagged code": _reads(program(CODE_FLAGS)),
         ".text without a code flag": _code(program()) == [".text"],

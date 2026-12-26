@@ -1,12 +1,14 @@
 """Where each function of a linked program begins and ends, without the bytes that only align."""
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Collection
 
 from arch import get_adapter
 from formats.base import BinaryImage, FormatError
+from formats.xenon_pe import XenonImage
 from symbols.function_facts import function_bounds
-from symbols.function_starts import find_starts
+from symbols.function_starts import find_starts, ppc_gaps
 
 
 class LostFunctionsError(FormatError):
@@ -42,6 +44,22 @@ def function_ranges(
     known = _own_functions(image) | sizes
     guessed = find_starts(image)
     check_known(image, sizes, unsized)
+    if isinstance(image, XenonImage) and image.pdata:
+        # Preserve even trailing nops inside a recorded function. Debug labels may only
+        # bound leaves, and a leaf must stop before the next exception header.
+        ranges = [(entry.begin_va, entry.function_bytes) for entry in image.pdata if entry.function_bytes]
+        starts = sorted(set(known) | guessed)
+        for _, start, end in ppc_gaps(image):
+            leaves = []
+            covered = start
+            for va in starts[bisect_left(starts, start):bisect_left(starts, end)]:
+                if va >= covered or va in known:
+                    leaves.append(va)
+                    covered = max(covered, va + known.get(va, 0))
+            for va, after in zip(leaves, [*leaves[1:], end]):
+                size = min(after - va, known.get(va) or after - va)
+                ranges.append((va, _unpadded(image, va, size)))
+        return sorted(ranges)
     inside = _covered(known, guessed)
     bounds = function_bounds(image, sorted(set(known) | guessed - inside))
     return [(va, _unpadded(image, va, min(size, known.get(va) or size))) for va, size in bounds]

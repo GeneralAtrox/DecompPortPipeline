@@ -13,6 +13,8 @@ from typing import Callable, Iterator, NamedTuple
 
 from arch import get_adapter
 from core.schema import RelocSite, SliceRecord
+from matching.alignment import MismatchClass
+from matching.doctor_evidence import Evidence
 from matching.fast_verify import VerifyReport, verify_slice
 from matching.jump_flow_plants import flow_faults, sound_flows
 from matching.jump_table_plants import compilers, sound_tables, table_faults
@@ -175,6 +177,45 @@ def _frame_off_by(delta: int) -> Callable[[VerifyReport], bool]:
     return lambda report: not report.exact_bytes and report.frame_delta == delta
 
 
+def _classified(name: str) -> Callable[[VerifyReport], bool]:
+    def shown(report: VerifyReport) -> bool:
+        # Classification survives even if no listing text reaches the doctor.
+        seen = Evidence(dataclasses.replace(report, diff_lines=()))
+        return (any("rows in hunk" in line for line in report.diff_lines)
+                and getattr(seen.mismatch_class, name, False))
+    return shown
+
+
+def _mismatch_faults() -> Iterator[Fault]:
+    left, right = "40" * 75, "41" * 75
+    for name, a, b in (
+        ("regalloc_only", left * 2, right * 2),
+        ("schedule_perm", left + "48" * 75, "49" * 75 + right),
+        ("frame_layout", "8b442404" * 150, "8b442408" * 150),
+        ("x87_stack_swap", "d8e1" * 150, "d8e9" * 150),
+        ("inline_budget_or_helper", left + "0f31 e800000000 0fa2" + left,
+         right + "0f31 9090909090 0fa2" + right),
+    ):
+        target, compiled = (_record(_X86, bytes.fromhex(code), []) for code in (a, b))
+        yield Fault(1, _X86, name, target, compiled, _classified(name))
+
+
+def _mismatch_controls() -> dict[str, bool]:
+    def compared(a, b):
+        sides = [_record(_X86, bytes.fromhex(code), []) for code in (a, b)]
+        return verify_slice(*sides).mismatch_class or MismatchClass()
+
+    return {
+        "non-bijective rename hidden in the middle": not compared(
+            "40" * 151, "41" * 75 + "42" + "41" * 75
+        ).regalloc_only,
+        "different stack deltas": not compared("8b442404 8b442408", "8b442408 8b442410").frame_layout,
+        "different blocks": not compared("40 c3 48", "49 c3 41").schedule_perm,
+        "short expansion": not compared("e800000000", "90909090").inline_budget_or_helper,
+        "different x87 operations": not compared("d8e1", "d8f9").x87_stack_swap,
+    }
+
+
 def planted_faults() -> Iterator[Fault]:
     x86, ppc = x86_sample(), ppc_sample(register=2)
     yield from _bit_flips(x86_sample(), x86)
@@ -290,7 +331,7 @@ def run_planted_self_test() -> dict:
         for arch in (_X86, _PPC)
     }
     survived = []
-    for fault in planted_faults():
+    for fault in itertools.chain(planted_faults(), _mismatch_faults()):
         report = verify_slice(fault.target, fault.compiled)
         rejected = not report.verified and report.match_ratio < 1.0 and fault.shown(report)
         row = rows[fault.gate, fault.arch]
@@ -304,7 +345,7 @@ def run_planted_self_test() -> dict:
         if not rejected:
             survived.append(f"gate 2 {arch}: {name}")
     answers = {name: verify_slice(*pair).verified for name, pair in correct_answers().items()}
-    answers |= past_end_controls() | address_controls() | input_controls()
+    answers |= past_end_controls() | address_controls() | input_controls() | _mismatch_controls()
     refused = [name for name, accepted in answers.items() if not accepted]
     unplanted = [f"gate {gate} {arch}" for (gate, arch), row in rows.items() if not row["planted"]]
     return {

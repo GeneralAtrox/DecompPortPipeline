@@ -12,6 +12,7 @@ from arch import ArchAdapter, InsnView
 from arch.base import PcRelField
 from core.schema import SliceRecord
 from formats.base import covered_bytes
+from matching.mismatch import MismatchClass, classify
 from matching.reloc_compare import label
 
 CONTEXT_LINES = 2
@@ -81,6 +82,11 @@ class Alignment:
     # Target offsets to compiled offsets, for code that moved; None when nothing did.
     moved: dict[int, int] | None = None
     same_arch: bool = True
+
+    @property
+    def mismatch_class(self) -> MismatchClass:
+        """Read the full rows, including reference changes made after initial alignment."""
+        return classify(self, _hunks(self.rows))
 
     def mark(self, target_offsets: set[int], compiled_offsets: set[int]) -> None:
         """Count the instructions at these offsets as different because of what they refer to."""

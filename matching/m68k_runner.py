@@ -21,7 +21,7 @@ enum { HUNG = 3, FULL = 5 };
 
 /* length, entry, fill, sr, other_sp, 16 registers, then counted lists: pieces of RAM, scripts, callees. Then `vint`, and
    the counted V-Ints, each with its looks and its counted pieces of RAM */
-static const u32 *prepare(const u32 *in)
+static u32 *prepare(u32 *in)
 {
     memcpy(ram, fills + in[2] * RAM_SIZE, RAM_SIZE);
     memset(&m68k, 0, sizeof m68k);
@@ -29,14 +29,14 @@ static const u32 *prepare(const u32 *in)
     m68k.sr = (u16)in[3];
     m68k.other_sp = in[4];
     memcpy(m68k.d, in + 5, 64);
-    const u32 *next = in + 21;
+    u32 *next = in + 21;
     for (u32 n = *next++; n; --n, next += 2 + (next[1] + 3) / 4) memcpy(ram + next[0], next + 2, next[1]);
     script_count = *next++;
     scripts = next;
     for (u32 i = 0; i < script_count; ++i) next += 3 + next[1];
     callee_count = *next++;
     callees = next;
-    for (u32 i = 0; i < callee_count; ++i) next += next[0];
+    for (u32 i = 0; i < callee_count; ++i, next += next[0]) next[4] = 0;
     vint = next;
     frames_end = in + in[0];
     if (vint[0]) next_frame(vint + 6 + 2 * vint[4], vint[5 + 2 * vint[4]]);
@@ -134,7 +134,7 @@ int main(void)
     out = VirtualAlloc(0, (u64)OUT_WORDS * 4, PAGES, READ_WRITE);
     if (!in || !out) return 2;
     while (size < IN_LIMIT && ReadFile(from, in + size, IN_LIMIT - size, &got, 0) && got) size += got;
-    const u32 *head = (const u32 *)in;
+    u32 *head = (u32 *)in;
     if (size < 36 || size != head[5] || head[8] < HEAD_WORDS || head[8] > OUT_WORDS) return 2;
     u32 runs = head[1];
     most_events = head[2];
@@ -143,7 +143,7 @@ int main(void)
     u32 skipped = head[6];
     given_up = head[7];
     room = head[8];
-    const u32 *first = visible + 2 * visible_count;
+    u32 *first = head + 9 + 2 * visible_count;
     fills = in + size - head[0] - 2 * RAM_SIZE;
     memset(rom, 0xff, ROM_LIMIT);
     memcpy(rom, in + size - head[0], head[0]);
@@ -151,7 +151,7 @@ int main(void)
     worker = OpenThread(0x0042, 0, GetCurrentThreadId()); /* to suspend it and to ask for its times */
     if (!worker || !CreateThread(0, 0, watch, 0, 0, &old)) return 2;
     for (u32 v = head[3]; v < variant_count; ++v) {
-        const u32 *next = first;
+        u32 *next = first;
         for (u32 i = 0; i < runs; ++i) {
             if (skipped) {
                 --skipped;

@@ -6,8 +6,11 @@ rarely gives a wrong one.
 from __future__ import annotations
 
 import struct
+from bisect import bisect_left
+from collections.abc import Iterator
 
 from formats.base import BinaryImage, FormatError, SectionView
+from formats.xenon_pe import XenonImage
 from symbols.code_xrefs import function_starts
 from symbols.rtti import extract_rtti
 
@@ -36,22 +39,47 @@ def _words(section: SectionView, code: str) -> list[int]:
     return [word for (word,) in struct.iter_unpack(code, data)]
 
 
-def _ppc_starts(image: BinaryImage) -> set[int]:
-    """Targets of `bl`, and what follows a `blr`."""
-    found = set()
+def ppc_gaps(image: BinaryImage) -> Iterator[tuple[SectionView, int, int]]:
+    """Code outside unwind records and the two-word headers of exception handlers."""
     for section in image.sections:
         if not section.executable:
             continue
+        start, end = section.va, section.va + section.size
+        if isinstance(image, XenonImage):
+            for entry in image.pdata.within(start, end):
+                stop = entry.begin_va - (8 if entry.exception_flag else 0)
+                if start < stop:
+                    yield section, start, stop
+                start = entry.end_va
+        if start < end:
+            yield section, start, end
+
+
+def _ppc_starts(image: BinaryImage) -> set[int]:
+    """Targets of bl, and what follows a blr, only in potential leaf code on Xenon."""
+    found, calls = set(), set()
+    xenon = isinstance(image, XenonImage) and bool(image.pdata)
+    gaps = list(ppc_gaps(image))
+    for section, start, end in gaps:
         ended = True
-        for index, word in enumerate(_words(section, ">I")):
-            at = section.va + 4 * index
-            if ended and word:
+        data = memoryview(section.data)[start - section.va : end - section.va]
+        words = struct.iter_unpack(">I", data[:len(data) // 4 * 4])
+        for index, (word,) in enumerate(words):
+            at = start + 4 * index
+            if ended:
+                if not word or (xenon and word == 0x60000000):
+                    continue
                 found.add(at)
-            ended = word == _PPC_BLR or (ended and not word)
+            ended = word == _PPC_BLR
             if word >> 26 == 18 and word & 3 == 1:
                 offset = word & 0x03FFFFFC
-                found.add(at + offset - ((offset & 0x02000000) << 1))
-    return found
+                calls.add(at + offset - ((offset & 0x02000000) << 1))
+    if not xenon:
+        return found | calls
+    targets = sorted(calls)
+    for _, start, end in gaps:
+        found.update(targets[bisect_left(targets, start):bisect_left(targets, end)])
+    return found.union(image.pdata.begins)
 
 
 def _sh4_saves(word: int) -> bool:

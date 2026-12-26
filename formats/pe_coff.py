@@ -119,10 +119,12 @@ def _unflagged_code(
 def _base_relocs(image: BinaryImage, table: bytes, base: int) -> Iterator[tuple[int, RelocSite]]:
     """Every absolute address in the image, from the records that let Windows rebase it."""
     position = 0
-    while position + 8 <= len(table):
+    while position < len(table):
+        if position + 8 > len(table):
+            raise FormatError(f"truncated base relocation header at {position:#x}")
         page, size = struct.unpack_from("<II", table, position)
-        if size < 8:
-            break  # the directory may be padded with zeros
+        if size < 8 or size % 2 or position + size > len(table):
+            raise FormatError(f"invalid base relocation block size {size} at {position:#x}")
         for (entry,) in struct.iter_unpack("<H", table[position + 8 : position + size]):
             number, va = entry >> 12, base + page + (entry & 0xFFF)
             if number == 0:

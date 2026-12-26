@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from matching.m68k_msvc import Toolset, installed_toolset
-from matching.m68k_plant_code import BASE, BYTE_STACK, CAMERA, LONG_SUB, POINTER, Routine, Variant
+from matching.m68k_plant_code import BASE, BYTE_STACK, CAMERA, LONG_SUB, POINTER, STREAM, Routine, Variant
 from matching.m68k_plant_controls import CONTROLS, SPRITES, STRIP, VBLANK, WAVE
 from matching.m68k_plant_escapes import ESCAPES
 from matching.m68k_plant_frames import FRAME_CLEAN, FRAME_FAULTS
@@ -186,6 +186,13 @@ FAULTS: dict[str, tuple[Variant, ...]] = {
     **GATE_FAULTS,
     **FRAME_FAULTS,
     **WAIT_FAULTS,
+    "G40_stale_callee_outputs": (
+        Variant("first result reused", STREAM, (("    gen_call(0x700u);\n}",
+                "    gen_call(0x700u);\n    m68k.d[0] = m68k.a[0];\n}"),), r"\bd0 is 0x"),
+        Variant("caller CCR assumed preserved", STREAM, (("    m68k.a[0] = m68k.d[0];\n    gen_call(0x700u);",
+                "    m68k.a[0] = m68k.d[0];\n    u16 saved = m68k.sr;\n    gen_call(0x700u);\n    m68k.sr = saved;"),),
+                r"\bccr is 0x"),
+    ),
 }  # fmt: skip
 
 
@@ -236,7 +243,9 @@ def run_planted_self_test(tools: Toolset | None = None) -> M68kPlantResult:
         found = judge(variant.routine.rom, variant.spec, variant.source, tools=tools, **variant.limits)
         return Outcome(variant, found.accepted, tuple(found.texts))
 
-    right = CLEAN | FRAME_CLEAN | WAIT_CLEAN
+    right = CLEAN | FRAME_CLEAN | WAIT_CLEAN | {
+        "PC21_signed_input_and_two_calls": (Variant("use each result", STREAM, (), ""),),
+    }
     planted = FAULTS | right
     with ThreadPoolExecutor(_AT_ONCE) as pool:
         controls = pool.map(judged, CONTROLS.values())

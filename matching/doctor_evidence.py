@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from functools import cached_property
 
 from core.schema import FastVerifyResult
+from matching.mismatch import MismatchClass
 
 _INSN = re.compile(r"\s*([0-9a-f]+) (\S+) ?(.*?)\s*$")
 _REFERENCE = re.compile(r"<([^>]*)>")
@@ -58,6 +59,11 @@ class Evidence:
 
     result: FastVerifyResult
 
+    @property
+    def mismatch_class(self) -> MismatchClass | None:
+        """Older reports have only the text listing."""
+        return getattr(self.result, "mismatch_class", None)
+
     @cached_property
     def rows(self) -> tuple[DiffRow, ...]:
         rows = []
@@ -98,6 +104,8 @@ class Evidence:
     @cached_property
     def is_permuted(self) -> bool:
         """The same instructions in another order."""
+        if self.mismatch_class is not None:
+            return self.mismatch_class.schedule_perm
         ours, theirs = (
             Counter((line.mnemonic, line.operands) for line in side)
             for side in (self.target, self.compiled)
@@ -113,6 +121,9 @@ class Evidence:
     @cached_property
     def only_registers(self) -> bool:
         """Rows that differ in nothing but the registers they name."""
+        if self.mismatch_class is not None:
+            return self.mismatch_class.regalloc_only
+
         def blank(line: AsmLine) -> str:
             text = X86_REGISTER.sub("R", line.operands)
             return line.mnemonic + " " + PPC_REGISTER.sub("R", text)

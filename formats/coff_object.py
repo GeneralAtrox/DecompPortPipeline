@@ -162,6 +162,7 @@ class _RawSymbol:
 
 
 def _read_sections(data: bytes, header: _Header, string) -> dict[int, _RawSection]:
+    take(data, header.section_table, 40 * header.section_count, "COFF section table")
     sections = {}
     for index in range(header.section_count):
         name, _, va, size, raw, relocs, _, count, _, flags = struct.unpack_from(
@@ -174,7 +175,12 @@ def _read_sections(data: bytes, header: _Header, string) -> dict[int, _RawSectio
         elif name[:1] == "/" and name[1:].isdigit():
             name = string(int(name[1:]))
         if flags & _MANY_RELOCS and count == 0xFFFF:  # the real count is in the first record
-            count = struct.unpack_from("<I", data, relocs)[0] - 1
+            record = take(data, relocs, 10, f"extended relocation count of {name}")
+            count = int.from_bytes(record[:4], "little")
+            if count < 1:
+                raise FormatError(f"invalid extended relocation count of {name}")
+            take(data, relocs, 10 * count, f"relocations of {name}")
+            count -= 1
             relocs += 10
         sections[index + 1] = _RawSection(name, va, size, raw, relocs, count, flags)
     return sections

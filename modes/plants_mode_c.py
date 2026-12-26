@@ -14,8 +14,8 @@ from modes.mode_c_callable import CallableOracleBackend
 from modes.mode_c_mutants import EquivalentTag
 from modes.mode_c_oracle import CandidateError, OracleReport, judge_mode_c
 from modes.mode_c_ppc import PpcFunction, PpcOracleBackend
-from modes.mode_c_vectors import DEV_SEED, SET_SIZE, Parameter, Vector, VectorError, make_vectors
-from modes.mode_c_zword import VISUAL_STUDIO, Callee, Code, ZwordEmulateBackend, visual_cpp
+from modes.mode_c_vectors import DEV_SEED, SET_SIZE, Parameter, Vector, VectorError, difference, make_vectors
+from modes.mode_c_zword import VISUAL_STUDIO, Callee, Code, ZwordEmulateBackend, _Layout, visual_cpp
 from symbols.function_starts import flat_image
 from symbols.plant_report import PlantReport, judge_plants
 
@@ -141,6 +141,49 @@ def find_visual_cpp() -> Path | None:
     """The newest x64 compiler of Visual Studio on this machine."""
     pattern = "*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe"
     return max(VISUAL_STUDIO.glob(pattern), key=lambda path: path.parents[3].name, default=None)
+
+
+def run_zword_abi_plants(compiler: Path) -> PlantReport:
+    """Compare real x64 COFF slices and replay scalar and vector forms of a Zword return."""
+    with short_temp_dir("modes plants zword returns") as home:
+        compile_one = visual_cpp(compiler, ("/Z7", "/O2", "/GS-"))
+        source = "float work(void) { return 1.0f; }\n"
+        debug, mutant = "\n\n" + source, source.replace("1.0f", "2.0f")
+        path = compile_one(source, home)
+        code = Code(path, "work", 0x10001000, load_object(path).slice_symbol("work").raw_bytes)
+        backend = ZwordEmulateBackend(code, "work", (), compile_one, home / "obj", returns="float")
+        vectors = [Vector("dev", 0, ())]
+        good, bad = (backend.candidate(text, vectors, "zero")[0] for text in (source, mutant))
+        faults = {
+            "x64 constant mutant identical": backend.identity(source) == backend.identity(mutant),
+            "x64 FP mutant missed": not (difference(good, bad) or "").startswith("returned "),
+        }
+        controls = {
+            "x64 FP constants": (good.returned, bad.returned) == (0x3F800000, 0x40000000),
+            "debug-only mutant": backend.identity(source) == backend.identity(debug)
+            and backend._object(source).read_bytes()[8:] != backend._object(debug).read_bytes()[8:],
+        }
+
+        def trace(registers):
+            answer = {
+                "status": "complete", "stop": {"reason": "returned"}, "instructions": 1,
+                "entry": {"arguments": []}, "calls": {"truncated": False, "rows": []},
+                "memory_written": {"next_offset": None, "ranges": []}, "trace": [{"at": "0x10"}],
+                "return": registers,
+            }
+            return backend._trace(lambda: answer, {}, _Layout(16, {16: 16}))
+
+        for arch, name, kind in (("x86_64", "xmm0", "float"), ("aarch64", "d0", "double"),
+                                 ("aarch64", "s0", "float"), ("aarch64", "v0_low64", "double")):
+            backend.arch, backend.returns = arch, kind
+            integer = "rax" if arch == "x86_64" else "x0"
+            one, two = (trace({integer: "0", name: hex(value)}) for value in (1, 2))
+            faults[f"changed {name} missed"] = not (difference(one, two) or "").startswith("returned ")
+            faults[f"missing {name} accepted"] = not trace({integer: "0"}).fault
+            controls[f"only {integer} changed with {name}"] = (
+                one.returned == 1 and difference(one, trace({integer: "5", name: "1"})) is None
+            )
+        return judge_plants(faults, controls)
 
 
 def run_zword_plants(compiler: Path) -> PlantReport:

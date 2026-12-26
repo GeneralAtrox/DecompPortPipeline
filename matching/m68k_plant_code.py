@@ -204,4 +204,32 @@ void CameraSum(void)
 """,
 )  # fmt: skip
 
+STREAM = Routine(
+    "ReadStream",
+    """
+    1438 EE80      | move.b $ee80.w, d2
+    4EB9 0000 0700 | jsr $700.l
+    2040           | movea.l d0, a0
+    4EB9 0000 0700 | jsr $700.l
+    4E75           | rts
+    """,
+    {
+        "ram_inputs": [{"addr": "0xFFFFEE80", "low": -128, "high": 127}],
+        "callee_stubs": [{"target": 0x700, "regs": [{"reg": "d0"}], "reads": ["d2"],
+                          "ram": [{"addr": "0xFFFFEE90", "size": 2, "low": -6, "high": 6, "align": 2}]}],
+        "cycles_fixed": 104,
+    },
+    """#include "gen_native.h"
+
+void ReadStream(void)
+{
+    m68k.d[2] = (m68k.d[2] & 0xFFFFFF00u) | gen_load(0xFFFFEE80u, 1);
+    gen_call(0x700u);
+    m68k.a[0] = m68k.d[0];
+    gen_call(0x700u);
+}
+""",
+)
+
+
 LEAVES = (LONG_SUB, POINTER, BYTE_STACK, CAMERA)

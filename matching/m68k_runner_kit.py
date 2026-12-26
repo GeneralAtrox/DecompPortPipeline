@@ -49,7 +49,8 @@ static u32 *out, *result; /* all results, and the one being made */
 static u32 room, run_at; /* the words that `out` may take, and where those of this run start */
 static u32 given_up; /* on this candidate: why, since one of its runs had no end or was longer than `out` */
 static u32 at, events, most_events, ticks, paid, callee_clocks, fault_code, fault_at;
-static const u32 *scripts, *callees, *visible;
+static const u32 *scripts, *visible;
+static u32 *callees;
 static u32 script_count, callee_count, visible_count, used[64];
 static const u32 whole[2] = {0, RAM_SIZE};
 /* What a V-Int does: whether there are any, the flag's place, whether loads of it look for one, the status behind a
@@ -271,21 +272,24 @@ void dp_reach(u32 place)
 void gen_call(u32 target)
 {
     tick();
-    const u32 *one = callees;
+    u32 *one = callees;
     for (u32 i = 0; i < callee_count; ++i, one += one[0]) {
         if (one[1] != (target & 0xffffff)) continue;
         put_event(CALLED, one[1], visible, visible_count);
-        callee_clocks += one[2];
-        const u32 *effect = one + 6;
-        for (u32 k = 0; k < one[3]; ++k, effect += 3) {
+        if (one[4] >= one[2]) stop(NO_CALLEE, target); /* no matching call in the original */
+        const u32 *call = one + 5 + one[3] * one[4]++;
+        m68k.sr = (u16)((m68k.sr & ~31u) | call[0]);
+        callee_clocks += call[3];
+        const u32 *effect = call + 5;
+        for (u32 k = 0; k < call[1]; ++k, effect += 3) {
             u32 *held = effect[0] < 8 ? &m68k.d[effect[0]] : &m68k.a[effect[0] - 8];
             *held = (*held & ~effect[1]) | effect[2];
         }
-        for (u32 k = 0; k < one[4]; ++k, effect += 2 + (effect[1] + 3) / 4) {
+        for (u32 k = 0; k < call[2]; ++k, effect += 2 + (effect[1] + 3) / 4) {
             const u8 *data = (const u8 *)(effect + 2);
             for (u32 b = 0; b < effect[1]; ++b) ram[(effect[0] + b) & 0xffff] = data[b];
         }
-        if (one[5]) { /* it sets the status, which only the supervisor may, and so the stacks stay as they are */
+        if (call[4]) { /* it sets the status, which only the supervisor may, and so the stacks stay as they are */
             if (!(m68k.sr & 0x2000)) stop(PRIVILEGE, 0);
             m68k.sr = (u16)vint[3];
             if (ram[vint[1]]) take_vint();

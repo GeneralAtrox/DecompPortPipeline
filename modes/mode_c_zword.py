@@ -29,6 +29,7 @@ from modes.mode_c_memory import Moment, Stack, seen_by_callees
 from modes.mode_c_mutants import Mutant, c_mutants
 from modes.mode_c_oracle import CandidateError, Fill, OracleError
 from modes.mode_c_vectors import Call, Parameter, Trace, Vector, junk, make_vectors
+from modes.zword_run import Return, identity_of, returned, run_tool
 
 ARCHES = {
     "x86_64": (capstone.CS_ARCH_X86, capstone.CS_MODE_64),
@@ -97,7 +98,7 @@ def visual_cpp(tool: Path, flags: Sequence[str] = ("/O2", "/GS-")) -> Compile:
         text.write_text(source, encoding="utf-8")
         command = [str(compiler), "/nologo", "/c", *flags, f"/Fo{found}", str(text)]
         try:
-            done = subprocess.run(command, cwd=folder, capture_output=True, timeout=60, shell=False)
+            done = run_tool(command, 60, cwd=folder)
         except subprocess.TimeoutExpired as error:
             raise CandidateError("the compiler gave no result") from error
         if done.returncode or not found.is_file():
@@ -109,8 +110,8 @@ def visual_cpp(tool: Path, flags: Sequence[str] = ("/O2", "/GS-")) -> Compile:
 
 @dataclass
 class ZwordEmulateBackend:
-    """`scratch` is a folder of this backend's own. `returns` is the size of the result in bits, 0
-    for a function that returns nothing."""
+    """`scratch` is a folder of this backend's own. `returns` is the integer width in bits,
+    0 for void, or "float" or "double" for an FP return."""
 
     original: Code
     symbol: str
@@ -119,7 +120,7 @@ class ZwordEmulateBackend:
     scratch: Path
     callees: Sequence[Callee] = ()
     arch: str = "x86_64"
-    returns: int = 32
+    returns: Return = 32
     tool: Path = ZWORD_DEFAULT
     timeout_s: float = 60.0
     fills: tuple[Fill, ...] = ("zero", "junk")
@@ -220,9 +221,7 @@ class ZwordEmulateBackend:
         return c_mutants(source, self.symbol)
 
     def identity(self, source: str) -> Hashable | None:
-        """The object without the time in its header. An object that differs may still do the same."""
-        data = self._object(source).read_bytes()
-        return data[:4] + data[8:]
+        return identity_of(self._object(source), self.symbol)
 
     def _object(self, source: str) -> Path:
         key = hashlib.sha256(source.encode("utf-8")).hexdigest()[:16]
@@ -276,7 +275,7 @@ class ZwordEmulateBackend:
         ]  # fmt: skip
         env = os.environ | {"ZWORD_STATE_DIR": str(self.scratch / "state")}
         env.pop("ZWORD_SYMBOL_PATH", None)
-        done = subprocess.run(command, capture_output=True, timeout=self.timeout_s, env=env, shell=False)
+        done = run_tool(command, self.timeout_s, env=env)
         try:
             answer = json.loads(done.stdout.decode("utf-8", "replace"))
         except json.JSONDecodeError as error:
@@ -308,9 +307,11 @@ class ZwordEmulateBackend:
             made = self._calls(answer, emulate, names, bool(writes), ran)
         except _NotKnown as error:
             return Trace(blocks=blocks, fault=str(error))
-        found = answer["return"]
-        value = int(found["rax" if "rax" in found else "x0"], 16)
-        return Trace(value & ((1 << self.returns) - 1) if self.returns else None, writes, made, (), blocks)
+        try:
+            value = returned(answer.get("return", {}), self.arch, self.returns)
+        except ValueError as error:
+            return Trace(blocks=blocks, fault=str(error))
+        return Trace(value, writes, made, (), blocks)
 
     def _written(self, answer: dict) -> tuple[dict[tuple[str, int], int], dict[int, int]]:
         """What was written into the arguments, and onto the stack without the saved registers."""

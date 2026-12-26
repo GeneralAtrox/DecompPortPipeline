@@ -303,6 +303,7 @@ D:\DecompilePipeline\
 │
 ├── matching/
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
+│   ├── mismatch.py               # Typed mismatch classes from complete instruction alignments
 │   ├── linked_target.py          # Linked-image target slice builder & relocation resolver for .dol/.rel/.exe/.xbe
 │   ├── linked_addrs.py           # Small-data base discovery (PPC r2/r13) & 32-bit high/low relocation half joiner
 │   ├── address_proof.py          # Whether two names are one address by a list of symbols: the end of a variable, or a place in it
@@ -418,6 +419,7 @@ D:\DecompilePipeline\
 │   ├── ppc_model.py             # What 32-bit PowerPC integer code does, instruction by instruction
 │   ├── mode_c_portpipeline.py   # Backend for PowerPC through PortPipeline's emulator and judge
 │   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword's emulator
+│   ├── zword_run.py             # Zword process lifetime, masked function identities and ABI return registers
 │   ├── plants_mode_a.py         # Faults that the lint, the clean-up and the link gate must reject
 │   ├── plants_scope.py          # Faults at file scope and in the data of a unit, to reject
 │   ├── plants_mode_c.py         # Candidates that behave otherwise, to reject

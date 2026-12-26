@@ -14,7 +14,7 @@ from matching.doctor_fixtures import find_mwcc, has_msvc
 from modes.mode_a_lint import LintPolicy
 from modes.mode_b_object import BlockerProvenance, ObjectPair, judge_mode_b
 from modes.plants_mode_a import run_cleanup_plants, run_linked_plants, run_lint_plants
-from modes.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_plants
+from modes.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_abi_plants, run_zword_plants
 from modes.plants_mode_c_code import run_ppc_code_plants, run_x64_code_plants
 from modes.plants_scope import run_item_plants, run_scope_plants
 from symbols.plant_report import PlantReport, judge_plants
@@ -126,10 +126,11 @@ def suites(authentic: Authentic = ()) -> tuple[dict[str, Callable[[], PlantRepor
     else:
         missing += ["Mode C on PowerPC", "Mode C on PowerPC, tables and calls"]
     if compiler := find_visual_cpp():
+        found["Mode C Zword returns"] = partial(run_zword_abi_plants, compiler)
         found["Mode C on Zword"] = partial(run_zword_plants, compiler)
         found["Mode C on Zword, tables and calls"] = partial(run_x64_code_plants, compiler)
     else:
-        missing += ["Mode C on Zword", "Mode C on Zword, tables and calls"]
+        missing += ["Mode C Zword returns", "Mode C on Zword", "Mode C on Zword, tables and calls"]
     return found, tuple(missing)
 
 

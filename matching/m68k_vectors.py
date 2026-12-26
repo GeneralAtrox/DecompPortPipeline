@@ -10,11 +10,13 @@ from __future__ import annotations
 import hashlib
 import random
 from dataclasses import dataclass
+from functools import partial
+from math import gcd
 from typing import Any, Iterator, Literal, Mapping
 
 from matching.m68k_bus import STEADY, Script
-from matching.m68k_cpu import Effect
-from matching.m68k_spec import NUMBER, M68kRoutineSpec, RamFieldSpec, RegInputSpec, VintSpec
+from matching.m68k_cpu import Effect, EffectStream
+from matching.m68k_spec import NUMBER, CalleeStubSpec, M68kRoutineSpec, RamFieldSpec, RegInputSpec, VintSpec
 from matching.m68k_vint import LOOKS, Frame
 from modes.mode_c_vectors import SET_SIZE, Vector, junk
 
@@ -42,7 +44,7 @@ class Start:
     sr: int
     ram: tuple[tuple[int, bytes], ...]
     scripts: Mapping[int, Script]
-    effects: Mapping[int, Effect]
+    effects: Mapping[int, EffectStream]
     fill: Literal["zero", "junk"]
     frames: tuple[Frame, ...] = ()
     looks: tuple[int, ...] = ()  # for each of `frames`, how many find the flag set before it comes
@@ -160,7 +162,7 @@ def _frames_of(vint: VintSpec, data: bytes) -> tuple[tuple[Frame, ...], tuple[in
 def _argument(kind: str, one: Any, index: int, *seed: object) -> int | bytes:
     if kind in ("register", "field") and not one.values and index in (_ZERO, _EQUAL, _OPPOSITE):
         bits = one.bits if kind == "register" else 8 * one.size
-        number = _together(one, bits, index, seed[-1], seed[0])
+        number = _together(one, bits, index, seed[-1], seed[0]) & ((1 << bits) - 1)
         return number if kind == "register" else number.to_bytes(one.size, "big") * one.count
     if kind == "register":
         return _number(one, one.bits, index, *seed)
@@ -226,6 +228,45 @@ class _Setup:
             self.results[target][1].append((field.addr & 0xFFFFFFFF, value))
 
 
+def _advance(one: RegInputSpec | RamFieldSpec, bits: int, first: int, ordinal: int,
+             chance: random.Random) -> int:
+    """Walk the permitted values without repetition until the field's domain is exhausted."""
+    mask = (1 << bits) - 1
+    if one.values:
+        values = tuple(dict.fromkeys(value & mask for value in one.values))
+        index, size = values.index(first), len(values)
+    else:
+        low, high = _limits(one, bits)
+        size = (high - low) // one.align + 1
+        index = ((first - low) & mask) // one.align
+    step = chance.randrange(1, size + 1)
+    while gcd(step, size) != 1:
+        step = step % size + 1
+    index = (index + ordinal * step) % size
+    return values[index] if one.values else (low + index * one.align) & mask
+
+
+def _effect(stub: CalleeStubSpec, first: Effect, seed: bytes, ordinal: int) -> Effect:
+    # The vector already supplied the first outputs. Every field gets its own stride.
+    chance = _random(seed, stub.target)
+    ccr = (chance.randrange(32) + ordinal * (2 * chance.randrange(16) + 1)) & 31
+    if not ordinal:
+        return Effect(first.registers, first.memory, first.clocks, first.waits, ccr)
+    registers = tuple(
+        (number, mask, _advance(reg, reg.bits, value, ordinal, chance))
+        for reg, (number, mask, value) in zip(stub.regs, first.registers)
+    )
+    memory = []
+    for field, (address, data) in zip(stub.ram, first.memory):
+        changed = bytearray()
+        for at in range(0, len(data), field.size):
+            initial = int.from_bytes(data[at : at + field.size], "big")
+            value = _advance(field, 8 * field.size, initial, ordinal, chance)
+            changed += value.to_bytes(field.size, "big")
+        memory.append((address, bytes(changed)))
+    return Effect(registers, tuple(memory), first.clocks, first.waits, ccr)
+
+
 def start_of(spec: M68kRoutineSpec, vector: Vector, fill: Literal["zero", "junk"]) -> Start:
     """With `zero`, registers that are not declared are 0, and the unused part of the others is so in
     less than half of the vectors. With `junk` each such byte is another one, and never the same."""
@@ -249,10 +290,10 @@ def start_of(spec: M68kRoutineSpec, vector: Vector, fill: Literal["zero", "junk"
     if spec.entry_mode == "rte":
         frame = (0x2000 | noise[65] % 6 << 8 | noise[66] & 0x1F).to_bytes(2, "big") + frame
     waiting = spec.vint.callees if spec.vint else ()
-    effects = {
-        stub.target: Effect(*map(tuple, setup.results[stub.target]), stub.cycles, stub.target in waiting)
-        for stub in spec.callee_stubs
-    }
+    effects = {}
+    for stub in spec.callee_stubs:
+        first = Effect(*map(tuple, setup.results[stub.target]), stub.cycles, stub.target in waiting)
+        effects[stub.target] = EffectStream(partial(_effect, stub, first, noise))
     return Start(
         tuple(registers), tuple(setup.noise), spec.initial_sr | codes,
         (*setup.ram, (spec.stack & 0xFFFF, frame)), setup.scripts, effects, fill, setup.frames, setup.looks,
