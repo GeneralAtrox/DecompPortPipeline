@@ -24,9 +24,11 @@ from matching.m68k_harness import Harness
 from matching.m68k_msvc import Toolset, installed_toolset
 from matching.m68k_object import CHARGE, DEVICE, OBSERVER, Promise
 from matching.m68k_reach import Probe, probes, routine_mutants, unreached
+from matching.m68k_runner import MOST_WORDS
 from matching.m68k_spec import M68kRoutineSpec
 from matching.m68k_trace import Original, Reader, Reading, explained
 from matching.m68k_vectors import start_of, synthesize_m68k_vectors
+from matching.m68k_vint import VINT
 from modes.mode_c_mutants import EquivalentTag, Mutant, draw
 from modes.mode_c_oracle import MAX_MUTANTS, CandidateError, Failure, Fill, OracleError, OracleReport, judge_mode_c
 from modes.mode_c_vectors import Trace, Vector
@@ -216,6 +218,8 @@ def spec_problems(rom: bytes, spec: M68kRoutineSpec, flow: M68kFlow | None = Non
     found += [f"it calls {at:#x}, which no callee stub describes" for at in flow.callees if at not in stubs]
     found += [f"it leaves to {at:#x}, which is no declared exit" for at in flow.exits if at not in spec.exit_pcs]
     found += [f"nothing leads to the observer at {at:#x}" for at in spec.observer_pcs if at not in flow.insns]
+    waits = spec.vint.waits if spec.vint else ()
+    found += [f"nothing leads to the wait for a V-Int at {at:#x}" for at in waits if at not in flow.insns]
     found += [f"the entry {at:#x} is no instruction" for at in spec.entries if at not in flow.insns]
     return found
 
@@ -252,12 +256,16 @@ def _judge_all(
     )  # fmt: skip
 
 
-def _device_problems(spec: M68kRoutineSpec, originals: Sequence[M68kOriginal]) -> list[str]:
-    """A device that is only declared would have the kit call the routine at the wrong time."""
+def _unused_promises(spec: M68kRoutineSpec, originals: Sequence[M68kOriginal]) -> list[str]:
+    """A device that is only declared would have the kit call the routine at the wrong time, and with a V-Int
+    that never comes no wait would be compared."""
     kinds = {moment.kind for one in originals for runs in one.runs.values() for run in runs for moment in run.moments}
-    if not spec.device or kinds & {MMIO_READ, MMIO_WRITE}:
-        return []
-    return [f"{spec.symbol}_DEVICE is declared, but no vector brings the original to a device"]
+    found = []
+    if spec.device and not kinds & {MMIO_READ, MMIO_WRITE}:
+        found.append(f"{spec.symbol}_DEVICE is declared, but no vector brings the original to a device")
+    if spec.vint and VINT not in kinds:
+        found.append("a V-Int is declared, but no vector has the original wait for one")
+    return found
 
 
 def _branch_problems(
@@ -297,9 +305,11 @@ def verify_m68k_routine(
     rom_image: bytes, spec: M68kRoutineSpec, source: str, *,
     manifest_peers: Iterable[tuple[str, int, int]] = (), equivalents: Sequence[EquivalentTag] = (),
     seed: int = 1, max_mutants: int = MAX_MUTANTS, tools: Toolset | None = None,
-    root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT,
+    root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT, trace_words: int = MOST_WORDS,
 ) -> M68kVerifyReport:  # fmt: skip
-    """The whole judgement of one candidate. Raises CompilerUnavailable where there is none."""
+    """The whole judgement of one candidate. Raises CompilerUnavailable where there is none. `trace_words` is the
+    room for one answer of the harness, which takes as many programs as it needs: no verdict hangs on it, but
+    for a candidate whose trace of one vector has no room."""
     began = time.perf_counter()
     try:
         parse_md_rom(rom_image)
@@ -311,7 +321,7 @@ def verify_m68k_routine(
         return M68kVerifyReport(spec.symbol, tuple(findings))
     return judge_compiled(
         rom_image, spec, source, equivalents=equivalents, seed=seed, max_mutants=max_mutants, tools=tools,
-        root=root, began=began,
+        root=root, began=began, trace_words=trace_words,
     )  # fmt: skip
 
 
@@ -319,6 +329,7 @@ def judge_compiled(
     rom_image: bytes, spec: M68kRoutineSpec, source: str, *, equivalents: Sequence[EquivalentTag] = (),
     seed: int = 1, max_mutants: int = MAX_MUTANTS, tools: Toolset | None = None,
     root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT, began: float | None = None,
+    trace_words: int = MOST_WORDS,
 ) -> M68kVerifyReport:  # fmt: skip
     """The judgement without the lint. It is no verdict on a source: the self-test comes here, to see
     that what a lint might miss is refused by its object, before it runs."""
@@ -332,7 +343,7 @@ def judge_compiled(
         harness = Harness(
             folder, tools, rom_image, starts, spec.symbol, spec.defines, visible,
             max_events=2 * max(one.most_events for one in originals) + 64, promises=promises_of(spec),
-            probes=[one.source for one in built],
+            probes=[one.source for one in built], vint=spec.vint, trace_words=trace_words,
         )  # fmt: skip
         each = len(FILLS) * len(originals[0].vectors)
         backends = [
@@ -342,7 +353,7 @@ def judge_compiled(
         reports = _judge_all(backends, source, equivalents)
         if all(one.report.mutants for one in reports):  # else it is wrong already
             findings += _branch_problems(source, built, harness, originals)
-    findings += _device_problems(spec, originals)
+    findings += _unused_promises(spec, originals)
     timings = {
         "reference": sum(one.milliseconds for one in originals),
         "total": 1000 * (time.perf_counter() - began),

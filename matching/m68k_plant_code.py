@@ -43,7 +43,8 @@ class Routine:
 @dataclass(frozen=True)
 class Variant:
     """`changes` turn the right C into the wrong one. `wanted` has to be found in what the judge says,
-    and `unwanted` must not. `facts` change the spec. The lint does not see one that `is_compiled_only`."""
+    and `unwanted` must not. `facts` change the spec, and `limits` go to the judge. The lint does not see one that
+    `is_compiled_only`."""
 
     name: str
     routine: Routine
@@ -52,6 +53,7 @@ class Variant:
     unwanted: str = ""
     facts: dict[str, Any] = field(default_factory=dict)
     is_compiled_only: bool = False
+    limits: dict[str, int] = field(default_factory=dict)
 
     @property
     def spec(self) -> M68kRoutineSpec:

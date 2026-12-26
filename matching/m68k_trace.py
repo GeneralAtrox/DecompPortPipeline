@@ -15,10 +15,12 @@ from matching.m68k_bus import ADDRESS, Fault, MdBus
 from matching.m68k_cpu import CALL, OBSERVE, M68kCpu
 from matching.m68k_spec import NUMBER, REGISTERS, M68kRoutineSpec
 from matching.m68k_vectors import JUNK_RAM, OTHER_SP, SENTINEL, ZERO_RAM, Start
+from matching.m68k_vint import VINT
 from modes.mode_c_vectors import Call, Trace, difference
 
 NOISE = 0xA5A5A5A5
 _RAM = "ram"
+_WITH_STATE = (OBSERVE, CALL, VINT)  # the other events are transfers with devices
 _BYTES = (0xFF, 0xFF00, 0xFF0000, 0xFF000000)
 _ALL = tuple(range(16))
 
@@ -26,7 +28,8 @@ _ALL = tuple(range(16))
 @dataclass(frozen=True)
 class Moment:
     """An event. An access to a device has only its `numbers`: address, size and value. Others have
-    all registers in them, and the system byte. `memory` are bytes of work RAM that changed so far."""
+    all registers in them, and the system byte. `memory` are bytes of work RAM that changed so far. `at`
+    is where it happened, or for a V-Int the byte that said which handler it is for."""
 
     kind: str
     at: int
@@ -98,7 +101,7 @@ class Original:
         shown = [(one.addr, one.addr + one.size) for one in spec.ram_visible] or [(0, 0x10000)]
         self.cpu = M68kCpu(
             self.bus, spec.spans, exits=(SENTINEL, *spec.exit_pcs), observers=spec.observer_pcs,
-            stubs=[stub.target for stub in spec.callee_stubs], visible=shown,
+            stubs=[stub.target for stub in spec.callee_stubs], visible=shown, vint=spec.vint,
         )  # fmt: skip
 
     def run(self, start: Start) -> Run:
@@ -109,12 +112,14 @@ class Original:
         cpu.d[:], cpu.a[:] = start.registers[:8], start.registers[8:]
         cpu.system[0], cpu.ccr[0], cpu.other_sp[0] = start.sr >> 8, start.sr & 0x1F, OTHER_SP
         cpu.effects = start.effects
+        if cpu.vint:
+            cpu.vint.reset(start.frames)
         try:
             clocks = cpu.run(self.entry)
         except Fault as error:
             fault = str(error)
         moments = [
-            Moment(*event) if event[0] in (OBSERVE, CALL) else Moment(event[0], 0, event[1])
+            Moment(*event) if event[0] in _WITH_STATE else Moment(event[0], 0, event[1])
             for event in bus.events
         ]
         return Run(
@@ -130,7 +135,7 @@ class Original:
         inside, dead = range(low, stack), range(low, end)
         moments = []
         for events in zip(*(run.moments for run in runs)):
-            if events[0].kind not in (OBSERVE, CALL) or any(one.kind != events[0].kind for one in events):
+            if events[0].kind not in _WITH_STATE or any(one.kind != events[0].kind for one in events):
                 moments.append(_NOTHING)
                 continue
             places = frozenset(at for at in events[0].memory if at not in inside)
@@ -165,9 +170,11 @@ class Reader:
         return found
 
     def _call(self, moment: Moment, mask: _Mask, hidden: range, start: Start) -> Call:
-        if moment.kind not in (OBSERVE, CALL):
+        if moment.kind not in _WITH_STATE:
             return Call(moment.kind, moment.numbers)
         chosen = self.observed if moment.kind == OBSERVE else self.read.get(moment.at, _ALL)
+        if moment.kind == VINT:
+            chosen = ()  # the handler saves them all and looks at none
         numbers = tuple(
             moment.numbers[one] ^ (start.registers[one] ^ NOISE) & mask.kept[one] for one in chosen
         )
