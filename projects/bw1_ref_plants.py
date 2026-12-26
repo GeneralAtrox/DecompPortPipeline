@@ -60,6 +60,36 @@ public:
 #ifdef NOBODY_KNOWS
 	virtual void Steady(const MapCoords* coords);
 #endif
+#ifdef _WIN32
+	virtual void WinOnly(int x);
+#elif 0
+	virtual void ElifZero(const MapCoords* coords);
+#endif
+#if 1
+	virtual void Reached(const MapCoords* coords);
+#elif defined(__APPLE__)
+	virtual void Unreached(const MapCoords* coords);
+#else
+	virtual void Otherwise(const MapCoords* coords);
+#endif
+#if 0 && defined(NOBODY_KNOWS)
+	virtual void ZeroAnd(const MapCoords* coords);
+#endif
+#if !(NOBODY_KNOWS || 1) || false
+	virtual void NotOneOr(const MapCoords* coords);
+#endif
+#if 0 && __has_include(<nobody.h>)
+	virtual void ZeroAndOdd(const MapCoords* coords);
+#endif
+#if 1 && NOBODY_KNOWS
+	virtual void OneAndUnsure(const MapCoords* coords);
+#endif
+#if 1
+	virtual void Unwrapped(const MapCoords* coords);
+#endif
+#if !0 && (defined(__APPLE__) || NOBODY_KNOWS)
+	virtual void UnwrappedToo(const MapCoords* coords);
+#endif
 }};
 class Feature : public Object
 {{
@@ -86,9 +116,12 @@ class GlobalBase
 """
 _POINT, _MAC_POINT = "(const MapCoords* coords)", "FRC9MapCoords"
 _AFTER = [("Respelled(const MapCoords* old_name)", "Respelled(const MapCoords* coords)"), ("Renewed(const MapCoords* coords)", "Renewed(const MapCell* cell)"),
-          ("#if 0\n\tvirtual void Revived", "#if 1\n\tvirtual void Revived"), ("#ifdef _WIN32", "#if 1"),
+          ("#if 0\n\tvirtual void Revived", "#if 1\n\tvirtual void Revived"), ("#ifdef _WIN32\n\tvirtual void Ported", "#if 1\n\tvirtual void Ported"),
           ("#ifdef NOBODY_KNOWS\n\tvirtual void Unsure", "#if 1\n\tvirtual void Unsure"), ("#ifndef __APPLE__", "#ifdef __APPLE__"),
-          ("Shrunk(\n\t\tint extra,\n", "Shrunk(\n"), ("#ifdef __APPLE__\n\tvirtual void Freed(const MapCoords* coords);\n#endif", "\tvirtual void Freed(const MapCoords* coords);")]
+          ("Shrunk(\n\t\tint extra,\n", "Shrunk(\n"), ("#ifdef __APPLE__\n\tvirtual void Freed(const MapCoords* coords);\n#endif", "\tvirtual void Freed(const MapCoords* coords);"),
+          ("#if 1\n\tvirtual void Unwrapped(const MapCoords* coords);\n#endif", "\tvirtual void Unwrapped(const MapCoords* coords);"),
+          ("#if !0 && (defined(__APPLE__) || NOBODY_KNOWS)\n\tvirtual void UnwrappedToo", "#if true\n\tvirtual void UnwrappedToo"),
+          ("#if 1 && NOBODY_KNOWS", "#if 1")]
 
 # name -> (class head, method, Mac's name of it without the class)
 NOT_INHERITED = {
@@ -108,6 +141,13 @@ NOT_INHERITED = {
     "the change opens an `#ifdef` that nobody can tell": ("Guesses : public Feature", f"virtual void Unsure{_POINT}", f"Unsure__{{}}{_MAC_POINT}"),
     "the change turns the base's `#ifndef` round": ("Swaps : public Feature", f"virtual void Swapped{_POINT}", f"Swapped__{{}}{_MAC_POINT}"),
     "the change deletes a line of the base's parameters": ("Shrinks : public Feature", f"virtual void Shrunk{_POINT}", f"Shrunk__{{}}{_MAC_POINT}"),
+    "a base's `#elif 0`": ("ElifZeros : public Feature", f"virtual void ElifZero{_POINT}", f"ElifZero__{{}}{_MAC_POINT}"),
+    "a base's `#elif` after `#if 1`": ("Unreaches : public Feature", f"virtual void Unreached{_POINT}", f"Unreached__{{}}{_MAC_POINT}"),
+    "a base's `#else` after `#if 1`": ("Others : public Feature", f"virtual void Otherwise{_POINT}", f"Otherwise__{{}}{_MAC_POINT}"),
+    "a base's `#if 0 && ...`": ("ZeroAnds : public Feature", f"virtual void ZeroAnd{_POINT}", f"ZeroAnd__{{}}{_MAC_POINT}"),
+    "a base's `#if !(... || 1) || false`": ("NotOneOrs : public Feature", f"virtual void NotOneOr{_POINT}", f"NotOneOr__{{}}{_MAC_POINT}"),
+    "a base's `#if 0 &&` what is no expression": ("OddOnes : public Feature", f"virtual void ZeroAndOdd{_POINT}", f"ZeroAndOdd__{{}}{_MAC_POINT}"),
+    "the change opens an `#if 1 &&` that nobody can tell": ("Opens : public Feature", f"virtual void OneAndUnsure{_POINT}", f"OneAndUnsure__{{}}{_MAC_POINT}"),
     "`::GlobalBase` is not the namespace's own": ("Outer::Shadows : public ::GlobalBase", f"virtual void Shadowed{_POINT}", f"Shadowed__{{}}{_MAC_POINT}"),
     "`GlobalBase` is the namespace's own": ("Outer::Hidden : public GlobalBase", f"virtual void Worldwide{_POINT}", f"Worldwide__{{}}{_MAC_POINT}"),
 }
@@ -121,6 +161,9 @@ INHERITED = {
     "the change renames a parameter of the base": ("Reader : public Feature", f"virtual void Respelled{_POINT}", f"Respelled__{{}}{_MAC_POINT}"),
     "a base of several lines in an edited file": ("Wraps : public Feature", "virtual void Wrapped(int first, const MapCoords* coords)", f"Wrapped__{{}}{_MAC_POINT}"),
     "the change drops an `#ifdef` that let the base in": ("Frees : public Feature", f"virtual void Freed{_POINT}", f"Freed__{{}}{_MAC_POINT}"),
+    "the change drops an `#if 1` around the base": ("Unwraps : public Feature", f"virtual void Unwrapped{_POINT}", f"Unwrapped__{{}}{_MAC_POINT}"),
+    "the change makes `#if !0 && ...` an `#if true`": ("UnwrapsToo : public Feature", f"virtual void UnwrappedToo{_POINT}", f"UnwrappedToo__{{}}{_MAC_POINT}"),
+    "the base's `#if 1`": ("Reaches : public Feature", f"virtual void Reached{_POINT}", f"Reached__{{}}{_MAC_POINT}"),
     "the base's `#ifdef` stays as it was": ("Steadies : public Feature", f"virtual void Steady{_POINT}", f"Steady__{{}}{_MAC_POINT}"),
     "`public ::GlobalBase` in a namespace": ("Outer::GlobalChild : public ::GlobalBase", f"virtual void Worldwide{_POINT}", f"Worldwide__{{}}{_MAC_POINT}"),
     "`public::GlobalBase` without a space": ("Outer::Close : public::GlobalBase", f"virtual void Worldwide{_POINT}", f"Worldwide__{{}}{_MAC_POINT}"),

@@ -27,6 +27,7 @@ from projects.bw1_split_check import (
     run,
     sandbox_config,
 )
+from projects.bw1_split_edits import edits_of
 from symbols.plant_report import PlantReport, judge_plants
 
 BUILD = "BW1W130"
@@ -68,17 +69,72 @@ def tells(first: str, second: str, before: str = CLEAN, after: str = CLEAN) -> b
 
 
 _LIST, _SPLITS = "A\nB\nC\nD\n", "s1\n\ns2\n\ns3\n"
+# A pass that adds a section to u1 and drops the unit u2, over the base's splits.txt and over one with a unit more.
+_DROP = {"splits.txt": "u1:\n  .text a\n  .rdata r\n\nu3:\n"}, {"splits.txt": "u1:\n  .text a\n\nu2:\n  .text b\n\nu3:\n"}
+_DROP_PR = ({"splits.txt": "u1:\n  .text a\n  .rdata r\n\nu_mid:\n  .text m\n\nu3:\n"},
+            {"splits.txt": "u1:\n  .text a\n\nu_mid:\n  .text m\n\nu2:\n  .text b\n\nu3:\n"})
 _LATE = {"s.txt": "A2\nB\nC\nD\n"}  # what the second pass of the merge base makes of `_LIST`: A -> A2
 
 
-def excuses(change: dict[str, str], base: dict[str, str] = _LATE, before: dict[str, str] | None = None, wrote: bool = True) -> bool:
+def excuses(change: dict[str, str], base: dict[str, str] = _LATE, before: dict[str, str] | None = None, wrote: bool = True,
+            base_before: dict[str, str] | None = None) -> bool:
     """Whether the base's second pass excuses the change's. Both name the files that the pass changed, and what to."""
     def passes(files: dict[str, str], own: dict[str, str]) -> list:
         old = {name: text.encode() for name, text in ({"s.txt": _LIST, "splits.txt": _SPLITS} | own).items()}
         new = old | {name: text.encode() for name, text in files.items()}
         return [read_pass(output(), old, old), read_pass(output(wrote=wrote), old, new)]
 
-    return is_inherited(passes(change, before or {}), passes(base, {}))
+    return is_inherited(passes(change, before or {}), passes(base, base_before or {}))
+
+
+def _kind(before: bytes, after: bytes) -> str:
+    return edits_of(before, after).kind
+
+
+def coupled() -> tuple[dict[str, bool], dict[str, bool]]:
+    """Edits that share a line or a neighbour with one of the base, and blank lines that many places have."""
+    tail = {"splits.txt": "s1\n\ns2\n\nPrUnit.cpp:\n  .text 2\n"}
+    unit = {"splits.txt": "u1:\n  .text a\n\nPr:\n  .text p\n\nu3:\n"}
+    section = {"splits.txt": "u1:\n  .text a\n  .rdata r\n\nu3:\n"}, {"splits.txt": "u1:\n  .text a\n\nu3:\n"}
+    faults = {
+        "A and A2, where the base has A2 for A": excuses({"s.txt": "A\nA2\nB\nC\nD\n"}),
+        "A2 above A, where the base has A2 for A": excuses({"s.txt": "A2\nA\nB\nC\nD\n"}),
+        "A gone, where the base has A2 for it": excuses({"s.txt": "B\nC\nD\n"}),
+        "one of two replaced lines gone": excuses({"s.txt": "A2\nC\nD\n"}, {"s.txt": "A2\nB2\nC\nD\n"}),
+        "A2 for A, where the base only adds A2": excuses(_LATE, {"s.txt": "A\nA2\nB\nC\nD\n"}),
+        "A2 for A, where the base only drops A": excuses(_LATE, {"s.txt": "B\nC\nD\n"}),
+        "a blank line at the end, where the base adds a unit": excuses(
+            {"splits.txt": tail["splits.txt"] + "\n"}, {"splits.txt": "s1\n\ns2\n\nBaseUnit.cpp:\n  .text 1\n"}, tail),
+        "a blank line at the end, where the base adds one below another unit": excuses(
+            {"splits.txt": tail["splits.txt"] + "\n"}, {"splits.txt": _SPLITS + "\n"}, tail),
+        "the base's new end, below other lines": excuses({"s.txt": "O1\nO2\nN\n"}, {"s.txt": _LIST + "N\n"}, {"s.txt": "O1\nO2\n"}),
+        "the base's new start, above other lines": excuses({"s.txt": "A2\nO1\nO2\n"}, before={"s.txt": "O1\nO2\n"}),
+        "the base's added start, above other lines": excuses({"s.txt": "N\nO1\nO2\n"}, {"s.txt": "N\n" + _LIST}, {"s.txt": "O1\nO2\n"}),
+        "the base's edit of the start, above other lines": excuses({"s.txt": "A2\nO1\n"}, before={"s.txt": "A\nO1\n"}),
+        "the base's new line among lines of the change": excuses(
+            {"s.txt": "A\nX\nN\nY\nB\nC\nD\n"}, {"s.txt": "A\nN\nB\nC\nD\n"}, {"s.txt": "A\nX\nY\nB\nC\nD\n"}),
+        "the base's new section in a unit of the change": excuses(
+            {"splits.txt": "u1:\n  .text a\n\nPr:\n  .text p\n  .rdata r\n\nu3:\n"}, section[0], unit, base_before=section[1]),
+        "the head of the base's new unit alone": excuses(
+            {"splits.txt": "s1\n\nN:\ns2\n\ns3\n"}, {"splits.txt": "s1\n\nN:\n  .text n\n\ns2\n\ns3\n"}),
+        "the base's new line below a blank one": excuses({"splits.txt": "s1\n\nN\ns2\n\ns3\n"}, {"splits.txt": "s1\nN\n\ns2\n\ns3\n"}),
+        "an empty file, where the base makes a full one": excuses({"new.txt": ""}, {"new.txt": "N\n"}),
+        "swapped units that share a blank line's bytes": _kind(b"u1:\n  a\n\nu2:\n  b\n\n", b"u2:\n  b\n\nu1:\n  a\n\n") != "reordered",
+        "a line moved past a blank one and another": _kind(b"A\n\nB\nC\n", b"\nB\nA\nC\n") != "reordered",
+        "a blank line that moved": _kind(b"\nA\n", b"A\n\n") != "reordered",
+    }
+    controls = {
+        "a new line above a blank one, and a unit less": excuses(_DROP_PR[0], _DROP[0], _DROP_PR[1], base_before=_DROP[1]),
+        "the same passes on both sides": excuses(_DROP_PR[0], _DROP_PR[0], _DROP_PR[1], base_before=_DROP_PR[1]),
+        "a blank line less below, a line more above": _kind(b"\ns1\n\n", b"s0\n\ns1\n") == "edited",
+        "a unit less at one place, a unit more at another": _kind(b"a:\n\nb:\n\nc:\n", b"a:\n\nc:\n\nd:\n") == "edited",
+        "the base's new section above a unit of the change": excuses(
+            {"splits.txt": "u1:\n  .text a\n  .rdata r\n\nPr:\n  .text p\n\nu3:\n"}, section[0], unit, base_before=section[1]),
+        "the base's new end, below its last line": excuses({"s.txt": "X\n" + _LIST + "N\n"}, {"s.txt": _LIST + "N\n"}, {"s.txt": "X\n" + _LIST}),
+        "a whole file that both replace": excuses({"s.txt": "Z\n"}, {"s.txt": "Z\n"}),
+        "bytes that are no UTF-8": edits_of(b"\xff\n\xfe\n", b"\xff\n\x80\n").is_part_of(edits_of(b"\xff\n\xfe\n", b"\xff\n\x80\n")),
+    }
+    return faults, controls
 
 
 def inheritance() -> tuple[dict[str, bool], dict[str, bool]]:
@@ -219,5 +275,6 @@ def run_bw1_split_plants() -> PlantReport:
         more_faults, more_controls = _checked(repo, commits)
         more_faults |= options(repo, commits["stale"])
         more_controls["the build whose config changed"] = changed_builds(repo, commits["clean"], commits["stale"]) == (BUILD,)
-    own_faults, own_controls = inheritance()
-    return judge_plants(faults | more_faults | own_faults, controls | more_controls | own_controls)
+    for own_faults, own_controls in (inheritance(), coupled()):
+        faults, controls = faults | own_faults, controls | own_controls
+    return judge_plants(faults | more_faults, controls | more_controls)

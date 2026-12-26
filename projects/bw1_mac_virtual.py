@@ -8,19 +8,70 @@ from __future__ import annotations
 
 import re
 
-from projects.bw1_mac_null import is_compiled_for, is_guarded_for, line_guards
+from projects.bw1_mac_null import _eval_pp, _versions, line_guards
+from projects.bw1_mac_null import is_compiled_for as is_let_in
 from projects.bw1_mac_source import WORDS, Source
 from projects.bw1_mac_tree import ours
 from projects.bw1_mac_types import base_name
 
 _HEAD = r"\b(class|struct)[[:space:]]+[A-Za-z_]"
 _FORWARD = re.compile(r"^\s*(?:friend\s+)?(?:class|struct)\s+[\w:]+\s*;")
+_LITERAL = re.compile(r"(0[xX][0-9a-fA-F]+|\d+)[uUlL]*")
+_OPERAND = re.compile(r"!.*|defined\b\s*(?:\w+|\(\s*\w+\s*\))|\w+", re.DOTALL)
+
+
+def _split(expr, operator):
+    """The parts of a condition between an operator outside parentheses."""
+    parts, depth, start = [], 0, 0
+    for at, char in enumerate(expr):
+        depth += (char == "(") - (char == ")")
+        if depth == 0 and at >= start and expr.startswith(operator, at):
+            parts.append(expr[start:at])
+            start = at + len(operator)
+    return [*parts, expr[start:]]
+
+
+def _is_wrapped(expr):
+    """Whether the first parenthesis closes with the last one."""
+    depth = 0
+    for at, char in enumerate(expr):
+        depth += (char == "(") - (char == ")")
+        if depth == 0:
+            return expr[:1] == "(" and at == len(expr) - 1
+    return False
+
+
+def truth(expr, version):
+    """Whether an `#if` condition holds in a version (0 to 4), or None if nobody can tell.
+
+    `_eval_pp` leaves 0 and 1 open, for a lint that must not take `#if 0` for a platform. Here they count, and one side
+    that decides `&&` or `||` does so whatever the other says."""
+    expr = expr.strip()
+    if _is_wrapped(expr):
+        return truth(expr[1:-1], version)
+    if len(_split(expr, "?")) > 1:
+        return _eval_pp(expr, version)
+    for operator, decisive in (("||", True), ("&&", False)):
+        if len(parts := _split(expr, operator)) > 1:
+            values = [truth(part, version) for part in parts]
+            return decisive if decisive in values else None if None in values else not decisive
+    if expr[:1] == "!":
+        rest = expr[1:].strip()  # `!` binds closer than a comparison
+        value = truth(rest, version) if _is_wrapped(rest) or _OPERAND.fullmatch(rest) else None
+        return None if value is None else not value
+    if number := _LITERAL.fullmatch(expr):
+        return re.sub(r"^0[xX]", "", number[1]).strip("0") != ""
+    return expr == "true" if expr in ("true", "false") else _eval_pp(expr, version)
 
 
 def is_left_out(source, line, version):
-    """Whether an `#if` keeps a line out of a Mac version, `#if 0` included."""
-    guards = line_guards(source)[0][line]
-    return is_guarded_for(guards, version) or any(re.sub(r"[\s()]", "", one) in ("0", "false", "!1", "!true") for one in guards)
+    """Whether an `#if` keeps a line out of a Mac version, `#if 0` and an `#elif` that is never reached included."""
+    return any(all(truth(one, v) is False for v in _versions(version)) for one in line_guards(source)[0][line])
+
+
+def is_compiled_for(guards, version):
+    """Whether every `#if` around a line is known to let it into a Mac version, `#if 1` included."""
+    return all(is_let_in((one,), version) or all(truth(one, v) is True for v in _versions(version)) for one in guards)
 
 
 def signature(d):
