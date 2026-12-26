@@ -16,7 +16,7 @@ _RULES = {"foreign-inline", "dummy-declaration", "unannotated-data"}
 
 
 @pytest.mark.plant
-@pytest.mark.parametrize("suite, faults, controls", [(run_scope_plants, 18, 12), (run_item_plants, 12, 6)])
+@pytest.mark.parametrize("suite, faults, controls", [(run_scope_plants, 31, 22), (run_item_plants, 12, 6)])
 def test_plant_suites(suite, faults, controls):
     report = suite()
     assert (report.survived, report.refused_controls) == ((), ())

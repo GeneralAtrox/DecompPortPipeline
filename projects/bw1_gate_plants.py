@@ -12,6 +12,8 @@ from modes.mode_a_linked import LINK_TOOLS, LINT_ROOTS, _hook_command, lint_tool
 from projects.base import GateCheck
 from projects.bw1_data_lint import check_wave_members, lint_bw1_data, placed_in_headers
 from projects.bw1_gates import CLANG_FORMAT, static_checks, wave_hooks
+from projects.bw1_mac_null import lint_bw1_mac_null
+from projects.bw1_mac_source import Source
 from projects.bw1_relink_plants import relink_tables
 from projects.bw1_split_plants import _git
 from symbols.plant_report import PlantReport, judge_plants
@@ -153,7 +155,27 @@ BARE = {
     "function pointer by its whole name": "int (*::Hook)(int) = 0;\n",
     "table below an enumeration": "enum Kind\n{\n    One = 0,\n};\nstatic Kind Kinds[2] = { One, One };\n",
     "variable of an enumeration without a name": "enum\n{\n    One = 1,\n} Kind;\n",
-}
+    "variable of an enum class": "enum class Kind { X = 0 } g_var = Kind::X;\n",
+    "variable of an enum struct with a type": "enum  struct Kind : int\n{\n    X = 0\n} g_var;\n",
+    "variable of a struct defined with it": "struct Pair { int x; } g_pair = { 1 };\n",
+    "table of a struct defined with it": "static struct Pair\n{\n    int x;\n} s_table[] = { { 1 }, { 2 } };\n",
+    "pointer to a class defined with it": "class Pair : public Base\n{\n    int x;\n} *g_pair = 0;\n",
+    "variable of a union defined with it": "union Pair { int x; float y; } g_pair;\n",
+    "variable of a struct without a name, with functions": "struct { int (*Get)(int); int Set() { return 1; } } g_pair;\n",
+    "variable of a struct whose member has an address": "struct Pair\n{\n    " + _ADDRESS + "    int Get();\n} g_pair;\n",
+    "global of a type of a class, with its name": "Foo::Info Info = { 0 };\n",
+    "variable in a namespace with a name": "namespace Game\n{\nint Count;\n}\n",
+    "template of a function type": "Box<int (*)(int)> Hook;\n",
+} | {f"pointer to a function that returns {name}": text for name, text in {
+    "a pointer": "void* (*Hook)(int) = 0;\n",
+    "a pointer to const": "const char* (*Hook)(int) = 0;\n",
+    "a pointer, const": "char* const (*Hook)(int) = 0;\n",
+    "a reference": "int& (*Hook)(int) = 0;\n",
+    "a template": "Box<int> (*Hook)(int) = 0;\n",
+    "a pointer, of a class": "void* (Room::*Hook)(int) = 0;\n",
+    "a pointer, in a table": "static void* (*Hook[2])(int) = { 0, 0 };\n",
+    "such a pointer": "int (*(*Hook)(int))(int) = 0;\n",
+}.items()}
 PLACED = {
     "variable with its address": _ADDRESS + "int Count;\n",
     "address with a colon": "// BW1W120: 0x00c4f1a0\nstatic const float Step = 0.5f;\n",
@@ -164,6 +186,13 @@ PLACED = {
     "function and its locals": "int Get(int k)\n{\n    static int last;\n    int next = k;\n    return last + next;\n}\n",
     "member that its header has the address of": "int Room::Count = 0;\n",
     "enumeration with values": "enum Kind\n{\n    One = 0,\n    Two = (1 << 2),\n};\nenum\n{\n    Three = 3\n};\n",
+    "enum class with values": "enum class Kind : int { X = 0 };\nenum class Other;\nenum struct Third : int;\n",
+    "types with values and functions": "struct Pair\n{\n    enum { One = 1 };\n    int Get() { return x; }\n    int x;\n};\ntypedef struct Two { int y; } Two, *PTwo;\n",
+    "variable of a struct defined with it, with its address": _ADDRESS + "struct Pair\n{\n    int x;\n} g_pair = { 1 };\n",
+    "variable of an enum class, with its address": _ADDRESS + "enum class Kind { X = 0 } g_var = Kind::X;\n",
+    "pointer to a function that returns a pointer, with its address": _ADDRESS + "void* (*Hook)(int) = 0;\n",
+    "function that returns a pointer to a function": "void* (*GetHook(int id))(int)\n{\n    return 0;\n}\nint (*Other(int id))(int);\n",
+    "functions that take a pointer to a function": "void* Set(void* (*hook)(int));\nvoid Reset(void* (*hook)(int) = 0);\n",
     "enumeration with a guard": "enum Kind\n{\n    One = 0,\n#ifdef VERSION_BW1WCI\n    Two = 1,\n#endif\n};\n",
 } | {f"member: {name}": text for name, text in {
     "function pointer": "int (*Room::Count)(int) = 0;\n",
@@ -176,6 +205,12 @@ PLACED = {
     "by its whole name": "int ::Room::Count = 0;\n",
     "of a template": "int Room<Pair<int> >::Count = 0;\n",
     "in a namespace": "namespace Game\n{\nint Room::Count = 0;\n}\n",
+    "of a type of its class": "Room::Kind Room::Count = Room::One;\n",
+    "pointer to a function that returns a pointer": "void* (*Room::Count)(int) = 0;\n",
+    "pointer to a function that returns a template": "Box<int> (*Room::Count)(int) = 0;\n",
+    "pointer to a member function that returns a pointer": "void* (Room::*Room::Count)(int) = 0;\n",
+    "pointer to a function, of a template": "int (*Room<Pair<int> >::Count)(int) = 0;\n",
+    "of a struct defined with it": "struct Pair { int x; } Room::Count = { 1 };\n",
 }.items()}
 
 
@@ -195,7 +230,16 @@ def variables(root: Path) -> Table:
     faults["no address in the header neither: table of function pointers there"] = passes({
         _CPP: members["member: table of function pointers"],
         _HEADER: "class Room\n{\n    static int (*Count[2])(Data& data);\n};\n"})
+    faults["no address in the header neither: function that returns a pointer there"] = passes({
+        _CPP: "void* (*Room::Count)(int) = 0;\n", _HEADER: "class Room\n{\n    static void* (*Count)(int);\n};\n"})
+    marked = "// BW1W120 00c4f1a0 BW1M119 inlined\n{} = 0;\n"
+    hooks = {"a word": "int (*Hook)(int)", "a pointer": "void* (*Hook)(int)", "a template": "Box<int> (*Hook)(int)"}
+    faults |= {f"`inlined` on a pointer to a function that returns {name}": "data_marked_inlined" not in {
+        one.rule for one in lint_bw1_mac_null(marked.format(text), _CPP)} for name, text in hooks.items()}
     faults |= {
+        "enum class among the classes with a base": bool(Source(_CPP, "enum class Kind : int { X = 0 };\n").bases),
+        "address of a member taken for that of the variable": bool(
+            Source(_CPP, BARE["variable of a struct whose member has an address"]).decls[-1].comments),
         "no address, in the header neither": passes({_CPP: member, _HEADER: _ROOM.format("")}),
         "no address, and the header's extern has none": passes({_CPP: "int Bare;\n"}, policy=placed),
         "address taken away": passes({_CPP: "int Count;\n"}, {_CPP: _ADDRESS + "int Count;\n"}),

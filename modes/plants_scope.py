@@ -38,8 +38,14 @@ DUMMIES = {
     "dummy with arguments": "static LHPoint s_unusedPoint(0.0f, 0.0f, 0.0f);\n",
     "dummy below a comment that says no address": "// keeps the order\nstatic int UnusedStatic;\n",
     "dummy below a number that is no address": "// added on 20010822\nstatic int UnusedStatic;\n",
+    "dummy below a date behind a word": "// added 20010822\nstatic int UnusedStatic;\n",
+    "dummy below a date before a word": "// 20010822 added\nstatic int UnusedStatic;\n",
+    "dummy below a size": "// 12345678 bytes reserved in original\nstatic int UnusedStatic;\n",
+    "dummy below a size behind a version": "// BW1W120 12345678 bytes reserved\nstatic int UnusedStatic;\n",
+    "dummy below a version and a date behind a word": "// BW1W120 null added 20010822\nstatic int UnusedStatic;\n",
+    "dummy below a version alone": "// BW1W120 null BW1M119\nstatic int UnusedStatic;\n",
     "dummy below a word of hex letters": "// BW1W120 deadbeef\nstatic int UnusedStatic;\n",
-    "dummy that the versions do not have": "// BW1W120 null BW1M119 null\nstatic int UnusedStatic;\n",
+    "dummy that the versions do not have": "// BW1W100 null BW1W120 null BW1M119 null\nstatic int UnusedStatic;\n",
     "address above a blank line": "// BW1W120 00cc62a8 BW1M119 null\n\nstatic int UnusedStatic;\n",
     "address above another variable": "// BW1W120 00cc62a8 BW1M119 null\nstatic int Count;\nstatic int UnusedStatic;\n",
     "address above a guarded variable": (
@@ -56,6 +62,12 @@ PERIOD = {
     "one with its address": "// BW1W120 0x00c4f1a0\nstatic int UnusedStatic;\n",
     "one with the project's own address comment": "// BW1W120 00d9d37c BW1M119 null\nstatic uint32_t UnusedStatic[2] = {0};\n",
     "one with an address in the Mac build alone": "// BW1W120 null BW1M119 01b137a8\nstatic int UnusedStatic;\n",
+    "one with an address in the third of four versions": (
+        "// BW1W100 null BW1W110 null BW1W120 00d9d37c BW1M119 null\nstatic int UnusedStatic;\n"),
+    "one with an address in the last of three versions": "// BW1W100 null BW1W110 inlined BW1W120 00d9d37c\nstatic int UnusedStatic;\n",
+    "one with its address and the module of it": (
+        "// BW1W120 00d9d37c BW1M119 01b137a8 (LHCombined Release)\nstatic int UnusedStatic;\n"),
+    "one with colons behind the versions": "//BW1W120: 00d9d37c  BW1M119: null\nstatic int UnusedStatic;\n",
     "one with an address and no version": "// 00cc62a8\nstatic int UnusedStatic;\n",
     "one with a comment for each version": (
         "// BW1W120 00cc62a8 BW1M119 null\n// BW1WCI 00d1a2b4 BW1MCI119 null\n// clang-format off\nstatic int UnusedStatic;\n"),

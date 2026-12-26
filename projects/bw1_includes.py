@@ -22,8 +22,8 @@ def _key(path: str) -> str:
 
 
 class Includes:
-    """`changed` are files of a change, by their path in the project. One that is gone is still found by its name, as
-    long as no other file answers to it."""
+    """`changed` are files of a change, by their path in the project. One that is gone is still found as if it were there,
+    beside its reader or among all that answer to its name: that another file does so too is no proof that it was not read."""
 
     def __init__(self, root: Path, changed: Collection[str] = ()) -> None:
         self.root = root
@@ -59,11 +59,10 @@ class Includes:
 
     def _named(self, name: str, reader: str, is_quoted: bool) -> list[str]:
         beside = _key(os.path.normpath(f"{reader.rpartition('/')[0]}/{name}"))
-        if is_quoted and beside in self._names and beside not in self._gone:
+        if is_quoted and beside in self._names:
             return [beside]
         tail = _UPWARDS.sub("", _key(name))
-        found = [key for key in self._by_name.get(tail.rpartition("/")[2], ()) if f"/{key}".endswith(f"/{tail}")]
-        return [key for key in found if key not in self._gone] or found
+        return [key for key in self._by_name.get(tail.rpartition("/")[2], ()) if f"/{key}".endswith(f"/{tail}")]
 
     def _includes(self, key: str) -> tuple[str, ...]:
         if key not in self._read:

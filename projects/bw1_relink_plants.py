@@ -71,10 +71,11 @@ _OBJECTS = [_INPUTS[0], *(f"{_MADE}/{name}" for name in (
     "src/Black/BlackPCH.pch", "src/LHFile/LHOSFile.o", "src/LHFile/Version.o", "src/LHFile/Version.fold.o",
     "obj/LHFile/BitmapInfo.o", "obj/LHFile/Other.o"))]
 _SOURCES = {
-    "src/Black/GJPersistent.cpp": '#include "Abode.h"\n' + _NONE, "src/Black/Folded.cpp": _NONE, "src/Black/Ordered.cpp": _NONE,
+    "src/Black/GJPersistent.cpp": '#include "Abode.h"\n#include "Local.h"\n' + _NONE, "src/Black/Folded.cpp": "#include <Twin.h>\n", "src/Black/Ordered.cpp": _NONE,
     "src/Black/BlackPCH.cpp": '#include "BlackPCH.h"\n', "src/Black/BlackPCH.h": '#include "../Shared/Types.h"\n',
     "src/Black/Abode.h": "#ifdef VERSION_BW1W120\n#include <Shared/Town.h>\n#endif\n", "src/Black/Any.h": "",
     "src/Shared/Types.h": '#include "BlackPCH.h"\n', "src/Shared/Town.h": "", "src/LHFile/Town.h": "",
+    "src/Black/Local.h": "", "src/LHFile/Local.h": "", "src/Shared/Twin.h": "", "src/LHFile/Twin.h": "",
     "src/LHFile/LHOSFile.cpp": '#include "LHOSFile.h"\n', "src/LHFile/LHOSFile.h": "", "src/LHFile/Version.cpp": _NONE,
 }
 
@@ -125,6 +126,9 @@ def stale(root: Path) -> Table:
     def missed(name: str, at: int | None = 3000, ask: Callable[[], object] = objects) -> bool:
         return not _while(root, name, at, ask)
 
+    def deleted(name: str) -> object:
+        return _found(root, name, lambda: objects(name), None)
+
     faults = {
         "source newer than its object": missed("src/Black/GJPersistent.cpp"),
         "source newer than an object that is folded": missed("src/Black/Folded.cpp"),
@@ -141,6 +145,10 @@ def stale(root: Path) -> Table:
         "header behind another header and a guard": missed("src/Shared/Town.h"),
         "header of an object in a library": missed("src/LHFile/LHOSFile.h"),
         "header that the change deleted": missed("src/Black/Abode.h", None, lambda: objects("src/Black/Abode.h")),
+        "header beside its reader deleted, and another folder has one of its name": "src/Black/Local.h is gone" not in str(
+            deleted("src/Black/Local.h")),
+        "first header of a name that two answer to deleted": "src/LHFile/Twin.h is gone" not in str(deleted("src/LHFile/Twin.h")),
+        "second header of a name that two answer to deleted": "src/Shared/Twin.h is gone" not in str(deleted("src/Shared/Twin.h")),
         "header of the precompiled header": missed("src/Black/BlackPCH.h"),
         "header behind the precompiled header": missed("src/Shared/Types.h"),
         "source of the precompiled header": missed("src/Black/BlackPCH.cpp"),
@@ -155,6 +163,9 @@ def stale(root: Path) -> Table:
         "split object in a library": missed(f"{_MADE}/obj/LHFile/BitmapInfo.o"),
         "header that nobody includes": missed("src/Black/Any.h"),
         "header of the same name in another folder": missed("src/LHFile/Town.h"),
+        "header of the same name in another folder, deleted": deleted("src/LHFile/Local.h") is None,
+        "header of the same name on another path, deleted": deleted("src/LHFile/Town.h") is None,
+        "both headers of a name there, and older": objects("src/LHFile/Twin.h", "src/Shared/Twin.h", "src/Black/Local.h") is None,
         "header that the change edited, and what was compiled after it": objects("src/Black/Abode.h") is None,
         "header that only one object includes, by name": "Folded" not in str(_found(root, "src/Black/Abode.h", objects)),
     }
@@ -297,6 +308,8 @@ def gate(root: Path) -> Table:
         "header edited after the compile, before the gate": abode not in judged(abode, 3000, abode)[0],
         "header edited, and nobody says that it changed": abode not in judged(abode, 3000)[0],
         "header deleted after the compile": abode not in judged(abode, None)[0],
+        "header deleted after the compile, and another folder has one of its name": "Local.h is gone" not in judged(
+            "src/Black/Local.h", None)[0],
     }
     any_header = judged("src/Black/Any.h", 3000, "src/Black/Any.h")
     controls = {"unrelated header edited": any_header[0] == "" and "lld-link" in any_header[1]}

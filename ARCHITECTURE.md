@@ -421,6 +421,7 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_pe.py            # What refers to an address of the Windows programs and DLLs, read as data
 │   ├── bw1_mac_callees.py       # What the Mac body of a function calls against what ours names
 │   ├── bw1_mac_source.py        # Declarations, bodies and address comments of one C++ file, without a compiler
+│   ├── bw1_mac_statement.py     # What one statement of such a file declares: names, pointers to functions, types defined with a variable
 │   ├── bw1_mac_symbols.py       # What the Windows and Mac symbols.txt name at each address
 │   ├── bw1_mac_types.py         # CodeWarrior's mangled names, C++ types, and whether two of them agree
 │   ├── bw1_mac_pef.py           # The Mac executable's PEF containers as data: code and imports

@@ -14,11 +14,14 @@ _DUMMY = re.compile(r"\b(?:g_|s_|_)*(?:[Uu]nused\w*|[Dd]ummy\d*|[Uu]nreferenced\
 _TYPE = re.compile(r"[\w\s:<>*&,\[\]]*[\w>*&]\s*(?<![\w])", re.ASCII)
 _GOES_ON = re.compile(r"\s*(?:[\[=,;]|\(\s*[-\d\"'&.])")
 _NO_VARIABLE = re.compile(r"\s*(?:extern|typedef|using|friend|return|goto|template)\b|\s*(?:class|struct|union|enum)\s+\w+\s*$")
-# `// BW1W120 00c4f1a0 BW1M119 null`: an address without `0x` stands first, or behind its version alone, so that no
-# other number of eight digits is one.
+# `// BW1W120 null BW1M119 00c4f1a0 (Release)`: an address without `0x` stands alone, or in a comment of nothing but
+# versions, each with what it has there. So no date and no size is one, nor a word of hex letters.
 _BARE = r"(?=[a-fA-F]*\d)[0-9a-fA-F]{8}\b"
+_VERSION, _MODULE = r"(?:[A-Za-z]+\d[\w.]*|mac):?\s+", r"(?:\s*\([^()]*\))?"
+_NOWHERE = rf"{_VERSION}(?:null|inlined|purecall)\b{_MODULE}"
+_PLACE = rf"{_VERSION}{_BARE}{_MODULE}"
 _ADDRESS_COMMENT = re.compile(
-    rf"\s*//(?:.*\b0x[0-9a-fA-F]{{6,}}\b|\s*(?:[\w.]+:?\s+(?:null|inlined|purecall)\s+)?(?:[\w.]+:?\s+)?{_BARE})"
+    rf"\s*//(?:.*\b0x[0-9a-fA-F]{{6,}}\b|\s*(?:{_BARE}|(?:{_NOWHERE}\s+)*{_PLACE}(?:\s+(?:{_PLACE}|{_NOWHERE}))*)\s*$)"
 )
 _ABOVE = re.compile(r"\s*(?://|/\*(?:(?!\*/).)*\*/\s*$|#\s*(?:if|ifdef|ifndef|elif|else|endif)\b)")
 

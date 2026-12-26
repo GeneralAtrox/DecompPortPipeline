@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 
 from modes.lint_scope import file_scope
 from modes.lint_text import Finding, joined
-from projects.bw1_mac_source import BUILTIN, Decl, Source
+from projects.bw1_mac_source import Decl, Source
 from projects.bw1_mac_types import base_name
 
 _RULE = "unannotated-data"
@@ -23,7 +23,6 @@ _DECLARED = re.compile(r"^[ \t]*extern\b[^;{}(]*;", re.MULTILINE)
 _WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|size_t|u?int\d+_t|enum|u?int|DWORD|WORD|BYTE)"
 # `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
 # has one, as `static const float` has: the code loads it from there.
-_ENUM = re.compile(r"(?<=\benum\b)[^;{}()=]*\{[^{}]*\}")  # its own `=` gives no value
 _CONSTANT = re.compile(rf"(?=[^=]*\bconst\b)\s*(?:{_WORDS}\s+)+\w+\s*=(?!=)", re.ASCII)
 
 
@@ -37,12 +36,9 @@ def _suffix(path: str) -> str:
 
 def _class_of(d: Decl) -> str:
     """`Room` of `int Room::Count;`, which only a class or a namespace that a header opened can have. Empty for a
-    variable of the file, `int ::Count;` included."""
-    head, left = re.split(r"(?<![=!<>])=(?!=)", _ENUM.sub("", d.head))[0], None
-    while head != left:  # `Box<Pair<int> >::Count`
-        head, left = re.sub(r"<[^<>]*>", "", head), head
-    found = re.search(rf"(\w+)\s*::\s*{re.escape(d.name)}\b", head)
-    return found[1] if found and found[1] not in BUILTIN else ""
+    variable of the file: `int ::Count;`, `Room::Kind Kind;`, and one inside of a namespace."""
+    own = d.scope[len(d.within) :]
+    return base_name(own[-1]) if own else ""
 
 
 def unplaced(source: Source) -> Iterator[Decl]:
