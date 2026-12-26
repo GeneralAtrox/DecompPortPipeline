@@ -46,6 +46,7 @@ _FILES = {
     "configure.py": _UNITS, ".gitignore": "build/\norig/\n", f"config/{BUILD}/splits.txt": _SPLITS, SYMBOLS: _IN_HALL + _IN_ROOM + _IN_FAR + _LABEL,
     f"{_LOG}/splits.txt": _SPLITS.replace("Black/", "LHLog/"), f"{_LOG}/symbols.txt": _LABEL, "tools/lint.py": "",
     f"src/{_ROOM}": "int Room::Get()\n{\n    return 1;\n}\n", f"src/{_HALL}": "", f"src/{_FAR}": "",
+    "src/Black/ROOM.h": "class HelpWidget { public: void Ping(); };\n",
 }
 _WORK: Edits = {f"src/{_ROOM}": ("return 1;", "return 2;")}
 _CALLS: Edits = {f"src/{_ROOM}": ("return 1;", "Hall::Hold(1);\n    return 2;")}
@@ -120,6 +121,7 @@ def _scope(root: Path) -> Table:
 
     stray = _STRAY["label that dtk made up"]
     flip: Edits = {"configure.py": (f'NonMatching, "{_ROOM}"', f'Matching, "{_ROOM}"')}
+    ping = "?Ping@HelpWidget@@QAEXXZ = .text:0x00000380; // type:function size:0x10\n"
     label = _LABEL + "lbl_00000370 = .rdata:0x00000370; // type:object size:0x4\n"
     beside = _rows(_IN_ROOM + _IN_FAR + _LABEL, _IN_ROOM.replace("0x10", "0x14") + _IN_FAR + label)
     _, told = judged(_WORK | beside)
@@ -132,6 +134,7 @@ def _scope(root: Path) -> Table:
         "indirect overlap through an unclaimed edit": overlap != [False] or "lbl_00000310" not in tail,
         "stray edit in the working tree": judged(_WORK | stray, False)[0] != [False],
         "stray edit beside a unit that now matches": judged(flip | stray)[0] != [False],
+        "method absent from mixed-case header": judged(flip | _rows(_LABEL, _LABEL + ping.replace("Ping", "Drop")))[0] != [False],
         "stray edit that is not told, or an own one that is": "+lbl_00000370" not in told or _FAR not in told or "Get@Room" in told,
         "exit code of the command for a stray edit": exit_code(_WORK | stray) != 1,
         "function of a class that the change names, by another name": judged(_CALLS | _rows("?Hold@Hall@@", "?Drop@Hall@@"))[0] == [False],
@@ -144,6 +147,7 @@ def _scope(root: Path) -> Table:
     typed: Edits = {f"src/{_ROOM}": ("return 1;", "Town town;\n    return 2;")}
     controls = {f"edit of the change: {name}": judged(_WORK | edits)[0] == [True] for name, edits in _OWN.items()}
     controls |= {
+        "method declared only in mixed-case header": judged(flip | _rows(_LABEL, _LABEL + ping))[0] == [True],
         "edit of the change: name that dtk keeps once": judged(_WORK | taken, start=start)[0] == [True],
         "edit of the change: function that its source calls": judged(_CALLS | _rows("0x20\n", "0x28\n"))[0] == [True],
         "edit of the change: signature with its class": judged(typed | _rows("PAVTown", "PAUTown"))[0] == [True],

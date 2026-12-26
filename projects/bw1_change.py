@@ -10,7 +10,7 @@ from pathlib import Path
 from projects.base import AdapterError
 from projects.bw1_mac_tree import ref_problem
 from projects.bw1_project_copy import git_bytes
-from projects.waves import CONFIGURE, matching_units, newly_matching, texts_at
+from projects.waves import CONFIGURE, canonical_paths, matching_units, newly_matching, source_spellings, texts_at
 
 
 def refuse_options(*refs: str | None) -> None:
@@ -57,11 +57,19 @@ class Change:
     def before(self, paths: Iterable[str]) -> dict[str, str]:
         return _plain_ends(texts_at(self.root, self.old, paths))
 
+    @cached_property
+    def _spellings(self) -> dict[str, str]:
+        return source_spellings(self.root, self.ref)
+
+    def canonical(self, paths: Iterable[str]) -> list[str]:
+        return canonical_paths(paths, self._spellings)
+
     def after(self, paths: Iterable[str]) -> dict[str, str]:
         """{path: text}, without the files that are not there."""
+        paths = self.canonical(paths)
         if self.ref is not None:
             return _plain_ends(texts_at(self.root, self.ref, paths))
-        there = [path for path in dict.fromkeys(paths) if (self.root / path).is_file()]
+        there = [path for path in paths if (self.root / path).is_file()]
         return {path: (self.root / path).read_text(encoding="utf-8", errors="replace") for path in there}
 
     @cached_property

@@ -83,10 +83,7 @@ def _asked(change: Change, paths: Iterable[str]) -> list[str]:
     for path in plain:
         if PurePosixPath(path).is_absolute() or ".." in PurePosixPath(path).parts or ":" in path:
             raise AdapterError(f"{path!r} is not a path inside the project")
-    there = change.after(plain)
-    if missing := [path for path in plain if path not in there]:
-        raise AdapterError(f"no such file: {', '.join(missing)}")
-    return plain
+    return change.canonical(plain)
 
 
 def _splits(change: Change) -> dict[str, str]:
@@ -116,12 +113,18 @@ def _headers(change: Change) -> Iterator[tuple[str, str]]:
 
 def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
     """`paths` are the only files that are judged, if there are any."""
-    whole = {path for unit in change.newly_matching for path in files_of_unit(unit)}
-    wanted = _asked(change, paths) if paths else [name for name in {*change.names(*_TREES), *whole} if _is_ours(name)]
+    whole = change.canonical(path for unit in change.newly_matching for path in files_of_unit(unit))
+    whole_folded = {path.casefold() for path in whole}
+    if paths:
+        wanted = _asked(change, paths)
+    else:
+        wanted = change.canonical(name for name in (*change.names(*_TREES), *whole) if _is_ours(name))
     files = change.after(sorted(wanted))
+    if paths and (missing := [path for path in wanted if path not in files]):
+        raise AdapterError(f"no such file: {', '.join(missing)}")
     if not files:
         return ChangeLint(change, change.newly_matching, {})
-    before = {path: text for path, text in change.before(files).items() if path not in whole}
+    before = {path: text for path, text in change.before(files).items() if path.casefold() not in whole_folded}
     with short_temp_dir(f"dp-bw1-lint:{change.root}:{change.refs}:{time.time_ns()}") as folder:
         excuse = placed_in_headers(change.root) if change.ref is None else placed_in(_headers(change))
         policy = replace(LINT, excuse=excuse)

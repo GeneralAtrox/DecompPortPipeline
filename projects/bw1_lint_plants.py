@@ -27,15 +27,19 @@ _INLINE = "inline int Hall::Get()\n{\n    return 1;\n}\n"
 _BODY = "int Size(int a)\n{\n    return a;\n}\n"
 _ZLIB = "zlib/inflate.c"
 _ROOM, _HALL = "src/Black/Room.cpp", "src/Black/Hall.cpp"
+_HELP, _HEADER = "src/Black/helpdude.cpp", "src/Black/HelpDude.h"
+_WIDGET = "class HelpWidget {\npublic:\n    void Ping(); // forces ebx\n};\n"
 _CONFIGURE = f'''libs = [{{"lib": "Black", "objects": [
     Object(NonMatching, "Black/Room.cpp"),
     Object(Matching, "Black/Hall.cpp"),
+    Object(NonMatching, "Black/helpdude.cpp"),
     Object(NonMatching, "{_ZLIB}"),
 ]}}]
 '''
 _FILES = {
     "configure.py": _CONFIGURE, ".gitignore": "build/\n", "config/BW1W130/splits.txt": "Black/Room.cpp:\n\t.text start:0x1 end:0x2\n",
     _ROOM: _DEPTHS + _BODY, "src/Black/Room.h": _QUIRK, _HALL: _DEPTHS + _BODY, "src/Black/Hall.h": _CLEAN, f"src/{_ZLIB}": _DEPTHS,
+    _HELP: '#include "HelpDude.h"\n', _HEADER: _WIDGET,
 }
 _FLIP = {"configure.py": _CONFIGURE.replace('NonMatching, "Black/Room.cpp"', 'Matching, "Black/Room.cpp"')}
 _FLIP_ZLIB = {"configure.py": _CONFIGURE.replace(f'NonMatching, "{_ZLIB}"', f'Matching, "{_ZLIB}"')}
@@ -126,6 +130,50 @@ def _command(repo: _Checkout) -> Table:
     return faults, controls
 
 
+def _companion(repo: _Checkout) -> Table:
+    """The source and the tracked header disagree about case. Only the source has the live caller."""
+    flip = {"configure.py": _CONFIGURE.replace('NonMatching, "Black/helpdude.cpp"', 'Matching, "Black/helpdude.cpp"')}
+    touched = {_HEADER: _WIDGET + "\n"}
+    clean = _WIDGET.replace(" // forces ebx", "")
+    reset = "// BW1W120 inlined BW1M119 null\ninline void Reset() {}\n"
+    tick = "// BW1W120 00402000 BW1M119 01031900\nvoid Tick() { Reset(); }\n"
+    live = flip | {_HEADER: clean + reset, _HELP: tick}
+
+    def missed(files: dict[str, str], *paths: str) -> bool:
+        code, said = repo.judge(files, *paths)
+        return code != 1 or f"{_HEADER}:3: comment" not in said
+
+    def silenced(*paths: str) -> bool:
+        code, said = repo.judge(live, "--json", *paths, is_committed=False)
+        files = json.loads(said)["files"]
+        if code != 1 or set(files) != {_HELP, _HEADER}:
+            return True
+        bans = [one["rule"] for one in files[_HEADER]["findings"] if one["severity"] == "ban"]
+        return bans != ["inline_marked_null"]
+
+    extra = "src/Black/HelpDUDE.hpp"
+    with repo.changed(flip | {extra: clean}):
+        wave = open_wave(repo.root, WaveClaim(repo.base, {_HELP: _FILES[_HELP]}, {}, {}, (), {}), ("BW1W130",), LINT)
+        aliases = {"src/Black/helpdude.h": clean, _HEADER: clean}
+        claimed = open_wave(repo.root, WaveClaim(repo.base, aliases, {}, {}, (), {}), ("BW1W130",), LINT)
+    faults = {
+        "untouched mixed-case header at a matching commit": missed(flip),
+        "edited mixed-case header at a matching commit": missed(flip | touched),
+        "explicit mixed-case header at a matching commit": missed(flip | touched, _HEADER),
+        "Mac caller lost to duplicate working-tree headers": silenced(),
+        "Mac caller lost to explicit aliases": silenced(_HELP, _HEADER, "src/Black/helpdude.h"),
+        "wave missing a tracked or untracked mixed-case header": set(wave.files) != {_HELP, _HEADER, extra},
+        "wave with duplicate claims for the header": claimed.files != {_HELP: _FILES[_HELP], _HEADER: clean, extra: clean},
+    }
+    controls = {
+        "old comment in mixed-case header without reclassification": repo.judge(touched)[0] == 0,
+        "clean mixed-case header at a matching commit": repo.judge(flip | {_HEADER: clean})[0] == 0,
+        "Mac caller with correct inline annotation": repo.judge(live | {
+            _HEADER: clean + reset.replace("M119 null", "M119 inlined")}, is_committed=False)[0] == 0,
+    }
+    return faults, controls
+
+
 def _gates(repo: _Checkout) -> Table:
     def static(files: dict[str, str]) -> bool | None:
         with repo.changed(files):
@@ -193,7 +241,7 @@ def _waves(repo: _Checkout) -> Table:
 def lint_tables() -> list[Table]:
     with short_temp_dir("dp-plants:bw1-lint") as root:
         repo = _Checkout(root)
-        parts = [_command(repo), _gates(repo), _waves(repo)]
+        parts = [_command(repo), _companion(repo), _gates(repo), _waves(repo)]
         with repo.changed(_FLIP):
             before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
             repo.command()

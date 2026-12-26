@@ -84,10 +84,31 @@ def texts_at(root: Path, commit: str, paths: Iterable[str]) -> dict[str, str]:
     return found
 
 
+def _sources(listed: bytes) -> list[str]:
+    names = listed.decode("utf-8", "replace").split("\0")
+    return [name for name in names if PurePosixPath(name).suffix.lower() in SOURCES]
+
+
 def sources_at(root: Path, commit: str) -> list[str]:
     """Every source and header that the project had."""
-    listed = _git(root, "ls-tree", "-r", "-z", "--name-only", commit).decode("utf-8", "replace")
-    return [name for name in listed.split("\0") if PurePosixPath(name).suffix.lower() in SOURCES]
+    return _sources(_git(root, "ls-tree", "-r", "-z", "--name-only", commit))
+
+
+def source_spellings(root: Path, ref: str | None) -> dict[str, str]:
+    """Git's spelling of each source and header. A working tree can also have staged and untracked additions."""
+    names = sources_at(root, ref or "HEAD")
+    if ref is None:
+        names.extend(_sources(_git(root, "ls-files", "--cached", "--others", "--exclude-standard", "-z")))
+    return {name.casefold(): name for name in names}
+
+
+def canonical_paths(paths: Iterable[str], spellings: Mapping[str, str]) -> list[str]:
+    """One path per file, even when a unit, its header and the caller disagree about case."""
+    unique = {}
+    for path in paths:
+        key = path.replace("\\", "/").casefold()
+        unique.setdefault(key, spellings.get(key, path))
+    return list(unique.values())
 
 
 def matching_units(configure: str) -> frozenset[str]:
@@ -111,7 +132,7 @@ def newly_matching(before: str, after: str) -> tuple[str, ...]:
 
 
 def files_of_unit(unit: str) -> tuple[str, ...]:
-    """The source of a unit and the headers of its name beside it, whether they are there or not."""
+    """Candidate paths only. Resolve against Git before reading, as a header can differ in case."""
     path = PurePosixPath("src", unit)
     return (path.as_posix(), *(path.with_suffix(suffix).as_posix() for suffix in sorted(HEADERS)))
 
@@ -123,7 +144,8 @@ def _linked_now(root: Path, commit: str, vendored: Sequence[str]) -> dict[str, s
         return {}
     old = texts_at(root, commit, [CONFIGURE]).get(CONFIGURE, "")
     units = newly_matching(old, script.read_text(encoding="utf-8", errors="replace"))
-    paths = [path for unit in units if matching_prefix(vendored, unit) is None for path in files_of_unit(unit)]
+    candidates = [path for unit in units if matching_prefix(vendored, unit) is None for path in files_of_unit(unit)]
+    paths = canonical_paths(candidates, source_spellings(root, None)) if candidates else []
     return {path: (root / path).read_text(encoding="utf-8", errors="replace") for path in paths if (root / path).is_file()}
 
 
@@ -136,16 +158,21 @@ def open_wave(
     without their old text, so that nothing in them passes for old, but for the units
     below the `vendored` folders, which nobody here wrote."""
     root = assert_clean_room_path(root)
-    files, before, present, hooks = claim.files, {}, [], ()
+    given = {}
+    for path, text in claim.files.items():
+        first = given.setdefault(path.replace("\\", "/").casefold(), path)
+        if claim.files[first] != text:
+            raise AdapterError(f"conflicting texts for {first} and {path}")
+    files = {path: claim.files[path] for path in given.values()}
+    before, present, hooks = {}, [], ()
     if claim.base is not None:
         commit = commit_of(root, claim.base)
-        before, present = texts_at(root, commit, claim.files), sources_at(root, commit)
+        before, present = texts_at(root, commit, files), sources_at(root, commit)
         if hooks_since is not None:
-            hooks = hooks_since(commit, tuple(claim.files))
+            hooks = hooks_since(commit, tuple(files))
         if linked := _linked_now(root, commit, vendored):
-            given = {path.replace("\\", "/").casefold() for path in claim.files}
-            files = {**claim.files, **{path: text for path, text in linked.items() if path.casefold() not in given}}
-            whole = {path.casefold() for path in linked}
+            whole = {path.casefold(): path for path in linked}
+            files = {**linked, **{whole.get(key, path): files[path] for key, path in given.items()}}
             before = {path: text for path, text in before.items() if path.replace("\\", "/").casefold() not in whole}
     return LinkedWave(
         root, versions, files, UnitManifest.read(root, present), claim.functions, claim.objects,

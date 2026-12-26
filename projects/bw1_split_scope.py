@@ -195,8 +195,8 @@ def scope_checks(change: Change, builds: Iterable[str]) -> list[GateCheck]:
     names = [name for name in change.names(*(f"config/{build}" for build in builds)) if name.endswith("/symbols.txt")]
     if not claims or not names:
         return []
-    texts = [*change.before(sources).values(), *change.after(sources).values()]
-    texts += change.after(path for unit in claims for path in files_of_unit(unit)).values()
+    companions = (path for unit in claims for path in files_of_unit(unit))
+    texts = [*change.before(sources).values(), *change.after((*sources, *companions)).values()]
     words = frozenset(word for text in texts for word in _WORD.findall(text))
     diff = git_bytes(
         change.root, "diff", "-U0", "--no-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
