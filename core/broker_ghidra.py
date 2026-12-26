@@ -286,7 +286,10 @@ class GhidraSlotPool:
                 raise
             self._give(slot)
             if time.monotonic() >= deadline:
-                raise RamBrakeTimeoutError(f"no memory for a new Ghidra worker in {timeout} s")
+                raise RamBrakeTimeoutError(
+                    f"no memory for a new Ghidra worker in {timeout} s"
+                    f"{self.ram_brake.describe_pressure()}"
+                )
 
     def _take(self, key: str, deadline: float, timeout: float) -> _Slot:
         with self._changed:
