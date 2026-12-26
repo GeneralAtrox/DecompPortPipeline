@@ -232,6 +232,7 @@ D:\DecompilePipeline\
 │   ├── mwcc.py                   # Metrowerks CodeWarrior (GC/Wii/NDS/PS2/Mac PEF) + pragma/pool probes
 │   ├── gnu_llvm.py               # PsyQ, IDO, EE-GCC, SNC, ARMCC/RVCT, GCC 2.95-15, Clang/Orbis/NX
 │   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 on C text, all of their files and own headers in one short folder
+│   ├── sh2_cpu_plants.py        # `dp.py sh2-probe --plant`: flags for another CPU, two CPUs at once, and small SH-1 and SH-2 games
 │   ├── sh2_probe.py             # Stage A: who compiled each 64 KiB of an SH-2 image, from its prologues, pools, switches and padding
 │   ├── sh2_matrix.py            # Stage B: known functions compiled with every compiler and flag; `locked` only with five kinds exact
 │   ├── sh2_report.py            # `compiler_probe.json` and `COMPILER_PROBE.md`, written into the game's workspace
@@ -549,7 +550,8 @@ D:\DecompilePipeline\
 │   ├── m68k_words.py           # How its declarations are read, and the rules on single words: pointers into host memory, variables that outlive a call
 │   ├── m68k_manifest.py        # The kit's manifest against a routine's spec: lengths, budgets, overlaps
 │   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
-│   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)
+│   ├── sh2_cpu_plants.py       # `dp.py sh2-verify --plant`: manifests whose flags name a forbidden CPU or not that of the game
+│   ├── sh2_cli.py              # `dp.py sh2-probe` (`--image`, `--plant`) and `dp.py sh2-verify` (`--manifest`, `--plant`)
 │   ├── x360_lint.py             # What the source of an Xbox 360 function must not have; the headers and vector intrinsics of the kit are allowed
 │   ├── x360_text.py            # An Xbox 360 source with the project's headers in it, found as the compiler finds them, and each way that its macros can read
 │   ├── x360_macros.py           # The macros of an Xbox 360 source and its flags in the order in which they change, with one choice for each `#if`

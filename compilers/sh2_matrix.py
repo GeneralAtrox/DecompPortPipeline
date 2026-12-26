@@ -15,7 +15,7 @@ from dataclasses import dataclass, field, replace
 from typing import Literal, Mapping, NamedTuple, Sequence
 
 from arch import ArchError
-from compilers.sh2_drivers import FIXED_FLAGS, Sh2Compiler, Stage, staged
+from compilers.sh2_drivers import Sh2Compiler, Stage, full_flags, staged
 from formats import BinaryImage, FormatError
 from matching.multi_ver import CompileError, CompilerUnavailable
 from matching.sh_function import FunctionMatch, compare_function
@@ -32,7 +32,7 @@ _NAME = re.compile(r"[A-Za-z_]\w*")
 
 @dataclass(frozen=True)
 class Axis:
-    """Choices of which one applies. The first is the compiler's own default: no flag."""
+    """Choices of which one applies. The first is the default, and wins where none does better."""
 
     name: str
     options: tuple[Flags, ...]
@@ -42,6 +42,8 @@ def _axis(name: str, *flags: str) -> Axis:
     return Axis(name, ((), *((flag,) for flag in flags)))
 
 
+# SHC knows `-cpu=sh1` too, but that would double the 1512 compiles of its seven releases for each
+# function. No game is known that needs it: a manifest can name it, and `axes` can add it.
 AXES: dict[str, tuple[Axis, ...]] = {
     "shc": (
         Axis("optimize", (("-optimize=1",), ("-optimize=0",))),
@@ -58,6 +60,7 @@ AXES: dict[str, tuple[Axis, ...]] = {
         _axis("bsr", "-mbsr"),
         _axis("space", "-mspace"),
         _axis("strength_reduce", "-fstrength-reduce", "-fno-strength-reduce"),
+        Axis("cpu", (("-m2",), ("-m1",))),
     ),
 }
 
@@ -143,7 +146,7 @@ class MatrixResult:
         family = "shc" if trial.vector.compiler_id.startswith("shc") else "gnu_sh"
         return {
             "compiler_id": trial.vector.compiler_id,
-            "base_flags": [*FIXED_FLAGS[family], *trial.flags],
+            "base_flags": list(full_flags(family, trial.flags)),
             "exact_anchors": trial.exact,
             "total_anchors": len(self.anchors),
             "mean_masked_byte_score": round(trial.mean, 6),

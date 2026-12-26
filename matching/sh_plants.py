@@ -320,13 +320,19 @@ CONTROLS: dict[str, Callable[[], list[str]]] = {
 
 
 def run_sh_plants() -> ShPlantResult:
+    return run_plants(FAULTS, CONTROLS)
+
+
+def run_plants(
+    plants: Mapping[str, Callable[[], list[Outcome]]], correct: Mapping[str, Callable[[], list[str]]]
+) -> ShPlantResult:
     faults, controls = {}, {}
-    for name, plant in FAULTS.items():
+    for name, plant in plants.items():
         try:
             faults[name] = tuple(plant())
         except (FormatError, ValueError) as error:  # refused, but not in the way that it should be
             faults[name] = (Outcome("all", (), (f"{type(error).__name__}: {error}",)),)
-    for name, control in CONTROLS.items():
+    for name, control in correct.items():
         try:
             controls[name] = tuple(control())
         except (FormatError, ValueError) as error:

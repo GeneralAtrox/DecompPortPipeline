@@ -35,7 +35,12 @@ DEFAULT_ROOTS = (
     Path("C:/Tools/sh2-compilers"), Path("C:/Projects/Phangrade"), Path("C:/Tools/shc-releases"),
 )  # fmt: skip
 FAMILIES = ("shc", "gnu_sh")
-FIXED_FLAGS = {"shc": ("-cpu=sh2", "-endian=big"), "gnu_sh": ("-m2", "-mb")}
+# The CPUs and the byte order of the Saturn, the default first. A default never stands beside another
+# choice: GNU C makes code for the SH-2 when `-m2` is anywhere among its flags, before or after `-m1`.
+TARGETS = {
+    "shc": (("-cpu=sh2", "-cpu=sh1"), ("-endian=big",)),
+    "gnu_sh": (("-m2", "-m1"), ("-mb",)),
+}
 MAX_FOLDER = 32
 _TOOLS, _HEADERS, _SYSTEM, _SCRATCH = "b", "i", "h", "t"
 # From a folder that has the headers of a whole kit too, only what belongs to the compiler
@@ -47,6 +52,9 @@ _REFUSED_FLAG = re.compile(
     r"-(?:o|object|ob|sub|subcommand|listfile|l|c|S|E|P|M\w*|B.*|I.*|x.*|save-temps|pipe|specs.*"
     r"|include|imacros|i[a-z]+prefix|isystem|Wa,.*|Wp,.*|v|preprocessor|code=.*)(?:=.*)?"
 )
+# Whatever chooses a CPU or a byte order. SHC takes short names and capitals too: `-CP=SH4`. GCC 2.6.3
+# takes `-m3` without a word and makes code for the SH-1.
+_TARGET_FLAG = re.compile(r"-m(?:\d.*|[bl])|-(?:cp|en)\w*(?:=.*)?", re.IGNORECASE)
 _HEADER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,30}")
 _counter = itertools.count()
 
@@ -138,11 +146,30 @@ def installed_compilers(
     return found, missing
 
 
-def check_flags(flags: Sequence[str]) -> None:
-    """Flags may only choose how code is made: none names a file or a folder."""
+def check_flags(flags: Sequence[str], family: str | None = None) -> None:
+    """Flags may only choose how code is made: none names a file or a folder. The CPU must be one of
+    the Saturn's, the byte order big, and neither given in two ways. Without `family`, the flags of
+    either one will do."""
+    groups = [group for name in ([family] if family else FAMILIES) for group in TARGETS[name]]
     for flag in flags:
         if not _FLAG.fullmatch(flag) or _REFUSED_FLAG.fullmatch(flag):
             raise ValueError(f"flag {flag!r} is not allowed for a SuperH compiler")
+        if _TARGET_FLAG.fullmatch(flag) and not any(flag in group for group in groups):
+            known = ", ".join(known for group in groups for known in group)
+            raise ValueError(f"flag {flag!r} is not for the Saturn, which has {known}")
+    for group in groups:
+        if len(given := sorted(set(group) & set(flags))) > 1:
+            raise ValueError(f"flags {' and '.join(given)} contradict each other")
+
+
+def full_flags(family: str, flags: Sequence[str], fixed: Sequence[str] | None = None) -> tuple[str, ...]:
+    """All flags of a command: the CPU and the byte order first, each once, then the others. What
+    `flags` do not choose is the default, or is left to the compiler if `fixed` is given."""
+    check_flags([*(fixed or ()), *flags], family)
+    if fixed is not None:
+        return (*fixed, *flags)
+    chosen = [next((f for f in group if f in flags), group[0]) for group in TARGETS[family]]
+    return (*chosen, *(flag for flag in flags if flag not in chosen))
 
 
 @dataclass
@@ -162,14 +189,14 @@ class Stage:
         *,
         fixed: Sequence[str] | None = None,
     ) -> Compiled:
-        """`headers` are by the name in `#include`. `fixed` replaces the flags for the SH-2.
+        """`headers` are by the name in `#include`. `flags` may choose the SH-1 (`-m1`,
+        `-cpu=sh1`) in place of the SH-2. `fixed` replaces the defaults for both CPU and byte order.
 
         Raises CompileError with the messages, or CompilerUnavailable if the compiler fails."""
-        fixed = FIXED_FLAGS[self.compiler.family] if fixed is None else tuple(fixed)
-        check_flags([*fixed, *flags])
+        every = full_flags(self.compiler.family, flags, fixed)
         with self._lock:
             self._write(source, headers or {})
-            command = self._command([*fixed, *flags])
+            command = self._command(every)
             code, log = self._run(command)
             made = self.folder / _OBJECT
             if code or not made.is_file():
