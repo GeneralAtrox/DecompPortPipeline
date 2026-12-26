@@ -18,7 +18,7 @@ from core.onboard_symbols import SYMBOLS_SCHEMA, unify
 from core.onboard_units import read_splits
 from core.schema import SliceRecord
 from formats.base import FormatError
-from symbols.function_ranges import function_ranges
+from symbols.function_ranges import LostFunctionsError, function_ranges
 from symbols.neutral_names import neutral_name
 
 NO_UNIT = "_unassigned"
@@ -62,7 +62,8 @@ def current_symbols(workspace: Workspace, ingest_key: str) -> dict[str, Any]:
 def load_programs(
     workspace: Workspace, symbols: dict[str, Any], warnings: list[str]
 ) -> list[Program]:
-    """A program for each build's binary that is one, in the project's order."""
+    """A program for each build's binary that is one, in the project's order. LostFunctionsError if
+    a target's known functions would all be left out."""
     found = []
     for binary in workspace.binaries:
         entry = symbols["builds"].get(binary.key, {})
@@ -73,6 +74,8 @@ def load_programs(
         try:
             found.append(_program(workspace, binary, entry, warnings))
         except (FormatError, ArchError) as error:
+            if isinstance(error, LostFunctionsError) and binary.build.role == "target":
+                raise LostFunctionsError(f"{binary.key}: {error}") from error
             warnings.append(f"{binary.key}: its functions could not be read: {error}")
     return found
 
