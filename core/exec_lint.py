@@ -83,14 +83,24 @@ def runs_unsafely(call: ast.Call, name: str) -> bool:
     return any(starts_shell(command_words(command), needs_switch=False) for command in commands)
 
 
-def shell_calls(tree: ast.AST, names=None) -> list[int]:
-    """Lines that run a shell, may run one, or start a process without a literal `shell=False`."""
-    names = names if names is not None else names_in(tree)
+def indirect_imports(tree: ast.AST, names: dict[int, str], modules: set[str]) -> set[int]:
+    """Wildcard and dynamic imports hide the module behind a subsequent call."""
     lines = {
         call.lineno
         for call, module in dynamic_imports(tree, names).items()
-        if module.partition(".")[0] in PROCESS_MODULES
+        if module.partition(".")[0] in modules
     }
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module in modules:
+            if any(alias.name == "*" for alias in node.names):
+                lines.add(node.lineno)
+    return lines
+
+
+def shell_calls(tree: ast.AST, names=None) -> list[int]:
+    """Lines that run a shell, may run one, or start a process without a literal `shell=False`."""
+    names = names if names is not None else names_in(tree)
+    lines = indirect_imports(tree, names, PROCESS_MODULES)
     allowed = set()  # where a runner may be named without being an escaping reference
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -104,8 +114,6 @@ def shell_calls(tree: ast.AST, names=None) -> list[int]:
             called = names.get(id(node.func), "")
             hidden = called == "getattr" and node.args and names.get(id(node.args[0])) in PROCESS_MODULES
             bad = hidden or runs_unsafely(node, called)
-        elif isinstance(node, ast.ImportFrom):
-            bad = node.module in PROCESS_MODULES and any(a.name == "*" for a in node.names)
         elif isinstance(node, (ast.List, ast.Tuple)):
             bad = starts_shell(command_words(node), needs_switch=True)
         else:
@@ -129,6 +137,8 @@ def execution_faults(path: str, tree: ast.AST) -> list[str]:
     errors = [f"{path}:{line}: unsafe shell" for line in shell_calls(tree, names)]
     if path.startswith("tests/"):
         return errors
+    for line in sorted(indirect_imports(tree, names, {"tempfile"})):
+        errors.append(f"{path}:{line}: use short_temp_dir")
     for call in ast.walk(tree):
         if not isinstance(call, ast.Call):
             continue
@@ -140,7 +150,7 @@ def execution_faults(path: str, tree: ast.AST) -> list[str]:
             if path == "modes/mode_c_zword.py" and ast.unparse(call) in _MODE_C:
                 continue
             errors.append(f"{where}: use SandboxExec for {name}")
-        if name.startswith("tempfile.") and path != "core/short_root.py":
+        if name.startswith("tempfile."):
             errors.append(f"{where}: use short_temp_dir")
         # Forbid obtaining a bare path in the first place. This also catches assigning the
         # path to a variable and passing that to rmtree on a subsequent line.

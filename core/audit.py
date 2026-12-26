@@ -134,7 +134,7 @@ def add_audit_command(commands: argparse._SubParsersAction) -> argparse.Argument
 
 def _run_plants(as_json: bool, sandbox: bool) -> int:
     """The faults of a workspace and those of the completion modes, in one table."""
-    from core.exec_plants import contention_report, lint_report
+    from core.exec_plants import contention_report, crash_report, lint_report
     from core.onboard_gates import print_gates
     from modes.mode_plants import run_mode_plants, suites
     from projects.authentic import authentic_sources
@@ -146,6 +146,8 @@ def _run_plants(as_json: bool, sandbox: bool) -> int:
     from projects.msvc_plants import run_msvc_plants
 
     reports = {"execution AST": lint_report(), "four parallel workers": contention_report()}
+    if os.name == "nt":
+        reports["heavy slot recovery"] = crash_report()
     if sandbox:
         return print_gates(reports, "audit --plant --sandbox", as_json)
     reports |= {

@@ -22,7 +22,7 @@ _TEMP_KEYS = {"TMP", "TEMP", "TMPDIR"}
 
 @contextmanager
 def heavy_slot(timeout: float = 120.0) -> Iterator[None]:
-    """Two host-wide permits. POSIX uses an OS lock per permit."""
+    """Two host-wide permits, each released by the OS if its owner dies."""
     if os.name != "nt":
         deadline = time.monotonic() + timeout
         while True:
@@ -43,27 +43,37 @@ def heavy_slot(timeout: float = 120.0) -> Iterator[None]:
 
     dll = ctypes.WinDLL("kernel32", use_last_error=True)
     handle, word = ctypes.c_void_p, ctypes.c_uint32
-    dll.CreateSemaphoreW.argtypes = (handle, ctypes.c_long, ctypes.c_long, ctypes.c_wchar_p)
-    dll.CreateSemaphoreW.restype = handle
-    dll.WaitForSingleObject.argtypes, dll.WaitForSingleObject.restype = (handle, word), word
-    dll.ReleaseSemaphore.argtypes = (handle, ctypes.c_long, handle)
+    dll.CreateMutexW.argtypes = (handle, ctypes.c_int, ctypes.c_wchar_p)
+    dll.CreateMutexW.restype = handle
+    dll.WaitForMultipleObjects.argtypes = (word, ctypes.POINTER(handle), ctypes.c_int, word)
+    dll.WaitForMultipleObjects.restype = word
+    dll.ReleaseMutex.argtypes = (handle,)
     dll.CloseHandle.argtypes = (handle,)
-    semaphore = dll.CreateSemaphoreW(None, HEAVY_LIMIT, HEAVY_LIMIT, _HEAVY_NAME)
-    if not semaphore:
-        raise ctypes.WinError(ctypes.get_last_error())
+    handles = (handle * HEAVY_LIMIT)()
     try:
-        status = dll.WaitForSingleObject(semaphore, int(timeout * 1000))
-        if status == 258:  # WAIT_TIMEOUT
+        for i in range(HEAVY_LIMIT):
+            handles[i] = dll.CreateMutexW(None, False, rf"{_HEAVY_NAME}-{i}")
+            if not handles[i]:
+                raise ctypes.WinError(ctypes.get_last_error())
+        status = dll.WaitForMultipleObjects(HEAVY_LIMIT, handles, False, max(0, int(timeout * 1000)))
+        if 0 <= status < HEAVY_LIMIT:
+            index = status
+        elif 0x80 <= status < 0x80 + HEAVY_LIMIT:
+            # WAIT_ABANDONED_0 also grants ownership. No shared data needs repair.
+            index = status - 0x80
+        elif status == 258:  # WAIT_TIMEOUT
             raise TimeoutError("no heavy link slot available")
-        if status:
+        else:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
             yield
         finally:
-            if not dll.ReleaseSemaphore(semaphore, 1, None):
+            if not dll.ReleaseMutex(handles[index]):
                 raise ctypes.WinError(ctypes.get_last_error())
     finally:
-        dll.CloseHandle(semaphore)
+        for mutex in handles:
+            if mutex:
+                dll.CloseHandle(mutex)
 
 
 def _is_heavy(command: Sequence[str]) -> bool:

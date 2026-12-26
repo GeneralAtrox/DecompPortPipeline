@@ -1,4 +1,4 @@
-"""Repository execution rules and a four-process stress test using only Python fixtures."""
+"""Repository execution rules, parallel workers and crash recovery using only Python fixtures."""
 from __future__ import annotations
 
 import ast
@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 import psutil
@@ -23,6 +24,9 @@ _BAD = {
     "implicit shell": 'import subprocess; subprocess.Popen(["tool"])',
     "computed shell": 'import subprocess as s; s.run(["tool"], shell=flag)',
     "raw compiler": 'from subprocess import run as go; go(["cl.exe"], shell=False, timeout=1)',
+    "wildcard TEMP": "from tempfile import *; mkdtemp()",
+    "dynamic TEMP": 'import importlib as i; i.import_module("tempfile").mkdtemp()',
+    "builtin TEMP": '__import__("tempfile").mkstemp()',
     "host TEMP": 'import tempfile as tmp; tmp.TemporaryDirectory()',
     "unlocked cleanup": 'from core.stamp import short_temp_path as p; folder = p(key); shutil.rmtree(folder)',
     "unowned tree": 'from shutil import rmtree as rm; rm(short_temp_path(key))',
@@ -37,6 +41,7 @@ def lint_report() -> PlantReport:
         tree = ast.parse(path.read_bytes(), str(path))
         errors.extend(execution_faults(path.relative_to(REPO).as_posix(), tree))
     faults = {name: not execution_faults("tool.py", ast.parse(code)) for name, code in _BAD.items()}
+    faults["short root TEMP"] = not execution_faults("core/short_root.py", ast.parse(_BAD["host TEMP"]))
     controls = {"repository": not errors, **{error: False for error in errors}}
     controls["sandbox launch"] = not execution_faults(
         "core/sandbox_exec.py", ast.parse('import subprocess; subprocess.Popen(["tool"], shell=False)')
@@ -144,5 +149,72 @@ def contention_report() -> PlantReport:
         return judge_plants(faults, controls)
 
 
+def _slot_worker(root: Path, role: str) -> None:
+    from core import sandbox_exec
+
+    # Never abandon a real build's permits, even when testing a broken implementation.
+    sandbox_exec._HEAVY_NAME += f"-plant-{root.name}"
+    if role == "waiter":
+        (root / role).touch()
+        with sandbox_exec.heavy_slot(timeout=2):
+            (root / "acquired").write_text(str(time.perf_counter_ns()))
+        return
+    with sandbox_exec.heavy_slot(timeout=5):
+        (root / role).touch()
+        if role == "sibling":
+            _wait((root / "release").exists, 20)
+        else:
+            _wait((root / "crash").exists, 20)
+            os._exit(137)
+
+
+def _crash_trial(dual: bool) -> float:
+    """Keep the waiter's handles open across owner death, even when both owners die."""
+    with short_temp_dir("heavy slot crash") as root, ExitStack() as stack:
+        def start(role: str) -> subprocess.Popen:
+            command = [sys.executable, "-B", "-m", "core.exec_plants", str(root), role]
+            proc = stack.enter_context(SandboxExec.start(command, cwd=Path(__file__).resolve().parents[1]))
+            _wait(lambda: (root / role).exists() or proc.poll() is not None, 10)
+            if proc.poll() is not None:
+                raise RuntimeError(f"{role} exited early: {proc.returncode}")
+            return proc
+
+        one = start("owner1" if dual else "sibling")
+        two = start("owner2")
+        waiter = start("waiter")
+        try:
+            waiter.wait(timeout=0.1)
+        except subprocess.TimeoutExpired:
+            pass  # Both permits are held. The third worker must still be blocked.
+        trigger = time.perf_counter_ns()
+        (root / "crash").touch()
+        if two.wait(timeout=5) != 137 or (dual and one.wait(timeout=5) != 137):
+            raise RuntimeError("owner did not exit with code 137")
+        if waiter.wait(timeout=5) != 0:
+            raise RuntimeError(f"waiter exited with code {waiter.returncode}")
+        if not dual:
+            (root / "release").touch()
+            if one.wait(timeout=5) != 0:
+                raise RuntimeError("sibling failed to release its permit")
+        return (int((root / "acquired").read_text()) - trigger) / 1e9
+
+
+def crash_report() -> PlantReport:
+    faults, controls = {}, {}
+    for dual, label in ((False, "single crash"), (True, "dual crash")):
+        try:
+            elapsed = _crash_trial(dual)
+        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+            controls[f"{label}: {error}"] = False
+        else:
+            faults[f"{label}: admitted third worker"] = elapsed < 0
+            controls[f"{label}: recovered within one second"] = 0 <= elapsed < 1
+    return judge_plants(faults, controls)
+
+
 if __name__ == "__main__":
-    print(json.dumps(_worker(Path(sys.argv[1]), sys.argv[2])))
+    folder, role = Path(sys.argv[1]), sys.argv[2]
+    if role.isdecimal():
+        print(json.dumps(_worker(folder, role)))
+    else:
+        _slot_worker(folder, role)
