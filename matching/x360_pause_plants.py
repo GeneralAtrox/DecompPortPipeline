@@ -23,7 +23,7 @@ PAUSE_FAULTS = {
     "F54": "vector intrinsics on scalar code, in a request without the function's name",
 }
 PAUSE_CONTROLS = {
-    "C32": "db16cyc in the judged function, beside it, in a header and in another unit, with macros that have nothing to do with it",
+    "C32": "db16cyc in the judged function, beside it, in one that it calls, in a header and in another unit, with macros that have nothing to do with it",
     "C33": "scalar function beside a vector function, without the function's name",
 }
 _OF = (OLD, NEW)
@@ -71,6 +71,10 @@ _WRONG = {  # what takes the place of the first line of `target`, and what stand
     "in a header": (f"    spin();\n{_BODY}", ""),
     "behind another line number": (f'    if (0)\n    {_PAUSE}\n{_BODY}', '#line 900 "unit.cpp"\n'),
     "from a macro of an included header": ("    PAUSE()\n" + _BODY, '#include "macro.h"\n'),
+    "in a header, never called": (f"    if (0) spin();\n{_BODY}", ""),
+    "in a function that has one, never called": (f"    if (0) wait_for();\n{_BODY}", ""),
+    "behind another helper, never called": (f"    if (0) via();\n{_BODY}", "inline void via() { spin(); }\n"),
+    "in an arm that is left out": (_BODY, f"#if 0\nvoid never()\n{{\n    {_PAUSE}\n}}\n#endif\n"),
 }  # fmt: skip
 
 
@@ -92,6 +96,11 @@ def _pauses(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: 
                 # A helper that 14.00 does not expand is a function that the original does not have.
                 wanted = {RAW_BYTES, FORCED, UNREADABLE} | ({MISMATCH} if variant == "in a helper" else set())
                 rows.append(("F53", f"{variant}, {where}", wanted, found))
+            source, inline = replaced(_LOOPS, _BODY, f"    if (0) spin();\n{_BODY}"), replaced(_SPIN, "__forceinline", "inline")
+            found = _refusal(judged(source=source, headers={**headers, "spin.h": inline}))
+            rows.append(("F53", f"in an inline function, never called, {where}", {RAW_BYTES}, found))
+            calls = replaced(_LOOPS, _BODY, f"    if (n == 77) wait_for();\n{_BODY}")
+            controls.append(made_with(stage, calls, _TARGET, is_ltcg, headers)[1]())
     # No function here has one in the original, so whatever has it in the source is refused.
     plain, no_spin = _LOOPS.replace(_PAUSE, _NONE), {"spin.h": _SPIN.replace(_PAUSE, _NONE)}
     program, judged = made_with(stage, plain, _TARGET, is_ltcg, no_spin)

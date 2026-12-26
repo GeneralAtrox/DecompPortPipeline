@@ -4,7 +4,7 @@ judged uses them.
 A variable lies beside others, so one that the program does not have moves them, and one that it has
 with other contents is wrong wherever it is used. Its addresses lead to functions, which show where
 these are. A header of the kit can bring variables along that no source asks for. Those are told by
-what the same source has without its own code.
+what these headers have by themselves.
 """
 from __future__ import annotations
 
@@ -17,7 +17,9 @@ from formats.coff_debug import declared_variables
 from formats.object_unit import ObjectUnit
 from matching.x360_binding import CONTENT, UNPROVEN, WORD, Binder, KnownNames, Problem
 from matching.x360_code import CompiledFunction, Target, is_anonymous
-from matching.x360_remade import Remade, contents_of
+from matching.x360_kit import contents_of
+from matching.x360_names import UNNAMED, decorated_name
+from matching.x360_remade import Remade
 from matching.x360_unit import CompiledCode, ObjectCode
 
 _ASIDE = (".debug", ".drectve", ".pdata", ".xdata")  # what the linker and the debugger read
@@ -25,6 +27,7 @@ _VIRTUAL = "??_7"  # the table of a class: it leads to its methods
 _THREAD = ".tls"  # variables of a thread, which are refused where they are used
 _STARTS, _INITIALIZER = ".CRT$X", "??__E"  # the table of what runs before `main`
 _OF_UNIT = re.compile(r"#u\d+$")  # what `merged_unit` adds to a name that two units have
+_VALUE = re.compile(r"(?<![?$])\$[0-9A-Z]")  # a number or an address, given to a template
 
 
 @dataclass
@@ -32,6 +35,7 @@ class Variables:
     problems: list[Problem] = field(default_factory=list)
     tied: dict[str, int] = field(default_factory=dict)  # names that only a variable's contents speak for
     of_kit: set[str] = field(default_factory=set)
+    refused: set[str] = field(default_factory=set)  # nobody knows them, and what they lead to is judged
 
 
 def _plain(code: CompiledCode) -> ObjectUnit:
@@ -51,8 +55,9 @@ def _targets(code: CompiledCode, own: CompiledFunction) -> dict[str, Target]:
 
 def _named(unit: ObjectUnit, known: KnownNames) -> list[tuple[SymbolDef, bool]]:
     """(symbol, whether every program with the source has it) of each variable that has a name in
-    the source, and of each table of virtual methods that the project knows. What is replaceable is dropped where nothing uses it. One of a thread has no address
-    that could be compared, so it only counts where the project does not know it."""
+    the source, and of each table of virtual methods that the project knows. What is replaceable is
+    dropped where nothing uses it. One of a thread has no address that could be compared, so it only
+    counts where the project does not know it."""
     sections = {section.index: section for section in unit.sections}
     declared, found = {symbol for symbol, _, _ in declared_variables(unit)}, []
     for symbol in unit.symbols:
@@ -95,7 +100,7 @@ def variables_of(
     for symbol, is_kept in _named(unit, known):
         name, va = symbol.name, known.mapped(symbol.name)
         if va is None:
-            lost += [symbol] * is_kept
+            lost.append((symbol, is_kept))
         elif symbol.storage_class == "common":
             binder.lead(WORD, Target("name", name, 0), va, own.entry)
             if any(known.image.read_va(va, symbol.size)):
@@ -106,12 +111,15 @@ def variables_of(
             binder.report(UNPROVEN, own.entry, f"{name} is in the source, and the linker has left no trace of it")
     binder.compare_contents()
     found.tied = binder.unproven
-    for symbol in lost:
+    for symbol, is_kept in lost:
         if symbol.name in tied or symbol.name in found.tied or _is_start(unit, symbol):
             continue
         if _is_of_kit(units, symbol.name, remade):
             found.of_kit.add(symbol.name)
             continue
+        if not is_kept and not _is_of_project(units, symbol.name, remade):
+            continue
+        found.refused.add(symbol.name)
         why = f"{symbol.name} is in the source, and nothing says where the program has it"
         binder.report(UNPROVEN, own.entry, why)
     found.problems = binder.problems
@@ -127,13 +135,27 @@ def _is_of_kit(units: Sequence[ObjectUnit], name: str, remade: Remade) -> bool:
     )
 
 
-def led_to(code: CompiledCode, known: KnownNames, left_out: Set[str]) -> set[str]:
+def _is_of_project(units: Sequence[ObjectUnit], name: str, remade: Remade) -> bool:
+    """Whether something that any file can have, as the member of a template, is defined by the
+    project: its text has the name, and that of the class or function around it. What a template of
+    the kit has depends on the project too, where that gives it a value or an address."""
+    plain = _OF_UNIT.sub("", name)
+    said = decorated_name(plain)
+    parts = said.parts[-2:] if said else (plain[1:].split("@")[0],)  # one inside a function is not read
+    own = {part for part in parts if part != UNNAMED}
+    return any(
+        _VALUE.search(plain) or own <= text.names
+        for unit, text in zip(units, remade.texts) if any(s.name == plain and s.size for s in unit.symbols)
+    )  # fmt: skip
+
+
+def led_to(code: CompiledCode, known: KnownNames, left_out: Set[str], refused: Set[str] = frozenset()) -> set[str]:
     """The functions that a variable of the program leads to, by the object without /GL. `left_out`
-    are variables that do not count, as those of the kit."""
+    are variables that do not count, as those of the kit, and `refused` some that do."""
     unit = _plain(code)
     sections = {section.index: section for section in unit.sections}
     symbols = {symbol.name: symbol for symbol in unit.symbols}
-    mapped = {symbol.section_index for symbol in unit.symbols if known.mapped(symbol.name) is not None}
+    mapped = {s.section_index for s in unit.symbols if s.name in refused or known.mapped(s.name) is not None}
     skipped = [symbols[name] for name in left_out if name in symbols]
     waiting = [
         section.index for section in unit.sections

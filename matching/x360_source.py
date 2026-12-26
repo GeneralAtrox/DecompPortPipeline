@@ -11,12 +11,14 @@ from formats.object_unit import ObjectUnit
 from formats.xenon_pe import SymbolOverlay, XenonImage
 from matching.x360_binding import KnownNames, Problem
 from matching.x360_identity import places_of
+from matching.x360_kit import preprocessed
 from matching.x360_pauses import pause_problems
 from matching.x360_remade import Remade
 from matching.x360_siblings import COMPILER_MADE, Place, Siblings, check_unit, with_places, words_of
 from matching.x360_unit import LinkedCode, ObjectCode
 from matching.x360_verify import MISMATCH, REFUSED, Verdict, verify_function
-from projects.x360_lint import FORCED, lint_x360
+from projects.x360_lint import FORCED, lint_preprocessed, lint_x360
+from projects.x360_preprocessed import Preprocessed
 from projects.x360_text import unread_headers
 
 EXTRA_FUNCTION = "unexpected_tu_function"
@@ -91,7 +93,7 @@ def target_name(unit: ObjectUnit, request: SourceRequest, known: KnownNames) -> 
     here = [name for name in own if known.address(name) == request.va]
     here = here or [name for name in own if request.va in places_of(known, name)]
     files = function_files(unit)
-    free = [n for n in own if known.address(n) is None and files.get(n, "").endswith(("\\unit.cpp", "\\unit.c"))]
+    free = [n for n in own if not places_of(known, n) and files.get(n, "").endswith(("\\unit.cpp", "\\unit.c"))]
     candidates = here or free
     if len(candidates) != 1:
         raise ValueError(f"say which function is meant: {', '.join(candidates or own) or 'there is none'}")
@@ -103,22 +105,29 @@ def _bans(unit: SourceUnit, request: SourceRequest, words: Sequence[int], name: 
     return tuple(Problem(ban.rule, ban.line, ban.text) for ban in bans)
 
 
+def _pasted(text: Preprocessed, words: Sequence[int], name: str) -> tuple[Problem, ...]:
+    """What only shows once the compiler has replaced the macros."""
+    found = lint_preprocessed(text, words, name)
+    return tuple(Problem(ban.rule, ban.line, ban.text) for ban in found)
+
+
 def _refused(request: SourceRequest, problems: Sequence[Problem]) -> Verdict:
     return Verdict(REFUSED, request.name, request.va, request.size, tuple(problems))
 
 
 def _beside(
-    units: Sequence[ObjectUnit], request: SourceRequest, known: KnownNames, siblings: Siblings
+    units: Sequence[ObjectUnit], texts: Sequence[Preprocessed], request: SourceRequest, known: KnownNames, siblings: Siblings
 ) -> list[Problem]:
     """What the lint says of each unit once it is known which functions of the original its own are."""
     found = []
-    for unit, made in zip(request.units, units):
+    for unit, text, made in zip(request.units, texts, units):
         files = function_files(made)
         ours = tuple("\\" + own.replace("/", "\\").casefold() for own in (*_SOURCE_NAMES, *request.headers))
         for name in sorted(ObjectCode(made).functions.keys() & siblings.verified.keys()):
             # Of a function in a header of the kit there is nothing to read.
             if files.get(name, "").endswith(ours) and not name.startswith(COMPILER_MADE):
-                found += _bans(unit, request, words_of(known, siblings.verified[name]), name)
+                words = words_of(known, siblings.verified[name])
+                found += (*_bans(unit, request, words, name), *_pasted(text, words, name))
     return list(dict.fromkeys(found))
 
 
@@ -150,20 +159,29 @@ def check_source(stage: Stage, request: SourceRequest) -> Verdict:
         if unread := unread_headers(unit.text, unit.path, request.headers, own.headers):
             why = f"the compiler has read {', '.join(unread)}, which was not judged"
             return _refused(request, [Problem(FORCED, 0, why)])
+    read = [
+        preprocessed(stage, unit.text, request.flags, request.headers, unit.is_c, at)
+        for at, unit in enumerate(request.units)
+    ]
+    texts = [text for text, _ in read]
+    if bans := [Problem(ban.rule, ban.line, ban.text) for text in texts for ban in text.findings]:
+        return _refused(request, bans)
     made = [own.unit() for own in compiled]
     name = target_name(made[0], request, known)
     if not request.name and (bans := _bans(request.units[0], request, words, name)):
         return _refused(replace(request, name=name), bans)
-    verdict = verify_function(code, name, image, va, size, known)
-    remade = Remade(stage, [(unit.text, unit.is_c) for unit in request.units], request.flags, request.headers)
-    siblings = check_unit(code, made, verdict, known, verify_function, remade)
-    texts = [(f"{unit_name(at)}.{'c' if unit.is_c else 'cpp'}", unit.text) for at, unit in enumerate(request.units)]
-    originals = {own: words_of(known, place) for own, place in siblings.verified.items()} | {name: words}
-    if bans := pause_problems(code, made, texts, request.headers, originals, siblings.expanded, remade):
+    if bans := _pasted(texts[0], words, name):
         return _refused(replace(request, name=name), bans)
-    found = [*siblings.problems, *_beside(made, request, known, siblings)]
-    for own, (path, _) in zip(made, texts):
-        found += extra_functions(own, name, known, path, {*siblings.verified, *siblings.expanded})
+    verdict = verify_function(code, name, image, va, size, known)
+    remade = Remade(stage, [(unit.text, unit.is_c) for unit in request.units], request.flags, request.headers, read)
+    siblings = check_unit(code, made, verdict, known, verify_function, remade)
+    sources = [(text.path, unit.text) for text, unit in zip(texts, request.units)]
+    originals = {own: words_of(known, place) for own, place in siblings.verified.items()} | {name: words}
+    if bans := pause_problems(sources, request.headers, [own.headers for own in compiled], originals, remade, code):
+        return _refused(replace(request, name=name), bans)
+    found = [*siblings.problems, *_beside(made, texts, request, known, siblings)]
+    for own, text in zip(made, texts):
+        found += extra_functions(own, name, known, text.path, {*siblings.verified, *siblings.expanded})
     evidence = dict(verdict.evidence)
     if siblings.verified:
         evidence["siblings"] = {own: f"{place:#x}" for own, (place, _) in sorted(siblings.verified.items())}

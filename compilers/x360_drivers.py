@@ -22,7 +22,7 @@ from typing import Iterable, Iterator, Mapping, Sequence
 
 from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry, load_registry
-from compilers.x360_stand_ins import SOURCE as _STAND_INS, stand_in_object
+from compilers.x360_stand_ins import SOURCE as _STAND_INS, missing_names, reach_of, stand_in_object
 from compilers.x360_statics import with_static_variables
 from compilers.x360_units import merged_unit
 from core.cleanroom import assert_clean_room_path
@@ -190,29 +190,6 @@ def unit_name(number: int) -> str:
     return f"{_UNIT}{number or ''}"
 
 
-def _missing_names(unit: ObjectUnit) -> tuple[set[str], set[str]]:
-    """(functions, variables) that a unit uses and does not define."""
-    called = {
-        site.target_name
-        for sites in unit.relocs_by_section.values()
-        for site in sites
-        if site.kind.endswith("REL24")
-    }
-    missing = {s.name for s in unit.symbols if s.storage_class in ("undefined", "common")}
-    missing -= {s.name for s in unit.symbols if s.section_index is not None}  # an object can have both
-    functions = {n for n in missing if n in called or re.search(r"@@[A-Z]*[QYAEIMUWS]*A[A-Z@]*Z$", n)}
-    return functions, (missing - functions) | {"_fltused"}
-
-
-def _reach(unit: ObjectUnit) -> dict[str, int]:
-    """How far from each name the addresses go that the unit makes with it."""
-    found: dict[str, int] = {}
-    for sites in unit.relocs_by_section.values():
-        for site in sites:
-            found[site.target_name] = max(found.get(site.target_name, 0), abs(site.addend))
-    return found
-
-
 @dataclass
 class Stage:
     """A folder for one compile after another."""
@@ -269,9 +246,9 @@ class Stage:
         for name, data in zip(names, objects):
             (self.folder / name).write_bytes(data)
         unit = merged_unit([own.unit() for own in plain])
-        functions, variables = _missing_names(unit)
+        functions, variables = missing_names(unit)
         functions |= MILLICODE_NAMES
-        reach = _reach(unit)
+        reach = reach_of(unit)
         made = [self.folder / name for name in (_DLL, _MAP, _PDB)]
         for _ in range(_LINK_ATTEMPTS):
             for path in made:
@@ -294,32 +271,59 @@ class Stage:
         self, source: str | bytes, flags: Sequence[str], headers: Mapping[str, str | bytes], is_c: bool,
         unit: str = _UNIT,
     ) -> Compiled:  # fmt: skip
-        self._write(headers)
-        name = f"{unit}.{'c' if is_c else 'cpp'}"
         made = self.folder / f"{unit}.obj"
         made.unlink(missing_ok=True)
-        folder = self.folder / _SOURCES
-        folder.mkdir(exist_ok=True)
-        (folder / name).write_bytes(_text(source))
-        command = [*FIXED_FLAGS, *flags, f"/I..\\{_HEADERS}", f"/Fo..\\{made.name}", name]
-        code, log = self._run("cl.exe", command, folder)
-        read, log = self._headers_read(log, folder), _INCLUDED.sub("", log)
+        code, log, command, read = self._compiler(source, [*flags, f"/Fo..\\{made.name}"], headers, is_c, unit)
         if code or not made.is_file():
             compiler = self.compiler.compiler_id
             raise CompileError(f"{compiler}: exit code {code}: {log[-2000:]}", log)
-        return Compiled(made.read_bytes(), log, tuple(command), self.compiler.compiler_id, read)
+        return Compiled(made.read_bytes(), log, command, self.compiler.compiler_id, read)
+
+    def preprocess(
+        self, source: str, flags: Sequence[str], headers: Mapping[str, str], is_c: bool, unit: str = _UNIT
+    ) -> str:
+        """What the compiler reads once it has replaced every macro, with a `#line` for each file."""
+        check_flags(flags)
+        with self._lock:
+            made = self.folder / "text.i"  # /P writes the same, but 16.00 takes 15 times as long for it
+            code, log, *_ = self._compiler(source, [*flags, "/E"], headers, is_c, unit, made)
+            text = made.read_bytes().decode("latin-1").replace("\r\n", "\n")
+            made.unlink()
+            if code:
+                raise CompileError(f"{self.compiler.compiler_id}: /E: exit code {code}: {log[-2000:]}", log)
+            return text
+
+    def _compiler(
+        self, source: str | bytes, flags: Sequence[str], headers: Mapping[str, str | bytes], is_c: bool, unit: str,
+        into: Path | None = None,
+    ) -> tuple[int, str, tuple[str, ...], frozenset[str]]:
+        """(exit code, messages, command, the project's headers that it has read)."""
+        self._write(headers)
+        folder, name = self.folder / _SOURCES, f"{unit}.{'c' if is_c else 'cpp'}"
+        folder.mkdir(exist_ok=True)
+        (folder / name).write_bytes(_text(source))
+        command = [*FIXED_FLAGS, *flags, f"/I..\\{_HEADERS}", name]
+        code, log = self._run("cl.exe", command, folder, into)
+        return code, _INCLUDED.sub("", log), tuple(command), self._headers_read(log, folder)
+
+    def name_of(self, file: str) -> tuple[str, bool]:
+        """(name, whether it is the project's) of a file that the compiler names; else its path."""
+        path = (self.folder / _SOURCES / file).resolve()
+        for folder in (_HEADERS, _SOURCES):
+            if path.is_relative_to(own := (self.folder / folder).resolve()):
+                return path.relative_to(own).as_posix(), True
+        return str(path), False
 
     def _headers_read(self, log: str, folder: Path) -> frozenset[str]:
         """The project's headers that the compiler names. Raises CompileError for a file that is
         neither one of these nor the kit's: nobody has looked at it."""
-        own, found = (self.folder / _HEADERS).resolve(), set()
-        kit = [path.resolve() for path in self.compiler.includes]
-        for name in dict.fromkeys(_INCLUDED.findall(log)):
-            path = (folder / name).resolve()
-            if path.is_relative_to(own):
-                found.add(path.relative_to(own).as_posix())
-            elif not any(path.is_relative_to(place) for place in kit):
-                raise CompileError(f"{name} is no header of the project or of the development kit", log)
+        found, kit = set(), [path.resolve() for path in (self.folder / _HEADERS, *self.compiler.includes)]
+        for file in dict.fromkeys(_INCLUDED.findall(log)):
+            if not any((folder / file).resolve().is_relative_to(place) for place in kit):
+                raise CompileError(f"{file} is no header of the project or of the development kit", log)
+            name, is_own = self.name_of(file)
+            if is_own:
+                found.add(name)
         return frozenset(found)
 
     def _write(self, headers: Mapping[str, str | bytes]) -> None:
@@ -346,14 +350,14 @@ class Stage:
             "_MSPDBSRV_ENDPOINT_": self.folder.name,
         }
 
-    def _run(self, program: str, arguments: Sequence[str], folder: Path | None = None) -> tuple[int, str]:
-        """The exit code and the messages. Whatever the program started ends with it."""
-        with _RUNNING:
-            return self._run_alone(program, arguments, folder)
-
-    def _run_alone(self, program: str, arguments: Sequence[str], folder: Path | None) -> tuple[int, str]:
+    def _run(
+        self, program: str, arguments: Sequence[str], folder: Path | None = None, into: Path | None = None
+    ) -> tuple[int, str]:
+        """The exit code and the messages. Whatever the program started ends with it. What it writes
+        that is no message goes to `into`, where that is given: a message could split a word there."""
         path, name = self.folder / "log.txt", f"{self.compiler.compiler_id} {program}"
-        with open(path, "wb") as output:  # a pipe would stay open in a server that outlives it
+        # A pipe would stay open in a server that outlives it.
+        with _RUNNING, open(into or path, "wb") as output, open(path if into else os.devnull, "wb") as messages:
             try:
                 process = subprocess.Popen(
                     [str(self.compiler.folder / program), *arguments],
@@ -361,7 +365,7 @@ class Stage:
                     env=self.environment(),
                     stdin=subprocess.DEVNULL,
                     stdout=output,
-                    stderr=subprocess.STDOUT,
+                    stderr=messages if into else subprocess.STDOUT,
                     shell=False,
                     creationflags=SUSPENDED,  # the linker can start a server at once
                 )

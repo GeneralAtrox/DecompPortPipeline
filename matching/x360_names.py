@@ -1,8 +1,8 @@
 """The qualified name in the source that a decorated name stands for, and one that a project wrote.
 
 Both are read into their parts, from the outside in, so that `Weapon::operator==` is compared with
-`??8Weapon@@QBA_NABU0@@Z` as a class and an operator. What is in angle brackets is left out, as are
-unnamed namespaces: a project seldom writes them, and never in one way.
+`??8Weapon@@QBA_NABU0@@Z` as a class and an operator. What is in angle brackets is left out, but not
+that something was. An unnamed namespace is a part like any other, in one spelling.
 """
 from __future__ import annotations
 
@@ -32,22 +32,36 @@ _ANY = "?"  # a conversion to a type that is not read here
 _PLAIN_TYPES = {
     "C": "signed char", "D": "char", "E": "unsigned char", "F": "short", "G": "unsigned short", "H": "int",
     "I": "unsigned int", "J": "long", "K": "unsigned long", "M": "float", "N": "double", "_J": "__int64",
-    "_K": "unsigned __int64", "_N": "bool", "_W": "wchar_t",
+    "_K": "unsigned __int64", "_N": "bool", "_W": "wchar_t", "O": "long double",
 }  # fmt: skip
-_CONVERTED = re.compile(r"[ABEFIJMNQRUV][EFI]*[A-D][A-M](_?[A-Z])")
+_CONVERTED = re.compile(r"[ABEFIJMNQRUV][EFI]*[A-D][A-M](?:\?[A-D])?(_?[A-Z])")
+_SIZED = {"__int8": ("char",), "__int16": ("short",), "__int32": ("int",), "__int64": ("long", "long")}
+_WORDS_OF_TYPES = frozenset("signed unsigned char short int long float double bool wchar_t".split())
+UNNAMED = "`anonymous namespace'"
 _OPERATOR = re.compile(
     r"operator\s*(?:(new|delete)\b\s*(\[\s*\])?|(\(\s*\)|\[\s*\]|->\*|<<=|>>=|->|\+\+|--|<<|>>|&&|\|\||[-+*/%&|^=!<>]=|[-+*/%&|^=!<>~,])"
     r"|(?<=\s)([A-Za-z_][^()]*))"
 )
-_UNNAMED = re.compile(r"\(anonymous(?: namespace)?\)|`anonymous(?: namespace)?'|<unnamed>|\?A0x[0-9A-Fa-f]+|_anonymous_namespace_")
+_UNNAMED = re.compile(
+    r"\(anonymous(?:[ -]namespace)?\)|`anonymous(?:[ -]namespace)?'|`unnamed(?:[ -]namespace)?'|<unnamed>"
+    r"|\?A0x[0-9A-Fa-f]+|_anonymous_namespace_"
+)
 _WORD = re.compile(r"~?\s*[\w$]+")
 _QUOTED = re.compile(r"`([^']*)'")
+
+
+_SCALARS = frozenset(_PLAIN_TYPES.values())
 
 
 @dataclass(frozen=True)
 class SourceName:
     parts: tuple[str, ...]
-    is_template: bool = False  # so that several functions can have it
+    templates: tuple[bool, ...]  # for each part whether it has arguments in angle brackets
+
+    @property
+    def is_template(self) -> bool:
+        """Then several functions can have the name."""
+        return any(self.templates)
 
     @property
     def text(self) -> str:
@@ -55,11 +69,16 @@ class SourceName:
 
     def is_named(self, label: SourceName) -> bool:
         """Whether a project that calls a function `label` can mean this one."""
+        if any(theirs and not own for own, theirs in zip(self.templates, label.templates)):
+            return False
         if self.parts == label.parts:
             return True
         own, theirs = self.parts[-1], label.parts[-1]
-        is_open = own == f"operator {_ANY}" and theirs.startswith("operator ") and theirs[9:] not in _PLAIN_TYPES.values()
+        is_open = own == f"operator {_ANY}" and theirs.startswith("operator ") and theirs[9:] not in _SCALARS
         return is_open and self.parts[:-1] == label.parts[:-1] and not re.match(r"operator (?:new|delete)\b", theirs)
+
+
+Part = tuple[str, bool]  # a name, and whether arguments of a template follow it
 
 
 class _Names(Reader):
@@ -67,26 +86,25 @@ class _Names(Reader):
 
     def __init__(self, text: str) -> None:
         super().__init__(text)
-        self._names: list[str] = []
-        self.is_template = False
+        self._names: list[Part] = []
 
-    def _keep(self, name: str) -> str:
+    def _keep(self, name: str, is_template: bool = False) -> Part:
         if len(self._names) < 10:
-            self._names.append(name)
-        return name
+            self._names.append((name, is_template))
+        return name, is_template
 
     def _word(self) -> str:
         start = self.at
         self.until_mark()
         return self.text[start : self.at - 1]
 
-    def fragment(self) -> str:
-        """One part of a qualified name; "" for an unnamed namespace."""
+    def fragment(self) -> Part:
+        """One part of a qualified name."""
         if self.accept("?$"):
-            return self._keep(self._instance()[1])
+            return self._keep(self._instance()[1], True)
         if self.accept("?A"):
             self.until_mark()
-            return self._keep("")
+            return self._keep(UNNAMED)
         following = self.text[self.at : self.at + 1]
         if following == "?":  # something inside a function
             raise Unreadable
@@ -99,9 +117,9 @@ class _Names(Reader):
 
     def _instance(self) -> tuple[str, str]:
         """(code of an operator or "", name) of a template, whose arguments have names of their own."""
-        outer, self._names, self.is_template = self._names, [], True
+        outer, self._names = self._names, []
         code = self._code() if self.accept("?") else ""
-        name = "" if code else self._keep(self._word())
+        name = "" if code else self._keep(self._word())[0]
         self.template_arguments()
         self._names = outer
         return code, name
@@ -110,18 +128,18 @@ class _Names(Reader):
         first = self.take()
         return first + self.take() if first == "_" else first
 
-    def scope(self) -> list[str]:
+    def scope(self) -> list[Part]:
         """The scopes from the outside in."""
         found = []
         while not self.accept("@"):
             found.append(self.fragment())
-        return [name for name in reversed(found) if name]
+        return found[::-1]
 
-    def qualified(self) -> list[str]:
+    def qualified(self) -> list[Part]:
         name = self.fragment()
         return [*self.scope(), name]
 
-    def whole(self) -> list[str]:
+    def whole(self) -> list[Part]:
         if not self.accept("?"):
             raise Unreadable
         if not self.accept("?"):
@@ -130,40 +148,41 @@ class _Names(Reader):
             return self._special(self._code())
         code, name = self._instance()
         if code:
-            return self._special(code)
-        self._keep(name)
-        return [*self.scope(), name]
+            *scopes, (own, _) = self._special(code)
+            return [*scopes, (own, True)]
+        self._keep(name, True)
+        return [*self.scope(), (name, True)]
 
-    def _special(self, code: str) -> list[str]:
+    def _special(self, code: str) -> list[Part]:
         if code == "__":
             kind = _FOR_VARIABLES.get("_" + self.take())
             if kind is None:
                 raise Unreadable
             self.accept("?")
-            return [*self.qualified(), kind]
+            return [*self.qualified(), (kind, False)]
         scopes = self.scope()
         if code in (_CONSTRUCTOR, _DESTRUCTOR):
             if not scopes:
                 raise Unreadable
-            return [*scopes, "~" * (code == _DESTRUCTOR) + scopes[-1]]
+            return [*scopes, ("~" * (code == _DESTRUCTOR) + scopes[-1][0], False)]
         if code == _CONVERSION:
             found = _CONVERTED.match(self.text, self.at)
-            return [*scopes, f"operator {_PLAIN_TYPES.get(found[1], _ANY) if found else _ANY}"]
+            return [*scopes, (f"operator {_PLAIN_TYPES.get(found[1], _ANY) if found else _ANY}", False)]
         if code in _MADE:
-            return [*scopes, _MADE[code]]
+            return [*scopes, (_MADE[code], False)]
         if code not in _SIGNS:
             raise Unreadable
-        return [*scopes, "operator" + _SIGNS[code]]
+        return [*scopes, ("operator" + _SIGNS[code], False)]
 
 
 @lru_cache(maxsize=4096)
 def decorated_name(name: str) -> SourceName | None:
     """None for a decorated name that is not read here. A name of C is all that there is of it."""
     if not name.startswith("?"):
-        return SourceName((name,))
+        return SourceName((name,), (False,))
     reader = _Names(name)
     try:
-        return SourceName(tuple(reader.whole()), reader.is_template)
+        return SourceName(*zip(*reader.whole()))
     except Unreadable:
         return None
 
@@ -181,13 +200,28 @@ def _behind(text: str, at: int) -> int:
 def _operator(found: re.Match[str]) -> str:
     if found[1]:
         return f"operator {found[1]}{'[]' if found[2] else ''}"
-    return "operator" + "".join(found[3].split()) if found[3] else "operator " + " ".join(found[4].split())
+    return "operator" + "".join(found[3].split()) if found[3] else "operator " + _type(found[4])
+
+
+def _type(text: str) -> str:
+    """The type of a conversion. One of the language is in the spelling of `_PLAIN_TYPES`, however
+    the project writes it: `unsigned`, `int const`, `long long`."""
+    plain = " ".join(text.split())
+    words = [part for word in plain.split() if word not in ("const", "volatile") for part in _SIZED.get(word, (word,))]
+    if not words or not _WORDS_OF_TYPES.issuperset(words):
+        return plain
+    signs = {word for word in words if word in ("signed", "unsigned")}
+    size = " ".join(sorted(word for word in words if word not in ("signed", "unsigned", "int"))) or "int"
+    if size == "char":
+        return " ".join((*signs, size))
+    size = {"long long": "__int64", "double long": "long double"}.get(size, size)
+    return f"unsigned {size}" if "unsigned" in signs else size
 
 
 def _part(text: str, at: int) -> tuple[str, int]:
     """(part, where it ends) of a name as a project writes it."""
     if found := _UNNAMED.match(text, at):
-        return "", found.end()
+        return UNNAMED, found.end()
     if (found := _OPERATOR.match(text, at)) and not re.match(r"operator[\w$]", text[at:]):
         return _operator(found), found.end()
     if found := _QUOTED.match(text, at):
@@ -209,23 +243,23 @@ def labelled_name(label: str) -> SourceName | None:
     """What a project calls a function, with or without its parameters. None if that is no name."""
     if label.startswith("?") and not _UNNAMED.match(label):
         return decorated_name(label)
-    parts, at, is_template = [], 0, False
+    parts, templates, at = [], [], 0
     text = label.strip()
     try:
         while True:
             part, at = _part(text, at)
-            if part:
-                parts.append(_made(part))
-            if text.startswith("<", at):
-                at, is_template = _behind(text, at), True
+            parts.append(_made(part))
+            opening = len(text) - len(text[at:].lstrip())
+            templates.append(text.startswith("<", opening))
+            at = _behind(text, opening) if templates[-1] else at
             if not text.startswith("::", at):
                 break
             at += 2
     except Unreadable:
         return None
-    if not parts or not re.fullmatch(r"\s*(?:\(.*\)\s*(?:const)?\s*)?", text[at:]):
+    if not re.fullmatch(r"\s*(?:\(.*\)\s*(?:const)?\s*)?", text[at:]):
         return None
-    return SourceName(tuple(parts), is_template)
+    return SourceName(tuple(parts), tuple(templates))
 
 
 def is_same_function(name: str, label: str) -> bool:

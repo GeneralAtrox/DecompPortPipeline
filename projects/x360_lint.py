@@ -13,7 +13,8 @@ from arch.ppc_vmx128 import is_vector
 from modes.lint_text import Finding, blanked, joined, line_of
 from modes.mode_a_lint import LintPolicy, LintReport, lint_source
 from projects.x360_hints import HINT, without_hints
-from projects.x360_reach import TextTooLarge, vector_uses
+from projects.x360_preprocessed import BARRIER, Preprocessed
+from projects.x360_reach import TextTooLarge, uses_in, vector_uses
 from projects.x360_text import UnreadableText, without_loose_joints
 
 DUPLICATE_TYPE, RAW_BYTES = "duplicate_header_type", "raw-bytes"
@@ -73,15 +74,19 @@ def _families(words: Sequence[int]) -> tuple[bool, bool]:
     return bool(moves), len(moves) < len(vectors)
 
 
+def _absent(words: Sequence[int]) -> list[str]:
+    """Patterns for the names of what an original with these instructions cannot have."""
+    has_moves, has_work = _families(words)
+    return [names for names, is_there in ((_MEMORY, has_moves), (_ARITHMETIC, has_work)) if not is_there]
+
+
 def _intrinsics(
     text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str, flags: Sequence[str]
 ) -> Iterator[Finding]:
     """Vector intrinsics that the original cannot have had. In a function of the source that has
     nothing to do with the one that is judged they are for review: that one may be a vector
     function. Of a header only what the judged one can get counts."""
-    has_moves, has_work = _families(words)
-    patterns = [names for names, is_there in ((_MEMORY, has_moves), (_ARITHMETIC, has_work)) if not is_there]
-    wanted = re.compile(rf"\b(?:{'|'.join([*patterns, _BY_NUMBER])})\b")
+    wanted = re.compile(rf"\b(?:{'|'.join([*_absent(words), _BY_NUMBER])})\b")
     try:
         for use in vector_uses(text, path, shared, name, wanted, flags):
             where = f"{use.name} in {use.header}" if use.header else use.name
@@ -89,6 +94,22 @@ def _intrinsics(
             yield Finding(FORCED, use.line, why, "ban" if use.is_reached else "review")
     except UnreadableText as error:
         yield Finding(UNREADABLE, error.line, str(error))
+    except (TextTooLarge, RecursionError) as error:
+        yield Finding(FORCED, 1, f"cannot tell which intrinsics it has: {error}")
+
+
+def lint_preprocessed(read: Preprocessed, words: Sequence[int], name: str) -> Iterator[Finding]:
+    """What the function called `name` gets from macros, also from those of the kit, and the original
+    with these instructions does not have. `read.findings` is for no function in particular."""
+    barriers = "|".join(sorted(f"{word:08x}" for word in set(words))) or "none"
+    wanted = re.compile(rf"\b(?:{'|'.join([*_absent(words), rf'{BARRIER}(?!{barriers})[0-9a-f]+'])})\b")
+    if not wanted.search(read.whole.code):
+        return
+    try:
+        for use in uses_in(read.whole, read.path, name, wanted):
+            if use.is_reached:
+                where = f"{use.name} in {use.header}" if use.header else use.name
+                yield Finding(FORCED, use.line, f"a macro gives {where}: the original has no such instruction")
     except (TextTooLarge, RecursionError) as error:
         yield Finding(FORCED, 1, f"cannot tell which intrinsics it has: {error}")
 

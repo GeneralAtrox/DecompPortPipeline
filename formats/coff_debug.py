@@ -3,7 +3,7 @@ function, and the variables that the source names. Program databases hold the sa
 from __future__ import annotations
 
 import struct
-from typing import Iterator, Mapping
+from typing import Iterator, NamedTuple
 
 from formats.base import FormatError
 from formats.object_unit import ObjectUnit
@@ -80,7 +80,26 @@ def function_files(unit: ObjectUnit) -> dict[str, str]:
 def function_lines(unit: ObjectUnit) -> dict[str, tuple[str, int, int]]:
     """(source file, first line, last line) of each function that has lines in the debug data. Those
     of other files, which code that was expanded into it has, do not count."""
-    strings, checksums, lines = b"", b"", {}
+    found = {}
+    for name, rows in function_rows(unit).items():
+        # The first row is not always the first line: code moves when it is made faster.
+        lines = [row.line for row in rows if row.file == rows[0].file]
+        found[name] = rows[0].file, min(lines), max(lines)
+    return found
+
+
+class LineRow(NamedTuple):
+    """Code from `start` on, up to `end` or to the end of the function, counted from its entry."""
+
+    file: str
+    line: int
+    start: int
+    end: int | None
+
+
+def function_rows(unit: ObjectUnit) -> dict[str, list[LineRow]]:
+    """Which code of each function is of which line."""
+    strings, checksums, found = b"", b"", {}
     for index, data, kind, start, size in _parts(unit):
         places = unit.debug_places.get(index, {})
         if kind == _STRINGS:
@@ -88,22 +107,25 @@ def function_lines(unit: ObjectUnit) -> dict[str, tuple[str, int, int]]:
         elif kind == _CHECKSUMS:
             checksums = data[start : start + size]
         elif kind == _LINES and size >= 24 and start in places:
-            lines[unit.symbols[places[start]].name] = _line_range(data, start + 12, min(start + size, len(data)))
-    files = _files(strings, checksums)
-    return {name: (files[file], *rest) for name, (file, *rest) in lines.items() if file in files}
+            found[unit.symbols[places[start]].name] = list(_rows(data, start + 12, min(start + size, len(data))))
+    files, result = _files(strings, checksums), {}
+    for name, rows in found.items():
+        starts = sorted({at for _, _, at in rows})
+        ends = dict(zip(starts, starts[1:]))
+        if known := [LineRow(files[file], line, at, ends.get(at)) for file, line, at in rows if file in files]:
+            result[name] = known
+    return result
 
 
-def _line_range(data: bytes, at: int, end: int) -> tuple[int, int, int]:
-    """(file of the first line, first line, last line). Each block has a file, how many lines and
-    how many bytes, and then an offset and a line for each."""
-    own, found = struct.unpack_from("<I", data, at)[0], []
+def _rows(data: bytes, at: int, end: int) -> Iterator[tuple[int, int, int]]:
+    """(file, line, offset). Each block has a file, how many lines and how many bytes, and then an
+    offset and a line for each."""
     while at + 12 <= end:
         file, count, size = struct.unpack_from("<III", data, at)
-        rows = range(at + 12, min(at + 12 + 8 * count, end - 7), 8)
-        if file == own:
-            found += [struct.unpack_from("<I", data, row + 4)[0] & 0xFFFFFF for row in rows]
+        for row in range(at + 12, min(at + 12 + 8 * count, end - 7), 8):
+            offset, line = struct.unpack_from("<II", data, row)
+            yield file, line & 0xFFFFFF, offset
         at += max(size, 12)
-    return own, found[0] if found else 0, max(found, default=0)
 
 
 def _files(strings: bytes, checksums: bytes) -> dict[int, str]:

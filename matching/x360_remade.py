@@ -3,7 +3,7 @@ something in it.
 
 With /Ob0 no function is expanded in another. So one that is called there, and nowhere in the code
 that is judged, was expanded; one that is not called there either is only named in code that is never
-made. With nothing but its preprocessor lines, a source has only what the kit's headers define.
+made. With /Od also the code that can never run is there, and all that it calls.
 """
 from __future__ import annotations
 
@@ -13,11 +13,9 @@ from functools import cached_property
 from compilers.x360_drivers import Stage, unit_name
 from formats.object_unit import ObjectUnit
 from matching.multi_ver import CompileError
+from matching.x360_kit import Contents, Kit
 from matching.x360_unit import CompiledCode, ObjectCode
-from modes.lint_text import comments, joined
-
-_MADE = ("$", "??_C@")
-Contents = tuple[bytes, tuple]  # of a variable, and what its addresses lead to
+from projects.x360_preprocessed import Preprocessed
 
 
 def reached(code: CompiledCode, roots: Set[str], stops: Set[str] = frozenset()) -> set[str]:
@@ -37,74 +35,56 @@ def reached(code: CompiledCode, roots: Set[str], stops: Set[str] = frozenset()) 
     return found
 
 
-def _directives(text: str) -> str:
-    """The preprocessor lines of a file, without comments."""
-    whole = joined(text)
-    for at, comment in reversed(list(comments(whole))):
-        blank = "".join("\n" if letter == "\n" else " " for letter in comment)
-        whole = whole[:at] + blank + whole[at + len(comment) :]
-    lines = whole.split("\n")
-    return "\n".join(line if line.lstrip().startswith(("#", "%:")) else "" for line in lines) + "\n"
-
-
-def contents_of(unit: ObjectUnit, name: str, depth: int = 3) -> Contents:
-    """What a variable holds. A string that it leads to has another name in every object."""
-    symbols = {symbol.name: symbol for symbol in unit.symbols}
-    sections, symbol, sites = {section.index: section for section in unit.sections}, symbols[name], []
-    if symbol.section_index is None:
-        return bytes(symbol.size), ()
-    for site in unit.relocs_by_section.get(symbol.section_index, ()):
-        if not 0 <= site.offset - symbol.offset < symbol.size:
-            continue
-        other, there = symbols.get(site.target_name), site.target_name
-        if other and other.section_index is not None and other.name.startswith(_MADE) and depth:
-            there = contents_of(unit, other.name, depth - 1)
-        sites.append((site.offset - symbol.offset, site.kind, there, site.addend))
-    return sections[symbol.section_index].read(symbol.offset, symbol.size), tuple(sites)
-
-
 class Remade:
-    """`sources` are (text, whether it is C) of the units that are judged together. Nothing is
-    compiled before it is asked for."""
+    """`sources` are (text, whether it is C) of the units that are judged together, and `read` the
+    text of each as the compiler reads it, with the kit that it uses. Nothing is compiled before it
+    is asked for."""
 
     def __init__(
-        self, stage: Stage, sources: Sequence[tuple[str, bool]], flags: Sequence[str], headers: Mapping[str, str]
-    ) -> None:
+        self, stage: Stage, sources: Sequence[tuple[str, bool]], flags: Sequence[str], headers: Mapping[str, str],
+        read: Sequence[tuple[Preprocessed, Kit]],
+    ) -> None:  # fmt: skip
         self._stage, self._sources, self._headers = stage, sources, headers
-        self._flags = [flag for flag in flags if flag != "/GL"]
+        # A warning can be new here, and is no error.
+        self._flags = [flag for flag in flags if flag not in ("/GL", "/WX")]
+        self.texts, self._kits = [text for text, _ in read], [kit for _, kit in read]
 
-    def _compiled(self, sources: Sequence[tuple[str, bool]], headers: Mapping[str, str], *more: str) -> list[ObjectUnit]:
-        """Nothing where a source cannot be compiled in this way: then there is no evidence."""
-        try:
-            return [
-                self._stage.compile(text, [*self._flags, *more], headers, is_c=is_c, unit=unit_name(number)).unit()
-                for number, (text, is_c) in enumerate(sources)
-            ]
-        except CompileError:
-            return []
+    def _compiled(self, flags: Sequence[str]) -> list[ObjectUnit]:
+        return [
+            self._stage.compile(text, flags, self._headers, is_c=is_c, unit=unit_name(number)).unit()
+            for number, (text, is_c) in enumerate(self._sources)
+        ]
 
     @cached_property
-    def _unexpanded(self) -> list[ObjectCode]:
-        return [ObjectCode(unit) for unit in self._compiled(self._sources, self._headers, "/Ob0")]
+    def unexpanded(self) -> list[ObjectUnit]:
+        """Raises CompileError, as `unoptimized` does."""
+        return self._compiled([*self._flags, "/Ob0"])
+
+    @cached_property
+    def unoptimized(self) -> list[ObjectUnit]:
+        return self._compiled([*(flag for flag in self._flags if not flag.startswith("/O")), "/Od", "/Ob0"])
 
     def used_by(self, roots: Set[str], stops: Set[str] = frozenset()) -> set[str]:
-        """The functions that these call or are made of."""
-        found = set()
-        for code in self._unexpanded:
-            found |= reached(code, roots & code.functions.keys(), stops)
-        return found
+        """The functions that these call or are made of. None where the source cannot be compiled in
+        this way: then nothing shows that one was expanded."""
+        try:
+            return _reached_in(self.unexpanded, roots, stops)
+        except CompileError:
+            return set()
+
+    def named_by(self, roots: Set[str], stops: Set[str] = frozenset()) -> set[str]:
+        """The same with those that are only called in code that can never run. Raises CompileError."""
+        return _reached_in(self.unoptimized, roots, stops)
 
     @cached_property
-    def of_kit(self) -> list[dict[str, Contents]]:
+    def of_kit(self) -> list[Mapping[str, Contents]]:
         """The variables that the kit's headers give each unit."""
-        sources = [(_directives(text), is_c) for text, is_c in self._sources]
-        headers = {name: _directives(text) for name, text in self._headers.items()}
-        found = [
-            {
-                symbol.name: contents_of(unit, symbol.name)
-                for symbol in unit.symbols
-                if symbol.storage_class != "section" and symbol.size
-            }
-            for unit in self._compiled(sources, headers)
-        ]
-        return found or [{} for _ in sources]
+        return [kit.variables for kit in self._kits]
+
+
+def _reached_in(units: Sequence[ObjectUnit], roots: Set[str], stops: Set[str]) -> set[str]:
+    found = set()
+    for unit in units:
+        code = ObjectCode(unit)
+        found |= reached(code, roots & code.functions.keys(), stops)
+    return found

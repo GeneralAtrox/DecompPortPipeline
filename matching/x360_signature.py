@@ -83,7 +83,12 @@ class Reader:
             self.fragment()
 
     def template(self) -> None:
-        self.until_mark()
+        """The name of a template and its arguments. No mark ends the code of an operator."""
+        if self.accept("?"):
+            if self.take() == "_":
+                self.take()
+        else:
+            self.until_mark()
         self.template_arguments()
 
     def template_arguments(self) -> None:

@@ -31,7 +31,7 @@ SEVENTH_FAULTS = {
 }
 SEVENTH_CONTROLS = {
     "C28": "functions that only a table, a class or a start-up entry leads to, without a name in the project",
-    "C29": "operators, templates and unnamed namespaces against the project's names in the source",
+    "C29": "operators, conversions, templates and functions of unnamed namespaces against the names that a project writes",
     "C30": "helpers that were expanded for good, and static ones that a call, a label or a shared name places",
     "C31": "variables of the kit's headers, and those that the project knows, which nothing uses",
 }
@@ -119,8 +119,29 @@ _SCOPED = {  # what is judged: (source, name, the project's right names for it, 
     "template": (
         _GUN + "template <int N> bool Gun::Ready(Gun* gun) { return gun->shots > N; }\ntemplate bool Gun::Ready<0>(Gun*);\n",
         "??$Ready@$0A@@Gun@@SA_NPAU0@@Z", ("Gun::Ready", "Gun::Ready<0>"), ("Weapon::Ready", "Ready", "Gun::Gun", "Ready::Gun")),
+    "conversion to a constant": (
+        "struct Gun { int shots; operator const int() const; };\nGun::operator const int() const { return shots; }\n",
+        "??BGun@@QBA?BHXZ", ("Gun::operator int", "Gun::operator const int"), ("Gun::operator Foo*", "Gun::operator unsigned")),
+    "conversion to a pointer": (
+        "struct Foo;\nstruct Gun { Foo* foo; operator Foo*(); };\nGun::operator Foo*() { return foo; }\n", "??BGun@@QAAPAUFoo@@XZ",
+        ("Gun::operator Foo*", "Gun::operator Foo *()"), ("Gun::operator unsigned", "Gun::operator long long")),
+    "conversion to unsigned": (
+        "struct Gun { unsigned shots; operator unsigned() const; };\nGun::operator unsigned() const { return shots; }\n",
+        "??BGun@@QBAIXZ", ("Gun::operator unsigned", "Gun::operator unsigned int"), ("Gun::operator int",)),
+    "operator template": (
+        "struct Gun { int shots; template <class T> bool operator==(T n) const; };\n"
+        "template <class T> bool Gun::operator==(T n) const { return shots == n; }\ntemplate bool Gun::operator==<int>(int) const;\n",
+        "??$?8H@Gun@@QBA_NH@Z", ("Gun::operator==", "Gun::operator==<int>"), ("Weapon::operator==", "Gun::operator!=")),
+    "no template": (
+        "struct Gun { int shots; static bool Ready(Gun* gun); };\nbool Gun::Ready(Gun* gun) { return gun->shots > 0; }\n",
+        "?Ready@Gun@@SA_NPAU1@@Z", ("Gun::Ready",), ("Gun::Ready<0>", "Gun::(anonymous namespace)::Ready")),
 }  # fmt: skip
-_UNNAMED = "?Weapon@?A0x12345678@@YA_NPAUGun@@@Z"  # of a function `Weapon`, and no method of a class
+_UNNAMED = """struct Gun { int shots; };
+namespace {
+bool Weapon(Gun* gun) { return gun->shots > 0; }
+}
+bool (*g_ready)(Gun*) = &Weapon;
+"""  # a function `Weapon`, and no method of a class
 
 
 def _scopes(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: list[Verdict]) -> None:
@@ -143,12 +164,19 @@ def _scopes(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: 
                     controls.append(judged(known=known))
                 else:
                     rows.append(("F50", f"label beside a placeholder, {where}", wanted, judged(known=known).kinds))
+    # The compiler makes the name from the path of the file, so it is only known here.
+    name = next(s.name for s in stage.compile(_UNNAMED, ("/O2",)).unit().symbols if s.name.startswith("?Weapon@?A0x"))
+    program, judged = made_with(stage, _UNNAMED, name, is_ltcg)
+    va = program.request.va
+    others = {own: place for own, place in program.names.items() if place != va}
+    controls.append(judged(known=SymbolOverlay(others, {}, {va: "`anonymous namespace'::Weapon"})))
+    for label in ("Weapon", "Gun::`anonymous namespace'::Weapon"):
+        found = judged(known=SymbolOverlay(others, {}, {va: label})).kinds
+        rows.append(("F50", f"in an unnamed namespace for {label}, {where}", {NAME}, found))
 
 
 def _name_kinds(judged: Judged, known: SymbolOverlay, va: int) -> frozenset[str]:
-    source = "struct Gun { int shots; };\nnamespace {\nbool Weapon(Gun* gun) { return gun->shots > 0; }\n}\n"
-    source += "bool (*g_ready)(Gun*) = &Weapon;\n"
-    return judged(source=source, name="", known=known, places={}).kinds
+    return judged(source=_UNNAMED, name="", known=known, places={}).kinds
 
 
 # --- F51 and C30 --------------------------------------------------------------------------------
@@ -178,6 +206,9 @@ def _helpers(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls:
         program, judged = made_with(stage, _HELPED.replace("@", clamp), _TARGET, is_ltcg, flags=_FAST)
         known = without(program.names, "clamp0", "least", "my_helper", "Clamp")
         controls.append(judged(known=known))
+        if is_ltcg and variant in ("static", "unnamed namespace", "through another"):  # without a section of their own
+            whole, judged_whole = made_with(stage, _HELPED.replace("@", clamp), _TARGET, True, flags=("/O2", "/Gy-"))
+            controls.append(judged_whole(known=without(whole.names, "clamp0", "least", "my_helper", "Clamp")))
         if variant != "static":
             continue
         source, helper = program.request.source, next(name for name in program.names if "my_helper" in name)
@@ -202,6 +233,16 @@ def _helpers(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls:
 # --- F52 and C31 --------------------------------------------------------------------------------
 
 _PADS = "static int s_pad[5] = { 1, 2, 3, 4, 5 };\n"
+_PAD = """template <class T> struct Pad { static int s_bogus[5]; };
+template <class T> int Pad<T>::s_bogus[5] = { 99, 99, 99, 99, 99 };
+template struct Pad<int>;
+"""
+_HOLDER = """typedef int (*Fn)(int);
+inline int BadHelper(int n) { return n * 999; }
+template <class T> struct Holder { static Fn cb; };
+template <class T> Fn Holder<T>::cb = &BadHelper;
+inline int noop(bool go) { return go ? Holder<int>::cb(3) : 0; }
+"""
 _BOGUS = {
     "other name and contents": "static int s_bogus[5] = { 99, 99, 99, 99, 99 };\n",
     "other name": "static int s_bogus[5] = { 1, 2, 3, 4, 5 };\n",
@@ -210,6 +251,7 @@ _BOGUS = {
     "in a namespace": "namespace own { static int s_bogus[5] = { 99, 99, 99, 99, 99 }; }\n",
     "for a function that is not there": "static int none(int n) { return n; }\nstatic int (*s_bogus)(int) = &none;\n",
     "of a thread": "__declspec(thread) static int s_bogus = 99;\n",
+    "of a template": _PAD,
     "beside a wrong line": '#line 1 "xtl.h"\nstatic int s_bogus[5] = { 99, 99, 99, 99, 99 };\n',
 }
 _KIT = "#include <xtl.h>\n#include <new>\n"
@@ -227,6 +269,10 @@ def _unused(stage: Stage, is_ltcg: bool, where: str, rows: list[Row], controls: 
     if stage.compiler.compiler_id == NEW:
         pasted = "#include <xtl.h>\nstatic int __CRT_APPEND(s_bo, gus)[5] = { 99 };\n" + _JUDGED
         rows.append(("F52", f"name from a macro of the kit, {where}", {UNPROVEN}, judged(source=pasted).kinds))
+    controls.append(made_with(stage, _PAD + _JUDGED, _TARGET, is_ltcg)[1]())
+    called = _HOLDER + replaced(_JUDGED, "{ g_n", "{ noop(false); g_n")
+    judged_apart = made_with(stage, _JUDGED, _TARGET, is_ltcg, flags=_FAST)[1]
+    rows.append(("F52", f"callback of a template, {where}", {UNPROVEN, UNVERIFIED}, judged_apart(source=called).kinds))
     source, header = '#include "pad.h"\n' + _JUDGED, {"pad.h": _BOGUS["other name and contents"]}
     rows.append(("F52", f"in a header, {where}", {UNPROVEN}, judged(source=source, headers=header).kinds))
     wrong = replaced(_PADS, "4, 5", "4, 6") + _JUDGED

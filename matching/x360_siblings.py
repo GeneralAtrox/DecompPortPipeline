@@ -93,7 +93,7 @@ def check_unit(
     found.problems += variables.problems
     _tie(found, "the variables", variables.tied)
     located = code.functions.keys() - set(waiting)
-    left = set(waiting) - reached(code, located | led_to(code, known, variables.of_kit))
+    left = set(waiting) - reached(code, located | led_to(code, known, variables.of_kit, variables.refused))
     found.expanded = sorted(_expanded(code, units, left, located, remade))
     for name in sorted(set(waiting) - set(found.expanded)):
         why = f"{name} is in the source, and nothing says where the program has it: give its address"
@@ -110,7 +110,8 @@ def _expanded(
     code: CompiledCode, units: Sequence[ObjectUnit], left: set[str], located: set[str], remade: Remade
 ) -> set[str]:
     """Those of `left`, which nothing refers to, that a linker drops because all that is left of them
-    is in other functions. What a header brings along may also be there for other sources."""
+    is in other functions. What a header brings along may also be there for other sources. The linker
+    that makes the code itself also drops what the object without /GL has no section of its own for."""
     found, asked = set(), set()
     for number, unit in enumerate(units):
         files, own = function_files(unit), ObjectCode(unit).functions
@@ -120,7 +121,9 @@ def _expanded(
             is_ours = any(is_of_source(name, files, f"{unit_name(number)}.{end}") for end in ("c", "cpp"))
             if section.is_replaceable and not is_ours:
                 found.add(name)
-            elif section.is_comdat and (section.is_replaceable or symbol.storage_class == "static" or _ONE_FILE in name):
+            elif (section.is_comdat or code.is_ltcg) and (
+                section.is_replaceable or symbol.storage_class == "static" or _ONE_FILE in name
+            ):
                 asked.add(name)
     return found | (asked & remade.used_by(located) if asked else set())
 
