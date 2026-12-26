@@ -18,7 +18,7 @@ from core.onboard_symbols import SYMBOLS_SCHEMA, unify
 from core.onboard_units import read_splits
 from core.schema import SliceRecord
 from formats.base import FormatError
-from symbols.function_ranges import function_ranges
+from symbols.function_ranges import LostFunctionsError, function_ranges
 from symbols.neutral_names import neutral_name
 
 NO_UNIT = "_unassigned"
@@ -62,7 +62,8 @@ def current_symbols(workspace: Workspace, ingest_key: str) -> dict[str, Any]:
 def load_programs(
     workspace: Workspace, symbols: dict[str, Any], warnings: list[str]
 ) -> list[Program]:
-    """A program for each build's binary that is one, in the project's order."""
+    """A program for each build's binary that is one, in the project's order. LostFunctionsError if
+    a target's known functions would all be left out."""
     found = []
     for binary in workspace.binaries:
         entry = symbols["builds"].get(binary.key, {})
@@ -73,14 +74,16 @@ def load_programs(
         try:
             found.append(_program(workspace, binary, entry, warnings))
         except (FormatError, ArchError) as error:
+            if isinstance(error, LostFunctionsError) and binary.build.role == "target":
+                raise LostFunctionsError(f"{binary.key}: {error}") from error
             warnings.append(f"{binary.key}: its functions could not be read: {error}")
     return found
 
 
 def _debug_functions(workspace: Workspace, binary: Binary):
-    """Sizes and units of the functions that debug information bounds, and the addresses that it
-    says hold data."""
-    sizes, units, data = {}, {}, set()
+    """Sizes and units of the functions that debug information bounds, the addresses that it says
+    hold data, and those of the functions that it gives no size."""
+    sizes, units, data, unsized = {}, {}, set(), set()
     for _, extraction in workspace.debug_info(binary):
         for va, symbol in placed(extraction, binary)[0]:
             if symbol.kind != "func":
@@ -88,9 +91,11 @@ def _debug_functions(workspace: Workspace, binary: Binary):
                 continue
             if symbol.size > 0:
                 sizes[va] = max(sizes.get(va, 0), symbol.size)
+            else:
+                unsized.add(va)
             if symbol.unit:
                 units.setdefault(va, symbol.unit)
-    return sizes, units, data - sizes.keys()
+    return sizes, units, data - sizes.keys(), unsized - sizes.keys()
 
 
 def _program(
@@ -99,8 +104,13 @@ def _program(
     image = binary.image
     program = Program(binary)
     program.names = {int(row["symbol_id"], 16): row["name"] for row in entry.get("names", ())}
-    sizes, units, data = _debug_functions(workspace, binary)
-    ranges = dict(function_ranges(image, sizes))
+    sizes, units, data, unsized = _debug_functions(workspace, binary)
+    ranges = dict(function_ranges(image, sizes, unsized))
+    if unsized and not sizes and unsized.isdisjoint(ranges):
+        warnings.append(
+            f"{binary.key}: none of its {len(unsized)} known functions has a size, and no function "
+            "was found where they begin; left out"
+        )
     splits = workspace.splits.get(binary.build.id) if binary.primary else None
     splits = read_splits(splits) if splits else []
     details = entry.get("functions", {})

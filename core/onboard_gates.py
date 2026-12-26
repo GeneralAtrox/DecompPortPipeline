@@ -11,6 +11,7 @@ from symbols.cross_game import run_cross_game_plants
 from symbols.debug_plants import run_controls
 from symbols.library_plants import run_library_plants
 from symbols.plant_report import PlantReport
+from symbols.range_plants import run_range_plants
 from symbols.rtc_rtti_asserts import run_debug_rtc_plants
 from symbols.sdk_matcher import run_sdk_plants
 
@@ -28,6 +29,7 @@ def _debug_report() -> PlantReport:
 SUITES = {
     "compiler fingerprint": run_compiler_plants,
     "debug, RTC and RTTI": _debug_report,
+    "PE code and functions": run_range_plants,
     "SDK sweeper": run_sdk_plants,
     "cross-build aligner": run_cross_build_plants,
     "cross-game transplant": run_cross_game_plants,

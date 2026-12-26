@@ -132,7 +132,7 @@ def test_plant_cli_rejects_every_phase_2_fault():
     result = json.loads(done.stdout)
     assert done.returncode == 0 and result["passed"], done.stdout + done.stderr
     assert result["planted"] == result["rejected"] >= 70 and not result["refused_controls"]
-    assert len(result["suites"]) == 6 + has_tools()  # the cold suite needs Visual C++ 6.5
+    assert len(result["suites"]) == 7 + has_tools()  # the cold suite needs Visual C++ 6.5
     assert all(suite["planted"] and suite["controls"] for suite in result["suites"].values())
 
 

@@ -1,21 +1,55 @@
 """Where each function of a linked program begins and ends, without the bytes that only align."""
 from __future__ import annotations
 
+from collections.abc import Collection
+
 from arch import get_adapter
-from formats.base import BinaryImage
+from formats.base import BinaryImage, FormatError
 from symbols.function_facts import function_bounds
 from symbols.function_starts import find_starts
 
 
-def function_ranges(image: BinaryImage, sizes: dict[int, int]) -> list[tuple[int, int]]:
+class LostFunctionsError(FormatError):
+    """Functions of a program are known, and none of them lies in its code."""
+
+
+def check_known(
+    image: BinaryImage, sizes: dict[int, int], unsized: Collection[int] = ()
+) -> None:
+    """LostFunctionsError if functions are known and all would be left out: the program's sections
+    were read wrongly then, or the debug information is another program's.
+
+    Those that debug information gives a size count first, then those that it only names (`unsized`,
+    or with a size of 0), then the program's own symbols. It needs no search of the code."""
+    known: Collection[int] = [va for va, size in sizes.items() if size] or {*sizes, *unsized}
+    known = known or _own_functions(image).keys()
+    code = [section for section in image.sections if section.executable]
+    if known and not any(s.va <= va < s.va + s.size for s in code for va in known):
+        names = ", ".join(section.name for section in code) or "none"
+        raise LostFunctionsError(
+            f"none of its {len(known)} known functions lies in an executable section ({names})"
+        )
+
+
+def function_ranges(
+    image: BinaryImage, sizes: dict[int, int], unsized: Collection[int] = ()
+) -> list[tuple[int, int]]:
     """(address, size) of each function: those that the program's symbols or `sizes` from debug
-    information bound, and those that are only found by the look of the code."""
-    known = {s.va: s.size for s in image.symbols if s.is_function and s.section is not None}
-    known |= sizes
+    information bound, and those that are only found by the look of the code.
+
+    `unsized` are functions of which debug information gives only the address. A label in the middle
+    of a function is often one, so they bound nothing and only count for `check_known`."""
+    known = _own_functions(image) | sizes
     guessed = find_starts(image)
+    check_known(image, sizes, unsized)
     inside = _covered(known, guessed)
     bounds = function_bounds(image, sorted(set(known) | guessed - inside))
     return [(va, _unpadded(image, va, min(size, known.get(va) or size))) for va, size in bounds]
+
+
+def _own_functions(image: BinaryImage) -> dict[int, int]:
+    """The size of each function that the program's own symbols name."""
+    return {s.va: s.size for s in image.symbols if s.is_function and s.section is not None}
 
 
 def _unpadded(image: BinaryImage, va: int, size: int) -> int:

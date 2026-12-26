@@ -1,6 +1,7 @@
 """Windows PE programs and DLLs, and the members of .lib archives."""
 from __future__ import annotations
 
+import dataclasses
 import struct
 from typing import Iterator
 
@@ -8,7 +9,13 @@ import pefile
 
 from core.schema import RelocSite
 from formats.archive import archive_members
-from formats.base import BinaryImage, FormatError, SectionView, address_site
+from formats.base import (
+    READ_ONLY_NAMES,
+    BinaryImage,
+    FormatError,
+    SectionView,
+    address_site,
+)
 from formats.coff_object import (
     MACHINES,
     import_member_unit,
@@ -20,6 +27,7 @@ from formats.object_unit import ObjectUnit
 from formats.xenon_pe import parse_xenon_pe
 
 _CNT_CODE, _EXECUTE, _WRITE = 0x20, 0x20000000, 0x80000000
+_DATA_NAMES = frozenset({".data", ".rdata", ".idata", ".edata", ".rsrc", ".reloc", ".tls"})
 _BASE_RELOC_KINDS = {
     ("x86_32", 3): ("IMAGE_REL_I386_DIR32", 4),
     ("x86_64", 3): ("IMAGE_REL_AMD64_ADDR32", 4),
@@ -47,6 +55,8 @@ def parse_pe(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryImag
         arch, base = MACHINES[machine], pe.OPTIONAL_HEADER.ImageBase
         sections = tuple(_section_view(data, i, s, base) for i, s in enumerate(pe.sections, 1))
         entry = pe.OPTIONAL_HEADER.AddressOfEntryPoint
+        if not any(section.executable for section in sections):
+            sections = _unflagged_code(sections, base + entry if entry else None)
         directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
         directory = directories[5] if len(directories) > 5 else None
     image = BinaryImage(
@@ -72,16 +82,37 @@ def _section_view(data: bytes, index: int, header, base: int) -> SectionView:
     if len(content) < stored:
         raise FormatError(f"section {index} runs past the end of the file")
     flags = header.Characteristics
+    name = header.Name.rstrip(b"\0").decode("utf-8", "surrogateescape")
+    # A dump from SafeDisc has its constants marked writable. By name they are not.
+    is_constant = stored > 0 and name.casefold() in READ_ONLY_NAMES
     return SectionView(
         index=index,
-        name=header.Name.rstrip(b"\0").decode("utf-8", "surrogateescape"),
+        name=name,
         va=base + header.VirtualAddress,
         size=size,
         file_offset=header.PointerToRawData,
         data=content,
         executable=bool(flags & (_CNT_CODE | _EXECUTE)),
-        readonly=not flags & _WRITE,
+        readonly=is_constant or not flags & _WRITE,
         bss=not stored,
+    )
+
+
+def _unflagged_code(
+    sections: tuple[SectionView, ...], entry: int | None
+) -> tuple[SectionView, ...]:
+    """The sections of a program that flags none of them as code, as one does that was dumped from
+    SafeDisc: `.text` and the section with the entry point are code, and as such read-only. A file
+    with neither, such as a DLL of resources, has none."""
+
+    def is_code(section: SectionView) -> bool:
+        if section.bss or section.name.casefold() in _DATA_NAMES:
+            return False
+        has_entry = entry is not None and section.va <= entry < section.va + section.size
+        return has_entry or section.name.casefold() == ".text"
+
+    return tuple(
+        dataclasses.replace(s, executable=True, readonly=True) if is_code(s) else s for s in sections
     )
 
 
