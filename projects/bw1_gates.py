@@ -19,6 +19,7 @@ from pathlib import Path
 from modes.mode_a_linked import LinterHook
 from projects.base import AdapterError, GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
 from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS, config_binaries
+from projects.bw1_split_check import TIMEOUT_S as _SPLIT_TIMEOUT_S
 
 
 @dataclass(frozen=True)
@@ -35,8 +36,13 @@ type Relink = Callable[[Path], Relinked]
 WRITING = frozenset({"--fix", "--apply", "--verify"})  # these change or compile the checkout
 _TOOL_FOLDERS = ("tools", ".work/tools")
 # Tools that a public checkout does not have, and the pipeline's own copies of them.
-BUNDLED = {"mac-crosscheck.py": Path(__file__).resolve().with_name("bw1_mac_crosscheck.py")}
+SPLIT_CHECK = "bw1_split_check.py"
+BUNDLED = {
+    "mac-crosscheck.py": Path(__file__).resolve().with_name("bw1_mac_crosscheck.py"),
+    SPLIT_CHECK: Path(__file__).resolve().with_name(SPLIT_CHECK),
+}
 _TIMEOUT_S = 90.0
+_TIMEOUTS_S = {SPLIT_CHECK: _SPLIT_TIMEOUT_S}  # it runs dtk, but only over a config that changed
 _SHARED = "build/lib/"
 _CI_SPLITS = re.compile(r"^\s*(?:-\s*)?run: python tools/split-gaps\.py (--check .+?)\s*$", re.MULTILINE)
 _TAIL = 400
@@ -52,14 +58,14 @@ def run_tool(root: Path, name: str, arguments: Sequence[str] = (), label: str = 
     if script is None:
         return GateCheck(label, None, "not in this checkout")
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "GIT_OPTIONAL_LOCKS": "0"}
-    started = time.perf_counter()
+    started, limit = time.perf_counter(), _TIMEOUTS_S.get(name, _TIMEOUT_S)
     try:
         done = subprocess.run(
             [sys.executable, "-B", str(script), *arguments], cwd=root, env=env, shell=False,
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=limit,
         )  # fmt: skip
     except subprocess.TimeoutExpired:
-        return GateCheck(label, None, f"no answer after {_TIMEOUT_S:g} s", _TIMEOUT_S)
+        return GateCheck(label, None, f"no answer after {limit:g} s", limit)
     text = (done.stdout + done.stderr).decode("utf-8", "replace").strip()
     seconds = time.perf_counter() - started
     if done.returncode not in (0, 1) or "Traceback (most recent call last)" in text:
@@ -83,6 +89,7 @@ def static_checks(root: Path, changed: Sequence[str] = ()) -> tuple[GateCheck, .
         ("check-symbols-order.py", (), ""),
         ("check-tables.py", (), ""),
         ("mac-crosscheck.py", ("--no-callees",), ""),
+        (SPLIT_CHECK, ("--base", "origin/main"), "dtk split"),
     ]
     if changed:
         calls.append(("minmax-scan.py", tuple(changed), ""))
@@ -101,6 +108,9 @@ def wave_hooks(base: str, paths: Sequence[str]) -> tuple[LinterHook, ...]:
         LinterHook("mac-crosscheck", (
             "tools/mac-crosscheck.py", "--repo", ".", "--base", base,
         ), required=True, bundled=BUNDLED["mac-crosscheck.py"]),
+        LinterHook("dtk-split", (
+            f"tools/{SPLIT_CHECK}", "--repo", ".", "--base", base,
+        ), required=True, timeout_s=_SPLIT_TIMEOUT_S, bundled=BUNDLED[SPLIT_CHECK]),
         LinterHook("clang-format", ("clang-format.exe", "--dry-run", "--Werror", *paths)),
     )  # fmt: skip
 

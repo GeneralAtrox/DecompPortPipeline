@@ -102,6 +102,7 @@ def match_close(text, at, open_, close):
 FUNCTION = re.compile(
     r"(?P<name>(?:[A-Za-z_]\w*(?:<[^()]*?>)?\s*::\s*)*"
     r"(?:operator\s*(?:\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|[^\s\w(]{1,3}|[\w:<>*& ]+?)|~?\s*[A-Za-z_]\w*))\s*\(")
+BASE = re.compile(r"(?:\b(?:public|private|protected|virtual)\b\s*)*((?:::\s*)?[A-Za-z_][\w:]*)")
 CLASS_HEAD = re.compile(r"\b(?:class|struct|union)\s+(?:__declspec\s*\([^)]*\)\s*|[A-Z][A-Z_0-9]+\s+)?([A-Za-z_][\w:]*(?:<[^{]*?>)?)\s*(?::[^:(][^()]*)?$")
 
 
@@ -203,6 +204,7 @@ class Source:
                 if m:
                     self.comments[number] = m
         self.decls, self.guards = [], None  # guards: for `bw1_mac_null.line_guards`
+        self.bases = {}  # class, as Decl.scope spells it without template arguments -> [(line, name of a direct base)]
         self.scan()
 
     def line_of(self, offset):
@@ -310,7 +312,7 @@ class Source:
                 saved.pop()
             elif c == "(":
                 at = match_close(text, i, "(", ")") + 1
-            elif c == ":":
+            elif c == ":" and not text.startswith("::", i) and (i == 0 or text[i - 1] != ":"):  # `public ::Base` is no label
                 if re.search(r"\b(?:public|private|protected)\s*$", text[begin:i]):
                     begin = at
             elif c == ";":
@@ -327,6 +329,10 @@ class Source:
                 if m and "(" not in clean[m.end(1):] and not re.search(r"\)\s*(?:const\s*)?$", clean):
                     stack.append(Level(split_scope(re.sub(r"\s+", "", m.group(1)))))
                     stack[-1].tparams = frozenset(template_params(clean))
+                    listed = re.search(r"(?<!:):(?!:)", clean[m.end(1):])
+                    parents = split_args(clean[m.end(1) + listed.end():]) if listed else []
+                    self.bases.setdefault(tuple(base_name(p) for p in (*scope, *stack[-1])), []).extend(
+                        (self.line_of(i), re.sub(r"\s+", "", found[1])) for p in parents if (found := BASE.match(p)))
                     begin = at
                 elif re.search(r"\bnamespace\b[^()]*$", clean) or re.search(r"\bextern\s+\"[^\"]*\"\s*$", clean):
                     name = re.search(r"\bnamespace\s+(\w+)", clean)

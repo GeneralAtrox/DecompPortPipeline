@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import re
 import struct
+import sys
 from collections import Counter, defaultdict
 
 from projects.bw1_mac_pef import Pef
+from projects.bw1_mac_tree import Tree
 from projects.bw1_mac_types import OPERATORS, MacName, Mangled, base_name
 
 MAC_BINARY = {"BW1M119": "orig/BW1M119/Black & White", "BW1MCI119": "orig/BW1MCI119/Creature Isle"}
@@ -101,8 +103,8 @@ class Windows:
     """The symbols one Windows version names at each address, from the tree that is checked."""
 
     def __init__(self, repo, tree, version):
-        base = repo / "config" / version
-        files = [f"config/{version}/symbols.txt"] + [f"config/{version}/{p.parent.name}/symbols.txt" for p in sorted(base.glob("*/symbols.txt"))]
+        main = f"config/{version}/symbols.txt"
+        files = [main] + [file for file in tree.symbol_files(version) if file != main]
         tree.load(files)
         self.by_address, self.raw = defaultdict(list), set()
         self.functions = {}  # {DLL, or None for the program: [(start, end) of its functions, in order]}
@@ -151,30 +153,33 @@ class Symbol:
 SYMBOL = re.compile(r"^(.+?) = \.(\w+):0x([0-9A-Fa-f]+);(?: // type:(\w+)(?: size:0x([0-9A-Fa-f]+))?)?", re.M)
 
 
-def code_base(repo):
+def code_base(repo, tree=None):
     """What the checkout's tools/mac-disasm.py says, if it has one. It is read, not imported: that leaves no .pyc there."""
-    tool = repo / "tools" / "mac-disasm.py"
-    found = re.search(r"^CODE_BASE\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*(?:#.*)?$", tool.read_text(encoding="utf-8", errors="replace"), re.M) \
-        if tool.is_file() else None
+    text = (tree or Tree(repo, None)).text("tools/mac-disasm.py")
+    found = re.search(r"^CODE_BASE\s*=\s*(0x[0-9A-Fa-f]+|\d+)\s*(?:#.*)?$", text, re.M)
     return int(found.group(1), 0) if found else _CODE_BASE
 
 
 class Mac:
-    """Symbols and code of one Mac version."""
+    """Symbols of one Mac version, from the tree that is checked, and its code, from the binary on disk."""
 
-    def __init__(self, repo, main, version):
-        self.version, self.base, self.code_base = version, repo / "config" / version, code_base(repo)
+    def __init__(self, repo, main, version, tree=None):
+        tree = tree or Tree(repo, None)
+        files = tree.symbol_files(version)
+        if f"config/{version}/symbols.txt" not in files:  # without it no `null` would be false: that is no verdict
+            sys.exit(f"no config/{version}/symbols.txt in {tree.rev or repo}")
+        tree.load(files)
+        self.version, self.code_base = version, code_base(repo, tree)
         self.symbols = []
         self.by_address = defaultdict(list)  # (module, address) -> symbols
         self.by_method = defaultdict(list)
         self.by_data = defaultdict(list)  # named data; a descriptor without its function (ZLib Release) is in both
         self.by_raw = defaultdict(list)
-        self.modules = [None] + sorted(p.parent.name for p in self.base.glob("*/symbols.txt"))
+        self.modules = [None] + [file.split("/")[2] for file in files[1:]]
         self.binary = next((p for p in (repo / MAC_BINARY[version], main / MAC_BINARY[version]) if p.is_file()), None)
         self._pefs, self._toc = None, {}
-        for module in self.modules:
-            text = (self.base / module / "symbols.txt" if module else self.base / "symbols.txt").read_text(errors="replace")
-            rows = SYMBOL.findall(text)
+        for module, file in zip(self.modules, files):
+            rows = SYMBOL.findall(tree.text(file))
             code = {raw[1:] for raw, section, *_ in rows if raw.startswith(".") and section.startswith("code")}
             for raw, section, address, kind, size in rows:
                 symbol = Symbol(int(address, 16), int(size or "0", 16), raw, section.startswith("code"), module)
