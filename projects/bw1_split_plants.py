@@ -16,11 +16,9 @@ from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from projects.bw1_split_check import (
     BAD_INPUT,
-    changed_builds,
     check_build,
     fill_sandbox,
     is_inherited,
-    lib_objects,
     merge_base,
     problems_of,
     read_pass,
@@ -28,6 +26,7 @@ from projects.bw1_split_check import (
     sandbox_config,
 )
 from projects.bw1_split_edits import edits_of
+from projects.bw1_split_inputs import changed_builds, lib_objects
 from symbols.plant_report import PlantReport, judge_plants
 
 BUILD = "BW1W130"
@@ -331,7 +330,7 @@ def run_bw1_split_plants() -> PlantReport:
         more_faults |= options(repo, commits["stale"])
         own_faults, own_controls = _of_the_commit(repo, commits)
         more_faults, more_controls = more_faults | own_faults, more_controls | own_controls
-        more_controls["the build whose config changed"] = changed_builds(repo, commits["clean"], commits["stale"]) == (BUILD,)
+        more_controls["the build whose config changed"] = changed_builds(repo, commits["settles"], commits["stale"]) == (BUILD,)
     for own_faults, own_controls in (inheritance(), coupled()):
         faults, controls = faults | own_faults, controls | own_controls
     return judge_plants(faults | more_faults, controls | more_controls)

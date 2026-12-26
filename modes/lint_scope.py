@@ -3,7 +3,7 @@ stand for nothing but the place that they take."""
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 
 from modes.lint_text import Finding, Function, line_of
 
@@ -14,7 +14,13 @@ _DUMMY = re.compile(r"\b(?:g_|s_|_)*(?:[Uu]nused\w*|[Dd]ummy\d*|[Uu]nreferenced\
 _TYPE = re.compile(r"[\w\s:<>*&,\[\]]*[\w>*&]\s*(?<![\w])", re.ASCII)
 _GOES_ON = re.compile(r"\s*(?:[\[=,;]|\(\s*[-\d\"'&.])")
 _NO_VARIABLE = re.compile(r"\s*(?:extern|typedef|using|friend|return|goto|template)\b|\s*(?:class|struct|union|enum)\s+\w+\s*$")
-_ADDRESS_COMMENT = re.compile(r"\s*//.*\b0x[0-9a-fA-F]{6,}\b")
+# `// BW1W120 00c4f1a0 BW1M119 null`: an address without `0x` stands first, or behind its version alone, so that no
+# other number of eight digits is one.
+_BARE = r"(?=[a-fA-F]*\d)[0-9a-fA-F]{8}\b"
+_ADDRESS_COMMENT = re.compile(
+    rf"\s*//(?:.*\b0x[0-9a-fA-F]{{6,}}\b|\s*(?:[\w.]+:?\s+(?:null|inlined|purecall)\s+)?(?:[\w.]+:?\s+)?{_BARE})"
+)
+_ABOVE = re.compile(r"\s*(?://|/\*(?:(?!\*/).)*\*/\s*$|#\s*(?:if|ifdef|ifndef|elif|else|endif)\b)")
 
 
 def file_scope(view: str) -> str:
@@ -60,6 +66,17 @@ def free_inlines(view: str, defined: Iterable[Function], words: set[str]) -> Ite
             yield Finding("foreign-inline", line_of(view, function.offset), text)
 
 
+def has_address(lines: Sequence[str], first: int) -> bool:
+    """Whether a comment above line `first` says the address of what is declared there. Between the two may stand other
+    comments, one for each version, and the guards of a version; a blank line or code ends the search."""
+    for line in reversed(lines[: first - 1]):
+        if not _ABOVE.match(line):
+            return False
+        if _ADDRESS_COMMENT.match(line):
+            return True
+    return False
+
+
 def dummies(whole: str, view: str) -> Iterator[Finding]:
     """`static int UnusedStatic;`. One with the address that the original has it at is no dummy."""
     lines, outer = whole.split("\n"), file_scope(view)
@@ -71,6 +88,6 @@ def dummies(whole: str, view: str) -> Iterator[Finding]:
         if _NO_VARIABLE.match(before + (found[0] if outer[found.end() :].lstrip()[:1] == ";" else " x x")):
             continue
         first = line_of(view, start + len(before) - len(before.lstrip()))
-        if first < 2 or not _ADDRESS_COMMENT.match(lines[first - 2]):
+        if not has_address(lines, first):
             text = f"{found[0]}: a variable that stands for nothing"
             yield Finding("dummy-declaration", line_of(view, found.start()), text)

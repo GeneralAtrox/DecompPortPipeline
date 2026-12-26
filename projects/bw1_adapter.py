@@ -8,6 +8,7 @@ import re
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 from compilers.catalogue import CATALOGUE
@@ -205,6 +206,8 @@ class Bw1Adapter:
     ) -> LinkGateResult:  # fmt: skip
         """Links all five builds again in a temp folder. With `relink=None` it only hashes what
         stands in `build/`, and says so."""
+        if relink is relink_checkout:
+            relink = partial(relink_checkout, changed=tuple(changed))
         return link_gate(workspace_path(workspace), changed, relink, tools)
 
     def check_sha1(self, workspace: Folder) -> dict[str, bool]:

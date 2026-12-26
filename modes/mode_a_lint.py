@@ -13,13 +13,13 @@ from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Iterable, Iterator, Mapping
+from typing import Iterable, Iterator, Mapping, Sequence
 
 from core.cleanroom import assert_clean_room_path
 from core.schema import PAD_NAME
 from core.worker_policy import SourcePolicy, expanded_refusal
 from modes import lint_code
-from modes.lint_facts import facts_of
+from modes.lint_facts import Declared, declared_in, facts_from
 from modes.lint_flow import casts, jumps
 from modes.lint_scope import dummies
 from modes.lint_text import Finding, blanked, comments, functions, joined, line_of, views
@@ -140,10 +140,14 @@ def lint_source(
 ) -> LintReport:
     """Judge one source or header by its text. `beside` are the other texts of the same change: a
     header may hold the name that hides what a source does."""
+    return _judged(text, path, policy, [declared_in(_code(other)[1]) for other in beside])
+
+
+def _judged(text: str, path: str, policy: LintPolicy, beside: Iterable[Declared]) -> LintReport:
     suffix = PurePosixPath(path.replace("\\", "/")).suffix.lower()
     is_header = suffix in HEADERS
     whole, code = _code(text)
-    facts = facts_of((*(_code(other)[1] for other in beside), code))
+    facts = facts_from((*beside, declared_in(code)))
     found = list(lint_code.anti_cheat(whole, code, policy.allow_asm_opcodes))
     found += _policy_findings(whole, code, policy, is_header, bool(found))
     for match in re.finditer(rf"\b{PAD_NAME}\w*", code):
@@ -210,14 +214,14 @@ def _comment_findings(text: str, own: Iterable[str]) -> list[Finding]:
 
 
 def _only_added(
-    text: str, old: str, path: str, policy: LintPolicy, beside: Iterable[str]
+    text: str, old: str, path: str, policy: LintPolicy, beside: Sequence[Declared]
 ) -> tuple[Finding, ...]:
     """What stood on the very same line before the wave is a note; the rest is judged as it is. A
     line that now stands there twice was only there once."""
 
     def keyed(source: str) -> list[tuple[tuple[str, str, str], Finding]]:
         lines = source.split("\n")
-        found = lint_source(source, path, policy, beside).findings
+        found = _judged(source, path, policy, beside).findings
         return [((one.rule, one.text, " ".join(lines[one.line - 1].split())), one) for one in found]
 
     left = Counter(key for key, _ in keyed(old))
@@ -253,10 +257,12 @@ def lint_change(
     `before` are the texts from the commit that the wave started from. Take them from the repository,
     never from the worker. A file that is not in it is judged as a whole."""
     reports = {}
-    for path, text in files.items():
+    for path in files:
         assert_clean_room_path(Path(path))
+    declared = {path: declared_in(_code(text)[1]) for path, text in files.items()}
+    for path, text in files.items():
         old = (before or {}).get(path, "")
-        others = [other for name, other in files.items() if name != path]
+        others = [other for name, other in declared.items() if name != path]
         found = _only_added(text, old, path, policy, others)
         if PurePosixPath(path.replace("\\", "/")).suffix.lower() not in SOURCES:
             found = (Finding("invented-file", 1, f"{path}: not a source or a header"),)

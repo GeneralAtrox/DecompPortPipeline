@@ -13,7 +13,8 @@ from pathlib import Path, PurePosixPath
 
 from modes.lint_scope import file_scope
 from modes.lint_text import Finding, joined
-from projects.bw1_mac_source import Decl, Source
+from projects.bw1_mac_source import BUILTIN, Decl, Source
+from projects.bw1_mac_types import base_name
 
 _RULE = "unannotated-data"
 _SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
@@ -22,6 +23,7 @@ _DECLARED = re.compile(r"^[ \t]*extern\b[^;{}(]*;", re.MULTILINE)
 _WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|size_t|u?int\d+_t|enum|u?int|DWORD|WORD|BYTE)"
 # `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
 # has one, as `static const float` has: the code loads it from there.
+_ENUM = re.compile(r"(?<=\benum\b)[^;{}()=]*\{[^{}]*\}")  # its own `=` gives no value
 _CONSTANT = re.compile(rf"(?=[^=]*\bconst\b)\s*(?:{_WORDS}\s+)+\w+\s*=(?!=)", re.ASCII)
 
 
@@ -33,10 +35,14 @@ def _suffix(path: str) -> str:
     return PurePosixPath(path.replace("\\", "/")).suffix.lower()
 
 
-def _is_member(d: Decl) -> bool:
-    """`int Room::Count;`: only a class or a namespace that a header opened can have it."""
-    head = re.sub(r"<[^<>]*>", "", d.head.partition("=")[0])
-    return bool(re.search(rf"::\s*{re.escape(d.name)}\b", head))
+def _class_of(d: Decl) -> str:
+    """`Room` of `int Room::Count;`, which only a class or a namespace that a header opened can have. Empty for a
+    variable of the file, `int ::Count;` included."""
+    head, left = re.split(r"(?<![=!<>])=(?!=)", _ENUM.sub("", d.head))[0], None
+    while head != left:  # `Box<Pair<int> >::Count`
+        head, left = re.sub(r"<[^<>]*>", "", head), head
+    found = re.search(rf"(\w+)\s*::\s*{re.escape(d.name)}\b", head)
+    return found[1] if found and found[1] not in BUILTIN else ""
 
 
 def unplaced(source: Source) -> Iterator[Decl]:
@@ -55,7 +61,7 @@ def lint_bw1_data(text: str, path: str = "work.cpp") -> tuple[Finding, ...]:
         return ()
     found = []
     for d in unplaced(_read(path, text)):
-        if _is_member(d):
+        if _class_of(d):
             found.append(Finding(_RULE, d.start, f"{d.qualified()}: its header has to have its address", "review"))
         else:
             found.append(Finding(_RULE, d.start, f"{d.qualified()}: no `// BW1W...` address comment above it"))
@@ -69,14 +75,14 @@ def check_wave_members(files: Mapping[str, str], added: Mapping[str, set[int]]) 
         if _suffix(path) not in _SOURCES:
             for d in _read(path, text).decls:
                 if d.kind == "data" and d.scope and re.search(r"\bstatic\b", d.head) and not d.comments:
-                    bare[d.scope[-1], d.name] = path
+                    bare[base_name(d.scope[-1]), d.name] = path
     found = {}
     for path, text in files.items():
         if bare and _suffix(path) in _SOURCES:
-            members = [d for d in unplaced(_read(path, text)) if _is_member(d) and d.start in added.get(path, ())]
+            members = [(d, (_class_of(d), d.name)) for d in unplaced(_read(path, text)) if d.start in added.get(path, ())]
             found[path] = tuple(
-                Finding(_RULE, d.start, f"{d.qualified()}: no address here, and none in {bare[d.scope[-1], d.name]}")
-                for d in members if (d.scope[-1], d.name) in bare
+                Finding(_RULE, d.start, f"{d.qualified()}: no address here, and none in {bare[member]}")
+                for d, member in members if member in bare
             )  # fmt: skip
     return found
 

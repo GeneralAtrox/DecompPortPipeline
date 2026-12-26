@@ -37,6 +37,14 @@ DUMMIES = {
     "dummy in a namespace": "namespace\n{\nint UnusedInt = 3;\n}\n",
     "dummy with arguments": "static LHPoint s_unusedPoint(0.0f, 0.0f, 0.0f);\n",
     "dummy below a comment that says no address": "// keeps the order\nstatic int UnusedStatic;\n",
+    "dummy below a number that is no address": "// added on 20010822\nstatic int UnusedStatic;\n",
+    "dummy below a word of hex letters": "// BW1W120 deadbeef\nstatic int UnusedStatic;\n",
+    "dummy that the versions do not have": "// BW1W120 null BW1M119 null\nstatic int UnusedStatic;\n",
+    "address above a blank line": "// BW1W120 00cc62a8 BW1M119 null\n\nstatic int UnusedStatic;\n",
+    "address above another variable": "// BW1W120 00cc62a8 BW1M119 null\nstatic int Count;\nstatic int UnusedStatic;\n",
+    "address above a guarded variable": (
+        "// BW1W120 00cc62a8\n#ifdef VERSION_BW1W120\nstatic int Count;\n#endif\nstatic int UnusedStatic;\n"),
+    "guard without an address": "#ifdef VERSION_BW1W120\nstatic int UnusedStatic;\n#endif\n",
 }
 PERIOD = {
     "static function": "static " + _SQUARE,
@@ -46,6 +54,15 @@ PERIOD = {
     "the SDK's DummyCommandBlock": "static DVDCommandBlock DummyCommandBlock;\n",
     "extern of one": "extern int UnusedStatic;\n",
     "one with its address": "// BW1W120 0x00c4f1a0\nstatic int UnusedStatic;\n",
+    "one with the project's own address comment": "// BW1W120 00d9d37c BW1M119 null\nstatic uint32_t UnusedStatic[2] = {0};\n",
+    "one with an address in the Mac build alone": "// BW1W120 null BW1M119 01b137a8\nstatic int UnusedStatic;\n",
+    "one with an address and no version": "// 00cc62a8\nstatic int UnusedStatic;\n",
+    "one with a comment for each version": (
+        "// BW1W120 00cc62a8 BW1M119 null\n// BW1WCI 00d1a2b4 BW1MCI119 null\n// clang-format off\nstatic int UnusedStatic;\n"),
+    "one with a guard below its address": (
+        "// BW1W120 00cc62a8 BW1M119 null\n#ifdef VERSION_BW1W120\nstatic int UnusedStatic;\n#endif\n"),
+    "one with the end of a guard below its address": (
+        "#ifdef VERSION_BW1W120\n// BW1W120 00cc62a8\n#else\n// BW1WCI 00d1a2b4\n#endif\nstatic int UnusedStatic;\n"),
     "function with the name": "static void UnusedReport(int k)\n{\n}\n",
 }
 

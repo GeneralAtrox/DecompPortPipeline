@@ -1,25 +1,19 @@
-"""Planted faults and controls for bw1-decomp's gates: min/max, the format, the Mac check, stale objects, and variables
-without an address. The checkouts are made up; no compiler and no linker runs."""
+"""Planted faults and controls for bw1-decomp's gates: min/max, the format, the Mac check, and variables without an
+address. The checkouts are made up; no compiler and no linker runs."""
 from __future__ import annotations
 
-import os
 import shutil
-from collections.abc import Callable
 from pathlib import Path
 
 from core.broker_zword import TOOL_ROOTS, ToolRefusedError, vet_tool
 from core.stamp import short_temp_dir
 from modes.mode_a_lint import LintPolicy, UnitManifest, lint_change
 from modes.mode_a_linked import LINK_TOOLS, LINT_ROOTS, _hook_command, lint_tool, run_tool
-from projects.base import GateCheck, LinkGateResult
+from projects.base import GateCheck
 from projects.bw1_data_lint import check_wave_members, lint_bw1_data, placed_in_headers
 from projects.bw1_gates import CLANG_FORMAT, static_checks, wave_hooks
-from projects.bw1_layout import WINDOWS_BUILDS
-from projects.bw1_link_inputs import newer_headers, stale_config, stale_objects
-from projects.bw1_project_copy import unpack
-from projects.bw1_relink import MODULES, BuildLink, relink_checkout
+from projects.bw1_relink_plants import relink_tables
 from projects.bw1_split_plants import _git
-from projects.ninja_graph import read_graph
 from symbols.plant_report import PlantReport, judge_plants
 
 type Table = tuple[dict[str, bool], dict[str, bool]]
@@ -138,130 +132,6 @@ def mac_check() -> Table:
     return faults, {"no comparison of callees, which only ever gives review items": "--no-callees" in hook.command}
 
 
-# --- the relink --------------------------------------------------------------------------------
-
-_BUILD = "BW1W120"
-_LINKS = "".join(f"build build/{_BUILD}/{name}: link build/{_BUILD}/src/{name[:6]}.o\n  ldscript = x\n" for name in MODULES[:-1])
-_NINJA = f"""\
-build build\\{_BUILD}\\src\\Black\\GJPersistent.o: cl src\\Black\\GJPersistent.cpp | build\\BlackPCH.pch
-build build\\{_BUILD}\\src\\Black\\Folded.o: cl src\\Black\\Folded.cpp
-build build\\{_BUILD}\\src\\Black\\Folded.fold.o: fold build\\{_BUILD}\\src\\Black\\Folded.o
-build build\\{_BUILD}\\obj\\Black\\Split.fold.o: fold build\\{_BUILD}\\obj\\Black\\Split.o
-{_LINKS}build build/{_BUILD}/{MODULES[-1]}: link build\\{_BUILD}\\src\\Black\\GJPersistent.o build\\{_BUILD}\\src\\Black\\Folded.fold.o $
-    build\\{_BUILD}\\obj\\Black\\Split.fold.o
-  ldscript = x
-"""
-_OBJECTS = [f"build/{_BUILD}/{name}.o" for name in (
-    "src/Black/GJPersistent", "src/Black/Folded", "src/Black/Folded.fold", "obj/Black/Split", "obj/Black/Split.fold")]
-_INPUTS = [_OBJECTS[0], _OBJECTS[2], _OBJECTS[4]]
-
-
-def _built_repository(root: Path) -> None:
-    sources = {"src/Black/GJPersistent.cpp": _NONE, "src/Black/Folded.cpp": _NONE, "src/Black/Any.h": ""}
-    config = {f"config/{build}/symbols.txt": "old\n" for build in WINDOWS_BUILDS}
-    made = {name: "" for name in _OBJECTS} | {f"build/{build}/config.json": "{}" for build in WINDOWS_BUILDS}
-    _write(root, sources | config | {"configure.py": "", "tools/t.py": "", ".gitignore": "build/\n.ninja_log\n"} | made)
-    _git(root, "init", "-q")
-    _git(root, "add", ".")
-    _git(root, "commit", "-q", "-m", "old")
-    for name in (*sources, *config):
-        os.utime(root / name, (1000, 1000))
-    for name in made:
-        os.utime(root / name, (2000, 2000))
-
-
-def _while(root: Path, name: str, at: int | None, ask: Callable[[], object]) -> bool:
-    """Whether `ask` says anything while a file has another time, or is gone with None."""
-    path = root / name
-    was = path.stat().st_mtime
-    if at is None:
-        path.rename(path.with_suffix(".away"))
-    else:
-        os.utime(path, (at, at))
-    found = bool(ask())
-    if at is None:
-        path.with_suffix(".away").rename(path)
-    os.utime(path, (was, was))
-    return found
-
-
-def stale(root: Path) -> Table:
-    _built_repository(root)
-    graph, symbols = read_graph(_NINJA), f"config/{_BUILD}/symbols.txt"
-
-    def objects() -> object:
-        return stale_objects(root, _BUILD, graph, _INPUTS)
-
-    def split() -> object:
-        return stale_config(root, _BUILD)
-
-    link = BuildLink(root, _BUILD, root / "build/copy")
-    _write(root, {"build/copy/build.ninja": _NINJA})
-    link.commands(root / "build/out", root / "never-started.exe")
-    linked = (root / f"build/out/build/{_BUILD}/{MODULES[-1]}.rsp").read_text(encoding="utf-8").replace("\\", "/")
-    faults = {
-        "source newer than its object": not _while(root, "src/Black/GJPersistent.cpp", 3000, objects),
-        "source newer than an object that is folded": not _while(root, "src/Black/Folded.cpp", 3000, objects),
-        "object that was not built": not _while(root, _OBJECTS[0], None, objects),
-        "object newer than its fold": not _while(root, _OBJECTS[1], 3000, objects),
-        "symbols.txt newer than the split": not _while(root, symbols, 3000, split),
-        "build that was never split": not _while(root, f"build/{_BUILD}/config.json", None, split),
-        "header newer than an object, and nothing said": not _while(
-            root, "src/Black/Any.h", 3000, lambda: newer_headers(root, graph, _INPUTS)),
-        "split original in place of a compiled object": "/obj/Black/GJPersistent.o" in linked,
-    }
-    controls = {
-        "objects newer than their sources": objects() is None and split() is None and not newer_headers(root, graph, _INPUTS),
-        "split object, as old as the split": not _while(root, _OBJECTS[3], 3000, objects),
-        "compiled object that is linked": "/src/Black/GJPersistent.o" in linked,
-    }
-    late = 1_800_000_000  # when ninja ran the split again: it changed nothing, so config.json is as old as it was
-    _write(root, {".ninja_log": f"# ninja log v7\n1\t2\t{(late - 978_296_800) * 10**7}\tbuild/{_BUILD}/config.json\tabc\n"})
-    controls["split that ran after the edit"] = not _while(root, symbols, late - 5, split)
-    faults["edit after the last split"] = not _while(root, symbols, late + 5, split)
-    (root / ".ninja_log").unlink()
-    return faults, controls
-
-
-def copies(root: Path) -> Table:
-    """What the link's copy of the project holds. The build was configured before the last commit."""
-    name = f"config/{_BUILD}/symbols.txt"
-    _write(root, {name: "new\n", "tools/gone.py": ""})
-    _git(root, "add", ".")
-    _git(root, "commit", "-q", "-m", "new")
-    paths, folder = ("configure.py", "tools", "config", "src"), root / "build"
-    head, clean = unpack(root, None, folder / "head", paths)
-    old, _ = unpack(root, "HEAD~1", folder / "old", paths)
-    _write(root, {name: "edited\n", "tools/untracked.py": ""})
-    (root / "tools/gone.py").unlink()
-    _, edited = unpack(root, None, folder / "edited", paths)
-    unpack(root, "HEAD", folder / "commit", paths)
-
-    def text(copy: str) -> str:
-        return (folder / copy / name).read_text(encoding="utf-8")
-
-    for build in WINDOWS_BUILDS:  # every split is older than the edit
-        _write(root, {f"config/{build}/splits.txt": "edited\n"})
-        os.utime(root / f"build/{build}/config.json", (2000, 2000))
-    relinked = relink_checkout(root)
-    names = {check.name for check in relinked.checks if check.passed is False}
-    faults = {
-        "project files of the time when the build was configured": text("head") != "new\n",
-        "edit that no commit has, left out": text("edited") != "edited\n" or not (folder / "edited/tools/untracked.py").is_file(),
-        "deleted file that is still copied": (folder / "edited/tools/gone.py").exists(),
-        "edit of the working tree in the copy of a commit": text("commit") != "new\n",
-        "stale builds that pass": not {f"{build} is up to date" for build in WINDOWS_BUILDS} <= names or bool(relinked.sha1),
-        "gate over stale builds and one good file": LinkGateResult("", {"a": True}, relinked.checks, True).passed,
-    }
-    controls = {
-        "clean checkout": (head, clean) == (_git(root, "rev-parse", "HEAD"), 0),
-        "commit by its name": text("old") == "old\n" and old == _git(root, "rev-parse", "HEAD~1"),
-        "edited, new and deleted files counted": edited == 3,
-        "remedy in the report": all("ninja" in check.detail for check in relinked.checks if check.name in names),
-    }
-    return faults, controls
-
-
 # --- variables ---------------------------------------------------------------------------------
 
 _BW1 = LintPolicy(extra_checks=(lint_bw1_data,), wave_checks=(check_wave_members,))
@@ -278,6 +148,11 @@ BARE = {
     "second variable below one address": _ADDRESS + "int Count;\nint Other;\n",
     "variable in a namespace": "namespace\n{\nint Count;\n}\n",
     "extern with a value": "extern int Count = 3;\n",
+    "global by its whole name": "int ::Count = 0;\n",
+    "table of functions": "int (*Table[2])(int) = { 0, 0 };\n",
+    "function pointer by its whole name": "int (*::Hook)(int) = 0;\n",
+    "table below an enumeration": "enum Kind\n{\n    One = 0,\n};\nstatic Kind Kinds[2] = { One, One };\n",
+    "variable of an enumeration without a name": "enum\n{\n    One = 1,\n} Kind;\n",
 }
 PLACED = {
     "variable with its address": _ADDRESS + "int Count;\n",
@@ -288,7 +163,20 @@ PLACED = {
     "types": "struct Pair;\nstruct Point\n{\n    int x;\n    int y;\n};\nenum Kind\n{\n    One,\n};\ntypedef int Id;\n",
     "function and its locals": "int Get(int k)\n{\n    static int last;\n    int next = k;\n    return last + next;\n}\n",
     "member that its header has the address of": "int Room::Count = 0;\n",
-}
+    "enumeration with values": "enum Kind\n{\n    One = 0,\n    Two = (1 << 2),\n};\nenum\n{\n    Three = 3\n};\n",
+    "enumeration with a guard": "enum Kind\n{\n    One = 0,\n#ifdef VERSION_BW1WCI\n    Two = 1,\n#endif\n};\n",
+} | {f"member: {name}": text for name, text in {
+    "function pointer": "int (*Room::Count)(int) = 0;\n",
+    "table of function pointers": "int (*Room::Count[2])(Data& data) = {\n    Room::Get, Room::Set};\n",
+    "table of two dimensions": "int (*Room::Count[2][3])(int) = { 0 };\n",
+    "function pointer by its whole name": "int (*:: Room::Count)(int) = 0;\n",
+    "function pointer by its whole name, closed up": "int (*::Room::Count)(int) = 0;\n",
+    "pointer to a member function": "int (Room::*Room::Count[2])(int) = { 0 };\n",
+    "spaces around the colons": "int Room :: Count = 0;\n",
+    "by its whole name": "int ::Room::Count = 0;\n",
+    "of a template": "int Room<Pair<int> >::Count = 0;\n",
+    "in a namespace": "namespace Game\n{\nint Room::Count = 0;\n}\n",
+}.items()}
 
 
 def variables(root: Path) -> Table:
@@ -300,7 +188,13 @@ def variables(root: Path) -> Table:
     member = "#include \"Room.h\"\nint Room::Count;\n"
     _write(root, {"src/Black/Globals.h": _ADDRESS + "extern int Count;\nextern int Bare;\n"})
     placed = LintPolicy(extra_checks=(lint_bw1_data,), excuse=placed_in_headers(root))
+    bare_header, placed_header = _ROOM.format(""), _ROOM.format("    " + _ADDRESS)
+    members = {name: text for name, text in PLACED.items() if name.startswith("member: ")}
     faults = {f"no address: {name}": passes({_CPP: text}) for name, text in BARE.items()}
+    faults |= {f"no address in the header neither: {name}": passes({_CPP: text, _HEADER: bare_header}) for name, text in members.items()}
+    faults["no address in the header neither: table of function pointers there"] = passes({
+        _CPP: members["member: table of function pointers"],
+        _HEADER: "class Room\n{\n    static int (*Count[2])(Data& data);\n};\n"})
     faults |= {
         "no address, in the header neither": passes({_CPP: member, _HEADER: _ROOM.format("")}),
         "no address, and the header's extern has none": passes({_CPP: "int Bare;\n"}, policy=placed),
@@ -308,6 +202,8 @@ def variables(root: Path) -> Table:
         "variable added below old ones": passes({_CPP: "int Count;\nint Other;\n"}, {_CPP: "int Count;\n"}),
     }
     controls = {name: passes({_CPP: text}) for name, text in PLACED.items()}
+    controls |= {f"address in the wave's header: {name}": passes({_CPP: text, _HEADER: placed_header}) for name, text in members.items()}
+    controls |= {f"note for review: {name}": bool(lint_bw1_data(text, _CPP)) for name, text in members.items()}
     controls |= {
         "address in the wave's header": passes({_CPP: member, _HEADER: _ROOM.format("    " + _ADDRESS)}),
         "address at the header's extern": passes({_CPP: "int Count;\n"}, policy=placed),
@@ -324,8 +220,7 @@ def run_bw1_gate_plants() -> PlantReport:
         parts = [minmax(root), form(root)]
         faults["change in the checkout's files"] = _git(root, "status", "--porcelain").splitlines() != [
             "D src/Black/Gone.cpp", " M src/Black/New.cpp"]
-    with short_temp_dir("dp-plants:bw1-stale") as root:
-        parts += [stale(root), copies(root)]
+    parts += relink_tables()
     with short_temp_dir("dp-plants:bw1-data") as root:
         parts.append(variables(root))
     for own_faults, own_controls in parts:

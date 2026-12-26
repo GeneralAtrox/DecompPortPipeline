@@ -15,12 +15,13 @@ index included, and no game program is run: dtk reads the original as data.
 
   python dp.py bw1-split --repo C:/path/to/checkout --build BW1W130               # the working tree's config
   python dp.py bw1-split --repo C:/path/to/checkout --build BW1W130 --ref my-branch
-  python dp.py bw1-split --repo C:/path/to/checkout --base origin/main            # each build whose config changed
+  python dp.py bw1-split --repo C:/path/to/checkout --base origin/main            # each build whose split changed
 
 The library objects that dtk is given are those that the configure.py of the same commit names, made again from the
 libraries in orig. So a checkout that never ran configure.py for a build, or ran it at another commit, is checked too.
+With --base, a build is checked if its config, its library objects or the original that dtk is given changed.
 
-Exit codes: 0 idempotent, or no build's config changed; 1 not idempotent; 2 bad input; 4 no verdict: dtk or the
+Exit codes: 0 idempotent, or no build's split changed; 1 not idempotent; 2 bad input; 4 no verdict: dtk or the
 original is not here, or configure.py or dtk failed.
 """
 from __future__ import annotations
@@ -46,10 +47,9 @@ from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from projects.bw1_cli import add_bw1_commands
 from projects.bw1_layout import WINDOWS_BUILDS
-from projects.bw1_mac_tree import ref_problem
-from projects.bw1_project_copy import ProjectCopy, unpack
 from projects.bw1_project_copy import git_bytes as _git
 from projects.bw1_split_edits import FileEdits, edits_of
+from projects.bw1_split_inputs import built_checkout, changed_builds, refuse_options, split_inputs
 
 DTK = "build/tools/dtk.exe"
 PASSES = 2  # that a verdict takes
@@ -62,7 +62,6 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _WROTE = re.compile(r"\bWriting updated\s+(\S.*?)\s*$", re.MULTILINE)
 _FOUND = re.compile(r"(?:([^\s:]+):\s+)?x86 analysis:\s+(\d+) functions? discovered")
 _COMPLETED = "Splitting completed"
-_CONFIG = re.compile(r"config/([^/]+)/(?:[^/]+/)?(?:symbols\.txt|splits\.txt|config\.yml)")
 
 type Split = Callable[[Path], str]  # one pass in a sandbox: what dtk printed
 
@@ -164,39 +163,6 @@ def run_passes(sandbox: Path, split: Split) -> tuple[SplitPass, ...]:
 # --- the sandbox -------------------------------------------------------------------------------
 
 
-def _refuse_options(*refs: str | None) -> None:
-    """Before git sees them: it would take `--output=<file>` for an option and write the file. None is the working tree."""
-    for ref in refs:
-        if ref is not None and (problem := ref_problem(ref)):
-            raise AdapterError(problem)
-
-
-def main_checkout(root: Path) -> Path:
-    """The checkout that a worktree belongs to: a worktree has no orig/ and often no build/."""
-    return Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()).parent
-
-
-def lib_objects(generated: str) -> dict[str | None, list[tuple[str, str]]]:
-    """{module, or None for the program: [(unit, object)]} of the config that the project's configure.py wrote.
-    dtk takes symbol sizes from these objects, so without them it settles on other symbols than ninja's split."""
-    found: dict[str | None, list[tuple[str, str]]] = {}
-    module, is_listed, unit = None, False, ""
-    for line in generated.splitlines():
-        if re.match(r"\S", line) and not line.startswith(("- ", "#")):
-            module, is_listed = None, line.startswith("lib_objects:")
-        elif m := re.match(r"  name:\s*(\S+)", line):
-            module, is_listed = m[1], False
-        elif re.match(r"  [a-z_]+:", line) and not re.match(r"  object:", line):
-            is_listed = line.startswith("  lib_objects:")
-        elif is_listed and (m := re.match(r"\s*- unit:\s*(\S.*)", line)):
-            unit = m[1].strip()
-            continue
-        if is_listed and unit and (m := re.match(r"\s+object:\s*(\S.*)", line)):
-            found.setdefault(module, []).append((unit, m[1].strip()))
-            unit = ""
-    return found
-
-
 def sandbox_config(
     text: str, objects: Mapping[str | None, Sequence[tuple[str, str]]], built: Path, program: Path | None = None) -> str:
     """A build's config.yml for a run in another folder: whole paths to what is only read, and the library objects.
@@ -228,7 +194,7 @@ def sandbox_config(
 def fill_sandbox(sandbox: Path, root: Path, build: str, ref: str | None) -> None:
     """A copy of `config/<build>`, from the working tree or from a commit."""
     folder = f"config/{build}"
-    _refuse_options(ref)
+    refuse_options(ref)
     if ref is not None:  # after --end-of-options, git archive would take a `--` for a path
         with tarfile.open(fileobj=io.BytesIO(_git(root, "archive", "--format=tar", "--end-of-options", ref, folder))) as packed:
             packed.extractall(sandbox, filter="data")
@@ -257,25 +223,6 @@ def dtk_split(dtk: Path) -> Split:
     return split
 
 
-def split_inputs(root: Path, built: Path, build: str, ref: str | None, folder: Path) -> tuple[dict, Path | None]:
-    """The library objects that the configure.py of `ref` gives dtk, and the program that it reads, both made in `folder`
-    from the originals in `built`."""
-    unpack(root, ref, folder, ("configure.py", "tools", "config"))
-    copy = ProjectCopy(built, build, folder)
-    copy.configure()
-    listed = lib_objects((folder / "build" / build / "config.yml").read_text(encoding="utf-8"))
-    objects = {module: [(unit, copy.input(path)) for unit, path in found] for module, found in listed.items()}
-    if missing := [str(path) for found in objects.values() for _, path in found if not path.is_file()]:
-        raise AdapterError(f"{len(missing)} library objects are not here: {', '.join(missing[:3])}")
-    texts = {module: [(unit, path.as_posix()) for unit, path in found] for module, found in objects.items()}
-    return texts, copy.patched_program()
-
-
-def _built(root: Path, build: str) -> Path | None:
-    """The checkout with the build's original program: a worktree of the project has none."""
-    return next((r for r in (root, main_checkout(root)) if any((r / "orig" / build).glob("*.exe"))), None)
-
-
 def split_passes(root: Path, built: Path, build: str, ref: str | None, split: Split) -> tuple[SplitPass, ...]:
     """The passes over one build's config, in a temp folder. `built` is the checkout with the originals and the tools."""
     with short_temp_dir(f"dp-split:{root}:{build}:{ref}:{os.getpid()}") as sandbox:
@@ -292,10 +239,10 @@ def split_passes(root: Path, built: Path, build: str, ref: str | None, split: Sp
 def check_build(root: Path, build: str, ref: str | None = None, split: Split | None = None, base: str | None = None) -> GateCheck:
     """Whether the split of one build is idempotent. `passed` is None where this machine can't tell. `base` is the
     commit whose own faults are not held against the config that is checked. Raises AdapterError for what is no revision."""
-    _refuse_options(ref, base)
+    refuse_options(ref, base)
     label, started = f"dtk split {build}", time.perf_counter()
     try:
-        if (built := _built(root, build)) is None:
+        if (built := built_checkout(root, build)) is None:
             return GateCheck(label, None, f"no orig/{build}/*.exe: the original is not here")
         dtk = built / DTK
         if split is None and not dtk.is_file():
@@ -313,19 +260,8 @@ def check_build(root: Path, build: str, ref: str | None = None, split: Split | N
 
 
 def merge_base(root: Path, base: str, ref: str | None = None) -> str:
-    _refuse_options(base, ref)
+    refuse_options(base, ref)
     return _git(root, "merge-base", "--end-of-options", base, ref or "HEAD").decode().strip()
-
-
-def changed_builds(root: Path, old: str, ref: str | None = None) -> tuple[str, ...]:
-    """The Windows builds whose split config differs from the commit `old`."""
-    _refuse_options(old, ref)
-    refs = [old] if ref is None else [old, ref]
-    names = _git(root, "diff", "--name-only", "--no-renames", "--end-of-options", *refs, "--", "config").decode("utf-8").splitlines()
-    if ref is None:
-        names += _git(root, "ls-files", "--others", "--exclude-standard", "--", "config").decode("utf-8").splitlines()
-    touched = {m[1] for name in names if (m := _CONFIG.fullmatch(name))}
-    return tuple(build for build in WINDOWS_BUILDS if build in touched)
 
 
 # --- the command -------------------------------------------------------------------------------
@@ -341,7 +277,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"bw1-split: no such build: {', '.join(sorted(unknown))}", file=sys.stderr)
         return BAD_INPUT
     try:
-        _refuse_options(args.ref, args.base)
+        refuse_options(args.ref, args.base)
         if args.ref is not None:
             args.ref = _git(root, "rev-parse", "--verify", "--end-of-options", f"{args.ref}^{{commit}}").decode().strip()
         if args.base is not None:
@@ -360,7 +296,7 @@ def run(args: argparse.Namespace) -> int:
             word = {True: "ok", False: "FAIL", None: "NO VERDICT"}[check.passed]
             print(f"{word:<11}{check.name} ({check.seconds:.0f} s): {check.detail}")
         if not checks:
-            print("bw1-split ok: no build's split config changed")
+            print("bw1-split ok: no build's split config or inputs changed")
     return {True: 0, False: 1, None: NO_VERDICT}[_verdict(checks)]
 
 

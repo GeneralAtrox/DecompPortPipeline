@@ -139,6 +139,7 @@ def _run_plants(as_json: bool) -> int:
     from projects.bw1_gate_plants import run_bw1_gate_plants
     from projects.bw1_mac_null_plants import run_bw1_mac_null_plants
     from projects.bw1_ref_plants import run_bw1_ref_plants
+    from projects.bw1_split_input_plants import run_bw1_split_input_plants
     from projects.bw1_split_plants import run_bw1_split_plants
     from projects.msvc_plants import run_msvc_plants
 
@@ -148,6 +149,7 @@ def _run_plants(as_json: bool) -> int:
         "BW1 Mac null-vs-inlined": run_bw1_mac_null_plants(),
         "BW1 Mac change check": run_bw1_ref_plants(),
         "BW1 dtk split": run_bw1_split_plants(),
+        "BW1 dtk split inputs": run_bw1_split_input_plants(),
         "BW1 gates and relink": run_bw1_gate_plants(),
     }
     missing = list(suites()[1])

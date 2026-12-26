@@ -51,7 +51,7 @@ _OWN_TREE, _VENDORED = "src/", "src/GameSpy/src/GameSpy/"
 # A review item fails too. The comparison of callees only ever gives review items, on most clean changes.
 _MAC_STRICT = ("--strict", "--no-callees")
 _TIMEOUT_S = 90.0
-_TIMEOUTS_S = {SPLIT_CHECK: _SPLIT_TIMEOUT_S}  # it runs dtk, but only over a config that changed
+_TIMEOUTS_S = {SPLIT_CHECK: _SPLIT_TIMEOUT_S}  # it runs dtk, but only for builds that are split from something else
 _SHARED = "build/lib/"
 _CI_SPLITS = re.compile(r"^\s*(?:-\s*)?run: python tools/split-gaps\.py (--check .+?)\s*$", re.MULTILINE)
 _TAIL = 400

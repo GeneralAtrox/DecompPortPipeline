@@ -20,6 +20,8 @@ from core.broker_zword import TOOL_ROOTS, ToolRefusedError, vet_tool
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
 from core.schema import FastVerifyResult
 from core.stamp import hash_file
+from formats.archive import archive_members
+from formats.base import FormatError
 from modes.mode_a_lint import HEADERS, LintPolicy, LintReport, UnitManifest, lint_change
 
 LINK_TOOLS = frozenset({
@@ -34,6 +36,7 @@ SPLIT_FOLDER = "obj"  # of `build/<version>`: the objects cut out of the origina
 _HASH_LINE = re.compile(r"^([0-9a-fA-F]{40})[ \t]+\*?(.+?)[ \t]*$", re.MULTILINE)
 _PLACEHOLDER = re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER|NOT_IMPLEMENTED|STUBBED|__opaque|halt_baddata)\b")
 _OBJECT = re.compile(r"[^\s\"]+\.(?:o|obj)\b", re.IGNORECASE)
+_LIBRARY = re.compile(r"[^\s\"]+\.(?:lib|a)(?![^\s\"])", re.IGNORECASE)
 
 # (exit code, output) of a command in a folder, within a time.
 Runner = Callable[[Sequence[str], Path, float], tuple[int, str]]
@@ -131,15 +134,23 @@ def hash_problems(root: Path, step: LinkStep) -> list[str]:
 
 
 def _objects_of(step: LinkStep, folder: Path) -> list[str]:
-    """What is linked: the objects on the command lines and in their response files."""
-    found = []
+    """What is linked: the objects on the command lines and in their response files, and those in the
+    libraries there. A librarian keeps the path that it was given an object by."""
+    found, libraries = [], {}
     for command in step.commands:
         for word in command[1:]:
             text = word
             if word.startswith("@") and (folder / word[1:]).is_file():
                 text = (folder / word[1:]).read_text(encoding="utf-8", errors="replace")
-            found += [name.replace("\\", "/").casefold() for name in _OBJECT.findall(text)]
-    return found
+            found += _OBJECT.findall(text)
+            libraries |= dict.fromkeys(_LIBRARY.findall(text))
+    for name in libraries:
+        if (path := folder / name).is_file():
+            try:
+                found += [member for member, _ in archive_members(path.read_bytes())]
+            except FormatError:
+                continue  # none of its objects counts as linked
+    return [name.replace("\\", "/").casefold() for name in found]
 
 
 def placeholder_problems(wave: LinkedWave) -> list[str]:

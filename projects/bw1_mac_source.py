@@ -106,6 +106,17 @@ BASE = re.compile(r"(?:\b(?:public|private|protected|virtual)\b\s*)*((?:::\s*)?[
 CLASS_HEAD = re.compile(r"\b(?:class|struct|union)\s+(?:__declspec\s*\([^)]*\)\s*|[A-Z][A-Z_0-9]+\s+)?([A-Za-z_][\w:]*(?:<[^{]*?>)?)\s*(?::[^:(][^()]*)?$")
 
 
+# An enumeration's own `=` starts no value, and none of its names is a variable.
+ENUM_BODY = re.compile(r"\benum\b\s*(\w*)[^;{}()=]*\{[^{}]*\}")
+# `Room :: Count` as `Room::Count`, but not `int ::Count`, which is no member of `int`.
+BUILTIN = frozenset("void bool char short int long float double signed unsigned const volatile static extern __int64".split())
+QUALIFIER = re.compile(r"(\w*)(\s*)::\s*")
+
+
+def join_scopes(text):
+    return QUALIFIER.sub(lambda m: m[1] + (m[2] if m[1] in BUILTIN else "") + "::", text)
+
+
 def parse_decl(head, scope):
     """(kind, scope, name, params, const, virtual, template, fixed) of a statement head, or None."""
     text = re.sub(f"[{PP_IF}{PP_ELSE}{PP_END}]", " ", head)
@@ -116,7 +127,7 @@ def parse_decl(head, scope):
     if m:
         template = True
         text = text[match_close(text, m.end() - 1, "<", ">") + 1:]
-    text = text.strip()
+    text = join_scopes(ENUM_BODY.sub(lambda m: f"enum {m[1]} " if m[1] else "int ", text)).strip()
     if not text or re.match(r"(?:typedef|using|friend|return|static_assert|if|for|while|switch|else|do|case|delete)\b", text):
         return None
     if re.match(r"(?:class|struct|union|enum)\s+[\w:]+\s*$", text):
@@ -130,8 +141,9 @@ def parse_decl(head, scope):
         close = match_close(text, m.end() - 1, "(", ")")
         inside = text[m.end():close]
         if re.match(r"\s*(?:[\w:]+\s*::)?\s*\*", inside) and re.match(r"\s*\(", text[close + 1:]):
-            name = re.search(r"([\w:]+)\s*(?:\[[^\]]*\]\s*)?$", inside)  # pointer to function
-            return ("data", scope, name.group(1) if name else "?", None, False, False, template, ())
+            name = re.search(r"([\w:]+)\s*(?:\[[^\]]*\]\s*)*$", inside)  # pointer to function
+            *parts, last = name.group(1).split("::") if name else ["?"]
+            return ("data", (*scope, *filter(None, parts)), last, None, False, False, template, ())
         name = re.sub(r"\s+", "", m.group("name")) if "operator" not in m.group("name") else m.group("name").strip()
         parts, at = [], 0
         depth = 0

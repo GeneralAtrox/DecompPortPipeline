@@ -1,0 +1,134 @@
+"""What dtk splits a bw1-decomp build from, and for which builds a change made that another.
+
+Three things go in: the files of `config/<build>`, the library objects that the project's configure.py names, and the
+original, once tools/pre_dtk_patch.py has been over it. The last two change without a file of config/ that does.
+"""
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from core.stamp import short_temp_dir
+from projects.base import AdapterError
+from projects.bw1_layout import WINDOWS_BUILDS
+from projects.bw1_mac_tree import ref_problem
+from projects.bw1_project_copy import PATCHED, ProjectCopy, unpack
+from projects.bw1_project_copy import git_bytes as _git
+from projects.ninja_graph import Edge, edge_key
+
+_CONFIG = re.compile(r"config/([^/]+)/(?:[^/]+/)?(?:symbols\.txt|splits\.txt|config\.yml)")
+_PATCH = "tools/pre_dtk_patch.py"
+_GENERATOR = re.compile(r"configure\.py|tools/(?:[^/]+/)*[^/]+\.py")  # configure.py, and whatever of tools/ it imports
+_CONFIGURED = ("configure.py", "tools", "config")
+
+type Listed = dict[str | None, list[tuple[str, str]]]
+
+
+def refuse_options(*refs: str | None) -> None:
+    """Before git sees them: it would take `--output=<file>` for an option and write the file. None is the working tree."""
+    for ref in refs:
+        if ref is not None and (problem := ref_problem(ref)):
+            raise AdapterError(problem)
+
+
+def main_checkout(root: Path) -> Path:
+    """The checkout that a worktree belongs to: a worktree has no orig/ and often no build/."""
+    return Path(_git(root, "rev-parse", "--path-format=absolute", "--git-common-dir").decode().strip()).parent
+
+
+def lib_objects(generated: str) -> Listed:
+    """{module, or None for the program: [(unit, object)]} of the config that the project's configure.py wrote.
+    dtk takes symbol sizes from these objects, so without them it settles on other symbols than ninja's split."""
+    found: Listed = {}
+    module, is_listed, unit = None, False, ""
+    for line in generated.splitlines():
+        if re.match(r"\S", line) and not line.startswith(("- ", "#")):
+            module, is_listed = None, line.startswith("lib_objects:")
+        elif m := re.match(r"  name:\s*(\S+)", line):
+            module, is_listed = m[1], False
+        elif re.match(r"  [a-z_]+:", line) and not re.match(r"  object:", line):
+            is_listed = line.startswith("  lib_objects:")
+        elif is_listed and (m := re.match(r"\s*- unit:\s*(\S.*)", line)):
+            unit = m[1].strip()
+            continue
+        if is_listed and unit and (m := re.match(r"\s+object:\s*(\S.*)", line)):
+            found.setdefault(module, []).append((unit, m[1].strip()))
+            unit = ""
+    return found
+
+
+def built_checkout(root: Path, build: str) -> Path | None:
+    """The checkout with the build's original program: a worktree of the project has none."""
+    return next((r for r in (root, main_checkout(root)) if any((r / "orig" / build).glob("*.exe"))), None)
+
+
+def _configured(root: Path, built: Path, build: str, ref: str | None, folder: Path) -> tuple[ProjectCopy, Listed]:
+    """The project of `ref`, configured in `folder` beside the originals in `built`, and the library objects it names."""
+    unpack(root, ref, folder, _CONFIGURED)
+    copy = ProjectCopy(built, build, folder)
+    copy.configure()
+    return copy, lib_objects((folder / "build" / build / "config.yml").read_text(encoding="utf-8"))
+
+
+def split_inputs(root: Path, built: Path, build: str, ref: str | None, folder: Path) -> tuple[dict, Path | None]:
+    """The library objects that the configure.py of `ref` gives dtk, and the program that it reads, both made in `folder`
+    from the originals in `built`."""
+    copy, listed = _configured(root, built, build, ref, folder)
+    objects = {module: [(unit, copy.input(path)) for unit, path in found] for module, found in listed.items()}
+    if missing := [str(path) for found in objects.values() for _, path in found if not path.is_file()]:
+        raise AdapterError(f"{len(missing)} library objects are not here: {', '.join(missing[:3])}")
+    texts = {module: [(unit, path.as_posix()) for unit, path in found] for module, found in objects.items()}
+    return texts, copy.patched_program()
+
+
+def _origin(graph: Mapping[str, Edge], name: str) -> tuple:
+    """How a file is made, down to what no rule makes: the member of a library, and the user's file that this is."""
+    edge = graph.get(edge_key(name))
+    if edge is None:
+        return (edge_key(name),)
+    return (edge.rule, edge.variables.get("member", ""), *(_origin(graph, one) for one in edge.inputs))
+
+
+def _derived(root: Path, built: Path, build: str, ref: str | None) -> tuple:
+    """All that the configure.py of `ref` says of the split's inputs, without making them."""
+    with short_temp_dir(f"dp-split-inputs:{root}:{build}:{ref}:{os.getpid()}") as folder:
+        copy, listed = _configured(root, built, build, ref, folder)
+        objects = {
+            module: [(unit, edge_key(path), _origin(copy.graph, path)) for unit, path in found]
+            for module, found in listed.items()
+        }  # fmt: skip
+        patched = [(edge_key(e.output), _origin(copy.graph, e.output)) for e in copy.graph.values() if e.rule == PATCHED]
+        return objects, patched
+
+
+def _has_other_inputs(root: Path, build: str, old: str, ref: str | None) -> bool:
+    """Whether the configure.py of two commits gives dtk something else. Where one of them fails, or the original is not
+    here, nobody can say that it does not."""
+    if (built := built_checkout(root, build)) is None:
+        return True
+    try:
+        return _derived(root, built, build, old) != _derived(root, built, build, ref)
+    except (OSError, AdapterError):
+        return True
+
+
+def changed_builds(root: Path, old: str, ref: str | None = None) -> tuple[str, ...]:
+    """The Windows builds whose split has other inputs than at the commit `old`: another config, another script that
+    patches the original, or other library objects. Most changes of configure.py only call a unit matched, and dtk is
+    given the same as before."""
+    refuse_options(old, ref)
+    refs = [old] if ref is None else [old, ref]
+    names = _git(root, "diff", "--name-only", "--no-renames", "--end-of-options", *refs, "--", *_CONFIGURED).decode("utf-8").splitlines()
+    if ref is None:
+        names += _git(root, "ls-files", "--others", "--exclude-standard", "--", *_CONFIGURED).decode("utf-8").splitlines()
+    touched = {m[1] for name in names if (m := _CONFIG.fullmatch(name))}
+    if _PATCH in names:
+        return WINDOWS_BUILDS
+    if any(map(_GENERATOR.fullmatch, names)):
+        left = [build for build in WINDOWS_BUILDS if build not in touched]
+        with ThreadPoolExecutor(len(WINDOWS_BUILDS)) as pool:
+            touched |= {b for b, other in zip(left, pool.map(lambda b: _has_other_inputs(root, b, old, ref), left)) if other}
+    return tuple(build for build in WINDOWS_BUILDS if build in touched)

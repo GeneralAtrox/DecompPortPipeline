@@ -13,6 +13,7 @@ from projects.bw1_gates import MINMAX_CHECK, SPLIT_CHECK, run_tool, static_check
 from projects.bw1_layout import BW1_ROOT
 from projects.bw1_ref_plants import crosscheck, run_bw1_ref_plants
 from projects.bw1_split_check import DTK, check_build
+from projects.bw1_split_input_plants import run_bw1_split_input_plants
 from projects.bw1_split_plants import BUILD, run_bw1_split_plants, split_repository
 
 STALE_SPLIT = "b490c551c"  # PR #2314 with CreateSaveGameFiles at 0x2B
@@ -20,10 +21,12 @@ DIE = "af0622b9be4eb2c2e76ea3f0cd9670ac122469ba"  # PR #2281
 
 
 @pytest.mark.plant
-@pytest.mark.parametrize("suite, least", [(run_bw1_ref_plants, 45), (run_bw1_split_plants, 95), (run_bw1_gate_plants, 45)])
-def test_plant_suites(suite, least):
+@pytest.mark.parametrize("suite, least, controls", [
+    (run_bw1_ref_plants, 45, 13), (run_bw1_split_plants, 95, 13), (run_bw1_split_input_plants, 13, 8), (run_bw1_gate_plants, 80, 60),
+])
+def test_plant_suites(suite, least, controls):
     report = suite()
-    assert (report.survived, report.refused_controls) == ((), ()) and report.planted >= least and report.controls >= 13
+    assert (report.survived, report.refused_controls) == ((), ()) and report.planted >= least and report.controls >= controls
 
 
 def test_the_split_check_is_a_gate(work, capsys):
@@ -33,7 +36,7 @@ def test_the_split_check_is_a_gate(work, capsys):
     assert {check.name: check.passed for check in static_checks(work)}["dtk split"] is True
     (hook,) = (one for one in wave_hooks("origin/main", []) if one.name == "dtk-split")
     assert hook.required and hook.bundled.name == SPLIT_CHECK
-    found = run_tool(work, SPLIT_CHECK, ["--base", commits["clean"]])
+    found = run_tool(work, SPLIT_CHECK, ["--base", commits["settles"]])
     assert found.passed is None and "dtk.exe is not here" in found.detail, "a config changed, and there is no dtk"
     assert dp.main(["bw1-split", "--repo", str(work), "--build", BUILD, "--json"]) == 4
     assert json.loads(capsys.readouterr().out)["passed"] is None

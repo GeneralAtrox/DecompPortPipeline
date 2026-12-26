@@ -1,21 +1,23 @@
 """Whether what stands in a bw1-decomp checkout's `build/` was made from what stands beside it.
 
 The rule is that of ninja, and so is the remedy: an output older than an input is made again. A split that changed
-nothing leaves its files as old as they were, and ninja notes in its log when it ran. What ninja cannot see, the
-headers that a compile read, is told apart: such an object may be right.
+nothing leaves its files as old as they were, and ninja notes in its log when it ran. What ninja does not see are the
+headers that a compile read, see `bw1_includes`: an object older than one of them is as stale, but has to be deleted
+before ninja makes it again.
 """
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
+from projects.bw1_includes import Includes
 from projects.ninja_graph import Edge, edge_key
 
 _UNIT = re.compile(r"(?:^|/)build/[^/]+/(?:[^/]+/)?(?:src|obj)/(.+?)(?:\.fold)?\.o$", re.IGNORECASE)
 _COMPILED = re.compile(r"(?:^|/)build/[^/]+/(?:[^/]+/)?src/.+\.o$", re.IGNORECASE)
-_HEADERS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
+_FORCED = re.compile(r"/FI(\S+)")
 _SHOWN = 4
 _LOG_EPOCH_S = 978_296_800  # what the times of `.ninja_log` count from on Windows, in steps of 100 ns
 
@@ -62,52 +64,80 @@ def stale_config(root: Path, build: str) -> StaleBuild | None:
     return StaleBuild(build, tuple(f"{name} is newer than the split" for name in newer)) if newer else None
 
 
-def _compiles(graph: Mapping[str, Edge], inputs: Sequence[str]) -> dict[str, str]:
-    """{compiled object: its source} of what is linked, folded objects included."""
-    found = {}
+def linked_objects(graph: Mapping[str, Edge], inputs: Sequence[str]) -> Iterator[str]:
+    """What is linked, with each library that the project archives itself as the objects in it."""
     for name in inputs:
         edge = graph.get(edge_key(name))
-        if edge is not None and edge.rule == "fold":
+        if edge is not None and edge.rule == "archive":
+            yield from linked_objects(graph, edge.inputs)
+        else:
+            yield name
+
+
+def _compiles(graph: Mapping[str, Edge], inputs: Sequence[str]) -> dict[str, Edge]:
+    """{compiled object: how it is made} of what is linked, folded and archived objects included."""
+    found = {}
+    for name in linked_objects(graph, inputs):
+        edge = graph.get(edge_key(name))
+        while edge is not None and edge.rule == "fold":
             name = edge.inputs[0]
             edge = graph.get(edge_key(name))
         if edge is not None and edge.inputs and _COMPILED.search(name.replace("\\", "/")):
-            found[name.replace("\\", "/")] = edge.inputs[0].replace("\\", "/")
+            found[name.replace("\\", "/")] = edge
     return found
 
 
-def stale_objects(root: Path, build: str, graph: Mapping[str, Edge], inputs: Sequence[str]) -> StaleBuild | None:
-    """The compiled objects that are missing, or older than their source."""
-    reasons = []
-    for name, source in _compiles(graph, inputs).items():
+def _precompiled(graph: Mapping[str, Edge], compiles: Mapping[str, Edge]) -> dict[str, Edge]:
+    """{precompiled header: how it is made} of those that the objects are compiled with."""
+    names = {other.replace("\\", "/") for edge in compiles.values() for other in edge.others if other.lower().endswith(".pch")}
+    return {name: edge for name in sorted(names) if (edge := graph.get(edge_key(name))) is not None and edge.inputs}
+
+
+def newer_headers(
+    root: Path, graph: Mapping[str, Edge], inputs: Sequence[str], includes: Includes | None = None
+) -> tuple[str, ...]:
+    """The headers that were written, or deleted, after an object or a precompiled header that reads them was made, each
+    with the number of those."""
+    includes, behind = includes or Includes(root), {}
+    compiles = _compiles(graph, inputs)
+    for name, edge in (compiles | _precompiled(graph, compiles)).items():
+        if (made := _time(root / name)) is None:
+            continue
+        for header in includes.below(edge.inputs[0], _FORCED.findall(edge.variables.get("cflags", ""))):
+            written = includes.written(header)
+            if written is None or written > made:
+                behind.setdefault(header, []).append(name)
+    return tuple(
+        f"{includes.name(header)} is {'gone' if includes.written(header) is None else 'newer than what was compiled with it'}"
+        f" ({min(names)}{f' and {len(names) - 1} more' if names[1:] else ''}; delete it, as ninja does not follow headers)"
+        for header, names in sorted(behind.items())
+    )  # fmt: skip
+
+
+def stale_objects(
+    root: Path, build: str, graph: Mapping[str, Edge], inputs: Sequence[str], includes: Includes | None = None
+) -> StaleBuild | None:
+    """The compiled objects and precompiled headers that are missing, or older than what they are made from."""
+    reasons, compiles = [], _compiles(graph, inputs)
+    for name, edge in (_precompiled(graph, compiles) | compiles).items():
+        source = edge.inputs[0].replace("\\", "/")
         made, written = _time(root / name), _time(root / source)
         if made is None:
             reasons.append(f"{name} was not built")
-        elif written is not None and written > made:
+            continue
+        if written is None:
+            reasons.append(f"{source} is gone, and its object is still linked")
+        elif written > made:
             reasons.append(f"{source} is newer than its object")
-    for name in inputs:
+        for header in _precompiled(graph, {name: edge}):
+            if (at := _time(root / header)) is not None and at > made:
+                reasons.append(f"{header} is newer than {name}")
+    for name in linked_objects(graph, inputs):
         edge = graph.get(edge_key(name))
         # The objects that the split or a library gives to a fold are as old as the split, which `stale_config` judges.
         if edge is not None and edge.rule == "fold" and _COMPILED.search(edge.inputs[0].replace("\\", "/")):
             folded, compiled = _time(root / name), _time(root / edge.inputs[0])
             if folded is None or compiled is not None and compiled > folded:
                 reasons.append(f"{name.replace(chr(92), '/')} was not folded from its object")
+    reasons += newer_headers(root, graph, inputs, includes)
     return StaleBuild(build, tuple(reasons)) if reasons else None
-
-
-def newer_headers(root: Path, graph: Mapping[str, Edge], inputs: Sequence[str]) -> str:
-    """What to say of headers that changed after an object was compiled. The graph does not say which
-    objects read them, so this is no verdict; empty if there are none."""
-    made = {name: at for name in _compiles(graph, inputs) if (at := _time(root / name)) is not None}
-    if not made:
-        return ""
-    oldest = min(made.values())
-    paths = [path for path in sorted((root / "src").rglob("*")) if PurePosixPath(path).suffix.lower() in _HEADERS]
-    newer = {path.relative_to(root).as_posix(): at for path in paths if (at := path.stat().st_mtime_ns) > oldest}
-    if not newer:
-        return ""
-    behind = sum(at < max(newer.values()) for at in made.values())
-    names = ", ".join(list(newer)[:_SHOWN])
-    return (
-        f"{len(newer)} headers ({names}) are newer than some of the {behind} objects compiled before them, "
-        "and ninja does not know who reads them: only a clean build tells"
-    )

@@ -25,7 +25,7 @@ from projects.wave_judge import execute
 _EXPORTS = ("lhlogr.dll", "lhaudiodllr.dll")  # configure.py reads what these export
 _ARCHIVER = Path("build/compilers/MSVC/6.5/lib.exe")
 _REMADE = frozenset({"copy_lib", "extract_lib_obj", "archive"})
-_PATCHED = "predtk"  # the rule that makes the program that dtk reads, by a script of the project
+PATCHED = "predtk"  # the rule that makes the program that dtk reads, by a script of the project
 _TIMEOUT_S = 120.0
 
 
@@ -119,11 +119,16 @@ class ProjectCopy:
                     raise AdapterError(f"{edge.inputs[0]} has no {member}")
                 made.write_bytes(members[member])
             case "archive":
-                parts = made.with_suffix(".rsp")
-                parts.write_text("\n".join(str(self.input(part)) for part in edge.inputs))
-                tool = self.root / _ARCHIVER
-                run([tool, "/nologo", "/ignore:4078", f"/out:{made}", f"@{parts}"], self.folder)
+                self.archive(made, [self.input(part) for part in edge.inputs])
         return made
+
+    def archive(self, made: Path, objects: Sequence[Path]) -> None:
+        """A library of these objects, by the project's own librarian."""
+        made.parent.mkdir(parents=True, exist_ok=True)
+        made.unlink(missing_ok=True)  # it would add to a library that is there
+        parts = made.with_suffix(".rsp")
+        parts.write_text("\n".join(map(str, objects)), encoding="utf-8")
+        run([self.root / _ARCHIVER, "/nologo", "/ignore:4078", f"/out:{made}", f"@{parts}"], self.folder)
 
     def _library(self, path: Path) -> dict[str, bytes]:
         if path not in self._members:
@@ -135,7 +140,7 @@ class ProjectCopy:
     def patched_program(self) -> Path | None:
         """The program that dtk reads, made from the original by the copy's own script. None if this commit has no such
         step."""
-        edge = next((e for e in self.graph.values() if e.rule == _PATCHED), None)
+        edge = next((e for e in self.graph.values() if e.rule == PATCHED), None)
         if edge is None:
             return None
         made = self.folder / PureWindowsPath(edge.output)

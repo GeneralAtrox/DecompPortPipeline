@@ -110,6 +110,9 @@ def test_bw1_gate_links_all_five_builds():
         assert gate.passed and gate.failed == (), gate.detail
     assert checks["a mutated object is refused"] is (None if "BW1WCI" in stale else True)
     assert git(BW1_ROOT, "--no-optional-locks", "status", "--porcelain") == before
+    if stale == set(WINDOWS_BUILDS):
+        assert "nothing was linked" in gate.detail and gate.sha1 == {}
+        pytest.skip(f"all five builds of {BW1_ROOT} are stale: the gate refused them, and nothing was linked")
 
 
 @pytest.mark.plant
