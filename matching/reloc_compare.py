@@ -58,6 +58,11 @@ def stated_address(name: str) -> int | None:
     return int(match[1], 16) if match else None
 
 
+def is_named(name: str) -> bool:
+    """Whether it is a name at all. Debug information leaves it empty of what it cannot name."""
+    return bool(name and name.strip())
+
+
 def is_compiler_made(name: str) -> bool:
     return bool(_COMPILER_MADE.match(name)) and stated_address(name) is None
 
@@ -76,7 +81,7 @@ def _may_be_literal(name: str) -> bool:
 
 
 def is_real_name(name: str) -> bool:
-    return not is_compiler_made(name) and stated_address(name) is None
+    return is_named(name) and not is_compiler_made(name) and stated_address(name) is None
 
 
 def without_local_index(name: str) -> str:
@@ -85,7 +90,7 @@ def without_local_index(name: str) -> str:
 
 def _is_bare_section(name: str) -> bool:
     """A section's name alone, which does not say which of its objects is meant."""
-    return name[0] == "." and "+" not in name and not name.startswith(".L")
+    return name.startswith(".") and "+" not in name and not name.startswith(".L")
 
 
 def _is_defaulted_destructor(target: RelocSite, compiled: RelocSite) -> bool:

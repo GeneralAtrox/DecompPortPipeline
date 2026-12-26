@@ -22,6 +22,7 @@ from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_obje
 from formats.base import READ_ONLY_NAMES, WRITABLE_NAMES
 from matching.address_proof import KnownSymbols, Place
 from matching.linked_target import LinkedTarget
+from matching.reloc_compare import is_named
 from symbols.debug_model import DebugExtraction, DebugSymbol
 from symbols.debug_readers import read_debug_file
 from symbols.map_reader import parse_map
@@ -37,7 +38,8 @@ Program = Callable[[], Binary]  # reads it, so it is called only where it is nee
 
 @dataclass(frozen=True)
 class SymbolTable:
-    """Every place of each name; its size is 0 where that is not known."""
+    """Every place of each name; its size is 0 where that is not known. What has no name is under an
+    empty one: it tells what is at a place, but not where a name is."""
 
     known: dict[str, set[Place]]
 
@@ -51,7 +53,8 @@ class SymbolTable:
 
     @cached_property
     def addresses(self) -> dict[str, set[int]]:
-        return {name: {place.va for place in places} for name, places in self.known.items()}
+        named = ((name, places) for name, places in self.known.items() if is_named(name))
+        return {name: {place.va for place in places} for name, places in named}
 
     @cached_property
     def sizes(self) -> set[tuple[int, str, int]]:
@@ -154,9 +157,15 @@ def _names_of(entry: dict[str, Any], source: str) -> Iterable[tuple[str, int, in
     require(isinstance(names, list), f"{source}: damaged symbols.json: `names` is no list")
     for row in names:
         name, place = (row.get("name"), row.get("symbol_id")) if isinstance(row, dict) else (None, None)
-        is_sound = isinstance(name, str) and isinstance(place, str) and _ADDRESS.fullmatch(place)
+        is_text = isinstance(name, str) and isinstance(place, str)
+        is_sound = is_text and is_named(name) and _ADDRESS.fullmatch(place)
         require(bool(is_sound), f"{source}: damaged symbols.json: {str(row)[:80]} is no name at an address")
         yield name, int(place, 16), 0
+
+
+def _is_json(source: str, start: bytes) -> bool:
+    """By its name too, as a damaged file may not start like one."""
+    return source.casefold().endswith(".json") or start.lstrip(_BLANK).startswith(b"{")
 
 
 def _from_json(data: bytes, source: str, build: str | None, key: str | None) -> SymbolTable:
@@ -165,7 +174,8 @@ def _from_json(data: bytes, source: str, build: str | None, key: str | None) -> 
         content = loads_json(data)
     except (ValueError, RecursionError) as detail:  # also of text that is not UTF-8
         raise SchemaError(f"{source}: damaged symbols.json: {detail}") from None
-    is_known = isinstance(content, dict) and content.get("schema") == SYMBOLS_SCHEMA
+    require(isinstance(content, dict), f"{source}: damaged symbols.json: it holds no object")
+    is_known = content.get("schema") == SYMBOLS_SCHEMA
     require(is_known, f"{source}: not a symbols.json of `dp.py onboard`")
     builds = content.get("builds")
     is_sound = isinstance(builds, dict) and all(isinstance(one, dict) for one in builds.values())
@@ -185,7 +195,7 @@ def parse_symbols(
 ) -> SymbolTable:
     """The text of a map or a `symbols.txt`, or one build of a `symbols.json`. `key` is what the
     build's program is filed under, if it is one of several."""
-    if data.lstrip(_BLANK).startswith(b"{"):
+    if _is_json(source, data):
         return _from_json(data, source, build, key)
     return _table_of_map(parse_map(data, source), source)
 
@@ -197,7 +207,7 @@ def read_symbols(
     """What `parse_symbols` takes, or debug information, such as a PDB, of a `program`."""
     file = assert_clean_room_path(path)
     with open(file, "rb") as handle:
-        is_json = handle.read(4096).lstrip(_BLANK).startswith(b"{")
+        is_json = _is_json(str(path), handle.read(4096))
     if is_json:
         return _from_json(file.read_bytes(), str(path), build, key)
     found = read_debug_file(file)

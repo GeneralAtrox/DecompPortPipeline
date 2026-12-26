@@ -31,7 +31,7 @@ from matching.linked_addrs import (
     signed16 as _signed16,
     small_data_bases as _small_data_bases,
 )
-from matching.reloc_compare import is_real_name, stated_address, without_local_index
+from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
 _LOW = "R_PPC_ADDR16_LO"
@@ -84,13 +84,15 @@ class LinkedTarget:
         self._wrap = (1 << (64 if "_64" in image.arch else 32)) - 1
         self._vas_of: dict[str, set[int]] = defaultdict(set)  # local names may come up repeatedly
         for symbol in defined:
-            self._vas_of[symbol.name].add(symbol.va)
+            if is_named(symbol.name):
+                self._vas_of[symbol.name].add(symbol.va)
             if symbol.size:
                 self._sizes_at[symbol.va].add((symbol.name, symbol.size))
         for va, name, known_size in sizes:
             self._sizes_at[va].add((name, known_size))
         for name, known in (symbols or {}).items():
-            self._vas_of[name] = {known} if isinstance(known, int) else set(known)
+            if is_named(name):
+                self._vas_of[name] = {known} if isinstance(known, int) else set(known)
         self._name_at: dict[int, str] = {}
         for name, vas in self._vas_of.items():
             for va in vas:

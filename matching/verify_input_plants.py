@@ -3,9 +3,11 @@ sections, damaged lists, sizes, and the programs of a project. Every file is mad
 from __future__ import annotations
 
 import base64
+import dataclasses
 import json
 import struct
 from collections.abc import Callable, Mapping
+from functools import partial
 from pathlib import Path
 
 from core.codec import SchemaError
@@ -13,16 +15,30 @@ from core.onboard import DREAMCAST_BASE
 from core.onboard_symbols import SYMBOLS_SCHEMA
 from core.schema import RelocSite, SliceRecord
 from core.stamp import short_temp_dir
-from formats.base import BinaryImage, SectionView
+from formats.base import BinaryImage, SectionView, SymbolDef
 from matching.address_plants import PPC, X86, row
 from matching.fast_verify import verify_object_against_target, verify_slice
+from matching.linked_target import LinkedTarget
+from matching.reloc_compare import _is_bare_section, is_real_name
 from matching.sh_fixtures import Content, Reloc, write_elf
-from matching.verify_inputs import load_inputs, parse_symbols
+from matching.verify_inputs import SymbolTable, load_inputs, load_target, parse_symbols, read_symbols
 from symbols.function_starts import find_starts
 
 _DC, _DOL_CODE = DREAMCAST_BASE, 0x80004000
 _DOL_DATA = _DOL_CODE + 0x100
 _WORK = _DC + 0x40
+_BLANKS = ("", "   ")
+_SPACED = ("vtable for Foo", "typeinfo name for Foo", "?f@?A0x1 b@@YAXXZ", "`anonymous namespace'::f")
+_NOT_JSON = {
+    "in UTF-16 with its mark": "{}".encode("utf-16"),
+    "that starts with no UTF-8": b"\xff{}",
+    "that is empty": b"",
+    "of blanks": b"   ",
+    "that is a list": b"[]",
+    "that is null": b"null",
+    "that is a number": b"123",
+    "that is a text": b'"_a"',
+}
 Checks = dict[str, Callable[[], bool]]
 
 
@@ -81,6 +97,8 @@ def _list_faults() -> Checks:
         "name that is a text": ({"V1": {"build": "V1", "names": ["_a"]}}, "no name at an address"),
         "name that is a number": ({"V1": {"names": [{**good, "name": 7}]}}, "no name at an address"),
         "name that is a list": ({"V1": {"names": [{**good, "name": ["_a"]}]}}, "no name at an address"),
+        "name that is empty": ({"V1": {"names": [{**good, "name": ""}]}}, "no name at an address"),
+        "name of blanks": ({"V1": {"names": [good, {**good, "name": "   "}]}}, "no name at an address"),
         "address that is a number": ({"V1": {"names": [{**good, "symbol_id": 5}]}}, "no name at an address"),
         "address that is no number": ({"V1": {"names": [{**good, "symbol_id": "0xZZ"}]}}, "no name at an address"),
     }  # fmt: skip
@@ -101,7 +119,13 @@ def _list_faults() -> Checks:
                 "symbols.json with a number that is none": b'{"schema": NaN}',
             }.items()
         },
-        **{name: _refuses(text, _parses(_json(content))) for name, (content, text) in damaged.items()},
+        **{
+            name: _refuses(text, _parses(_json(content)), SchemaError)
+            for name, (content, text) in damaged.items()
+        },
+        "empty name taken for a real one": lambda: not any(map(is_real_name, _BLANKS)),
+        "empty name taken for a section": lambda: not any(map(_is_bare_section, _BLANKS)),
+        "two references without a name": lambda: not _nameless_match(),
     }
 
 
@@ -120,8 +144,37 @@ def _list_controls() -> Checks:
         "map with the linker's `_SDA_BASE_`": lambda: "b" in _parses(anchors)().known,
         "list with `_SDA_BASE_`": lambda: "b" in _parses(listed)().known,
         "sizes of names, or of what is there": lambda: _sizes_are_found(),
+        "names with a space": lambda: all(map(is_real_name, _SPACED)) and _keeps(_SPACED),
+        "section's name alone": lambda: _is_bare_section(".data") and not _is_bare_section(".data+0x4"),
+        "size of what has no name": lambda: _has_nameless_size(),
         "symbols.json with a byte-order mark": lambda: "_a" in _parses(b"\xef\xbb\xbf" + onboarded)().known,
     }
+
+
+def _keeps(names: tuple[str, ...]) -> bool:
+    rows = [{"symbol_id": f"0x{0x500000 + i:08X}", "name": name} for i, name in enumerate(names)]
+    table = parse_symbols(_json({"V1": {"build": "V1", "names": rows}}), "symbols.json")
+    return table.addresses == {name: {0x500000 + i} for i, name in enumerate(names)}
+
+
+def _nameless_match() -> bool:
+    """Whether two functions match that refer to something of which nothing is known."""
+    record = _loads_constant("")
+    sites = tuple(
+        dataclasses.replace(site, target_kind="extern", target_const_bytes_b64=None) for site in record.relocs
+    )
+    record = dataclasses.replace(record, relocs=sites)
+    return verify_slice(record, record).verified
+
+
+def _nameless() -> SymbolTable:
+    """What debug information says of a constant that it does not name."""
+    return SymbolTable.of((name, _DOL_DATA, 4, "data", ".rodata") for name in _BLANKS)
+
+
+def _has_nameless_size() -> bool:
+    table = _nameless()
+    return not table.addresses and table.size_of("_mine", _DOL_DATA) == 4 and ".rodata" in table.sections
 
 
 def _sizes_are_found() -> bool:
@@ -226,6 +279,23 @@ class _Files:
         reports = [verify_slice(found.target.slice_for(record, va=_DOL_CODE, size=n), record) for n in sizes]
         return all(one.verified for one in reports), " ".join(reports[0].reloc_mismatches)
 
+    def loads_nameless(self, program: str) -> tuple[bool, str, set[str]]:
+        """The same with a constant that has a place, but no name, in the list and in the program."""
+        blanks = tuple(SymbolDef(name, ".data", 1, 0, _DOL_DATA, 4, "static") for name in _BLANKS)
+        image, table = load_target(self.file(program)), _nameless()
+        image = dataclasses.replace(image, symbols=(*image.symbols, *blanks))
+        given = table.addresses | dict.fromkeys(_BLANKS, _DOL_DATA)
+        target, record = LinkedTarget(image, given, table.sections, sizes=table.sizes), _loads_constant()
+        found = target.slice_for(record, va=_DOL_CODE, size=record.size)
+        report = verify_slice(found, record)
+        names = {site.target_name for site in found.relocs}
+        return report.verified, " ".join(report.reloc_mismatches), names
+
+    def reads(self, data: bytes) -> object:
+        path = self.root / "symbols.json"
+        path.write_bytes(data)
+        return read_symbols(path)
+
     def verifies(self, **given: str | int | None) -> bool:
         wanted = {"target": None, "build": "V1", "size": len(_SH4), **given}
         target, size = wanted.pop("target"), wanted["size"]
@@ -247,7 +317,16 @@ class _Files:
 def _file_faults(files: _Files) -> Checks:
     one, both = files.hint("good.txt"), files.hint("good.txt", "a.bin", "b.bin")
     size = lambda n: lambda: files.verifies(project=one, size=n)  # noqa: E731
+    says = "symbols.json: damaged symbols.json: "
     return {
+        **{
+            f"symbols.json {name}, {how}": _refuses(says, partial(action, data), SchemaError)
+            for name, data in _NOT_JSON.items()
+            for how, action in (("read", files.reads), ("parsed", partial(parse_symbols, source="symbols.json")))
+        },
+        "constant without a name that differs in a .dol": lambda: (
+            "constant differs" in files.loads_nameless("two.dol")[1]
+        ),
         "size of 0": _refuses("at least one byte", size(0)),
         "size below 0": _refuses("at least one byte", size(-4)),
         "constant that differs in a .dol": lambda: "constant differs" in files.loads_constant("two.dol")[1],
@@ -276,6 +355,9 @@ def _file_controls(files: _Files) -> Checks:
     code, at = _SH4[:8] + struct.pack("<5H", 0x2FE6, 0x4F22, 0, 0x000B, 0x0009), _DC + 8
     return {
         "constant of a .dol in a listed `.rodata`": lambda: files.loads_constant("one.dol")[0],
+        "constant without a name": lambda: (
+            files.loads_nameless("one.dol") == (True, "", {f"0x{_DOL_DATA:08X}"})
+        ),
         "Dreamcast program of a project": lambda: files.verifies(project=one, size=None),
         "Dreamcast program, `sh4_le`": lambda: files.verifies(
             project=files.hint("good.txt", arch="sh4_le"), size=None),
