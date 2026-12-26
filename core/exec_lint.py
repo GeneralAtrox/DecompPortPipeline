@@ -124,13 +124,6 @@ def shell_calls(tree: ast.AST, names=None) -> list[int]:
     return sorted(lines)
 
 
-# A parallel change owns exactly these two Mode C calls. No other call in that file is exempt.
-_MODE_C = {
-    "subprocess.run(command, cwd=folder, capture_output=True, timeout=60, shell=False)",
-    "subprocess.run(command, capture_output=True, timeout=self.timeout_s, env=env, shell=False)",
-}
-
-
 def execution_faults(path: str, tree: ast.AST) -> list[str]:
     """All files require shell=False. Production launches and temp creation have one owner."""
     names = names_in(tree)
@@ -146,8 +139,6 @@ def execution_faults(path: str, tree: ast.AST) -> list[str]:
         where = f"{path}:{call.lineno}"
         if RUNNER.search(name) or EXEC_RUNNER.search(name):
             if path == "core/sandbox_exec.py" and name == "subprocess.Popen":
-                continue
-            if path == "modes/mode_c_zword.py" and ast.unparse(call) in _MODE_C:
                 continue
             errors.append(f"{where}: use SandboxExec for {name}")
         if name.startswith("tempfile."):
