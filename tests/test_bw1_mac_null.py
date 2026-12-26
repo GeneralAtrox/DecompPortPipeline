@@ -40,7 +40,7 @@ def test_mac_crosscheck_hook_is_required():
     ("src/DirectX/Audio.cpp", True),
     ("src/Black/D3DDevice.h", True),
     ("src/Black/d3d9_wrap.cpp", True),
-    ("src/Lionhead/LHDLL/ver1.0/LHDLL.cpp", True),
+    ("src/Lionhead/LHDLL/ver1.0/LHDLL.cpp", False),
     ("src/Lionhead/LHLib/ver5.0/LHWin.h", True),
     ("src/Black/Windmill.h", False),
     ("src/Black/WinCondition.h", False),

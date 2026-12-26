@@ -427,6 +427,7 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_usage.py         # Whether such an item should say `null` or `inlined`: what calls it, in the Windows binary and in the sources
 │   ├── bw1_mac_pe.py            # What refers to an address of the Windows programs and DLLs, read as data
 │   ├── bw1_mac_callees.py       # What the Mac body of a function calls against what ours names
+│   ├── bw1_mac_missing.py       # Declarations that a change adds without an address comment, where no other declaration of them has one
 │   ├── bw1_mac_source.py        # Declarations, bodies and address comments of one C++ file, without a compiler
 │   ├── bw1_mac_statement.py     # What one statement of such a file declares: names, pointers to functions, types defined with a variable
 │   ├── bw1_mac_symbols.py       # What the Windows and Mac symbols.txt name at each address
@@ -445,6 +446,8 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_null.py          # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `bw1_mac_usage.py`
 │   ├── bw1_mac_data_use.py      # Whether a name in a function body is a use of a global or class `static`, for `bw1_mac_null.py`
 │   ├── bw1_mac_null_plants.py   # Planted faults and positive controls for `bw1_mac_null.py`, wired into `dp.py audit --plant`
+│   ├── bw1_mac_change_plants.py # Planted faults and controls for the Mac check: missing addresses, inlined calls, second slots, long command lines; `bw1_ref_plants.py` runs them
+│   ├── bw1_mac_unit_plants.py   # The same for a unit's own header that the change leaves alone, and for LHDLL, which Mac has too
 │   ├── bw1_project_copy.py      # Its project files at a commit or as they stand, configured in a temp folder; the shared libraries made again
 │   ├── bw1_link_inputs.py       # Which of its builds are older than their sources, headers or split, the objects in its libraries included
 │   ├── bw1_includes.py          # Which files a source reads through `#include`, from the texts alone, for `bw1_link_inputs.py`

@@ -66,7 +66,7 @@ _BEFORE_PAREN = re.compile(r"\boperator\b|[<>(\[=]")
 
 
 def join_scopes(text):
-    return QUALIFIER.sub(lambda m: m[1] + (m[2] if m[1] in BUILTIN else "") + "::", text)
+    return QUALIFIER.sub(lambda m: m[1] + (m[2] if m[1] in BUILTIN else "") + "::", text) if "::" in text else text
 
 
 def inline_bodies(text, lo=0, hi=None):
@@ -212,8 +212,11 @@ def parse_decl(head, scope):
     pointer = _pointer(text, paren) if paren and text[paren] == "(" and text[:paren].strip() else None
     if isinstance(pointer, list):
         return ("data", (*scope, *pointer[:-1]), pointer[-1], None, False, False, template, ())
-    m = FUNCTION.search(text, pointer) if pointer else next(
-        (m for m in FUNCTION.finditer(text) if paren is not None and m.end() > paren and m["name"].strip() not in BUILTIN), None)
+    m = None
+    if pointer:
+        m = FUNCTION.search(text, pointer)
+    elif paren is not None:
+        m = next((m for m in FUNCTION.finditer(text) if m.end() > paren and m["name"].strip() not in BUILTIN), None)
     equals = re.search(r"(?<![=!<>+\-*/&|^%])=(?!=)", text)
     if m and "operator" not in m.group("name") and equals and equals.start() < m.start():
         m = None

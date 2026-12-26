@@ -160,6 +160,11 @@ def base_name(name):
     return name.split("<", 1)[0]
 
 
+def class_of(scope):
+    """The innermost class of a scope without its template arguments, or ""."""
+    return base_name(scope[-1]) if scope else ""
+
+
 @lru_cache(maxsize=None)
 def scope_key(scope):
     return re.sub("_+", "_", "_".join(ALIASES.get(base_name(p), base_name(p)) for p in scope))

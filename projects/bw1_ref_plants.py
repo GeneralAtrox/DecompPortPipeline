@@ -12,7 +12,9 @@ import subprocess
 from pathlib import Path
 
 from core.stamp import short_temp_dir
+from projects.bw1_mac_change_plants import change_tables
 from projects.bw1_mac_crosscheck import main
+from projects.bw1_mac_unit_plants import unit_tables
 from symbols.plant_report import PlantReport, judge_plants
 
 M119, MCI = "config/BW1M119/symbols.txt", "config/BW1MCI119/symbols.txt"
@@ -299,4 +301,6 @@ def run_bw1_ref_plants() -> PlantReport:
         "a module that only the commit has": not any("InANewModule" in lines for lines in errors),
         "the working tree's symbol, in its own check": "OnlyOnTheDisk" not in disk.get("ERROR", ""),
     }
+    for own_faults, own_controls in change_tables() + unit_tables():
+        faults, controls = faults | own_faults, controls | own_controls
     return judge_plants(faults, controls)

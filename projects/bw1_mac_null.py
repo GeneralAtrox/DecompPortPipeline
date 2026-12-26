@@ -31,10 +31,10 @@ _PP = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 _INLINE_KW = re.compile(r"\b(?:inline|__inline|__forceinline)\b")
 _WIN_PATH_CAMEL = re.compile(
     r"(?<![A-Za-z])(?:Win32|Win64|WinMain|WinSock|Windows|DirectX|Direct3D|DirectDraw"
-    r"|DirectSound|DirectInput|D3D\d*|DDraw|DSound|DInput|LHDLL|LHWin)(?![a-z])"
+    r"|DirectSound|DirectInput|D3D\d*|DDraw|DSound|DInput|LHWin)(?![a-z])"
 )
-_WIN_PATH_SEG = frozenset("win32 win64 winmain winsock windows directx direct3d directdraw directsound directinput d3d ddraw dsound dinput lhdll lhwin".split())
-_WIN_MACROS = frozenset("_WIN32 WIN32 _WIN64 WIN64 _WINDOWS WINDOWS __WIN32__ __WINDOWS__ _MSC_VER TARGET_LHDLL USE_WINDOWS_MESSAGEBOX __RADWIN__ __RADNT__".split())
+_WIN_PATH_SEG = frozenset("win32 win64 winmain winsock windows directx direct3d directdraw directsound directinput d3d ddraw dsound dinput lhwin".split())
+_WIN_MACROS = frozenset("_WIN32 WIN32 _WIN64 WIN64 _WINDOWS WINDOWS __WIN32__ __WINDOWS__ _MSC_VER USE_WINDOWS_MESSAGEBOX __RADWIN__ __RADNT__".split())
 _MAC_MACROS = frozenset("__APPLE__ MACOS _MACOS TARGET_OS_MAC __MACOS__ __MWERKS__ __RADMAC__ __RADMACOSX__".split())
 _VERSION_INDEX = {"VERSION_BW1W100": 0, "VERSION_BW1W110": 1, "VERSION_BW1W120": 2, "VERSION_BW1W130": 3, "VERSION_BW1WCI": 4}
 _AST_OPS = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
@@ -42,7 +42,7 @@ _DEFINED = re.compile(r"\bdefined\s*\(\s*([A-Za-z_]\w*)\s*\)|\bdefined\s+([A-Za-
 
 
 def is_windows_only_path(path: str) -> bool:
-    """True if `path` names a Windows-only subsystem (Win32, DirectX, D3D, LHDLL, LHWin, etc.)."""
+    """True if `path` names a Windows-only subsystem (Win32, DirectX, D3D, LHWin, etc.). Mac has all of LHDLL."""
     return any(
         _WIN_PATH_CAMEL.search(part) or any(
             tok in _WIN_PATH_SEG or re.fullmatch(r"d3d\d+", tok)

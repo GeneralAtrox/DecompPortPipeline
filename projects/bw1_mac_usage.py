@@ -22,15 +22,14 @@ from projects.bw1_mac_null import (
 )
 from projects.bw1_mac_pe import DLL_BASE, DLLS, WindowsImages, Xrefs
 from projects.bw1_mac_source import IDENTIFIER, use_word
-from projects.bw1_mac_tree import CPP, VENDORED, ours
+from projects.bw1_mac_tree import CPP, VENDORED, matching_units, ours
 from projects.bw1_mac_types import ALIASES, base_name
 
 SMALL = 100  # fewer Mac symbols than this are no real symbols.txt: a class missing there proves nothing
 _ADDRESS = re.compile(r"[0-9a-f]{8}")
 _PLACEHOLDER = re.compile(r"_?(?:fn|lbl|data)_")
 _MAC_CLASS = re.compile(r"__(?:Q\d)?(\d+)(?=[A-Za-z_])")
-_ABSENT_WORD = re.compile(r"BW1M(?:CI)?119 (?:null|inlined)")
-_UNIT = re.compile(r"^[^#\n]*Object\(\s*(Matching|NonMatching|Equivalent),\s*\"([^\"]+)\"", re.M)  # of configure.py
+_ABSENT_WORD = re.compile(r"BW1M(?:CI)?119:?\s+(?:null|inlined)")
 
 
 class TreeCorpus(Corpus):
@@ -49,6 +48,8 @@ class TreeCorpus(Corpus):
             for d in source.decls:
                 if any(_ABSENT_WORD.search(source.lines[n - 1]) for n in d.comments) and (word := use_word(d)):
                     words.add(word)
+        if not checker.args.all:  # else `declarations` has them all
+            words |= checker.missing_words()
         self.paths = {word: [] for word in words}
         if checker.args.all:
             for path in checker.touched:
@@ -77,24 +78,36 @@ class TreeCorpus(Corpus):
             for word in some:
                 self.paths.setdefault(word, [])
 
-    def having(self, word):
+    def files(self, word):
         if self.paths is None:
             self.index()
         if word not in self.paths:
             self._grep([word])
         self.checker.tree.load(self.paths[word])
-        return map(self.checker.source, sorted(self.paths[word]))
+        return sorted(self.paths[word])
+
+    def having(self, word):
+        return map(self.checker.source, self.files(word))
+
+    def declarations(self, name, around="", word=None):
+        """Every declaration of a name, operators included, at least of those in the class `around`. `word` is what a
+        file that has one has to spell, if not the name."""
+        if self.checker.args.all:
+            return self._declared(name)
+        found = map(self.checker.source, (p for p in self.files(word or name) if around in self.checker.tree.text(p)))
+        return [(s, o) for s in found for o in s.declared.get(name, ())]
 
     def named(self, d):
-        if not self.checker.args.all:
-            return super().named(d)
+        return self._declared(d.name) if self.checker.args.all else super().named(d)
+
+    def _declared(self, name):
         if self.by_name is None:
             self.by_name = {}
             for path in self.checker.touched:
                 source = self.checker.source(path)
                 for one in source.decls:
                     self.by_name.setdefault(one.name, []).append((source, one))
-        return self.by_name.get(d.name, [])
+        return self.by_name.get(name, [])
 
     def is_used(self, d):
         return super().is_used(d) or use_word(d) in self.outside
@@ -145,9 +158,8 @@ class NullInlinedChecks:
             self.skipped_pe[source.path, line] = f"orig/{win}/" + ("*.dll" if int(waddr, 16) >= DLL_BASE else "*-decrypted.exe")
         return None
 
-    def check_null_vs_inlined(self, source, line, d, version, word, edited):
-        m = source.comments[line]
-        win, waddr = m.group("win"), m.group("waddr").lower()
+    def check_null_vs_inlined(self, source, line, d, slot, edited):
+        win, waddr, version, word, _ = slot
 
         def report(level, kind, why):
             self.report(level, kind, source.path, line, f"{d or source.lines[line - 1].strip()} says `{version} {word}`, but {why}", edited)
@@ -226,10 +238,7 @@ class NullInlinedChecks:
     def is_finished(self, path):
         """Whether configure.py says that all of a .cpp file is decompiled."""
         if self.finished is None:
-            units = {"Matching": set(), "NonMatching": set(), "Equivalent": set()}
-            for state, name in _UNIT.findall(self.tree.text("configure.py")):
-                units[state].add("src/" + name)
-            self.finished = units["Matching"] - units["NonMatching"] - units["Equivalent"]
+            self.finished = matching_units(self.tree)
         return path in self.finished
 
     def is_dead_local(self, source, d, refs):

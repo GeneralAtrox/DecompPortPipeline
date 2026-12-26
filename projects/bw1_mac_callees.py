@@ -3,18 +3,66 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from functools import cache
 
+from projects.bw1_mac_null import is_inline_decl
 from projects.bw1_mac_source import WORDS
 from projects.bw1_mac_tree import ours, strip_line_comment
-from projects.bw1_mac_types import MacName, base_name
+from projects.bw1_mac_types import MacName, base_name, class_of
 
 
 CALL = re.compile(r"(?P<qual>(?:[A-Za-z_]\w*(?:<[^<>;(){}]*>)?\s*::\s*)*)(?P<name>~?[A-Za-z_]\w*)\s*(?:<[^<>;(){}=]*>)?\s*\(")
+NAMED = re.compile(r"\b(\w+)\s*\(")
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "new", "delete", "static_cast", "dynamic_cast",
             "reinterpret_cast", "const_cast", "operator", "defined", "offsetof", "else", "case", "throw", "min", "max", "typeid"}
 MAP_COORDS_COPY = {"WholeX", "WholeZ", "Altitude"}  # what CodeWarrior calls to copy a MapCoords
 RUNTIME = re.compile(r"^(?:_(?:save|rest)(?:f|g)pr|__(?:nw|nwa|dl|dla|ptmf|dynamic_cast|register|destroy|construct|throw|cvt|div|mod|"
                      r"shl|shr|fix|end_catch|begin_catch|init|ptr_glue|dt|rethrow|unexpected|as|copy))")
+
+
+# `inline float SquareRoot(float x) { return (float)sqrt(x); }`: another inline function that spells `sqrt` calls it too.
+WRAPPER = re.compile(r"\{\s*return\s*(?:\(\s*\w+\s*\)\s*)?(\w+)\s*\(\s*\w+(?:\s*,\s*\w+)*\s*\)\s*;\s*\}")
+MACRO = "#define"  # what stands for the class of a macro
+
+
+def transitive(start, following):
+    """All that follows from the start, itself left out unless it follows from something else."""
+    found, more = set(), [start]
+    while more:
+        new = set(following(more.pop())) - found
+        found |= new
+        more += new
+    return found
+
+
+def receivers(d, qualifier, at):
+    """The classes that the call at an offset of d's body may be on, as far as its text says; "" is none."""
+    if qualifier:
+        return {class_of([part for part in re.split(r"\s*::\s*", qualifier) if part])}
+    found = re.search(r"(\w*)\s*(?:\.|->)\s*$", d.body[max(0, at - 200):at])
+    if not found or found[1] == "this":
+        return {class_of(d.scope)}
+    if not found[1]:
+        return set()
+    typed = re.finditer(rf"\b([A-Za-z_]\w*)\s*(?:<[^<>;(){{}}]*>)?[\s*&]+(?:const\s+)?{found[1]}\b", d.head + d.body)
+    return {m[1] for m in typed} - KEYWORDS
+
+
+class Unknown:
+    """A function that ours calls and Mac's body does not, though Mac has one of that name somewhere."""
+
+    def __init__(self, d, label, symbols):
+        self.d, self.label, self.on_mac = d, label, {class_of(s.name.scope) for s in symbols}
+        self.calls = []  # (qualifier, offset in the body) of each call of it
+
+    def is_inlined(self, inlines):
+        """Whether every call of it may be one of those inline functions, given by their classes. Where the text does not
+        tell the class of a call, the function that Mac has somewhere has to be such an inline itself."""
+        def fits(call):
+            classes = receivers(self.d, *call)
+            return bool(classes & inlines) or not classes & self.on_mac and bool(self.on_mac & inlines)
+
+        return MACRO in inlines or bool(inlines) and all(map(fits, self.calls))
 
 
 class CalleeChecks:
@@ -52,11 +100,11 @@ class CalleeChecks:
             return
         source = source or own
         for line in comments:
-            version, word, module = self.slot(source.comments[line])
-            if word is None or word in WORDS:
+            slot = next((one for one in self.slots(source, line) if one.word and one.word not in WORDS), None)
+            if slot is None:
                 continue
-            mac = self.mac(version)
-            symbol = next((s for s in mac.by_address.get((module, int(word, 16)), ()) if s.function and s.size), None)
+            mac = self.mac(slot.version)
+            symbol = next((s for s in mac.by_address.get((slot.module, int(slot.word, 16)), ()) if s.function and s.size), None)
             if symbol:
                 self.compare_calls(d, mac, symbol)
             return
@@ -90,11 +138,13 @@ class CalleeChecks:
                     minor.append(label)
                 else:
                     missing.append((name.name, label))
-        extra = []
+        extra = {}  # name -> Unknown
         seen = set()
         for m in CALL.finditer(d.body):
             name, qualified = m.group("name"), bool(m.group("qual"))
             before = d.body[:m.start()].rstrip()
+            if name in extra:
+                extra[name].calls.append((m.group("qual"), m.start()))
             if (name in KEYWORDS or name in seen or name.startswith("~") or name in mac_methods or name.isupper()
                     or re.fullmatch(r"[A-Z][A-Z0-9_]+", name)):
                 continue
@@ -106,22 +156,26 @@ class CalleeChecks:
                 continue
             symbols = [s for s in mac.by_method.get(name.lower(), ()) if s.name.name == name]
             if symbols and (qualified or not any(s.name.template for s in symbols)):  # Get, Set...: receiver unknown
-                extra.append(f"{m.group('qual')}{name}")
+                extra[name] = Unknown(d, f"{m.group('qual')}{name}", symbols)
+                extra[name].calls.append((m.group("qual"), m.start()))
         self.bodies.append((d, symbol, names, missing, minor, extra, indirect, unknown))
 
     def report_calls(self):
         """Callee differences, once calls that sit inside an inline or macro our body does use are set aside."""
-        inside = self.inline_users({name for body in self.bodies for name, _ in body[3]})
+        inside, inlines = self.inline_users({name for body in self.bodies for name, _ in body[3]})
+        leading = cache(lambda name: transitive(name, lambda one: inside.get(one, ())))
+        explaining = cache(lambda name: transitive((None, name), lambda one: inlines.get(one[1], ())))
         for d, symbol, names, missing, minor, extra, indirect, unknown in self.bodies:
-            # An inline that Mac has out of line and yet does not call is no explanation, but a likely wrong call.
-            wrong = {name.split("::")[-1] for name in extra}
-            reached = lambda name: any(user in names - wrong or user in reach for user in inside.get(name, ()))
-            reach = set()
-            while True:
-                more = {name for name in inside if name not in reach and reached(name)}
-                if not more:
-                    break
-                reach |= more
+            # A function that Mac has out of line and yet does not call is a likely wrong call and no explanation, unless
+            # it is an inline of ours that calls what Mac's body calls: then CodeWarrior put it into this one.
+            classes = defaultdict(set)
+            for owner, name in set().union(*(explaining(name) for name, _ in missing)) if extra else ():
+                classes[name].add(owner)
+            inlined = {name for name, one in extra.items() if one.is_inlined(classes[name])}
+            minor = minor + [extra[name].label for name in extra if name in inlined]
+            wrong = set(extra) - inlined
+            extra = [extra[name].label for name in extra if name in wrong]
+            reach = {name for name, _ in missing if not leading(name).isdisjoint(names - wrong)}
             copies = [(name, label) for name, label in missing if name in MAP_COORDS_COPY]
             if {name for name, _ in copies} == MAP_COORDS_COPY:
                 missing = [entry for entry in missing if entry not in copies]
@@ -141,21 +195,34 @@ class CalleeChecks:
             if entry not in self.reviews:
                 (self.reviews if missing or extra else self.notes).append(entry)
 
+    def lines_calling(self, wanted):
+        """{path: [(line, names)]} of the lines in headers and touched files that have a wanted name before a parenthesis."""
+        hits = defaultdict(list)
+        if self.args.all:  # every file is loaded: one pass over them is far quicker than a search for thousands of names
+            for path in self.touched:
+                for number, line in enumerate(self.tree.text(path).split("\n"), 1):
+                    if "(" in line and (names := wanted.intersection(NAMED.findall(strip_line_comment(line)))):
+                        hits[path].append((number, names))
+            return hits
+        pattern = r"\b(" + "|".join(sorted(wanted)) + r")\s*\("
+        paths = ("src/*.h", "include/*.h", *(p for p in self.touched if not p.endswith(".h")))
+        for hit in self.tree.grep("-n", "-E", pattern, paths=paths):
+            path, line, text = hit.split(":", 2)
+            if ours(path):
+                hits[path].append((int(line), set(re.findall(pattern, strip_line_comment(text)))))
+        return hits
+
     def inline_users(self, wanted):
-        """{function: inline functions, macros and file statics of ours whose bodies call it}, three levels deep."""
-        inside, done = defaultdict(set), set()
+        """{function: inline functions, macros and file statics of ours whose bodies call it}, three levels deep, and
+        {function: (class, name) of those that are sure to be inline}."""
+        inside, inlines, done = defaultdict(set), defaultdict(set), set()
+        wrapped = {}  # inline function -> the one that it does nothing but call
         for _ in range(3):
             wanted = {w for w in wanted if w not in done}
             if not wanted:
                 break
             done |= wanted
-            pattern = r"\b(" + "|".join(sorted(wanted)) + r")\s*\("
-            hits = defaultdict(list)
-            for hit in self.tree.grep("-n", "-E", pattern, paths=("src/*.h", "include/*.h", *self.touched)):
-                path, line, text = hit.split(":", 2)
-                # A declaration is no call: keep lines that call something or sit in a macro.
-                if ours(path):
-                    hits[path].append((int(line), set(re.findall(pattern, strip_line_comment(text)))))
+            hits = self.lines_calling(wanted)
             self.tree.load(hits)
             wanted = set()
             for path, lines in hits.items():
@@ -167,13 +234,24 @@ class CalleeChecks:
                         at -= 1
                     macro = re.match(r"\s*#\s*define\s+(\w+)", raw[at - 1])
                     if macro:
-                        users = {macro.group(1)}
+                        users, sure = {macro.group(1)}, {(MACRO, macro.group(1))}
                     else:
                         if bodies is None:
                             bodies = [d for d in self.source(path).decls if d.body]
-                        users = {base_name(d.scope[-1]) if d.name == "__ct" and d.scope else d.name
-                                 for d in bodies if d.start <= line <= d.end}
+                        around = [(class_of(d.scope) if d.name == "__ct" and d.scope else d.name, d)
+                                  for d in bodies if d.start <= line <= d.end]
+                        users = {user for user, _ in around}
+                        sure = {(class_of(d.scope), user) for user, d in around if is_inline_decl(d)}
+                        for user, d in around:
+                            if user in names and not d.scope and is_inline_decl(d) and (inner := WRAPPER.fullmatch(d.body)):
+                                wrapped[user] = inner[1]
+                                wanted.add(inner[1])
                     for name in names:
                         inside[name] |= users - {name}
+                        inlines[name] |= {one for one in sure if one[1] != name}
                     wanted |= {u for u in users if not u.startswith("__")}
-        return inside
+        for name, inner in wrapped.items():
+            others = {one for one in inlines[inner] if one[1] != name}
+            inlines[name] |= others
+            inside[name] |= {user for _, user in others}
+        return inside, inlines

@@ -163,10 +163,10 @@ class OverrideChecks:
     def is_on_mac(self, source, d, version):
         """Whether the symbol that a declaration's own comment gives has just its signature."""
         for line in d.comments:
-            want, word, module = self.slot(source.comments[line])
-            if want == version and word and word not in WORDS:
-                found = self.mac(version).by_address.get((module, int(word, 16)), ())
-                return any(s.function and not s.anonymous and s.name.name == d.name and self.identical(d, s.name) for s in found)
+            for slot in self.slots(source, line):
+                if slot.version == version and slot.word and slot.word not in WORDS:
+                    found = self.mac(version).by_address.get((slot.module, int(slot.word, 16)), ())
+                    return any(s.function and not s.anonymous and s.name.name == d.name and self.identical(d, s.name) for s in found)
         return False
 
     def report_signature(self, level, path, line, d, version, why, name, edited):

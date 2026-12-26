@@ -318,13 +318,13 @@ def run_bw1_mac_null_plants() -> PlantReport:
             "// BW1W120 00404960 BW1M119 null\nvoid CheckForCompleteNewTown();\n#endif\n",
             _HDR,
         ),
-        "null in Windows-only path Win32/DirectX/D3D/LHDLL": all(
+        "null in Windows-only path Win32/DirectX/D3D/LHWin": all(
             not _single_rules("// BW1W120 00401000 BW1M119 null\ninline void Init() {}\n", p)
             for p in (
                 "src/Win32/Main.cpp",
                 "src/DirectX/Audio.h",
                 "src/Black/D3DDevice.cpp",
-                "src/Lionhead/LHDLL/ver1.0/LHDLL.h",
+                "src/Lionhead/LHLib/ver5.0/LHWin.h",
             )
         ),
         "purecall virtual with BW1M119 purecall": not _single_rules(

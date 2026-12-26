@@ -4,6 +4,7 @@ from __future__ import annotations
 import bisect
 import re
 from functools import cached_property
+from typing import NamedTuple
 
 from projects.bw1_mac_statement import (  # noqa: F401 - FUNCTION is for this module's readers
     CLASS_HEAD,
@@ -21,8 +22,48 @@ from projects.bw1_mac_types import OPERATORS, base_name, split_args, split_scope
 
 WORDS = ("inlined", "purecall", "null")
 MAC_OF = {"BW1WCI": "BW1MCI119"}  # every other Windows version pairs with BW1M119
-COMMENT = re.compile(r"^\s*//\s*(?P<win>BW1W(?:\d{3}|CI)|win1\.\d+)\s+(?P<waddr>\S+)(?P<rest>.*)$")
-MAC_SLOT = re.compile(r"\b(?P<ver>BW1M(?:CI)?\d{3})\s+(?P<addr>[0-9a-fA-F]{8}|inlined|purecall|null)\b(?:\s*\((?P<mod>[^)]+)\))?")
+MAC_VERSIONS = ("BW1M119", "BW1MCI119")
+_WIN = r"(?P<win>BW1W(?:\d{3}|CI)|win1\.\d+):?\s+(?P<waddr>\S+)"
+COMMENT = re.compile(rf"^\s*//\s*{_WIN}(?P<rest>.*)$")
+_SLOT = re.compile(rf"\b(?:{_WIN}|(?P<ver>BW1M(?:CI)?119):?\s+(?P<addr>[0-9a-fA-F]{{8}}|inlined|purecall|null)\b(?:\s*\((?P<mod>[^)]+)\))?)")
+
+
+class Slot(NamedTuple):
+    """What an address comment says of one Mac version, and the Windows version and address that it belongs to.
+    `word` is an address or one of WORDS; None where the version should be there, or is, but nothing can be read."""
+
+    win: str
+    waddr: str
+    version: str
+    word: str | None
+    module: str | None = None
+
+
+def mac_of(win):
+    return MAC_OF.get(win, "BW1M119")
+
+
+def mac_slots(line):
+    """The Mac slots of a line. Each belongs to the Windows version of its game, else to the first one of the line."""
+    found = list(_SLOT.finditer(line))
+    windows = [(m.start(), m["win"], m["waddr"].lower()) for m in found if m["win"]] or [(0, "", "")]
+    slots = []
+    for m in found:
+        if m["ver"]:
+            own = [one for one in windows if mac_of(one[1]) == m["ver"]] or windows[:1]
+            _, win, waddr = next((one for one in reversed(own) if one[0] < m.start()), own[0])
+            slots.append(Slot(win, waddr, m["ver"], m["addr"].lower(), m["mod"]))
+    return slots
+
+
+def comment_slots(line):
+    """The Mac slots of an address comment: first those of the version that its Windows version pairs with."""
+    m, slots = COMMENT.match(line), mac_slots(line)
+    want = mac_of(m["win"])
+    for version in MAC_VERSIONS:
+        if not any(one.version == version for one in slots) and (version == want or re.search(rf"\b{version}\b", line)):
+            slots.append(Slot(m["win"], m["waddr"].lower(), version, None))
+    return sorted(slots, key=lambda one: one.version != want)
 
 
 def blank(text):

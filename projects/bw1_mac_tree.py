@@ -11,8 +11,10 @@ import sys
 
 CPP = (".h", ".hpp", ".inl", ".cpp", ".c")
 HEADER_KINDS = CPP[:3]
+_UNIT = re.compile(r"^[^#\n]*Object\(\s*(Matching|NonMatching|Equivalent),\s*\"([^\"]+)\"", re.M)  # of configure.py
 VENDORED = ("src/GameSpy/", "src/zlib/", "src/jpeg/", "src/mpg123/", "src/bink/", "src/IFC/")
 _TIMEOUT_S = 300.0
+_COMMAND_MAX = 24_000  # characters: Windows takes no command line of 32 768 or more
 
 
 def _run(repo, args, data=None):
@@ -20,10 +22,11 @@ def _run(repo, args, data=None):
                           env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}, timeout=_TIMEOUT_S, shell=False)
 
 
-def git(repo, *args, ok=(0,)):
-    result = _run(repo, args)
+def git(repo, *args, ok=(0,), data=None):
+    result = _run(repo, args, data)
     if result.returncode not in ok:
-        sys.exit(f"git {' '.join(args)}: {result.stderr.decode(errors='replace').strip()}")
+        shown = " ".join(args)
+        sys.exit(f"git {shown[:200]}{'...' * (len(shown) > 200)}: {result.stderr.decode(errors='replace').strip()}")
     return result.stdout.decode("utf-8", errors="replace")
 
 
@@ -98,13 +101,49 @@ class Tree:
         return sorted((p for p in found if p.count("/") in (2, 3)), key=lambda p: (p.count("/"), p))
 
     def grep(self, *args, paths=("src", "include")):
+        """The lines that `git grep` prints. The last argument is the pattern; there may be any number of paths."""
+        data = None
+        if len(args[-1]) > _COMMAND_MAX // 2:
+            args, data = (*args[:-1], "-f", "-"), args[-1].encode()
         rev = [self.rev] if self.rev else ["--untracked"]
         cut = len(self.rev) + 1 if self.rev else 0
         if self.rev is None:
             args = (*rev, *args)
             rev = []
-        out = git(self.repo, "grep", *args, *rev, "--", *paths, ok=(0, 1))
-        return [line[cut:] if "-h" not in args else line for line in out.splitlines()]
+        cut = 0 if "-h" in args else cut
+        lines = []
+        for batch in _batches(paths, _COMMAND_MAX - sum(len(arg) + 3 for arg in args)):
+            lines += [line[cut:] for line in git(self.repo, "grep", *args, *rev, "--", *batch, ok=(0, 1), data=data).splitlines()]
+        return lines
+
+
+def _batches(paths, room):
+    """The paths in as many parts as command lines with that much room need."""
+    batch, used = [], 0
+    for path in paths:
+        size = len(path) + 3  # a space, and quotes
+        if batch and used + size > room:
+            yield batch
+            batch, used = [], 0
+        batch.append(path)
+        used += size
+    yield batch
+
+
+def matching_units(tree):
+    """The .cpp files of which configure.py says, for every build, that all is decompiled."""
+    units = {"Matching": set(), "NonMatching": set(), "Equivalent": set()}
+    for state, name in _UNIT.findall(tree.text("configure.py")):
+        units[state].add("src/" + name)
+    return units["Matching"] - units["NonMatching"] - units["Equivalent"]
+
+
+def own_headers(touched, before, tree):
+    """The headers of the units that a change edits or marks as Matching: `Room.h` of `Room.cpp`, edited or not."""
+    units = {path for path in touched if not path.endswith(HEADER_KINDS)} | matching_units(tree) - matching_units(before)
+    paths = [re.sub(r"\.\w+$", kind, path) for path in sorted(units) for kind in HEADER_KINDS]
+    tree.load(paths)
+    return {path for path in paths if ours(path) and tree.text(path)}
 
 
 def strip_line_comment(line):

@@ -24,6 +24,17 @@ _WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|siz
 # `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
 # has one, as `static const float` has: the code loads it from there.
 _CONSTANT = re.compile(rf"(?=[^=]*\bconst\b)\s*(?:{_WORDS}\b[\s(]+)+\w+[\s)]*=(?!=)", re.ASCII)
+# `static Point Centre(0.0f, 1.0f);`: a value stands where a function would have the type of a parameter.
+_CONSTRUCTED = re.compile(r"\w\s*\(\s*(?:[-\"'&]|\.?\d)")
+
+
+def is_variable(d: Decl) -> bool:
+    return d.kind == "data" or d.kind == "function" and d.body is None and bool(_CONSTRUCTED.search(d.head))
+
+
+def is_folded(d: Decl) -> bool:
+    """Whether d is a constant that the compiler puts into the code, so that it has no place of its own."""
+    return d.kind == "data" and bool(_CONSTANT.match(d.head))
 
 
 def _read(path: str, text: str) -> Source:
@@ -43,12 +54,15 @@ def _class_of(d: Decl) -> str:
 
 def unplaced(source: Source) -> Iterator[Decl]:
     """The variables that a source defines at file scope without an address comment above them."""
-    outer = file_scope(source.text)
+    outer = ""
     for d in source.decls:
-        if d.kind != "data" or d.comments or d.template or outer[d.offset].isspace():
+        if d.comments or d.template or not is_variable(d):
+            continue
+        outer = outer or file_scope(source.text)
+        if outer[d.offset].isspace():
             continue  # what stands inside a class has its place there
         is_extern = bool(re.search(r"\bextern\b", d.head)) and "=" not in d.head
-        if not is_extern and not _CONSTANT.match(d.head):
+        if not is_extern and not is_folded(d):
             yield d
 
 
