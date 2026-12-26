@@ -205,7 +205,7 @@ def _reads_project() -> bool:
     with short_temp_dir("past-end-plants") as root:
         _wrong_lists(root)
         _, table = project_inputs(root / "project.json", "V2", program=False)
-        return table.known["_Infos"] == {(INFOS, SIZE)} and table.size_of("_f") == 17
+        return [place[:2] for place in table.known["_Infos"]] == [(INFOS, SIZE)] and table.size_of("_f") == 17
 
 
 def past_end_controls() -> dict[str, bool]:

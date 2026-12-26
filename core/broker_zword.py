@@ -166,8 +166,7 @@ class ZwordPool:
         # Zword wants to make `store` and `state` itself, private to this account, so nothing
         # else is put inside them. `state` is its record of the store's folder identity, which
         # would otherwise go to AppData and outlive a deleted store.
-        root = assert_clean_room_path(store_root)
-        root.mkdir(parents=True, exist_ok=True)
+        root = assert_clean_room_path(store_root)  # made by the first call that writes
         self.store, self.state, self.views = root / "store", root / "state", root / "views"
         self.ram_brake = ram_brake or RamBrake()
         self.timeout_s = timeout_s
@@ -201,6 +200,7 @@ class ZwordPool:
         env["RAYON_NUM_THREADS"] = str(self._rayon_threads)
         command = [str(self.tool), *arguments, "--store", str(self.store)]
         with self._slot():
+            self.store.parent.mkdir(parents=True, exist_ok=True)
             try:
                 done = subprocess.run(
                     command, capture_output=True, timeout=self.timeout_s, env=env, shell=False
@@ -252,7 +252,7 @@ class ZwordPool:
                     for s in image.symbols
                     if s.is_function and s.size and s.section == code.name
                 ]
-                self.views.mkdir(exist_ok=True)
+                self.views.mkdir(parents=True, exist_ok=True)
                 atomic_write_bytes(view, elf_view(code.va, code.data, symbols))
             if digest not in self._views:
                 self._views[digest] = hash_file(view)

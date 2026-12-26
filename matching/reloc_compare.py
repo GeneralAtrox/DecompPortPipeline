@@ -16,7 +16,7 @@ from typing import Callable, Iterable, Iterator
 from arch import ArchAdapter
 from core.schema import RelocSite, SliceRecord
 from formats.base import SCALAR_DELETE, VECTOR_DELETE
-from matching.address_proof import PROVEN, KnownSymbols, prove_by_address
+from matching.address_proof import PROVEN, STORAGE, KnownSymbols, prove_by_address
 from matching.jump_tables import ENTRY, REFERENCES, dispatched_tables, is_code_table
 
 # Names whose number differs from one compile to the next: MSVC, GCC/Clang, MWCC, section names.
@@ -30,12 +30,6 @@ _STATES_ADDRESS = re.compile(
 # What CodeWarrior calls a jump table, or how the loaders name an object that has no symbol.
 _UNNAMED = re.compile(r"@\d+|\.\w+\+0x[0-9a-f]+")
 _LOCAL_INDEX = re.compile(r"#\d+$")  # added by the loaders to local symbols that share a name
-
-# What kind of memory a target is in, where that is known. Equal content in two kinds is not the
-# same object: a literal is not a variable that starts with the same value.
-_STORAGE = {
-    "const": "read-only data", "data": "writable data", "bss": "writable data", "code": "code",
-}  # fmt: skip
 
 # Kinds that write the same PC-relative field. The loaders give all of them the same addend: the
 # distance from the symbol.
@@ -182,9 +176,9 @@ class RelocComparer:
             same = kinds == {"self"} and target.addend == compiled.addend
             return None if same else wrong
 
-        wanted, actual = (_STORAGE.get(site.target_kind) for site in (target, compiled))
+        wanted, actual = (STORAGE.get(site.target_kind) for site in (target, compiled))
         is_other = bool(wanted and actual and wanted != actual)
-        if proof := self._by_address(target, compiled, not is_other):
+        if proof := self._by_address(target, compiled):
             # Not noted in `_stands_for_another`: the end of one variable is the start of the next,
             # and both names may come up again for themselves.
             return None if proof == PROVEN else f"{proof}: {wrong}"
@@ -220,16 +214,14 @@ class RelocComparer:
                 return f"in {label(compiled)} at +{(one or other).offset:#x}: {reason}"
         return None
 
-    def _by_address(
-        self, target: RelocSite, compiled: RelocSite, same_storage: bool
-    ) -> str | None:
+    def _by_address(self, target: RelocSite, compiled: RelocSite) -> str | None:
         """What the known addresses say of two different real names: see `prove_by_address`."""
         names = [without_local_index(site.target_name) for site in (target, compiled)]
         if not self._known or names[0] == names[1] or not all(map(is_real_name, names)):
             return None
         entries = tuple(self._known.get(name, ()) for name in names)
         mask = 0xFFFFFFFFFFFFFFFF if "_64" in self._target_adapter.name else 0xFFFFFFFF
-        found = prove_by_address(target, compiled, entries, mask=mask, same_storage=same_storage)
+        found = prove_by_address(target, compiled, entries, mask=mask)
         # An index means that several symbols of the object share the name, whatever the list says.
         is_shared = names != [target.target_name, compiled.target_name]
         return None if found == PROVEN and is_shared else found

@@ -30,13 +30,14 @@ from core.onboard_units import (
     splits_beside,
 )
 from core.process_share import share
+from core.project_files import require_files
 from core.schema import BinarySpec, BuildSpec, ProjectConfig, load_project
 from formats import XexUnsupportedError, load_binary, load_object
 from formats.base import BinaryImage, FormatError
 from formats.object_unit import ObjectUnit
 from symbols.debug_model import DebugExtraction, DebugFormatError, DebugSymbol
 from symbols.debug_readers import read_debug_file
-from symbols.function_starts import flat_image
+from symbols.function_starts import SH4_ARCHES, adapter_arch, flat_image
 
 INGEST_SCHEMA = "onboard-ingest/1"
 OUTPUT = Path(".work", "onboard")
@@ -62,8 +63,9 @@ class Binary:
     def parsed(self) -> tuple[BinaryImage | None, ObjectUnit | None]:
         """A linked program, or an object file. Neither for an encrypted Xbox 360 program."""
         if self.build.format == "flat":
-            require(self.build.arch == "sh4", f"{self.key}: only sh4 has a known load address")
-            return flat_image(self.data, DREAMCAST_BASE, "sh4", self.key), None
+            is_known = self.build.arch in SH4_ARCHES
+            require(is_known, f"{self.key}: only sh4 has a known load address")
+            return flat_image(self.data, DREAMCAST_BASE, self.build.arch, self.key), None
         try:
             return load_binary(self.path, self.key), None
         except XexUnsupportedError:
@@ -127,19 +129,17 @@ def open_workspace(project_json: str | Path) -> Workspace:
     project = load_project(project_json)
     path = assert_clean_room_path(project_json)
     root = path.parent
+    require_files(root, project)
     binaries = [
         open_binary(root, build, index)
         for build in project.builds
         for index in range(len(build.binaries))
     ]
     require(len({b.key for b in binaries}) == len(binaries), "two binaries of a build share a name")
-    hints = {}
-    for build in project.builds:
-        if build.symbols_hint:
-            hints[build.id] = assert_clean_room_path(root / build.symbols_hint)
-            require(hints[build.id].is_file(), f"{build.id}: no file {build.symbols_hint}")
-    for library in project.sdk_libraries:
-        require((root / library).exists(), f"sdk_libraries: {library} does not exist")
+    hints = {
+        build.id: assert_clean_room_path(root / build.symbols_hint)
+        for build in project.builds if build.symbols_hint
+    }  # fmt: skip
     beside = {build: splits_beside(hint) for build, hint in hints.items()}
     splits = {build: file for build, file in beside.items() if file}
     return Workspace(root, path, project, binaries, hints, splits)
@@ -272,7 +272,7 @@ def _ingest_binary(
         if image is not None:
             units = _units(workspace, binary, found, registry, warnings)
     loaded = image or unit
-    if loaded is not None and loaded.arch != binary.build.arch:
+    if loaded is not None and loaded.arch != adapter_arch(binary.build.arch):
         warnings.append(f"{binary.key}: the project says {binary.build.arch}, not {loaded.arch}")
     return {
         "key": binary.key,

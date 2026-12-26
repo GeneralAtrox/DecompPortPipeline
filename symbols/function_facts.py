@@ -114,7 +114,7 @@ def _extractor(memory: Memory, toc: Mapping[int, int]) -> Extractor:
         from symbols.facts_ppc import ppc_reader
 
         return ppc_reader(memory, toc)
-    if arch == "sh4":
+    if arch in ("sh4_le", "sh4"):
         from symbols.facts_sh4 import read_sh4
 
         return read_sh4

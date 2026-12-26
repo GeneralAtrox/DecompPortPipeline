@@ -32,7 +32,8 @@ from core.prepare_inputs import (
     scope_of,
 )
 from core.prepare_neighbors import Neighbors, evidence, open_index
-from core.prepare_types import Types, type_roots
+from core.prepare_types import Types, frozen_wave, type_roots
+from core.project_files import require_files
 from core.ram_brake import RamBrakeTimeoutError
 from core.schema import load_project
 from core.stamp import slug
@@ -223,10 +224,14 @@ def prepare(
     broker_factory: BrokerFactory = open_broker,
 ) -> dict[str, Any]:
     """Write the clusters and the packets; returns a summary of the run. To read the programs takes
-    minutes, so a host without the memory to analyse them is refused first."""
+    minutes, so a host without the memory to analyse them is refused first. What can be told without
+    reading them comes before that: a wrong name is wrong on any host."""
     project, root = load_project(project_json), Path(project_json).parent
     prefix = project.ignored_prefix(unit) if unit else None
     require(prefix is None, _refusal(unit, prefix))
+    if wave_id is not None:
+        frozen_wave(root, wave_id)
+    require_files(root, project)
     broker = broker_factory(assert_clean_room_path(root / ".work" / "broker"), ghidra)
     try:
         if broker is not None:
@@ -244,7 +249,7 @@ def _prepare(
     project = workspace.project
     folder = assert_clean_room_path(workspace.root / OUTPUT)
     warnings: list[str] = []
-    roots, frozen_wave = type_roots(workspace, wave_id, warnings)
+    roots, used_wave = type_roots(workspace, wave_id, warnings)
     ingested, _ = ingest(workspace)
     symbols = current_symbols(workspace, ingested["key"])
     programs = load_programs(workspace, symbols, warnings)
@@ -270,7 +275,7 @@ def _prepare(
     types = Types(roots, flag_defines(primary_build.base_cflags))
     reference = Reference.of(programs)
     index = open_index(
-        workspace, types.header_id, frozen_wave, placed, programs,
+        workspace, types.header_id, used_wave, placed, programs,
         lambda function: _verdict(ingested, function), folder,
     )  # fmt: skip
     units = {name: pair[1].unit for name, pair in placed.items()}
@@ -311,7 +316,7 @@ def _prepare(
         "schema": INDEX_SCHEMA,
         "project": project.name,
         "ingest_key": ingested["key"],
-        "wave_id": frozen_wave,
+        "wave_id": used_wave,
         "unit": unit,
         "functions": rows,
     }
@@ -319,7 +324,7 @@ def _prepare(
         write_json(folder / "index.json", written)
     return {
         "output": str(folder),
-        "wave_id": frozen_wave,
+        "wave_id": used_wave,
         "functions": len(rows),
         "units": len({row["unit"] for row in rows}),
         "ignored_third_party": len(ignored),

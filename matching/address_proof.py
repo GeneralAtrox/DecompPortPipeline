@@ -8,77 +8,116 @@ but only where neither name leaves open which variable is meant.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from typing import NamedTuple
 
 from core.schema import RelocSite
+from formats.base import READ_ONLY_NAMES, WRITABLE_NAMES
 
-# The (address, size) of every symbol of each name. A size of 0 is not known.
-KnownSymbols = Mapping[str, Collection[tuple[int, int]]]
+
+class Place(NamedTuple):
+    """Where a list of symbols has a name. A size of 0 is not known."""
+
+    va: int
+    size: int
+    kind: str = ""  # one of `SYMBOL_KINDS`, where the list says
+    section: str = ""
+
+
+KnownSymbols = Mapping[str, Collection[Place]]  # every place of each name
 
 ABSOLUTE_KINDS = frozenset(
     "IMAGE_REL_I386_DIR32 R_386_32 IMAGE_REL_AMD64_ADDR32 IMAGE_REL_AMD64_ADDR64 "
-    "R_X86_64_64 R_X86_64_32 R_X86_64_32S R_PPC_ADDR32 R_PPC_UADDR32 R_PPC64_ADDR64".split()
+    "R_X86_64_64 R_X86_64_32 R_X86_64_32S R_PPC_ADDR32 R_PPC_UADDR32 R_PPC64_ADDR64 "
+    "R_SH_DIR32 R_SH_IMM32 SYSROF_DIR32".split()
 )
 # Fields that hold an address, whole or in part. Not those that count from a section, a table of
-# offsets or a thread's block: equal addresses do not make these equal.
-ADDRESS_KINDS = ABSOLUTE_KINDS | {
-    "R_PPC_ADDR16_HA", "R_PPC_ADDR16_HI", "R_PPC_ADDR16_LO", "R_PPC_EMB_SDA21",
-}  # fmt: skip
+# offsets or a thread's block: equal addresses do not make these equal. Nor R_PPC_EMB_SDA21, for
+# which the linker takes the register from the symbol's section, or refuses to link.
+ADDRESS_KINDS = ABSOLUTE_KINDS | {"R_PPC_ADDR16_HA", "R_PPC_ADDR16_HI", "R_PPC_ADDR16_LO"}
 PROVEN = "proven"
-_CODE = {"function", "code"}
+
+# What kind of memory a target is in, where that is known. Equal content in two kinds is not the
+# same object: a literal is not a variable that starts with the same value.
+STORAGE = {
+    "const": "read-only data", "data": "writable data", "bss": "writable data", "code": "code",
+}  # fmt: skip
+_CODE_SECTIONS = (".text", ".init", ".fini", ".code", "text", "code")
+_DATA_KINDS = {"data", "vtable", "rtti"}
 
 
-def _places(site: RelocSite, entries: Collection[tuple[int, int]], mask: int) -> dict[int, bool]:
-    """{address that the site may refer to: whether that is just behind its symbol}. An offset
-    has to stay within the symbol or lead to its end, so its size has to be known."""
-    return {
-        (va + site.addend) & mask: site.addend == size
-        for va, size in entries
-        if size > 0 and 0 <= site.addend <= size
-    }
+def _storage(site: RelocSite, place: Place) -> str | None:
+    """The kind of memory by the object, else by the list."""
+    section = place.section.partition("$")[0]  # `.rdata$r` is a part of `.rdata`
+    listed = "const" if section in READ_ONLY_NAMES else "data" if section in WRITABLE_NAMES else ""
+    return STORAGE.get(site.target_kind) or STORAGE.get(listed)
 
 
-def _overlap_agrees(target: RelocSite, compiled: RelocSite) -> bool:
-    """Whether the content from the address on is the same, as far as both sides have it."""
-    if "unexpanded" in (target.target_kind, compiled.target_kind):
+def _is_variable(site: RelocSite, place: Place) -> bool:
+    """Whether a function is ruled out. A linker may put equal functions at one address, and an
+    object only says `extern` of a function that another file defines."""
+    is_code = place.kind == "func" or place.section.casefold().startswith(_CODE_SECTIONS)
+    if is_code or site.target_kind in ("function", "code", "unclassified"):
         return False
-    ours, theirs = target.target_const_bytes, compiled.target_const_bytes
-    if ours is None or theirs is None:
+    return place.kind in _DATA_KINDS or _storage(site, place) is not None
+
+
+def _is_whole(site: RelocSite, place: Place) -> bool:
+    """Whether the content is that of the listed variable and nothing in it is left to a linker."""
+    content = site.target_const_bytes
+    return content is None or len(content) == place.size and not site.target_relocs
+
+
+def _is_one_address(sides: list[tuple[RelocSite, Place]], mask: int) -> bool:
+    """Whether both references are to one address, as the end of one variable and the start of
+    another, or as one variable, or a variable and the member of it that has a name of its own."""
+    for site, place in sides:
+        is_placed = place.size > 0 and 0 <= place.va and place.va + place.size <= mask + 1
+        if not (is_placed and 0 <= site.addend <= place.size and _is_variable(site, place)):
+            return False
+    (one, first), (other, second) = sides
+    if first.va + one.addend != second.va + other.addend:
+        return False
+    if ends := sum(site.addend == place.size for site, place in sides):
+        starts = sum(site.addend == 0 for site, _ in sides)
+        return ends == starts == 1 and all(_is_whole(*side) for side in sides)
+    kinds = {_storage(*side) for side in sides}
+    if len(kinds) != 1 or None in kinds or "unexpanded" in (one.target_kind, other.target_kind):
+        return False
+    (outer_site, outer), (inner_site, inner) = sorted(sides, key=lambda side: side[1].va)
+    start = inner.va - outer.va
+    if start and (inner_site.addend or start + inner.size > outer.size):
+        return False
+    if not start and inner.size != outer.size:
+        return False
+    around, content = outer_site.target_const_bytes, inner_site.target_const_bytes
+    if around is None or content is None:
         return True
-    if target.target_relocs or compiled.target_relocs:
-        return False
-    ours, theirs = ours[target.addend :], theirs[compiled.addend :]
-    shared = min(len(ours), len(theirs))
-    return ours[:shared] == theirs[:shared]
+    is_whole = all(_is_whole(*side) for side in sides)
+    return is_whole and around[start : start + inner.size] == content
 
 
 def prove_by_address(
     target: RelocSite,
     compiled: RelocSite,
-    entries: tuple[Collection[tuple[int, int]], Collection[tuple[int, int]]],
+    entries: tuple[Collection[Place], Collection[Place]],
     *,
     mask: int,
-    same_storage: bool,
 ) -> str | None:
     """PROVEN if both sites refer to one address, else what keeps that open, else None.
 
-    `entries` are the known (address, size) pairs of the target's and of the compiled name. A name
-    with several does not say which of them is meant. That one of them would fit is no proof.
-    `same_storage` is False where the two are known to be in different kinds of memory: then only
-    the end of one variable may be the start of the other.
+    `entries` are the known places of the target's and of the compiled name. A name with several
+    does not say which of them is meant. That one of them would fit is no proof. Nor is the place
+    of a name whose object belongs to its own file: the list may mean that of another file.
+    `mask` is the last address.
     """
-    kinds = {target.target_kind, compiled.target_kind}
-    if not {target.kind, compiled.kind} <= ADDRESS_KINDS or kinds & _CODE:
+    if not {target.kind, compiled.kind} <= ADDRESS_KINDS:
         return None
-    ours, theirs = (
-        _places(site, set(found), mask) for site, found in zip((target, compiled), entries)
-    )
-    is_met = False
-    for address in ours.keys() & theirs.keys():
-        is_edge = ours[address] and not compiled.addend or theirs[address] and not target.addend
-        is_met |= is_edge or same_storage and _overlap_agrees(target, compiled)
-    if not is_met:
+    ours, theirs = ([Place(*entry) for entry in set(found)] for found in entries)
+    if not any(
+        _is_one_address([(target, one), (compiled, other)], mask) for one in ours for other in theirs
+    ):
         return None
-    for side, found in zip(("target", "compiled"), entries):
-        if (count := len(set(found))) > 1:
+    for side, places in (("target", ours), ("compiled", theirs)):
+        if (count := len({(place.va, place.size) for place in places})) > 1:
             return f"ambiguous {side} symbol ({count} addresses); verify against the linked binary"
-    return PROVEN
+    return None if target.is_local or compiled.is_local else PROVEN

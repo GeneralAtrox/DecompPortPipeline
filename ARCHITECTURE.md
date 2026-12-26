@@ -169,6 +169,8 @@ D:\DecompilePipeline\
 │   ├── idiom_plants.py           # Stale, tampered, permissive and clean-room examples that no dossier may show
 │   ├── prepare_types.py          # Frozen (else live) headers and a class's lean header lines for a dossier
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
+│   ├── prepare_plants.py         # Waves, projects and full hosts that `prepare` must refuse before it opens a program
+│   ├── project_files.py          # Whether the files that a project names are there
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
 │   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1_mac_null_plants.py`, `projects/bw1_ref_plants.py`, `projects/bw1_split_plants.py` and `projects/msvc_plants.py`
 │   ├── audit_checks.py          # The checks of the audit
@@ -303,6 +305,8 @@ D:\DecompilePipeline\
 │   ├── address_proof.py          # Whether two names are one address by a list of symbols: the end of a variable, or a place in it
 │   ├── verify_inputs.py          # What `dp.py verify` compares: files, `--symbols`, or the program and symbols of a `--project` build
 │   ├── past_end_plants.py        # References behind a variable, and lists of symbols, that `dp.py verify --plant` must refuse
+│   ├── address_plants.py         # Names that a list of symbols does not make one: functions, statics, other sections, wrapped sums
+│   ├── verify_input_plants.py    # Damaged and wrong lists of symbols, and programs of several builds, for `dp.py verify`
 │   ├── jump_tables.py            # Which `@N` objects of CodeWarrior are the jump tables of a function's own `switch`es
 │   ├── ppc_flow.py               # What each PowerPC instruction writes, and which values reach a place along the branches
 │   ├── ppc_frame.py              # Whether a PowerPC function still has its caller's address where a `blr` takes it from

@@ -9,7 +9,7 @@ import base64
 import bisect
 import dataclasses
 from collections import defaultdict
-from typing import Callable, Collection, Mapping, Sequence
+from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 from arch import ArchError, get_adapter
 from core.schema import RelocSite, SliceRecord
@@ -58,6 +58,7 @@ class LinkedTarget:
     `inferred` are the names whose address is only concluded from that of others, with the size of
     each: see `_strays`. `outside` gives the offsets of the sites that lead out of the variable that they
     name. It is told the linked bytes, the sites in them, and the function's name, or None of data.
+    `sizes` are (address, name, size) of what a list of symbols knows beside the image itself.
     """
 
     def __init__(
@@ -67,6 +68,7 @@ class LinkedTarget:
         sections: Mapping[str, tuple[int, int]] | None = None,
         inferred: Mapping[str, int] | None = None,
         outside: Callable[[bytes, Sequence[RelocSite], str | None], Collection[int]] | None = None,
+        sizes: Iterable[tuple[int, str, int]] = (),
     ) -> None:
         self.image = image
         self._adapter = get_adapter(image.arch)
@@ -83,6 +85,8 @@ class LinkedTarget:
             self._vas_of[symbol.name].add(symbol.va)
             if symbol.size:
                 self._sizes_at[symbol.va].add((symbol.name, symbol.size))
+        for va, name, known_size in sizes:
+            self._sizes_at[va].add((name, known_size))
         for name, known in (symbols or {}).items():
             self._vas_of[name] = {known} if isinstance(known, int) else set(known)
         self._name_at: dict[int, str] = {}
@@ -105,8 +109,8 @@ class LinkedTarget:
         """
         name = compiled.symbol_id
         va = self._address_of(name) if va is None else va
-        size = size or self._size_at(name, va)
-        if va is None or not size:
+        size = self._size_at(name, va) if size is None else size
+        if va is None or size is None or size <= 0:
             missing = "address" if va is None else "size"
             raise FormatError(f"the {missing} of {name} in {self.image.binary_id} is not known")
         code = self.image.read_va(va, size)

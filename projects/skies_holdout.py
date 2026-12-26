@@ -350,7 +350,7 @@ def align_dreamcast(
     """The SH-4 program against the PowerPC one, by nothing but what the code does."""
     started = time.perf_counter()
     dol = DtkAdapter().layout(skies).versions[0].binaries[0][0]
-    left = flat_image(dreamcast.read_bytes(), DREAMCAST_BASE, "sh4", "dc")
+    left = flat_image(dreamcast.read_bytes(), DREAMCAST_BASE, "sh4_le", "dc")
     right = load_binary(dol, "gc")
     facts = [
         read_facts(image, function_bounds(image, find_starts(image)), registers=registers)
