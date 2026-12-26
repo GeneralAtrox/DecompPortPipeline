@@ -34,7 +34,7 @@ from core.schema import SliceRecord
 from core.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.wave_check import CHECK_SPEC, Build, Program, check_builds, names_digest, spec_text
-from core.wave_headers import Hashed, WaveHeaders, assert_unchanged
+from core.wave_headers import Hashed, HeaderWatch, WaveHeaders, assert_unchanged
 from core.worker_policy import SourcePolicy
 from matching.dossier import full_listing
 from matching.multi_ver import CompileError, CompileJob, Toolchain
@@ -105,6 +105,7 @@ def wave_hooks(
     """The hooks of `core.orch` over these functions; `worker` is Subtier 6C's, if one is there."""
     workers = load_config(REPO / "config.json").worker_limits.get("compile", 4)
     sealed = {name: spec.sealed_builds() for name, spec in specs.items()}
+    watch = HeaderWatch()
 
     def prepare(task: FunctionTask) -> Prepared:
         spec = specs[task.fn_id]
@@ -129,6 +130,11 @@ def wave_hooks(
     def verdict_keys(task: FunctionTask, source: bytes) -> dict[str, str]:
         specs[task.fn_id].assert_headers()
         return {build.job.build_id: build.key(source) for build in sealed[task.fn_id]}
+
+    def scope_keys(task: FunctionTask) -> dict[str, str]:
+        spec = specs[task.fn_id]
+        watch.look(spec.header_roots, spec.snapshot)
+        return {build.job.build_id: build.key(b"") for build in sealed[task.fn_id]}
 
     def tried(task: FunctionTask, text: str, closed_by: str) -> Candidate | None:
         data = text.encode("utf-8", "surrogateescape")
@@ -169,7 +175,7 @@ def wave_hooks(
 
     return Hooks(
         prepare, check, worker=worker, subtier_6d=subtier_6d, doctor=doctor,
-        verdict_keys=verdict_keys,
+        verdict_keys=verdict_keys, scope_keys=scope_keys, confirm_headers=watch.confirm,
     )  # fmt: skip
 
 

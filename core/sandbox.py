@@ -50,6 +50,8 @@ class CheckResult:
     `match_ratio` is the worst build's. `memo_entries` are (verdict key, result) pairs to remember
     if the source is accepted; the verifier itself must not remember them. `is_transient` says that
     all that kept it from a match is a compiler that gave no answer, which proves nothing.
+    `has_transient` says that some build gave none, whatever the others said: the source may be no
+    match, but its ratio is not known.
     """
 
     match_ratio: float
@@ -59,6 +61,7 @@ class CheckResult:
     memo_entries: tuple[tuple[str, FastVerifyResult], ...] = ()
     detail: str = ""
     is_transient: bool = False
+    has_transient: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.match_ratio <= 1.0:
@@ -67,6 +70,11 @@ class CheckResult:
             if self.match_ratio != 1.0 or not all(r.verified for _, r in self.memo_entries):
                 raise ValueError("verified is true but a build is not an exact match")
 
+    @property
+    def is_complete(self) -> bool:
+        """Whether every build gave an answer, so that the ratio can be compared with another."""
+        return not (self.is_transient or self.has_transient)
+
 
 def run_check(check_fn: Callable[[bytes], CheckResult], source: bytes) -> CheckResult:
     """A source that does not compile is a result with no likeness, not a failure of the run."""
@@ -74,7 +82,8 @@ def run_check(check_fn: Callable[[bytes], CheckResult], source: bytes) -> CheckR
         return check_fn(source)
     except CompileError as error:
         is_transient = isinstance(error, CompilerUnavailable)
-        return CheckResult(0.0, detail=f"compile failed: {error}", is_transient=is_transient)
+        detail = f"compile failed: {error}"
+        return CheckResult(0.0, detail=detail, is_transient=is_transient, has_transient=is_transient)
 
 
 def clip_detail(text: str, limit: int = MAX_DETAIL) -> str:
@@ -217,7 +226,10 @@ class WorkerTurn:
 @dataclass(frozen=True)
 class SessionLimits:
     """A turn is a stall unless it raises the ratio by `min_ratio_delta` over what it was when the
-    stalls were last counted from zero, so that tiny gains do not buy turn after turn."""
+    stalls were last counted from zero, so that tiny gains do not buy turn after turn.
+
+    From `plateau_threshold` on, 6D takes over. A session that begins there was asked for although
+    6D may have had that source, so it goes on until a gain of its own is followed by a stall."""
 
     max_stalls: int = 2
     output_token_cap: int = 12000
@@ -322,8 +334,15 @@ class SandboxSession:
     def _is_progress(self, gain: float) -> bool:
         return gain > self.limits.min_ratio_delta - 1e-9
 
+    def _is_plateau(self, start: float, stalls: int) -> bool:
+        level = self.limits.plateau_threshold
+        if not self.limits.handoff_on_plateau or self.best < level:
+            return False
+        return start < level or stalls > 0 and self._is_progress(self.best - start)
+
     def _turns(self) -> SessionResult:
-        stalls, detail, mark = 0, self.baseline.detail if self.baseline else "", self.best
+        stalls, detail = 0, self.baseline.detail if self.baseline else ""
+        start = mark = self.best
         seen = {digest: CheckResult(0.0, detail=ALREADY_TRIED) for digest in self.dead_ends}
         if self.baseline is not None:
             seen[hashlib.sha256(self.sandbox.starter).digest()] = self.baseline
@@ -339,7 +358,7 @@ class SandboxSession:
                 digest = hashlib.sha256(source).digest()
                 if digest not in seen:  # the same source is not compiled twice
                     seen[digest] = run_check(self.check_fn, source)
-                    if not (seen[digest].verified or seen[digest].is_transient):
+                    if seen[digest].is_complete and not seen[digest].verified:
                         self.tried.append(digest.hex())
                 check = seen[digest]
             detail = check.detail
@@ -363,6 +382,6 @@ class SandboxSession:
                 return self._result("STALL_CUTOFF")
             if self.tokens >= self.limits.output_token_cap:
                 return self._result("TOKEN_CAP")
-            if self.limits.handoff_on_plateau and self.best >= self.limits.plateau_threshold:
+            if self._is_plateau(start, stalls):
                 return self._result("NEAR_MISS_PLATEAU")
         return self._result("ATTEMPT_CAP")

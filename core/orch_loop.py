@@ -52,9 +52,12 @@ def match_function(
     sleep: Callable[[float], None] = time.sleep,
     start: Candidate | None = None,
     dead_ends: frozenset[bytes] = frozenset(),
+    exhausted_6d: bool = False,
 ) -> Match:
     """`start` is an earlier source of the function with this wave's check of it, used if it matches
-    or comes closer than the starter. `dead_ends` are sources that a worker need not try again."""
+    or comes closer than the starter. `dead_ends` are sources that a worker need not try again.
+    `exhausted_6d` says that 6D had `start` before, with all else as it is now: it is then no
+    reason to pass over the worker."""
     tried: list[str] = []
     spent = {"attempts": 0, "output_tokens": 0}
     absent = f"no compiler here for {', '.join(task.missing_builds)}" if task.missing_builds else ""
@@ -78,7 +81,7 @@ def match_function(
         return Match(entry, best_source=best.source, best_check=best.check, tried=hashes)
 
     def note(source: bytes, check: CheckResult) -> None:
-        if not (check.verified or check.is_transient):
+        if check.is_complete and not check.verified:
             tried.append(hashlib.sha256(source).hexdigest())
 
     # 6A
@@ -96,7 +99,9 @@ def match_function(
     note(source, check)
     if start is not None and start.check.match_ratio > check.match_ratio:
         source, check = start.source, start.check
-    fast_track = check.cfg_matches and check.match_ratio >= settings.fast_track_ratio
+    is_done_in_6d = exhausted_6d and start is not None and source == start.source
+    is_near = check.cfg_matches and check.match_ratio >= settings.fast_track_ratio
+    fast_track = is_near and not is_done_in_6d
 
     # 6B
     has_worker = not fast_track and hooks.worker is not None and not task.is_capped

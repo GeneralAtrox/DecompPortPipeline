@@ -65,6 +65,65 @@ def assert_unchanged(headers: Hashed, snapshot: Path | None) -> None:
             raise TamperError(str(error)) from error
 
 
+def _state(path: Path) -> object | None:
+    """The names, sizes and times of a file or folder: what `os.scandir` tells without opening one.
+    None if it can't tell, as below a link."""
+    try:
+        if not path.is_dir():
+            return (path.stat().st_size, path.stat().st_mtime_ns) if path.exists() else ABSENT
+        found, folders = [], [os.fspath(path)]
+        while folders:
+            with os.scandir(folders.pop()) as entries:
+                for entry in entries:
+                    if entry.is_symlink() or entry.is_junction():
+                        return None
+                    if entry.is_dir():
+                        folders.append(entry.path)
+                        found.append((entry.path, -1, 0))
+                    else:
+                        facts = entry.stat()
+                        found.append((entry.path, facts.st_size, facts.st_mtime_ns))
+        return tuple(sorted(found))
+    except OSError:
+        return None
+
+
+class HeaderWatch:
+    """Whether the headers are still those that the wave began with, asked for each function without
+    reading them all each time. They are hashed when they are first looked at, and again when a name,
+    a size or a time changed. An edit that shows in none of these is only found by `confirm`, which
+    hashes everything once more: until then, the answers are provisional."""
+
+    def __init__(self) -> None:
+        # by path and digest, or snapshot and None: the state that was hashed, and what was wrong
+        self._known: dict[tuple[Path, str | None], tuple[object, str]] = {}
+
+    @staticmethod
+    def _problem(path: Path, digest: str | None) -> str:
+        try:
+            assert_unchanged(((path, digest),) if digest else (), None if digest else path)
+        except TamperError as error:
+            return str(error)
+        return ""
+
+    def look(self, headers: Hashed, snapshot: Path | None) -> None:
+        """Raise TamperError if any of them changed since the wave began."""
+        for one in (*headers, *([(snapshot, None)] if snapshot else [])):
+            state = _state(one[0])  # before it is read, or a change in between would be missed
+            known = self._known.get(one)
+            if known is None or state is None or known[0] != state:
+                known = self._known[one] = state, self._problem(*one)
+            if known[1]:
+                raise TamperError(known[1])
+
+    def confirm(self) -> None:
+        """Read all that was looked at, and forget it: the next wave begins anew."""
+        known, self._known = self._known, {}
+        for one in known:
+            if problem := self._problem(*one):
+                raise TamperError(problem)
+
+
 class WaveHeaders:
     """Seals the jobs of one wave: in the frozen wave `snapshot` if one is given, else live."""
 

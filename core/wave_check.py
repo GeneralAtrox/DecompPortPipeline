@@ -355,6 +355,7 @@ def check_builds(
         detail,
         # One build that was compiled and differs is an answer, whatever became of the others.
         not verified and all(is_transient or r and r.verified for _, r, _, is_transient in found),
+        any(is_transient for *_, is_transient in found),
     )
 
 

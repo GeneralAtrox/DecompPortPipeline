@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from core.louvain import bottom_up_order
-from core.orch_attempts import AttemptLedger, Resume
+from core.orch_attempts import AttemptLedger
 from core.orch_loop import Match, match_function
 from core.orch_matched import MatchedSources, RetryLater, keys_of, stamped, try_again
 from core.orch_support import Prefetcher, RateLimitError, read_ledger, record_entry
@@ -55,7 +55,7 @@ class Orchestrator:
         entries: dict[str, LedgerEntry] = {}
         reused: list[str] = []
         stopped = None
-        with Prefetcher(self.hooks.prepare) as prefetch:
+        with self.attempts.wave(self.hooks), Prefetcher(self.hooks.prepare) as prefetch:
             for index, task in enumerate(ordered):
                 try:
                     self.ram_brake.admit()
@@ -104,12 +104,13 @@ class Orchestrator:
         return again.entry
 
     def _run(self, task: FunctionTask, packet: Callable) -> LedgerEntry:
-        prepared, resume = packet(), Resume(self._start)
-        if self._start is None:
-            resume = self.attempts.resume(task, self.hooks)
+        prepared = packet()
+        # What is no match any more may have less left of it than an older near miss.
+        resume = self.attempts.resume(task, self.hooks).or_from(self._start)
         match: Match = match_function(
             task, prepared, self.hooks, self.settings, workspace=self.workspace,
             sleep=self._sleep, start=resume.start, dead_ends=resume.dead_ends,
+            exhausted_6d=resume.exhausted_6d,
         )  # fmt: skip
         if match.check is None:
             try:

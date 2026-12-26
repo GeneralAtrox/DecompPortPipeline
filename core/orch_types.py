@@ -90,6 +90,10 @@ class Hooks:
     doctor: Callable[[FunctionTask, bytes, CheckResult], Candidate | None] | None = None
     # each build's key in the verdict memo for a source, found without compiling it
     verdict_keys: Callable[[FunctionTask, bytes], Mapping[str, str]] | None = None
+    # those of an empty source, without reading every header again for each function. They hold only
+    # once `confirm_headers`, at the end of the wave, has read them all and raised nothing
+    scope_keys: Callable[[FunctionTask], Mapping[str, str]] | None = None
+    confirm_headers: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
