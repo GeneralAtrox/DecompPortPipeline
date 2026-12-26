@@ -25,8 +25,13 @@ _FUNCTION_POINTER = re.compile(
     r"\(\s*(?:(?:__?(?:cdecl|stdcall|fastcall|thiscall|vectorcall|pascal)"
     r"|WINAPI|CALLBACK|APIENTRY)\s*)?(?:\w+\s*::\s*)*\*"
 )
-# `(*Name(` as in `const int (*Name(int a))[4]`, a method that returns a pointer to an array.
-_POINTER_RESULT = re.compile(r"\(\s*(?:__\w+\s+)?[*&]\s*(?:const\s+)?\w+\s*(?=\()")
+# `(*Name(` as in `const int (*Name(int a))[4]`, a method that returns a pointer to an array. There may be
+# more of it, as in `void (*(*Name(int a))(int))(char)` or `void (WINAPI **volatile Name(int a))(int)`.
+_HOW = r"(?:__?(?:cdecl|stdcall|fastcall|thiscall|vectorcall|pascal)|WINAPI|CALLBACK|APIENTRY)\b"
+_POINTER_RESULT = re.compile(
+    rf"(?:\(\s*(?:(?:{_HOW}|\w+\s*::)\s*)*(?:[*&]\s*(?:(?:(?:const|volatile)\b|{_HOW})\s*)*)+)+"
+    r"(?!operator\b)\w+\s*(?=\()"
+)
 _MAX_EXPANSIONS = 200
 KEYWORDS = frozenset(
     "alignas auto bool char class const double else enum explicit extern false float for friend if "

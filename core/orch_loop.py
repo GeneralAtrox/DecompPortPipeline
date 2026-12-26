@@ -65,7 +65,7 @@ def match_function(
 
     def matched(outcome: Outcome, source: bytes, check: CheckResult, closed_by: str) -> Match:
         if absent:
-            reason = clipped(f"it matches in the other builds, but {absent}")
+            reason = f"it matches in the other builds, but {absent}"
             return stopped("MODE_B_CAPPED", 1.0, reason, best=Candidate(source, check))
         closed = tuple(sorted({*check.builds, *task.twin_builds}))
         entry = LedgerEntry(outcome, 1.0, closed, closed_by=closed_by, **spent)
@@ -75,7 +75,7 @@ def match_function(
         outcome: Outcome, ratio: float, reason: str = "", padding: int = 0,
         best: Candidate | None = None,
     ) -> Match:  # fmt: skip
-        entry = LedgerEntry(outcome, ratio, reason=reason, padding_count=padding, **spent)
+        entry = LedgerEntry(outcome, ratio, reason=clipped(reason), padding_count=padding, **spent)
         if best is None:
             return Match(entry)
         hashes = tuple(dict.fromkeys(tried))

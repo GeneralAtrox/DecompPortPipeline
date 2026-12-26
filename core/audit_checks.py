@@ -20,6 +20,7 @@ from core.cleanroom import (
     refuse_forbidden_names,
 )
 from core.codec import SchemaError, load_json_file
+from core.failure_reason import clipped
 from core.header_snapshot import MANIFEST, snapshot_root
 from core.orch_types import LedgerEntry
 from core.schema import ProvenanceRecord
@@ -103,7 +104,7 @@ def check_binaries(audit: Audit) -> None:
 def check_ledger(audit: Audit) -> None:
     """Every match: its source as it was saved, and a PASS in the memo for each build."""
     memo = VerdictMemo(audit.facts.root / VERDICTS)
-    wanted = {one.request.request_id for one in audit.facts.requests}
+    wanted = {clipped(one.request.request_id) for one in audit.facts.requests}
     for name, entry in audit.facts.ledger.functions.items():
         if entry.is_match:
             _check_source(audit, name, entry)

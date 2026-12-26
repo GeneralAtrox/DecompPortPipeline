@@ -6,11 +6,13 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 import pytest
 
 from compilers.registry import CompilerRegistry
+from core import prepare as prepare_module
 from core.cleanroom import MARKER
 from core.codec import SchemaError
 from core.header_mock import run_mock
@@ -225,6 +227,30 @@ def test_prepare_writes_clusters_and_packets(work):
     assert one["functions"] == 3 and one["units"] == 1
     clusters = json.loads((output / "clusters.json").read_bytes())["clusters"]
     assert len(clusters) == len(every)  # a unit's run keeps the clusters of the whole project
+
+
+@plant
+def test_plant_headers_of_all_functions_at_once(work, monkeypatch):
+    """A function's header lines are made when its packet is near, not all of them ahead of the first."""
+    project, read, waiting = workspace(work), [], []
+
+    def header_of(self, symbol: str) -> tuple[str, ...]:
+        read.append(symbol)
+        return ()
+
+    def packet(*args) -> tuple:
+        waiting.append(len(read) - len(waiting))
+        return "# f\n", "// f\n", []
+
+    monkeypatch.setattr(prepare_module, "JOBS_AHEAD", 1, raising=False)
+    monkeypatch.setattr(Types, "header_of", header_of)
+    monkeypatch.setattr(prepare_module, "_packet", packet)
+    monkeypatch.setattr(prepare_module, "load_config", lambda _: SimpleNamespace(worker_limits={"compile": 1}))
+    summary = prepare_module.prepare(project, ghidra=False, broker_factory=lambda *_: None)
+    names = [row["name"] for row in json.loads((project.parent / ".work/prepare/index.json").read_bytes())["functions"]]
+    assert summary["functions"] == len(names) == len(read) == len(waiting) > 4
+    assert read == names  # each in its place
+    assert max(waiting) <= 2, waiting  # one that is worked on, and one that is made meanwhile
 
 
 @pytest.mark.parametrize("extra", [("--unit", "Nothing"), ("--wave", "wave-009"),

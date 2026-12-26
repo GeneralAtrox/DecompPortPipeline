@@ -16,6 +16,7 @@ from typing import Any
 
 from core.cleanroom import MARKER, CleanRoomViolation
 from core.orch_types import FunctionTask
+from core.run_scope import own_key
 from core.sandbox import CheckResult, SandboxSession, SessionLimits, SessionResult, WorkerSandbox
 from core.stamp import short_temp_dir
 from core.worker_local import (
@@ -225,7 +226,7 @@ def _clean_room_refused(dossier: str) -> bool:
 
 def _marked_folder_refused() -> bool:
     """A clone under another name, known by the marker in it."""
-    with short_temp_dir("local-worker-truth") as folder:
+    with short_temp_dir(own_key("local-worker-truth")) as folder:
         (folder / MARKER).write_text("test truth\n", encoding="utf-8")
         return _clean_room_refused(f"# f\nSee {folder.as_posix()}/src/f.cpp\n")
 

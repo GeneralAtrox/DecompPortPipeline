@@ -19,6 +19,7 @@ from core.cleanroom import FORBIDDEN_REPOS, MARKER, CleanRoomViolation
 from core.filelock import read_json, write_json
 from core.orch_support import ledger_path, record_entry
 from core.orch_types import LedgerEntry
+from core.run_scope import own_key
 from core.schema import FastVerifyResult
 from core.stamp import short_temp_dir, slug
 from core.verdict_memo import VerdictMemo
@@ -340,7 +341,7 @@ def refused_as(project_json: Path) -> frozenset[str]:
 
 def run_plants() -> PlantReport:
     faults, controls = {}, {}
-    with short_temp_dir("audit plants") as folder:
+    with short_temp_dir(own_key("audit plants")) as folder:
         for index, (name, (code, plant)) in enumerate(FAULTS.items()):
             project = small_workspace(folder / f"f{index}" / "ws")
             plant(project.parent)

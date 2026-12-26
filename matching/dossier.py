@@ -346,6 +346,7 @@ def prepare_function(
         ref_build_id=ref_build_id,
         types=tuple((facts or {}).get("types", ())),
         header=header,
+        arch=arch,
     )
     targets = dict.fromkeys(get_adapter(arch).extract_outgoing_refs(code, va))
     callees = [

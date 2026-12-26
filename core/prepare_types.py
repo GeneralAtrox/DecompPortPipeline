@@ -14,6 +14,9 @@ from pathlib import Path
 from arch.base import InsnView
 from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError, require
+from core.free_declarations import (
+    TextCache, capped, declarations_of, expanded_specifiers, named_types, specifiers_among,
+)  # fmt: skip
 from core.header_index import HeaderTree
 from core.header_members import KEYWORDS, type_refs
 from core.header_parse import UNREAD, Decl, Macro, declarator_names
@@ -27,7 +30,6 @@ from core.prepare_inputs import scope_of
 from matching.dossier import MAX_HINT_BYTES, InlineFunction, inline_functions, inline_hint, macro_hint
 from matching.starter import codewarrior_parameters, pretty_name
 from matching.starter_signature import is_operator, name_pattern
-from symbols.neutral_names import neutral_name
 
 MAX_TYPE_LINES = 60
 MAX_OWN_INLINE_BYTES = 900  # of the bodies that follow a lean header
@@ -36,6 +38,7 @@ MAX_OWN_HINT_BYTES = 240  # what a dossier keeps free for hints holds one of the
 MAX_HINTS = 10
 MAX_NAMES_BYTES = 200  # of one line that only names inline functions
 MAX_NAMED_TYPES = 2
+MAX_UNCUT_LINES, MAX_UNCUT_BYTES = 8000, 512 * 1024  # of one class with what it needs
 _HUB_FILES, _HUBS = 20, 3  # a type that so many headers name is used everywhere
 _ASIDE = ("//", "#i")  # comments and includes say nothing about the class
 _WAVE_ID = re.compile(r"[A-Za-z0-9][\w.-]*")
@@ -74,7 +77,7 @@ def types_in(symbol: str) -> list[str]:
 
 def evidence_of(symbol: str, callees: Sequence[str], rows: Sequence[InsnView], va: int = 0) -> Evidence:
     """`callees` are symbols, `rows` the function's instructions, the first of which is at `va`."""
-    called = [pretty_name(name) for name in dict.fromkeys(callees)]
+    called = [re.sub(r"\boperator\b\s*", "", pretty_name(name)) for name in dict.fromkeys(callees)]
     types = dict.fromkeys(name for one in (symbol, *callees) for name in types_in(one))
     offsets, tags = set(), set()
     for row in rows:
@@ -161,7 +164,7 @@ class Types:
     def __init__(self, roots: Sequence[Path], defines: dict[str, str]) -> None:
         self._tree = HeaderTree(HeaderSources(roots), defines) if roots else None
         self._known: dict[str, tuple[str, ...]] = {}
-        self._uncut: dict[str, tuple[str, ...]] = {}
+        self._uncut = TextCache()
         self._classes: dict[int, _Class] = {}
         self._inlines: dict[str, list[InlineFunction]] = {}
 
@@ -176,33 +179,52 @@ class Types:
         return self._lines(scope_of(name))
 
     def header_of(self, name: str) -> tuple[str, ...]:
-        """The same header uncut, or the active code of the headers that declare or call a function
-        without a class. That is no text for a dossier: a starter's prototype is looked for in it."""
-        if scope := scope_of(name):
-            self._lines(scope)
-            return self._uncut.get(scope, ())
-        own = neutral_name(name)
-        if self._tree is None or not own:
+        """The same header as long as it is, or the declarations of a function without a class. That is
+        no text for a dossier: a starter's prototype is looked for in it."""
+        if self._tree is None:
             return ()
+        if scope := scope_of(name):
+            return known if (known := self._uncut.get(scope)) is not None else self._class_text(scope)
+        own = pretty_name(name)
         key = f"{own}()"  # a class may have the same name
-        if key not in self._uncut:
-            word, named = "operator" if is_operator(own) else own, re.compile(name_pattern(own))
-            files = [path for path, words in self._tree.sources.words.items() if word in words]
-            codes = [self._tree.files[path].code.replace(UNREAD, " ") for path in files]
-            lines = (line for code in codes if named.search(code) for line in code.splitlines())
-            self._uncut[key] = tuple(line for line in lines if line.strip())
-        return self._uncut[key]
+        if (known := self._uncut.get(key)) is None:
+            known = self._uncut.put(key, capped(self._declarations(own)))
+        return known
+
+    def _class_text(self, scope: str) -> tuple[str, ...]:
+        try:
+            lines = project_classes(self._tree, [scope]).text.splitlines()
+        except (UnitNotFound, ValueError):
+            lines = []
+        if len(lines) > MAX_UNCUT_LINES or sum(map(len, lines)) > MAX_UNCUT_BYTES:  # then the class alone
+            decl = self._tree.find_type(scope.rpartition("::")[2])
+            lines = decl.source.replace(UNREAD, " ").splitlines() if decl else []
+            lines = lines if sum(map(len, lines)) <= MAX_UNCUT_BYTES else []
+        return self._uncut.put(scope, tuple(lines))
+
+    def _declarations(self, own: str) -> list[str]:
+        """What declares a function without a class, and the plain types by which overloads differ."""
+        word, named, found = "operator" if is_operator(own) else own, re.compile(name_pattern(own)), []
+        for path, words in self._tree.sources.words.items():
+            if word in words and named.search(code := self._tree.files[path].code):
+                macros = {name: macro.body for name, macro in self._tree.files[path].macros.items() if macro.params is None}
+                code = expanded_specifiers(code.replace(UNREAD, " "), {**self._specifiers, **specifiers_among(macros)})
+                found += capped(declarations_of(code, named))
+        found = list(dict.fromkeys(found))
+        return [*named_types(self._tree.find_type, found), *found] if len(found) > 1 else found
+
+    @cached_property
+    def _specifiers(self) -> dict[str, str]:
+        """The macros for words such as `__declspec(dllimport)` that all headers agree about."""
+        bodies = {name: {macro.body for _, macro in places} for name, places in self._tree.macros.items()
+                  if all(macro.params is None for _, macro in places)}  # fmt: skip
+        return specifiers_among({name: found.pop() for name, found in bodies.items() if len(found) == 1})
 
     def _lines(self, scope: str) -> tuple[str, ...]:
         if self._tree is None or not scope:
             return ()
         if scope not in self._known:
-            try:
-                text = project_classes(self._tree, [scope]).text
-            except (UnitNotFound, ValueError):
-                text = ""
-            self._uncut[scope] = tuple(text.splitlines())
-            lines = [x for x in text.splitlines() if x.strip() and x.lstrip()[:2] not in _ASIDE]
+            lines = [x for x in self._class_text(scope) if x.strip() and x.lstrip()[:2] not in _ASIDE]
             if len(lines) > MAX_TYPE_LINES:
                 lines = [*lines[:MAX_TYPE_LINES], f"… {len(lines) - MAX_TYPE_LINES} more lines"]
             self._known[scope] = (*lines, *self._own_inlines(scope))

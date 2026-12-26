@@ -10,6 +10,7 @@ from typing import TypeVar
 
 from core.cleanroom import assert_clean_room_path
 from core.header_escape import absolute_folders
+from core.run_scope import compiler_timeout
 from core.stamp import short_temp_dir
 from formats import load_object
 from formats.object_unit import ObjectUnit
@@ -44,7 +45,7 @@ class HeaderCompiler:
     working_dir: Path | None = None
     support_files: tuple[Path, ...] = ()
     source_name: str = PROBE_NAME
-    timeout_s: float = 60.0
+    timeout_s: float = field(default_factory=compiler_timeout)
     has_static_assert: bool = False  # C++11 or later
     runner: Callable[..., Path] = field(default=run_compiler, compare=False, repr=False)
 

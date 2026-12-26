@@ -4,6 +4,7 @@ from __future__ import annotations
 from core.header_plants import run_header_plants
 from core.idiom_plants import run_idiom_plants
 from core.onboard_gates import print_gates
+from core.run_scope import plant_run
 from matching.broker_plants import run_broker_controls, run_broker_plants
 from matching.starter_abi_plants import run_abi_plants
 from matching.starter_plants import run_starter_plants
@@ -32,5 +33,6 @@ SUITES = {
 
 def run_gates(as_json: bool = False) -> int:
     """0 if every fault was rejected and every sound control accepted, else 1."""
-    reports = {name: run() for name, run in SUITES.items()}
+    with plant_run():
+        reports = {name: run() for name, run in SUITES.items()}
     return print_gates(reports, "prepare --plant", as_json)

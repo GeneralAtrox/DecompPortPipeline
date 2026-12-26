@@ -9,9 +9,11 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from core.prepare_types import Types
+from core.run_scope import own_key
 from core.stamp import short_temp_dir
 from matching.multi_ver import CompileError
 from matching.starter import pretty_name, synthesize_starter
+from matching.starter_shape_plants import shape_plants
 from matching.starter_signature import prototype_of
 from symbols.plant_report import PlantReport, judge_plants
 
@@ -57,16 +59,20 @@ _HEADS = {
     "operator delete[]": ("??_V@YAXPAX@Z", "void operator delete[](void* p)", "void operator delete[](void*)"),
     "a class's new": ("??2Hut@@SAPAXI@Z", "void* Hut::operator new(size_t size)", "void* Hut::operator new(unsigned int)"),
     "a class's delete": ("??3Hut@@SAXPAX@Z", "void Hut::operator delete(void* p)", "void Hut::operator delete(void*)"),
-    "operator+": ("??H@YA?AUVec@@ABU0@0@Z", "Vec operator+(const Vec& a, const Vec& b)", ""),
-    "operator*": ("??D@YA?AUVec@@ABU0@0@Z", "Vec operator*(const Vec& a, const Vec& b)", ""),
+    "operator+": ("??H@YA?AUVec@@ABU0@0@Z", "Vec operator+(const Vec& a, const Vec& b)", "Vec operator+(const Vec&, const Vec&)"),
+    "operator*": ("??D@YA?AUVec@@ABU0@0@Z", "Vec operator*(const Vec& a, const Vec& b)", "Vec operator*(const Vec&, const Vec&)"),
     "a nested type that is only announced": (
         "?GetNode@Hut@@QAEPAUNode@1@XZ", "Hut::Node* Hut::GetNode()", "Hut::Node* Hut::GetNode()",
     ),
     "a nested type of a base": (
         "?GetKey@Hut@@QAEPAUKey@Base@@XZ", "Base::Key* Hut::GetKey()", "Base::Key* Hut::GetKey()",
     ),
-    "a pointer to a function as the result": ("?GetHandler@Hut@@QAEP6AXH@ZH@Z", "", ""),
-    "a pointer to an array as the result": ("?GetRow@Hut@@QAEPAY03HH@Z", "", ""),
+    "a pointer to a function as the result": (
+        "?GetHandler@Hut@@QAEP6AXH@ZH@Z", "void (*Hut::GetHandler(int which))(int)", "void(*Hut::GetHandler(int))(int)",
+    ),
+    "a pointer to an array as the result": (
+        "?GetRow@Hut@@QAEPAY03HH@Z", "int (*Hut::GetRow(int which))[4]", "int(*Hut::GetRow(int))[4]",
+    ),
     "pointers to functions with qualifiers": (
         "?Hook@Hut@@QAEXR6AHH@ZQ6AHH@Z1PAP6AXH@ZP6AHH@Z@Z",
         "void Hut::Hook(int (*volatile cb)(int), int (*const last)(int), int (*const)(int), "
@@ -162,7 +168,7 @@ def _file_plants(faults: Checks, controls: Checks) -> None:
         "Macro.h": "#define NEWS(T) \\\n  struct T { \\\n  void* operator new(size_t size);\nint Go(int a);\n",
         "Memory.h": "typedef unsigned int size_t;\nvoid* operator new(size_t wanted);\n",
     }
-    with short_temp_dir("starter headers") as folder:
+    with short_temp_dir(own_key("starter headers")) as folder:
         for name, text in files.items():
             Path(folder, name).write_text(text, encoding="utf-8")
         types = Types([folder], {})
@@ -201,6 +207,6 @@ def _compiled_plants(faults: Checks, controls: Checks) -> None:
 def run_abi_plants() -> PlantReport:
     faults: Checks = {}
     controls: Checks = {}
-    for plants in (_head_plants, _call_plants, _file_plants, _compiled_plants):
+    for plants in (_head_plants, _call_plants, _file_plants, _compiled_plants, shape_plants):
         plants(faults, controls)
     return judge_plants(faults, controls)

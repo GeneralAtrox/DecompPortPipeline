@@ -18,6 +18,7 @@ from core.orch_support import ledger_path, record_entry
 from core.orch_types import LedgerEntry
 from core.prepare_neighbors import Neighbors
 from core.prepare_types import Evidence, Types
+from core.run_scope import own_key
 from core.schema import FastVerifyResult
 from core.stamp import short_temp_dir
 from core.verdict_memo import VerdictMemo
@@ -345,5 +346,5 @@ def _controls(root: Path) -> dict[str, bool]:
 
 
 def run_idiom_plants() -> PlantReport:
-    with short_temp_dir("idiom plants") as folder:
+    with short_temp_dir(own_key("idiom plants")) as folder:
         return judge_plants(_faults(folder), _controls(folder))

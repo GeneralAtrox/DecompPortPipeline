@@ -29,6 +29,7 @@ from matching.variant_compile import Backend, MatchGoal, judge_alone
 
 CYCLE = 64
 _PROBES_PER_RUN = 32
+_UNIT_IN_ID = 120  # characters
 
 
 @dataclass(frozen=True)
@@ -120,9 +121,10 @@ def _ranges(numbers: Collection[int]) -> str:
 def _request(site: PaddingSite, padding: int, lines: Sequence[str]) -> HeaderChangeRequest:
     """What tells the user how many declarations are missing, with dummies in their place."""
     content = f"{site.function} {site.target_type} {site.evidence} {lines}"
+    unit = re.sub(r"[^A-Za-z0-9]+", "_", site.unit)[-_UNIT_IN_ID:]  # the ledger's reason holds the ID
     digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:8]
     return HeaderChangeRequest(
-        request_id=f"hcr_window_{re.sub(r'[^A-Za-z0-9]+', '_', site.unit)}_{padding}_{digest}",
+        request_id=f"hcr_window_{unit}_{padding}_{digest}",
         unit=site.unit, function=site.function, kind="decl_count_window",
         target_type=site.target_type, proposed_c_decl=" ".join(lines), evidence=site.evidence,
         synthetic_pad=True,

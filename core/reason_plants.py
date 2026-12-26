@@ -5,17 +5,21 @@ the check here is a table that answers as the real one does."""
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from arch import ArchError
+from core import attempt_fixture
 from core.attempt_fixture import OTHER, REQUEST, STARTER, Checks, Seen, wave
+from core.audit_checks import check_ledger
 from core.failure_reason import LAST_CHECK, MAX_REASON, blocker_of, open_reason
+from core.header_requests import list_requests
 from core.orch import Orchestrator
 from core.orch_attempts import AttemptLedger
 from core.orch_support import read_ledger
-from core.orch_types import FunctionTask, Hooks, OrchSettings, Prepared
+from core.orch_types import Candidate, FunctionTask, Hooks, LedgerEntry, OrchSettings, Prepared
 from core.ram_brake import RamBrake
 from core.sandbox import CheckResult
 from core.wave_fixture import run_wave, small_spec, writes
@@ -267,8 +271,66 @@ def compiled_reason_plants(folder: Path) -> tuple[Checks, Checks]:
     return faults, controls
 
 
+def request_plants(folder: Path) -> tuple[Checks, Checks]:
+    """The text of a worker or of a tool as the reason: an `#include` that tampers, a request's ID."""
+    faults, controls = {}, {}
+    includes = {
+        "another script": '#include\t"../b\u00e4d.h"',
+        "control bytes": '#include "../a\x1b[31m\u202e.h"',
+    }  # fmt: skip
+    for number, (name, line) in enumerate(includes.items()):
+        entry = _wave(folder, f"i{number}", "", 0.0, f"{line}\n{OTHER}", tampers=False).entry
+        faults[f"6C, an include of {name}: no line of the ledger"] = not _is_reason(entry.reason)
+        controls[f"6C, an include of {name}: it is told as tampering"] = (
+            entry.outcome == "TAMPER" and ".." in entry.reason and LAST_CHECK not in entry.reason
+        )
+    path = "../" * 90 + "secret_header.h"
+    entry = _hooked(folder / "reads", worker=lambda _, request: request.sandbox.read_text(path))
+    faults["6C, a file far outside is read: no line of the ledger"] = not _is_reason(entry.reason)
+    controls["6C, a file far outside is read: it is told as tampering"] = entry.outcome == "TAMPER" and "../" in entry.reason
+    names = {
+        "that is long, of two lines, in another script": "hcr_" + "A" * 260 + "\ninjected_\u00e9",
+        "that is long": "hcr_window_" + "Unit_" * 60 + "14_0badf00d", "that says nothing odd": REQUEST.request_id,
+    }  # fmt: skip
+    for number, (name, request_id) in enumerate(names.items()):
+        request = replace(REQUEST, request_id=request_id)
+        with patch.object(attempt_fixture, "REQUEST", request):
+            asked = {"6C": (folder / f"n{number}", _wave(folder, f"n{number}", "", 0.0, OTHER, asks=True).entry)}
+        near = CheckResult(0.4, detail=_DIFF)
+        found = Candidate(STARTER.encode(), near, padding=14, request=request)
+        home = folder / f"d{number}"
+        asked["6D"] = (home, _hooked(home, near, subtier_6d=lambda *_, found=found: found))
+        for tier, (home, entry) in asked.items():
+            shown = f"{tier}, an ID {name}"
+            if request_id != REQUEST.request_id:
+                faults[f"{shown}: no line of the ledger"] = not _is_reason(entry.reason)
+            else:
+                controls[f"{shown}: the reason is the ID"] = entry.reason == request_id
+            controls[f"{shown}: the outcome stays"] = entry.outcome == "HEADER_REQUEST"
+            controls[f"{shown}: the ledger's file has the same"] = read_ledger(home).functions["f"] == entry
+            controls[f"{shown}: the audit finds it in the queue"] = not _lost(home, list_requests(home))
+            controls[f"{shown}: and misses it where it is gone"] = _lost(home, []) == ["lost-request"]
+    return faults, controls
+
+
+def _hooked(home: Path, check: CheckResult = CheckResult(0.4, detail=_DIFF), **tools: Callable) -> LedgerEntry:
+    """What a wave with these tools says of its one function."""
+    home.mkdir()
+    hooks = Hooks(lambda _: Prepared(STARTER, "# f\n", "", "pass\n"), lambda *_: check, **tools)
+    waves = Orchestrator(hooks, home, OrchSettings(), ram_brake=RamBrake(sampler=lambda: 10.0))
+    return waves.run_wave([FunctionTask("f")]).entries["f"]
+
+
+def _lost(home: Path, requests: list) -> list[str]:
+    """What the audit warns of in this ledger."""
+    warned: list[str] = []
+    facts = SimpleNamespace(root=home, requests=requests, ledger=read_ledger(home))
+    check_ledger(SimpleNamespace(facts=facts, warn=lambda code, *_: warned.append(code)))
+    return warned
+
+
 REASON_GROUPS: dict[str, Callable[[Path], tuple[Checks, Checks]]] = {
-    "reason kinds": kind_plants, "reason kept": kept_plants, "reason absent": absent_plants,
+    "reason kinds": kind_plants, "reason kept": kept_plants, "reason absent": absent_plants, "reason asked": request_plants,
     "reason raised": raised_plants, "reason tools": tool_plants, "reason lost msvc": lost_plants,
     "reason msvc": compiled_reason_plants,
 }  # fmt: skip

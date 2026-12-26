@@ -21,6 +21,7 @@ import capstone
 from arch import ArchError
 from core.cleanroom import assert_clean_room_path
 from core.object_audit import extra_definition
+from core.run_scope import compiler_timeout
 from core.schema import SliceRecord
 from core.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
@@ -119,7 +120,7 @@ class CompileJob:
     env: Mapping[str, str] = field(default_factory=dict)
     working_dir: Path | None = None
     support_files: tuple[Path, ...] = ()
-    timeout_s: float = 60.0
+    timeout_s: float = field(default_factory=compiler_timeout)
     sealed_files: tuple[SealedText, ...] = ()
     sole_function: bool = False  # the object may define nothing else: see `object_audit`
 

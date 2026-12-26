@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from arch import ArchError
 from core.broker import AnalysisBroker, BrokerAnalysis
@@ -44,6 +45,7 @@ from symbols.neutral_names import neutral_name
 REPO = Path(__file__).resolve().parents[1]
 INDEX_SCHEMA = "prepare-index/1"
 OUTPUT = Path(".work", "prepare")
+JOBS_AHEAD = 4  # for each worker
 _EXIT_BAD_INPUT, _EXIT_NO_VERDICT = 2, 4
 
 BrokerFactory = Callable[[Path, bool], "AnalysisBroker | None"]
@@ -261,8 +263,8 @@ def prepare(
     )  # fmt: skip
     units = {name: pair[1].unit for name, pair in placed.items()}
     neighbors = Neighbors(workspace.root, units, index)
-    jobs = []
-    for program, function in work:
+
+    def job_of(program: Program, function: Function) -> tuple:
         compiler, mode_cap = _verdict(ingested, function)
         vas = {
             p.binary.build.id: p.functions[function.name].va
@@ -280,7 +282,7 @@ def prepare(
             "types": types.of(function.name),  # read here: the tree is not for several threads
             "hints": (*types.hints(seen), *_rewrites(index, compiler, seen.features.tags)),
         }
-        jobs.append((program, function, facts, vas, types.header_of(function.name)))
+        return program, function, facts, vas, types.header_of(function.name)
 
     broker = broker_factory(assert_clean_room_path(workspace.root / ".work" / "broker"), ghidra)
     try:
@@ -290,10 +292,11 @@ def prepare(
             _prewarm(broker, work, warnings)
         workers = load_config(REPO / "config.json").worker_limits.get("compile", 4)
         with ThreadPoolExecutor(workers) as pool:
-            packets = pool.map(
-                lambda job: _packet(broker, job[0], job[1], reference, *job[2:]), jobs
-            )
-            rows, notes = _write_packets(folder, jobs, packets)
+            packets = _in_order(
+                pool, lambda job: _packet(broker, job[0], job[1], reference, *job[2:]),
+                (job_of(*pair) for pair in work), JOBS_AHEAD * workers,
+            )  # fmt: skip
+            rows, notes = _write_packets(folder, packets)
     finally:
         if broker is not None:
             broker.close()
@@ -324,10 +327,26 @@ def prepare(
     }
 
 
-def _write_packets(folder: Path, jobs: list, packets) -> tuple[list[dict], dict[str, int]]:
+def _in_order(
+    pool: ThreadPoolExecutor, work: Callable[[tuple], tuple], jobs: Iterable[tuple], ahead: int
+) -> Iterator[tuple[tuple, tuple]]:
+    """Each job with what `work` makes of it. A job has the text of whole headers, so no more than `ahead`
+    of them are there at once, and each is made in this thread: the headers' tree is not for several."""
+    waiting: deque[tuple[tuple, Future]] = deque()
+    for job in jobs:
+        waiting.append((job, pool.submit(work, job)))
+        if len(waiting) >= ahead:
+            first, future = waiting.popleft()
+            yield first, future.result()
+    while waiting:
+        first, future = waiting.popleft()
+        yield first, future.result()
+
+
+def _write_packets(folder: Path, packets: Iterable[tuple]) -> tuple[list[dict], dict[str, int]]:
     """Each packet as it comes, and how often each source was missing."""
     rows, notes = [], {}
-    for (program, function, facts, *_), (markdown, starter, missing) in zip(jobs, packets):
+    for (program, function, facts, *_), (markdown, starter, missing) in packets:
         home = Path("units", slug(function.unit), slug(function.name))
         data = markdown.encode("utf-8")
         atomic_write_bytes(folder / home / "dossier.md", data)

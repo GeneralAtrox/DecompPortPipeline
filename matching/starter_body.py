@@ -7,55 +7,29 @@ and where the type is another one too, its uses are cast back to what the draft 
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 
 from core.header_members import KEYWORDS
-from core.symbol_types import Type
-from matching.starter_signature import Parameter, Prototype, parameter_list
+from matching.code_aside import _NOTES, masked, restored
+from matching.starter_declarator import Parameter, parameter_list
+from matching.starter_places import NOTHING, RESULT, THIS, Draft, places, plain
+from matching.starter_signature import Prototype
 
 WRITTEN = (  # a name whose address is taken, or that gets another value
     r"(?<![\w)\]])\s*&\s*{name}\b(?!\s*(?:\[|->))|(?:\+\+|--)\s*{name}\b|\b{name}\s*(?:\+\+|--)"
     r"|(?<![*\w])\s*\b{name}\s*(?:[-+*/|&^%]|<<|>>)?=(?!=)"
 )
-# A comment to the end of its line has that end with it, so that nothing gets behind it on the line.
-_COMMENT = r"(?://(?:\\\n|[^\n])*\n?|/\*.*?(?:\*/|\Z))"
-_ASIDE = re.compile(
-    rf"(?P<note>{_COMMENT}(?:\s*{_COMMENT})*)|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
-    r"|[\U000f0000-\U0010ffff]", re.DOTALL,
-)  # fmt: skip
-_NOTE, _LITERAL, _MANY = 0xF0000, 0x100000, 0xFFFE  # what stands for them: one character each, of no word
-_NOTES = re.compile("[\U000f0000-\U000fffff]")
-_MASKS = re.compile("[\U000f0000-\U0010ffff]")
 _COMMENTS = re.compile(rf"(?:\s*{_NOTES.pattern})*\s*")
 _USE = r"(?<![\w.])(?<!->)(?:{names})\b"
 _WORDS = re.compile(r"(?<![\w.])(?<!->)[A-Za-z_]\w*")
 _RETURN = re.compile(r"\breturn\b\s*([^;]+);")
 _EFFECT = re.compile(r"(?!sizeof\b)\b[A-Za-z_~]\w*\s*\(|(?<![=!<>])=(?!=)|\+\+|--")
 OBJECT = "result"  # the local variable for an object that is given back
-_SLOT = re.compile(r"\bstack_[0-9a-f]+\b")
 _LOW_BYTE = re.compile(r"\((?:[^()]|\([^()]*\))* & 0xffffff00\) \| (?=\S)")  # all of it that a `bool` has
 _FLOATS = frozenset({"float", "double", "long double"})
-_TWO_WORDS = frozenset({"double", "long double", "long long", "unsigned long long"})
-_UNNAMED = re.compile(r"param_(\d+)")
-_REGISTERS = frozenset({"ecx", "edx"})
-
-
-def masked(code: str) -> tuple[str, list[str]]:
-    """The code with one character in place of each literal and each run of comments, and what these
-    were. One with more of them than there are characters stays as it is."""
-    aside: list[str] = []
-
-    def hidden(match: re.Match) -> str:
-        aside.append(match[0])
-        return chr((_NOTE if match["note"] else _LITERAL) + min(len(aside), _MANY) - 1)
-
-    shown = _ASIDE.sub(hidden, code)
-    return (shown, aside) if len(aside) <= _MANY else (code, [])
-
-
-def restored(code: str, aside: Sequence[str]) -> str:
-    return _MASKS.sub(lambda match: aside[ord(match[0]) & 0xFFFF], code) if aside else code
+_UNNAMED = re.compile(r"param_\d+")
+_UNNAMED_USE = re.compile(r"\bparam_\d+\b")
 
 
 def split_head(code: str) -> tuple[str, str, str]:
@@ -65,27 +39,21 @@ def split_head(code: str) -> tuple[str, str, str]:
     return code[:start], head, brace + body
 
 
-def _plain(kind: Type) -> Type:
-    return kind[2] if isinstance(kind, tuple) and kind[0] == "Q" else kind
+def draft_parameters(head: str) -> tuple[str, list[Parameter]]:
+    """What is ahead of a draft's parameters, and these. An `operator()` has parentheses in its name."""
+    end, depth = head.rfind(")"), 0
+    for at in range(end, -1, -1):
+        depth += (head[at] == ")") - (head[at] == "(")
+        if not depth:
+            listed = parameter_list(head[at + 1 : end])
+            return head[:at], [_with_this(one) for one in listed]
+    return head, []
 
 
-def _places(prototype: Prototype, count: int, has_words: bool) -> list[tuple[int, int]]:
-    """For each of the draft's `count` parameters, which one of the prototype it is, and which word of
-    it. -1 is the address of an object that is given back. With `has_words` each is a word on the stack,
-    of which a `double` has two, and an object by value has as many as are left over."""
-    kinds = [_plain(one.kind) for one in prototype.parameters]
-    sizes = [2 if has_words and kind in _TWO_WORDS else 1 for kind in kinds]
-    over = count - sum(sizes)
-    found = [(-1, 0)] if prototype.gives_object and over > 0 else []
-    over -= len(found)
-    objects = [at for at, kind in enumerate(kinds) if isinstance(kind, tuple) and kind[0] == "C"]
-    if over > 0 and objects:
-        share, rest = divmod(over, len(objects))
-        if rest or len({repr(kinds[at]) for at in objects}) > 1:  # which has how many is not known
-            sizes = sizes[: objects[0] + 1]
-        else:
-            sizes = [size + share * (at in objects) for at, size in enumerate(sizes)]
-    return found + [(at, word) for at, size in enumerate(sizes) for word in range(size)]
+def _with_this(one: Parameter) -> Parameter:
+    """`this` is a keyword, and no name of a parameter anywhere but in a draft."""
+    found = re.fullmatch(r"(.*[\s*&])this", one.before)
+    return replace(one, before=found[1].rstrip(), name="this") if found else one
 
 
 def _seen_as(kind: str, one: Parameter, word: int = 0) -> str:
@@ -100,7 +68,7 @@ def _seen_as(kind: str, one: Parameter, word: int = 0) -> str:
         return f"({kind})&@"
     if "*" in one.before or one.after.startswith(("[", "(")):
         return f"({kind})@"
-    held = _plain(one.kind)
+    held = plain(one.kind)
     is_float = held in _FLOATS or re.sub(r"\bconst\b\s*", "", one.before).strip() in _FLOATS
     if is_float and kind not in _FLOATS or isinstance(held, tuple):
         return f"*({kind}*)&@"  # the draft has its bits; so with a class or an enumeration
@@ -110,7 +78,7 @@ def _seen_as(kind: str, one: Parameter, word: int = 0) -> str:
 def _returns(body: str, prototype: Prototype, place: str) -> str:
     """What the draft gives back, in the type that the function has. `place` is the local variable that
     stands for the object, if there is one."""
-    result = prototype.result
+    result, given_type = prototype.result, prototype.given
     is_nothing = not result or result.split()[0] == "void" and "*" not in result
 
     def given(match: re.Match) -> str:
@@ -126,40 +94,36 @@ def _returns(body: str, prototype: Prototype, place: str) -> str:
             return f"{{ {value}; return {place}; }}"
         if prototype.gives_object:
             return f"return {place};" if place else f"return *({result}*)({value});"
-        if value.startswith(f"({result})"):
+        if value.startswith(f"({given_type})"):
             return match[0]
         if result.endswith("&"):
-            return f"return *({result[:-1].rstrip()}*)({value});"
-        is_cast = result.endswith("*") or prototype.gives_enum
-        return f"return ({result})({value});" if is_cast else match[0]
+            return f"return *({result[:-1].rstrip()}*{prototype.after})({value});"
+        is_cast = "*" in result or prototype.gives_enum
+        return f"return ({given_type})({value});" if is_cast else match[0]
 
     return _RETURN.sub(given, body)
 
 
 def with_prototype(
     code: str, prototype: Prototype, local_names: Mapping[str, str], kinds: tuple[str, ...],
-    name_for: Callable[[str], str],
+    name_for: Callable[[str], str], is_x86: bool = True,
 ) -> str:  # fmt: skip
     """The draft with this head. `kinds` are the types that a reference symbol gives the parameters,
     which name those that the headers do not. A value that only the draft takes for a parameter, such as
-    the second word of a class that is one, becomes a local variable without a value."""
+    a register in which nothing is given, becomes a local variable without a value."""
     code, aside = masked(code)
     comments, head, body = split_head(code)
+    ahead, listed = draft_parameters(head)
+    draft = Draft(ahead, listed)
+    known, body_words = set(draft.names), set(_WORDS.findall(body))
+    more = [name for name in dict.fromkeys(_UNNAMED_USE.findall(body)) if name not in known]
+    typed = [(one.name, f"{one.before}{'*' * bool(one.after)}") for one in listed] + [(name, "int") for name in more]
+    drafts = [(name, kind, *place) for (name, kind), place in zip(typed, places(draft, prototype, more, is_x86))]
+    if not prototype.is_member and "this" in body_words - known:
+        drafts.append(("this", "void*", NOTHING, 0))
+    drafts = [(local_names.get(name, name), *rest) for name, *rest in drafts if (name, rest[1]) != ("this", THIS)]
     for old, new in local_names.items():
-        head, body = (re.sub(rf"\b{re.escape(old)}\b", new, text) for text in (head, body))
-    draft = parameter_list(head.partition("(")[2].rpartition(")")[0])
-    draft = [one for one in draft if not re.search(r"\bthis$", one.text)]
-    has_this = prototype.is_member and not re.search(r"\bthis\b", head)
-    # Zword lists a register that is read first, though most functions are given nothing in one.
-    stray = [] if prototype.has_registers else [one for one in draft if one.name in _REGISTERS]
-    draft = [one for one in draft if one not in stray]
-    places = _places(prototype, len(draft), bool(_SLOT.search(head)))
-    places += [(len(prototype.parameters), 0)] * (len(draft) + len(stray) - len(places))  # those that are none
-    drafts = [(one.name, f"{one.before}{'*' * bool(one.after)}", *at) for at, one in zip(places, draft + stray)]
-    known = {name for name, *_ in drafts}
-    for number in dict.fromkeys(_UNNAMED.findall(body)):  # used, but not in the head
-        if f"param_{number}" not in known:
-            drafts.append((f"param_{number}", "int", max(int(number) - 1 - has_this, 0), 0))
+        body = re.sub(rf"\b{re.escape(old)}\b", new, body)
     names = {name for name, *_ in drafts if name}
     taken = set(_WORDS.findall(body)) - names | KEYWORDS
 
@@ -183,11 +147,13 @@ def with_prototype(
     for name, kind, at, word in drafts:
         if not name or not re.search(_USE.format(names=name), body):
             continue
-        if at >= len(parameters) or at >= 0 and parameters[at].before == "...":
+        if at is NOTHING:
             uses[name] = fresh(name_for(kind))
             locals_.append(f"{kind} {uses[name]};")
             continue
-        if at < 0:
+        if at == THIS:
+            is_same, seen = False, f"({kind})this"
+        elif at == RESULT:
             is_same, seen, is_placed = False, f"({kind})&{place}", True
             locals_.append(f"{re.sub(r'^const ', '', prototype.result)} {place};")
         else:
@@ -195,7 +161,7 @@ def with_prototype(
             is_same = seen == parameters[at].name
         uses[name] = seen
         if not is_same and re.search(WRITTEN.format(name=name), own):
-            uses[name] = fresh(name_for(kind))
+            uses[name] = fresh("cursor" if at == THIS else name_for(kind))
             locals_.append(f"{kind} {uses[name]} = {seen};")
 
     def used(match: re.Match) -> str:
