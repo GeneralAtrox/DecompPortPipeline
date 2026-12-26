@@ -13,11 +13,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import dp
+from compilers import sh2_drivers, x360_drivers
 from core import onboard_gates, prepare_gates, stamp, wave_cli
 from core.header_compile import HeaderCompiler
 from core.run_scope import TEMP_SCOPE, compiler_timeout, own_key
+from matching import m68k_msvc
 from matching.multi_ver import CompileJob
 from matching.variant_compile import CompilerBackend
+from modes import mode_c_zword
+from symbols import cold_fixtures
 from symbols.plant_report import PlantReport
 
 Checks = dict[str, bool]
@@ -33,7 +37,37 @@ def _patience() -> dict[str, float]:
         "a source": CompileJob(toolchain, (), "", None), "a header": HeaderCompiler("V1", toolchain, ()),
         "a variant": CompilerBackend(toolchain, ("/c", "{src}")),
     }  # fmt: skip
-    return {name: job.timeout_s for name, job in jobs.items()}
+    waits = {name: job.timeout_s for name, job in jobs.items()}
+    xenon = x360_drivers.XenonCompiler("probe", Path(), (), None)
+    sh2 = sh2_drivers.Sh2Compiler("probe", "shc", ())
+    with x360_drivers.staged(xenon) as xbox, sh2_drivers.staged(sh2) as sh:
+        waits["a direct Xenon stage"] = x360_drivers.Stage(xenon, xbox.folder).timeout_s
+        waits["a direct SH-2 stage"] = sh2_drivers.Stage(sh2, sh.folder).timeout_s
+        waits.update(_compiler_waits(xbox, sh))
+    return waits
+
+
+def _compiler_waits(xbox: x360_drivers.Stage, sh: sh2_drivers.Stage) -> dict[str, float]:
+    """Observe the actual wait arguments without requiring installed toolchains."""
+    folder = xbox.folder
+    tool = folder / "cl.exe"
+    result = folder / "work.obj"
+    result.touch()
+    with (
+        patch.object(x360_drivers, "ProcessTree"), patch.object(sh2_drivers, "ProcessTree"),
+        patch.object(m68k_msvc, "ProcessTree"), patch.object(subprocess, "Popen") as start,
+        patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)) as run,
+        patch.object(mode_c_zword, "vet_tool", return_value=tool),
+    ):  # fmt: skip
+        xbox._run("cl.exe", ())
+        sh._write("", {})
+        sh._run(["shc.exe"])
+        m68k_msvc.run_compiler(m68k_msvc.Toolset(tool, ()), folder, ())
+        cold_fixtures._run([tool], folder, result)
+        mode_c_zword.visual_cpp(tool)("", folder)
+        calls = start.return_value.wait.call_args_list + run.call_args_list
+        drivers = ("Xenon", "SH-2", "MC68000", "cold fixtures", "Mode C")
+        return {name: call.kwargs["timeout"] for name, call in zip(drivers, calls, strict=True)}
 
 
 _RUNNERS = {
@@ -113,8 +147,16 @@ def host_plants(_: Path) -> tuple[Checks, Checks]:
             controls["a short job finishes under a huge limit"] = False
         given = CompileJob(SimpleNamespace(binaries=()), (), "", None, timeout_s=0.5)
         controls["a job that names its own limit keeps it"] = given.timeout_s == 0.5
+        with x360_drivers.staged(x360_drivers.XenonCompiler("probe", Path(), (), None), timeout_s=0.5) as xbox:
+            controls["a Xenon stage keeps its own limit"] = xbox.timeout_s == 0.5
+        with sh2_drivers.staged(sh2_drivers.Sh2Compiler("probe", "shc", ()), timeout_s=0.5) as sh:
+            controls["an SH-2 stage keeps its own limit"] = sh.timeout_s == 0.5
         for text in ("nan", "inf", "-1", "soon", "1"):
             os.environ["DP_COMPILER_TIMEOUT_S"] = text
             controls[f"{text!r} is no such limit"] = _patience() == usual
-    controls["without a suite the limits are the usual ones"] = usual == {"a source": 60.0, "a header": 60.0, "a variant": 30.0}
+    controls["without a suite the limits are the usual ones"] = usual == {
+        "a source": 60.0, "a header": 60.0, "a variant": 30.0, "Xenon": 120.0, "SH-2": 60.0,
+        "a direct Xenon stage": 120.0, "a direct SH-2 stage": 60.0,
+        "MC68000": 60.0, "cold fixtures": 60.0, "Mode C": 60.0,
+    }  # fmt: skip
     return faults, controls

@@ -16,6 +16,7 @@ from typing import Iterator, Sequence
 
 from core.broker_zword import vet_tool
 from core.process_tree import ProcessTree
+from core.run_scope import compiler_timeout
 from core.stamp import compiler_identity_stamp
 from matching.multi_ver import CompilerUnavailable
 from modes.mode_c_zword import VISUAL_STUDIO
@@ -98,6 +99,7 @@ def run_linker(tools: Toolset, folder: Path, program: str, objects: Sequence[str
 
 
 def _run(tools: Toolset, tool: Path, folder: Path, arguments: Sequence[str]) -> tuple[int, str]:
+    timeout_s = compiler_timeout(COMPILE_LIMIT_S)
     log = folder / "log.txt"
     command = [str(tool), *arguments]
     many = any(argument.startswith("/MP") for argument in arguments)
@@ -111,12 +113,12 @@ def _run(tools: Toolset, tool: Path, folder: Path, arguments: Sequence[str]) -> 
             raise CompilerUnavailable(f"{tool.name} cannot start: {error}") from error
         tree = ProcessTree(process, folder)
         try:
-            code = process.wait(timeout=COMPILE_LIMIT_S)
+            code = process.wait(timeout=timeout_s)
         except BaseException as error:
             tree.kill()
             if not isinstance(error, subprocess.TimeoutExpired):
                 raise
-            raise CompilerUnavailable(f"{tool.name}: no result after {COMPILE_LIMIT_S:g} s") from None
+            raise CompilerUnavailable(f"{tool.name}: no result after {timeout_s:g} s") from None
         finally:
             tree.close()
     return code, log.read_bytes().decode("latin-1").strip()

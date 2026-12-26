@@ -174,6 +174,16 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
         ("ppc_32", "ppc32_r3 ppc32_r4 ppc32_r5"), ("ppc_32_be", "r3 r4 r5"),
         ("sh4_le", "r4 r5 r6"), ("arm_32_le", "r0 r1 r2"), ("aarch64", "x0 x1 x2"), ("arm_64_le", "x0 x1 x2"),
         ("mips", "a0 a1 a2"), ("x86_64", "rcx rdx r8"), ("x86_64", "rdi rsi rdx"),
+        ("arm_32_le", "arm_r0 arm_r1 arm_r2"), ("arm", "arm_r0 arm_r1 arm_r2"),
+        ("mips_32_le", "mips32_r4 mips32_r5 mips32_r6"), ("mips_64_be", "mips64_r4 mips64_r5 mips64_r6"),
+        ("mipsel", "mips_r4 mips_r5 mips_r6"), ("r5900", "r5900_r4 r5900_r5 r5900_r6"),
+        ("mips-r5900", "r5900_r4 r5900_r5 r5900_r6"), ("ppc_64_be", "ppc_r3 ppc_r4 ppc_r5"),
+        ("ppc_64_be", "ppu_r3 ppu_r4 ppu_r5"), ("cell_ppu", "ppu_r3 ppu_r4 ppu_r5"),
+        ("ppc_xenon_be", "ppc_r3 ppc_r4 ppc_r5"), ("ppc64le", "ppc64_r3 ppc64_r4 ppc64_r5"),
+        ("sh2_be", "sh2_r4 sh2_r5 sh2_r6"), ("sh4_le", "sh4_r4 sh4_r5 sh4_r6"),
+        ("sh4_le", "sh_r4 sh_r5 sh_r6"), ("aarch64", "aarch64_x0 aarch64_x1 aarch64_x2"),
+        ("arm64", "arm64_x0 arm64_x1 arm64_x2"), ("x86_64", "x86_64_rcx x86_64_rdx x86_64_r8"),
+        ("x86_64", "x86_64_rdi x86_64_rsi x86_64_rdx"),
         ("ppc_32", "param_1 param_2 param_3"), ("sh4_le", "this r5 r6"),
     ):
         label = f"{arch} ({names})"
@@ -183,11 +193,13 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
         bare = starter(arch, names)
         faults[f"{label}: a receiver stays in the draft's head"] = len(bare.partition(")")[0].split(",")) != 2
         controls[f"{label}: a member without a declaration"] = "g((int32_t)this, value, value2)" in bare
+        later = names.split(" ", 1)[1]
+        faults[f"{label}: a later argument becomes this"] = "this" in starter(arch, later, member)
         free = starter(arch, names.rsplit(" ", 1)[0], static)
         controls[f"{label}: a static method keeps both arguments"] = "g(a, b)" in free
     wide = starter("x86_64", "rcx rdx r8", member, "?Mix@Hut@@QEAAHHH@Z", "int64_t")
     controls["a Win64 MSVC member keeps its pointer width"] = "g((int64_t)this, a, b)" in wide
-    for arch, names in (("ppc_32_be", "r4 r5"), ("arm", "r3"), ("sh4_le", "r5 r6")):
+    for arch, names in (("arm", "r3"), ("sh4_le", "ppc_r4 ppc_r5"), ("ppc_32_be", "sh4_r4 sh4_r5")):
         faults[f"{arch}: a later register is taken for this"] = "this" in starter(arch, names, member)
     for arch, names in (
         ("ppc_32", "r3 r4 r5 r6 r7 r8 r9 r10 stack_8"),

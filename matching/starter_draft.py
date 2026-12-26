@@ -26,7 +26,11 @@ _PLACE_OF_THIS = r"\(\s*((?:%s)*)([A-Za-z_][\w: ]*?[\s*&]+)(%s)\s*(?:,\s*|(?=\))
 _THIS_ON_STACK = re.compile(_PLACE_OF_THIS % (r"[^(),]*\b(?:ecx|edx)\s*,\s*", r"[A-Za-z_]\w*"))
 _NO_FIRST_WORD = re.compile(r"ecx|edx|this|stack_(?!4$)\w+|param_(?!1$)\d+|arg(?!_?0$)\w+")
 _MACHINE_NAME = r"param_\d+|arg_?\d+|stack_[0-9a-f]+"
-_REGISTER = r"ppc32_r(?:[3-9]|10)|r(?:[0-9]|10|cx|dx|di|si)|x[0-7]|a[0-3]"
+_REGISTER = (
+    r"r(?:[0-9]|10)|arm_r[0-3]|(?:aarch64_|arm64_)?x[0-7]|sh[24]?_r[4-7]"
+    r"|a[0-7]|mips(?:32)?_r[4-7]|(?:mips64|r5900)_r(?:[4-9]|1[01])"
+    r"|(?:ppc(?:32|64)?|ppu)_r(?:[3-9]|10)|(?:x86_64_)?r(?:cx|dx|di|si|8|9)"
+)
 _TYPE_WORDS = _QUALIFIERS | _PLAIN_NAMES.keys() | frozenset(
     "union new delete default case switch this operator template register".split()
 )

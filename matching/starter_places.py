@@ -160,17 +160,17 @@ def _in_registers(laid: Laid, items: list[int]) -> tuple[list[int], list[int]]:
 
 def _receiver(arch: str, name: str) -> bool:
     """The first integer argument register. In particular, r4 is first on SH and second on PowerPC."""
-    if arch.startswith("ppc"):
-        return name in ("ppc32_r3", "r3")
+    if arch.startswith(("ppc", "powerpc", "ppu", "cell_ppu", "xenon")):
+        return name in ("r3", "ppc_r3", "ppc32_r3", "ppc64_r3", "ppu_r3")
     if arch.startswith("sh"):
-        return name == "r4"
+        return name in ("r4", "sh_r4", "sh2_r4", "sh4_r4")
     if arch.startswith(("arm_64", "arm64", "aarch64")):
-        return name == "x0"
+        return name in ("x0", "aarch64_x0", "arm64_x0")
     if arch.startswith("arm"):
-        return name == "r0"
-    if arch.startswith("mips"):
-        return name == "a0"
-    return arch == "x86_64" and name in ("rcx", "rdi")
+        return name in ("r0", "arm_r0")
+    if arch.startswith(("mips", "r5900")):
+        return name in ("a0", "mips_r4", "mips32_r4", "mips64_r4", "r5900_r4")
+    return arch == "x86_64" and name in ("rcx", "rdi", "x86_64_rcx", "x86_64_rdi")
 
 
 def _in_order(draft: Draft, laid: Laid, arch: str, has_more: bool) -> list[Place]:
