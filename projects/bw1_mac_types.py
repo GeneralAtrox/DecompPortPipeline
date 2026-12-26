@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import re
-from functools import lru_cache
+from functools import cache, lru_cache
 
 BUILTIN = {"void", "bool", "char", "short", "int", "long", "float", "double", "signed", "unsigned", "wchar_t", "__int64"}
 TYPEDEFS = {
@@ -168,6 +168,12 @@ def class_of(scope):
 @lru_cache(maxsize=None)
 def scope_key(scope):
     return re.sub("_+", "_", "_".join(ALIASES.get(base_name(p), base_name(p)) for p in scope))
+
+
+@cache
+def plain(scope):
+    """A scope without its template arguments, which declarations spell in different ways."""
+    return tuple(base_name(part) for part in scope)
 
 
 def same_scope(ours, mac):

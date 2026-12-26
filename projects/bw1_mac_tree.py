@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 CPP = (".h", ".hpp", ".inl", ".cpp", ".c")
 HEADER_KINDS = CPP[:3]
@@ -15,6 +16,7 @@ _UNIT = re.compile(r"^[^#\n]*Object\(\s*(Matching|NonMatching|Equivalent),\s*\"(
 VENDORED = ("src/GameSpy/", "src/zlib/", "src/jpeg/", "src/mpg123/", "src/bink/", "src/IFC/")
 _TIMEOUT_S = 300.0
 _COMMAND_MAX = 24_000  # characters: Windows takes no command line of 32 768 or more
+_FEW = 32  # files that are read before threads for it would have started
 
 
 def _run(repo, args, data=None):
@@ -66,9 +68,11 @@ class Tree:
         if not paths:
             return
         if self.rev is None:
-            for path in paths:
-                file = self.repo / path
-                self.cache[path] = file.read_text(encoding="utf-8", errors="replace") if file.is_file() else ""
+            if len(paths) < _FEW:
+                self.cache.update(zip(paths, map(self._read, paths)))
+                return
+            with ThreadPoolExecutor() as pool:  # Windows takes its time to open a file
+                self.cache.update(zip(paths, pool.map(self._read, paths)))
             return
         done = _run(self.repo, ["cat-file", "--batch"], "".join(f"{self.rev}:{p}\n" for p in paths).encode())
         if done.returncode:
@@ -86,6 +90,17 @@ class Tree:
             self.cache[path] = data[at:at + size].decode("utf-8", errors="replace").replace("\r\n", "\n")
             at += size + 1
 
+    def _read(self, path):
+        try:
+            with open(os.path.join(self.repo, path), encoding="utf-8", errors="replace") as file:
+                return file.read()
+        except (FileNotFoundError, NotADirectoryError):
+            return ""
+        except PermissionError:  # what Windows says of a folder
+            if os.path.isdir(os.path.join(self.repo, path)):
+                return ""
+            raise
+
     def text(self, path):
         self.load([path])
         return self.cache[path]
@@ -101,10 +116,14 @@ class Tree:
         return sorted((p for p in found if p.count("/") in (2, 3)), key=lambda p: (p.count("/"), p))
 
     def grep(self, *args, paths=("src", "include")):
-        """The lines that `git grep` prints. The last argument is the pattern; there may be any number of paths."""
+        """The lines that `git grep` prints. The last argument is the pattern; there may be any number of paths. None is
+        the whole repository, and no path at all is nothing to search."""
+        if paths is not None and not (paths := tuple(paths)):
+            return []
         data = None
         if len(args[-1]) > _COMMAND_MAX // 2:
-            args, data = (*args[:-1], "-f", "-"), args[-1].encode()
+            options = args[:-2] if args[-2:-1] == ("-e",) else args[:-1]  # else git would look for `-f`
+            args, data = (*options, "-f", "-"), args[-1].encode()
         rev = [self.rev] if self.rev else ["--untracked"]
         cut = len(self.rev) + 1 if self.rev else 0
         if self.rev is None:
@@ -112,7 +131,7 @@ class Tree:
             rev = []
         cut = 0 if "-h" in args else cut
         lines = []
-        for batch in _batches(paths, _COMMAND_MAX - sum(len(arg) + 3 for arg in args)):
+        for batch in [()] if paths is None else _batches(paths, _COMMAND_MAX - sum(len(arg) + 3 for arg in args)):
             lines += [line[cut:] for line in git(self.repo, "grep", *args, *rev, "--", *batch, ok=(0, 1), data=data).splitlines()]
         return lines
 
@@ -138,12 +157,24 @@ def matching_units(tree):
     return units["Matching"] - units["NonMatching"] - units["Equivalent"]
 
 
-def own_headers(touched, before, tree):
-    """The headers of the units that a change edits or marks as Matching: `Room.h` of `Room.cpp`, edited or not."""
-    units = {path for path in touched if not path.endswith(HEADER_KINDS)} | matching_units(tree) - matching_units(before)
+def changed_units(touched, before, tree):
+    """(the .cpp files that a change edits or marks as Matching, those of them that it marks)"""
+    finished = matching_units(tree) - matching_units(before)
+    return {path for path in touched if not path.endswith(HEADER_KINDS)} | finished, finished
+
+
+def own_headers(units, tree):
+    """The headers with the names of these .cpp files: `Room.h` of `Room.cpp`, edited or not."""
     paths = [re.sub(r"\.\w+$", kind, path) for path in sorted(units) for kind in HEADER_KINDS]
     tree.load(paths)
     return {path for path in paths if ours(path) and tree.text(path)}
+
+
+def is_edited(added, d):
+    """Whether one of these lines, a set or a range of them, is in the head of a declaration."""
+    if isinstance(added, range):
+        return d.start < added.stop and d.head_end >= added.start
+    return not added.isdisjoint(range(d.start, d.head_end + 1))
 
 
 def strip_line_comment(line):

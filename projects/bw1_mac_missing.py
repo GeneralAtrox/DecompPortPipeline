@@ -9,11 +9,11 @@ import re
 from collections import Counter
 from functools import cache
 
-from modes.lint_scope import file_scope
 from projects.bw1_data_lint import is_folded, is_variable, unplaced
 from projects.bw1_mac_null import is_header, is_out_of_class, line_guards
 from projects.bw1_mac_source import use_word
-from projects.bw1_mac_types import base_name, class_of
+from projects.bw1_mac_tree import is_edited
+from projects.bw1_mac_types import class_of, plain
 
 LIBRARIES = ("include/", "src/P5/")  # headers that came with a library, which have no addresses
 _NOT_OURS = re.compile(r"\b(?:friend|typedef|dllimport)\b")  # declared by its class, a type, or in another program
@@ -23,12 +23,6 @@ _OWN_COPY = re.compile(r"\b(?:static|const)\b")  # at file scope in a header: ea
 _PURE = re.compile(r"=\s*0\s*$")
 
 
-@cache
-def plain(scope):
-    """A scope without its template arguments, which declarations spell in different ways."""
-    return tuple(base_name(part) for part in scope)
-
-
 def item(d):
     """What a declaration is about."""
     return d.kind, plain(d.scope), d.name
@@ -36,6 +30,17 @@ def item(d):
 
 def signature(d):
     return item(d), tuple(d.params or ()), d.const
+
+
+def places(source):
+    """({signature: how many declarations of it have an address comment, or have none}, the same for each `#if`)"""
+    if source.placing is None:
+        guards = line_guards(source)[0]
+        placed, bare = Counter(), Counter()
+        for d in source.decls:
+            (placed if d.comments else bare).update((signature(d), (signature(d), guards[d.start])))
+        source.placing = placed, bare
+    return source.placing
 
 
 def search_word(d):
@@ -62,74 +67,86 @@ class MissingChecks:
     """The part of `Checker` that looks at declarations without an address comment."""
 
     def start_missing(self):
-        self.bare = cache(self.bare)
+        self.bare, self.bare_before = cache(self.bare), cache(self.bare_before)
 
     def bare(self, path):
         """[(Decl, level)] of the declarations of a file that have no address comment and may need one."""
-        source = self.source(path)
+        return self.bare_of(self.source(path), path)
+
+    @staticmethod
+    def bare_of(source, path):
         if path.startswith(LIBRARIES):
             return []
         if not is_header(path):
             externs = [d for d in source.decls if d.kind == "data" and not d.comments and _EXTERN.search(d.head) and "=" not in d.head]
             return [(d, "error") for d in unplaced(source)] + [(d, "review") for d in externs if not _NOT_OURS.search(d.head)]
-        outer = ""
-        found = []
-        for d in source.decls:
-            if d.comments or d.kind not in ("function", "data"):
-                continue
-            in_class = False
-            if is_variable(d):  # nothing else asks for it, and it is slow to find out
-                outer = outer or file_scope(source.text)
-                in_class = outer[d.offset].isspace()
-            if level := header_level(d, in_class):
-                found.append((d, level))
-        return found
+        decls = [d for d in source.decls if not d.comments and d.kind in ("function", "data")]
+        return [(d, level) for d in decls if (level := header_level(d, d.in_class))]
 
     def missing(self, path):
         """[(Decl, level, why)] of those that the change adds, edits or takes the comment from."""
-        added = self.touched[path][0]
+        added = self.touched.get(path, ((), ()))[0] or set()
         found = []
         for d, level in self.bare(path):
-            if any(n in added for n in range(d.start, d.head_end + 1)):
-                if self.was_bare(path, d):
+            if is_edited(added, d):
+                if self.was_bare(path, d, level):
                     found.append((d, "review", "it had none before either"))
                 else:
                     found.append((d, level, ""))
-            elif self.lost_comments(path) and any(o.comments and signature(o) == signature(d) for o in self.before_source(path).decls):
+            elif self.lost_comment(path, d):
                 found.append((d, level, "the change takes it away"))
+            elif level == "error" and self.is_own(self.finishing, path, d.start):
+                found.append((d, "review", "configure.py now has its unit as Matching"))
         return found
 
-    def was_bare(self, path, d):
-        """Whether the change only edits a declaration that had no comment before."""
-        if self.before is None:
-            return False
-        same = [o for o in self.before_source(path).declared.get(d.name, ()) if item(o) == item(d)]
-        bare = [o for o in same if not o.comments]
-        if any(signature(o) == signature(d) for o in same):
-            return any(signature(o) == signature(d) for o in bare)
-        return len(bare) >= sum(item(o) == item(d) and not o.comments for o in self.source(path).declared[d.name])
+    def was_bare(self, path, d, level):
+        """Whether the change only edits a declaration that lacked its comment before.
 
-    def lost_comments(self, path):
-        """Whether an address comment of the file as it was is not there any more. No scan: most files keep them all."""
+        One with the same signature is the same declaration. If there was none, d may be one with another signature by
+        now; but every new signature of that name has to come from an old one, those with a comment too: else it is new."""
         if self.before is None:
             return False
-        before, now = (Counter(line.strip() for line in text.split("\n") if "// BW1W" in line)
-                       for text in (self.before.text(path), self.tree.text(path)))
-        return bool(before - now)
+        source, before = self.source(path), self.before_source(path)
+        same = [o for o in before.declared.get(d.name, ()) if item(o) == item(d)]
+        levels = self.bare_before(path)  # one that needed none, as a member that became `static`, did not lack it
+        lacking = [o for o in same if levels.get(id(o)) in ("error", level)]
+        if any(signature(o) == signature(d) for o in same):
+            if not any(signature(o) == signature(d) for o in lacking):
+                return False
+            (_, was), (_, now) = places(before), places(source)
+            keys = signature(d), (signature(d), line_guards(source)[0][d.start])
+            return any(0 < now[key] <= was[key] for key in keys)
+        ours = [o for o in source.declared[d.name] if item(o) == item(d)]
+        kept, known = {signature(o) for o in ours}, {signature(o) for o in same}
+        return sum(signature(o) not in kept for o in lacking) >= sum(signature(o) not in known for o in ours)
+
+    def bare_before(self, path):
+        """{id of a Decl: its level} of those that lacked a comment before the change."""
+        return {id(d): level for d, level in self.bare_of(self.before_source(path), path)}
+
+    def lost_comment(self, path, d):
+        """Whether this very declaration had an address comment before the change, however that was spelled. The same
+        comment above another declaration does not make up for it."""
+        if self.before is None:
+            return False
+        (was, bare_was), (now, bare_now) = places(self.before_source(path)), places(self.source(path))
+        whole, own = signature(d), (signature(d), line_guards(self.source(path))[0][d.start])
+        return was[whole] > now[whole] or was[own] > now[own] and bare_now[own] > bare_was[own]
 
     def missing_words(self):
         """What to look for in the tree at once, for `placed`."""
-        return {search_word(d) for path in self.touched for d, _, _ in self.missing(path)}
+        return {search_word(d) for path in {*self.touched, *self.finishing} for d, _, _ in self.missing(path)}
 
     def check_missing(self, source):
         for d, level, why in self.missing(source.path):
-            others = [(s, o) for s, o in self.corpus.declarations(d.name, class_of(d.scope), search_word(d)) if o is not d and self.is_same(source, d, s, o)]
+            named = self.corpus.declarations(d.name, class_of(d.scope), search_word(d), plain(d.scope))
+            others = [(s, o) for s, o in named if o is not d and self.is_same(source, d, s, o)]
             if self.is_placed(d, [o for _, o in others]):
                 continue
             is_member = bool(d.scope[len(d.within):])
             if is_member and not is_header(source.path):
                 headers = [(s, o) for s, o in others if is_header(s.path)]
-                if any(o is one for s, o in headers if s.path in self.touched for one, _, _ in self.missing(s.path)):
+                if any(o is one for s, o in headers if s.path in self.touched or s.path in self.finishing for one, _, _ in self.missing(s.path)):
                     continue  # said there
                 if headers:
                     why = why or f"nor has its declaration ({headers[0][0].path}:{headers[0][1].start})"

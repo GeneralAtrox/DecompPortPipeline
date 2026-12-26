@@ -26,10 +26,13 @@ ERROR (exit 1):
   inline-marked-null   `null` on an inline function that a function with a Mac address calls
 REVIEW (exit 0, or 1 with --strict):
   missing-slot   an address comment without a Mac slot that the change did not edit, on a declaration that it did or in the
-                 own header of a unit (`Room.h` of `Room.cpp`) that it edits or marks as Matching in configure.py. A
-                 bad-address in that header is an ERROR
+                 own header of a unit that it edits or marks as Matching in configure.py: `Room.h` of `Room.cpp`, and
+                 another header the classes whose methods that file defines, or only those methods where the header has a
+                 .cpp file of its own name. A bad-address there is an ERROR
   missing-address  the same on an edited declaration that had none before, an `extern` in a .cpp file, a pure virtual, a
-                 template, or an inline function outside of a class: many of these have none in the project
+                 template, or an inline function outside of a class: many of these have none in the project. Also any
+                 other declaration without one in the own header of a unit that the change marks as Matching, where a
+                 wrong `null` or `inlined` counts too, as it does on an edited line
   false-null     the same, where only the name agrees: another template instance, or parameters that do not fit
   unparsed       `null`/`inlined` on something this script cannot name: check it by hand
   moved          `null`/`inlined`, but a similarly named class or function on Mac is still unclaimed
@@ -42,8 +45,9 @@ REVIEW (exit 0, or 1 with --strict):
   inline-marked-null   `null` on an inline function that the Windows binary calls
   unjustified-null     `null` on a function that a function with a Mac address calls; without the Windows binary also
                  one that nothing in the sources calls although 1.00, linked with /OPT:REF, kept it. Also `null` on
-                 data that a function with a Mac address uses, unless that build folded the constant into its code
-  callees        functions the Mac body calls and ours does not name, and the reverse
+                 data that a function with a Mac address uses, but for a `static const` number, which that build folds
+  callees        functions the Mac body calls and ours does not name, and the reverse. CodeWarrior puts our inline functions
+                 into their caller, and those that a header says are `inlined`: what these call out of line has to be there
   untouched      the same faults on lines of a touched file that the change did not edit: never fail; the first few
                  of the unit's own header are listed, the rest counted (-v lists all)
 CHECKLIST        names Mac cannot confirm (`null` functions and data, new #defines): list them in the PR description
@@ -73,7 +77,7 @@ if not __package__:  # run by its path: the folder above `projects` is what it i
 
 from projects.bw1_mac_check import Checker
 from projects.bw1_mac_symbols import MAC_BINARY
-from projects.bw1_mac_tree import Tree, changed_lines, commit_of, git, merge_base, ours, own_headers
+from projects.bw1_mac_tree import Tree, changed_lines, changed_units, commit_of, git, merge_base, ours
 
 
 def print_entries(title, entries, limit=None):
@@ -129,12 +133,12 @@ def main(argv=None):
     else:
         touched = changed_lines(repo, old, new)
     tree, before = Tree(repo, new), None if args.all else Tree(repo, old)
-    companions = own_headers(touched, before, tree) if before else set()
-    if not touched and not companions:
+    units, finished = changed_units(touched, before, tree) if before else ((), ())
+    if not touched and not units:
         print(f"mac-crosscheck: {what}: no changed sources. PASS ({time.monotonic() - start:.1f}s)")
         return 0
 
-    checker = Checker(repo, tree, touched, args, main_checkout, before, companions)
+    checker = Checker(repo, tree, touched, args, main_checkout, before, units, finished)
     checker.run()
 
     print_entries("ERROR", checker.errors)
@@ -154,9 +158,9 @@ def main(argv=None):
         print(f"SKIPPED: callee check of {checker.skipped_callees} function(s), no Mac binary ({', '.join(MAC_BINARY.values())})")
     if checker.skipped_pe:
         print(f"SKIPPED: Windows PE xref check of {len(checker.skipped_pe)} symbol(s) ({checker.missing_binaries()})")
-    if checker.checklist:
+    if checker.listed:
         print("CHECKLIST for the PR description: names Mac cannot confirm")
-        for kind, path, line, text in checker.checklist:
+        for kind, path, line, text in checker.listed:
             print(f"  {'Mac null' if kind == 'null' else '#define '}  {text}  ({path}:{line})")
     failed = bool(checker.errors) or (args.strict and bool(checker.reviews))
     print(f"mac-crosscheck: {what}: {len(touched)} file(s), {len(checker.errors)} error(s), {len(checker.reviews)} review item(s)."

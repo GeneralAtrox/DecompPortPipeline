@@ -11,7 +11,6 @@ from collections.abc import Callable, Iterator, Mapping
 from functools import cache
 from pathlib import Path, PurePosixPath
 
-from modes.lint_scope import file_scope
 from modes.lint_text import Finding, joined
 from projects.bw1_mac_source import Decl, Source
 from projects.bw1_mac_types import base_name
@@ -24,6 +23,10 @@ _WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|siz
 # `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
 # has one, as `static const float` has: the code loads it from there.
 _CONSTANT = re.compile(rf"(?=[^=]*\bconst\b)\s*(?:{_WORDS}\b[\s(]+)+\w+[\s)]*=(?!=)", re.ASCII)
+# One number, whose value the text gives: nothing that takes a call or a variable to find it, and no array or pointer.
+_VALUE = (r"(?:0[xX][\da-fA-F]++|\.?\d[\w.]*+(?:(?<=[eE])[+-]\d++[fFlL]?)?|'[^']*'|[-+*/%~|&^<>()\s]"
+          r"|\b(?:true|false|[A-Z][A-Z\d_]+|k[A-Z]\w*|unsigned|int|float|double|char|short|long)\b)++")
+_NUMBER = re.compile(rf"(?=[^=]*\bconst\b)(?:(?:{_WORDS}|float|double)\s+)+\w+\s*=(?!=){_VALUE}", re.ASCII)
 # `static Point Centre(0.0f, 1.0f);`: a value stands where a function would have the type of a parameter.
 _CONSTRUCTED = re.compile(r"\w\s*\(\s*(?:[-\"'&]|\.?\d)")
 
@@ -35,6 +38,11 @@ def is_variable(d: Decl) -> bool:
 def is_folded(d: Decl) -> bool:
     """Whether d is a constant that the compiler puts into the code, so that it has no place of its own."""
     return d.kind == "data" and bool(_CONSTANT.match(d.head))
+
+
+def is_number(d: Decl) -> bool:
+    """Whether d is one number that no other file sees: Mac's compiler folds those of `float` too."""
+    return d.kind == "data" and bool(_NUMBER.fullmatch(d.head.strip()))
 
 
 def _read(path: str, text: str) -> Source:
@@ -54,12 +62,8 @@ def _class_of(d: Decl) -> str:
 
 def unplaced(source: Source) -> Iterator[Decl]:
     """The variables that a source defines at file scope without an address comment above them."""
-    outer = ""
     for d in source.decls:
-        if d.comments or d.template or not is_variable(d):
-            continue
-        outer = outer or file_scope(source.text)
-        if outer[d.offset].isspace():
+        if d.comments or d.template or d.in_class or not is_variable(d):
             continue  # what stands inside a class has its place there
         is_extern = bool(re.search(r"\bextern\b", d.head)) and "=" not in d.head
         if not is_extern and not is_folded(d):

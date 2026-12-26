@@ -14,19 +14,24 @@ import ast
 import operator
 import re
 from collections.abc import Iterable, Iterator, Mapping
+from functools import cache
 from pathlib import PurePosixPath
 
 from modes.lint_text import Finding, comments, joined, line_of
 from projects.bw1_mac_data_use import is_data_use
 from projects.bw1_mac_pe import DLL_BASE
 from projects.bw1_mac_source import FUNCTION, Decl, Source, use_word
-from projects.bw1_mac_types import base_name
+from projects.bw1_mac_types import plain
 
 HEADERS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
 _SLOT = re.compile(r"\b(BW1(?:W(?:\d{3}|CI)|M(?:\d{3}|CI119))):?\s+(0x[0-9a-fA-F]{1,8}|[0-9a-fA-F]{8}|null|inlined|purecall)\b")
 _HEX = re.compile(r"(?:0x)?[0-9a-fA-F]{1,8}")
 _INCLUDE_GUARD = re.compile(r"!\s*defined\s*\(?\s*\w*(?:_H_{0,2}|_HPP|_INCLUDED\w*)\s*\)?", re.IGNORECASE)
 _NOT_A_TYPE = re.compile(r"\b(?:return|else|case|new|and|or|not|throw|do)$|&&$|\*\s*$|&$")
+_CALL = re.compile(r"\s*(?:<[^<>;(){}]*>\s*)?\(")
+_QUALIFIED = re.compile(r"(\w*)(?:<[^<>;(){}]*>)?\s*::\s*$")
+_MEMBER_OF = re.compile(r"(\w*)\s*(?:\.|->)\s*$")
+_TYPE_AT_END = re.compile(r"[\w>*&]$")
 _PP = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 _INLINE_KW = re.compile(r"\b(?:inline|__inline|__forceinline)\b")
 _WIN_PATH_CAMEL = re.compile(
@@ -41,6 +46,7 @@ _AST_OPS = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, as
 _DEFINED = re.compile(r"\bdefined\s*\(\s*([A-Za-z_]\w*)\s*\)|\bdefined\s+([A-Za-z_]\w*)")
 
 
+@cache
 def is_windows_only_path(path: str) -> bool:
     """True if `path` names a Windows-only subsystem (Win32, DirectX, D3D, LHWin, etc.). Mac has all of LHDLL."""
     return any(
@@ -100,10 +106,10 @@ def guards_by_line(whole: str) -> tuple[list[tuple[str, ...]], set[int]]:
     """([the `#if` conditions around each line, from line 1], the lines of `#elif`, `#else` and `#endif`)"""
     lines = whole.split("\n")
     guards: list[tuple[str, ...]] = [()] * (len(lines) + 1)
-    breaks, stack = set(), []
+    breaks, stack, around = set(), [], ()
     for num, raw in enumerate(lines, 1):
-        guards[num] = tuple(active for active, _ in stack)
-        if not (m := _PP.match(raw)):
+        guards[num] = around
+        if "#" not in raw or not (m := _PP.match(raw)):
             continue
         kw, rest = m[1], re.sub(r"//[^\n]*|/\*.*?\*/", " ", m[2], flags=re.DOTALL).strip()
         if kw in ("ifdef", "ifndef"):
@@ -121,12 +127,13 @@ def guards_by_line(whole: str) -> tuple[list[tuple[str, ...]], set[int]]:
         elif kw == "endif" and stack:
             breaks.add(num)
             stack.pop()
+        around = tuple(active for active, _ in stack)
     return guards, breaks
 
 
 def line_guards(source: Source) -> tuple[list[tuple[str, ...]], set[int]]:
     if source.guards is None:
-        source.guards = guards_by_line("\n".join(source.lines))
+        source.guards = guards_by_line(source.whole)
     return source.guards
 
 
@@ -135,6 +142,7 @@ def slots(line: str) -> list[tuple[str, str]]:
     return _SLOT.findall(line)
 
 
+@cache
 def is_header(path: str) -> bool:
     return PurePosixPath(path.replace("\\", "/")).suffix.lower() in HEADERS
 
@@ -158,7 +166,7 @@ def is_pure_virtual_decl(d: Decl, waddr: str = "") -> bool:
 
 
 def _scope(d: Decl) -> tuple[str, ...]:
-    return tuple(base_name(part) for part in d.scope)
+    return plain(d.scope)
 
 
 class Corpus:
@@ -178,6 +186,10 @@ class Corpus:
         word = use_word(d)
         return [(s, o) for s in self.having(word) for o in s.declared.get(d.name, ())] if word else []
 
+    def siblings(self, d: Decl) -> list[tuple[Source, Decl]]:
+        """Every declaration of d's name in d's own class, d too."""
+        return [(s, o) for s, o in self.named(d) if _scope(o) == _scope(d)]
+
     def is_used(self, d: Decl) -> bool:
         """Whether anything but a declaration spells d's name. Another class's method of that name counts too."""
         word = use_word(d)
@@ -190,7 +202,7 @@ class Corpus:
             return [v for n in one.comments for build, v in slots(where.lines[n - 1]) if build == mac_build]
 
         if not (found := words(source, d)):
-            others = [(s, o) for s, o in self.named(d) if o is not d and o.comments and _scope(o) == _scope(d)]
+            others = [(s, o) for s, o in self.siblings(d) if o is not d and o.comments]
             same = [(s, o) for s, o in others if (o.params, o.const) == (d.params, d.const)] or others
             found = words(*same[0]) if len(same) == 1 else []
         return any(map(_HEX.fullmatch, found))
@@ -251,18 +263,20 @@ class Corpus:
 
     @staticmethod
     def _calls(source: Source, at: int, d: Decl, caller: Decl, sole: bool, scopes: set[tuple[str, ...]]) -> bool:
-        if not re.compile(rf"{d.name}\s*(?:<[^<>;(){{}}]*>\s*)?\(").match(source.text, at):
+        if not source.text.startswith(d.name, at) or not _CALL.match(source.text, at + len(d.name)):
             return False
         before = source.text[max(0, at - 200):at]
         own = _scope(d)[-1] if d.scope else ""
-        if found := re.search(r"(\w*)(?:<[^<>;(){}]*>)?\s*::\s*$", before):
-            return found[1] == own
-        if found := re.search(r"(\w*)\s*(?:\.|->)\s*$", before):
+        ends = before.rstrip()
+        if ends.endswith("::"):
+            return _QUALIFIED.search(before)[1] == own
+        if ends.endswith((".", "->")):
+            found = _MEMBER_OF.search(before)
             if not own or found[1] == "this":
                 return bool(own) and _scope(caller) == _scope(d)
             typed = found[1] and re.search(rf"\b{own}\b[\s*&]*(?:const\b\s*)?\b{found[1]}\b", caller.head + caller.body)
             return sole or bool(typed)
-        if re.search(r"[\w>*&]\s+$|[*&]$", before) and re.search(r"[\w>*&]$", before.rstrip()) and not _NOT_A_TYPE.search(before.rstrip()):
+        if (ends != before or ends.endswith(("*", "&"))) and _TYPE_AT_END.search(ends) and not _NOT_A_TYPE.search(ends):
             return False  # a declaration: `Foo name(...)`
         if own or _scope(caller) in scopes:  # in a class with a method of that name, the method is meant
             return _scope(caller) == _scope(d)

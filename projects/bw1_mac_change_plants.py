@@ -227,10 +227,10 @@ CALLERS = {
 }
 
 
-def _mac_program() -> tuple[bytes, str]:
-    """A PEF container with MAC_CODE, and its symbols.txt."""
-    at, code, symbols = {name: 0x20 * n for n, name in enumerate(MAC_CODE)}, b"", ""
-    for name, calls in MAC_CODE.items():
+def _mac_program(functions: dict[str, tuple[str, ...]] = MAC_CODE) -> tuple[bytes, str]:
+    """A PEF container with these functions, each with what it calls, and its symbols.txt."""
+    at, code, symbols = {name: 0x20 * n for n, name in enumerate(functions)}, b"", ""
+    for name, calls in functions.items():
         words = [0x48000001 | (at[callee] - at[name] - 4 * n) & 0x03FFFFFC for n, callee in enumerate(calls)] + [0x4E800020]
         code += struct.pack(f">{len(words)}I", *words).ljust(0x20, b"\0")
         symbols += f".{name} = .code0:0x{0x01000000 + at[name]:08X}; // type:function size:0x{4 * len(words):X} scope:local\n"

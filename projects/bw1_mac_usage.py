@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from projects.bw1_data_lint import is_number
 from projects.bw1_mac_null import (
     Corpus,
     is_guarded_for,
@@ -23,7 +24,7 @@ from projects.bw1_mac_null import (
 from projects.bw1_mac_pe import DLL_BASE, DLLS, WindowsImages, Xrefs
 from projects.bw1_mac_source import IDENTIFIER, use_word
 from projects.bw1_mac_tree import CPP, VENDORED, matching_units, ours
-from projects.bw1_mac_types import ALIASES, base_name
+from projects.bw1_mac_types import ALIASES, base_name, plain
 
 SMALL = 100  # fewer Mac symbols than this are no real symbols.txt: a class missing there proves nothing
 _ADDRESS = re.compile(r"[0-9a-f]{8}")
@@ -43,7 +44,7 @@ class TreeCorpus(Corpus):
     def index(self):
         """Which files have the words that the null and inlined comments of the touched files are about."""
         checker, words = self.checker, set()
-        for path in checker.touched:
+        for path in {*checker.touched, *checker.finishing}:
             source = checker.source(path)
             for d in source.decls:
                 if any(_ABSENT_WORD.search(source.lines[n - 1]) for n in d.comments) and (word := use_word(d)):
@@ -53,7 +54,7 @@ class TreeCorpus(Corpus):
         self.paths = {word: [] for word in words}
         if checker.args.all:
             for path in checker.touched:
-                for word in words.intersection(IDENTIFIER.findall(checker.tree.text(path))):
+                for word in words & checker.source(path).words():
                     self.paths[word].append(path)
             self._look_outside(words)
         else:
@@ -89,25 +90,30 @@ class TreeCorpus(Corpus):
     def having(self, word):
         return map(self.checker.source, self.files(word))
 
-    def declarations(self, name, around="", word=None):
+    def declarations(self, name, around="", word=None, scope=None):
         """Every declaration of a name, operators included, at least of those in the class `around`. `word` is what a
-        file that has one has to spell, if not the name."""
+        file that has one has to spell, if not the name. With a `scope` those of another one may be left out."""
         if self.checker.args.all:
-            return self._declared(name)
+            return self._declared(name, scope)
         found = map(self.checker.source, (p for p in self.files(word or name) if around in self.checker.tree.text(p)))
         return [(s, o) for s in found for o in s.declared.get(name, ())]
 
     def named(self, d):
         return self._declared(d.name) if self.checker.args.all else super().named(d)
 
-    def _declared(self, name):
+    def siblings(self, d):
+        return self._declared(d.name, plain(d.scope)) if self.checker.args.all else super().siblings(d)
+
+    def _declared(self, name, scope=None):
+        """All of a name, or only those in a scope."""
         if self.by_name is None:
             self.by_name = {}
             for path in self.checker.touched:
                 source = self.checker.source(path)
                 for one in source.decls:
                     self.by_name.setdefault(one.name, []).append((source, one))
-        return self.by_name.get(name, [])
+                    self.by_name.setdefault((one.name, plain(one.scope)), []).append((source, one))
+        return self.by_name.get(name if scope is None else (name, scope), [])
 
     def is_used(self, d):
         return super().is_used(d) or use_word(d) in self.outside
@@ -168,14 +174,14 @@ class NullInlinedChecks:
             known = self.windows(win).by_address.get(int(waddr, 16), ()) if win.startswith("BW1W") and _ADDRESS.fullmatch(waddr) else ()
             if word == "inlined" and (d or known and not any(code for _, code in known)):
                 report("error", "data-inlined", "data can't be inlined: a Mac address, or `null`")  # R1
-            elif word == "null" and d and not self.is_not_on_mac(source, line, d, version, waddr) and (user := self.corpus.live_user(d, version)):
+            elif word == "null" and d and not is_number(d) and not self.is_not_on_mac(source, line, d, version, waddr) and (user := self.corpus.live_user(d, version)):
                 report("review", "unjustified-null", f"{user} has a Mac address and reads this data: check what {user} uses on Mac")  # R8
             return
         if d.kind != "function":
             return
         excluded = self.is_excluded(source, line, version) or is_pure_virtual_decl(d, waddr)
         inline = is_inline_decl(d, waddr) or any(
-            is_inline_decl(o) for _, o in self.corpus.named(d) if o is not d and o.scope == d.scope and o.params == d.params and o.const == d.const)
+            is_inline_decl(o) for _, o in self.corpus.siblings(d) if o is not d and o.scope == d.scope and o.params == d.params and o.const == d.const)
         if word == "inlined":
             if excluded:
                 report("error", "inlined-on-excluded", "that build does not compile it: `null`")  # R2

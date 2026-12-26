@@ -150,6 +150,8 @@ class Symbol:
         return self.raw.startswith(("fn_", "lbl_", "data_", "gap_"))
 
 
+_KEY = re.compile(r"_*[^_<]*(?:_(?!_)[^_<]*)*")
+_MANGLED = re.compile(r".__[\dQCF]")
 SYMBOL = re.compile(r"^(.+?) = \.(\w+):0x([0-9A-Fa-f]+);(?: // type:(\w+)(?: size:0x([0-9A-Fa-f]+))?)?", re.M)
 
 
@@ -190,8 +192,8 @@ class Mac:
                 if symbol.anonymous or not function and raw in code:  # `Foo` beside `.Foo` is its transition vector
                     continue
                 text_name = raw[1:] if raw.startswith(".") else raw
-                keys = {re.match(r"_*[^_<]*(?:_(?!_)[^_<]*)*", text_name).group().lower()}
-                if "__" in text_name[1:] and not re.search(r".__[\dQCF]", text_name):
+                keys = {_KEY.match(text_name).group().lower()}
+                if "__" in text_name[1:] and not _MANGLED.search(text_name):
                     keys.add(text_name.lower())  # a C name with `__` inside
                 self.by_raw[text_name].append(symbol)
                 for key in keys:

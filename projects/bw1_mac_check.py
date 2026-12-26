@@ -9,29 +9,34 @@ from functools import cache
 from projects.bw1_mac_absent import WINDOWS_OF, AbsentChecks
 from projects.bw1_mac_callees import CalleeChecks
 from projects.bw1_mac_missing import MissingChecks
-from projects.bw1_mac_source import WORDS, Source, comment_slots, mac_of, mac_slots
+from projects.bw1_mac_source import VERSION, WORDS, Source, comment_slots, mac_of, mac_slots
 from projects.bw1_mac_symbols import Mac
-from projects.bw1_mac_tree import HEADER_KINDS, ours, strip_line_comment
-from projects.bw1_mac_types import base_name, same_scope
+from projects.bw1_mac_tree import HEADER_KINDS, is_edited, ours, own_headers, strip_line_comment
+from projects.bw1_mac_types import base_name, plain, same_scope
 from projects.bw1_mac_usage import NullInlinedChecks
 from projects.bw1_mac_virtual import OverrideChecks
 
 
 # The parentheses of a macro only open its parameters where they follow its name at once.
 DEFINE = re.compile(r"\s*#\s*define\s+(\w+)(\([^)]*\))?(.*)")
+# What counts in an own header on a line that the change did not edit, and what does only in that of a finished unit.
+_ADDRESS_KINDS = {"missing-slot", "bad-address"}
+_WORD_KINDS = {"false-null", "unjustified-null", "inline-marked-null", "data-inlined", "inlined-on-excluded"}
 _BODY_MAX = 120  # characters of a macro's body in the checklist
 
 
 class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, MissingChecks):
     """`tree` is what is checked and `before` what the change started from; None where there is no change.
-    `companions` are the own headers of the change's units: a comment there without a Mac address, or with a wrong one,
-    counts on a line that the change did not edit too."""
+    `units` are the .cpp files that the change edits or marks as Matching, and `finished` those that it marks. In their own
+    headers a comment without a Mac address, or with a wrong one, counts on a line that the change did not edit too; in
+    those of a finished unit a wrong `null` or `inlined` and a declaration without a comment do so as well."""
 
-    def __init__(self, repo, tree, touched, args, main, before=None, companions=()):
-        self.before, self.companions = before, companions
+    def __init__(self, repo, tree, touched, args, main, before=None, units=(), finished=()):
+        self.before, self.units, self.finished_units = before, units, finished
+        self.companions, self.finishing = {}, {}  # {own header: the lines that are the unit's, or None if all are}
         self.repo, self.tree, self.touched, self.args, self.main = repo, tree, touched, args, main
-        self.errors, self.reviews, self.untouched, self.checklist = [], [], [], []
-        self.notes, self.bodies = [], []
+        self.errors, self.reviews, self.untouched, self.listed = [], [], [], {}  # listed: the checklist, in order
+        self.notes, self.bodies, self.reported = [], [], set()
         self.sources, self.macs, self.windows_symbols, self.by_scope = {}, {}, {}, {}
         self.win_of = dict(WINDOWS_OF)
         self.has_symbols = cache(lambda version: f"config/{version}/symbols.txt" in self.tree.symbol_files(version))
@@ -53,26 +58,68 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
 
     def report(self, level, kind, path, line, text, edited):
         entry = (path, line, kind, text)
-        if not edited and not (path in self.companions and kind in ("missing-slot", "bad-address")):
+        counts = (edited or kind in _ADDRESS_KINDS and self.is_own(self.companions, path, line)
+                  or kind in _WORD_KINDS and self.is_own(self.finishing, path, line))
+        if not counts:
             if level != "note":
                 self.untouched.append(entry)
-        elif entry not in (target := self.errors if level == "error" else self.reviews):
-            target.append(entry)
+        elif (level == "error", entry) not in self.reported:
+            self.reported.add((level == "error", entry))
+            (self.errors if level == "error" else self.reviews).append(entry)
+
+    # -- the own headers of the change's units
+
+    @staticmethod
+    def is_own(headers, path, line):
+        """Whether a line is one of those that count in these own headers."""
+        return path in headers and (headers[path] is None or line in headers[path])
+
+    def own_lines(self, units, paths):
+        """{own header of these units: the lines that are theirs}. All are in `Room.h` of `Room.cpp`. In a header that has no
+        .cpp file of its name, they are those of the classes that a unit defines something of; in one that has another unit
+        for the rest, only those of what this one defines."""
+        found, classes = dict.fromkeys(own_headers(units, self.tree)), self.defined_classes(units)
+        defined = {(plain(d.scope), d.name) for path in units for d in self.source(path).decls if d.scope and (d.body or d.kind == "data")}
+        for path in paths if classes else ():
+            if path in found or not path.endswith(HEADER_KINDS):
+                continue
+            source, lines, spans = self.source(path), set(), {}
+            is_shared = any(self.tree.text(re.sub(r"\.\w+$", kind, path)) for kind in (".cpp", ".c"))
+            for d in source.decls:
+                if d.in_class and (name := base_name(d.scope[0])) in classes and (not is_shared or (plain(d.scope), d.name) in defined):
+                    first, last = min((d.start, *d.comments)), d.head_end
+                    lines.update(d.comments, range(d.start, last + 1))
+                    low, high = spans.get(name, (first, last))
+                    spans[name] = min(low, first), max(high, last)
+            attached = {line for d in source.decls for line in d.comments}
+            lines |= {line for line in source.comments if not is_shared and line not in attached and any(low <= line <= high for low, high in spans.values())}
+            if lines:
+                found[path] = frozenset(lines)
+        return found
 
     # -- address comments
 
     def slots(self, source, line):
         """The Mac slots of an address comment: its own version's first, then any other one that it has. The other game's
         are left out of a checkout without its symbols."""
-        first, *others = comment_slots(source.lines[line - 1])
+        first, *others = map(self.placed, comment_slots(source.lines[line - 1]))
         return [first, *(one for one in others if one.version == first.version or self.has_symbols(one.version))]
+
+    def placed(self, slot):
+        """The slot without what stands in parentheses, if that is a remark and no module: `(found by hand)`. It is one only
+        where the main program has the address. Else it may be a module's name with a typo, and is shown with the fault."""
+        if slot.module is None or slot.word is None or slot.word in WORDS or not self.has_symbols(slot.version):
+            return slot
+        mac = self.mac(slot.version)
+        is_remark = slot.module not in mac.modules and (None, int(slot.word, 16)) in mac.by_address
+        return slot._replace(module=None) if is_remark else slot
 
     def check_file(self, path):
         added, deleted = self.touched[path]
         source = self.source(path)
         attached = set()
         for d in source.decls:
-            head_edited = any(n in added for n in range(d.start, d.head_end + 1))
+            head_edited = is_edited(added, d)
             for line in d.comments:
                 attached.add(line)
                 self.check_comment(source, line, d, line in added, line in added or head_edited)
@@ -87,13 +134,15 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
         self.collect_defines(path, added)
 
     def check_companion(self, path):
-        """The addresses in a unit's own header, which the change does not edit. Whether its `null` is right is not asked."""
+        """The addresses in a unit's own header, which the change does not edit. Of a finished unit all is asked."""
         source = self.source(path)
         owners = {line: d for d in source.decls for line in d.comments}
         for line in source.comments:
-            for slot in self.slots(source, line):
-                if slot.word not in WORDS:
+            for slot in self.slots(source, line) if self.is_own(self.companions, path, line) else ():
+                if slot.word not in WORDS or self.is_own(self.finishing, path, line):
                     self.check_slot(source, line, owners.get(line), slot, False, False)
+        if path in self.finishing:
+            self.check_missing(source)
 
     def check_comment(self, source, line, d, comment_edited, edited):
         for slot in self.slots(source, line):
@@ -101,12 +150,13 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
 
     def check_slot(self, source, line, d, slot, comment_edited, edited):
         version, word, module = slot.version, slot.word, slot.module
-        what = str(d) if d else source.lines[line - 1].strip()
         if word is None:
+            what = str(d) if d else source.lines[line - 1].strip()
             if slot.win.startswith("win") or slot.waddr != "purecall":
                 level = "error" if comment_edited else "review"
+                lack = f"no {version} slot" if len(VERSION.findall(source.lines[line - 1])) < 2 else f"no {version} slot that can be read in every place"
                 self.report(level, "missing-slot", source.path, line,
-                            f"{what}: `{source.lines[line - 1].strip()}` has no {version} slot{self.suggest(d, version)}", edited)
+                            f"{what}: `{source.lines[line - 1].strip()}` has {lack}{self.suggest(d, version)}", edited)
             return
         if d is None:
             if word in ("null", "inlined"):
@@ -118,9 +168,8 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
             return
         if word in WORDS:
             self.check_absent(source, line, d, slot, edited)
-            entry = ("null", source.path, line, what)
-            if word == "null" and edited and d.kind in ("function", "data") and entry not in self.checklist:
-                self.checklist.append(entry)
+            if word == "null" and edited and d.kind in ("function", "data"):
+                self.listed[("null", source.path, line, str(d))] = None
             return
         self.check_symbol(source.path, line, d, version, word, module, edited)
 
@@ -187,7 +236,7 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
     def collect_defines(self, path, added):
         lines = self.source(path).lines
         for line, text in enumerate(lines, 1):
-            if line not in added or not DEFINE.match(text):
+            if "define" not in text or line not in added or not DEFINE.match(text):
                 continue
             end = line
             while text.rstrip().endswith("\\"):
@@ -198,18 +247,21 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
             if len(body) > _BODY_MAX:
                 body = body[:_BODY_MAX].rstrip() + " ..."
             if not name.endswith("_INCLUDED_H") and (body or params):
-                self.checklist.append(("define", path, line, f"{name}{'(...)' if params else ''} {body}".strip()))
+                self.listed[("define", path, line, f"{name}{'(...)' if params else ''} {body}".strip())] = None
 
     def claim(self, line):
         """Which Windows address a comment of the tree gives each of its Mac symbols to."""
-        for win, waddr, version, word, module in mac_slots(line):
+        for win, waddr, version, word, module in map(self.placed, mac_slots(line)):
             if word in WORDS:
                 continue
             if win and mac_of(win) == version:
                 self.live_windows.add((win, waddr))
-            if module and self.has_symbols(version) and module not in self.mac(version).modules:
-                module = None  # a remark
             self.claimed_by[version].setdefault((module, int(word, 16)), set()).add(waddr or None)
+
+    def defined_classes(self, paths):
+        """The outermost scopes of what these .cpp files define."""
+        return {base_name(d.scope[0]) for path in paths for d in self.source(path).decls
+                if d.body and d.scope and not path.endswith(HEADER_KINDS)}
 
     def prepare(self):
         with ThreadPoolExecutor() as pool:
@@ -218,9 +270,10 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
             virtual = pool.submit(self.tree.grep, "-h", "-o", "-E", r"\bvirtual\b[^(]*\(")
             versions = ["BW1M119"]
             loads = [pool.submit(self.mac, v) for v in versions]
-            self.tree.load(self.touched)
+            self.tree.load({*self.touched, *self.units})
             if self.before:
                 self.before.load(self.touched)
+            wanted = self.defined_classes({*self.touched, *self.units})  # parses the files, while git still searches
             for load in loads:
                 load.result()
             for hit in grep.result():
@@ -233,16 +286,13 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
 
         # Headers that declare what the touched .cpp files define.
         self.declarations = defaultdict(list)
-        wanted = set()
-        for path in self.touched:
-            for d in self.source(path).decls:
-                if d.body and d.scope and not path.endswith(HEADER_KINDS):
-                    wanted.add(base_name(d.scope[0]))
         paths = set(self.touched)
         if wanted and not self.args.all:
             names = "|".join(sorted(wanted))
             paths |= {p for p in self.tree.grep("-l", "-E", rf"^\s*(class|struct)\s+(\w+\s+)?({names})\s*(:|\{{|$)") if ours(p)}
         self.tree.load(paths)
+        self.companions = self.own_lines(self.units, paths) if self.units else {}
+        self.finishing = self.own_lines(self.finished_units, paths) if self.finished_units else {}
         for path in sorted(paths):
             source = self.source(path)
             for d in source.decls:

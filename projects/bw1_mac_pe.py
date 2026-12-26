@@ -11,6 +11,7 @@ DLLS = {"LHAudio": "lhaudiodllr.dll", "LHDialog": "lhdialoglib.dll", "LHLog": "l
 DLL_BASE = 0x10000000  # of all four, so an address does not tell which one is meant
 _CODE, _HIGHLOW = 0x20000020, 3
 _REL32 = re.compile(rb"[\xe8\xe9]|\x0f[\x80-\x8f]", re.DOTALL)
+_DISTANCE = struct.Struct("<i").unpack_from
 _NO_DATA = (b".rsrc", b".reloc")
 
 
@@ -54,7 +55,10 @@ class Image:
                     self._scan_words(start, text)
 
     def in_code(self, address: int) -> bool:
-        return any(start <= address < end for start, end in self.code)
+        for start, end in self.code:
+            if start <= address < end:
+                return True
+        return False
 
     def read(self, address: int, size: int) -> bytes:
         for start, text, _, _ in self.sections:
@@ -71,9 +75,11 @@ class Image:
         return {self.base + one for one in found if one and not rva <= one < rva + size}  # else a forwarder's text
 
     def _scan_calls(self, start: int, text: bytes) -> None:
+        low, high = self.code[0][0], max(end for _, end in self.code)
         for m in _REL32.finditer(text, 0, max(0, len(text) - 5)):
-            target = start + m.end() + 4 + int.from_bytes(text[m.end():m.end() + 4], "little", signed=True)
-            if self.in_code(target):
+            at = m.end()
+            target = start + at + 4 + _DISTANCE(text, at)[0]
+            if low <= target < high and self.in_code(target):
                 jump = len(m[0]) == 2  # a conditional jump: a tail call at most, and no call of its own
                 (self.pointers if jump else self.calls).setdefault(target, []).append(start + m.start())
 
