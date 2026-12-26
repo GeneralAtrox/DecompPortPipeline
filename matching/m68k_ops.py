@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Callable
 
 from arch.m68k_decode import AN, DN, IMM, POST, PRE, Operand, Shape, signed
 from matching import m68k_alu as alu
-from matching.m68k_bus import Fault
+from matching.m68k_bus import PRIVILEGE, Fault
 from matching.m68k_ea import WRAP, Code, clocks_of
 
 if TYPE_CHECKING:
@@ -71,7 +71,7 @@ def _between(cpu: M68kCpu, code: Code, size: int, work: alu.Binary, kind: int, *
         return compare
     if kind == DN:
         return cpu.operands.change(code, dest, size, lambda value: work(load(), value))
-    at, read, write = cpu.operands.address(code, dest, size), cpu.bus.read[size], cpu.bus.write[size]
+    at, read, write = cpu.operands.address(code, dest, size), cpu.operands.bus.read[size], cpu.bus.write[size]
 
     def in_memory() -> int:
         first = load()
@@ -128,7 +128,7 @@ def cpu_only(cpu: M68kCpu, done: Callable[[], int]) -> Callable[[], int]:
 
     def checked() -> int:
         if not cpu.system[0] & 0x20:
-            raise Fault("exception 8: privilege violation")
+            raise Fault(PRIVILEGE)
         return done()
 
     return checked
@@ -162,7 +162,7 @@ def _peripheral(cpu: M68kCpu, code: Code, shape: Shape) -> Made:
     """MOVEP: every other byte of a device."""
     op, near, size, after = code.words[0], signed(code.words[1], 16), shape.size, code.after
     d, a, reg, base = cpu.d, cpu.a, op >> 9 & 7, op & 7
-    read, write = cpu.bus.read[1], cpu.bus.write[1]
+    read, write = cpu.operands.bus.read[1], cpu.bus.write[1]
 
     def to_memory() -> int:
         for index, byte in enumerate((d[reg] & (1 << 8 * size) - 1).to_bytes(size, "big")):

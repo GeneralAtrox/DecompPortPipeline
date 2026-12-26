@@ -14,7 +14,8 @@ from typing import Any, Iterator, Literal, Mapping
 
 from matching.m68k_bus import STEADY, Script
 from matching.m68k_cpu import Effect
-from matching.m68k_spec import NUMBER, M68kRoutineSpec, RamFieldSpec, RegInputSpec
+from matching.m68k_spec import NUMBER, M68kRoutineSpec, RamFieldSpec, RegInputSpec, VintSpec
+from matching.m68k_vint import LOOKS, Frame
 from modes.mode_c_vectors import SET_SIZE, Vector, junk
 
 SENTINEL = 0x00FF0000  # where a routine returns to
@@ -43,6 +44,8 @@ class Start:
     scripts: Mapping[int, Script]
     effects: Mapping[int, Effect]
     fill: Literal["zero", "junk"]
+    frames: tuple[Frame, ...] = ()
+    looks: tuple[int, ...] = ()  # for each of `frames`, how many find the flag set before it comes
 
     def image(self) -> bytearray:
         image = bytearray(ZERO_RAM if self.fill == "zero" else JUNK_RAM)
@@ -64,6 +67,8 @@ def _inputs(spec: M68kRoutineSpec) -> Iterator[tuple[str, Any]]:
     for stub in spec.callee_stubs:
         yield from (("result", (stub.target, one)) for one in stub.regs)
         yield from (("output", (stub.target, one)) for one in stub.ram)
+    if spec.vint:
+        yield "frames", spec.vint
 
 
 def _turn(choices: range | tuple[int, ...], index: int, *seed: object) -> int:
@@ -122,6 +127,36 @@ def _field(one: RamFieldSpec, index: int, *seed: object) -> bytes:
     return bytes(found)
 
 
+def _written(vint: VintSpec, count: int) -> list[tuple[RamFieldSpec, ...]]:
+    """The fields that each V-Int of a run writes, with `count` of them before the last kind."""
+    return [vint.ram] * count + [(*vint.ram, *vint.last)]
+
+
+def _frames(vint: VintSpec, index: int, *seed: object) -> bytes:
+    """How many V-Ints come before the last kind, the looks that each stays away for, and all that they write. Each
+    field has its own seed every time."""
+    count = _turn(range(vint.max_frames + 1), index, *seed, "frames")
+    parts = [bytes([count, *(_turn(LOOKS, index, *seed, number, "looks") for number in range(count + 1))])]
+    for number, fields in enumerate(_written(vint, count), 1):
+        parts += [_argument("field", one, index, *seed[:-1], number << 16 | seed[-1] << 8 | place)
+                  for place, one in enumerate(fields)]  # fmt: skip
+    return b"".join(parts)
+
+
+def _frames_of(vint: VintSpec, data: bytes) -> tuple[tuple[Frame, ...], tuple[int, ...]]:
+    """The V-Ints, and the looks of each."""
+    found, first = [], 2 + data[0]
+    at = first
+    for fields in _written(vint, data[0]):
+        frame = []
+        for one in fields:
+            size = one.size * one.count
+            frame.append((one.addr & 0xFFFF, data[at : at + size]))
+            at += size
+        found.append(tuple(frame))
+    return tuple(found), tuple(data[1:first])
+
+
 def _argument(kind: str, one: Any, index: int, *seed: object) -> int | bytes:
     if kind in ("register", "field") and not one.values and index in (_ZERO, _EQUAL, _OPPOSITE):
         bits = one.bits if kind == "register" else 8 * one.size
@@ -133,6 +168,8 @@ def _argument(kind: str, one: Any, index: int, *seed: object) -> int | bytes:
         return _field(one, index, *seed)
     if kind == "pointer":
         return one.base + one.stride * _turn(range(one.count), index, *seed) & (1 << one.bits) - 1
+    if kind == "frames":
+        return _frames(one, index, *seed)
     if kind == "script":
         polls = _turn(range(one.max_polls + 1), index, *seed, "polls")
         return polls << 16 | _turn(one.ready, index, *seed, "ready")
@@ -164,6 +201,8 @@ class _Setup:
     def __init__(self, spec: M68kRoutineSpec) -> None:
         self.registers, self.noise = [0] * 16, [0xFFFFFFFF] * 16
         self.ram: list[tuple[int, bytes]] = []
+        self.frames: tuple[Frame, ...] = ()
+        self.looks: tuple[int, ...] = ()
         self.scripts: dict[int, Script] = {address: ((), value) for address, value in STEADY.items()}
         self.results = {stub.target: ([], []) for stub in spec.callee_stubs}
 
@@ -177,6 +216,8 @@ class _Setup:
             self.ram.append((one.addr & 0xFFFF, value.to_bytes(one.bits // 8, "big")))
         elif kind == "script":
             self.scripts[one.addr] = (one.busy,) * (value >> 16), value & 0xFFFF
+        elif kind == "frames":
+            self.frames, self.looks = _frames_of(one, value)
         elif kind == "result":
             target, reg = one
             self.results[target][0].append((NUMBER[reg.reg], (1 << reg.bits) - 1, value))
@@ -207,11 +248,12 @@ def start_of(spec: M68kRoutineSpec, vector: Vector, fill: Literal["zero", "junk"
     frame = SENTINEL.to_bytes(4, "big")
     if spec.entry_mode == "rte":
         frame = (0x2000 | noise[65] % 6 << 8 | noise[66] & 0x1F).to_bytes(2, "big") + frame
+    waiting = spec.vint.callees if spec.vint else ()
     effects = {
-        stub.target: Effect(*map(tuple, setup.results[stub.target]), stub.cycles)
+        stub.target: Effect(*map(tuple, setup.results[stub.target]), stub.cycles, stub.target in waiting)
         for stub in spec.callee_stubs
     }
     return Start(
         tuple(registers), tuple(setup.noise), spec.initial_sr | codes,
-        (*setup.ram, (spec.stack & 0xFFFF, frame)), setup.scripts, effects, fill,
+        (*setup.ram, (spec.stack & 0xFFFF, frame)), setup.scripts, effects, fill, setup.frames, setup.looks,
     )  # fmt: skip

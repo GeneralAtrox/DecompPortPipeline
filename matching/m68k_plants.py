@@ -1,7 +1,8 @@
 """`dp.py m68k-verify --plant`: wrong C that the MC68000 judge has to refuse, and right C that it must not.
 
 Each fault is one of the routines of `m68k_plant_controls` or `m68k_plant_code` with a small change;
-those of `m68k_plant_escapes` hide what they do, and `m68k_plant_gate` has right C beside its faults.
+those of `m68k_plant_escapes` hide what they do, and `m68k_plant_gate`, `m68k_plant_frames` and
+`m68k_plant_waits` have right C beside their faults.
 It counts as rejected only when the judge gives the reason that belongs to it.
 """
 from __future__ import annotations
@@ -14,7 +15,9 @@ from matching.m68k_msvc import Toolset, installed_toolset
 from matching.m68k_plant_code import BASE, BYTE_STACK, CAMERA, LONG_SUB, POINTER, Routine, Variant
 from matching.m68k_plant_controls import CONTROLS, SPRITES, STRIP, VBLANK, WAVE
 from matching.m68k_plant_escapes import ESCAPES
+from matching.m68k_plant_frames import FRAME_CLEAN, FRAME_FAULTS
 from matching.m68k_plant_gate import CLEAN, GATE_FAULTS
+from matching.m68k_plant_waits import WAIT_CLEAN, WAIT_FAULTS, Check
 from matching.m68k_vectors import synthesize_m68k_vectors
 from matching.m68k_verify import M68kVerifyReport, judge_compiled, verify_m68k_routine
 from symbols.plant_report import PlantReport, judge_plants
@@ -24,7 +27,7 @@ _AT_ONCE = 2
 
 @dataclass(frozen=True)
 class Outcome:
-    variant: Variant
+    variant: Variant | Check
     accepted: bool
     texts: tuple[str, ...]
 
@@ -181,6 +184,8 @@ FAULTS: dict[str, tuple[Variant, ...]] = {
     ),
     **ESCAPES,
     **GATE_FAULTS,
+    **FRAME_FAULTS,
+    **WAIT_FAULTS,
 }  # fmt: skip
 
 
@@ -223,18 +228,22 @@ def run_planted_self_test(tools: Toolset | None = None) -> M68kPlantResult:
     def judged(routine: Routine) -> M68kVerifyReport:
         return verify_m68k_routine(routine.rom, routine.spec, routine.source, tools=tools)
 
-    def tried(variant: Variant) -> Outcome:
+    def tried(variant: Variant | Check) -> Outcome:
+        if isinstance(variant, Check):
+            texts = tuple(variant.problems(tools))
+            return Outcome(variant, not texts, texts)
         judge = judge_compiled if variant.is_compiled_only else verify_m68k_routine
-        found = judge(variant.routine.rom, variant.spec, variant.source, tools=tools)
+        found = judge(variant.routine.rom, variant.spec, variant.source, tools=tools, **variant.limits)
         return Outcome(variant, found.accepted, tuple(found.texts))
 
-    planted = FAULTS | CLEAN
+    right = CLEAN | FRAME_CLEAN | WAIT_CLEAN
+    planted = FAULTS | right
     with ThreadPoolExecutor(_AT_ONCE) as pool:
         controls = pool.map(judged, CONTROLS.values())
         outcomes = iter(list(pool.map(tried, [variant for each in planted.values() for variant in each])))
         found = {name: tuple(next(outcomes) for _ in each) for name, each in planted.items()}
         known = dict(zip(CONTROLS, controls))
-    faults, clean = ({name: found[name] for name in names} for names in (FAULTS, CLEAN))
+    faults, clean = ({name: found[name] for name in names} for names in (FAULTS, right))
     report = judge_plants(
         {name: any(one.problem for one in outcomes) for name, outcomes in faults.items()},
         {name: one.accepted for name, one in known.items()}

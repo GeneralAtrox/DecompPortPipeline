@@ -15,10 +15,12 @@ from matching.m68k_bus import ADDRESS, Fault, MdBus
 from matching.m68k_cpu import CALL, OBSERVE, M68kCpu
 from matching.m68k_spec import NUMBER, REGISTERS, M68kRoutineSpec
 from matching.m68k_vectors import JUNK_RAM, OTHER_SP, SENTINEL, ZERO_RAM, Start
+from matching.m68k_vint import VINT
 from modes.mode_c_vectors import Call, Trace, difference
 
 NOISE = 0xA5A5A5A5
 _RAM = "ram"
+_WITH_STATE = (OBSERVE, CALL, VINT)  # the other events are transfers with devices
 _BYTES = (0xFF, 0xFF00, 0xFF0000, 0xFF000000)
 _ALL = tuple(range(16))
 
@@ -26,7 +28,8 @@ _ALL = tuple(range(16))
 @dataclass(frozen=True)
 class Moment:
     """An event. An access to a device has only its `numbers`: address, size and value. Others have
-    all registers in them, and the system byte. `memory` are bytes of work RAM that changed so far."""
+    all registers in them, and the system byte. `memory` are bytes of work RAM that changed so far. `at`
+    is where it happened, or for a V-Int the byte that said which handler it is for."""
 
     kind: str
     at: int
@@ -50,6 +53,7 @@ class Run:
     fault: str | None = None
     seen: frozenset[int] = frozenset()
     low: int = 0  # of the stack
+    waited: tuple[int, int] = (0, 0)  # clocks beside its own and its callees', in turns that only waited for a V-Int
 
 
 @dataclass(frozen=True)
@@ -67,6 +71,8 @@ class Reading:
     moments: tuple[_Mask, ...]
     final: _Mask
     codes: int  # the condition codes that stayed
+    clocks: int  # of the original and its callees, and the turns that it waited
+    waited: tuple[int, int]
     inside: range  # the stack that the routine uses while it runs
     dead: range  # and what of it is given back at the end
 
@@ -98,7 +104,7 @@ class Original:
         shown = [(one.addr, one.addr + one.size) for one in spec.ram_visible] or [(0, 0x10000)]
         self.cpu = M68kCpu(
             self.bus, spec.spans, exits=(SENTINEL, *spec.exit_pcs), observers=spec.observer_pcs,
-            stubs=[stub.target for stub in spec.callee_stubs], visible=shown,
+            stubs=[stub.target for stub in spec.callee_stubs], visible=shown, vint=spec.vint,
         )  # fmt: skip
 
     def run(self, start: Start) -> Run:
@@ -109,17 +115,20 @@ class Original:
         cpu.d[:], cpu.a[:] = start.registers[:8], start.registers[8:]
         cpu.system[0], cpu.ccr[0], cpu.other_sp[0] = start.sr >> 8, start.sr & 0x1F, OTHER_SP
         cpu.effects = start.effects
+        if cpu.vint:
+            cpu.vint.reset(start.frames, start.looks)
         try:
             clocks = cpu.run(self.entry)
         except Fault as error:
             fault = str(error)
         moments = [
-            Moment(*event) if event[0] in (OBSERVE, CALL) else Moment(event[0], 0, event[1])
+            Moment(*event) if event[0] in _WITH_STATE else Moment(event[0], 0, event[1])
             for event in bus.events
         ]
+        waited = cpu.vint.waited if cpu.vint else (0, 0)
         return Run(
-            (*cpu.d, *cpu.a), cpu.sr, cpu.other_sp[0], cpu.exit_pc or 0, clocks, cpu.stub_clocks,
-            moments, bus.written(), fault, frozenset(cpu.seen), cpu.low[0],
+            (*cpu.d, *cpu.a), cpu.sr, cpu.other_sp[0], cpu.exit_pc or 0, clocks - waited[0],
+            cpu.stub_clocks - waited[1], moments, bus.written(), fault, frozenset(cpu.seen), cpu.low[0], waited,
         )  # fmt: skip
 
     def reading(self, starts: Sequence[Start], runs: Sequence[Run]) -> Reading:
@@ -130,7 +139,7 @@ class Original:
         inside, dead = range(low, stack), range(low, end)
         moments = []
         for events in zip(*(run.moments for run in runs)):
-            if events[0].kind not in (OBSERVE, CALL) or any(one.kind != events[0].kind for one in events):
+            if events[0].kind not in _WITH_STATE or any(one.kind != events[0].kind for one in events):
                 moments.append(_NOTHING)
                 continue
             places = frozenset(at for at in events[0].memory if at not in inside)
@@ -141,7 +150,8 @@ class Original:
         codes = 0x1F & ~self.spec.live_in_ccr_mask
         for start, run in zip(starts, runs):
             codes &= ~(start.sr ^ run.sr)
-        return Reading(tuple(moments), final, codes, inside, dead)
+        clocks = first.clocks + first.callee_clocks
+        return Reading(tuple(moments), final, codes, clocks, first.waited, inside, dead)
 
 
 class Reader:
@@ -165,20 +175,26 @@ class Reader:
         return found
 
     def _call(self, moment: Moment, mask: _Mask, hidden: range, start: Start) -> Call:
-        if moment.kind not in (OBSERVE, CALL):
+        if moment.kind not in _WITH_STATE:
             return Call(moment.kind, moment.numbers)
         chosen = self.observed if moment.kind == OBSERVE else self.read.get(moment.at, _ALL)
+        if moment.kind == VINT:
+            chosen = ()  # the handler saves them all and looks at none
         numbers = tuple(
             moment.numbers[one] ^ (start.registers[one] ^ NOISE) & mask.kept[one] for one in chosen
         )
         memory = self._memory(moment.memory, mask.places, hidden, start)
         return Call(f"{moment.kind}:{moment.at:#08x}", (*numbers, moment.system), memory)
 
-    def _clocks(self, run: Run, *, is_original: bool) -> int | str:
-        """The kit adds what a body with fixed clocks did not charge."""
+    def _clocks(self, run: Run, reading: Reading, *, is_original: bool) -> int | str:
+        """The kit adds what a body with fixed clocks did not charge. Of the turns that only waited, a candidate may
+        charge all or none, and what it called in them is no part of its time."""
         total, (low, high) = run.clocks + run.callee_clocks, self.spec.clocks
-        if not is_original and self.spec.cycles_fixed is not None:
-            total = max(total, low)
+        if not is_original:
+            own, callees = reading.waited
+            total -= callees + (own if total - callees - own == reading.clocks else 0)
+            if self.spec.cycles_fixed is not None:
+                total = max(total, low)
         if self.spec.is_strict or not low <= total <= high or total & 1:
             return total
         return "within the budget"
@@ -197,7 +213,7 @@ class Reader:
             *((name, run.registers[one] ^ (start.registers[one] ^ NOISE) & kept[one]) for name, one in self.live),
             ("a7", top), ("other_sp", run.other_sp), ("sr_sys", run.sr >> 8), ("ccr", codes),
             ("exit_kind", kind), ("exit_pc", run.pc & ADDRESS),
-            ("cycles", self._clocks(run, is_original=blocks is not None)),
+            ("cycles", self._clocks(run, reading, is_original=blocks is not None)),
         ]  # fmt: skip
         return Trace(
             writes=self._memory(run.memory, reading.final.places, reading.dead, start),

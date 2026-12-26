@@ -17,6 +17,8 @@ from matching.m68k_bus import ADDRESS, Fault, MdBus
 from matching.m68k_control import control_operation
 from matching.m68k_ea import WRAP, Code, Operands
 from matching.m68k_ops import data_operation
+from matching.m68k_spec import VintSpec
+from matching.m68k_vint import FrameInterrupt
 
 MAX_STEPS = 65_536
 SUPERVISOR = 0x20
@@ -36,11 +38,12 @@ class _Left(Exception):
 @dataclass(frozen=True)
 class Effect:
     """What a subroutine does that is not run: (register 0 to 15, its bits, their value), bytes that it
-    writes, and how long it takes with its return."""
+    writes, and how long it takes with its return. One that `waits` is over when a V-Int has come."""
 
     registers: tuple[tuple[int, int, int], ...] = ()
     memory: tuple[tuple[int, bytes], ...] = ()
     clocks: int = 0
+    waits: bool = False
 
 
 class M68kCpu:
@@ -48,7 +51,8 @@ class M68kCpu:
 
     `spans` are the routine's own (first address, end). Control may leave them only to `exits`, and to
     `stubs`: subroutines of which only the effect counts. Before an instruction at one of `observers`
-    the registers are noted, and at each event the bytes that were written in `visible`."""
+    the registers are noted, and at each event the bytes that were written in `visible`. A V-Int comes
+    only as `vint` says, and never without it."""
 
     def __init__(
         self,
@@ -59,18 +63,21 @@ class M68kCpu:
         observers: Iterable[int] = (),
         stubs: Iterable[int] = (),
         visible: Sequence[tuple[int, int]] = (),
+        vint: VintSpec | None = None,
     ) -> None:
         self.bus, self.spans, self.observers = bus, tuple(spans), frozenset(observers)
         self.d, self.a = [0] * 8, [0] * 8
         self.ccr, self.system = [0], [SUPERVISOR]
         self.other_sp = [0]
-        self.more = [0]  # clocks that depend on the operands
+        self.spent = [0]  # clocks of the instructions so far, with those of the one that runs
+        self.more = [0]  # and what depends on the operands
         self.stub_clocks = 0
         self.low = [0]  # the lowest that the stack pointer was
         self.exit_pc: int | None = None
         self.effects: Mapping[int, Effect] = {}
         self.seen: set[int] = set()
         self.operands = Operands(self.d, self.a, bus)
+        self.vint = FrameInterrupt(self, vint) if vint else None
         self._shown = bytearray(0x10000)
         for first, end in visible:
             self._shown[first & 0xFFFF : (first & 0xFFFF) + end - first] = b"\1" * (end - first)
@@ -88,9 +95,9 @@ class M68kCpu:
             self.a[7], self.other_sp[0] = self.other_sp[0], self.a[7]
         self.system[0], self.ccr[0] = system, value & 0x1F
 
-    def note(self, kind: str, at: int) -> None:
+    def note(self, kind: str, at: int, *, is_whole: bool = False) -> None:
         ram, shown = self.bus.ram, self._shown
-        memory = {place: ram[place] for place in self.bus.dirty if shown[place]}
+        memory = {place: ram[place] for place in self.bus.dirty if is_whole or shown[place]}
         self.bus.events.append((kind, at, (*self.d, *self.a), self.system[0], memory))
 
     def _leaver(self, at: int) -> Operation:
@@ -114,6 +121,8 @@ class M68kCpu:
             for address, data in effect.memory:
                 for offset, byte in enumerate(data):
                     bus.write[1](address + offset, byte)
+            if effect.waits:
+                self.vint.wait()
             self.stub_clocks += effect.clocks
             return back & ADDRESS
 
@@ -131,7 +140,11 @@ class M68kCpu:
         words = [op, *(self.bus.read[2](pc + 2 * index) for index in range(1, shape.words))]
         code = Code(pc, words, pc + 2 * shape.words)
         make = control_operation if op >> 12 in (4, 5, 6) else data_operation
+        plain = self.operands
+        if self.vint:
+            self.operands = self.vint.operands(pc)
         done, clocks = make(self, code, shape) or data_operation(self, code, shape)
+        self.operands = plain
         if _may_push(op):
             done = self._pushing(done)
         if pc not in self.observers:
@@ -157,18 +170,18 @@ class M68kCpu:
     def run(self, pc: int, max_steps: int = MAX_STEPS) -> int:
         """From `pc` to one of the exits, which `exit_pc` then has. Returns the routine's own clocks,
         without those of its stubs. Raises Fault if it does not come to an exit."""
-        operations, seen = self._operations, self.seen
+        operations, seen, spent = self._operations, self.seen, self.spent
         self.exit_pc, self.stub_clocks, self.more[0], self.low[0] = None, 0, 0, self.a[7]
         seen.clear()
-        clocks = 0
+        spent[0] = 0
         try:
             for _ in range(max_steps):
                 operation = operations.get(pc)
                 if operation is None:
                     operation = operations[pc] = self._decode(pc)
                 seen.add(pc)
-                clocks += operation[1]
+                spent[0] += operation[1]
                 pc = operation[0]()
         except _Left:
-            return clocks + self.more[0]
+            return spent[0] + self.more[0]
         raise Fault(f"no end after {max_steps} instructions")

@@ -19,6 +19,7 @@ FIELD_CLOCKS = 262 * 488  # of the shorter television field: the kit accepts no 
 RETURN_CLOCKS = 16
 FIRST_CODE = 0x200
 MOST_POLLED = 62  # words of devices: the runner has room for 64, and two answer without a script
+MOST_FRAMES = 64
 _SIZES = (1, 2, 4)
 _HEX = re.compile(r"-?0[xX][0-9a-fA-F]+")
 
@@ -138,6 +139,43 @@ class RangeSpec(Record):
 
 
 @dataclass(frozen=True, kw_only=True)
+class VintSpec(Record):
+    """The frame interrupt, for a routine that sets `flag` and stops until the handler has cleared it. It comes in
+    the callees that wait, which leave with the status `callee_sr`, and in a routine that waits itself: `waits` are
+    the instructions that look at the flag in a loop. There every read of the flag counts, so C has to read it as
+    often as the original does. A V-Int comes after a few reads, and the turns until then are not in the routine's
+    cycles: C may charge what the original takes for them, or nothing.
+
+    The first V-Ints of a run, 0 to `max_frames` of them, write `ram`, with new values each time, and all later ones
+    `ram` and then `last`: what ends a loop goes there. `counters` go up by one each time.
+    What else of the handler's work the routine reads has to be here, since nothing can tell that it is missing."""
+
+    flag: int = 0xFFFFF62A
+    waits: tuple[int, ...] = ()
+    callees: tuple[int, ...] = ()
+    callee_sr: int = 0x2300
+    ram: tuple[RamFieldSpec, ...] = ()
+    last: tuple[RamFieldSpec, ...] = ()
+    counters: tuple[RangeSpec, ...] = ()
+    max_frames: int = 0
+
+    def __post_init__(self) -> None:
+        _ram(self.flag, 1, "flag")
+        require(bool(self.waits or self.callees), "a V-Int needs an instruction or a callee that waits for it")
+        for places in (self.waits, self.callees):
+            require(len(set(places)) == len(places), "a place that waits is given twice")
+        require(not self.callee_sr & ~0xA700 and bool(self.callee_sr & 0x2000), "callee_sr is no supervisor's")
+        require(self.callee_sr >> 8 & 7 < 6, "callee_sr keeps the V-Int out, so that the callee never ends")
+        require(0 <= self.max_frames <= MOST_FRAMES, f"max_frames is not within 0..{MOST_FRAMES}")
+        for one in self.counters:
+            _ram(one.addr, one.size, "counter")
+            require(one.size in _SIZES, "a counter has 1, 2 or 4 bytes")
+        sizes = [(one.addr, one.size * one.count) for one in (*self.ram, *self.last)]
+        sizes += [(one.addr, one.size) for one in self.counters]
+        require(all((self.flag - at) & 0xFFFF >= size for at, size in sizes), "the V-Int itself clears the flag")
+
+
+@dataclass(frozen=True, kw_only=True)
 class M68kRoutineSpec(Record):
     """`span_va` and `span_bytes` are what the manifest gives to the routine, `extra_spans` code of its
     own that lies elsewhere. No `ram_visible` means that an observer or a callee may see all of RAM."""
@@ -169,6 +207,7 @@ class M68kRoutineSpec(Record):
     strict_cycles: bool | None = None
     defer_vint: bool = False
     device: bool = False
+    vint: VintSpec | None = None
 
     def __post_init__(self) -> None:
         require(bool(re.fullmatch(r"[A-Za-z]\w*", self.symbol)), f"{self.symbol!r} is no name for a function")
@@ -197,6 +236,11 @@ class M68kRoutineSpec(Record):
         _ram(self.stack - 0x100, 0x106, "stack")
         for one in self.ram_visible:
             _ram(one.addr, one.size, "visible range")
+        if self.vint:
+            require((self.vint.flag - self.stack + 0x100) & 0xFFFF >= 0x106, "the flag of the V-Int is in the stack")
+            require(all(map(self.holds, self.vint.waits)), "a wait for the V-Int is outside of the routine")
+            require(set(self.vint.callees) <= set(targets), "a callee that waits for the V-Int has no stub")
+            require(not self.defer_vint, "defer_vint keeps the V-Int out until the routine is over: it cannot wait for one")
         self._check_clocks()
 
     def _check_clocks(self) -> None:

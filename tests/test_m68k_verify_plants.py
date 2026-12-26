@@ -69,9 +69,9 @@ def test_the_other_routines_of_the_faults_are_right_as_they_are(compiler, routin
 
 
 @pytest.mark.plant
-def test_the_plants_are_thirty_one_and_sixteen(planted):
+def test_the_plants_are_thirty_nine_and_twenty(planted):
     report = planted.report
-    assert (report.planted, report.rejected, report.controls) == (31, 31, 16)
+    assert (report.planted, report.rejected, report.controls) == (39, 39, 20)
     assert report.refused_controls == () and planted.as_json()["passed"] is True
 
 
