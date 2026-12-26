@@ -18,6 +18,7 @@ from matching.starter_draft import declared_names, drafted_prototype, give_this,
 from matching.starter_names import (
     MAX_LISTED, calls_named, codewarrior_parameters, name_for, name_places, pretty_name,
 )  # fmt: skip
+from matching.starter_places import THIS
 from matching.starter_signature import prototype_of, shape_of
 from symbols.neutral_names import split_name
 
@@ -73,7 +74,7 @@ def synthesize_starter(
         zword_code = None  # the disassembly says more
     display = pretty_name(symbol_name)
     class_name, _ = split_name(display)
-    is_x86 = arch == "x86_32" if arch else not _WIDE_MEMBER.search(symbol_name)
+    arch = arch or ("x86_64" if _WIDE_MEMBER.search(symbol_name) else "x86_32")
     used: list[str] = []
     parameters = codewarrior_parameters(reference_name or symbol_name)
     prototype = prototype_of(symbol_name, display, header or types)
@@ -93,7 +94,7 @@ def synthesize_starter(
     code, aside = masked(code)  # a word in a comment or a literal is no parameter, no type and no address
     if base != "disassembly":
         code = _GHIDRA_TYPE.sub(lambda m: _GHIDRA_TYPES[m[1]], code)
-    prototype = prototype or drafted_prototype(symbol_name, display, code, is_x86)
+    prototype = prototype or drafted_prototype(symbol_name, display, code, arch)
     if base != "disassembly":
         if prototype is None:
             shape = shape_of(symbol_name) if symbol_name.startswith("?") else None
@@ -102,18 +103,23 @@ def synthesize_starter(
             elif symbol_name.startswith("?"):
                 member = bool(class_name) and bool(_MSVC_THISCALL.search(symbol_name))
             else:
-                member = bool(class_name) and "__thiscall" in code
-            given = parameter_places(code, symbol_name, reference_name, member, is_x86)
-            if member:
+                is_static = re.search(r"\bstatic\b", code.partition("(")[0])
+                member = bool(class_name) and ("__thiscall" in code or arch != "x86_32" and not is_static)
+            given = parameter_places(code, symbol_name, reference_name, member, arch)
+            if member and arch == "x86_32":
                 code = give_this(code, bool(shape and shape.code in ("A", "G")))
+            elif member:
+                receiver = next((name for name, (at, _) in given.items() if at == THIS), "")
+                if receiver:
+                    code = give_this(code, receiver=receiver)
             known = declared_names(types, display, None if parameters is None else len(parameters))
-            code = name_parameters(code, known, parameters or (), local_names or {}, given)
+            code = name_parameters(code, known, parameters or (), local_names or {}, given, arch)
         own = re.compile(rf"\b(?:FUN_|sub_)0*{va:x}\b", re.IGNORECASE)
         code = name_places(own.sub(lambda _: display, code), symbols)
         confidence -= 0.15 if unsure else 0.0
     code = restored(code, aside)
     if prototype is not None:  # last, as nothing above may touch the words of a header
-        code = with_prototype(code, prototype, local_names or {}, parameters or (), name_for, is_x86)
+        code = with_prototype(code, prototype, local_names or {}, parameters or (), name_for, arch)
     if symbols:
         used.append("symbols")
 

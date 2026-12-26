@@ -15,6 +15,7 @@ from pathlib import Path
 TEMP_SCOPE = "DP_TEMP_SCOPE"  # goes into the key of every temp folder of a run and its children
 COMPILER_TIMEOUT = "DP_COMPILER_TIMEOUT_S"  # the least that a compiler is given where a job says nothing
 PLANT_TIMEOUT_S = 180.0
+MAX_COMPILER_TIMEOUT_S = 86400.0  # subprocess waits in milliseconds on Windows
 
 
 def own_key(name: str) -> str:
@@ -28,7 +29,9 @@ def compiler_timeout(usual_s: float = 60.0) -> float:
         asked = float(os.environ.get(COMPILER_TIMEOUT, ""))
     except ValueError:
         return usual_s
-    return max(usual_s, asked) if math.isfinite(asked) else usual_s
+    if not math.isfinite(asked) or asked <= 0:
+        return usual_s
+    return min(max(usual_s, asked), MAX_COMPILER_TIMEOUT_S)
 
 
 @contextmanager

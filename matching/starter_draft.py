@@ -22,11 +22,11 @@ from symbols.neutral_names import neutral_name, split_name
 
 _PARAMETER_NAME = re.compile(r"\bparam_\d+\b")
 _PLACE_OF_THIS = r"\(\s*((?:%s)*)([A-Za-z_][\w: ]*?[\s*&]+)(%s)\s*(?:,\s*|(?=\)))"
-_THIS_IN_REGISTER = re.compile(_PLACE_OF_THIS % ("(?!)", "param_1|ecx"))
 # On the stack it is the first word, whatever registers a draft lists ahead of it.
 _THIS_ON_STACK = re.compile(_PLACE_OF_THIS % (r"[^(),]*\b(?:ecx|edx)\s*,\s*", r"[A-Za-z_]\w*"))
 _NO_FIRST_WORD = re.compile(r"ecx|edx|this|stack_(?!4$)\w+|param_(?!1$)\d+|arg(?!_?0$)\w+")
 _MACHINE_NAME = r"param_\d+|arg_?\d+|stack_[0-9a-f]+"
+_REGISTER = r"ppc32_r(?:[3-9]|10)|r(?:[0-9]|10|cx|dx|di|si)|x[0-7]|a[0-3]"
 _TYPE_WORDS = _QUALIFIERS | _PLAIN_NAMES.keys() | frozenset(
     "union new delete default case switch this operator template register".split()
 )
@@ -34,7 +34,7 @@ _NAME_AT_END = re.compile(r"(?:\w+\s*::\s*)*(?:operator\b.*|~?[A-Za-z_]\w*)\s*$"
 _AROUND = "\ue000"  # a name, while a type is written around it
 
 
-def drafted_prototype(symbol: str, display: str, code: str, is_x86: bool = True) -> Prototype | None:
+def drafted_prototype(symbol: str, display: str, code: str, arch: str = "x86_32") -> Prototype | None:
     """What the name says of the function, and the draft of all else. `code` is `masked`. None if the name
     is that of no operator and says too little."""
     scope, own = split_name(display)
@@ -53,7 +53,7 @@ def drafted_prototype(symbol: str, display: str, code: str, is_x86: bool = True)
         " ".join(sorted(meant.cv)) if meant else "", is_member, origin="its name and the draft", after=after,
         calling=calling_of(shape, "..." in (kinds or ())) if shape else "", **(shape.facts if shape else {}),
     )  # fmt: skip
-    given = places(Draft(ahead, listed), found, (), is_x86)
+    given = places(Draft(ahead, listed), found, (), arch)
     if kinds is None:
         taken = [one for one, (at, _) in zip(listed, given) if at != THIS and one.name not in ("this", "ecx", "edx")]
         parameters = [replace(one, name="") for one in taken]
@@ -101,14 +101,15 @@ def _split_signature(code: str) -> tuple[str, str]:
     return (head, brace + body) if brace else ("", code)
 
 
-def give_this(code: str, is_on_stack: bool = False) -> str:
+def give_this(code: str, is_on_stack: bool = False, receiver: str = "") -> str:
     """Make a member function of it: the first parameter becomes `this`. That is one in a register,
     unless the function has it `is_on_stack`."""
     head, body = _split_signature(code)
-    declared = (_THIS_ON_STACK if is_on_stack else _THIS_IN_REGISTER).search(head)
-    if not declared or re.search(r"\bthis\b", head) or _NO_FIRST_WORD.fullmatch(declared[3]) and is_on_stack:
+    register = re.compile(_PLACE_OF_THIS % ("(?!)", re.escape(receiver) if receiver else "param_1|ecx"))
+    declared = (_THIS_ON_STACK if is_on_stack else register).search(head)
+    if not declared or is_on_stack and _NO_FIRST_WORD.fullmatch(declared[3]):
         return code
-    if not is_on_stack and "__stdcall" in head:  # Ghidra found nothing in `ecx`: all that it lists is real
+    if not receiver and (re.search(r"\bthis\b", head) or not is_on_stack and "__stdcall" in head):
         return code
     kind, name = declared[2].strip(), declared[3]
     head = re.sub(r",\s*\)", ")", f"{head[: declared.start()]}({declared[1]}{head[declared.end() :]}")
@@ -174,7 +175,7 @@ class _Laid:
         self.enums = shape.enums if shape else frozenset()
 
 
-def parameter_places(code: str, symbol: str, reference: str | None, is_member: bool, is_x86: bool) -> dict[str, Place]:
+def parameter_places(code: str, symbol: str, reference: str | None, is_member: bool, arch: str) -> dict[str, Place]:
     """For each parameter of the draft and each `param_N` in its body which one of the function it is."""
     _, head, body = split_head(code)
     ahead, listed = draft_parameters(head)
@@ -184,21 +185,22 @@ def parameter_places(code: str, symbol: str, reference: str | None, is_member: b
     kinds = meant.parameters if meant else None
     if kinds is None:  # then all that it lists are some
         kinds = ("int",) * (len(listed) + len(more))
-    found = places(draft, _Laid(symbol, kinds, is_member), more, is_x86)
+    found = places(draft, _Laid(symbol, kinds, is_member), more, arch)
     return dict(zip([*draft.names, *more], found))
 
 
 def name_parameters(
     code: str, known: Sequence[str], kinds: Sequence[str], local_names: Mapping[str, str],
-    given: Mapping[str, Place],
+    given: Mapping[str, Place], arch: str = "x86_32",
 ) -> str:  # fmt: skip
     """Give each parameter its name: the one from outside, that of the header, else one that says its type.
     `kinds` are the types from a reference symbol; without them the draft's are taken. `given` says which
     parameter each is: a register that only the draft takes for one has no name and no type of theirs."""
     head, _ = _split_signature(code)
-    typed = dict.fromkeys((name for name in given if _PARAMETER_NAME.fullmatch(name)), "int")
+    typed = {name: "int" for name, (at, _) in given.items() if at != THIS and _PARAMETER_NAME.fullmatch(name)}
+    machine = _MACHINE_NAME if arch == "x86_32" else f"{_MACHINE_NAME}|{_REGISTER}"
     for part in _split_types(head.partition("(")[2].rpartition(")")[0]):
-        if found := re.search(rf"({_MACHINE_NAME})(?:\s*\[.*\])?$", part):
+        if found := re.search(rf"\b({machine})(?:\s*\[.*\])?$", part):
             typed[found[1]] = part[: found.start()].strip()
     for old, new in local_names.items():
         code = re.sub(rf"\b{re.escape(old)}\b", new, code)

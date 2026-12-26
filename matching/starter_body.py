@@ -106,7 +106,7 @@ def _returns(body: str, prototype: Prototype, place: str) -> str:
 
 def with_prototype(
     code: str, prototype: Prototype, local_names: Mapping[str, str], kinds: tuple[str, ...],
-    name_for: Callable[[str], str], is_x86: bool = True,
+    name_for: Callable[[str], str], arch: str = "x86_32",
 ) -> str:  # fmt: skip
     """The draft with this head. `kinds` are the types that a reference symbol gives the parameters,
     which name those that the headers do not. A value that only the draft takes for a parameter, such as
@@ -118,7 +118,7 @@ def with_prototype(
     known, body_words = set(draft.names), set(_WORDS.findall(body))
     more = [name for name in dict.fromkeys(_UNNAMED_USE.findall(body)) if name not in known]
     typed = [(one.name, f"{one.before}{'*' * bool(one.after)}") for one in listed] + [(name, "int") for name in more]
-    drafts = [(name, kind, *place) for (name, kind), place in zip(typed, places(draft, prototype, more, is_x86))]
+    drafts = [(name, kind, *place) for (name, kind), place in zip(typed, places(draft, prototype, more, arch))]
     if not prototype.is_member and "this" in body_words - known:
         drafts.append(("this", "void*", NOTHING, 0))
     drafts = [(local_names.get(name, name), *rest) for name, *rest in drafts if (name, rest[1]) != ("this", THIS)]

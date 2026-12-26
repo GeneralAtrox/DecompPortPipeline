@@ -7,12 +7,15 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from core.prepare_types import Types
 from core.run_scope import own_key
 from core.stamp import short_temp_dir
 from matching.multi_ver import CompileError
 from matching.starter import pretty_name, synthesize_starter
+from matching.starter_names import name_for
 from matching.starter_shape_plants import shape_plants
 from matching.starter_signature import prototype_of
 from symbols.plant_report import PlantReport, judge_plants
@@ -159,6 +162,74 @@ def _call_plants(faults: Checks, controls: Checks) -> None:
     faults["without a prototype a literal is edited"] = 'puts("ecx, stack_4"); // ecx\n' not in code
 
 
+def _register_plants(faults: Checks, controls: Checks) -> None:
+    def starter(arch: str, names: str, header: str = "", symbol: str = "Mix__3HutFii", kind: str = "int32_t") -> str:
+        listed = ", ".join(f"{kind} {one}" for one in names.split())
+        code = f"int sub_1000({listed}) {{ return g({', '.join(names.split())}); }}"
+        return synthesize_starter(symbol, 0x1000, zword_code=code, header=[header], arch=arch).source_code
+
+    member = "struct Hut { int Mix(int a, int b); };"
+    static = "struct Hut { static int Mix(int a, int b); };"
+    for arch, names in (
+        ("ppc_32", "ppc32_r3 ppc32_r4 ppc32_r5"), ("ppc_32_be", "r3 r4 r5"),
+        ("sh4_le", "r4 r5 r6"), ("arm_32_le", "r0 r1 r2"), ("aarch64", "x0 x1 x2"), ("arm_64_le", "x0 x1 x2"),
+        ("mips", "a0 a1 a2"), ("x86_64", "rcx rdx r8"), ("x86_64", "rdi rsi rdx"),
+        ("ppc_32", "param_1 param_2 param_3"), ("sh4_le", "this r5 r6"),
+    ):
+        label = f"{arch} ({names})"
+        code = starter(arch, names, member)
+        faults[f"{label}: the receiver shifts the arguments"] = "g(a," in code or "int32_t value;" in code
+        controls[f"{label}: a declared member"] = re.search(r"g\((?:\(int32_t\))?this, a, b\)", code) is not None
+        bare = starter(arch, names)
+        faults[f"{label}: a receiver stays in the draft's head"] = len(bare.partition(")")[0].split(",")) != 2
+        controls[f"{label}: a member without a declaration"] = "g((int32_t)this, value, value2)" in bare
+        free = starter(arch, names.rsplit(" ", 1)[0], static)
+        controls[f"{label}: a static method keeps both arguments"] = "g(a, b)" in free
+    wide = starter("x86_64", "rcx rdx r8", member, "?Mix@Hut@@QEAAHHH@Z", "int64_t")
+    controls["a Win64 MSVC member keeps its pointer width"] = "g((int64_t)this, a, b)" in wide
+    for arch, names in (("ppc_32_be", "r4 r5"), ("arm", "r3"), ("sh4_le", "r5 r6")):
+        faults[f"{arch}: a later register is taken for this"] = "this" in starter(arch, names, member)
+    for arch, names in (
+        ("ppc_32", "r3 r4 r5 r6 r7 r8 r9 r10 stack_8"),
+        ("sh4_le", "r4 r5 r6 r7 stack_0"), ("x86_64", "rcx rdx r8 r9 stack_28"),
+    ):
+        args = [f"a{i + 1}" for i in range(len(names.split()))]
+        header = f"int Mix({', '.join('int ' + a for a in args)});"
+        code = starter(arch, names, header, "Mix")
+        faults[f"{arch}: a stack slot turns registers into locals"] = "int32_t " in code
+        controls[f"{arch}: the stack follows the registers"] = f"g({', '.join(args)})" in code
+    for kind in "int8_t int16_t int32_t int64_t size_t ssize_t intptr_t uintptr_t ptrdiff_t".split():
+        code = starter("ppc_32", "r3", "int Mix();", "Mix", kind)
+        faults[f"{kind}: a local named for its type"] = name_for(kind) == kind or f"{kind} {kind};" in code
+        controls[f"{kind}: the local is used"] = re.search(rf"{kind} (\w+); return g\(\1\);", code) is not None
+
+
+def _class_plants(faults: Checks, controls: Checks) -> None:
+    """Exercise the projection and the class alone, including the newline of the last line."""
+    def read(projected: str, alone: str) -> tuple[str, ...]:
+        types = Types([], {})
+        types._tree = SimpleNamespace(find_type=lambda _: SimpleNamespace(source=alone))
+        with patch("core.prepare_types.project_classes", return_value=SimpleNamespace(text=projected)):
+            return types.header_of("Mix__3HutFii")
+
+    small = "struct Hut { int Mix(int a, int b); };"
+
+    def many(count: int) -> str:
+        fields = "".join(f"int a{i};\n" for i in range(count - 3))
+        return "struct Hut {\npublic:\n" + fields + "};"
+
+    def wide(size: int) -> str:
+        text = "struct Hut { /*" + "\u00e9" * 200000 + "*/ };"
+        return text + " " * (size - len(text.encode("utf-8")) - 1)
+
+    faults["a multibyte class larger than 512 KiB"] = bool(read(wide(600000), wide(600000)))
+    for label, too_big, limit in (("lines", many(9003), many(8000)), ("UTF-8 bytes", wide(524289), wide(524288))):
+        faults[f"too many {label} in the projection"] = read(too_big, small) != (small,)
+        faults[f"too many {label} in the class alone"] = bool(read(too_big, too_big))
+        controls[f"a projection at the limit of {label}"] = read(limit, small) == tuple(limit.splitlines())
+        controls[f"a class alone at the limit of {label}"] = read(too_big, limit) == tuple(limit.splitlines())
+
+
 def _file_plants(faults: Checks, controls: Checks) -> None:
     """The headers that are searched for a function without a class."""
     files = {
@@ -207,6 +278,8 @@ def _compiled_plants(faults: Checks, controls: Checks) -> None:
 def run_abi_plants() -> PlantReport:
     faults: Checks = {}
     controls: Checks = {}
-    for plants in (_head_plants, _call_plants, _file_plants, _compiled_plants, shape_plants):
+    for plants in (
+        _head_plants, _call_plants, _register_plants, _class_plants, _file_plants, _compiled_plants, shape_plants,
+    ):
         plants(faults, controls)
     return judge_plants(faults, controls)

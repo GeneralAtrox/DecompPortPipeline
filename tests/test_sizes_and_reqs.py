@@ -12,7 +12,8 @@ from pathlib import Path
 import pytest
 
 import dp
-from core.stamp import short_temp_dir
+from core.run_scope import TEMP_SCOPE, own_key
+from core.stamp import short_temp_dir, short_temp_path
 
 RUNNER = re.compile(r"(?:^|\.)subprocess\.(run|Popen|call|check_call|check_output)$")
 EXEC_RUNNER = re.compile(r"(?:^|\.)create_subprocess_exec$")
@@ -192,6 +193,23 @@ def test_every_third_party_import_is_declared():
 def test_no_file_runs_a_shell():
     found = {str(path): shell_calls(tree) for path, tree in parsed_files().items()}
     assert not {path: lines for path, lines in found.items() if lines}
+
+
+@pytest.mark.plant
+def test_plant_same_test_in_another_run_gets_its_own_folder(request, work, monkeypatch):
+    key = request.node.nodeid
+    assert work == short_temp_path(key)
+    monkeypatch.delenv(TEMP_SCOPE)
+    assert work != short_temp_path(key)
+    monkeypatch.setenv(TEMP_SCOPE, own_key("pytest"))
+    assert work == short_temp_path(key)
+    with monkeypatch.context() as other:
+        other.setattr("core.run_scope.__file__", "other/core/run_scope.py")
+        other.setenv(TEMP_SCOPE, own_key("pytest"))
+        assert work != short_temp_path(key)
+    monkeypatch.setattr("os.getpid", lambda: 1)
+    monkeypatch.setenv(TEMP_SCOPE, own_key("pytest"))
+    assert work != short_temp_path(key)
 
 
 @pytest.mark.plant

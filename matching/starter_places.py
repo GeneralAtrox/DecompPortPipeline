@@ -2,7 +2,7 @@
 
 A draft tells where a value comes from: Zword names the register or the stack slot, IDA the slot, and
 Ghidra lists its `param_N` in the order of the calling convention that it guessed. The function's name
-tells how it is really called. Both sides are laid out over `ecx`, `edx` and the words of the stack, and
+tells how it is really called. On x86-32 both sides are laid out over `ecx`, `edx` and the words of the stack, and
 what stands in one place is one value. A register that is read though nothing is given in it is no
 parameter, and one that is never read leaves no gap. Without any such hint the order has to do.
 """
@@ -158,24 +158,39 @@ def _in_registers(laid: Laid, items: list[int]) -> tuple[list[int], list[int]]:
     return registers, [item for item in items if item not in registers]
 
 
-def _in_order(draft: Draft, laid: Laid, is_x86: bool, has_more: bool) -> list[Place]:
+def _receiver(arch: str, name: str) -> bool:
+    """The first integer argument register. In particular, r4 is first on SH and second on PowerPC."""
+    if arch.startswith("ppc"):
+        return name in ("ppc32_r3", "r3")
+    if arch.startswith("sh"):
+        return name == "r4"
+    if arch.startswith(("arm_64", "arm64", "aarch64")):
+        return name == "x0"
+    if arch.startswith("arm"):
+        return name == "r0"
+    if arch.startswith("mips"):
+        return name == "a0"
+    return arch == "x86_64" and name in ("rcx", "rdi")
+
+
+def _in_order(draft: Draft, laid: Laid, arch: str, has_more: bool) -> list[Place]:
     """Only the order tells: `this` comes first, if the draft has it."""
     names, found = draft.names or ["param_1"] * has_more, []
-    is_on_stack = laid.is_member and is_x86 and _code_of(laid) in ("A", "G")
-    first = names[0] if names else ""
     if laid.is_member and names:
-        is_this = first in ("this", "param_1") or is_on_stack and not _NUMBERED.fullmatch(first)
-        found = [(THIS, 0)] if is_this else []
+        first = names[0]
+        on_stack = arch == "x86_32" and _code_of(laid) in ("A", "G")
+        if first in ("this", "param_1") or _receiver(arch, first) or (on_stack and not _NUMBERED.fullmatch(first)):
+            found.append((THIS, 0))
     items = [RESULT] * laid.gives_object
     items += [at for at, one in enumerate(laid.parameters) if one.before != "..."]
     return found + _shared_out(laid, items, len(names) - len(found), False)
 
 
-def places(draft: Draft, laid: Laid, unlisted: Sequence[str] = (), is_x86: bool = True) -> list[Place]:
+def places(draft: Draft, laid: Laid, unlisted: Sequence[str] = (), arch: str = "x86_32") -> list[Place]:
     """For each parameter of the draft, and then for each `param_N` that only its body has, which one of
     the function it is."""
-    if draft.has_order or not is_x86 and not draft.is_placed:
-        found = _in_order(draft, laid, is_x86, bool(unlisted))
+    if arch != "x86_32" or draft.has_order:
+        found = _in_order(draft, laid, arch, bool(unlisted))
         at_of = {name: draft.of_unlisted(name) for name in unlisted}
         indexes = [*range(len(draft.names)), *at_of.values()]
         if indexes and (more := max(indexes) + 1 - len(found)) > 0 and unlisted:  # they are parameters too

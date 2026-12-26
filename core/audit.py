@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from core.cleanroom import CleanRoomViolation
 from core.codec import Record
+from core.run_scope import plant_run
 
 if TYPE_CHECKING:
     from symbols.plant_report import PlantReport
@@ -160,7 +161,8 @@ def _run_plants(as_json: bool) -> int:
 
 def run_audit(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.plant:
-        return _run_plants(args.json)
+        with plant_run():
+            return _run_plants(args.json)
     if not args.project:
         parser.error("give --project, or --plant")
     try:

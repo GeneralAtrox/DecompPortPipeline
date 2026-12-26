@@ -192,14 +192,20 @@ class Types:
         return known
 
     def _class_text(self, scope: str) -> tuple[str, ...]:
+        def fits(lines: list[str]) -> bool:
+            return len(lines) <= MAX_UNCUT_LINES and sum(
+                len(line.encode("utf-8")) + 1 for line in lines
+            ) <= MAX_UNCUT_BYTES
+
         try:
             lines = project_classes(self._tree, [scope]).text.splitlines()
         except (UnitNotFound, ValueError):
             lines = []
-        if len(lines) > MAX_UNCUT_LINES or sum(map(len, lines)) > MAX_UNCUT_BYTES:  # then the class alone
+        if not fits(lines):  # then the class alone
             decl = self._tree.find_type(scope.rpartition("::")[2])
             lines = decl.source.replace(UNREAD, " ").splitlines() if decl else []
-            lines = lines if sum(map(len, lines)) <= MAX_UNCUT_BYTES else []
+            if not fits(lines):
+                lines = []
         return self._uncut.put(scope, tuple(lines))
 
     def _declarations(self, own: str) -> list[str]:

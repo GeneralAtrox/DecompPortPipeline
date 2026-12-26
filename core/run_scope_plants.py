@@ -5,14 +5,17 @@ from __future__ import annotations
 import contextlib
 import io
 import os
-from argparse import ArgumentParser, Namespace
+import subprocess
+import sys
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from core import prepare_gates, stamp, wave_cli
+import dp
+from core import onboard_gates, prepare_gates, stamp, wave_cli
 from core.header_compile import HeaderCompiler
+from core.run_scope import TEMP_SCOPE, compiler_timeout, own_key
 from matching.multi_ver import CompileJob
 from matching.variant_compile import CompilerBackend
 from symbols.plant_report import PlantReport
@@ -33,6 +36,13 @@ def _patience() -> dict[str, float]:
     return {name: job.timeout_s for name, job in jobs.items()}
 
 
+_RUNNERS = {
+    "audit": "core.audit._run_plants", "verify": "dp.run_plants",
+    "x360-verify": "projects.x360_cli._plants", "sh2-verify": "projects.sh2_cli._plants",
+    "m68k-verify": "projects.m68k_cli._plants",
+}
+
+
 def _during(command: str) -> tuple[str, dict[str, float]]:
     """The folder of one key, and the patience, while the suites of this command run."""
     seen: list[tuple[str, dict[str, float]]] = []
@@ -41,17 +51,14 @@ def _during(command: str) -> tuple[str, dict[str, float]]:
         seen.append((str(stamp.short_temp_path("a suite's folder")), _patience()))
         return []
 
-    given = Namespace(plant=True, json=True, project=None, local_provider="", local_model="", local_url="")
     names = ("_sandbox_plants", "_wave_plants", "_local_worker_plants", "_matching_plants")
     report = {"one": lambda: suite() or PlantReport(0, (), 0, ())}
     with (
         patch.multiple(wave_cli, **dict.fromkeys(names, suite)), patch.object(prepare_gates, "SUITES", report),
-        contextlib.redirect_stdout(io.StringIO()),
+        patch.object(onboard_gates, "SUITES", report), contextlib.redirect_stdout(io.StringIO()),
+        patch(_RUNNERS[command], suite) if command in _RUNNERS else contextlib.nullcontext(),
     ):  # fmt: skip
-        if command == "prepare":
-            prepare_gates.run_gates()
-        else:
-            getattr(wave_cli, f"run_{command}")(given, ArgumentParser())
+        dp.main([command, "--plant", "--json"])
     return seen[0]
 
 
@@ -73,18 +80,23 @@ def _wave_folder(**elsewhere: object) -> str:
 def host_plants(_: Path) -> tuple[Checks, Checks]:
     faults, controls = {}, {}
     with patch.dict(os.environ):
-        for name in _VARIABLES:  # as at the start of a command: this may be a suite of one itself
-            os.environ.pop(name, None)
-        usual, shared = _patience(), str(stamp.short_temp_path("a suite's folder"))
+        os.environ[TEMP_SCOPE] = own_key("host controls")
         with stamp.short_temp_dir("wave plants"):
             faults["the wave suites wait for whoever has their folder by its plain name"] = not _wave_folder()
         own = _wave_folder()
         for name, where in _ELSEWHERE.items():
             faults[f"another {name} has the wave suites' folder"] = _wave_folder(other=where) == own
         controls["one run has one folder"] = own != "" and _wave_folder() == own
-        for command in ("wave", "permute", "prepare"):
+        for name in _VARIABLES:  # as at the start of a command: this may be a suite of one itself
+            os.environ.pop(name, None)
+        usual, shared = _patience(), str(stamp.short_temp_path("a suite's folder"))
+        for command in ("wave", "permute", "prepare", "onboard", *_RUNNERS):
             folder, patience = _during(command)
             faults[f"{command} --plant: its suites use the folders of the rest of the host"] = folder == shared
+            with patch("os.getpid", return_value=1):
+                faults[f"{command} --plant: two processes share a folder"] = _during(command)[0] == folder
+            with patch("core.run_scope.__file__", "other/core/run_scope.py"):
+                faults[f"{command} --plant: two checkouts share a folder"] = _during(command)[0] == folder
             for kind, seconds in patience.items():
                 faults[f"{command} --plant: a compiler has under 180 s for {kind}"] = seconds < _LEAST_S
             controls[f"{command} --plant: nothing of it stays behind"] = (
@@ -92,6 +104,13 @@ def host_plants(_: Path) -> tuple[Checks, Checks]:
             )
         os.environ["DP_COMPILER_TIMEOUT_S"] = "240"
         faults["the environment has no say in how long a compiler may take"] = _patience() != dict.fromkeys(usual, 240.0)
+        os.environ["DP_COMPILER_TIMEOUT_S"] = "1e100"
+        faults["a huge finite compiler limit overflows the wait"] = _patience() != dict.fromkeys(usual, 86400.0)
+        try:
+            probe = subprocess.run([sys.executable, "-c", "pass"], timeout=compiler_timeout(), shell=False)
+            controls["a short job finishes under a huge limit"] = probe.returncode == 0
+        except (OverflowError, subprocess.TimeoutExpired):
+            controls["a short job finishes under a huge limit"] = False
         given = CompileJob(SimpleNamespace(binaries=()), (), "", None, timeout_s=0.5)
         controls["a job that names its own limit keeps it"] = given.timeout_s == 0.5
         for text in ("nan", "inf", "-1", "soon", "1"):

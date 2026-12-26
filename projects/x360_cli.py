@@ -12,6 +12,8 @@ import json
 import sys
 from pathlib import Path
 
+from core.run_scope import plant_run
+
 _BAD_INPUT = 2
 
 
@@ -49,16 +51,19 @@ def run_x360(args: argparse.Namespace, parsers: dict[str, argparse.ArgumentParse
     if args.command == "x360-probe":
         if not args.xex_or_pe:
             parser.error("give --xex-or-pe")
-        work = _probe
     else:
         given = [bool(value) for value in (args.pe, args.va, args.source, args.compiler)]
         if args.plant == any(given) or not args.plant and not all(given):
             parser.error("give --pe, --va, --source and --compiler, or only --plant")
-        work = _plants if args.plant else _verify
     from matching.multi_ver import CompileError, CompilerUnavailable
 
     try:
-        return work(args)
+        if args.command == "x360-probe":
+            return _probe(args)
+        if args.plant:
+            with plant_run():
+                return _plants(args)
+        return _verify(args)
     except (OSError, ValueError, KeyError, CompileError, CompilerUnavailable) as error:
         print(f"{args.command}: {error}", file=sys.stderr)
         return _BAD_INPUT

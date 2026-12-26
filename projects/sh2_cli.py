@@ -12,6 +12,8 @@ import json
 import sys
 from pathlib import Path
 
+from core.run_scope import plant_run
+
 _BAD_INPUT, _NOT_WHOLE = 2, 4
 _SHOWN = 20
 
@@ -41,15 +43,18 @@ def run_sh2(args: argparse.Namespace, parsers: dict[str, argparse.ArgumentParser
     if args.command == "sh2-verify":
         if bool(args.plant) == bool(args.manifest):
             parser.error("give either --manifest or --plant")
-        work = _plants if args.plant else _verify
     else:
         if not (args.image and args.base):
             parser.error("give --image and --base")
-        work = _probe
     from matching.multi_ver import CompilerUnavailable
 
     try:
-        return work(args)
+        if args.command == "sh2-probe":
+            return _probe(args)
+        if args.plant:
+            with plant_run():
+                return _plants(args)
+        return _verify(args)
     except (OSError, ValueError, KeyError, CompilerUnavailable) as error:
         print(f"{args.command}: {error}", file=sys.stderr)
         return _BAD_INPUT

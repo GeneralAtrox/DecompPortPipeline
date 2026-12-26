@@ -28,6 +28,8 @@ _QUALIFIERS = frozenset("const volatile unsigned signed struct class enum".split
 _PLAIN_NAMES = {
     "bool": "flag", "float": "amount", "double": "amount", "void": "data", "wchar_t": "letter",
     "char": "letter", "short": "value", "int": "value", "long": "value", "uint8_t": "byte",
+    "int8_t": "byte", "int16_t": "value", "int32_t": "value", "int64_t": "value",
+    "size_t": "size", "ssize_t": "size", "intptr_t": "address", "uintptr_t": "address", "ptrdiff_t": "offset",
     "uint16_t": "value", "uint32_t": "value", "uint64_t": "value", "undefined": "byte",
     "undefined1": "byte", "undefined2": "value", "undefined4": "value", "undefined8": "value",
     "uint": "value", "ushort": "value", "byte": "byte", "code": "callback",
