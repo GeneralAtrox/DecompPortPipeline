@@ -19,10 +19,10 @@ DIE = "af0622b9be4eb2c2e76ea3f0cd9670ac122469ba"  # PR #2281
 
 
 @pytest.mark.plant
-@pytest.mark.parametrize("suite, least", [(run_bw1_ref_plants, 16), (run_bw1_split_plants, 19)])
+@pytest.mark.parametrize("suite, least", [(run_bw1_ref_plants, 45), (run_bw1_split_plants, 75)])
 def test_plant_suites(suite, least):
     report = suite()
-    assert (report.survived, report.refused_controls) == ((), ()) and report.planted >= least and report.controls >= 7
+    assert (report.survived, report.refused_controls) == ((), ()) and report.planted >= least and report.controls >= 13
 
 
 def test_the_split_check_is_a_gate(work, capsys):

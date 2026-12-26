@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import re
 
-from projects.bw1_mac_null import is_guarded_for, line_guards
+from projects.bw1_mac_null import is_compiled_for, is_guarded_for, line_guards
 from projects.bw1_mac_source import WORDS, Source
 from projects.bw1_mac_tree import ours
 from projects.bw1_mac_types import base_name
@@ -27,11 +27,22 @@ def signature(d):
     return d.name, d.params, d.const
 
 
+def plain_scope(d):
+    return tuple(base_name(p) for p in d.scope)
+
+
 class OverrideChecks:
     """The part of `Checker` that looks a method up in the bases of its class."""
 
     def start_overrides(self):
         self.class_files = None  # {word: files with a class head that has it}
+        self.before_sources = {}
+
+    def before_source(self, path):
+        """The file as it was before the change, empty if it was not there."""
+        if path not in self.before_sources:
+            self.before_sources[path] = Source(path, self.before.text(path))
+        return self.before_sources[path]
 
     def files_of(self, name):
         """The files that may define a class. One search of the tree serves every class."""
@@ -54,27 +65,33 @@ class OverrideChecks:
         return found
 
     def resolve(self, scope, name, version):
-        """The scope of a base class as the class names it: looked for from the innermost enclosing scope outwards."""
+        """The scope of a base class as the class names it: looked for from the innermost enclosing scope outwards,
+        or in the global one alone if the name starts with `::`."""
         parts = tuple(base_name(p) for p in name.split("::") if p)
-        for depth in range(len(scope) - 1, -1, -1):
+        for depth in (0,) if name.startswith("::") else range(len(scope) - 1, -1, -1):
             if self.definitions((*scope[:depth], *parts), version):
                 return (*scope[:depth], *parts)
         return None
 
-    def was_there(self, source, d):
-        """Whether the change left a declaration as it was: else it could bring the base that excuses its override."""
-        added = self.touched.get(source.path, ((), ()))[0]
-        if self.args.all or not any(n in added for n in range(d.start, d.head_end + 1)):
+    def was_there(self, source, d, version):
+        """Whether the Mac version had a virtual declaration before the change: else the change itself could bring the
+        base that excuses its override, with a deleted line or an edited `#if` too. So a touched file is compared whole."""
+        if self.args.all or source.path not in self.touched:
             return True
-        before = Source(source.path, self.before.text(source.path)) if self.before else None
-        return before is not None and any(
-            o.virtual and o.scope == d.scope and signature(o) == signature(d) for o in before.decls)
+        if self.before is None:
+            return False
+        before, now = self.before_source(source.path), line_guards(source)[0][d.start]
+        return any(
+            o.virtual and o.kind == "function" and plain_scope(o) == plain_scope(d) and signature(o) == signature(d)
+            and not is_left_out(before, o.start, version)
+            and ((guards := line_guards(before)[0][o.start]) == now or is_compiled_for(guards, version))  # not one that nobody can tell
+            for o in before.declared.get(d.name, ()))
 
     def overridden(self, d, version):
         """(source, Decl) of the nearest `virtual` declaration that d overrides, or None."""
         if not d.scope or d.params is None or d.template or d.name.startswith("__") or re.search(r"\bstatic\b", d.head):
             return None
-        start = tuple(base_name(p) for p in d.scope)
+        start = plain_scope(d)
         level, seen = [start], {start}
         while level:
             above = []
@@ -86,9 +103,9 @@ class OverrideChecks:
             for scope in level:
                 for source, _ in self.definitions(scope, version):
                     for o in source.declared.get(d.name, ()):
-                        if (o.virtual and o.kind == "function" and tuple(base_name(p) for p in o.scope) == scope and signature(o) == signature(d)
+                        if (o.virtual and o.kind == "function" and plain_scope(o) == scope and signature(o) == signature(d)
                                 and not o.tparams.intersection(re.findall(r"\w+", " ".join(o.params)))
-                                and not is_left_out(source, o.start, version) and self.was_there(source, o)):
+                                and not is_left_out(source, o.start, version) and self.was_there(source, o, version)):
                             return source, o
         return None
 

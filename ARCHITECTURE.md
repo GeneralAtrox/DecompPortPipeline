@@ -419,6 +419,7 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_virtual.py       # Whether a wrong signature is inherited: the virtual of a base class that a declaration overrides
 │   ├── bw1_ref_plants.py        # Planted faults and positive controls for the cross-check of a revision and of overrides, for `dp.py audit --plant`
 │   ├── bw1_split_check.py       # `dp.py bw1-split`: whether a second `dtk coff split` leaves a build's config alone, in a temp folder
+│   ├── bw1_split_edits.py       # The line edits of a split pass, and whether another pass made them too
 │   ├── bw1_split_plants.py      # Planted faults and positive controls for it, for `dp.py audit --plant`
 │   ├── bw1_cli.py               # `dp.py bw1-split` (`--repo`, `--base`, `--build`)
 │   ├── bw1_comments.py          # The comments that it writes itself, by their whole form

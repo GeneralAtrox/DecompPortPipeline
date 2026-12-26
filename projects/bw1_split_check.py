@@ -31,7 +31,6 @@ import subprocess
 import sys
 import tarfile
 import time
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -44,6 +43,8 @@ from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from projects.bw1_cli import add_bw1_commands
 from projects.bw1_layout import WINDOWS_BUILDS
+from projects.bw1_mac_tree import ref_problem
+from projects.bw1_split_edits import FileEdits, edits_of
 
 DTK = "build/tools/dtk.exe"
 PASSES = 2  # that a verdict takes
@@ -67,13 +68,13 @@ type Split = Callable[[Path], str]  # one pass in a sandbox: what dtk printed
 
 @dataclass(frozen=True)
 class SplitPass:
-    """`changed` are the files whose bytes differ after the pass, with the first line that does, and `lines` all lines
-    that it took away or added."""
+    """`changed` are the files whose bytes differ after the pass, with the first line that does, and `edits` has the same
+    files with every line that it took away or added."""
 
     wrote: tuple[str, ...]
     discovered: tuple[tuple[str, int], ...]  # (module, functions), of the modules with any
     changed: tuple[str, ...]
-    lines: frozenset[tuple[str, str, bytes, int]]  # (file, "-" or "+", line, how often)
+    edits: Mapping[str, FileEdits]
     complete: bool  # it printed an analysis and its last line: else its silence proves nothing
 
     @property
@@ -98,11 +99,6 @@ def _first_change(name: str, before: bytes | None, after: bytes | None) -> str:
     return f"{name}:{at + 1} (`{lines[0]}` -> `{lines[1]}`)"
 
 
-def _line_changes(name: str, before: bytes, after: bytes) -> set[tuple[str, str, bytes, int]]:
-    old, new = Counter(before.splitlines()), Counter(after.splitlines())
-    return {(name, sign, line, n) for sign, rows in (("-", old - new), ("+", new - old)) for line, n in rows.items()}
-
-
 def read_pass(output: str, before: Mapping[str, bytes], after: Mapping[str, bytes]) -> SplitPass:
     """What one `dtk coff split` did, from its output and the config files before and after it."""
     text = _ANSI.sub("", output).replace("\r\n", "\n")
@@ -112,7 +108,7 @@ def read_pass(output: str, before: Mapping[str, bytes], after: Mapping[str, byte
         tuple(name.replace("\\", "/") for name in _WROTE.findall(text)),
         tuple((module, count) for module, count in found if count),
         tuple(_first_change(name, before.get(name), after.get(name)) for name in names),
-        frozenset().union(*(_line_changes(name, before.get(name, b""), after.get(name, b"")) for name in names)),
+        {name: edits_of(before.get(name), after.get(name)) for name in names},
         bool(found) and _COMPLETED in text,
     )
 
@@ -130,7 +126,8 @@ def problems_of(passes: Sequence[SplitPass]) -> tuple[str, ...]:
 
 
 def is_inherited(passes: Sequence[SplitPass], base: Sequence[SplitPass]) -> bool:
-    """Whether the passes after the first do nothing that those of the merge base did not do at the same point."""
+    """Whether the passes after the first do nothing that those of the merge base did not do at the same point: each file
+    that one changes, the base's changed too, and with the same line edits, which are all that happened to its bytes."""
     if len(base) < PASSES or not all(one.complete for one in (*passes, *base)):
         return False
     for n, one in enumerate(passes[1:], 1):
@@ -139,8 +136,9 @@ def is_inherited(passes: Sequence[SplitPass], base: Sequence[SplitPass]) -> bool
         if n >= len(base):
             return False
         counts = dict(base[n].discovered)
-        if (not set(one.wrote) <= set(base[n].wrote) or any(count > counts.get(module, 0) for module, count in one.discovered)
-                or not one.lines <= base[n].lines or bool(one.changed) != bool(one.lines)):
+        if not set(one.wrote) <= set(base[n].wrote) or any(count > counts.get(module, 0) for module, count in one.discovered):
+            return False
+        if not all(name in base[n].edits and edits.is_part_of(base[n].edits[name]) for name, edits in one.edits.items()):
             return False
     return True
 
@@ -169,6 +167,13 @@ def _git(root: Path, *words: str) -> bytes:
     if done.returncode:
         raise AdapterError(f"git {' '.join(words)}: {done.stderr.decode('utf-8', 'replace').strip()}")
     return done.stdout
+
+
+def _refuse_options(*refs: str | None) -> None:
+    """Before git sees them: it would take `--output=<file>` for an option and write the file. None is the working tree."""
+    for ref in refs:
+        if ref is not None and (problem := ref_problem(ref)):
+            raise AdapterError(problem)
 
 
 def main_checkout(root: Path) -> Path:
@@ -227,8 +232,9 @@ def sandbox_config(text: str, objects: Mapping[str | None, Sequence[tuple[str, s
 def fill_sandbox(sandbox: Path, root: Path, build: str, ref: str | None) -> None:
     """A copy of `config/<build>`, from the working tree or from a commit."""
     folder = f"config/{build}"
-    if ref is not None:
-        with tarfile.open(fileobj=io.BytesIO(_git(root, "archive", "--format=tar", ref, "--", folder))) as packed:
+    _refuse_options(ref)
+    if ref is not None:  # after --end-of-options, git archive would take a `--` for a path
+        with tarfile.open(fileobj=io.BytesIO(_git(root, "archive", "--format=tar", "--end-of-options", ref, folder))) as packed:
             packed.extractall(sandbox, filter="data")
         return
     for file in sorted((root / folder).rglob("*")):
@@ -270,7 +276,8 @@ def split_passes(root: Path, built: Path, build: str, ref: str | None, split: Sp
 
 def check_build(root: Path, build: str, ref: str | None = None, split: Split | None = None, base: str | None = None) -> GateCheck:
     """Whether the split of one build is idempotent. `passed` is None where this machine can't tell. `base` is the
-    commit whose own faults are not held against the config that is checked."""
+    commit whose own faults are not held against the config that is checked. Raises AdapterError for what is no revision."""
+    _refuse_options(ref, base)
     label, started = f"dtk split {build}", time.perf_counter()
     try:
         built = next((r for r in (root, main_checkout(root)) if (r / "build" / build / "config.yml").is_file()), None)
@@ -292,12 +299,15 @@ def check_build(root: Path, build: str, ref: str | None = None, split: Split | N
 
 
 def merge_base(root: Path, base: str, ref: str | None = None) -> str:
+    _refuse_options(base, ref)
     return _git(root, "merge-base", "--end-of-options", base, ref or "HEAD").decode().strip()
 
 
 def changed_builds(root: Path, old: str, ref: str | None = None) -> tuple[str, ...]:
     """The Windows builds whose split config differs from the commit `old`."""
-    names = _git(root, "diff", "--name-only", "--no-renames", old, *([ref] if ref else []), "--", "config").decode("utf-8").splitlines()
+    _refuse_options(old, ref)
+    refs = [old] if ref is None else [old, ref]
+    names = _git(root, "diff", "--name-only", "--no-renames", "--end-of-options", *refs, "--", "config").decode("utf-8").splitlines()
     if ref is None:
         names += _git(root, "ls-files", "--others", "--exclude-standard", "--", "config").decode("utf-8").splitlines()
     touched = {m[1] for name in names if (m := _CONFIG.fullmatch(name))}
@@ -317,9 +327,10 @@ def run(args: argparse.Namespace) -> int:
         print(f"bw1-split: no such build: {', '.join(sorted(unknown))}", file=sys.stderr)
         return BAD_INPUT
     try:
-        if args.ref:
+        _refuse_options(args.ref, args.base)
+        if args.ref is not None:
             args.ref = _git(root, "rev-parse", "--verify", "--end-of-options", f"{args.ref}^{{commit}}").decode().strip()
-        if args.base:
+        if args.base is not None:
             old = merge_base(root, args.base, args.ref)
             changed = changed_builds(root, old, args.ref)
             builds = tuple(build for build in builds if build in changed)

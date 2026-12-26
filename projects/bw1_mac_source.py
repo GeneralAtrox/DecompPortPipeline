@@ -102,7 +102,7 @@ def match_close(text, at, open_, close):
 FUNCTION = re.compile(
     r"(?P<name>(?:[A-Za-z_]\w*(?:<[^()]*?>)?\s*::\s*)*"
     r"(?:operator\s*(?:\(\s*\)|\[\s*\]|(?:new|delete)\b(?:\s*\[\s*\])?|[^\s\w(]{1,3}|[\w:<>*& ]+?)|~?\s*[A-Za-z_]\w*))\s*\(")
-BASE = re.compile(r"(?:\b(?:public|private|protected|virtual)\s+)*((?:::\s*)?[A-Za-z_][\w:]*)")
+BASE = re.compile(r"(?:\b(?:public|private|protected|virtual)\b\s*)*((?:::\s*)?[A-Za-z_][\w:]*)")
 CLASS_HEAD = re.compile(r"\b(?:class|struct|union)\s+(?:__declspec\s*\([^)]*\)\s*|[A-Z][A-Z_0-9]+\s+)?([A-Za-z_][\w:]*(?:<[^{]*?>)?)\s*(?::[^:(][^()]*)?$")
 
 
@@ -312,7 +312,7 @@ class Source:
                 saved.pop()
             elif c == "(":
                 at = match_close(text, i, "(", ")") + 1
-            elif c == ":":
+            elif c == ":" and not text.startswith("::", i) and (i == 0 or text[i - 1] != ":"):  # `public ::Base` is no label
                 if re.search(r"\b(?:public|private|protected)\s*$", text[begin:i]):
                     begin = at
             elif c == ";":

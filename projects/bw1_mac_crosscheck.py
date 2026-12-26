@@ -64,7 +64,7 @@ if not __package__:  # run by its path: the folder above `projects` is what it i
 
 from projects.bw1_mac_check import Checker
 from projects.bw1_mac_symbols import MAC_BINARY
-from projects.bw1_mac_tree import Tree, changed_lines, git, ours
+from projects.bw1_mac_tree import Tree, changed_lines, commit_of, git, merge_base, ours
 
 
 def print_entries(title, entries, limit=None):
@@ -85,7 +85,7 @@ def main(argv=None):
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--base", default="origin/main", help="working tree against its merge base with this ref (default origin/main)")
     group.add_argument("--commit", help="one commit against its first parent")
-    group.add_argument("--range", help="A..B: revision B against A (A...B: against their merge base)")
+    group.add_argument("--range", help="A..B: revision B against A (A...B: against their merge base); one left out is HEAD")
     group.add_argument("--all", action="store_true", help="every line of the working tree")
     parser.add_argument("--strict", action="store_true", help="review items fail too")
     parser.add_argument("--no-callees", action="store_true", help="skip the comparison of function bodies")
@@ -94,23 +94,23 @@ def main(argv=None):
     start = time.monotonic()
 
     repo = (args.repo or Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())).resolve()
-    if not (repo / ".git").exists() or not (args.commit or args.range or (repo / "config" / "BW1M119" / "symbols.txt").is_file()):
+    if not (repo / ".git").exists() or not (args.commit is not None or args.range is not None or (repo / "config" / "BW1M119" / "symbols.txt").is_file()):
         sys.exit(f"Not a bw1-decomp checkout: {repo}")
     main_checkout = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").strip()).parent
 
-    if args.commit:
-        new = git(repo, "rev-parse", "--verify", args.commit + "^{commit}").strip()
+    if args.commit is not None:
+        new = commit_of(repo, args.commit)
         old, what = new + "^", f"commit {new[:8]}"
-    elif args.range:
-        m = re.fullmatch(r"(.+?)(\.{2,3})(.+)", args.range)
-        if not m:
-            sys.exit("--range wants A..B or A...B")
-        old, new = (git(repo, "rev-parse", "--verify", m.group(k) + "^{commit}").strip() for k in (1, 3))
+    elif args.range is not None:
+        m = re.fullmatch(r"(.*(?<!\.))?(\.{2,3})((?!\.).*)?", args.range)
+        if not m or not (m.group(1) or m.group(3)):
+            sys.exit(f"--range wants A..B or A...B, where one of the two may be left out for HEAD, not {args.range!r}")
+        old, new = (commit_of(repo, m.group(k) or "HEAD") for k in (1, 3))
         if m.group(2) == "...":
-            old = git(repo, "merge-base", old, new).strip()
+            old = merge_base(repo, old, new)
         what = args.range
     else:
-        old, new = git(repo, "merge-base", args.base, "HEAD").strip(), None
+        old, new = merge_base(repo, args.base, "HEAD"), None
         what = f"working tree vs merge-base({args.base})"
     if args.all:
         touched, what = {}, "whole tree"

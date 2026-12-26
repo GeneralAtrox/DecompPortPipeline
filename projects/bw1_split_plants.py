@@ -4,13 +4,29 @@ The fault is that of PR #2314: `CreateSaveGameFiles` shrunk to 0x2B leaves 5 sta
 """
 from __future__ import annotations
 
+import argparse
+import contextlib
+import io
 import subprocess
+import tarfile
 from collections.abc import Callable
 from pathlib import Path
 
 from core.stamp import short_temp_dir
-from projects.base import GateCheck
-from projects.bw1_split_check import check_build, lib_objects, problems_of, read_pass, sandbox_config
+from projects.base import AdapterError, GateCheck
+from projects.bw1_split_check import (
+    BAD_INPUT,
+    changed_builds,
+    check_build,
+    fill_sandbox,
+    is_inherited,
+    lib_objects,
+    merge_base,
+    problems_of,
+    read_pass,
+    run,
+    sandbox_config,
+)
 from symbols.plant_report import PlantReport, judge_plants
 
 BUILD = "BW1W130"
@@ -49,6 +65,82 @@ def tells(first: str, second: str, before: str = CLEAN, after: str = CLEAN) -> b
     """Whether two passes with these outputs show an idempotent split; the second one takes `before` to `after`."""
     old, new = ({"symbols.txt": text.encode()} for text in (before, after))
     return not problems_of([read_pass(first, old, old), read_pass(second, old, new)])
+
+
+_LIST, _SPLITS = "A\nB\nC\nD\n", "s1\n\ns2\n\ns3\n"
+_LATE = {"s.txt": "A2\nB\nC\nD\n"}  # what the second pass of the merge base makes of `_LIST`: A -> A2
+
+
+def excuses(change: dict[str, str], base: dict[str, str] = _LATE, before: dict[str, str] | None = None, wrote: bool = True) -> bool:
+    """Whether the base's second pass excuses the change's. Both name the files that the pass changed, and what to."""
+    def passes(files: dict[str, str], own: dict[str, str]) -> list:
+        old = {name: text.encode() for name, text in ({"s.txt": _LIST, "splits.txt": _SPLITS} | own).items()}
+        new = old | {name: text.encode() for name, text in files.items()}
+        return [read_pass(output(), old, old), read_pass(output(wrote=wrote), old, new)]
+
+    return is_inherited(passes(change, before or {}), passes(base, {}))
+
+
+def inheritance() -> tuple[dict[str, bool], dict[str, bool]]:
+    swapped = "s2\n\ns1\n\ns3\n"
+    faults = {
+        "splits.txt swapped and s.txt reordered beside the base's own edit": excuses({"s.txt": "A2\nC\nB\nD\n", "splits.txt": swapped}),
+        "s.txt reordered beside the base's own edit": excuses({"s.txt": "A2\nC\nB\nD\n"}),
+        "splits.txt swapped beside the base's own edit": excuses({**_LATE, "splits.txt": swapped}),
+        "splits.txt swapped, which dtk keeps quiet about": excuses({**_LATE, "splits.txt": swapped}, wrote=False),
+        "other line endings beside the base's own edit": excuses({"s.txt": "A2\r\nB\r\nC\r\nD\r\n"}),
+        "one other line ending": excuses({"s.txt": "A2\nB\nC\r\nD\n"}),
+        "other line endings in splits.txt": excuses({**_LATE, "splits.txt": _SPLITS.replace("\n", "\r\n")}),
+        "the last line without its end": excuses({"s.txt": "A2\nB\nC\nD"}),
+        "a blank line more": excuses({**_LATE, "splits.txt": _SPLITS + "\n"}),
+        "the base's line at another place": excuses({"s.txt": "B\nA2\nC\nD\n"}),
+        "the base's edit in another file": excuses({"splits.txt": "A2\ns2\n\ns3\n"}, before={"splits.txt": "A\ns2\n\ns3\n"}),
+        "the base's edit twice": excuses({"s.txt": "A2\nB\nC\nA2\nB\n"}, before={"s.txt": "A\nB\nC\nA\nB\n"}),
+        "the base's new lines in another order": excuses({"s.txt": "A\nY\nX\nB\nC\nD\n"}, {"s.txt": "A\nX\nY\nB\nC\nD\n"}),
+        "a new empty file": excuses({**_LATE, "new.txt": ""}),
+        "the order that the base changes too": excuses({"s.txt": "A2\nC\nB\nD\n"}, {"s.txt": "A2\nC\nB\nD\n"}),
+    }
+    controls = {
+        "the base's own edit": excuses(_LATE),
+        "the base's own edit beside a line of the change": excuses({"s.txt": "A2\nX\nB\nC\nD\n"}, before={"s.txt": "A\nX\nB\nC\nD\n"}),
+        "one of the base's two new lines": excuses({"s.txt": "A\nY\nB\nC\nD\n"}, {"s.txt": "A\nX\nY\nB\nC\nD\n"}),
+        "two edits of the base with a line of the change between": excuses(
+            {"s.txt": "A2\nX\nB2\nC\nD\n"}, {"s.txt": "A2\nB2\nC\nD\n"}, {"s.txt": "A\nX\nB\nC\nD\n"}),
+        "nothing, where the base edits": excuses({}, wrote=False),
+    }
+    return faults, controls
+
+
+def _is_refused(call: Callable[[], object]) -> bool:
+    try:
+        call()
+    except AdapterError:
+        return True
+    except (OSError, tarfile.TarError):  # git took the option and gave no archive
+        return False
+    return False
+
+
+def options(repo: Path, commit: str) -> dict[str, bool]:
+    """Options where a revision belongs. Those with --output would make git write the file, wherever it stands."""
+    evil = repo / "build/written-by-git"
+    calls = {}
+    for flag in (f"--output={evil}", "--fork-point", "-h", "^HEAD", ""):
+        calls |= {
+            f"check_build(ref={flag[:9]!r})": lambda flag=flag: check_build(repo, BUILD, flag, like_dtk),
+            f"check_build(base={flag[:9]!r})": lambda flag=flag: check_build(repo, BUILD, commit, like_dtk, flag),
+            f"fill_sandbox(ref={flag[:9]!r})": lambda flag=flag: fill_sandbox(repo / "build/sandbox", repo, BUILD, flag),
+            f"changed_builds(old={flag[:9]!r})": lambda flag=flag: changed_builds(repo, flag),
+            f"changed_builds(ref={flag[:9]!r})": lambda flag=flag: changed_builds(repo, commit, flag),
+            f"merge_base(base={flag[:9]!r})": lambda flag=flag: merge_base(repo, flag),
+            f"merge_base(ref={flag[:9]!r})": lambda flag=flag: merge_base(repo, commit, flag),
+        }
+    found = {name: not _is_refused(call) for name, call in calls.items()}
+    for flag, value in (("base", "--fork-point"), ("base", f"--output={evil}"), ("ref", f"--output={evil}"), ("base", ""), ("ref", "")):
+        args = argparse.Namespace(repo=str(repo), build=[BUILD], json=False, **{"base": None, "ref": None, flag: value})
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            found[f"bw1-split --{flag}={value[:9]}"] = run(args) != BAD_INPUT
+    return found | {"a file that git wrote for an option": evil.exists()}
 
 
 def _git(repo: Path, *words: str) -> str:
@@ -123,5 +215,9 @@ def run_bw1_split_plants() -> PlantReport:
         "only symbols and splits stay relative": moved.count("/checkout/") == 4 and f"\nsymbols: {SYMBOLS}\n" in moved,
     }
     with short_temp_dir("dp-plants:bw1-split") as repo:
-        more_faults, more_controls = _checked(repo, split_repository(repo))
-    return judge_plants(faults | more_faults, controls | more_controls)
+        commits = split_repository(repo)
+        more_faults, more_controls = _checked(repo, commits)
+        more_faults |= options(repo, commits["stale"])
+        more_controls["the build whose config changed"] = changed_builds(repo, commits["clean"], commits["stale"]) == (BUILD,)
+    own_faults, own_controls = inheritance()
+    return judge_plants(faults | more_faults | own_faults, controls | more_controls | own_controls)

@@ -27,6 +27,27 @@ def git(repo, *args, ok=(0,)):
     return result.stdout.decode("utf-8", errors="replace")
 
 
+def ref_problem(ref):
+    """Why git may not get this text as a revision, or ''. It would take `--output=<file>` for an option and write the file."""
+    if not ref:
+        return "an empty revision"
+    return f"not a revision: {ref}" if ref.startswith(("-", "^")) else ""
+
+
+def check_ref(ref):
+    if problem := ref_problem(ref):
+        sys.exit(problem)
+    return ref
+
+
+def commit_of(repo, ref):
+    return git(repo, "rev-parse", "--verify", "--end-of-options", check_ref(ref) + "^{commit}").strip()
+
+
+def merge_base(repo, old, new):
+    return git(repo, "merge-base", "--end-of-options", check_ref(old), check_ref(new)).strip()
+
+
 def ours(path):
     return path.startswith(("src/", "include/")) and path.lower().endswith(CPP) and not path.startswith(VENDORED)
 
@@ -35,7 +56,7 @@ class Tree:
     """File contents at a revision, or in the working tree (rev None)."""
 
     def __init__(self, repo, rev):
-        self.repo, self.rev, self.cache = repo, rev, {}
+        self.repo, self.rev, self.cache = repo, rev if rev is None else check_ref(rev), {}
 
     def load(self, paths):
         paths = [p for p in dict.fromkeys(paths) if p not in self.cache]
@@ -93,7 +114,8 @@ def strip_line_comment(line):
 def changed_lines(repo, old, new):
     """{path: (added line numbers, {line after which code was deleted})}, {path: [added text]}"""
     # The prefixes are spelled out: diff.noprefix or diff.mnemonicPrefix in a user's config would hide every file.
-    args = ["diff", "-U0", "-M", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", old] + ([new] if new else [])
+    args = ["diff", "-U0", "-M", "--no-color", "--no-ext-diff", "--src-prefix=a/", "--dst-prefix=b/", "--end-of-options",
+            check_ref(old), *([] if new is None else [check_ref(new)])]
     touched, path, name, line, prev = {}, None, "", 0, 0
     for text in git(repo, *args, "--", "src", "include").split("\n"):
         if text.startswith("+++ "):
