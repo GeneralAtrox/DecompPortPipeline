@@ -1,20 +1,29 @@
 """A finished wave of a real project, ready for Mode A's gate: what the project had at the commit
-that the wave started from, as its repository says. Git is only read."""
+that the wave started from, as its repository says. Git is only read.
+
+A unit that configure.py calls `Matching` for the first time goes into the linked program with all that its files hold.
+So these files, the unit's header among them, are judged as a whole, whatever of them the wave wrote itself."""
 from __future__ import annotations
 
+import ast
 import os
+import re
 import subprocess
+import tempfile
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from core.cleanroom import assert_clean_room_path
-from core.schema import FastVerifyResult
-from modes.mode_a_lint import SOURCES, LintPolicy, UnitManifest
+from core.schema import FastVerifyResult, matching_prefix
+from modes.mode_a_lint import HEADERS, SOURCES, LintPolicy, UnitManifest
 from modes.mode_a_linked import LinkedWave, LinkStep, LinterHook, Matched
 from projects.base import AdapterError
+from projects.dtk_files import configured_units
 
+CONFIGURE = "configure.py"
 _TIMEOUT_S = 60.0
+_MATCHING = re.compile(r"Matching(?:For)?\b")  # `Matching`, and what other projects write for some versions alone
 
 
 @dataclass(frozen=True)
@@ -81,20 +90,64 @@ def sources_at(root: Path, commit: str) -> list[str]:
     return [name for name in listed.split("\0") if PurePosixPath(name).suffix.lower() in SOURCES]
 
 
+def matching_units(configure: str) -> frozenset[str]:
+    """The sources, below `src`, that the text of a configure.py calls `Matching`. A script without units has none."""
+    try:
+        ast.parse(configure)
+    except (SyntaxError, ValueError) as error:
+        raise AdapterError(f"{CONFIGURE} does not parse: {error}") from None
+    with tempfile.TemporaryDirectory(prefix="dp-units-") as folder:
+        (Path(folder) / CONFIGURE).write_text(configure, encoding="utf-8", newline="\n")
+        try:
+            units = configured_units(Path(folder))
+        except AdapterError:
+            return frozenset()
+    return frozenset(unit.name for unit in units if unit.is_source and _MATCHING.match(unit.state))
+
+
+def newly_matching(before: str, after: str) -> tuple[str, ...]:
+    """The units that `after` calls `Matching` and `before` does not: it called them something else, or had none."""
+    return () if before == after else tuple(sorted(matching_units(after) - matching_units(before)))
+
+
+def files_of_unit(unit: str) -> tuple[str, ...]:
+    """The source of a unit and the headers of its name beside it, whether they are there or not."""
+    path = PurePosixPath("src", unit)
+    return (path.as_posix(), *(path.with_suffix(suffix).as_posix() for suffix in sorted(HEADERS)))
+
+
+def _linked_now(root: Path, commit: str, vendored: Sequence[str]) -> dict[str, str]:
+    """The files, as they stand, of the units that the project newly calls matching since that commit."""
+    script = root / CONFIGURE
+    if not script.is_file():
+        return {}
+    old = texts_at(root, commit, [CONFIGURE]).get(CONFIGURE, "")
+    units = newly_matching(old, script.read_text(encoding="utf-8", errors="replace"))
+    paths = [path for unit in units if matching_prefix(vendored, unit) is None for path in files_of_unit(unit)]
+    return {path: (root / path).read_text(encoding="utf-8", errors="replace") for path in paths if (root / path).is_file()}
+
+
 def open_wave(
     root: Path, claim: WaveClaim, versions: tuple[str, ...], policy: LintPolicy,
-    hooks_since: Callable[[str, Sequence[str]], tuple[LinterHook, ...]] | None = None,
+    hooks_since: Callable[[str, Sequence[str]], tuple[LinterHook, ...]] | None = None, vendored: Sequence[str] = (),
 ) -> LinkedWave:  # fmt: skip
     """The wave with the texts, and the list of files, of the commit before it. `hooks_since` gives
-    the project's own checks for that commit and the files."""
+    the project's own checks for that commit and the files. Files of a unit that is newly called matching are in the wave
+    without their old text, so that nothing in them passes for old, but for the units
+    below the `vendored` folders, which nobody here wrote."""
     root = assert_clean_room_path(root)
-    before, present, hooks = {}, [], ()
+    files, before, present, hooks = claim.files, {}, [], ()
     if claim.base is not None:
         commit = commit_of(root, claim.base)
         before, present = texts_at(root, commit, claim.files), sources_at(root, commit)
         if hooks_since is not None:
             hooks = hooks_since(commit, tuple(claim.files))
+        if linked := _linked_now(root, commit, vendored):
+            given = {path.replace("\\", "/").casefold() for path in claim.files}
+            files = {**claim.files, **{path: text for path, text in linked.items() if path.casefold() not in given}}
+            whole = {path.casefold() for path in linked}
+            before = {path: text for path, text in before.items() if path.replace("\\", "/").casefold() not in whole}
     return LinkedWave(
-        root, versions, claim.files, UnitManifest.read(root, present), claim.functions, claim.objects,
+        root, versions, files, UnitManifest.read(root, present), claim.functions, claim.objects,
         claim.steps, claim.matched_before, policy, hooks, before, claim.items_before,
     )  # fmt: skip

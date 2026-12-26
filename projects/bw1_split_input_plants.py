@@ -1,5 +1,6 @@
 """Planted faults and controls for `bw1_split_inputs.changed_builds`: which builds a change makes dtk split from something
-else, though no file of config/ says so. The checkout is made up; dtk does not run."""
+else, though no file of config/ says so. `bw1_split_run_plants` adds those of the other parts around dtk. The checkout is
+made up; dtk does not run."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,6 +9,7 @@ from core.stamp import short_temp_dir
 from projects.bw1_layout import WINDOWS_BUILDS
 from projects.bw1_split_inputs import changed_builds
 from projects.bw1_split_plants import _git
+from projects.bw1_split_run_plants import split_run_tables
 from symbols.plant_report import PlantReport, judge_plants
 
 _PATCH, _PROJECT = "tools/pre_dtk_patch.py", "tools/project.py"
@@ -133,4 +135,6 @@ def run_bw1_split_input_plants() -> PlantReport:
         (repo / "orig/BW1W110/game.exe").unlink()
         faults["an original that is not here, and a verdict"] = builds(_FLIP) != ("BW1W110",)
         faults["a file that the check wrote"] = bool(_git(repo, "status", "--porcelain")) or (repo / "build").exists()
+    for own_faults, own_controls in split_run_tables():
+        faults, controls = faults | own_faults, controls | own_controls
     return judge_plants(faults, controls)

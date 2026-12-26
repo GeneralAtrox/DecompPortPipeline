@@ -33,10 +33,8 @@ from projects.base import (
     StyleCard,
     workspace_path,
 )
-from projects.bw1_comments import COMMENTS
-from projects.bw1_data_lint import check_wave_members, lint_bw1_data, placed_in_headers
+from projects.bw1_data_lint import placed_in_headers
 from projects.bw1_gates import Relink, expected_hashes, game_binaries, link_gate, wave_hooks
-from projects.bw1_mac_null import check_wave_mac_annotations, lint_bw1_mac_null
 from projects.bw1_layout import (
     MAC_BUILDS,
     PRIMARY,
@@ -47,6 +45,7 @@ from projects.bw1_layout import (
     source_trees,
     split_units,
 )
+from projects.bw1_lint import LINT as _LINT
 from projects.bw1_relink import relink_checkout
 from projects.dtk_files import configured_units
 from projects.waves import WaveClaim, open_wave
@@ -73,13 +72,6 @@ _STYLE = StyleCard((
     "No // comments but the header's address comments. No casts of `this`, no invented files.",
     "Third-party libraries (zlib, GameSpy, jpeg, CRT, DirectX) are excluded.",
 ))  # fmt: skip
-_LINT = LintPolicy(
-    strict_no_quirk_comments=True,
-    comments=COMMENTS,
-    extra_checks=(lint_bw1_mac_null, lint_bw1_data),
-    wave_checks=(check_wave_mac_annotations, check_wave_members),
-    allow_tu_local_inline=False,
-)
 _RTTI_NAME = re.compile(rb"\.\?A[VU](\w+)@@\x00")
 _HEADER_FOLDER = "src/Black"
 # configure.py's `includes_project`, in its order; the build's own folder and the compiler's follow.
@@ -198,7 +190,7 @@ class Bw1Adapter:
         if claim.base is None:
             raise AdapterError("a wave of this project starts from a commit")
         policy = replace(_LINT, excuse=placed_in_headers(root))
-        return open_wave(root, claim, WINDOWS_BUILDS, policy, wave_hooks)
+        return open_wave(root, claim, WINDOWS_BUILDS, policy, wave_hooks, THIRD_PARTY)
 
     def run_link_gate(
         self, workspace: Folder, *, changed: Sequence[str] = (),

@@ -5,33 +5,31 @@ original, once tools/pre_dtk_patch.py has been over it. The last two change with
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from core.stamp import short_temp_dir
+from core.stamp import hash_file, short_temp_dir
 from projects.base import AdapterError
+from projects.bw1_change import refuse_options
 from projects.bw1_layout import WINDOWS_BUILDS
-from projects.bw1_mac_tree import ref_problem
-from projects.bw1_project_copy import PATCHED, ProjectCopy, unpack
+from projects.bw1_project_copy import ARCHIVER, PATCHED, ProjectCopy, unpack
 from projects.bw1_project_copy import git_bytes as _git
+from projects.dtk_files import units_of_splits
 from projects.ninja_graph import Edge, edge_key
 
 _CONFIG = re.compile(r"config/([^/]+)/(?:[^/]+/)?(?:symbols\.txt|splits\.txt|config\.yml)")
 _PATCH = "tools/pre_dtk_patch.py"
 _GENERATOR = re.compile(r"configure\.py|tools/(?:[^/]+/)*[^/]+\.py")  # configure.py, and whatever of tools/ it imports
 _CONFIGURED = ("configure.py", "tools", "config")
+DTK = "build/tools/dtk.exe"
+_LIBRARIES = ("orig/libs", "orig/directx7.0")
 
 type Listed = dict[str | None, list[tuple[str, str]]]
-
-
-def refuse_options(*refs: str | None) -> None:
-    """Before git sees them: it would take `--output=<file>` for an option and write the file. None is the working tree."""
-    for ref in refs:
-        if ref is not None and (problem := ref_problem(ref)):
-            raise AdapterError(problem)
 
 
 def main_checkout(root: Path) -> Path:
@@ -65,18 +63,51 @@ def built_checkout(root: Path, build: str) -> Path | None:
     return next((r for r in (root, main_checkout(root)) if any((r / "orig" / build).glob("*.exe"))), None)
 
 
+def first_with(root: Path, built: Path, name: str) -> Path:
+    """That file or folder in the checkout with the originals, or else in the one that a worktree belongs to: many a
+    worktree has an orig/ of its own but nothing in build/."""
+    own = built / name
+    return own if own.exists() or not (other := main_checkout(root) / name).exists() else other
+
+
+def digest_of_inputs(root: Path, built: Path, build: str) -> tuple[str, str]:
+    """(of dtk, of all else that a host adds to a commit): the originals, the libraries, the librarian that puts some of
+    these together, the Python that runs configure.py, and the code that reads what dtk did."""
+    own = Path(__file__).resolve().parent
+    files = [("orig", path) for path in (built / "orig" / build).iterdir() if path.suffix.lower() in (".exe", ".dll")]
+    for name in _LIBRARIES:
+        folder = first_with(root, built, name)
+        files += [(path.relative_to(folder).as_posix(), path) for path in folder.rglob("*.lib")]
+    code = [*own.glob("bw1_split_*.py"), *(own / name for name in ("bw1_project_copy.py", "ninja_graph.py", "dtk_files.py"))]
+    code.append(own.parent / "formats/archive.py")
+    files += [("code", path) for path in code if not path.stem.endswith("_plants")]
+    files += [("tool", path) for path in [first_with(root, built, ARCHIVER.as_posix())] if path.is_file()]
+    text = "\n".join([sys.version, *sorted(f"{name} {path.name} {hash_file(path)}" for name, path in files)])
+    dtk = first_with(root, built, DTK)
+    return hash_file(dtk) if dtk.is_file() else "none", hashlib.sha256(text.encode()).hexdigest()
+
+
 def _configured(root: Path, built: Path, build: str, ref: str | None, folder: Path) -> tuple[ProjectCopy, Listed]:
     """The project of `ref`, configured in `folder` beside the originals in `built`, and the library objects it names."""
     unpack(root, ref, folder, _CONFIGURED)
-    copy = ProjectCopy(built, build, folder)
+    copy = ProjectCopy(built, build, folder, fallback=main_checkout(root))
     copy.configure()
     return copy, lib_objects((folder / "build" / build / "config.yml").read_text(encoding="utf-8"))
+
+
+def _linked(copy: ProjectCopy, module: str | None, found: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Without the objects that no rule makes and no splits.txt of the build names: configure.py lists some that only
+    another build links. The host's build/ may have them, from that other build, and dtk has no use for them."""
+    splits = copy.folder / "config" / copy.build / (module or "") / "splits.txt"
+    units = set(units_of_splits(splits)) if splits.is_file() else set()
+    return [(unit, path) for unit, path in found if edge_key(path) in copy.graph or unit in units]
 
 
 def split_inputs(root: Path, built: Path, build: str, ref: str | None, folder: Path) -> tuple[dict, Path | None]:
     """The library objects that the configure.py of `ref` gives dtk, and the program that it reads, both made in `folder`
     from the originals in `built`."""
     copy, listed = _configured(root, built, build, ref, folder)
+    listed = {module: _linked(copy, module, found) for module, found in listed.items()}
     objects = {module: [(unit, copy.input(path)) for unit, path in found] for module, found in listed.items()}
     if missing := [str(path) for found in objects.values() for _, path in found if not path.is_file()]:
         raise AdapterError(f"{len(missing)} library objects are not here: {', '.join(missing[:3])}")
