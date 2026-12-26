@@ -22,6 +22,7 @@ from formats.base import (
     SectionView,
     address_site,
 )
+from matching.address_proof import ABSOLUTE_KINDS
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.linked_addrs import (
     HIGH_HALF as _HIGH,
@@ -33,10 +34,6 @@ from matching.linked_addrs import (
 from matching.reloc_compare import is_real_name, stated_address, without_local_index
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
-_ABSOLUTE = frozenset(
-    "IMAGE_REL_I386_DIR32 R_386_32 IMAGE_REL_AMD64_ADDR32 IMAGE_REL_AMD64_ADDR64 "
-    "R_X86_64_64 R_X86_64_32 R_X86_64_32S R_PPC_ADDR32 R_PPC_UADDR32 R_PPC64_ADDR64".split()
-)
 _LOW = "R_PPC_ADDR16_LO"
 _UNKNOWN = "unresolved"
 # Offsets in the thread's block, which `fs` leads to. The C run-time defines the names, and no map
@@ -222,7 +219,7 @@ class LinkedTarget:
                 base = self._bases.get(small_data_register(code, start))
                 if base is not None:
                     found[site.offset] = base + _signed16(field & 0xFFFF) & self._wrap
-            elif site.kind in _ABSOLUTE:
+            elif site.kind in ABSOLUTE_KINDS:
                 found[site.offset] = field
         for name in highs.keys() & lows.keys():
             found |= _join_halves(highs[name], lows[name])

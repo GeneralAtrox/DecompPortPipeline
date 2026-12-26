@@ -300,6 +300,9 @@ D:\DecompilePipeline\
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
 │   ├── linked_target.py          # Linked-image target slice builder & relocation resolver for .dol/.rel/.exe/.xbe
 │   ├── linked_addrs.py           # Small-data base discovery (PPC r2/r13) & 32-bit high/low relocation half joiner
+│   ├── address_proof.py          # Whether two names are one address by a list of symbols: the end of a variable, or a place in it
+│   ├── verify_inputs.py          # What `dp.py verify` compares: files, `--symbols`, or the program and symbols of a `--project` build
+│   ├── past_end_plants.py        # References behind a variable, and lists of symbols, that `dp.py verify --plant` must refuse
 │   ├── jump_tables.py            # Which `@N` objects of CodeWarrior are the jump tables of a function's own `switch`es
 │   ├── ppc_flow.py               # What each PowerPC instruction writes, and which values reach a place along the branches
 │   ├── ppc_frame.py              # Whether a PowerPC function still has its caller's address where a `blr` takes it from
@@ -728,7 +731,11 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
   - **Class III (Patch Deltas):** real control-flow/constant diff requiring `#ifdef` version guards.
 - Synthesizes starter C/C++ by fusing **Zword `0.2.3`** (fast Rust pseudocode, demangling, class layout) + **warm served Ghidra slot** (`~1 s`) + **aligned reference build pseudocode** (`-O0` debug ELF or PowerPC Mac PEF).
 
-**Command:** `dp.py prepare --project <project.json> [--unit <unit or class>] [--wave <wave_id>] [--no-ghidra]` writes `.work/prepare/clusters.json` (always of the whole project), `index.json` (the functions of the last run) and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Types come from the asked wave, else the wave of `headers.json`, else the live headers. Without Zword the drafts come from the disassembly. `dp.py prepare --plant` runs the Phase 3 planted faults and those of the idiom index.
+**Command:** `dp.py prepare --project <project.json> [--unit <unit or class>] [--wave <wave_id>] [--no-ghidra]` writes `.work/prepare/clusters.json` (always of the whole project), `index.json` (the functions of the last run) and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Types come from the asked wave, else the wave of `headers.json`, else the live headers. Without Zword the drafts come from the disassembly. `dp.py prepare --plant` runs the Phase 3 planted faults and those of the idiom index. Where Zword will run, the RAM brake is waited for (up to 60 s) before any program is read: a host that stays above it ends the command with exit code 4 within about a minute, and not after minutes of loading.
+
+**Command:** `dp.py verify --target <object or linked program> --compiled <object> --symbol <name>` compares one function; exit code 0 is a match, 1 a mismatch, 2 unusable input.
+- `--symbols <map | symbols.txt | symbols.json>` gives a linked target its names, addresses and sizes, so that `--va` and `--size` are not needed. `--project <project.json> --build <id>` takes the build's first program (unless `--target` is given) and its `symbols_hint`, else what `dp.py onboard` wrote last to `symbols.json`, which has no sizes. For a `symbols.json` of several programs `--build` is a build or a key such as `BW1W120/game.exe`.
+- A loop's end is `Infos+0x2ee0` in a compiled object and the next variable in a split one. The two are one address only if the list has exactly one address for each name, the sums are equal, and each offset is within 0 and the known size of its variable. Variables in different kinds of memory match only where one ends and the other starts. A name with several addresses, such as a `static` constant of a header, is refused with "ambiguous target symbol": an object does not say which is meant, but the linked program does.
 
 ### Stage 5 & 6: `< 50 ms` Fast Verifier & 4-Subtier Matching Loop (`dp.py wave`)
 For each claimed function/unit (working inside `C:\tmp\dp-<8hex>` against read-only wave `.pch`):

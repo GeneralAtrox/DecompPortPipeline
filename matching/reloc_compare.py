@@ -16,6 +16,7 @@ from typing import Callable, Iterable, Iterator
 from arch import ArchAdapter
 from core.schema import RelocSite, SliceRecord
 from formats.base import SCALAR_DELETE, VECTOR_DELETE
+from matching.address_proof import PROVEN, KnownSymbols, prove_by_address
 from matching.jump_tables import ENTRY, REFERENCES, dispatched_tables, is_code_table
 
 # Names whose number differs from one compile to the next: MSVC, GCC/Clang, MWCC, section names.
@@ -119,7 +120,8 @@ class RelocComparer:
     one place and for another variable at the next, nor two names for one variable.
 
     `functions` are the target and the compiled function. Without them no jump table in writable
-    data is told from a variable.
+    data is told from a variable. `known_symbols` say where the names of a target that is an object
+    are in the linked file. Without them two different real names are never one place.
     """
 
     def __init__(
@@ -127,9 +129,10 @@ class RelocComparer:
         target_adapter: ArchAdapter,
         compiled_adapter: ArchAdapter,
         functions: tuple[SliceRecord, SliceRecord] | None = None,
+        known_symbols: KnownSymbols | None = None,
     ) -> None:
         self._target_adapter, self._compiled_adapter = target_adapter, compiled_adapter
-        self._functions = functions
+        self._functions, self._known = functions, known_symbols or {}
         self._seen: set[tuple[str, str]] = set()
         self._target_of: dict[str, str] = {}
         self._compiled_of: dict[str, str] = {}
@@ -180,7 +183,12 @@ class RelocComparer:
             return None if same else wrong
 
         wanted, actual = (_STORAGE.get(site.target_kind) for site in (target, compiled))
-        if wanted and actual and wanted != actual:
+        is_other = bool(wanted and actual and wanted != actual)
+        if proof := self._by_address(target, compiled, not is_other):
+            # Not noted in `_stands_for_another`: the end of one variable is the start of the next,
+            # and both names may come up again for themselves.
+            return None if proof == PROVEN else f"{proof}: {wrong}"
+        if is_other:
             return f"{actual}, target is in {wanted}: {wrong}"
 
         t_name = without_local_index(target.target_name)
@@ -211,6 +219,20 @@ class RelocComparer:
             for one, other, reason in self.compare(target.target_relocs, compiled.target_relocs):
                 return f"in {label(compiled)} at +{(one or other).offset:#x}: {reason}"
         return None
+
+    def _by_address(
+        self, target: RelocSite, compiled: RelocSite, same_storage: bool
+    ) -> str | None:
+        """What the known addresses say of two different real names: see `prove_by_address`."""
+        names = [without_local_index(site.target_name) for site in (target, compiled)]
+        if not self._known or names[0] == names[1] or not all(map(is_real_name, names)):
+            return None
+        entries = tuple(self._known.get(name, ()) for name in names)
+        mask = 0xFFFFFFFFFFFFFFFF if "_64" in self._target_adapter.name else 0xFFFFFFFF
+        found = prove_by_address(target, compiled, entries, mask=mask, same_storage=same_storage)
+        # An index means that several symbols of the object share the name, whatever the list says.
+        is_shared = names != [target.target_name, compiled.target_name]
+        return None if found == PROVEN and is_shared else found
 
     def _unproven(
         self,

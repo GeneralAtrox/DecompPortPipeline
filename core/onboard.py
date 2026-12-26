@@ -108,20 +108,30 @@ class Workspace:
         return found
 
 
+def binary_key(build: BuildSpec, index: int) -> str:
+    return build.id if len(build.binaries) == 1 else f"{build.id}/{build.binaries[index].name}"
+
+
+def open_binary(root: Path, build: BuildSpec, index: int) -> Binary:
+    """Read one program of a build; an error if it is not the one that the project means."""
+    spec, key = build.binaries[index], binary_key(build, index)
+    file = assert_clean_room_path(root / spec.path)
+    data = file.read_bytes()
+    if spec.sha1 and hashlib.sha1(data).hexdigest() != spec.sha1:
+        raise SchemaError(f"{key}: {spec.path} has another sha1 than the project gives")
+    return Binary(key, build, spec, file, data, index == 0)
+
+
 def open_workspace(project_json: str | Path) -> Workspace:
     """Load project.json, with its clean-room guards, and read every file it lists."""
     project = load_project(project_json)
     path = assert_clean_room_path(project_json)
     root = path.parent
-    binaries = []
-    for build in project.builds:
-        for index, spec in enumerate(build.binaries):
-            key = build.id if len(build.binaries) == 1 else f"{build.id}/{spec.name}"
-            file = assert_clean_room_path(root / spec.path)
-            data = file.read_bytes()
-            if spec.sha1 and hashlib.sha1(data).hexdigest() != spec.sha1:
-                raise SchemaError(f"{key}: {spec.path} has another sha1 than the project gives")
-            binaries.append(Binary(key, build, spec, file, data, index == 0))
+    binaries = [
+        open_binary(root, build, index)
+        for build in project.builds
+        for index in range(len(build.binaries))
+    ]
     require(len({b.key for b in binaries}) == len(binaries), "two binaries of a build share a name")
     hints = {}
     for build in project.builds:

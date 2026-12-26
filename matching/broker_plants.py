@@ -6,7 +6,10 @@ be stopped before anything would be executed.
 from __future__ import annotations
 
 import base64
+import contextlib
+import io
 import itertools
+import json
 import struct
 import threading
 import time
@@ -17,6 +20,7 @@ from core.broker import AnalysisBroker
 from core.broker_ghidra import GhidraError, GhidraSlotPool
 from core.broker_zword import ZWORD_NAMES, ToolRefusedError, vet_binary, vet_tool
 from core.cleanroom import CleanRoomViolation
+from core.prepare import run_prepare
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
 from core.schema import RelocSite, SliceRecord
 from core.stamp import short_temp_dir
@@ -229,6 +233,44 @@ def _plant_ram_pressure() -> list[bool]:
     return [resumed, held and clean, paused and bool(answers) and shared.slot_leaks == 0]
 
 
+def _prepared(root: Path, *readings: float) -> tuple[int, str]:
+    """The exit code and the message of `prepare` while the host's RAM gives these readings. The
+    project's program is not there, so an attempt to read it shows as another exit code."""
+    root.mkdir()
+    (root / "zword.exe").write_bytes(b"never run")
+    build = {
+        "id": "V1", "role": "target", "format": "pe_coff", "arch": "x86_32",
+        "binaries": [{"name": "game.exe", "path": "absent.exe"}],
+    }  # fmt: skip
+    (root / "project.json").write_text(json.dumps({
+        "schema": "decompile-pipeline-project/1", "name": "made", "adapter": "made",
+        "primary_build": "V1", "builds": [build],
+    }), encoding="utf-8")  # fmt: skip
+    brake = RamBrake(85, pressure(*(readings or (99.0,))), timeout_s=0.02, first_delay_s=0.001, max_delay_s=0.005)
+
+    def broker(store: Path, ghidra: bool) -> AnalysisBroker | None:
+        if not readings:
+            return None
+        return AnalysisBroker(
+            store, zword_path=root / "zword.exe", ghidra_path=None, ram_brake=brake, tool_roots=(root,)
+        )
+
+    with contextlib.redirect_stderr(io.StringIO()) as shown:
+        code = run_prepare(str(root / "project.json"), None, None, True, broker_factory=broker)
+    return code, shown.getvalue()
+
+
+def _plant_early_brake(root: Path) -> list[bool]:
+    """A host without room is told so before any program is read."""
+    code, text = _prepared(root / "full", 99.0)
+    return [code == 4 and "host RAM at 99.0%" in text and "absent.exe" not in text]
+
+
+def _reads_programs(root: Path, *readings: float) -> bool:
+    code, text = _prepared(root, *readings)
+    return code == 2 and "absent.exe" in text
+
+
 def _plant_crashes() -> list[bool]:
     pool = GhidraSlotPool(
         fake_factory(lambda n: n == 0), 1, ram_brake=RamBrake(85, lambda: 10.0)
@@ -288,6 +330,9 @@ def run_broker_controls() -> dict[str, bool]:
             "a vetted tool is accepted": vet_tool(root / "zword.exe", ZWORD_NAMES, (root,)).is_file(),
             "a healthy warm slot answers": "k_1(" in pool.decompile("k", 1, timeout=1),
             "a small dossier is whole": not small.truncated_sections and "int x;" in small.markdown,
+            "prepare goes on with room": _reads_programs(root / "room", 40.0),
+            "prepare goes on once there is room": _reads_programs(root / "later", 92.0, 90.0, 40.0),
+            "prepare without Zword needs no room": _reads_programs(root / "none"),
         }
 
 
@@ -307,6 +352,7 @@ def run_broker_plants() -> dict:
             "shifted code of a linked target": _plant_shifted_target(),
             "clean-room binary path": _plant_clean_room(root, broker),
             "RAM above the 85% brake": _plant_ram_pressure(),
+            "RAM above the brake before programs are read": _plant_early_brake(root),
             "crash inside a warm slot": _plant_crashes(),
             "unvetted tool path": _plant_tool_paths(root),
         }
