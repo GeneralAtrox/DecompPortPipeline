@@ -84,7 +84,7 @@ class Values:
             if not self._is_plain(parts[0], least):
                 return False
             parts = parts[1:]
-        elif least or len(pieces) > 1 and not names.is_expression(first):
+        elif least or len(pieces) > 1 and not names.is_expression(pieces[0]):
             return False
         return all(self._is_target(part) for part in parts)
 
@@ -138,7 +138,7 @@ class Values:
         if not names.is_name(at):
             return False
         if names.is_initializer(at):
-            return names.is_vector(self._text(at))
+            return names.is_vector_member(at)
         start = names.start(at)
         pieces = names.pieces(names.unlabelled(names.top(start, opening)), ",")
         first = names.unspecified(pieces[0])

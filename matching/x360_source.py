@@ -168,7 +168,7 @@ def check_source(stage: Stage, request: SourceRequest) -> Verdict:
     if bans := [
         Problem(ban.rule, ban.line, ban.text)
         for unit, (text, kit) in zip(request.units, read)
-        for ban in expanded_findings(text, unit.path, unit.text, request.headers, kit.lines)
+        for ban in expanded_findings(text, unit.path, unit.text, request.headers, kit.lines, request.flags)
     ]:
         return _refused(request, bans)
     made = [own.unit() for own in compiled]

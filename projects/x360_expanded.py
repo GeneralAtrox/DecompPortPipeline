@@ -16,9 +16,10 @@ from core.worker_policy import expanded_refusal
 from modes.lint_code import identifiers
 from modes.lint_text import Finding, blanked, joined, line_of
 from modes.mode_a_lint import ANY_COPY, ANY_COPY_TEXT, LintPolicy, lint_source
+from projects.x360_bodies import casts_in
 from projects.x360_lint import DUPLICATE_TYPE, RAW_BYTES, header_bans, hidden_code, placeholders, type_names
 from projects.x360_macros import TextTooLarge
-from projects.x360_openly import Row, called_macros, not_said, replaceable, said_replaceable
+from projects.x360_openly import Row, defined_macros, not_said, replaceable, said_replaceable
 from projects.x360_preprocessed import KitLine, Preprocessed
 from projects.x360_text import UnreadableText, with_headers, without_loose_joints
 
@@ -49,13 +50,15 @@ def plain_macros(text: str, path: str, headers: Mapping[str, str]) -> str:
 
 
 def expanded_findings(
-    read: Preprocessed, path: str, text: str, headers: Mapping[str, str], kit_behind: Callable[[str], Container[KitLine]]
+    read: Preprocessed, path: str, text: str, headers: Mapping[str, str], kit_behind: Callable[[str], Container[KitLine]],
+    flags: Sequence[str] = (),
 ) -> list[Finding]:
-    """`text` is the source, which the lint calls `path` and has passed, and `kit_behind` gives the
-    lines of the kit's headers behind some directives. A name, a type, an array or a selectany that a
-    header has as it is written, or by the kit's own word for it, is no matter of the one source that is
-    judged here, and neither is a type that a macro puts into one class after the other, such as `Super`.
-    A type of any header of the project counts as known, also of one that this source does not include."""
+    """`text` is the source, which the lint calls `path` and has passed, `flags` are the compiler's, which can
+    define macros, and `kit_behind` gives the lines of the kit's headers behind some directives. A name, a type,
+    an array or a selectany that a header has as it is written, or by the kit's own word for it, is no matter of
+    the one source that is judged here, and neither is a type that a macro puts into one class after the other,
+    such as `Super`. A type of any header of the project counts as known, also of one that this source does not
+    include."""
     own, of_kit = _rows(read, range(read.own_parts)), _rows(read, range(read.own_parts, len(read.whole.parts)))
     by_file: dict[str, list[Row]] = {}
     for row in own:
@@ -72,7 +75,7 @@ def expanded_findings(
     known = {name: file for file, code in written.items() for name in type_names(_DIRECTIVE.sub("", code))}
     known |= {name: files[0] for name, files in shared.items()}
     found = list(_placed(own, _anywhere(_code(own))))
-    found += _placed(own, _not_written(own, read.path, written, called_macros((*headers.values(), text))))
+    found += _placed(own, _not_written(own, read.path, written, defined_macros((*headers.values(), text), flags)))
     for file, rows in by_file.items():
         code = _code(rows)
         if file == read.path:
@@ -150,7 +153,9 @@ def _in_functions(rows: Sequence[Row], source: str, words_in: Mapping[str, Conta
         file = rows[line - 1][0]
         return file != source and word in words_in.get(_plain(file), ())
 
-    return list(_placed(rows, header_bans(_code(rows), "all.h", (), is_written)))
+    code = _code(rows)
+    in_heads = [found for found in casts_in(code) if found.severity == "ban"]
+    return list(_placed(rows, [*header_bans(code, "all.h", (), is_written), *in_heads]))
 
 
 def _not_written(
@@ -158,7 +163,7 @@ def _not_written(
 ) -> Iterator[Finding]:
     """The definitions that any other may replace and the instructions in arrays that the source has, and
     those of a header beyond what the same line of it has as it is written. A header that is included
-    twice has its lines twice, so each is judged by itself. `macros` are those that take arguments."""
+    twice has its lines twice, so each is judged by itself. `macros` are those of the project."""
     code, as_written = _code(rows), {file: _DIRECTIVE.sub("", header) for file, header in written.items()}
     said = {file: said_replaceable(header, macros) for file, header in as_written.items()}
     arrays = {file: Counter(one.line for one in hidden_code(header)) for file, header in as_written.items()}

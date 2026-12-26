@@ -72,7 +72,7 @@ def uses_in(whole: Whole, path: str, name: str, wanted: re.Pattern[str], flags: 
 
 def _defined(code: str, wanted: re.Pattern[str]) -> Iterator[tuple[str, int]]:
     """The intrinsics in the macros of a source, for one that nothing uses."""
-    for at, macro in definitions(code):
+    for at, _, macro in definitions(code):
         yield from ((text, line_of(code, at)) for text in macro.body if wanted.fullmatch(text))
 
 

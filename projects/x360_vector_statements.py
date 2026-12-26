@@ -14,12 +14,17 @@ SPECIFIERS = frozenset(
     "const volatile static register extern inline __inline _inline __forceinline virtual explicit friend mutable".split()
 )
 CV = frozenset({"const", "volatile"})
-BESIDE = frozenset({"__declspec", "_declspec", "__attribute__", "__attribute"})  # with `(...)`
-CALLS = frozenset("__cdecl __stdcall __fastcall __thiscall __clrcall _cdecl _stdcall _fastcall".split())
-IN_EXPRESSION = frozenset("return else case goto throw delete sizeof do and or not".split())  # no type stands so before a name
+# Only what both compilers know: to them `__attribute__`, `restrict`, `and` or `not` is a name like any other, which
+# a class can have. Where `<iso646.h>` gives the last ones another meaning, that is what stands in the text.
+BESIDE = frozenset({"__declspec", "_declspec", "__pragma", "__based", "_based"})  # with `(...)`
+CALLS = frozenset("__cdecl __stdcall __fastcall __thiscall __clrcall _cdecl _stdcall _fastcall cdecl".split())
+QUALIFIERS = frozenset(  # in a declarator, as in `(& __restrict (own))`
+    "__restrict _restrict __unaligned _unaligned __ptr32 _ptr32 __ptr64 _ptr64 __w64 _w64".split()
+)
+IN_EXPRESSION = frozenset("return else case goto throw delete sizeof do".split())  # no type stands so before a name
 DECLARATIONS, STATEMENTS, VALUES = "declarations", "statements", "values"  # what can stand in a bracket
 _STORE = "__stvx"  # a macro with a `;` at its end, so a name can follow it
-_ONLY_IF = frozenset({"__if_exists", "__if_not_exists"})
+ONLY_IF = frozenset({"__if_exists", "__if_not_exists"})
 _PAIRS = {")": "(", "]": "[", "}": "{"}
 
 
@@ -110,6 +115,18 @@ class Statements:
         behind = {two for one, two in zip(own, own[1:]) if self.texts[one] in BESIDE and self.texts[two] == "("}
         return [at for at in own if at not in behind and self.texts[at] not in BESIDE | CALLS]
 
+    def without_arguments(self, own: list[int], end: int) -> list[int]:
+        """Without the `<...>` behind each name, as in `struct Pair<int(int)>`. `end` is where they have to be closed."""
+        found, behind = [], 0
+        for at in own:
+            if at < behind:
+                continue
+            behind = angle(self.words, at, end) if self.texts[at] == "<" and self.is_name(at - 1) else 0
+            if behind <= at + 1 or self.texts[at - 1] == "operator":
+                found.append(at)
+                behind = 0
+        return found
+
     def pieces(self, own: list[int], sign: str) -> list[list[int]]:
         found: list[list[int]] = [[]]
         for at in own:
@@ -130,36 +147,67 @@ class Statements:
             return VALUES
         own = self.top(self.start(brace), brace)
         texts = [self.texts[one] for one in own]
-        if texts[:1] and texts[0] in _ONLY_IF:
+        if texts[:1] and texts[0] in ONLY_IF:
             return self.scope(brace)
         if texts[-1:] == ["="] or texts[-1:] == [","] or not texts and self.scope(brace) == VALUES:  # `= { { ... }, { ... } }`
             return VALUES
         if "extern" in texts and texts[-1] == '"':
             return DECLARATIONS
-        head = [self.texts[one] for one in self.without_directions(self.unlabelled(own))]
+        own = self.without_arguments(self.without_directions(self.unlabelled(own)), brace)
+        head = [self.texts[one] for one in own]
         head = head[: head.index(":")] if ":" in head else head
         if "enum" in head and "(" not in head:
             return VALUES
-        is_class = "(" not in head and "=" not in head and not (CLASS | {"namespace"}).isdisjoint(head)
-        return DECLARATIONS if is_class else STATEMENTS
+        # A function has its parameters outside of any `<...>`. With a `>>` in one nobody knows where that ends.
+        is_plain = "=" not in head and ("(" not in head or head[-1] == ">")
+        return DECLARATIONS if is_plain and not (CLASS | {"namespace"}).isdisjoint(head) else STATEMENTS
+
+    def outermost(self, sign: int) -> int:
+        """The first of all parentheses of a declarator that has the one at `sign`: of `(& __restrict (own))` the outer
+        one. Between them are only signs, qualifiers and the class of a member."""
+        while True:
+            at, begin = sign - 1, self.outer[sign]
+            while at > begin and (
+                self.texts[at] in {"*", "&", "(", "::"} | CV | QUALIFIERS | CALLS or self.is_name(at) and self.text(at + 1) == "::"
+            ):
+                at -= 1
+            if at != begin or begin < 0 or self.texts[begin] != "(":
+                return sign
+            sign = begin
 
     def is_initializer(self, at: int) -> bool:
         """Whether the name at `at` is a member in `Own(...) : one(...), two(...) {`, the head of a constructor."""
+        return self.constructor(at) >= 0
+
+    def constructor(self, at: int) -> int:
+        """Where the constructor has its name that sets the member at `at` in its head, or -1."""
         end, before = self._behind_member(at), at - 1
         while self.text(end) == ",":
             end = self._behind_member(end + 1)
         while self.text(before) == "," and self.text(before - 1) == ")":
             before = self._path_start(self.partner.get(before - 1, 1) - 1) - 1
         if self.text(end) != "{" or self.text(before) != ":" or self.scope(at) != DECLARATIONS:
-            return False
+            return -1
         before -= 2 if self.text(before - 1) == "try" else 1
         while self.text(before) == ")" and self.text(self.partner.get(before, 1) - 1) == "throw":
             before = self.partner[before] - 2
         own = self.partner.get(before, 0) - 1 if self.text(before) == ")" else -1
-        return self.is_name(own) and self.texts[own] not in CONTROL | IN_EXPRESSION | BESIDE
+        return own if self.is_name(own) and self.texts[own] not in CONTROL | IN_EXPRESSION | BESIDE else -1
+
+    def bodies(self, name: str) -> list[int]:
+        """The `{` of each class with this name."""
+        found = []
+        for at in self._places.get(name, ()):
+            if CLASS.isdisjoint(self.texts[one] for one in self.top(self.start(at), at)):
+                continue
+            while at < len(self.texts) and self.texts[at] not in ("{", ";", ")", "}"):
+                at = self.partner.get(at, at) + 1 if self.texts[at] in ("(", "[") else at + 1
+            found += [at] if self.text(at) == "{" and self.scope(at + 1) == DECLARATIONS else []
+        return found
 
     def _behind_member(self, at: int) -> int:
-        """What follows `one(...)` or `own::Base<int>(...)` that begins at `at`, or -1."""
+        """What follows `one(...)` or `::own::Base<int>(...)` that begins at `at`, or -1."""
+        at += self.text(at) == "::"
         while self.is_name(at):
             at = angle(self.words, at + 1, len(self.words)) if self.text(at + 1) == "<" else at + 1
             if self.text(at) != "::":

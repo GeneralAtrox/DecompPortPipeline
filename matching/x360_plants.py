@@ -23,6 +23,7 @@ from matching.x360_binding import (
 from matching.x360_confirm_plants import (
     CONFIRM_COMPILED, CONFIRM_CONTROLS, CONFIRM_FAULTS, CONFIRM_GROUPS, confirm_controls,
 )  # fmt: skip
+from matching.x360_eighth_plants import EIGHTH_COMPILED, EIGHTH_CONTROLS, EIGHTH_FAULTS
 from matching.x360_fifth_plants import FIFTH_CONTROLS, FIFTH_FAULTS, FIFTH_GROUPS, fifth_controls
 from matching.x360_gate_plants import (
     GATE_COMPILED, GATE_CONTROLS, GATE_FAULTS, GATE_GROUPS, gate_controls,
@@ -69,10 +70,12 @@ FAULTS = {
     **PAUSE_FAULTS,
     **KIT_FAULTS,
     **HEADER_FAULTS,
+    **EIGHTH_FAULTS,
 }
 CONTROLS = {
     **PROGRAMS, **REVIEW_CONTROLS, **GATE_CONTROLS, **CONFIRM_CONTROLS, **FIFTH_CONTROLS, **SIXTH_CONTROLS,
     **UNIT_CONTROLS, **SEVENTH_CONTROLS, **PAUSE_CONTROLS, **KIT_CONTROLS, **HEADER_CONTROLS,
+    **EIGHTH_CONTROLS,
 }  # fmt: skip
 
 
@@ -348,7 +351,7 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
     with ThreadPoolExecutor(max_workers=4) as pool:
         apart = (
             *GATE_COMPILED.values(), *CONFIRM_COMPILED, *SIXTH_COMPILED, *UNIT_COMPILED, *SEVENTH_COMPILED, *PAUSE_COMPILED,
-            *KIT_COMPILED, *HEADER_COMPILED,
+            *KIT_COMPILED, *HEADER_COMPILED, *EIGHTH_COMPILED,
         )  # fmt: skip
         compiled = [pool.submit(own) for own in apart]
         others = [pool.submit(own, programs) for own in (gate_controls, confirm_controls, fifth_controls)]
