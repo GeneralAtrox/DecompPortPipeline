@@ -1,0 +1,84 @@
+# EXTERNAL_REFERENCES.md — Audited External Decompilation References & Extracted Pipeline Findings
+
+Authoritative ledger of external decompilation repositories, tools, and research corpora audited for `DecompilePipeline` (and sister `PortPipeline`), recording the **exact concrete findings, compiler/format discoveries, adopted mechanics, and rejected anti-patterns** extracted from each.
+
+> **Clean-Room & Licensing Boundary:** Every repo marked `CLEANROOM.md` in `C:\Projects\Phangrade\External\` (including `halo2-decompiled` [GPL-3.0] and `nfsu2-gba`) is strictly **methodology & test-truth reference only**. Zero source code, names, or types are copied into `DecompilePipeline`, and none are fed as hints to matching agents or translators.
+
+---
+
+## 1. Audited High-Impact References
+
+### 1.1 `kirklandsig/halo2-decompiled` (Original Xbox `.xbe`, MSVC 7.1 `13.10.3077` `/GL` + `/GL-`)
+- **Upstream / Local Clone:** `https://github.com/kirklandsig/halo2-decompiled` → `C:\Projects\Phangrade\External\halo2-decompiled` @ `5c84e99` (`CLEANROOM.md`, GPL-3.0-or-later)
+- **Scale & Milestone:** 100% byte-exact retail Original Xbox Halo 2 (`11,326` `/O2 /GL /Gr` game functions + `1,436` `/O2 /GL-` Havok functions) + cross-platform native port.
+- **Concrete Findings & Data Extracted (Carbon-Validated):**
+
+| # | Concrete Finding / Data Extracted | `DecompilePipeline` Impact / Target | Status |
+|---|---|---|---|
+| **H1** | **`/GL` Rich Header Blind Spot:** `compilers/rich.py:13-17` (`_C_COMPILERS`) omitted all x86/x64 `/GL` (`utc_*_ltcg`) Rich product IDs (VC 7.0 `30/31`, VC 7.1 `97/98`, VC 8.0 `113/114`, VC 9.0 `135/136`, VC 10.0 `174/175`), causing `compilers_in()` to miss/undercount `/GL` Win32 PE objects. | Add x86/x64 `/GL` Rich IDs to `compilers/rich.py`; add `.xbe` entry read-before-write `ltcg_probe` (`eax`/`ebx`/`esi`/`edi` before write) in `compilers/msvc_modern.py`. | **Queued (Ranks 3–4)** |
+| **H2** | **Anonymous `/GL` COFF Truncation Gap:** `compilers/x360_drivers.py:98` checks only 4-byte `LTCG_MAGIC` (`\x00\x00\xff\xff`), missing Wine/wibo truncated `ANON_OBJECT_HEADER` `.obj`s. | Validate `len >= 32`, `Sig1==0`, `Sig2==0xFFFF`, `Version >= 1`, `Machine`, and `0 < SizeOfData <= len(data) - header`. | **Queued (Ranks 3–4)** |
+| **H3** | **Score-Steer Poisoning of `state/best/` (`steer_lint`):** Allowing local `volatile`, dead overwrites (`x=a; x=b`), identical arms, or 1-use dummy aliases to raise `match_ratio` on near-misses poisons subsequent waves' starting seeds. | New `modes/lint_steers.py`: `ban` tier (global/static `volatile`, dead overwrites, identical arms, `__assume`) rejected in `mode_a_lint.py`; `match_only` tier blocked from persisting to `state/best/` (`core/orch_attempts.py`) or `idiom_index.py`. | **Queued (Rank 2)** |
+| **H4** | **Pre-Wave Cheap-Scorer Calibration Gate:** Scoring `<= 8` already-matched functions (bypassing `VerdictMemo`) + `<= 4` same-scope unmatched functions before launching a wave immediately catches cheap-vs-authoritative mismatches (prevents silent `0/N` wave runs like BW1 `PSysProperties`/`Wallhug`). | New `core/wave_calibrate.py` called at `Orchestrator.run_wave` startup (exit `2` on discrepancy). | **Queued (Rank 2)** |
+| **H5** | **Failure-Cause Clustering + Host-Only Dead-End Ledger:** Group/track open functions by host-computed `MismatchClass` + `sem_excess` (already landed at `matching/mismatch.py` @ `a3e4664`) rather than raw score, with `exhausted_6c_scope` stop rules and **zero persisted worker prose** (`orch_attempts.py:4`). | Plumb `MismatchClass` + `sem_excess` into `CheckResult`/`AttemptRecord`/`LedgerEntry`; stop blind cross-wave 6C retries unless `check_scope` / headers / technique stamp changed. | **Queued (Rank 2)** |
+| **H6** | **Segregated MSVC 6 vs. MSVC 7.1+ `c2.dll` Rules (`C2_ORDER_RULES.md`, `INLINE_LIMIT.md`):** MSVC 6 `c1xx` numbers every parsed decl (`mod 64` forward-decl tie-break); MSVC 7.1+ `c2.dll` numbers symbols on first IL appearance (`32`-groups, `0x400`/`0x800` temp-ID pool, `<= 0x80` frame packing) and breaks register ties by earliest basic-block def. `for` vs. `while` changes post-loop inline frequency; `__m128` aligned locals trigger pre-inlining `ebx`-contagion across callees under `/LTCG`. | Keep `tiebreak_solver.py` exclusive to `msvc6*`; add `matching/rewrites_loop.py` (`for`<->`while`, bit-test toggle, `a=a+b`<->`a+=b`, `6D`-only local ref barrier) and `matching/doctor_rules_msvc7.py` (`<= 0x80` frame order, `0x400`/`0x800` CSE shifts, `__m128` `ebx` contagion). | **Queued (Ranks 3–4)** |
+| **H7** | **Stage 4 Float/Bitmask Near-Miss Constant Synthesis:** Extracting retail `.rdata` float32/64 loads and testing `a*a`, `a-b`, `1/a`, `deg*(pi/180)` against in-scope header constants in float32 vs. float64 saves 3–5 LLM compile turns per constant mismatch. | New `matching/dossier_constants.py` wired into `matching/dossier.py`. | **Queued (Ranks 3–4)** |
+| **H8** | **Reduced-Image Fast `/LTCG` Link + `CAVEAT` Diffing + `signature_scan`:** Link minimal transitive neighborhood with `/OPT:REF` + `/INCLUDE` + `/OPT:NOICF` (never `/OPT:NOREF` with ballast) and compare unchanged callees vs. full build to emit `CAVEAT`s (100% disagreement recall across 212 functions); verify `(entry_read_regs, ret_pop_bytes)` to block `/LTCG` arg-swap false matches. | New `compilers/ltcg_reduced.py` + `matching/ltcg_caveats.py` + `matching/ltcg_signatures.py` for `/GL` Xbox / Xbox 360 targets. | **Post-Rank-5** |
+| **H9** | **Global Base & Struct-Split Consensus + Declarative Thunk Triggers (`??_G`/`??_E`/`??_9`) & `ENTRY_FIRST` SCC Link Order:** Tallying `(symbol, retail_disp_va - compiled_sym_offset)` across matched functions catches over-merged or over-split globals; minimal class-hierarchy triggers emit bit-exact compiler thunks natively. | `symbols/global_consensus.py` + `matching/thunk_triggers.py`. | **Post-Rank-5** |
+| **H10** | **Sister `PortPipeline` Takeaways (not `DecompilePipeline`):** Per-basic-block LLVM IR x87 80-bit precision pass (`float_unit.py`) without source pollution; proven Clang legacy-C++ flag set (`-mllvm -enable-load-in-loop-pre=false -fno-finite-loops -fno-strict-aliasing -fwrapv -fno-delete-null-pointer-checks -fno-strict-return`) + static `wait`-to-`endless` loop verifier. | Logged for `C:\Projects\Phangrade\Tools\PortPipeline`. | **`PortPipeline`** |
+
+- **Explicitly Rejected Anti-Patterns (Do NOT Adopt):**
+  - Do NOT apply `/GL` scratch-register `inline` oracles (`INLINE_LIMIT.md` §4) to `/GL-` targets (`bw1-decomp` MSVC 6, MWCC, Saturn, `/GL-` X360) — `/GL-` emits zero interprocedural register-kill records.
+  - Do NOT run `fecheck`-style behavioral emulation ahead of `< 50 ms` Mode-A `fast_verify` (200x–6,000x slowdown + Hard Invariant #3 if running binaries).
+  - Do NOT persist LLM prose notes in dead-end ledgers (prompt-injection & hallucination-anchoring hazard).
+
+---
+
+### 1.2 `sparklinghammer/nfsu2-gba` (GBA `ARM7TDMI` + IWRAM ARM, `agbcc` / `old_agbcc` / `agbcc_arm`)
+- **Upstream / Local Clone:** `https://github.com/sparklinghammer/nfsu2-gba` → `C:\Projects\Phangrade\External\nfsu2-gba` @ `6beed27` (`CLEANROOM.md`)
+- **Scale & Milestone:** 100% SHA-256 cartridge rebuild (`8,388,608` B; `1,517` functions: `1,499` C / original author ASM, `18` commented ASM with side-by-side C; zero third-party Python deps).
+- **Concrete Findings & Data Extracted:**
+
+| # | Concrete Finding / Data Extracted | `DecompilePipeline` Impact / Target | Status |
+|---|---|---|---|
+| **N1** | **Compiled-Object Unplaced `.data`/`.bss` Refusal (`scripts/match_functions.py`):** Every compiled `.o` emitting `.data` or `.bss` without an explicit `(source, section, address, evidence)` placement row in `src/sections.csv` is hard-refused; `.rodata` tables verified identically. | Directly validates Carbon's Rank 4 COFF `.obj`-backed data/block-scope `static` check (replaces regex guessing in `bw1_data_lint.py` / `bw1_mac_source.py` that missed block-scope `static`s, `static const int k = fn();`, and `static LHPoint P(...)`). | **Queued (Rank 4)** |
+| **N2** | **GBA 3-Compiler & IWRAM Blueprint (`build_agbcc.sh`, `build_agbcc_arm.sh`, `docs/NFSU2_IWRAM_CODE.md`):** Documents exact per-file compiler matrix (`agbcc` Thumb, `old_agbcc` `-undef` for libgcc/newlib, `agbcc_arm` `-marm` / `-mthumb-interwork` for IWRAM ARM) on Windows MSYS2. | Blueprint for future GBA (`arm7tdmi`) adapter. | **Deferred (Future GBA Adapter)** |
+| **N3** | **`docs/attempts/` Dead-End Archive + Measurement-vs-Interpretation Separation (`STATUS.md`):** Separates machine-verified facts from inferred names/notes and archives failed attempts to stop repeat thrashing. | Reinforces host-computed dead-end ledger in Rank 2. | **Queued (Rank 2)** |
+
+---
+
+### 1.3 `openblack/bw1-decomp` (Win32 MSVC 6.0/6.4/6.5/7.0 + ICC 5.0.1 + PowerPC Mac PEF CodeWarrior)
+- **Live Production Ground Truth (`D:\bw1-decomp`, ~38 PRs/day):**
+- **Concrete Findings & Pipeline Fixes Driven by Production Runs:**
+  - MSVC 6 `< 18`-char `TMP`/`TEMP` limit (`C:\t\<10hex>` `15` bytes) + process-unique `short_temp_dir` + `SandboxExec` (`ProcessTree` + `RamBrake` + crash-safe named Win32 mutexes `Global\dp-heavy-link-{0,1}`) → **Landed on `main` (`5898cdc`, Rank 1).**
+  - Clean-worktree `BW1W100`/`BW1W110`/`BW1WCI` 11-object `libcmt_lhlog` (`msvc6.4` vs. `msvc7.0`) split mismatch + `bw1_split_scope` strict `<` interval overlap + Windows `os.replace` cache retry → **Fixed in `t3/bw1-lint-and-split-fixes` (`32d6f5f`, in Carbon Gate R1).**
+  - `O(Checks * 2 * 2,973)` snapshot re-hashing cliff (`36 min` on `PSysProperties`), full-repo `prepare --unit` slicing/clustering, and per-library `configure.py`/`build.ninja` compiler/PCH divergence (`LH3DLib`, `LHAudio` 6.4, `LHLog` 7.0, `LHMultiplayer`, `LHDialog`, `ICC`, non-PCH `Black`), scalar `BuildSpec.symbols_hint` dropping 4 Windows DLLs & Mac sub-libs, hardcoded `_WIN_PATH_*` (`LHWin`/`DirectX`/`Win32`), and `label-objects` (`_$E`/`_$S`/`$L`) pairing → **Queued (Ranks 2–4).**
+
+---
+
+### 1.4 `lemiur/gblanes` (Game Boy SM83 CFG/Graph Explorer — Audited 2026-12-26)
+- **Upstream:** `https://github.com/lemiur/gblanes`
+- **Concrete Findings:**
+  - Confirmed `DecompilePipeline` has no SM83/GB loader today; coupling `dp.py` mid-flight would worsen unbounded scope.
+  - **Actionable lesson:** Unbounded 24/7 corpus-thrashing loops require explicit scope tiers, 2-stall cutoffs, and `--plant` proof gates; if SM83 support is ever added, consume `gblanes --export` (`.graph.json` + `.sym`) as a Stage-1/Stage-4 static frontend feeding a `dp.py sm83-verify` Mode C backend modeled on `matching/m68k_verify.py`.
+
+---
+
+### 1.5 `GaetanVigner/Any360` (Xbox 360 Analysis / Recomp — Audited 2026-12-26)
+- **Upstream:** `https://github.com/GaetanVigner/Any360`
+- **Concrete Findings (Carbon Architectural Evaluation):**
+  - Reinforced prioritizing authoritative **Xenon `.pdata` non-leaf bounds + inter-`.pdata` leaf clamping** (`symbols/function_ranges.py`, `symbols/function_starts.py`, skipping bogus GameCube SDA scan on Xenon) → **Landed on `main` (`a3e4664`, Rank 5b).**
+
+---
+
+### 1.6 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
+- **`ridgeracerpsp`** (PSP Allegrex SCE GCC 3.3.3, 100% M1 byte-exact & 100% M2 symbolic, `docs/HANDBOOK.md`): Reference for graduated M1/M2 verification separation.
+- **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.
+- **`C:\Tools\zword`** (`zword` 0.2.3, Apache-2.0): Primary multi-arch static analysis & Mode C emulation backend (also exposed architecture-prefixed ABI parameter names `arm_r0`, `mips32_r4`, `ppc_r3` fixed in `t3/wave-failure-typed-starters` `049d7cf`).
+
+---
+
+## 2. How to Maintain This Document
+Whenever a new external repository, compiler study, or production incident exposes a concrete `DecompilePipeline` bug, compiler rule, or verification pattern:
+1. Record the upstream URL, commit SHA, platform/compiler, license, and clean-room boundary.
+2. Add a numbered row with the **exact `DecompilePipeline` file/module impacted** and its status (`Queued`, `In Gate`, `Landed @ <sha>`, `Deferred`, or `Rejected Anti-Pattern`).
+3. Update the status column when the corresponding branch merges to `main`.
