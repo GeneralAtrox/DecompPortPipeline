@@ -20,7 +20,6 @@ from projects.x360_used import NAME
 _MARK = re.compile(r'^#line (\d+) "((?:[^"\\\n]|\\.)*)"[ \t]*$', re.M)
 _EMITTED = re.compile(r"\b__emit\s*\(\s*(0[xX][0-9A-Fa-f]+|\d+)[uUlL]*\s*\)")
 _DIRECTIVE = re.compile(r"^[ \t]*#[^\n]*", re.M)
-_VECTOR_FUNCTION = re.compile(r"\b__lvx\s*\(")
 BARRIER = "__barrier_"  # what stands for an instruction that the kit has a macro for, with its number
 _BARRIERS = frozenset({0x7C0004AC, 0x7C2004AC, 0x7C0006AC})  # sync, lwsync, eieio
 KitLine = tuple[str, int, str]  # file, number, text
@@ -76,15 +75,17 @@ class Preprocessed:
     """`whole` has the code of the source and its headers, and then the lines of the kit that the
     project has changed. An instruction that the kit has a macro for has a name in place of
     `__emit`, and a `db16cyc` is left out: `pauses` are the (file, line) of each. The first `own_parts`
-    of `whole` are the project's, and each one behind them is a line of `changed`. `has_vector_macros` is
-    whether `__lvx` and `__stvx` can be macros of casts, as in 14.00: the kit of 16.00 declares functions."""
+    of `whole` are the project's, and each one behind them is a line of `changed`; `order` has the numbers of
+    all parts as the compiler reads them. For `with_loads`, and for `whole` where the vector macros of 14.00
+    are used, see `projects.x360_vectors`."""
 
     path: str
     whole: Whole
     pauses: tuple[tuple[str, int], ...]
     own_parts: int
     changed: tuple[KitLine, ...]
-    has_vector_macros: bool = True
+    order: tuple[int, ...]
+    with_loads: Whole | None = None
 
     @cached_property
     def names(self) -> frozenset[str]:
@@ -106,7 +107,15 @@ def project_text(path: str, chunks: Sequence[Chunk], of_kit: Container[KitLine])
     own = [chunk for chunk in chunks if not chunk.is_kit]
     if not own or own[0].file != path:
         own.insert(0, Chunk(path, False, 1, ""))
-    changed = tuple(line for line in kit_lines(chunks) if line not in of_kit)
+    changed, order, at = [], [], len(own) - sum(not chunk.is_kit for chunk in chunks)
+    for chunk in chunks:
+        if chunk.is_kit:
+            more = [line for line in kit_lines([chunk]) if line not in of_kit]
+            order += range(len(own) + len(changed), len(own) + len(changed) + len(more))
+            changed += more
+        else:
+            order.append(at)
+            at += 1
     whole, pieces, pauses, size = Whole(), [], [], 0
     for chunk in (*own, *(Chunk(file, True, line, text + "\n") for file, line, text in changed)):
         code = _DIRECTIVE.sub(lambda found: " " * len(found[0]), blanked(chunk.text))
@@ -124,5 +133,4 @@ def project_text(path: str, chunks: Sequence[Chunk], of_kit: Container[KitLine])
         pieces.append(code)
         size += len(code)
     whole.code = "".join(pieces)
-    has_macros = not any(chunk.is_kit and _VECTOR_FUNCTION.search(chunk.text) for chunk in chunks)
-    return Preprocessed(path, whole, tuple(dict.fromkeys(pauses)), len(own), changed, has_macros)
+    return Preprocessed(path, whole, tuple(dict.fromkeys(pauses)), len(own), tuple(changed), tuple(order))

@@ -7,15 +7,16 @@ for one instruction by name.
 from __future__ import annotations
 
 import re
-from typing import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from pathlib import PurePosixPath
 
 from arch.ppc_vmx128 import is_vector
-from modes.lint_text import Finding, blanked, joined, line_of
-from modes.mode_a_lint import LintPolicy, LintReport, lint_source
+from modes.lint_text import Finding, blanked, functions, joined, line_of, views
+from modes.mode_a_lint import ANY_COPY_TEXT, HEADERS, LintPolicy, LintReport, lint_source
 from projects.x360_hints import HINT, without_hints
 from projects.x360_preprocessed import BARRIER, Preprocessed
 from projects.x360_reach import TextTooLarge, uses_in, vector_uses
-from projects.x360_text import UnreadableText, without_loose_joints
+from projects.x360_text import UnreadableText, with_headers, without_loose_joints
 
 DUPLICATE_TYPE, RAW_BYTES = "duplicate_header_type", "raw-bytes"
 FORCED, PLACEHOLDER, UNREADABLE = "forced-intrinsic", "placeholder-name", "unreadable-text"
@@ -33,6 +34,10 @@ _NAMES = re.compile(
 )
 _RETURN, _SAVE_LINK, _VIA_COUNTER = 0x4E800020, 0x7D8802A6, 0x4E800420
 _PUSH = 0x9421  # stwu r1, -n(r1)
+_FOR_NAMES = frozenset(
+    {"decompiler-name", "disassembler-name", "address-in-name", "offset-in-name", "unknown-name", "unnamed-field"}
+)
+_COUNTED = re.compile(r"arg\d+")  # what a macro calls the arguments of one template after the other
 
 
 def type_names(text: str) -> dict[str, int]:
@@ -98,15 +103,56 @@ def _intrinsics(
         yield Finding(FORCED, 1, f"cannot tell which intrinsics it has: {error}")
 
 
+def header_bans(
+    code: str, name: str, beside: Iterable[str], is_written: Callable[[int, str], bool] = lambda line, word: True
+) -> Iterator[Finding]:
+    """What a header must not have: the same as a source, but for two things that a project's headers do
+    have. One is a selectany, which is judged by the names that it declares. The other is a name for what
+    nobody knows yet, in a declaration and not in the code of a function. It has to be written there, which
+    `is_written` tells of a word in a line: a macro must not put one together."""
+    path = name if PurePosixPath(name).suffix.lower() in HEADERS else f"{name}.h"
+    inside = None
+    for found in lint_source(code, path, beside=beside).bans:
+        if found.rule == "policy" and found.text == ANY_COPY_TEXT:
+            continue
+        if found.rule in _FOR_NAMES:
+            inside = _lines_of_functions(code) if inside is None else inside
+            if _COUNTED.fullmatch(found.text) or found.line not in inside and is_written(found.line, found.text):
+                continue
+        yield found
+
+
+def _lines_of_functions(text: str) -> set[int]:
+    lines: set[int] = set()
+    for view in views(blanked(joined(text))):
+        for function in functions(view):
+            last = function.words[-1].start if function.words else function.offset
+            lines.update(range(line_of(view, function.offset), line_of(view, last) + 1))
+    return lines
+
+
+def _in_headers(text: str, path: str, shared: Mapping[str, str]) -> Iterator[Finding]:
+    """What the headers must not have that the source includes. The others are no matter of it."""
+    others = {own: header for own, header in shared.items() if own != path}
+    try:
+        files = with_headers(text, path, others).files - {path}
+    except (UnreadableText, TextTooLarge):
+        return  # that is said where the intrinsics are looked for
+    for name in sorted(files):
+        for found in header_bans(others[name], name, [text, *(others[own] for own in files if own != name)]):
+            yield Finding(found.rule, found.line, f"{name}:{found.line}: {found.text}")
+
+
 def lint_preprocessed(read: Preprocessed, words: Sequence[int], name: str) -> Iterator[Finding]:
     """What the function called `name` gets from macros, also from those of the kit, and the original
     with these instructions does not have. What no function may have is for `projects.x360_expanded`."""
     barriers = "|".join(sorted(f"{word:08x}" for word in set(words))) or "none"
     wanted = re.compile(rf"\b(?:{'|'.join([*_absent(words), rf'{BARRIER}(?!{barriers})[0-9a-f]+'])})\b")
-    if not wanted.search(read.whole.code):
+    whole = read.with_loads or read.whole
+    if not wanted.search(whole.code):
         return
     try:
-        for use in uses_in(read.whole, read.path, name, wanted):
+        for use in uses_in(whole, read.path, name, wanted):
             if use.is_reached:
                 where = f"{use.name} in {use.header}" if use.header else use.name
                 yield Finding(FORCED, use.line, f"a macro gives {where}: the original has no such instruction")
@@ -126,6 +172,7 @@ def x360_policy(
         yield from hidden_code(text)
         yield from placeholders(text)
         yield from _intrinsics(text, path, others, words, name, flags)
+        yield from _in_headers(text, path, others)
 
     return LintPolicy(extra_checks=(check,))
 

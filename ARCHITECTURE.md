@@ -361,10 +361,10 @@ D:\DecompilePipeline\
 │   ├── x360_siblings.py         # The other functions and variables of the source: each has to match the original at its own address
 │   ├── x360_variables.py        # The variables of the source against the program's, also unused ones, and the functions that they lead to
 │   ├── x360_remade.py           # The source compiled without expansion, or without optimisation: what was expanded, and what is only named in dead code, across the units that are linked together
-│   ├── x360_kit.py              # What the kit's headers give by themselves, without any macro of the project: their lines and their variables
+│   ├── x360_kit.py              # What the kit's headers give by themselves, without any macro of the project: their lines and their variables; and a source as the compiler reads it behind them
 │   ├── x360_pauses.py           # Whether each db16cyc of a source is in a function whose original has one; one that no code is made of is refused
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 58 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 36 correct inputs it must accept
+│   ├── x360_plants.py           # The 61 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 38 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
 │   ├── x360_confirm_plants.py  # Eleven more, from the third and fourth confirmation and after: neighbours passed beside floats, vectors and returned structures, places outside a variable, also 32 KiB away or outside every section, seven ways past the reader of the source
@@ -374,6 +374,7 @@ D:\DecompilePipeline\
 │   ├── x360_seventh_plants.py  # Four more, from the first confirmation of B5-1: functions that only a variable leads to, names of another scope or operator, functions in code that is never made, unused variables
 │   ├── x360_pause_plants.py    # Two more, from the same: a db16cyc in a function whose original has none, vector code where nobody names the function
 │   ├── x360_kit_plants.py       # Four more, from the second to the fourth confirmation of B5-1: definitions that a macro puts into the kit's headers, banned intrinsics that a macro of the kit puts together, casts with a number added, and anything else that the lint refuses
+│   ├── x360_header_plants.py    # Three more, from the fifth confirmation of B5-1: casts like those of the kit's vector macros, code in the project's headers, selectany with parentheses around its name
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
@@ -535,11 +536,13 @@ D:\DecompilePipeline\
 │   ├── m68k_manifest.py        # The kit's manifest against a routine's spec: lengths, budgets, overlaps
 │   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
 │   ├── sh2_cli.py              # `dp.py sh2-probe` and `dp.py sh2-verify` (`--manifest`, `--plant`)
-│   ├── x360_lint.py             # What the source of an Xbox 360 function must not have; the headers and vector intrinsics of the kit are allowed
+│   ├── x360_lint.py             # What the source of an Xbox 360 function must not have, and the headers that it includes; the headers and vector intrinsics of the kit are allowed
 │   ├── x360_hints.py            # The one opcode that a source may emit: `__emit(0x7FFFFB78);`, where the original has a db16cyc
 │   ├── x360_preprocessed.py     # An Xbox 360 source as the compiler reads it: the project's own text with all macros replaced, and the lines of the kit that it changes
-│   ├── x360_expanded.py         # What no Xbox 360 source may have, looked for once all macros are replaced: selectany, names of a decompiler, types of a header, code in arrays, casts with a number added
-│   ├── x360_openly.py           # What a file of the project says openly: definitions that any other may replace, also by the kit's words for them, and the vector loads that are macros of casts in 14.00
+│   ├── x360_expanded.py         # What no Xbox 360 source may have, looked for once all macros are replaced: selectany, names of a decompiler, types of a header, code in arrays, and in the project's headers and in what it puts into the kit's all that a source must not have
+│   ├── x360_openly.py           # What a file of the project says openly: the names of the definitions that any other may replace, also by the kit's words for them
+│   ├── x360_vectors.py          # Which casts are from the vector macros of 14.00: the compiler gives the text once more without these, and the rest has to be the same
+│   ├── x360_vector_values.py    # Whether such a load or store is of a whole vector, or only a way to read a part of an object
 │   ├── x360_text.py            # An Xbox 360 source with the project's headers in it, found as the compiler finds them, and each way that its macros can read
 │   ├── x360_macros.py           # The macros of an Xbox 360 source and its flags in the order in which they change, with one choice for each `#if`
 │   ├── x360_pieces.py          # C++ text cut into functions, types and variables, with what each one names

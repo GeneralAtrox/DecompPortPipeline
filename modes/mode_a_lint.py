@@ -37,6 +37,7 @@ _COMMENT = re.compile(
 _DIRECTED = re.compile(r"pragma|_Pragma|__?declspec|__?attribute", re.IGNORECASE)
 _LIBRARY = re.compile(r"^[ \t]*#[ \t]*pragma[ \t]+comment[ \t]*\([ \t]*(?:lib|user|compiler)\b[^\n]*", re.MULTILINE)
 _INSIDE = r"\s*\((?:[^()]|\([^()]*\))*?"
+ANY_COPY_TEXT = "a definition that any other may replace: selectany"
 ANY_COPY = re.compile(rf"\b(?:__?declspec|__attribute(?:__)?){_INSIDE}\b_*selectany_*\b")
 _NAKED = re.compile(rf"\b(?:__?declspec|__attribute(?:__)?){_INSIDE}\b_*naked_*\b")
 _SPLIT_UNIT = re.compile(r"^([^\s:][^:\n]*\.(?:c|cc|cpp|cxx)):", re.MULTILINE)
@@ -180,7 +181,7 @@ def _policy_findings(
         if not (has_asm and why.startswith("inline assembler")):  # that has been said
             yield Finding("policy", _line_of_policy(code, why), why)
     for match in ANY_COPY.finditer(code):
-        yield Finding("policy", line_of(code, match.start()), "a definition that any other may replace: selectany")
+        yield Finding("policy", line_of(code, match.start()), ANY_COPY_TEXT)
     if is_header and allowed.allow_asm:
         for match in _NAKED.finditer(code):
             yield Finding("policy", line_of(code, match.start()), "a naked function")

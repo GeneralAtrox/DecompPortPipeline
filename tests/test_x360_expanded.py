@@ -4,6 +4,7 @@ import pytest
 
 from projects.x360_expanded import expanded_findings, plain_macros
 from projects.x360_preprocessed import Chunk, kit_headers, project_text
+from projects.x360_vectors import with_vectors
 
 SOURCE, HEADER, KIT = "unit.cpp", "own.h", "c:\\kit\\xtl.h"
 VEC = "struct Vec3 { int a; };\n"
@@ -59,9 +60,19 @@ def test_usual_macros_are_no_trick():
     macro = "#define DECLARE(own) typedef own Super; struct Info { int size; };\n"
     assert not rules(own.format("A"), header=own.format("B") + own.format("C"), written=macro)
     assert not rules(header="template <class A> void call(A arg0, A arg1);\n", written="#define ARGUMENT(n) A arg##n\n")
-    store = "void A::f(V v) { *((__vector4*)((char*)(this) + (16))) = (v); }\n"  # `__stvx` of 14.00
-    assert not rules(store, text="\n\nvoid A::f(V v) { __stvx(v, this, 16); }\n")
-    assert rules(store, text="\n\nvoid A::f(V v) { P(__st, vx)(v, this, 16); }\n") == {"offset-cast"}
+
+
+@pytest.mark.parametrize(("made", "named", "is_refused"), [
+    ("*((__vector4*)((char*)(this) + (16))) = (v);", "__stvx(v, this, 16)", False),
+    ("*((__vector4*)((char*)(this) + (16))) = (v);", "*((__vector4*)((char*)(this) + (16))) = (v);", True),
+    ("return (int&)(*((__vector4*)((char*)(this) + (16))));", "return (int&)__lvx(this, 16);", True),
+])  # fmt: skip
+def test_only_a_store_by_the_macro_of_the_kit_is_no_cast(made, named, is_refused):
+    read, by_name = (
+        project_text(SOURCE, [Chunk(SOURCE, False, 1, f"void A::f(__vector4 v) {{ {body} }}\n")], ()) for body in (made, named)
+    )
+    found = expanded_findings(with_vectors(read, by_name), SOURCE, "", {}, lambda _: ())
+    assert {finding.rule for finding in found} == ({"offset-cast"} if is_refused else set())
 
 
 def test_a_header_is_known_by_the_file_that_includes_it():
