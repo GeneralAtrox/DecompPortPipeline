@@ -25,7 +25,7 @@ from compilers.registry import CompilerRegistry, load_registry
 from compilers.x360_stand_ins import SOURCE as _STAND_INS, stand_in_object
 from compilers.x360_statics import with_static_variables
 from core.cleanroom import assert_clean_room_path
-from core.process_tree import SUSPENDED, ProcessTree
+from core.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats.coff_object import parse_coff_object
 from formats.coff_ppc import LTCG_MAGIC
@@ -323,8 +323,6 @@ class Stage:
             "PATH": f"{tools}{os.pathsep}{tools / '1033'}",
             "INCLUDE": os.pathsep.join(map(str, self.compiler.includes)),
             "LIB": os.pathsep.join(map(str, self.compiler.libraries)),
-            "TEMP": str(self.folder),
-            "TMP": str(self.folder),
             "_MSPDBSRV_ENDPOINT_": self.folder.name,
         }
 
@@ -333,30 +331,19 @@ class Stage:
         path, name = self.folder / "log.txt", f"{self.compiler.compiler_id} {program}"
         with open(path, "wb") as output:  # a pipe would stay open in a server that outlives it
             try:
-                process = subprocess.Popen(
+                code = SandboxExec.run(
                     [str(self.compiler.folder / program), *arguments],
                     cwd=folder or self.folder,
                     env=self.environment(),
                     stdin=subprocess.DEVNULL,
                     stdout=output,
                     stderr=subprocess.STDOUT,
-                    shell=False,
-                    creationflags=SUSPENDED,  # the linker can start a server at once
-                )
+                    timeout=self.timeout_s,
+                ).returncode
             except OSError as error:
                 raise CompilerUnavailable(f"{name} cannot start: {error}") from error
-            tree = ProcessTree(process, self.folder)
-            try:
-                tree.resume()
-                code = process.wait(timeout=self.timeout_s)
-            except BaseException as error:
-                tree.kill()
-                if not isinstance(error, subprocess.TimeoutExpired):
-                    raise
-                text = f"{name}: no result after {self.timeout_s:g} s"
-                raise CompilerUnavailable(text) from None
-            finally:
-                tree.close()
+            except subprocess.TimeoutExpired:
+                raise CompilerUnavailable(f"{name}: no result after {self.timeout_s:g} s") from None
         return code, path.read_bytes().decode("latin-1").strip()
 
 

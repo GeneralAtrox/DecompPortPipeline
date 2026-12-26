@@ -12,6 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from formats.base import BinaryImage, SectionView
 from symbols.cold_code import ColdImage
 from symbols.cold_emit import check_program, compile_header, emit_cold_header, identifiers
@@ -32,9 +33,9 @@ Results = tuple[dict[str, bool], dict[str, bool]]  # faults that were accepted, 
 def _is_done_in_time(program: Path) -> bool:
     """In a process of its own: what this looks for would never end."""
     try:
-        return subprocess.run(
-            [sys.executable, "-m", "symbols.cold_eval", str(program)], cwd=_ROOT, shell=False,
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S, check=False,
+        return SandboxExec.run(
+            [sys.executable, "-m", "symbols.cold_eval", str(program)], cwd=_ROOT,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S,
         ).returncode == 0  # fmt: skip
     except subprocess.TimeoutExpired:
         return False

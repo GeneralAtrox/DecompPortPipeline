@@ -18,6 +18,7 @@ from typing import Callable, Literal, Mapping, Sequence
 
 import capstone
 
+from core.sandbox_exec import SandboxExec
 from arch import ArchError
 from core.cleanroom import assert_clean_room_path
 from core.object_audit import extra_definition
@@ -197,7 +198,7 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     log = folder / "compiler.log"
     with open(log, "wb") as output:
         try:
-            result = subprocess.run(
+            result = SandboxExec.run(
                 command,
                 cwd=job.working_dir or folder,
                 env=compiler_environment(job, folder),
@@ -205,7 +206,6 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
                 stdout=output,
                 stderr=subprocess.STDOUT,
                 timeout=job.timeout_s,
-                shell=False,
             )
         except subprocess.TimeoutExpired:
             raise CompilerUnavailable(f"no result after {job.timeout_s:g} s") from None

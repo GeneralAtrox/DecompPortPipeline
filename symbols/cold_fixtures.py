@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pefile
 
+from core.sandbox_exec import SandboxExec
 from formats import BinaryImage
 from matching.doctor_fixtures import MSVC_ROOT
 from symbols.cold_eval import load_stripped
@@ -196,15 +197,14 @@ def has_tools() -> bool:
 
 
 def _run(command: Sequence[str | Path], folder: Path, result: Path) -> None:
-    environment = {"SystemRoot": os.environ.get("SystemRoot", "C:/Windows"), "TMP": str(folder),
-                   "TEMP": str(folder), "PATH": str(COMPILER.parent)}  # fmt: skip
+    environment = {"SystemRoot": os.environ.get("SystemRoot", "C:/Windows"), "PATH": str(COMPILER.parent)}
     log = folder / "build.log"
     try:
         with open(log, "wb") as output:
-            code = subprocess.run(
+            code = SandboxExec.run(
                 [str(part) for part in command], cwd=folder, env=environment,
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                timeout=_TIMEOUT_S, shell=False, check=False,
+                timeout=_TIMEOUT_S,
             ).returncode  # fmt: skip
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ProbeFailed(f"{command[0]}: {error}") from error

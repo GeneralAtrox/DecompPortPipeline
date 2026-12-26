@@ -127,12 +127,14 @@ def add_audit_command(commands: argparse._SubParsersAction) -> argparse.Argument
     parser = commands.add_parser("audit", help="check that what a workspace claims is backed by it")
     parser.add_argument("--project", help="the workspace's project.json, or its folder")
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
+    parser.add_argument("--sandbox", action="store_true", help="run only the execution checks with --plant")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     return parser
 
 
-def _run_plants(as_json: bool) -> int:
+def _run_plants(as_json: bool, sandbox: bool) -> int:
     """The faults of a workspace and those of the completion modes, in one table."""
+    from core.exec_plants import contention_report, lint_report
     from core.onboard_gates import print_gates
     from modes.mode_plants import run_mode_plants, suites
     from projects.authentic import authentic_sources
@@ -143,7 +145,10 @@ def _run_plants(as_json: bool) -> int:
     from projects.bw1_split_plants import run_bw1_split_plants
     from projects.msvc_plants import run_msvc_plants
 
-    reports = {
+    reports = {"execution AST": lint_report(), "four parallel workers": contention_report()}
+    if sandbox:
+        return print_gates(reports, "audit --plant --sandbox", as_json)
+    reports |= {
         "workspace audit": run_audit_plants(),
         **run_mode_plants(authentic_sources()),
         "BW1 Mac null-vs-inlined": run_bw1_mac_null_plants(),
@@ -164,7 +169,9 @@ def _run_plants(as_json: bool) -> int:
 
 def run_audit(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.plant:
-        return _run_plants(args.json)
+        return _run_plants(args.json, args.sandbox)
+    if args.sandbox:
+        parser.error("--sandbox needs --plant")
     if not args.project:
         parser.error("give --project, or --plant")
     try:

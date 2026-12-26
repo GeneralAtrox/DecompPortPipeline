@@ -5,15 +5,15 @@ dies, nothing leads from it to the others any more: they are known by what was n
 ran, and by the folder of their own that their command lines name.
 
 On Windows the first process is also put in a job that ends with its last handle, so the tree does
-not outlive this process even if that is killed. The job is an extra: where Windows refuses it, and
-for what was started before the process was in it, the search above is what ends the tree. A process
-that is started with `SUSPENDED` and let go by `ProcessTree.resume` is in the job before it does
-anything.
+not outlive this process even if that is killed. For isolated launches the Windows process stays suspended
+until it belongs to the job, and POSIX uses a new session. Only legacy, uncontained callers need
+the search above.
 """
 from __future__ import annotations
 
 import ctypes
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -88,15 +88,19 @@ class ProcessTree:
     """`folder` belongs to this one start alone: whoever names it on its command line is part of
     the tree."""
 
-    def __init__(self, process: subprocess.Popen, folder: Path) -> None:
+    def __init__(self, process: subprocess.Popen, folder: Path, *, isolated: bool = False) -> None:
         self.process, self._mark = process, os.path.normcase(folder)
         self._since = time.time() - _CLOCK_SLACK_S
         self._known: dict[int, psutil.Process] = {}
         self._job = _job_for(process.pid)
-        self.note()
+        self._isolated = isolated
+        if not isolated:
+            self.note()
 
     def resume(self) -> None:
         """Let a process run that was started with `SUSPENDED`. Raises OSError if it cannot be."""
+        if self._isolated and self._job is None:
+            raise OSError(f"cannot contain suspended process {self.process.pid} in a Windows job")
         try:
             psutil.Process(self.process.pid).resume()
         except psutil.Error as error:
@@ -135,7 +139,13 @@ class ProcessTree:
         return [p for p in self._known.values() if p.is_running() and p.pid != self.process.pid]
 
     def close(self) -> None:
-        """Let go of the job, which ends whatever still runs in it. Without a job, nothing."""
+        """End remaining members of a Windows job or a private POSIX process group."""
+        if self._isolated and os.name != "nt":
+            self._isolated = False
+            try:
+                os.killpg(self.process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
         job, self._job = self._job, None
         if job is not None:
             _kernel32().CloseHandle(job)
@@ -143,6 +153,16 @@ class ProcessTree:
     def kill(self) -> list[int]:
         """End all of it and wait for that; returns the PIDs that are still there."""
         try:
+            if self._isolated:
+                # Close the whole job/session even if the leader exits during the timeout.
+                self.close()
+                if self.process.poll() is None:
+                    self.process.kill()  # also covers a suspended launch refused its job
+                try:
+                    self.process.wait(timeout=KILL_LIMIT_S)
+                except subprocess.TimeoutExpired:
+                    return [self.process.pid]
+                return []
             return self._end_all()
         finally:
             self.close()

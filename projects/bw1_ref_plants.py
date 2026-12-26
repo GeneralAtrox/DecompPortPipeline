@@ -8,9 +8,9 @@ from __future__ import annotations
 import contextlib
 import io
 import re
-import subprocess
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from projects.bw1_mac_crosscheck import main
 from symbols.plant_report import PlantReport, judge_plants
@@ -222,7 +222,7 @@ def _write(repo: Path, files: dict[str, str]) -> None:
 
 def _git(repo: Path, *words: str) -> None:
     who = ["-c", "user.name=plant", "-c", "user.email=plant@invalid", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"]
-    subprocess.run(["git", *who, *words], cwd=repo, capture_output=True, timeout=60, check=True, shell=False)
+    SandboxExec.run(["git", *who, *words], cwd=repo, capture_output=True, timeout=60, check=True)
 
 
 def change_repository(repo: Path) -> None:

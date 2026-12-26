@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from symbols.cold_layout import ColdField
 from symbols.cold_model import ColdClass, ColdProgram, classes_by
 from symbols.cold_sigs import STDCALL, ColdSignature
@@ -195,11 +196,10 @@ def compile_header(
     (folder / "check.cpp").write_text(f'#include "cold.h"\n{checks}', encoding="ascii")
     command = [str(compiler), "/nologo", "/c", "/W3", "/X", f"/I{compiler.parent / 'include'}",
                "/Focheck.obj", "check.cpp"]  # fmt: skip
-    environment = {"SystemRoot": "C:\\Windows", "TMP": str(folder), "TEMP": str(folder),
-                   "PATH": str(compiler.parent)}  # fmt: skip
-    result = subprocess.run(
+    environment = {"SystemRoot": "C:\\Windows", "PATH": str(compiler.parent)}
+    result = SandboxExec.run(
         command, cwd=folder, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
-        timeout=timeout_s, shell=False, check=False,
+        timeout=timeout_s,
     )  # fmt: skip
     said = (result.stdout + result.stderr).decode("latin-1")
     errors = _ERROR.findall(said)

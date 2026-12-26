@@ -25,6 +25,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 from arch import ArchError
+from core.ram_brake import RamBrake
 from formats import FormatError, ObjectUnit
 from matching.cxx_source import SourceError
 from matching.cxx_types import TypedFunction
@@ -172,6 +173,7 @@ class BatchCompiler:
     def __post_init__(self) -> None:
         if not MIN_BATCH <= self.batch_size <= MAX_BATCH:
             raise ValueError(f"batch_size must be within {MIN_BATCH}..{MAX_BATCH}")
+        RamBrake().admit()
         unit = self.backend.compile_one(self.base)
         self.base_result = VariantResult(self.base, "single", self.goal.verify(unit))
         self._base_slice = unit.slice_symbol(self.goal.symbol)
@@ -230,6 +232,7 @@ class BatchCompiler:
             wave.combined = combine(self._fn, copies, self.is_msvc)
         except NotBatchable:
             return
+        RamBrake().admit()
         wave.compiled = pool.submit(self.backend.compile_one, wave.combined.text)
 
     def _finish(self, pool: ThreadPoolExecutor, wave: _Wave) -> list[VariantResult]:
@@ -306,6 +309,7 @@ class BatchCompiler:
         if not sources:
             return []
         found = []
+        RamBrake().admit()
         for source, unit in zip(sources, self.backend.compile_each(sources)):
             self.counts["isolated"] += 1
             try:

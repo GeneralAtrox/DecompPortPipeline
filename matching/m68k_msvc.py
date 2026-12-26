@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Iterator, Sequence
 
 from core.broker_zword import vet_tool
-from core.process_tree import ProcessTree
+from core.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp
 from matching.multi_ver import CompilerUnavailable
 from modes.mode_c_zword import VISUAL_STUDIO
@@ -64,9 +64,9 @@ def installed_toolset() -> Toolset:
     raise CompilerUnavailable("this machine has no Visual C++ for x64 with the libraries of a Windows kit")
 
 
-def _environment(tools: Toolset, folder: Path) -> dict[str, str]:
+def _environment(tools: Toolset) -> dict[str, str]:
     found = {name: os.environ[name] for name in ("SystemRoot", "windir") if name in os.environ}
-    return found | {"PATH": str(tools.compiler.parent), "TEMP": str(folder), "TMP": str(folder)}
+    return found | {"PATH": str(tools.compiler.parent)}
 
 
 @contextmanager
@@ -103,20 +103,12 @@ def _run(tools: Toolset, tool: Path, folder: Path, arguments: Sequence[str]) -> 
     many = any(argument.startswith("/MP") for argument in arguments)
     with _slots(WORKERS if many else 1), open(log, "wb") as output:
         try:
-            process = subprocess.Popen(
-                command, cwd=folder, env=_environment(tools, folder), stdin=subprocess.DEVNULL,
-                stdout=output, stderr=subprocess.STDOUT, shell=False,
-            )  # fmt: skip
+            code = SandboxExec.run(
+                command, cwd=folder, env=_environment(tools), stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.STDOUT, timeout=COMPILE_LIMIT_S,
+            ).returncode
         except OSError as error:
             raise CompilerUnavailable(f"{tool.name} cannot start: {error}") from error
-        tree = ProcessTree(process, folder)
-        try:
-            code = process.wait(timeout=COMPILE_LIMIT_S)
-        except BaseException as error:
-            tree.kill()
-            if not isinstance(error, subprocess.TimeoutExpired):
-                raise
+        except subprocess.TimeoutExpired:
             raise CompilerUnavailable(f"{tool.name}: no result after {COMPILE_LIMIT_S:g} s") from None
-        finally:
-            tree.close()
     return code, log.read_bytes().decode("latin-1").strip()

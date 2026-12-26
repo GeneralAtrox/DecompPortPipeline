@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from core.broker import AnalysisBroker
 from core.cleanroom import assert_clean_room_path
 from core.header_compile import HeaderCompiler
@@ -128,9 +129,9 @@ def _link(sdk: Path, sources: Sequence[str], level: Sequence[str], folder: Path)
         (folder / "stubs.o").write_bytes(stubs.read_bytes())
     linker = Path(toolchain(SDK_COMPILER).command[0]).with_name("mwldeppc.exe")
     names = [path.name for path in sorted(objects.values())]
-    done = subprocess.run(
+    done = SandboxExec.run(
         [str(linker), *_LINK, "-m", _ENTRY, *names, "stubs.o", "-o", "pair.elf"], cwd=folder,
-        shell=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S,
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S,
     )  # fmt: skip
     if done.returncode:
         raise AdapterError(f"mwldeppc: {(done.stdout + done.stderr).decode('utf-8', 'replace')[-400:]}")

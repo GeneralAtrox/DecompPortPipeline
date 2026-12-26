@@ -52,3 +52,13 @@ def test_several_processes_give_what_one_gives(monkeypatch):
         monkeypatch.setattr(process_share, "_workers", lambda count, workers=workers: workers)
         assert list(share(divmod, rows, is_long=True)) == expected
     assert list(share(divmod, [], is_long=True)) == []
+
+
+def test_onboard_waits_for_one_whole_worker(monkeypatch):
+    from types import SimpleNamespace
+
+    unit = process_share._WORKER_BYTES
+    samples = iter([unit, 3 * unit, 6 * unit])
+    monkeypatch.setattr(process_share.psutil, "virtual_memory",
+                        lambda: SimpleNamespace(total=20 * unit, available=next(samples)))
+    assert process_share._workers(4) == 3

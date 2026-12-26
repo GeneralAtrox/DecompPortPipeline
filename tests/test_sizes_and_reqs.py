@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 import functools
 import importlib.metadata
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -12,18 +11,8 @@ from pathlib import Path
 import pytest
 
 import dp
+from core.exec_lint import dynamic_imports, execution_faults, shell_calls
 from core.stamp import short_temp_dir
-
-RUNNER = re.compile(r"(?:^|\.)subprocess\.(run|Popen|call|check_call|check_output)$")
-EXEC_RUNNER = re.compile(r"(?:^|\.)create_subprocess_exec$")
-SHELL_FUNCTION = re.compile(
-    r"(?:^|\.)(?:os\.(?:system|popen|startfile|spawn\w+|posix_spawnp?|exec[lv]\w*)"
-    r"|subprocess\.(?:getoutput|getstatusoutput)|create_subprocess_shell|subprocess_shell)$"
-)
-DYNAMIC_IMPORT = re.compile(r"(?:^|\.)(?:import_module|__import__)$")
-PROCESS_MODULES = {"os", "nt", "posix", "subprocess", "asyncio"}
-SHELL_PROGRAMS = set("cmd command powershell pwsh sh bash dash zsh ksh csh wsl".split())
-SHELL_SWITCHES = set("/c /k /r -c -lc -command -encodedcommand -file".split())
 
 
 def run_dp(*args: str) -> subprocess.CompletedProcess[str]:
@@ -34,41 +23,6 @@ def run_dp(*args: str) -> subprocess.CompletedProcess[str]:
         timeout=60,
         shell=False,
     )
-
-
-def dotted(node: ast.AST) -> str:
-    """`a.b.c` for such an expression; anything that is not a plain name becomes `?`."""
-    if isinstance(node, ast.Attribute):
-        return f"{dotted(node.value)}.{node.attr}"
-    return node.id if isinstance(node, ast.Name) else "?"
-
-
-def names_in(tree: ast.AST) -> dict[int, str]:
-    """The dotted name behind every Name and Attribute, with import aliases undone, by node id."""
-    aliases = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            aliases |= {a.asname: a.name for a in node.names if a.asname}
-        elif isinstance(node, ast.ImportFrom):
-            aliases |= {a.asname or a.name: f"{node.module}.{a.name}" for a in node.names}
-    names = {}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Name, ast.Attribute)):
-            head, _, rest = dotted(node).partition(".")
-            name = aliases.get(head, head) + (f".{rest}" if rest else "")
-            names[id(node)] = re.sub(r"^(nt|posix)\.", "os.", name)
-    return names
-
-
-def dynamic_imports(tree: ast.AST) -> dict[ast.Call, str]:
-    """Module named by each `import_module` or `__import__` call; `<dynamic>` if not a literal."""
-    names, found = names_in(tree), {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and DYNAMIC_IMPORT.search(names.get(id(node.func), "")):
-            values = [*node.args[:1], *(k.value for k in node.keywords if k.arg == "name")]
-            literal = values and isinstance(values[0], ast.Constant)
-            found[node] = str(values[0].value) if literal else "<dynamic>"
-    return found
 
 
 def third_party_imports(tree: ast.AST) -> set[str]:
@@ -95,70 +49,6 @@ def undeclared_imports(tree: ast.AST) -> set[str]:
         for name in third_party_imports(tree)
         if not any(dp.normalise_package(dist) in pins for dist in providers.get(name, [name]))
     }
-
-
-def command_words(node: ast.AST) -> list[str]:
-    """The literal words of a command given as a string, list or tuple."""
-    if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value.split()
-    items = node.elts if isinstance(node, (ast.List, ast.Tuple)) else []
-    values = [getattr(item, "value", None) for item in items]
-    return [value if isinstance(value, str) else "" for value in values]
-
-
-def starts_shell(words: list[str], *, needs_switch: bool) -> bool:
-    program = re.split(r"[\\/]", words[0].strip("\"'"))[-1] if words else ""
-    if program.casefold().removesuffix(".exe") not in SHELL_PROGRAMS:
-        return False
-    return not needs_switch or any(word.casefold() in SHELL_SWITCHES for word in words[1:])
-
-
-def runs_unsafely(call: ast.Call, name: str) -> bool:
-    """A process call that omits a literal `shell=False` or names a shell as its program."""
-    shell = [k.value for k in call.keywords if k.arg == "shell"]
-    is_false = [isinstance(value, ast.Constant) and value.value is False for value in shell]
-    if not all(is_false):
-        return True
-    if RUNNER.search(name):
-        if not is_false or any(k.arg is None for k in call.keywords):
-            return True
-    elif not EXEC_RUNNER.search(name):
-        return False
-    commands = call.args[:1] + [k.value for k in call.keywords if k.arg in {"args", "executable"}]
-    return any(starts_shell(command_words(command), needs_switch=False) for command in commands)
-
-
-def shell_calls(tree: ast.AST) -> list[int]:
-    """Lines that run a shell, may run one, or start a process without a literal `shell=False`."""
-    names = names_in(tree)
-    lines = {
-        call.lineno
-        for call, module in dynamic_imports(tree).items()
-        if module.partition(".")[0] in PROCESS_MODULES
-    }
-    allowed = set()  # where a runner may be named without being an escaping reference
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            allowed.add(id(node.func))
-        for field in ("annotation", "returns"):
-            if note := getattr(node, field, None):
-                allowed |= {id(inner) for inner in ast.walk(note)}
-    for node in ast.walk(tree):
-        name = names.get(id(node), "")
-        if isinstance(node, ast.Call):
-            called = names.get(id(node.func), "")
-            hidden = called == "getattr" and names.get(id(node.args[0])) in PROCESS_MODULES
-            bad = hidden or runs_unsafely(node, called)
-        elif isinstance(node, ast.ImportFrom):
-            bad = node.module in PROCESS_MODULES and any(a.name == "*" for a in node.names)
-        elif isinstance(node, (ast.List, ast.Tuple)):
-            bad = starts_shell(command_words(node), needs_switch=True)
-        else:
-            escapes = id(node) not in allowed and RUNNER.search(name)
-            bad = bool(escapes or SHELL_FUNCTION.search(name))
-        if bad:
-            lines.add(node.lineno)
-    return sorted(lines)
 
 
 def parsed_files() -> dict[Path, ast.AST]:
@@ -189,8 +79,11 @@ def test_every_third_party_import_is_declared():
     assert not {path: names for path, names in found.items() if names}
 
 
-def test_no_file_runs_a_shell():
-    found = {str(path): shell_calls(tree) for path, tree in parsed_files().items()}
+def test_all_launches_and_temp_paths_are_safe():
+    found = {
+        str(path): execution_faults(path.relative_to(dp.REPO).as_posix(), tree)
+        for path, tree in parsed_files().items()
+    }
     assert not {path: lines for path, lines in found.items() if lines}
 
 
@@ -280,3 +173,33 @@ importlib.import_module("json")
 modes = ["sh", "bash"]
 """
     assert shell_calls(ast.parse(source)) == []
+
+
+@pytest.mark.plant
+def test_four_workers_timeout_without_temp_or_process_leaks():
+    from core.exec_plants import contention_report
+
+    report = contention_report()
+    assert report.passed, report
+
+
+def test_sandbox_brakes_before_starting_a_tool(work):
+    from core.ram_brake import RamBrake, RamBrakeTimeoutError
+    from core.sandbox_exec import SandboxExec
+
+    brake = RamBrake(sampler=lambda: 99, timeout_s=0)
+    with pytest.raises(RamBrakeTimeoutError):
+        SandboxExec.run([sys.executable, "-c", "open('ran', 'w').close()"], cwd=work,
+                        timeout=2, ram_brake=brake)
+    assert not (work / "ran").exists()
+
+
+@pytest.mark.parametrize("command", [
+    ["link.exe"], ["lld-link"], ["dtk.exe", "coff", "split"], ["cl.exe", "/LTCG"],
+    ["wibo", "link.exe"], ["ninja"], ["dtk-windows-x86_64.exe"],
+])
+def test_heavy_tools_take_a_permit(command):
+    from core.sandbox_exec import _is_heavy
+
+    assert _is_heavy(command)
+    assert not _is_heavy(["cl.exe", "/c", "unit.cpp"])

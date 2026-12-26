@@ -17,7 +17,6 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import sys
-import tempfile
 from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path, PurePosixPath
@@ -26,6 +25,7 @@ from types import ModuleType
 if not __package__:  # run by its path: the folder above `projects` is what it is imported from
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.stamp import short_temp_dir
 from projects.base import AdapterError
 from projects.bw1_mac_tree import ref_problem
 from projects.bw1_project_copy import git_bytes
@@ -80,8 +80,8 @@ def _at_base(root: Path, commit: str, path: str, scan: Scan) -> Counter[Place]:
     """What the file held in that commit. The scan reads files, so it gets a copy outside of the checkout."""
     if not git_bytes(root, "ls-tree", "--name-only", commit, "--", path).strip():
         return Counter()
-    with tempfile.TemporaryDirectory(prefix="dp-minmax-") as folder:
-        copy = Path(folder) / "before.cpp"
+    with short_temp_dir("dp-minmax") as folder:
+        copy = folder / "before.cpp"
         copy.write_bytes(git_bytes(root, "show", f"{commit}:{path}"))
         return Counter(place for place, _ in scan(copy))
 

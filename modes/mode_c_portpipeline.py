@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Hashable, Iterator, Sequence
 
+from core.sandbox_exec import SandboxExec
 from core.cleanroom import assert_clean_room_path
 from modes.mode_c_mutants import Mutant, c_mutants
 from modes.mode_c_oracle import CandidateError, Fill, OracleError
@@ -70,7 +71,7 @@ class PortPipelineGhidraBackend:
 
     def _command(self, *arguments: str) -> subprocess.CompletedProcess[bytes]:
         command = [sys.executable, "-B", str(self.program), "--project", str(self.workspace), *arguments]
-        return subprocess.run(command, capture_output=True, timeout=self.timeout_s, shell=False)
+        return SandboxExec.run(command, capture_output=True, timeout=self.timeout_s)
 
     def prepare(self) -> None:
         """Let Ghidra run the original. This takes minutes and is kept in the workspace."""

@@ -10,6 +10,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from compilers.registry import CompilerRegistry, load_registry
 from matching.linked_target import READ_ONLY_NAMES, WRITABLE_NAMES
 from matching.multi_ver import Toolchain
@@ -41,8 +42,8 @@ def _run(program: Path, *arguments: str, cwd: Path | None = None, timeout: float
     if not program.is_file():
         raise AdapterError(f"{program} is not here")
     try:
-        done = subprocess.run(
-            [str(program), *arguments], cwd=cwd, shell=False, stdin=subprocess.DEVNULL,
+        done = SandboxExec.run(
+            [str(program), *arguments], cwd=cwd, stdin=subprocess.DEVNULL,
             capture_output=True, timeout=timeout,
         )  # fmt: skip
     except subprocess.TimeoutExpired:

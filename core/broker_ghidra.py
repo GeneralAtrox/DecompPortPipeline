@@ -15,17 +15,16 @@ import subprocess
 import threading
 import time
 import warnings
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Protocol, Sequence
 
 from core.broker_zword import TOOL_ROOTS, ToolRefusedError, vet_binary, vet_tool
-from core.filelock import retry_permission_error
 from core.ghidra_server import SERVER
-from core.process_tree import ProcessTree
+from core.sandbox_exec import SandboxExec
 from core.ram_brake import RamBrake, RamBrakeTimeoutError, SlotMeter
-from core.stamp import short_temp_path
+from core.stamp import short_temp_dir
 
 GHIDRA_DEFAULT = Path(r"C:\Tools\ghidra_12.1.2_PUBLIC_20260605")
 HEADLESS_NAMES = frozenset({"analyzeheadless.bat", "analyzeheadless"})
@@ -75,8 +74,6 @@ def find_headless(
 class HeadlessBackend:
     """A real headless Ghidra that stays up with one program imported, without auto-analysis."""
 
-    _serial = itertools.count()
-
     def __init__(
         self,
         binary: str | os.PathLike[str],
@@ -87,20 +84,23 @@ class HeadlessBackend:
         self.binary, self.headless = vet_binary(binary), headless
         self.start_timeout_s = start_timeout_s
         self._process: subprocess.Popen | None = None
-        self._tree: ProcessTree | None = None
+        self._resources = ExitStack()
         self._lines: queue.Queue[str | None] = queue.Queue()
-        self._folder: Path | None = None
         self._log: list[str] = []
 
     def start(self) -> None:
-        # Ghidra refuses any folder whose name starts with a dot, so `.work` cannot hold these.
-        key = f"ghidra-{os.getpid()}-{next(self._serial)}-{self.binary}"
-        folder = short_temp_path(key)
-        shutil.rmtree(folder, ignore_errors=True)
-        (folder / "scripts").mkdir(parents=True)
+        try:
+            self._start()
+            self._reply(self.start_timeout_s)
+        except BaseException:
+            self._resources.close()
+            self._process = None
+            raise
+
+    def _start(self) -> None:
+        folder = self._resources.enter_context(short_temp_dir(f"ghidra-{self.binary}"))
+        (folder / "scripts").mkdir()
         (folder / "project").mkdir()
-        (folder / "tmp").mkdir()
-        self._folder = folder
         (folder / "scripts" / "DpServe.java").write_text(SERVER, encoding="utf-8")
         program = folder / "program.bin"  # a plain name: the real one may hold `&`
         shutil.copyfile(self.binary, program)
@@ -111,19 +111,11 @@ class HeadlessBackend:
         ]  # fmt: skip
         if bad := [word for word in command if _CMD_SPECIAL & set(word)]:
             raise ToolRefusedError(f"unsafe characters for a script argument: {bad}")
-        self._process = subprocess.Popen(
+        self._process = self._resources.enter_context(SandboxExec.start(
             command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            encoding="utf-8", errors="replace", shell=False,
-            env={**os.environ, "TEMP": str(folder / "tmp"), "TMP": str(folder / "tmp")},
-        )  # fmt: skip
-        self._tree = ProcessTree(self._process, folder)
+            encoding="utf-8", errors="replace",
+        ))
         threading.Thread(target=self._pump, args=(self._process,), daemon=True).start()
-        try:
-            self._reply(self.start_timeout_s)
-            self._tree.note()  # now Java runs
-        except BaseException:
-            self.close()
-            raise
 
     def _pump(self, process: subprocess.Popen) -> None:
         for line in process.stdout:
@@ -161,12 +153,8 @@ class HeadlessBackend:
         return self._process is not None and self._process.poll() is None
 
     def close(self) -> None:
-        """End the worker and remove its folder. That its script ended does not mean that the Java
-        behind it did, so all of the tree is looked for either way."""
+        """End the whole job, including Java, before releasing the project folder."""
         process, self._process = self._process, None
-        tree, self._tree = self._tree, None
-        folder, self._folder = self._folder, None
-        left: list[int] = []
         try:
             if process is not None and process.poll() is None:
                 try:
@@ -175,23 +163,8 @@ class HeadlessBackend:
                     process.wait(timeout=20)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     pass  # it is killed below
-            if tree is not None:
-                left = tree.kill()
         finally:
-            if folder is not None:
-                _remove(folder)
-        if left:
-            raise GhidraError(f"processes {left} of a Ghidra worker did not end")
-
-
-def _remove(folder: Path) -> None:
-    """Windows lets go of the files of a killed process a moment after its end."""
-    try:
-        retry_permission_error(lambda: shutil.rmtree(folder))
-    except FileNotFoundError:
-        pass
-    except OSError as error:
-        raise GhidraError(f"the folder of a Ghidra worker is still there: {error}") from error
+            self._resources.close()
 
 
 @dataclass(eq=False)

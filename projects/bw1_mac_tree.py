@@ -6,8 +6,9 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
 import sys
+
+from core.sandbox_exec import SandboxExec
 
 CPP = (".h", ".hpp", ".inl", ".cpp", ".c")
 HEADER_KINDS = CPP[:3]
@@ -16,8 +17,8 @@ _TIMEOUT_S = 300.0
 
 
 def _run(repo, args, data=None):
-    return subprocess.run(["git", "-c", "core.quotepath=off", *args], cwd=repo, input=data, capture_output=True,
-                          env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}, timeout=_TIMEOUT_S, shell=False)
+    return SandboxExec.run(["git", "-c", "core.quotepath=off", *args], cwd=repo, input=data, capture_output=True,
+                          env={**os.environ, "GIT_OPTIONAL_LOCKS": "0"}, timeout=_TIMEOUT_S)
 
 
 def git(repo, *args, ok=(0,)):

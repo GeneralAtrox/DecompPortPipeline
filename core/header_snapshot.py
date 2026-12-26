@@ -30,6 +30,7 @@ from core.c_phases import Reading, risky_readings
 from core.header_escape import EscapeError, Reach
 from core.header_opened import can_tell, refuse_opened
 from core.header_sources import frozen_files
+from core.ram_brake import RamBrake
 from core.snapshot_model import (
     PLAIN_NAME,
     FrozenFile,
@@ -133,6 +134,7 @@ def _copy_headers(
             _read_before[sha] = risky_readings(data)
         return copy.relative_to(top).as_posix(), sha, _read_before[sha]
 
+    RamBrake().admit()
     with ThreadPoolExecutor(_WORKERS) as pool:
         rows = list(pool.map(keep, copies))
     return kept, {name: sha for name, sha, _ in rows}, {name: found for name, _, found in rows if found}
@@ -160,6 +162,7 @@ def _fill(
     pch_sources: Sequence[PchSource], loose: tuple[str, ...],
 ) -> Snapshot:  # fmt: skip
     places = {Path(r.origin): folder / "headers" / r.name for r in kept}
+    RamBrake().admit()
     with ThreadPoolExecutor(_WORKERS) as pool:
         entries = tuple(pool.map(lambda source: _freeze_pch(folder, source, places), pch_sources))
     created = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -228,9 +231,6 @@ def next_wave_id(wave_id: str) -> str:
     return f"{match[1]}{int(match[2]) + 1:0{len(match[2])}d}"
 
 
-# --- checking one -----------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class SnapshotCheck:
     """True when nothing is wrong."""
@@ -251,6 +251,7 @@ def load_snapshot(folder: str | os.PathLike[str]) -> Snapshot:
 def _hash_headers(folder: Path) -> str:
     """As `hash_tree`; most of the time goes into waiting for files to open."""
     files = list(tree_files(folder))
+    RamBrake().admit()
     with ThreadPoolExecutor(_WORKERS) as pool:
         hashes = pool.map(hash_file, files)
         return tree_digest({p.relative_to(folder).as_posix(): h for p, h in zip(files, hashes)})

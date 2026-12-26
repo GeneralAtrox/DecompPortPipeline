@@ -13,6 +13,7 @@ import subprocess
 from collections.abc import Sequence
 from pathlib import Path
 
+from core.sandbox_exec import SandboxExec
 from core.header_escape import EscapeError, Reach
 from core.stamp import short_temp_dir
 from matching.multi_ver import (
@@ -67,10 +68,9 @@ def preprocessed(job, source: bytes, temp: Path, option: str = "/E") -> tuple[by
     text, log = temp / "opened.i", temp / "opened.log"
     with open(text, "wb") as output, open(log, "wb") as errors:
         try:
-            result = subprocess.run(
+            result = SandboxExec.run(
                 command, cwd=job.working_dir or temp, env=compiler_environment(job, temp),
                 stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=job.timeout_s,
-                shell=False,
             )  # fmt: skip
         except subprocess.TimeoutExpired:
             raise CompilerUnavailable(f"no list of opened files after {job.timeout_s:g} s") from None
