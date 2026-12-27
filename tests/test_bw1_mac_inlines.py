@@ -85,6 +85,37 @@ def test_clean_recursive_overload_wins_over_unknown():
     assert set(check.hidden("Pick")) == {"X"}
 
 
+def test_recursive_call_can_choose_its_own_overload():
+    check = Checks("""
+        void Pick(int i) { if (i > 0) Pick(i-1); }
+        void Pick(float f) { X(); }
+    """)
+    assert check.hidden("Pick") == {}
+    assert set(check.hidden("Pick", 1)) == {"X"}
+
+
+OVERLOAD_CYCLE = """
+    void A(int i) { X(); if (i) B(); }
+    void A(float f) { Y(); }
+    void B() { C(0.0f); }
+    void C(int i) { Y(); A(0); }
+    void C(float f) { X(); }
+"""
+
+
+@pytest.mark.parametrize("calls", ["B(); C(0.0f);", "C(0.0f); B();"])
+def test_cycle_overload_choice_is_independent_of_call_order(calls):
+    check = Checks(OVERLOAD_CYCLE + f"void Root() {{ {calls} }}")
+    assert set(check.hidden("Root")) == {"X"}
+
+
+def test_cycle_cache_matches_fresh_query():
+    check = Checks(OVERLOAD_CYCLE)
+    assert set(check.hidden("B")) == {"X"}
+    assert check.hidden("C") == Checks(OVERLOAD_CYCLE).hidden("C")
+    assert set(check.hidden("C")) == {"X", "Y"}
+
+
 def test_every_recursive_alternative_reaches_an_unknown():
     check = Checks("""
         void A() { Pick(0); }

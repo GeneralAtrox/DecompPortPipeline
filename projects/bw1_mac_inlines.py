@@ -88,24 +88,34 @@ def inline_components(finished, callers):
 
 
 def resolve_component(component, graph, seen):
-    """Start with direct calls. An overload outside this cycle already has its final result.
+    """Expand bodies with direct calls before those that only forward other bodies' calls.
+
+    This lets a forwarder compare expanded overloads before feeding a tentative
+    choice back into them. Each batch reads one snapshot, independent of DFS order.
+    An overload outside this cycle already has its final result in seen.
 
     Shortest alternatives can oscillate indefinitely when their names overlap. Bound
     replacement to a quadratic number of passes, then only add names until stable.
     """
     calls = {key: graph[key][0] for key in component}
+    direct = [key for key in component if calls[key]]
+    forwarders = [key for key in component if not calls[key]]
     remaining = len(component) ** 2
     while True:
         changed = False
-        for key in component:
-            base, groups = graph[key]
-            found = base.copy()
-            for group in reversed(groups):
-                found |= min((calls[o] if o in calls else seen[o] for o in group), key=len)
-            if remaining <= 0:
-                found |= calls[key]
-            if found != calls[key]:
-                calls[key] = found
+        for batch in (direct, forwarders):
+            updates = {}
+            for key in batch:
+                base, groups = graph[key]
+                found = base.copy()
+                for group in reversed(groups):
+                    found |= min((calls[o] if o in calls else seen[o] for o in group), key=len)
+                if remaining <= 0:
+                    found |= calls[key]
+                if found != calls[key]:
+                    updates[key] = found
+            if updates:
+                calls.update(updates)
                 changed = True
         if not changed:
             seen.update(calls)
@@ -188,7 +198,7 @@ class InlineChecks:
         for name, sites in self.calls_in(one).items():
             if name in known:
                 continue
-            if inner := [o for o in self.inline_named.get(name, ()) if o is not one]:
+            if inner := self.inline_named.get(name):
                 groups.extend(self.choices(one, sites, inner))
             elif name in unknown and self.inline_named.get(name) == []:
                 found[name] = f"{unknown[name].label} in our inline {one.qualified()}"
