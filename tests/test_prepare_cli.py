@@ -240,7 +240,7 @@ def test_plant_headers_of_all_functions_at_once(work, monkeypatch):
 
     def packet(*args) -> tuple:
         waiting.append(len(read) - len(waiting))
-        return "# f\n", "// f\n", []
+        return "# f\n", "// f\n", [], ""
 
     monkeypatch.setattr(prepare_module, "JOBS_AHEAD", 1, raising=False)
     monkeypatch.setattr(Types, "header_of", header_of)

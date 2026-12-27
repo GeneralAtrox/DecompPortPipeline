@@ -17,7 +17,7 @@ from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError, loads_json, require
 from core.onboard import OUTPUT, Binary, binary_key, open_binary, placed
 from core.onboard_symbols import SYMBOLS_SCHEMA
-from core.schema import BuildSpec, load_project
+from core.schema import BuildSpec, load_project, project_path
 from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_object
 from formats.base import READ_ONLY_NAMES, WRITABLE_NAMES
 from matching.address_proof import KnownSymbols, Place
@@ -247,7 +247,8 @@ def project_inputs(
     """One program of a build and its symbols, each if it is wanted. The other builds, and the other
     programs of this one, are not read. The symbols are those of `listed`, if it is given, else of the
     build's own list, which has sizes, else what `dp.py onboard` found last."""
-    project, root = load_project(project_json), Path(project_json).parent
+    project_json = project_path(project_json)
+    project, root = load_project(project_json), project_json.parent
     build, index = _chosen(root, project.builds, build_id, target)
     key, image = binary_key(build, index), None
 

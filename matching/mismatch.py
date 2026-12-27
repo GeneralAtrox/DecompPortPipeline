@@ -122,6 +122,14 @@ def _scheduled(alignment: Alignment) -> bool:
     return permuted()
 
 
+def semantic_excess(alignment: Alignment) -> int:
+    """Surplus compiled opcode occurrences, ignoring register choices, ordering and padding."""
+    def ops(side: Listing) -> Counter[str]:
+        return Counter(i.mnemonic for i in side.insns if i.mnemonic not in ("nop", ".byte"))
+
+    return (ops(alignment.compiled) - ops(alignment.target)).total()
+
+
 def classify(alignment: Alignment, hunks: list[range]) -> MismatchClass:
     if not alignment.same_arch or not hunks:
         return MismatchClass()

@@ -35,6 +35,7 @@ from core.orch_types import LedgerEntry, WaveLedger
 from core.verdict_memo import VerdictMemo
 from core.worker_policy import STRICT, policy_refusal
 from matching.dossier import inline_functions
+from modes.lint_steers import has_match_only_steer
 from modes.mode_a_lint import LintPolicy, lint_source
 
 INDEX_SCHEMA = "idiom-index/1"
@@ -78,6 +79,7 @@ class IdiomEntry(Record):
     header_wave_id: str
     features: Features
     recipe: Recipe | None = None
+    steer_checked: bool = False
 
 
 @dataclass(frozen=True)
@@ -179,6 +181,8 @@ def _fault(data: bytes) -> str:
         return str(error)
     if why := policy_refusal(data, STRICT):
         return why
+    if has_match_only_steer("", text):
+        return "match_only steer"
     if findings := lint_source(text, policy=LintPolicy()).findings:
         return f"lint, {findings[0].severity}: {findings[0].rule}: {findings[0].text}"
     if len(list(inline_functions(without_comments(text)))) != 1:
@@ -246,12 +250,12 @@ class IdiomIndex(LiveMatches):
         proven = set(entry.closed_builds) & set(entry.verdict_keys)
         _need(subject.builds and subject.builds <= proven, "it is not proven in every build that has it")
         _need(len(proven) > 1 or target_builds == 1, "it is proven in a single build only")
-        if known and known.unit == subject.unit:  # it is read again when it is asked for
+        if known and known.steer_checked and known.unit == subject.unit:  # it is read again when it is asked for
             return known
         text, features = self.source(name), subject.features()
         return IdiomEntry(
             name, subject.unit, entry.source_sha256, dict(entry.verdict_keys), pin.header_wave_id,
-            features, _recipe(entry, subject, features, text),
+            features, _recipe(entry, subject, features, text), steer_checked=True,
         )  # fmt: skip
 
     def text_of(self, name: str) -> str:

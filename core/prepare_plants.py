@@ -12,10 +12,11 @@ import os
 import time
 from pathlib import Path
 from typing import NamedTuple
+from unittest.mock import patch
 
 from core.broker import AnalysisBroker
 from core.header_snapshot import create_snapshot
-from core.prepare import run_prepare
+from core.prepare import OUTPUT, prepare, run_prepare
 from core.ram_brake import RamBrake
 from core.stamp import short_temp_dir
 
@@ -149,3 +150,63 @@ def prepare_controls() -> dict[str, bool]:
             "prepare without Zword needs no room": _reads_programs(_workspace(root / "none")),
             "prepare goes on with an intact wave": _reads_programs(frozen, 40.0, wave="wave-001"),
         }
+
+
+def scoped_plants():
+    """An SDK and two references. The first has no name for the requested function."""
+    from core.filelock import read_json, write_json
+    from core.input_plants import SIZES, _CODE, _name, _workspace as made
+    from core.onboard import ingest, open_workspace
+    from core.onboard_symbols import _Unifier, unify
+    from core.prepare_inputs import current_symbols, unit_manifest
+    from core.wave_project import load_wave
+    from symbols.plant_report import judge_plants
+
+    with short_temp_dir("scoped-prepare") as root:
+        builds = {"V1": (_CODE, "target"), "R1": (_CODE, "reference"), "R2": (_CODE, "reference")}
+        project = made(root, builds, SIZES).project_path
+        write_json(project, dict(read_json(project), sdk_libraries=["sdk"]))
+        (root / "sdk").mkdir()
+        lib = root / "sdk" / "sample.lib"
+        lib.write_bytes(b"!<arch>\n" + bytes(19) + b"A")
+        workspace = open_workspace(root)
+        key = ingest(workspace)[0]["key"]
+        symbols = unify(workspace, key)
+        first = symbols["builds"]["R1"]
+        first["names"] = [row for row in first["names"] if row["name"] != _name(0)]
+        write_json(workspace.output / "symbols.json", symbols)
+        folder = root / OUTPUT
+        with patch.object(_Unifier, "cross_build", autospec=True) as cross:
+            summary = prepare(root, "Die", ghidra=False, broker_factory=lambda *_: None)
+            _, specs, _ = load_wave(root, "Die")
+            faults = {
+                "a fresh SDK causes another cross-build sweep": cross.called,
+                "a scoped prepare rewrites global output": any(
+                    (folder / name).exists() for name in ("clusters.json", "index.json")
+                ),
+                "later reference missed": "R2" not in specs[_name(0)].dossier,
+            }
+            controls = {
+                "directory resolves to project": workspace.project_path == project,
+                "unit has its own packets": unit_manifest(folder, "Die").is_file()
+                and summary["functions"] == len(specs) == len(SIZES),
+                "first reference still wins": "R1" in specs[_name(1)].dossier,
+                "later disassembly available": bool(specs[_name(0)].reference),
+            }
+            old = lib.stat()
+            lib.write_bytes(b"!<arch>\n" + bytes(20))
+            os.utime(lib, ns=(old.st_atime_ns, old.st_mtime_ns))
+            current_symbols(workspace, key)
+            faults["same-size SDK edit kept old names"] = not cross.called
+        manifest = unit_manifest(folder, "Die")
+        stale = read_json(manifest)
+        prepare(root, None, ghidra=False, broker_factory=lambda *_: None)
+        faults["full prepare retained a unit index"] = manifest.exists()
+        controls["full prepare refreshes the unit"] = len(load_wave(root, "Die")[1]) == len(SIZES)
+        write_json(manifest, stale)
+        try:
+            loaded = load_wave(root, "Die")[1]
+        except ValueError:
+            loaded = {}
+        faults["stale unit hid the refreshed SDK"] = len(loaded) != len(SIZES)
+        return judge_plants(faults, controls)

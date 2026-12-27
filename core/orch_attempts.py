@@ -26,12 +26,13 @@ from core.codec import Record, loads_json, require
 from core.filelock import FileLock, atomic_write_bytes, lock_path_for, retry_permission_error
 from core.orch_loop import Match
 from core.orch_types import Candidate, FunctionTask, Hooks, Outcome
-from core.sandbox import CheckResult, clip_detail, run_check
+from core.sandbox import CheckResult, run_check
 from core.sandbox_guard import MAX_WORK_BYTES, source_doubt, source_escape
 from core.sealed_text import TamperError
 from core.stamp import slug
+from matching.mismatch import MismatchClass
+from modes.lint_steers import has_match_only_steer
 
-MAX_STORED_DETAIL = 2000  # characters
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _AFTER_6D = ("UNMATCHED", "MODE_B_CAPPED")  # any other outcome of an open function came before its end
 
@@ -52,11 +53,14 @@ class AttemptRecord(Record):
     best_source_sha256: str = ""
     tried_sha256s: tuple[str, ...] = ()
     check_scope: str = ""
-    detail: str = ""
+    detail: str = ""  # read legacy records, never persist compiler echoes of worker text
     is_transient: bool = False
     attempts: int = 0
     output_tokens: int = 0
     policy: str = ""
+    mismatch_class: MismatchClass | None = None
+    sem_excess: int = 0
+    exhausted_6c_scope: str = ""
 
     def __post_init__(self) -> None:
         hashes = [*self.tried_sha256s, *filter(None, [self.best_source_sha256])]
@@ -74,12 +78,13 @@ class Resume:
     dead_ends: frozenset[bytes] = frozenset()
     unchecked: AttemptRecord | None = None
     exhausted_6d: bool = False
+    exhausted_6c: bool = False
 
     def or_from(self, other: Candidate | None) -> Resume:
         """The same from `other`, if that comes closer."""
         if other is None or self.start is not None and not _is_closer(other, self.start):
             return self
-        return replace(self, start=other, exhausted_6d=False)
+        return replace(self, start=other, exhausted_6d=False, exhausted_6c=False)
 
 
 def _is_closer(one: Candidate, than: Candidate) -> bool:
@@ -92,6 +97,16 @@ def refusal(source: bytes, task: FunctionTask) -> str | None:
     if len(source) > MAX_WORK_BYTES:
         return f"it is over {MAX_WORK_BYTES} bytes"
     return source_escape(source) or source_doubt(source, task.policy)
+
+
+def _seed_allowed(source: bytes, task: FunctionTask) -> bool:
+    return refusal(source, task) is None and not has_match_only_steer("", source.decode("utf-8", "replace"))
+
+
+def _technique(scope: str, task: FunctionTask) -> str:
+    if not scope or not task.technique_stamp:
+        return ""
+    return hashlib.sha256(f"{scope} {task.technique_stamp}".encode()).hexdigest()
 
 
 def check_scope(task: FunctionTask, hooks: Hooks) -> str:
@@ -181,7 +196,17 @@ class AttemptLedger:
             return None
         if hashlib.sha256(source).hexdigest() != record.best_source_sha256:
             return None
-        return None if refusal(source, task) else source
+        return source if _seed_allowed(source, task) else None
+
+    def control(self, task: FunctionTask, hooks: Hooks) -> tuple[bytes, float] | None:
+        """A complete, previously scored near miss under exactly today's build inputs."""
+        record = next((r for r in reversed(self.history(task.fn_id))
+                       if r.best_source_sha256 and r.policy == _name_of(task)), None)
+        if (not record or record.is_transient or record.outcome != "UNMATCHED"
+                or not record.check_scope or record.check_scope != check_scope(task, hooks)):
+            return None
+        source = self._source_of(record, task)
+        return (source, record.best_ratio) if source else None
 
     def resume(self, task: FunctionTask, hooks: Hooks) -> Resume:
         """The earlier best source with what `hooks.check` says of it now. The ratio in the log
@@ -207,17 +232,22 @@ class AttemptLedger:
                 unchecked = record if record.policy == own else unchecked
             elif check and (start is None or _is_closer(Candidate(source, check), start)):
                 start = Candidate(source, check)
+        scope = check_scope(task, hooks) if history else ""
+        technique = _technique(scope, task)
+        exhausted = bool(technique) and any(
+            r.check_scope == scope and r.exhausted_6c_scope == technique for r in history
+        )
         # Without a source its dead ends do not hold either: they were only worse than that.
         if start is None or start.check.verified:
-            return Resume(start, unchecked=unchecked)
-        scope, digest = check_scope(task, hooks), hashlib.sha256(start.source).hexdigest()
+            return Resume(start, unchecked=unchecked, exhausted_6c=exhausted and unchecked is None)
+        digest = hashlib.sha256(start.source).hexdigest()
         was_in_6d = any(
             one.best_source_sha256 == digest and one.outcome in _AFTER_6D
             and (one.header_wave_id, one.check_scope) == (task.header_wave_id, scope)
             for one in history
         )  # fmt: skip
         dead_ends = self._dead_ends(history, scope, start.check.match_ratio)
-        return Resume(start, dead_ends, unchecked, was_in_6d)
+        return Resume(start, dead_ends, unchecked, was_in_6d, exhausted and unchecked is None)
 
     @staticmethod
     def _dead_ends(history: list[AttemptRecord], scope: str, ratio: float) -> frozenset[bytes]:
@@ -239,7 +269,7 @@ class AttemptLedger:
         is_transient = not check.is_complete or (
             unchecked is not None and check.match_ratio <= unchecked.best_ratio
         )
-        is_kept = not is_transient and check.match_ratio > 0.0 and refusal(source, task) is None
+        is_kept = not is_transient and check.match_ratio > 0.0 and _seed_allowed(source, task)
         # Taken after the wave: headers that changed since it began leave no scope, so no dead ends.
         scope = check_scope(task, hooks)
         record = AttemptRecord(
@@ -247,8 +277,9 @@ class AttemptLedger:
             datetime.now(UTC).isoformat(timespec="seconds"),
             hashlib.sha256(source).hexdigest() if is_kept else "",
             tuple(sorted(set(match.tried))) if scope else (), scope,
-            clip_detail(check.detail, MAX_STORED_DETAIL), is_transient,
-            entry.attempts, entry.output_tokens, _name_of(task),
+            "", is_transient,
+            entry.attempts, entry.output_tokens, _name_of(task), check.mismatch_class, check.sem_excess,
+            _technique(scope, task) if match.exhausted_6c and not is_transient else "",
         )  # fmt: skip
         path, log = self.path_of(task.fn_id, record.policy), self._direct(self.log)
         with FileLock(lock_path_for(log)):
@@ -280,7 +311,7 @@ class AttemptLedger:
             for number, line in enumerate(kept):
                 if line.rstrip(b"\r\n") in doubtful:
                     record = AttemptRecord.from_json(loads_json(line))
-                    kept[number] = _line_of(replace(record, check_scope="", tried_sha256s=())) + b"\n"
+                    kept[number] = _line_of(replace(record, check_scope="", tried_sha256s=(), exhausted_6c_scope="")) + b"\n"
             atomic_write_bytes(self.log, b"".join(kept))
 
 

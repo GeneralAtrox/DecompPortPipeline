@@ -4,12 +4,14 @@ wave matched is taken over, not matched again; what it left open goes on from it
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from core.cleanroom import CleanRoomViolation
 from core.failure_reason import clipped, tool_failure
 from core.louvain import bottom_up_order
 from core.orch_attempts import AttemptLedger
@@ -20,6 +22,8 @@ from core.orch_types import Candidate, FunctionTask, Hooks, LedgerEntry, OrchSet
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
 from core.sealed_text import TamperError
 from core.verdict_memo import VerdictMemo
+from core.wave_calibrate import calibrate
+from matching.multi_ver import CompilerUnavailable
 
 
 def order_tasks(tasks: Sequence[FunctionTask]) -> list[FunctionTask]:
@@ -49,10 +53,18 @@ class Orchestrator:
         self._sleep = sleep
         self._start: Candidate | None = None  # the current function's refuted match
 
-    def run_wave(self, tasks: Sequence[FunctionTask]) -> WaveReport:
+    def run_wave(self, tasks: Sequence[FunctionTask], *, skip_calibrate: bool = False) -> WaveReport:
         """One function's error is its own outcome. A host that stays short of RAM or a service
         that keeps refusing ends the wave, and leaves the rest without an outcome."""
         ordered = order_tasks(tasks)
+        if not skip_calibrate:
+            try:
+                calibrate(ordered, self.hooks, self.sources, self.attempts, self.ram_brake)
+            except (TamperError, CleanRoomViolation):
+                raise
+            except (OSError, subprocess.SubprocessError, CompilerUnavailable, RateLimitError) as error:
+                # Includes RamBrakeTimeoutError and failures reading a kept source.
+                raise RetryLater(f"calibration incomplete: {type(error).__name__}: {error}") from error
         entries: dict[str, LedgerEntry] = {}
         reused: list[str] = []
         stopped = None
@@ -111,7 +123,7 @@ class Orchestrator:
         match: Match = match_function(
             task, prepared, self.hooks, self.settings, workspace=self.workspace,
             sleep=self._sleep, start=resume.start, dead_ends=resume.dead_ends,
-            exhausted_6d=resume.exhausted_6d,
+            exhausted_6d=resume.exhausted_6d, exhausted_6c=resume.exhausted_6c,
         )  # fmt: skip
         if match.check is None:
             try:

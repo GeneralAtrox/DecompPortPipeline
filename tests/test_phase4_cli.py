@@ -187,7 +187,7 @@ def test_dp_wave_says_why_a_function_stays_open(work):
     ):
         (packets / row["starter"]).write_text(starter, encoding="utf-8")
         shown = run("wave", "--project", str(path))
-        assert shown.returncode == 0, shown.stdout + shown.stderr
+        assert shown.returncode == 1, shown.stdout + shown.stderr
         entry = read_ledger(path.parent).functions[name]
         assert entry.outcome == "UNMATCHED" and entry.reason.startswith(said), entry
         assert len(entry.reason) <= 240 and f"{name}  ({entry.reason})\n" in shown.stdout, shown.stdout

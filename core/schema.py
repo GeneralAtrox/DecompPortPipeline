@@ -8,6 +8,7 @@ import os
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Literal
 
 from core.cleanroom import (
@@ -143,12 +144,21 @@ class ProjectConfig(Record):
         return paths
 
 
+def project_path(value: str | os.PathLike[str]) -> Path:
+    """Resolve a project file or its containing workspace before deriving any input roots."""
+    path = assert_clean_room_path(value)
+    if path.is_dir():
+        path = assert_clean_room_path(path / "project.json")
+        require(path.is_file(), f"no project.json in workspace {path.parent}")
+    return path
+
+
 def load_project(project_json: str | os.PathLike[str]) -> ProjectConfig:
     """Read a workspace's project.json, refusing any input that reaches a clean-room repository.
 
     A remote prior is checked by name only: its host must check for markers when it is read.
     """
-    path = assert_clean_room_path(project_json)
+    path = project_path(project_json)
     project = ProjectConfig.from_json(load_json_file(path))
     for prior in filter(is_remote, project.symbol_priors):
         refuse_forbidden_names(prior)

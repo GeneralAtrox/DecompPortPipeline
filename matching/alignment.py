@@ -29,7 +29,7 @@ class Listing:
         self, record: SliceRecord, adapter: ArchAdapter, code: bytes, masked: bytes,
         fields: Sequence[PcRelField],
     ) -> None:  # fmt: skip
-        self.record, self.adapter, self._code = record, adapter, code
+        self.record, self.adapter, self._masked = record, adapter, masked
         self.insns: list[InsnView] = adapter.disasm(code)
         decoded = sum(insn.size for insn in self.insns)
         if rest := code[decoded:]:  # less than one instruction
@@ -130,6 +130,13 @@ def align(target: Listing, compiled: Listing, same_arch: bool, same_bytes: bool)
     """Pair up the instructions of both functions."""
     rows = []
     if same_bytes:
+        # Linker-written bytes in an embedded table can change instruction boundaries.
+        # Only pair by index after both listings have the same boundaries.
+        if target.index_at != compiled.index_at:
+            def normalized(side: Listing) -> Listing:
+                return Listing(side.record, side.adapter, side._masked, side._masked, ())
+
+            target, compiled = normalized(target), normalized(compiled)
         rows = [Row(index, index) for index in range(len(target.insns))]
         return Alignment(target, compiled, rows)
     for a, b, c, d in _matching_blocks(target.keys, compiled.keys):

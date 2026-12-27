@@ -31,7 +31,7 @@ from core.onboard_units import (
 )
 from core.process_share import share
 from core.project_files import require_files
-from core.schema import BinarySpec, BuildSpec, ProjectConfig, load_project
+from core.schema import BinarySpec, BuildSpec, ProjectConfig, load_project, project_path
 from formats import XexUnsupportedError, load_binary, load_object
 from formats.base import BinaryImage, FormatError
 from formats.object_unit import ObjectUnit
@@ -126,8 +126,8 @@ def open_binary(root: Path, build: BuildSpec, index: int) -> Binary:
 
 def open_workspace(project_json: str | Path) -> Workspace:
     """Load project.json, with its clean-room guards, and read every file it lists."""
-    project = load_project(project_json)
-    path = assert_clean_room_path(project_json)
+    path = project_path(project_json)
+    project = load_project(path)
     root = path.parent
     require_files(root, project)
     binaries = [

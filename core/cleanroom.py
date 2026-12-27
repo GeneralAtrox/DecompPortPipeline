@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import Iterable, Iterator
 
 MARKER = "CLEANROOM.md"
-FORBIDDEN_REPOS = frozenset({"ac-decomp", "melee", "pikmin", "pikmin2", "pso-decomp", "tp"})
+FORBIDDEN_REPOS = frozenset({
+    "ac-decomp", "melee", "pikmin", "pikmin2", "pso-decomp", "tp",
+    "halo2-decompiled", "nfsu2-gba", "rb3-xenon", "white-knight-chronicles-2-jp-byte-match",
+    "tlg", "xc2-decomp", "so3-decomp", "lom-decomp", "radiant-dawn-decomp", "smt4-decomp",
+    "dc-decomp-kickoff",
+})
 REMOTE_HOSTS = frozenset({"laptop2", "magnus"})
 MAX_SCANNED_FOLDERS = 20_000
 

@@ -1,8 +1,8 @@
 """`dp.py prepare`, stage 4: group each function's copies across the target builds, then write a
 starter and a dossier for it.
 
-Everything goes to `<workspace>/.work/prepare/`: `clusters.json`, `index.json`, which lists what the
-last run wrote, and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Programs are only read.
+Full runs write `clusters.json` and `index.json` under `.work/prepare`. A scoped run writes
+`units/<unit>.json`. Both share the per-function packets. Programs are only read.
 """
 from __future__ import annotations
 
@@ -10,14 +10,13 @@ import json
 import sys
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from arch import ArchError
 from core.broker import AnalysisBroker, BrokerAnalysis
 from core.broker_ghidra import GHIDRA_DEFAULT, GhidraError, SlotTimeoutError
-from core.broker_zword import ZWORD_DEFAULT, ZwordError, vet_binary
+from core.broker_zword import ZWORD_DEFAULT, ZwordError
 from core.cleanroom import assert_clean_room_path
 from core.codec import require
 from core.config import load_config
@@ -25,18 +24,19 @@ from core.filelock import FileLock, atomic_write_bytes, lock_path_for, write_jso
 from core.header_compile import flag_defines
 from core.idiom_index import IdiomIndex
 from core.onboard import Workspace, ingest, open_workspace
-from core.prepare_inputs import Function, Program, current_symbols, load_programs, scope_of
+from core.prepare_inputs import (
+    Function, Program, Reference, current_symbols, load_programs, matches_unit, unit_manifest,
+)
 from core.prepare_neighbors import Neighbors, evidence, open_index
 from core.prepare_types import Types, frozen_wave, type_roots
 from core.project_files import require_files
 from core.ram_brake import RamBrakeTimeoutError
-from core.schema import load_project
+from core.schema import load_project, project_path
 from core.stamp import slug
 from formats.base import FormatError
-from matching.dossier import prepare_function
+from matching.dossier import full_listing, prepare_function, style_card
 from matching.starter import pretty_name
 from matching.twin_cluster import TwinCluster, cluster_twins, write_clusters
-from symbols.neutral_names import neutral_name
 
 REPO = Path(__file__).resolve().parents[1]
 INDEX_SCHEMA = "prepare-index/1"
@@ -55,12 +55,6 @@ def open_broker(store: Path, ghidra: bool) -> AnalysisBroker | None:
 
 
 # --- which functions --------------------------------------------------------------------------
-
-
-def _matches_unit(function: Function, wanted: str) -> bool:
-    scope = scope_of(function.name)
-    names = (function.unit, PureWindowsPath(function.unit).stem, scope, scope.rpartition("::")[2])
-    return wanted.casefold() in (name.casefold() for name in names if name)
 
 
 def homes(programs: Sequence[Program], primary: str) -> dict[str, tuple[Program, Function]]:
@@ -88,11 +82,13 @@ def _verdict(ingested: dict[str, Any], function: Function) -> tuple[str, str | N
     return compiler, declared.get("mode_cap") or found.get("mode_cap")
 
 
-def cluster(programs: Sequence[Program], ingested: dict[str, Any]) -> list[TwinCluster]:
+def cluster(programs: Sequence[Program], ingested: dict[str, Any], selected: set[str] | None = None) -> list[TwinCluster]:
     targets = [p for p in programs if p.binary.build.role == "target"]
     records = {}
     for program in targets:
-        for name, function in program.functions.items():
+        names = program.functions if selected is None else sorted(selected & program.functions.keys())
+        for name in names:
+            function = program.functions[name]
             records.setdefault((name, program.binary.build.id), function.record)
     compilers, names = {}, {}
     for program in targets:
@@ -108,42 +104,10 @@ def cluster(programs: Sequence[Program], ingested: dict[str, Any]) -> list[TwinC
     return cluster_twins(records.values(), compilers=compilers, names=names)
 
 
-# --- the reference build ------------------------------------------------------------------------
-
-
-@dataclass
-class Reference:
-    """The first reference build whose functions have names."""
-
-    program: Program
-    by_name: dict[str, Function]  # by the name that is the same on every system
-    usable: bool  # whether the analysis tools can read its file
-
-    @classmethod
-    def of(cls, programs: Sequence[Program]) -> Reference | None:
-        for program in programs:
-            if program.binary.build.role != "reference" or not program.functions:
-                continue
-            seen: dict[str, list[Function]] = {}
-            for name, function in program.functions.items():
-                seen.setdefault(neutral_name(name) or name, []).append(function)
-            by_name = {key: found[0] for key, found in seen.items() if len(found) == 1}
-            try:
-                vet_binary(program.binary.path)
-            except FormatError:
-                return cls(program, by_name, False)
-            return cls(program, by_name, True)
-        return None
-
-    def find(self, name: str) -> Function | None:
-        return self.program.functions.get(name) or self.by_name.get(neutral_name(name) or name)
-
-
 # --- packets -----------------------------------------------------------------------------------
 
 
-def _analyse(broker: AnalysisBroker | None, function: Function, reference: Reference | None) -> BrokerAnalysis:
-    ref = reference.find(function.name) if reference and reference.usable else None
+def _analyse(broker: AnalysisBroker | None, function: Function, ref: Function | None) -> BrokerAnalysis:
     if broker is not None:
         try:
             return broker.analyze_function(
@@ -163,18 +127,27 @@ def _analyse(broker: AnalysisBroker | None, function: Function, reference: Refer
 def _packet(
     broker: AnalysisBroker | None, program: Program, function: Function, reference: Reference | None,
     facts: dict[str, object], vas: dict[str, int], header: tuple[str, ...],
-) -> tuple[str, str, tuple[str, ...]]:  # fmt: skip
+) -> tuple[str, str, tuple[str, ...], str]:  # fmt: skip
     """The dossier, the starter and what the analysis could not do."""
-    analysis = _analyse(broker, function, reference)
     ref = reference.find(function.name) if reference else None
+    owner, usable = reference.owner(ref) if ref else (None, False)
+    analysis = _analyse(broker, function, ref if usable else None)
+    notes = []
+    if function.record.arch.startswith("x86") and analysis.zword and "__opaque" in analysis.zword.pseudocode:
+        notes.append("Zword __opaque may hide x87 operations. Check Ghidra or the Mac reference.")
+    if ref:
+        notes.append(f"{ref.binary.build.id} disassembly in reference.asm")
+    if notes:
+        facts = dict(facts, style=[*notes, *style_card(facts["compiler"], facts["types"], function.record.arch)])
     starter, dossier = prepare_function(
         analysis, function.name, build_id=program.binary.build.id, arch=function.record.arch,
         code=function.record.raw_bytes, symbols=program.names,
         ref_build_id=ref.binary.build.id if ref else "", ref_name=ref.name if ref else None,
-        reference_symbols=reference.program.names if reference else None,
+        reference_symbols=owner.names if ref else None,
         vas=vas, facts=facts, header=header,
     )  # fmt: skip
-    return dossier.markdown, starter.source_code, analysis.notes
+    listing = full_listing(ref.record.arch, ref.record.raw_bytes, ref.va, owner.names) if ref else ""
+    return dossier.markdown, starter.source_code, analysis.notes, listing
 
 
 def _rewrites(index: IdiomIndex | None, compiler: str, tags: tuple[str, ...]) -> list[str]:
@@ -207,7 +180,8 @@ def prepare(
     """Write the clusters and the packets; returns a summary of the run. To read the programs takes
     minutes, so a host without the memory to analyse them is refused first. What can be told without
     reading them comes before that: a wrong name is wrong on any host."""
-    project, root = load_project(project_json), Path(project_json).parent
+    project_json = project_path(project_json)
+    project, root = load_project(project_json), project_json.parent
     prefix = project.ignored_prefix(unit) if unit else None
     require(prefix is None, _refusal(unit, prefix))
     if wave_id is not None:
@@ -233,10 +207,7 @@ def _prepare(
     roots, used_wave = type_roots(workspace, wave_id, warnings)
     ingested, _ = ingest(workspace)
     symbols = current_symbols(workspace, ingested["key"])
-    programs = load_programs(workspace, symbols, warnings)
-    clusters = cluster(programs, ingested)
-    write_clusters(folder / "clusters.json", clusters)
-    by_name = {c.symbol_id: c for c in clusters}
+    programs = load_programs(workspace, symbols, warnings, unit=unit)
     primary = project.primary_build
     every = homes(programs, primary)
     ignored = {n: found for n, pair in every.items() if (found := project.ignored_prefix(pair[1].unit))}
@@ -244,14 +215,18 @@ def _prepare(
     work = [
         pair
         for name, pair in sorted(placed.items())
-        if unit is None or _matches_unit(pair[1], unit)
+        if unit is None or matches_unit(name, pair[1].unit, unit)
     ]
     if unit is not None and not work:
         for name, prefix in ignored.items():
-            require(not _matches_unit(every[name][1], unit), _refusal(every[name][1].unit, prefix))
+            require(not matches_unit(name, every[name][1].unit, unit), _refusal(every[name][1].unit, prefix))
     require(unit is None or bool(work), f"no named function belongs to unit {unit!r}")
     require(bool(every), "no build has a named function: onboard found no symbols")
     require(bool(work), "every named function belongs to a unit of ignored_unit_prefixes")
+    clusters = cluster(programs, ingested, {f.name for _, f in work} if unit else None)
+    if unit is None:
+        write_clusters(folder / "clusters.json", clusters)
+    by_name = {c.symbol_id: c for c in clusters}
     primary_build = next(b for b in project.builds if b.id == primary)
     types = Types(roots, flag_defines(primary_build.base_cflags))
     reference = Reference.of(programs)
@@ -298,12 +273,20 @@ def _prepare(
         "schema": INDEX_SCHEMA,
         "project": project.name,
         "ingest_key": ingested["key"],
+        "sdk_key": symbols.get("sdk_key", ""),
         "wave_id": used_wave,
         "unit": unit,
         "functions": rows,
     }
     with FileLock(lock_path_for(folder / "prepare")):
-        write_json(folder / "index.json", written)
+        if unit:
+            write_json(unit_manifest(folder, unit), written)
+        else:
+            write_json(folder / "index.json", written)
+            # A full prepare supersedes every scoped index. The packet directories stay.
+            for manifest in (folder / "units").glob("*.json"):
+                if manifest.is_file():
+                    manifest.unlink()
     return {
         "output": str(folder),
         "wave_id": used_wave,
@@ -339,12 +322,15 @@ def _in_order(
 def _write_packets(folder: Path, packets: Iterable[tuple]) -> tuple[list[dict], dict[str, int]]:
     """Each packet as it comes, and how often each source was missing."""
     rows, notes = [], {}
-    for (program, function, facts, *_), (markdown, starter, missing) in packets:
+    for (program, function, facts, *_), (markdown, starter, missing, listing) in packets:
         home = Path("units", slug(function.unit), slug(function.name))
         data = markdown.encode("utf-8")
         atomic_write_bytes(folder / home / "dossier.md", data)
         atomic_write_bytes(folder / home / "starter.cpp", starter.encode("utf-8"))
+        if listing:
+            atomic_write_bytes(folder / home / "reference.asm", listing.encode("utf-8"))
         rows.append({
+            **({"reference": (home / "reference.asm").as_posix()} if listing else {}),
             "name": function.name,
             "unit": function.unit,
             "build": program.binary.build.id,

@@ -248,16 +248,16 @@ def load_snapshot(folder: str | os.PathLike[str]) -> Snapshot:
     return Snapshot.from_json(load_json_file(path))
 
 
-def _hash_headers(folder: Path) -> str:
+def _hash_headers(folder: Path, digest: Callable[[Path], str]) -> str:
     """As `hash_tree`; most of the time goes into waiting for files to open."""
     files = list(tree_files(folder))
     RamBrake().admit()
     with ThreadPoolExecutor(_WORKERS) as pool:
-        hashes = pool.map(hash_file, files)
+        hashes = pool.map(digest, files)
         return tree_digest({p.relative_to(folder).as_posix(): h for p, h in zip(files, hashes)})
 
 
-def verify_snapshot_intact(folder: str | os.PathLike[str]) -> SnapshotCheck:
+def verify_snapshot_intact(folder: str | os.PathLike[str], *, digest=hash_file) -> SnapshotCheck:
     """Compare every file with the manifest by its content; nothing may be added or missing."""
     folder = Path(folder)
     try:
@@ -275,10 +275,10 @@ def verify_snapshot_intact(folder: str | os.PathLike[str]) -> SnapshotCheck:
         path = folder / file.path
         if not path.is_file():
             problems.append(f"{file.path} is missing")
-        elif hash_file(path) != file.sha256:
+        elif digest(path) != file.sha256:
             problems.append(f"{file.path} was changed")
     if not (folder / "headers").is_dir() or (
-        _hash_headers(folder / "headers") != snapshot.header_tree_sha256
+        _hash_headers(folder / "headers", digest) != snapshot.header_tree_sha256
     ):
         problems.append("the headers were changed")
     for path in (path for path in folder.rglob("*") if path.is_file()):
@@ -319,8 +319,8 @@ def frozen_state(folder: Path) -> dict[str, tuple[int, int]]:
     }
 
 
-def assert_intact(folder: Path, when: str) -> None:
-    if problems := verify_snapshot_intact(folder).problems:
+def assert_intact(folder: Path, when: str, *, digest=hash_file) -> None:
+    if problems := verify_snapshot_intact(folder, digest=digest).problems:
         raise SnapshotError(f"{folder.name} is damaged {when}: {'; '.join(problems[:4])}")
 
 

@@ -6,6 +6,8 @@ streams 1 to 3 gave, so a name never travels on its own echo.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 from collections import Counter
 from pathlib import Path
 from typing import Any, Iterable
@@ -16,6 +18,7 @@ from core.onboard import Binary, Workspace, open_workspace, placed, write_output
 from core.onboard_align import align_pairs, counterparts, gather_all
 from core.onboard_priors import Priors
 from core.schema import ProvenanceRecord
+from core.stamp import hash_file
 from formats.base import BinaryImage, FormatError
 from formats.coff_ppc import ARCH as XENON
 from symbols.cross_build import BuildAlignment
@@ -96,6 +99,8 @@ class _Unifier:
                 self.claim(binary.key, va, symbol.name, "debug_info", source, 1.0)
                 if symbol.kind == "func":
                     sizes[va] = max(sizes.get(va, 0), symbol.size)
+                    if symbol.unit:
+                        details.setdefault(address(va), {}).setdefault("unit", symbol.unit)
                 _detail(details, va, symbol)
         if not any(source == binary.spec.name for source, _ in found):
             for symbol in binary.image.symbols:
@@ -126,15 +131,11 @@ class _Unifier:
 
     def libraries(self) -> list[Library]:
         found = []
-        for entry in self.workspace.project.sdk_libraries:
-            path = self.workspace.root / entry
-            files = sorted(path.rglob("*")) if path.is_dir() else [path]
-            for file in files:
-                if file.is_file() and file.suffix.lower() in _LIBRARY_SUFFIXES:
-                    try:
-                        found.append(load_library(file))
-                    except (FormatError, ArchError) as error:
-                        self.warn(f"{entry}/{file.name}: {error}")
+        for entry, file in sdk_files(self.workspace):
+            try:
+                found.append(load_library(file))
+            except (FormatError, ArchError) as error:
+                self.warn(f"{entry}/{file.name}: {error}")
         if self.workspace.project.sdk_libraries and not found:
             self.warn("sdk_libraries holds no library that can be read")
         return found
@@ -281,8 +282,29 @@ def _detail(details: dict[str, dict], va: int, symbol) -> None:
             entry.setdefault(key, value)
 
 
+def sdk_files(workspace: Workspace) -> Iterable[tuple[str, Path]]:
+    for entry in workspace.project.sdk_libraries:
+        path = workspace.root / entry
+        files = sorted(path.rglob("*")) if path.is_dir() else [path]
+        for file in files:
+            if file.is_file() and file.suffix.lower() in _LIBRARY_SUFFIXES:
+                yield entry, file
+
+
+def sdk_key(workspace: Workspace) -> str:
+    """Same discovery as the matcher, including names, order, additions and removals."""
+    if not workspace.project.sdk_libraries:
+        return ""
+    rows = []
+    for entry, file in sdk_files(workspace):
+        name = file.relative_to(workspace.root / entry).as_posix()
+        rows.append((entry, name, hash_file(file)))
+    return hashlib.sha256(json.dumps(rows).encode()).hexdigest()
+
+
 def unify(workspace: Workspace, ingest_key: str) -> dict[str, Any]:
     """Run the five streams, then write symbols.json and provenance.json."""
+    libraries = sdk_key(workspace)
     run = _Unifier(workspace)
     run.own_streams()
     run.cross_build()
@@ -316,6 +338,7 @@ def unify(workspace: Workspace, ingest_key: str) -> dict[str, Any]:
         "claims_by_stream": {name: by_stream[name] for name in STREAMS},
         "refused_placeholders": run.graph.refused_placeholders,
         "sdk": run.sdk,
+        "sdk_key": libraries,
         "cross_game": {"gates": run.gates, "skipped_priors": skipped},
         "warnings": [*run.warnings, *skipped],
     }
