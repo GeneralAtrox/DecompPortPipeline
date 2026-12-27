@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -211,6 +211,27 @@ def _wanted(row: dict, unit: str | None) -> bool:
     return unit.casefold() == row["name"].casefold() or matches_unit(row["name"], row["unit"], unit)
 
 
+def _indexes(prepared: Path, unit: str | None) -> Iterator[dict]:
+    """Newest first, preferring the full index on a tie. A fresh unit stays cheap to read."""
+    paths = [prepared / "index.json"]
+    if unit:
+        paths.append(unit_manifest(prepared, unit))
+    times = {}
+    for path in paths:
+        try:
+            times[path] = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
+    for path in sorted(times, key=times.get, reverse=True):
+        try:
+            index = read_json(path)
+        except ValueError:
+            continue
+        if isinstance(index, dict) and index.get("schema") == INDEX_SCHEMA:
+            if isinstance(index.get("functions"), list) and index["functions"]:
+                yield index
+
+
 def load_wave(
     project_json: str | Path, unit: str | None = None, wave_id: str | None = None, *,
     allow_asm: Collection[str] = (), allow_tuning: bool = False, allow_tu_local_inline: bool = False,
@@ -220,21 +241,24 @@ def load_wave(
     and `allow_tu_local_inline` helpers of their own that leave nothing in the object."""
     workspace = open_workspace(project_json)
     prepared = assert_clean_room_path(workspace.root / OUTPUT)
-    index = read_json(unit_manifest(prepared, unit)) if unit else None
-    if index is None:
-        index = read_json(prepared / "index.json")
-    require(
-        isinstance(index, dict) and index.get("schema") == INDEX_SCHEMA,
-        "there are no packets: run `dp.py prepare --project` first",
-    )
+    indexes = _indexes(prepared, unit)
+    index = next(indexes, None)
+    require(index is not None, "there are no packets: run `dp.py prepare --project` first")
     ingested, _ = ingest(workspace)
-    require(index["ingest_key"] == ingested["key"], "the packets are out of date: run prepare again")
+    symbols = None
+    while index is not None:
+        if index.get("ingest_key") == ingested["key"]:
+            if symbols is None:
+                symbols = current_symbols(workspace, ingested["key"])
+            if index.get("sdk_key", "") == symbols.get("sdk_key", ""):
+                break
+        index = next(indexes, None)
+    require(symbols is not None, "the packets are out of date: run prepare again")
+    require(index is not None, "SDK changed: run prepare again")
     warnings: list[str] = []
     rows = [row for row in index["functions"] if _wanted(row, unit)]
     require(bool(rows), f"no prepared function belongs to unit {unit!r}")
     names_in_wave = {row["name"] for row in rows}
-    symbols = current_symbols(workspace, ingested["key"])
-    require(index.get("sdk_key", "") == symbols.get("sdk_key", ""), "SDK changed: run prepare again")
     programs = load_programs(workspace, symbols, warnings, targets=names_in_wave)
     registry = load_registry(workspace.root)
     roots, frozen_wave = type_roots(workspace, wave_id, warnings)

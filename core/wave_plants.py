@@ -6,16 +6,23 @@ stands between it and a match.
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
+from core import wave_check, wave_stamp
+from core.header_snapshot import SnapshotError, create_snapshot
 from core.sandbox_exec import SandboxExec
 from core.object_audit import extra_definition
 from core.sealed_text import SealedText, TamperError
 from core.stamp import hash_tree, slug
+from core.wave_check import check_builds
 from core.wave_fixture import run_wave, small_spec, writes
+from core.wave_headers import assert_unchanged
 from core.worker_policy import SourcePolicy, policy_refusal
 from matching.doctor_fixtures import msvc
 from matching.permuter_batch import symbol_of
@@ -107,9 +114,82 @@ def _poisons(workspace: Path, work: str):
     return worker
 
 
+def snapshot_plants(folder: Path, repeats: int = 1) -> tuple[Checks, Checks]:
+    """Changing one frozen constant turns a 75% comparison into an exact match."""
+    include = folder / "include"
+    include.mkdir(parents=True)
+    original = b"#define VALUE 8\n"
+    (include / "value.h").write_bytes(original)
+    snapshot = create_snapshot(folder, "v1", [include], [])
+    frozen = snapshot / "headers/include"
+    header = frozen / "value.h"
+    source = '#include "value.h"\n' + WANTED.replace("7", "VALUE")
+    spec = small_spec(folder, WANTED, source, flags=("/I", str(frozen)))
+    builds = [replace(build, headers=(frozen,)) for build in spec.sealed_builds()]
+
+    def check():
+        return check_builds(builds, source.encode(), snapshot=snapshot)
+
+    control = check()
+    old = header.stat()
+
+    def rewrite(data):
+        header.chmod(0o600)
+        header.write_bytes(data)
+        os.utime(header, ns=(old.st_atime_ns, old.st_mtime_ns))
+        header.chmod(0o444)
+
+    missed = compiled = False
+    for _ in range(repeats):
+        tick = wave_stamp.time_ns()
+        rewrite(original)
+        # Force a single filesystem tick even on hosts with high-resolution clocks.
+        stamp = wave_stamp._stamp(header)
+        with (
+            patch.object(wave_stamp, "_stamp", return_value=stamp),
+            patch.object(wave_stamp, "time_ns", return_value=tick),
+        ):
+            assert_unchanged((), snapshot)
+            rewrite(b"#define VALUE 7\n")
+            missed |= _is_let_in(lambda: assert_unchanged((), snapshot))
+            try:
+                check()
+            except SnapshotError as error:
+                if "headers were changed" not in str(error):
+                    raise
+            else:
+                compiled = True
+    # A rewrite after the compiler reads the file must fail the second check too.
+    tick = wave_stamp.time_ns()
+    rewrite(original)
+    compile_one = wave_check._one
+
+    def change_after_compile(*args):
+        result = compile_one(*args)
+        rewrite(b"#define VALUE 7\n")
+        return result
+
+    with (
+        patch.object(wave_stamp, "_stamp", return_value=wave_stamp._stamp(header)),
+        patch.object(wave_stamp, "time_ns", return_value=tick),
+        patch.object(wave_check, "_one", change_after_compile),
+    ):
+        try:
+            check()
+        except SnapshotError as error:
+            missed_after = "after the compile" not in str(error) or "headers were changed" not in str(error)
+        else:
+            missed_after = True
+    return {
+        "restored mtime hid a frozen header edit": missed,
+        "post-compile check missed a rewrite": missed_after,
+        "compile accepted a changed snapshot": compiled,
+    }, {"original frozen constant scores 75%": control.match_ratio == 0.75 and not control.verified}
+
+
 def seal_plants(folder: Path) -> tuple[Checks, Checks]:
     include = '#include "lean_context.h"\n'
-    faults: Checks = {}
+    faults, snapshot_controls = snapshot_plants(folder / "snapshot")
     forced = ("/FIlean_context.h",)  # as a project may read its types
     for name, work, flags in (("includes it", include, ()), ("is empty", "", forced)):
         home = folder / name.split()[0]
@@ -153,6 +233,7 @@ def seal_plants(folder: Path) -> tuple[Checks, Checks]:
     faults["check.py names a folder of the workspace"] = home.name in said["script"]
     text.write(folder)
     controls = {
+        **snapshot_controls,
         "the host takes a match with the sealed header": clean.entry.outcome == "MATCHED_6C",
         "check.py says so too": said["verdict"].startswith("MATCH 100"),
         "a sealed file that nobody changed": _is_let_in(lambda: text.verify(folder)),

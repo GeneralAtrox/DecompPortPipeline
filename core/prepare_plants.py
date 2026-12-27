@@ -198,4 +198,15 @@ def scoped_plants():
             os.utime(lib, ns=(old.st_atime_ns, old.st_mtime_ns))
             current_symbols(workspace, key)
             faults["same-size SDK edit kept old names"] = not cross.called
+        manifest = unit_manifest(folder, "Die")
+        stale = read_json(manifest)
+        prepare(root, None, ghidra=False, broker_factory=lambda *_: None)
+        faults["full prepare retained a unit index"] = manifest.exists()
+        controls["full prepare refreshes the unit"] = len(load_wave(root, "Die")[1]) == len(SIZES)
+        write_json(manifest, stale)
+        try:
+            loaded = load_wave(root, "Die")[1]
+        except ValueError:
+            loaded = {}
+        faults["stale unit hid the refreshed SDK"] = len(loaded) != len(SIZES)
         return judge_plants(faults, controls)

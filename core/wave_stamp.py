@@ -8,8 +8,14 @@ from __future__ import annotations
 import os
 from functools import lru_cache
 from pathlib import Path
+from time import time_ns
 
 from core.stamp import hash_file
+
+# A rewrite can share a clock tick with the first read, even after restoring mtime.
+# Only cache a digest read when both timestamps were already safely in the past.
+_RACY_NS = 50_000_000
+_FILETIME_EPOCH = 116_444_736_000_000_000  # 100 ns ticks from 1601 to 1970
 
 if os.name == "nt":
     import ctypes
@@ -34,7 +40,9 @@ def _stamp(path: Path) -> tuple[int, ...] | None:
         with path.open("rb") as handle:
             if not _info(msvcrt.get_osfhandle(handle.fileno()), 0, ctypes.byref(basic), ctypes.sizeof(basic)):
                 return None
-        changed = basic.changed
+        if not basic.changed:
+            return None
+        changed = (basic.changed - _FILETIME_EPOCH) * 100
     else:
         changed = stat.st_ctime_ns
     if changed and stat.st_ino:
@@ -42,15 +50,23 @@ def _stamp(path: Path) -> tuple[int, ...] | None:
     return None
 
 
-@lru_cache(maxsize=65536)
-def _digest(path: Path, stamp: tuple[int, ...]) -> str:
+def _checked_digest(path: Path, stamp: tuple[int, ...]) -> str:
     digest = hash_file(path)
     if _stamp(path) != stamp:
         raise OSError(f"{path} changed while being hashed")
     return digest
 
 
+_digest = lru_cache(maxsize=65536)(_checked_digest)
+
+
 def stamped_hash(path: Path) -> str:
     path = path.absolute()
+    cutoff = time_ns() - _RACY_NS
     stamp = _stamp(path)
-    return _digest(path, stamp) if stamp else hash_file(path)
+    if not stamp:
+        return hash_file(path)
+    mtime, _, _, _, changed = stamp
+    if max(mtime, changed) >= cutoff:
+        return _checked_digest(path, stamp)
+    return _digest(path, stamp)

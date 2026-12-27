@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -14,19 +15,25 @@ import dp
 from core import process_share, wave_check, wave_stamp
 from core.broker import BrokerAnalysis
 from core.broker_zword import ZwordDecompResult
+from core.filelock import read_json, write_json
 from core.header_snapshot import SnapshotError, assert_intact, create_snapshot
 from core.orch import Orchestrator
+from core.orch_matched import RetryLater
+from core.orch_support import read_ledger
 from core.orch_types import FunctionTask, Hooks, Prepared
 from core.prepare import OUTPUT, prepare
 from core.prepare_inputs import unit_manifest
 from core.prepare_plants import scoped_plants
+from core.ram_brake import RamBrakeTimeoutError
 from core.sandbox import CheckResult
 from core.wave_calibrate import CalibrationError, calibrate
 from core.wave_calibrate_plants import calibration_plants, dead_end_plants
+from core.wave_plants import snapshot_plants
 from core.wave_project import load_wave, wave_hooks
 from core.worker_policy import STRICT
 from matching.doctor_fixtures import has_msvc
 from matching.fast_verify import verify_slice
+from matching.multi_ver import CompilerUnavailable
 from matching.plants import _record, embedded_table
 from matching.verify_input_plants import _Files
 from symbols.plant_report import judge_plants
@@ -74,6 +81,49 @@ def test_units_coexist_and_reference_is_sealed(work):
     assert unit_manifest(work, "../../outside").parent == work / "units"
 
 
+def test_full_prepare_supersedes_units_and_uses_newest_current_index(work):
+    root = workspace(work).parent
+    folder = root / OUTPUT
+    for unit in ("Abode", "Villager", None):
+        prepare(root, unit, ghidra=False, broker_factory=lambda *_: None)
+    assert not list((folder / "units").glob("*.json"))
+    full = folder / "index.json"
+    scoped = unit_manifest(folder, "Abode")
+    stamp = full.stat().st_mtime_ns
+    index = read_json(full)
+    names = load_wave(root, "Abode")[1]
+    rows = [r for r in index["functions"] if r["name"] in names]
+    assert len(rows) == 5
+    one = dict(index, unit="Abode", functions=rows[:1])
+    for delta, changes, count in (
+        (-1_000_000_000, {}, 5), (0, {}, 5), (1_000_000_000, {}, 1),
+        (1_000_000_000, {"sdk_key": "old"}, 5), (1_000_000_000, {"ingest_key": "old"}, 5),
+    ):
+        write_json(scoped, dict(one, **changes))
+        os.utime(scoped, ns=(stamp, stamp + delta))
+        assert len(load_wave(root, "Abode")[1]) == count
+
+
+@pytest.mark.skipif(not has_msvc(), reason="MSVC 6 is unavailable")
+def test_rapid_restored_mtime_at_compile_boundary(work):
+    report = judge_plants(*snapshot_plants(work, repeats=128))
+    assert report.passed, report
+
+
+@pytest.mark.parametrize("recent", ["mtime", "change"])
+def test_racy_digest_never_becomes_a_cache_hit(work, recent):
+    path = work / "value.h"
+    path.write_bytes(b"old")
+    now = time.time_ns()
+    stamp = (now if recent == "mtime" else 1, 3, 1, 1, now if recent == "change" else 1)
+    with patch.object(wave_stamp, "_stamp", return_value=stamp), patch.object(
+        wave_stamp, "time_ns", side_effect=[now, now + 1_000_000_000]
+    ):
+        before = wave_stamp.stamped_hash(path)
+        path.write_bytes(b"new")
+        assert wave_stamp.stamped_hash(path) != before
+
+
 def test_snapshot_rereads_only_a_changed_file_and_catches_restored_time(work):
     headers = work / "include"
     headers.mkdir()
@@ -81,6 +131,7 @@ def test_snapshot_rereads_only_a_changed_file_and_catches_restored_time(work):
         (headers / name).write_bytes(b"int a;")
     folder = create_snapshot(work, "v1", [headers], [])
     header = folder / "headers/include/first.h"
+    time.sleep(wave_stamp._RACY_NS / 1e9 + 0.01)  # both original files are cacheable
     with patch.object(wave_stamp, "hash_file", wraps=wave_stamp.hash_file) as hashes:
         def check():
             assert_intact(folder, "in test", digest=wave_stamp.stamped_hash)
@@ -177,10 +228,37 @@ def test_caps_and_no_writes_on_calibration_failure(work):
     assert calibrate(tasks, hooks, host.sources, host.attempts, host.ram_brake) == (8, 4)
     assert len(set(calls)) == 12
     bad = replace(hooks, check=lambda *_: CheckResult(0.5, has_transient=True))
-    with pytest.raises(CalibrationError):
+    with pytest.raises(RetryLater):
         Orchestrator(bad, work).run_wave(tasks)
     assert calibrate([replace(t, header_wave_id="changed") for t in tasks], bad, host.sources,
                      host.attempts, host.ram_brake) == (0, 0)
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("compiler", 4), ("ram", 4), ("partial", 4), ("io", 4), ("contradiction", 2),
+])
+def test_calibration_outcomes_through_cli(work, capsys, case, code):
+    task = FunctionTask("f", header_wave_id="h")
+    check = Mock(return_value=CheckResult(1, True))
+    hooks = Hooks(lambda _: Prepared("int f() { return 1; }", "", "", ""), check)
+    assert Orchestrator(hooks, work).run_wave([task]).entries["f"].is_match
+    before = read_ledger(work)
+    check.reset_mock()
+    check.return_value = CheckResult(0.75, has_transient=case == "partial")
+    if case == "compiler":
+        check.side_effect = CompilerUnavailable("compiler offline")
+    if case == "io":
+        check.side_effect = OSError("read failed")
+    brake = patch("core.ram_brake.RamBrake.admit", side_effect=RamBrakeTimeoutError("busy"))
+    with (
+        patch("core.wave_project.load_wave", return_value=(work, {"f": SimpleNamespace(task=task)}, [])),
+        patch("core.wave_project.wave_hooks", return_value=hooks),
+        brake if case == "ram" else nullcontext(),
+    ):
+        assert dp.main(["wave", "--project", str(work)]) == code
+    assert check.call_count == (0 if case == "ram" else 1)
+    assert ("calibration failed" if code == 2 else "calibration incomplete") in capsys.readouterr().err
+    assert read_ledger(work) == before
 
 
 def test_wave_calibration_cli_exit_and_explicit_skip(work, capsys):

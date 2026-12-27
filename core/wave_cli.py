@@ -266,6 +266,7 @@ def _local_worker(args: argparse.Namespace):
 def _wave(args: argparse.Namespace) -> int:
     from core.config import load_config
     from core.orch import Orchestrator
+    from core.orch_matched import RetryLater
     from core.orch_types import OrchSettings
     from core.wave_project import load_wave, wave_hooks
 
@@ -281,7 +282,11 @@ def _wave(args: argparse.Namespace) -> int:
     if worker:
         from dataclasses import replace
         tasks = [replace(t, technique_stamp=f"{t.technique_stamp}/{args.local_provider}/{args.local_model}") for t in tasks]
-    report = orchestrator.run_wave(tasks, skip_calibrate=args.skip_calibrate)
+    try:
+        report = orchestrator.run_wave(tasks, skip_calibrate=args.skip_calibrate)
+    except RetryLater as error:
+        print(f"wave: {error}", file=sys.stderr)
+        return _NO_VERDICT
     entries = {name: report.entries[name].to_json() for name in report.order if name in report.entries}
     matched = sum(e.outcome.startswith("MATCHED") for e in report.entries.values())
     tampered = any(e.outcome == "TAMPER" for e in report.entries.values())

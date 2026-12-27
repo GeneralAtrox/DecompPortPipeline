@@ -4,12 +4,14 @@ wave matched is taken over, not matched again; what it left open goes on from it
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from core.cleanroom import CleanRoomViolation
 from core.failure_reason import clipped, tool_failure
 from core.louvain import bottom_up_order
 from core.orch_attempts import AttemptLedger
@@ -21,6 +23,7 @@ from core.ram_brake import RamBrake, RamBrakeTimeoutError
 from core.sealed_text import TamperError
 from core.verdict_memo import VerdictMemo
 from core.wave_calibrate import calibrate
+from matching.multi_ver import CompilerUnavailable
 
 
 def order_tasks(tasks: Sequence[FunctionTask]) -> list[FunctionTask]:
@@ -55,7 +58,13 @@ class Orchestrator:
         that keeps refusing ends the wave, and leaves the rest without an outcome."""
         ordered = order_tasks(tasks)
         if not skip_calibrate:
-            calibrate(ordered, self.hooks, self.sources, self.attempts, self.ram_brake)
+            try:
+                calibrate(ordered, self.hooks, self.sources, self.attempts, self.ram_brake)
+            except (TamperError, CleanRoomViolation):
+                raise
+            except (OSError, subprocess.SubprocessError, CompilerUnavailable, RateLimitError) as error:
+                # Includes RamBrakeTimeoutError and failures reading a kept source.
+                raise RetryLater(f"calibration incomplete: {type(error).__name__}: {error}") from error
         entries: dict[str, LedgerEntry] = {}
         reused: list[str] = []
         stopped = None

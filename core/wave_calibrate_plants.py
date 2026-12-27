@@ -3,19 +3,22 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core.attempt_fixture import BEST, OTHER, RATIOS, STARTER, WORSE, Checks, wave
 from core.orch import Orchestrator
 from core.orch_attempts import AttemptLedger
+from core.orch_matched import RetryLater
 from core.orch_support import read_ledger
 from core.orch_types import FunctionTask, Hooks, Prepared
+from core.ram_brake import RamBrakeTimeoutError
 from core.sandbox import CheckResult
 from core.wave_calibrate import CalibrationError, calibrate
 from core.wave_fixture import small_spec
 from core.wave_plants import NEAR, WANTED
 from core.wave_project import wave_hooks
 from matching.mismatch import MismatchClass
+from matching.multi_ver import CompilerUnavailable
 
 
 def calibration_plants(folder: Path) -> tuple[Checks, Checks]:
@@ -34,6 +37,22 @@ def calibration_plants(folder: Path) -> tuple[Checks, Checks]:
         with patch.object(host.memo, "lookup", side_effect=AssertionError("calibration read memo")):
             counted = calibrate([task], hooks, host.sources, host.attempts, host.ram_brake)
             controls[f"{name} live compile"] = counted == ((1, 0) if exact else (0, 1))
+
+        for label, error in (("compiler", CompilerUnavailable), ("RAM", RamBrakeTimeoutError)):
+            limited = Orchestrator(hooks, root)
+            failure = Mock(side_effect=error("busy"))
+            if error is RamBrakeTimeoutError:
+                limited.ram_brake.admit = failure
+            else:
+                limited.hooks = replace(hooks, check=failure)
+            try:
+                limited.run_wave([task])
+            except RetryLater:
+                faults[f"{name} {label} failure changed ledger"] = not failure.called or read_ledger(root) != before
+            except CalibrationError:
+                faults[f"{name} {label} failure called a contradiction"] = True
+            else:
+                faults[f"{name} {label} failure gave a verdict"] = True
 
         def wrong(task, source):
             return hooks.check(task, (NEAR if exact else WANTED).encode())

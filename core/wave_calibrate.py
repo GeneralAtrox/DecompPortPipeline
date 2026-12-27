@@ -9,7 +9,7 @@ import math
 from collections.abc import Sequence
 
 from core.orch_attempts import AttemptLedger, refusal
-from core.orch_matched import MatchedSources
+from core.orch_matched import MatchedSources, RetryLater
 from core.orch_support import read_ledger
 from core.orch_types import FunctionTask, Hooks
 from core.ram_brake import RamBrake
@@ -56,11 +56,12 @@ def calibrate(
             opened += 1
         brake.admit()
         result = run_check(lambda data: hooks.check(task, data), source)
-        if (not result.is_complete or result.verified != entry.is_match
-                or not math.isclose(result.match_ratio, expected, abs_tol=1e-9)):
+        if not result.is_complete:
+            raise RetryLater(f"calibration incomplete for {task.fn_id}: {result.detail or 'no verdict'}")
+        if result.verified != entry.is_match or not math.isclose(result.match_ratio, expected, abs_tol=1e-9):
             raise CalibrationError(
                 f"calibration failed for {task.fn_id}: expected {entry.outcome} at {expected:.2%}, "
-                f"live check returned {'no verdict' if not result.is_complete else 'match' if result.verified else 'mismatch'} "
+                f"live check returned {'match' if result.verified else 'mismatch'} "
                 f"at {result.match_ratio:.2%}"
             )
     return matched, opened

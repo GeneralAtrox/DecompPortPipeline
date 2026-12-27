@@ -279,7 +279,14 @@ def _prepare(
         "functions": rows,
     }
     with FileLock(lock_path_for(folder / "prepare")):
-        write_json(unit_manifest(folder, unit) if unit else folder / "index.json", written)
+        if unit:
+            write_json(unit_manifest(folder, unit), written)
+        else:
+            write_json(folder / "index.json", written)
+            # A full prepare supersedes every scoped index. The packet directories stay.
+            for manifest in (folder / "units").glob("*.json"):
+                if manifest.is_file():
+                    manifest.unlink()
     return {
         "output": str(folder),
         "wave_id": used_wave,
