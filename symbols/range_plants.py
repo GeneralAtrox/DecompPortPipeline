@@ -182,6 +182,21 @@ def run_range_plants() -> PlantReport:
         "SH-4 bsr in pool": bool(_sh4_offsets(0xD001, nop, ret, nop, 0xB002, 0, nop, nop, pr, ret, nop)),
         "SH-4 bsr in alignment fill": bool(_sh4_offsets(0xD001, ret, nop, 0xB003, 0, 0, nop, nop, pr, ret, nop)),
         "SH-4 bra around inline pool": bool(_sh4_offsets(0xD001, 0xA003, nop, 0, pr, r8, pr, r8, ret, nop)),
+        "SH-4 pool reached by back edge": _sh4_offsets(
+            0xA002, nop, 0xD002, nop, 0x4110, 0x8BFB, ret, nop, pr, r8, pr, r8, ret, nop
+        ) != {20},
+        "SH-4 fill after short literal": any(
+            _sh4_offsets(0xD001, 0x9103, ret, nop, 16, 0x8C01, 0x1234, fill, pr, r8, ret, nop) != {16}
+            for fill in (0xB000, 0xA000, pr, nop)
+        ),
+        "SH-4 pointer to leading nop": _sh4_offsets(
+            0xD001, nop, ret, nop, 12, 0x8C01, nop, 0xE001, ret, nop
+        ) != {12},
+        "SH-4 bsr to leading nop": _sh4_offsets(0xB004, nop, ret, nop, 0, 0, nop, 0xE001, ret, nop) != {12},
+        "SH-4 second mova literal": any(
+            _sh4_offsets(0xC702, a, b, 0x301C, ret, nop, 0x1234, 0x5678, pr, r8, pr, r8, ret, nop) != {20}
+            for a, b in ((0x6106, 0x6002), (0x6102, 0x5001))
+        ),
         "Xenon SDA scan": any(value is not None for value in registers),
         "Xenon split or shortened record": dict(function_ranges(image, labels_in_pdata)) != expected,
         "Xenon false leaf or exception header": find_starts(image) != set(expected),

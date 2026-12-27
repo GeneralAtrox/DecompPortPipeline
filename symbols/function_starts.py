@@ -11,6 +11,7 @@ from collections.abc import Iterator
 
 from arch.sh_code import CodeText
 from arch.sh_insns import NOP, branch_of, pool_load
+from arch.sh_values import written
 from formats.base import BinaryImage, FormatError, SectionView
 from formats.xenon_pe import XenonImage
 from symbols.code_xrefs import function_starts
@@ -93,16 +94,47 @@ def _sh4_frame(word: int) -> bool:
 
 
 def _sh4_section(text: CodeText) -> set[int]:
-    """Walk forward from the section start, resuming after returns and pools for unnamed functions.
+    """Revisit skipped code when a later reference supplies a missing entrance.
 
-    All PC-relative loads point forward. Mark their data before reaching it, so a constant cannot
-    invent a further load, branch, return or save. Check even backward references against the same
-    map. A bra over a pool resumes the current function after its delay slot and the data.
+    Each pass opens at least one new entrance or finishes. Rebuild the exclusions and starts
+    together so that a newly reachable load can invalidate even an already decoded literal.
     """
+    reopened: set[int] = set()
+    while True:
+        starts, missed = _sh4_scan(text, reopened)
+        if not missed:
+            return starts
+        reopened.update(missed)
+
+
+def _sh4_scan(text: CodeText, reopened: set[int]) -> tuple[set[int], set[int]]:
+    """Walk forward, marking PC-relative cells before their contents can be read as code."""
     words, base = text.words, text.base
-    excluded = bytearray(len(words))
+    excluded = bytearray(len(words))  # literal cells and delay slots never become entrances
+    skipped = bytearray(len(words))  # tentative gaps and padding may have a back edge
     targets, entries, starts = set(), set(), set()
     incoming = set()
+    short = 2  # distinguish a mov.w cell from a longword or a delay slot
+
+    def reserve(address: int, width: int) -> None:
+        place = (address - base) // 2
+        end = (address + width - base + 1) // 2
+        for at in range(place, min(len(words), end)):
+            excluded[at] = short if width == 2 else 1
+
+    def follow_r0(word: int, address: int) -> int | None:
+        # Read the cell before discarding the address for a load whose destination is r0.
+        if word & 0xF0FF in (0x6000, 0x6001, 0x6002, 0x6004, 0x6005, 0x6006):
+            width = 1 << (word & 3)  # mov.b/w/l @r0,Rn or @r0+,Rn
+            reserve(address, width)
+            if word & 4:
+                address += width
+        elif word & 0xF0F0 == 0x5000:  # mov.l @(disp,r0),Rn
+            reserve(address + 4 * (word & 15), 4)
+        elif word & 0xFFF0 in (0x8400, 0x8500):  # mov.b/w @(disp,r0),r0
+            width = 2 if word & 0x100 else 1
+            reserve(address + width * (word & 15), width)
+        return None if written(word) == 0 else address
 
     def has_flow(at: int) -> bool:
         address = base + 2 * at
@@ -110,43 +142,52 @@ def _sh4_section(text: CodeText) -> set[int]:
             address in incoming or address in targets or branch_of(words[at], address) is not None
         )
 
+    r0 = None  # address from mova, valid only along straight-line code
     boundary = False
     first = None
     index = 0
     while index < len(words):
         pc, word = base + 2 * index, words[index]
         if excluded[index]:
+            r0 = None
             boundary = True
             index += 1
             continue
         if boundary:
-            # At most one otherwise unused halfword aligns a longword. Its fill need not be zero.
-            if pc % 4 and index + 1 < len(words) and excluded[index + 1] and pc not in incoming:
-                excluded[index] = 1
-                index += 1
-                continue
-            if word in (0, NOP) and pc not in incoming:
-                index += 1
-                continue
-            first = index if pc not in incoming else None
+            # Fill may precede a longword or align a known entry after a short literal.
+            if pc not in incoming and pc not in reopened:
+                aligns_entry = excluded[index - 1] == short and pc not in targets and (
+                    pc + 2 in targets or pc + 2 in incoming
+                )
+                if pc % 4 and index + 1 < len(words) and (excluded[index + 1] or aligns_entry):
+                    excluded[index] = 1
+                    index += 1
+                    continue
+                if word == 0 or (word == NOP and pc not in targets):
+                    skipped[index] = word == NOP
+                    index += 1
+                    continue
+            first = index if pc not in incoming and pc not in reopened else None
             boundary = False
             entries.add(pc)
 
+        if r0 is not None:
+            r0 = follow_r0(word, r0)
         if load := pool_load(word, pc):
-            # mova forms an address without reading it. Reserve its aligned four-byte cell here.
-            place = (load.address - base) // 2
-            for at in range(place, min(len(words), place + (load.width or 4) // 2)):
-                excluded[at] = 1
+            reserve(load.address, load.width or 4)
+            if load.kind == "mova":
+                r0 = load.address
             if load.kind == "mov.l":
                 value = text.read(load.address, 4)
                 if value is not None and base <= value < text.end and not value % 2:
                     targets.add(value)
 
         if branch := branch_of(word, pc):
+            r0 = None
             if branch.target is not None and base <= branch.target < text.end:
                 if branch.is_call:
                     targets.add(branch.target)
-                elif branch.target > pc:
+                else:
                     incoming.add(branch.target)
             if not branch.falls_through:
                 boundary = True
@@ -160,7 +201,9 @@ def _sh4_section(text: CodeText) -> set[int]:
                 # straight-line gap without another entrance. Leave pools out of this check too.
                 stop = (branch.target - base) // 2
                 if not any(map(has_flow, range(index, stop))):
-                    excluded[index:stop] = b"\x01" * (stop - index)
+                    # A back edge can enter partway through. Leave the dead prefix alone.
+                    stop = next((i for i in range(index, stop) if base + 2 * i in reopened), stop)
+                    skipped[index:stop] = b"\x01" * (stop - index)
                     index = stop
             continue
 
@@ -170,11 +213,16 @@ def _sh4_section(text: CodeText) -> set[int]:
             first = None
         index += 1
 
-    for target in targets:
+    missed = set()
+    for target in targets | incoming:
         index = (target - base) // 2
-        if not excluded[index] and (index == 0 or target in entries or _sh4_frame(words[index])):
+        if excluded[index]:
+            continue
+        if skipped[index]:
+            missed.add(target)
+        elif target in targets and (index == 0 or target in entries or _sh4_frame(words[index])):
             starts.add(target)
-    return starts
+    return starts, missed - reopened
 
 
 def _sh4_starts(image: BinaryImage) -> set[int]:

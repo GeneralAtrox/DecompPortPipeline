@@ -64,6 +64,29 @@ MIN_PRECISION = 0.99
         ((0xA002, 9, 0xD001, 9, 11, 9, 0x4F22, 0x2F86, 11, 9), {12}),
         # A forward bra can span a block reached by a later back edge, its pool and a real frame.
         ((0xA00A, 9, 0xD001, 11, 9, 0, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9, 0xAFF4, 9), {16}),
+        # A back edge enters the gap, but a dead load before its destination stays dead.
+        ((0xA002, 9, 0xD002, 9, 0x4110, 0x8BFB, 11, 9, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), {20}),
+        ((0xA002, 9, 0xD002, 9, 0x4110, 0x8BFC, 11, 9, 0x4F22, 0x2F86, 11, 9), {16}),
+        # A halfword aligns the known entry after a short literal. Its bits have no meaning.
+        *[
+            ((0xD001, 0x9103, 11, 9, 16, 0x8C01, 0x1234, fill, 0x4F22, 0x2F86, 11, 9), {16})
+            for fill in (0xB000, 0xA000, 0x4F22, 9)
+        ],
+        # A pointer, a forward call and a backward call each name the leading nop.
+        ((0xD001, 9, 11, 9, 12, 0x8C01, 9, 0xE001, 11, 9), {12}),
+        ((0xB004, 9, 11, 9, 0, 0, 9, 0xE001, 11, 9), {12}),
+        ((11, 9, 9, 0xE001, 11, 9, 0xBFFA, 9), {4}),
+        # mova followed by postincrement or a scaled displacement reads two longwords.
+        *[
+            ((0xC702, a, b, 0x301C, 11, 9, 0x1234, 0x5678, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), {20})
+            for a, b in ((0x6106, 0x6002), (0x6102, 0x5001))
+        ],
+        # Two postincrement word loads advance by four bytes. The last word is data too.
+        ((0xC702, 0x6105, 0x6205, 0x6001, 11, 9, 0, 0, 0x4F22, 0x4F22, 0x2F86, 11, 9), {18}),
+        # The same displacement after overwriting r0 or crossing a call is unrelated.
+        ((0xC702, 0x6002, 0x5101, 9, 11, 9, 0, 0, 0x4F22, 0x2F86, 11, 9), {16}),
+        ((0xC702, 0xE000, 0x5101, 9, 11, 9, 0, 0, 0x4F22, 0x2F86, 11, 9), {16}),
+        ((0xC702, 0x410B, 9, 0x5101, 11, 9, 0, 0, 0x4F22, 0x2F86, 11, 9), {16}),
         # jsr @r0 uses a pointer from the pool.
         ((0xD002, 0x400B, 9, 11, 9, 0, 16, 0x8C01, 0xE001, 11, 9), {16}),
     ],
