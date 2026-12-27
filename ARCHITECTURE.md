@@ -749,6 +749,7 @@ D:\DecompilePipeline\
     ├── test_dossier_constants.py
     ├── test_reloc_initializers.py
     ├── test_bw1_mac_crosscheck.py
+    ├── test_bw1_mac_inlines.py     # Recursive overloads and hidden calls in the Mac cross-check
     ├── test_bw1_change_checks.py
     ├── test_bw1_split_check.py
     ├── test_bw1_mac_null.py

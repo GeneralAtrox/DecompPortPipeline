@@ -70,6 +70,49 @@ def calls_of(d):
     return calls
 
 
+def inline_components(finished, callers):
+    """Kosaraju's second pass. Return mutually recursive bodies together, callees before callers."""
+    assigned, components = set(), []
+    for root in reversed(finished):
+        if root in assigned:
+            continue
+        component, pending = [], [root]
+        while pending:
+            key = pending.pop()
+            if key not in assigned:
+                assigned.add(key)
+                component.append(key)
+                pending.extend(callers[key])
+        components.append(component)
+    return reversed(components)
+
+
+def resolve_component(component, graph, seen):
+    """Start with direct calls. An overload outside this cycle already has its final result.
+
+    Shortest alternatives can oscillate indefinitely when their names overlap. Bound
+    replacement to a quadratic number of passes, then only add names until stable.
+    """
+    calls = {key: graph[key][0] for key in component}
+    remaining = len(component) ** 2
+    while True:
+        changed = False
+        for key in component:
+            base, groups = graph[key]
+            found = base.copy()
+            for group in reversed(groups):
+                found |= min((calls[o] if o in calls else seen[o] for o in group), key=len)
+            if remaining <= 0:
+                found |= calls[key]
+            if found != calls[key]:
+                calls[key] = found
+                changed = True
+        if not changed:
+            seen.update(calls)
+            return
+        remaining -= 1
+
+
 class InlineChecks:
     """The part of `Checker` that knows which functions of ours are inline on Mac, and what they call."""
 
@@ -152,36 +195,29 @@ class InlineChecks:
         return found, groups
 
     def hidden_calls(self, one, mac, known, seen):
-        """Calls reachable through inline bodies but absent from Mac. Visit children before their caller without
-        using the Python call stack. A back edge contributes nothing on this path. Its descendants lack the
-        ancestor's other calls, so only cache a result after all ancestors it depends on have been included."""
-        pending, active, results = [one], {}, []
+        """Expand each reachable body once, then solve its hidden calls with its recursive peers."""
+        if id(one) in seen:
+            return seen[id(one)]
+        graph, callers, finished = {}, defaultdict(list), []
+        pending = [(one, False)]
         while pending:
-            step = pending.pop()
-            if isinstance(step, tuple):
-                key, found, groups = step
-                for group in reversed(groups):
-                    found |= min(results[-len(group):], key=len)
-                    del results[-len(group):]
-                if active.pop(key):
-                    seen[key] = found
-                results.append(found)
+            body, leaving = pending.pop()
+            key = id(body)
+            if leaving:
+                finished.append(key)
                 continue
-            key = id(step)
-            if key in seen:
-                results.append(seen[key])
-            elif key in active:
-                for child in reversed(active):
-                    if child == key:
-                        break
-                    active[child] = False
-                results.append({})
-            else:
-                active[key] = True
-                found, groups = self.branches(step, mac, known)
-                pending.append((key, found, groups))
-                pending.extend(o for group in reversed(groups) for o in reversed(group))
-        return results[0]
+            if key in seen or key in graph:
+                continue
+            base, groups = self.branches(body, mac, known)
+            graph[key] = base, [[id(o) for o in group] for group in groups]
+            pending.append((body, True))
+            for group in reversed(groups):
+                for child in reversed(group):
+                    callers[id(child)].append(key)
+                    pending.append((child, False))
+        for component in inline_components(finished, callers):
+            resolve_component(component, graph, seen)
+        return seen[id(one)]
 
     @staticmethod
     def choices(d, sites, inlines, sure=False):
