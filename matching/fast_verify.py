@@ -12,14 +12,15 @@ from typing import Any
 
 from arch import ArchAdapter, get_adapter
 from arch.base import FrameInfo, PcRelField
+from arch.sh import ShAdapter, placement_errors
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
-from matching.address_proof import KnownSymbols
+from matching.address_proof import KnownSymbols, object_resolver
 from matching.alignment import Alignment, Listing, MismatchClass, align, diff_lines
 from matching.linked_target import SMALL_DATA_KIND, SMALL_DATA_REGISTERS, LinkedTarget, small_data_register
 from matching.mismatch import semantic_excess
-from matching.reloc_compare import RelocComparer
+from matching.reloc_compare import RelocComparer, stated_address
 
 UNRESOLVED = "unresolved"  # `LinkedTarget`'s name for a field that gives no address
 MAX_NOTES = 8
@@ -44,7 +45,10 @@ class _Side:
         self.record, self.adapter, self.known = record, adapter, known
         self.relocs = record.relocs
         self.code = record.raw_bytes
-        if is_code and self.relocs:
+        if isinstance(adapter, ShAdapter):
+            resolve = stated_address if record.linked else object_resolver(record, known)
+            self.relocs = adapter.checked_sites(self.code, record.va, self.relocs, is_code, resolve=resolve)
+        elif is_code and self.relocs:
             self.relocs = adapter.checked_sites(
                 self.code, self.relocs, linked=record.linked, base_va=record.va)
         self.masked = self._without_fields(self.code)
@@ -85,7 +89,7 @@ class _Side:
     def references_without_reloc(self) -> list[tuple[int, int]]:
         """(offset, distance from the start) of branches that leave the function unrecorded."""
         va, size = self.record.va, len(self.code)
-        leaving = [field for field in self.fields if not va <= field.target < va + size]
+        leaving = [field for field in self.fields if not field.inside(va, size)]
         if not leaving:
             return []
         covered = covered_bytes(self.adapter, self.relocs)
@@ -155,6 +159,9 @@ def _compare_references(
 
     for offset, distance in compiled.references_without_reloc():
         found.add(f"branch to {distance:+#x} has no relocation", None, offset)
+    if isinstance(compiled.adapter, ShAdapter) and compiled.record.arch == target.record.arch:
+        for at, reason in placement_errors(target.record, target.fields, compiled.record, compiled.fields):
+            found.add(reason, at, at)
     if target.masked != compiled.masked or found.messages:
         for offset, distance in target.references_without_reloc():
             found.add(f"target's branch to {distance:+#x} has no relocation", offset, None)
@@ -191,25 +198,21 @@ def verify_slice(
     sides: TargetSides | None = None, probe: Probe | None = None,
     known_symbols: KnownSymbols | None = None,
 ) -> VerifyReport:  # fmt: skip
-    """Compare two function slices. `verified` means every byte and every reference is the same.
-
-    MSVC 6 fills each COMDAT up with `nop`s, and a target split from a linked file may lack them.
-    So they are left out where the sizes differ; anything else at the end, `int3` too, is compared.
-    Give the same `sides` with every candidate for a target, so that it is decoded only once.
-    `probe` names what moved code of a linked target refers to. It is for the listing alone.
-    `known_symbols` give the linked addresses of an object's names; a linked target has its own.
-    """
+    """Compare two slices, ignoring only alignment nops when sizes differ.
+    Cache targets in `sides`. The moved-code `probe` affects only the listing."""
     started = time.perf_counter()
     if target.size != compiled.size:
         target, compiled = _without_alignment(target), _without_alignment(compiled)
     same_arch = target.arch == compiled.arch or get_adapter(target.arch) is get_adapter(compiled.arch)
+    known = None if target.linked else known_symbols
+    if known and target.arch in ("sh2_be", "sh4_le"):
+        sides = None  # SuperH branch reachability depends on the map as well as the target.
     ours = sides.get(target) if sides is not None else None
     if ours is None:
-        ours = _Side(target, arch_adapter or get_adapter(target.arch), is_code=target.executable)
+        ours = _Side(target, arch_adapter or get_adapter(target.arch), is_code=target.executable, known=known)
         if sides is not None:
             sides[target] = ours
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
-    known = None if target.linked else known_symbols
     theirs = _Side(compiled, adapter, is_code=compiled.executable, known=known)
     same_bytes = same_arch and ours.masked == theirs.masked
     found = _compare_references(ours, theirs)
@@ -376,11 +379,7 @@ def verify_object_against_target(
     sides: TargetSides | None = None,
     known_symbols: KnownSymbols | None = None,
 ) -> VerifyReport:
-    """Slice `symbol` from both files and compare. The time includes the slicing.
-
-    A linked target may need `va` and `size`. Prepare a LinkedTarget when checking many functions
-    of one image.
-    """
+    """Slice `symbol` from both files and compare. The time includes the slicing."""
     started = time.perf_counter()
     probe = None
     ours = compiled.slice_symbol(symbol)

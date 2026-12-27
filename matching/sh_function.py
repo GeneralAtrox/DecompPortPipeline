@@ -15,6 +15,7 @@ from arch.sh_code import CodeText, Reach, follow
 from arch.sh_insns import branch_of, pool_load
 from core.schema import RelocSite
 from formats import BinaryImage, ObjectUnit
+from formats.sh_unit import owns_literal
 from matching.sh_link import link
 
 _MAX_DIFFERENCES = 12
@@ -64,9 +65,10 @@ class _Side:
         if load := pool_load(word, at):
             if load.width == 0:
                 return Step(("mova", load.address - entry), None)
-            if site := self.sites.get(load.address):
+            value = self.text.read(load.address, load.width)
+            if value is not None and (site := self.sites.get(load.address)):
                 return Step(("load", word >> 8), Place(site.target_name, site.addend))
-            return Step(("load", word >> 8), self.text.read(load.address, load.width))
+            return Step(("load", word >> 8), value)
         branch = branch_of(word, at)
         if branch is None or branch.target is None:
             return Step((word,), None)
@@ -99,6 +101,9 @@ def compare_function(
     names = {s.offset: s.name for s in unit.symbols if s.section == symbol.section and s.is_function}
     sites = {f.address: f.site for f in text.fields}
     ours = _Side(text.data, 0, linked.endian, symbol.offset, sites, names)
+    for ref in ours.reach.refs:
+        if ref.width and not owns_literal(unit, text.section, ref.address, ref.width):
+            return FunctionMatch(False, 0.0, len(ours.steps), (f"missing literal at {ref.address:#x}",))
     section = image.section_at(va, 2)
     theirs = _Side(section.data, section.va, linked.endian, va)
     wrong, bindings = _differences(ours.steps, theirs.steps, dict(symbols or {}))
@@ -118,6 +123,8 @@ def _differences(
     for at in sorted(set(ours) | set(theirs)):
         left, right = ours.get(at), theirs.get(at)
         if left is None or right is None or left.shape != right.shape:
+            wrong.append(at)
+        elif left.shape[0] == "load" and (left.value is None or right.value is None):
             wrong.append(at)
         elif isinstance(left.value, Place):
             if not isinstance(right.value, int):
@@ -146,6 +153,8 @@ def _describe(
         word = side.text.words[(start - side.text.base) // 2]
         rows = get_adapter(arch).disasm(word.to_bytes(2, "big" if side.text.endian == ">" else "little"), start)
         value = step.value
+        if step.shape[0] == "load" and value is None:
+            return "missing literal"
         note = f" ={value.name}+{value.addend:#x}" if isinstance(value, Place) else ""
         note = f" ={value:#x}" if isinstance(value, int) else note
         return f"{rows[0].mnemonic} {rows[0].op_str}".strip() + note

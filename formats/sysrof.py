@@ -90,6 +90,7 @@ class _Section:
     name: str
     size: int
     is_code: bool
+    alignment: int
     data: bytearray = field(default_factory=bytearray)
     written: list[tuple[int, int]] = field(default_factory=list)
 
@@ -228,7 +229,7 @@ class _Object:
             raise FormatError(f"SYSROF section {name} has the size {size} and alignment {alignment}")
         if any(section.name == name for section in self.sections):
             raise FormatError(f"SYSROF section {name} is there twice")
-        self.sections.append(_Section(name, size, not attributes & _IS_DATA, bytearray(size)))
+        self.sections.append(_Section(name, size, not attributes & _IS_DATA, alignment, bytearray(size)))
 
     def _export(self, reader: _Reader) -> tuple[int, int, str]:
         index, attributes, offset, name = reader.number(2), reader.number(1), reader.number(4), reader.text()
@@ -341,7 +342,7 @@ def parse_sysrof_object(data: bytes, binary_id: str = "", build_id: str = "") ->
         sections[index] = SectionView(
             index, name, 0, section.size, 0, b"" if bss else bytes(section.data),
             executable=section.is_code, readonly=readonly and not section.is_code, bss=bss,
-            access_known=section.name in _KNOWN,
+            access_known=section.name in _KNOWN, alignment=section.alignment,
         )  # fmt: skip
     symbols = [SymbolDef(name, name, i, 0, 0, 0, "section") for i, name in enumerate(names)]
     for index, offset, name in unit.exports:

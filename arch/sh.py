@@ -1,14 +1,16 @@
 """The adapter for SuperH, SH-2 (big-endian) and SH-4 (little-endian)."""
 from __future__ import annotations
 
-from typing import Literal, Sequence
+from collections import Counter
+from dataclasses import replace
+from typing import Callable, Literal, Sequence
 
 import capstone
 
 from arch.base import ArchAdapter, ArchError, DecoderPool, FrameInfo, InsnView, PcRelField
-from arch.sh_code import sweep
-from arch.sh_insns import NOP, branch_of, halfwords, pool_load, sign_extend
-from core.schema import RelocSite
+from arch.sh_code import CodeText, follow, sweep
+from arch.sh_insns import NOP, branch_of, halfwords, pool_load, shifted_reference, sign_extend
+from core.schema import RelocSite, SliceRecord
 
 _MAX_ALIGNMENT = 32
 _PROLOGUE_INSNS = 40
@@ -35,6 +37,78 @@ KINDS: dict[str, tuple[FieldClass, int, int]] = {
     for width, mask, kinds in rows
     for kind in kinds.split()
 }
+BRANCH_KINDS = {kind for kind, (field, _, _) in KINDS.items() if field in ("branch12", "branch8")}
+MAX_FIELD_WIDTH = max(width for _, width, _ in KINDS.values())
+
+
+def bounded_site(site: RelocSite, at: int, start: int, end: int) -> RelocSite | None:
+    """Rebase an intersecting field. Keep a cut field as evidence at its first visible byte."""
+    if site.kind not in KINDS:
+        raise ArchError(f"unknown SuperH relocation kind {site.kind!r}")
+    stop = at + KINDS[site.kind][1]
+    if stop <= start or at >= end:
+        return None
+    if at < start or stop > end:
+        return RelocSite(max(0, at - start), site.kind, "invalid", "relocation crosses boundary")
+    return replace(site, offset=at - start)
+
+
+def check_literal_boundaries(sites: Sequence[RelocSite], edges: set[int]) -> list[RelocSite]:
+    """An edge may coincide with either end of a field but never split it."""
+    checked = []
+    for site in sites:
+        start = site.offset
+        if not edges.isdisjoint(range(start + 1, start + KINDS[site.kind][1])):
+            site = RelocSite(start, site.kind, "invalid", "relocation crosses literal boundary")
+        checked.append(site)
+    return checked
+
+
+def compatible_field(kind: str, word: int) -> bool:
+    """The opcode, including the scale of a pool displacement, must survive linking."""
+    field = KINDS[kind][0]
+    if field == "branch12":
+        return word >> 12 in (0xA, 0xB)
+    if field == "branch8":
+        branch = branch_of(word, 0)
+        return bool(branch and branch.kind[:2] in ("bt", "bf"))
+    if field == "pool":
+        if kind in ("R_SH_DIR8WPZ", "R_SH_PCRELIMM8BY2"):
+            return word >> 12 == 9
+        return word >> 12 == 0xD or word >> 8 == 0xC7
+    return False
+
+
+def placement_errors(
+    target: SliceRecord, wanted: Sequence[PcRelField], compiled: SliceRecord, made: Sequence[PcRelField],
+) -> list[tuple[int, str]]:
+    """The linker may move a section. An assembler-resolved load must keep its offset."""
+    errors = []
+    if target.linked and not compiled.linked and (target.va - compiled.va) % (compiled.section_alignment or 1):
+        errors.append((0, f"placement violates section alignment {compiled.section_alignment}"))
+    if not compiled.executable:
+        return errors
+    if target.va % 2 or compiled.va % 2:
+        errors.append((0, "unaligned SuperH instruction"))
+    offsets = {f.offset: f.target - target.va for f in wanted}
+    literal_sites = {s.offset for s in compiled.relocs if s.target_kind == "literal"}
+    order = "big" if compiled.arch == "sh2_be" else "little"
+    code = compiled.raw_bytes
+    for field in made:
+        at = field.offset
+        word = int.from_bytes(code[at:at + 2], order)
+        if shifted_reference(word, compiled.va + at, target.va + at):
+            errors.append((at, "placement changes PC-relative offset"))
+        elif at in literal_sites and field.target - compiled.va != offsets.get(at):
+            errors.append((at, "literal pool offset differs"))
+    for record, fields in ((target, wanted), (compiled, made)):
+        sites = {site.offset: site for site in record.relocs}
+        for field in fields:
+            if field.read_width and not field.inside(record.va, record.size):
+                site = sites.get(field.offset)
+                if not site or len(site.target_const_bytes or b"") < field.read_width:
+                    errors.append((field.offset, "missing complete literal"))
+    return errors
 
 
 class ShAdapter(ArchAdapter):
@@ -59,6 +133,10 @@ class ShAdapter(ArchAdapter):
         _, width, mask = KINDS[kind]
         return offset, mask.to_bytes(width, "big" if self.endian == ">" else "little")
 
+    def mask_relocs(self, code: bytes, relocs: Sequence[RelocSite]) -> bytes:
+        # A boundary error has no complete field in this slice and must never erase bytes.
+        return super().mask_relocs(code, [s for s in relocs if s.target_kind != "invalid"])
+
     def _data_offsets(self, relocs: Sequence[RelocSite]) -> list[int]:
         """Halfwords that hold a relocated constant, so that they are no instructions."""
         found = []
@@ -67,6 +145,79 @@ class ShAdapter(ArchAdapter):
             if name in ("abs32", "abs16", "abs8", "rel", "switch"):
                 found += range(site.offset & ~1, site.offset + width, 2)
         return found
+
+    def valid_literal(self, cell: bytes, sites: Sequence[RelocSite]) -> bool:
+        """Pool cells hold data even when they live in an executable section."""
+        checked = self.checked_sites(cell, 0, sites, executable=False)
+        return all(site.target_kind != "invalid" for site in checked)
+
+    def _branch_targets(
+        self, text: CodeText, sites: Sequence[RelocSite], resolve: Callable[[str], int | None] | None,
+    ) -> dict[int, tuple[int, ...]]:
+        """A relocated branch never uses its encoded displacement, even without a known symbol."""
+        targets: dict[int, tuple[int, ...]] = {}
+        for site in sites:
+            pc = text.base + site.offset
+            if site.kind not in BRANCH_KINDS or not text.base <= pc < text.end or pc % 2:
+                continue
+            # An empty entry suppresses follow's default edge to the unpatched displacement.
+            targets[pc] = ()
+            if site.target_kind == "invalid":
+                continue
+            if site.target_kind == "self":
+                anchor = text.base
+            else:
+                anchor = resolve(site.target_name) if resolve else None
+            if anchor is None:
+                continue
+            dest = (anchor + site.addend) & 0xFFFFFFFF
+            if text.base <= dest < text.end and not dest % 2:
+                targets[pc] = (dest,)
+        return targets
+
+    def checked_sites(
+        self, code: bytes, base: int, sites: Sequence[RelocSite], executable: bool,
+        *, resolve: Callable[[str], int | None] | None = None,
+    ) -> tuple[RelocSite, ...]:
+        """Never let a data mask declare the instructions it would erase to be data."""
+        if not sites:
+            return ()
+        text = CodeText(code, base, self.endian)
+        reach = None
+        if executable and text.words:
+            targets = self._branch_targets(text, sites, resolve)
+            reach = follow(text, base, include_calls=True, relocated=targets)
+        instructions = reach.code if reach else set()
+        refs = [r for r in reach.refs if r.width] if reach else []
+        cells = {at for r in refs for at in range(r.address, r.address + r.width, 2)}
+        boundaries = {edge - base for r in refs for edge in (r.address, r.address + r.width)}
+        if boundaries:
+            sites = check_literal_boundaries(sites, boundaries)
+        # Count the whole field, even when the linker writes only a few bits of it.
+        spans = [range(s.offset, s.offset + len(self.reloc_field(s.kind, s.offset)[1])) for s in sites]
+        owners = Counter(at for span in spans for at in span)
+        checked = []
+        for site, span in zip(sites, spans):
+            field, width, _ = KINDS[site.kind]
+            offset, address = site.offset, base + site.offset
+            if site.target_kind == "invalid":
+                checked.append(site)
+                continue
+            if any(owners[at] > 1 for at in span):
+                checked.append(RelocSite(offset, site.kind, "invalid", "overlapping relocations"))
+                continue
+            if site.target_relocs and (site.target_kind == "literal" or field == "pool"):
+                if not self.valid_literal(site.target_const_bytes, site.target_relocs):
+                    checked.append(RelocSite(offset, site.kind, "invalid", "invalid literal relocation"))
+                    continue
+            if field in ("branch12", "branch8", "pool"):
+                valid = (executable and not address % 2 and address not in cells
+                         and offset + 2 <= len(code) and compatible_field(site.kind, text.words[offset // 2]))
+            else:
+                valid = (offset + width <= len(code)
+                         and instructions.isdisjoint(range(address & ~1, address + width, 2)))
+            checked.append(site if valid else RelocSite(offset, site.kind, "invalid", "incompatible instruction"))
+        return tuple(checked)
 
     def pcrel_fields(
         self,
@@ -87,7 +238,7 @@ class ShAdapter(ArchAdapter):
                 target = branch.target
             else:
                 continue
-            fields.append(PcRelField(offset, 2, kind, target & 0xFFFFFFFF, offset + 2))
+            fields.append(PcRelField(offset, 2, kind, target & 0xFFFFFFFF, offset + 2, load.width if load else 0))
         return fields
 
     def analyze_frame(self, code: bytes, relocs: Sequence[RelocSite] = ()) -> FrameInfo:

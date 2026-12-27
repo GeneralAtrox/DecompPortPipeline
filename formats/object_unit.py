@@ -11,17 +11,11 @@ from functools import cached_property
 from typing import Iterable, Mapping, Sequence
 
 from arch import get_adapter, has_adapter
+from arch.sh import BRANCH_KINDS, MAX_FIELD_WIDTH, ShAdapter, bounded_site, check_literal_boundaries
 from core.schema import RelocSite, SliceRecord
 from formats.base import (
-    SCALAR_DELETE,
-    VECTOR_DELETE,
-    Endianness,
-    FormatError,
-    SectionView,
-    SymbolDef,
-    covered_bytes,
-    make_slice,
-    places_referred_to,
+    SCALAR_DELETE, VECTOR_DELETE, Endianness, FormatError, SectionView, SymbolDef,
+    covered_bytes, literal_site, make_slice, places_referred_to,
 )
 from formats.win32_eh import belongs_to, contribution
 
@@ -152,7 +146,8 @@ class ObjectUnit:
     - `self`: inside the slice; the addend is the offset from its start
     - `function`, `bss`, `data`, `const`: by name; local data and constants also carry their bytes
     - `code`: a local fragment or exception handler, with its bytes
-    - `invalid`: an exception contribution with no valid owner or extent
+    - `literal`: a PC-relative read extending outside the slice, with the entire cell
+    - `invalid`: no valid owner or extent
     - `extern`, `absolute`: not defined in this object
     - `unexpanded`: already expanded for the same relocation, or nested too deeply; no bytes
     - `outside`: a decoded branch to no section; the name is the distance from the slice's start
@@ -234,7 +229,7 @@ class ObjectUnit:
         recorded = self.relocs_by_section.get(section.index, ())
         sites = tuple(self._resolve(reloc, _Walk(*frame), 0) for reloc in recorded)
         code, padding = section.read(0, section.size), symbol.alignment_nops
-        return self.arch, self.format_name, section.name, section.va, code, padding, sites
+        return self.arch, self.format_name, section.name, section.va, section.alignment, code, padding, sites
 
     def _slice(self, symbol: SymbolDef, section: SectionView, size: int) -> SliceRecord:
         start = symbol.offset
@@ -253,17 +248,18 @@ class ObjectUnit:
         def context() -> _Walk:
             return walk or _Walk(section.index, start, end, name)
 
-        recorded = [
-            dataclasses.replace(reloc, offset=reloc.offset - start)
-            for reloc in self._relocs_in(section.index, start, end)
-        ]
+        recorded = self._relocs_in(section.index, start, end)
         sites = [self._resolve(reloc, context(), depth) for reloc in recorded]
         if section.executable and (walk is None or self.arch == "x86_32"):
             adapter = get_adapter(self.arch)
             taken = covered_bytes(adapter, sites)
             at_offset = {reloc.offset: i for i, reloc in enumerate(recorded)}
             wrap = 1 << (64 if "_64" in self.arch else 32)
-            for found in adapter.pcrel_fields(code, start, sites):
+            fields = adapter.pcrel_fields(code, start, sites)
+            if sites and isinstance(adapter, ShAdapter):
+                edges = {f.target - start + d for f in fields if f.read_width for d in (0, f.read_width)}
+                sites = check_literal_boundaries(sites, edges)
+            for found in fields:
                 target = found.target - wrap if found.target >= wrap // 2 else found.target
                 i = at_offset.get(found.offset)
                 trailing = found.insn_end - found.offset - found.width
@@ -271,9 +267,12 @@ class ObjectUnit:
                     # ELF addends count back from the end of the instruction, past any immediate.
                     longer = dataclasses.replace(recorded[i], addend=recorded[i].addend + trailing)
                     sites[i] = self._resolve(longer, context(), depth)
-                inside = start <= target < end
-                if not inside and taken.isdisjoint(found.byte_range):
-                    if walk and not self._covering(section.index, target):
+                if not found.inside(start, len(code)) and taken.isdisjoint(found.byte_range):
+                    if found.read_width:
+                        cell = section.data[target : target + found.read_width]
+                        nested = self._references(section, target, cell, name, context(), depth + 1)
+                        sites.append(literal_site(found, section, target, adapter, nested))
+                    elif walk and not self._covering(section.index, target):
                         sites.append(RelocSite(found.offset, found.kind, "outside", f"{target:#x}"))
                     else:
                         sites.append(self._describe(found.offset, found.kind, section, target, None,
@@ -281,24 +280,29 @@ class ObjectUnit:
         return sites
 
     def resolve_const_bytes(self, reloc: RelocSite) -> bytes | None:
-        """The bytes that a recorded relocation points at, or None if they are not constant.
-
-        Relocated fields inside them are zero.
-        """
+        """Constant target bytes with relocated fields zeroed, or None for a nonconstant."""
         return self._resolve(reloc, _Walk(-1, 0, 0, ""), 0).target_const_bytes
 
     def _relocs_in(self, index: int, start: int, end: int) -> Sequence[RelocSite]:
         relocs = self.relocs_by_section.get(index, ())
-        low = bisect.bisect_left(relocs, start, key=lambda reloc: reloc.offset)
+        sh = self.arch in ("sh2_be", "sh4_le")
+        first = start - MAX_FIELD_WIDTH + 1 if sh else start
+        low = bisect.bisect_left(relocs, first, key=lambda reloc: reloc.offset)
         high = bisect.bisect_left(relocs, end, key=lambda reloc: reloc.offset)
-        return relocs[low:high]
+        if sh:
+            return [site for r in relocs[low:high] if (site := bounded_site(r, r.offset, start, end))]
+        return [dataclasses.replace(r, offset=r.offset - start) for r in relocs[low:high]]
 
     def _resolve(self, reloc: RelocSite, walk: _Walk, depth: int) -> RelocSite:
+        if reloc.target_kind == "invalid":
+            return reloc
         symbol = self._symbol_by_name[reloc.target_name]
         if symbol.section_index is not None:
             section = self._section_by_index[symbol.section_index]
             address = symbol.offset + reloc.addend
             named = None if symbol.storage_class == "section" else symbol
+            if reloc.kind in BRANCH_KINDS and section.index == walk.section and walk.start <= address < walk.end:
+                named = None  # A branch addend may reach this slice from a symbol outside it.
             reloc = self._describe(reloc.offset, reloc.kind, section, address, named, walk, depth)
         if self._defines_vector_twin(symbol.name):
             reloc = dataclasses.replace(reloc, has_vector_twin=True)

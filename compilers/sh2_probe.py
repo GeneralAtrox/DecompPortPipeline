@@ -202,14 +202,21 @@ def _divide_helper(words: Sequence[int]) -> str:
 def discover_functions(image: BinaryImage) -> list[int]:
     """Where functions are likely to start: what calls lead to, and pushes behind a return."""
     endian = ">" if image.endianness == "big" else "<"
-    found: set[int] = set()
+    found, excluded = set(), set()
     for section in image.sections:
+        if not section.executable:
+            continue
+        # Loads only reach forward. Skip both halves of each longword on this same pass.
         words = halfwords(section.data, endian)
         held: dict[int, int] = {}
-        after_return = 0
+        after_return = None
         for index, word in enumerate(words):
             pc = section.va + 2 * index
+            if pc in excluded:
+                continue
             load, branch = pool_load(word, pc), branch_of(word, pc)
+            if load and load.width:
+                excluded.update(range(load.address, load.address + load.width, 2))
             if load and load.kind == "mov.l":
                 at = load.address - section.va
                 if at + 4 <= len(section.data):
@@ -221,11 +228,12 @@ def discover_functions(image: BinaryImage) -> list[int]:
                 found.add(held.get(branch.register or 0, 0))
             elif branch and not branch.falls_through:
                 after_return, held = index, {}
-            if after_return and (word & 0xFF0F == 0x2F06 or word == 0x4F22):
-                if 1 < index - after_return < 64 and words[index - 1] & 0xFF0F != 0x2F06:
+            if after_return is not None and (word & 0xFF0F == 0x2F06 or word == 0x4F22):
+                if 1 < index - after_return < 64 and (pc - 2 in excluded or words[index - 1] & 0xFF0F != 0x2F06):
                     found.add(pc)
-                after_return = 0
-    return sorted(va for va in found if not va % 2 and _section_of(image, va))
+                after_return = None
+    return sorted(va for va in found - excluded
+                  if not va % 2 and (section := _section_of(image, va)) and section.executable)
 
 
 def _section_of(image: BinaryImage, va: int) -> SectionView | None:

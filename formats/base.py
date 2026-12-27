@@ -7,8 +7,9 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Literal, Sequence
 
-from arch import ArchAdapter, get_adapter
+from arch import ArchAdapter, PcRelField, get_adapter
 from arch.ppc import relocation_width
+from arch.sh import ShAdapter, bounded_site
 from core.schema import RelocSite, SliceRecord
 
 Endianness = Literal["little", "big"]
@@ -44,6 +45,7 @@ class SectionView:
     access_known: bool = True  # False where the format does not say if data is read-only
     is_replaceable: bool = False  # a COMDAT for which a linker may take another file's version
     coff_selection: int | None = None  # selection byte from the COMDAT section definition, if present
+    alignment: int = 1  # ELF also allows zero for no constraint
 
     def read(self, offset: int, size: int) -> bytes:
         if offset < 0 or size < 0 or offset + size > self.size:
@@ -108,6 +110,22 @@ def covered_bytes(adapter: ArchAdapter, relocs: Iterable[RelocSite]) -> set[int]
     return covered
 
 
+def literal_site(
+    field: PcRelField, section: SectionView, offset: int, adapter: ArchAdapter,
+    nested: Sequence[RelocSite] = (),
+) -> RelocSite:
+    """A whole PC-relative cell, even when only part lies in the function."""
+    end = offset + field.read_width
+    if offset < 0 or end > len(section.data) or end > section.size:
+        return RelocSite(field.offset, field.kind, "invalid", "missing literal")
+    cell = section.data[offset:end]
+    if isinstance(adapter, ShAdapter) and not adapter.valid_literal(cell, nested):
+        return RelocSite(field.offset, field.kind, "invalid", "invalid literal relocation")
+    cell = adapter.mask_relocs(cell, nested)
+    encoded = base64.b64encode(cell).decode("ascii")
+    return RelocSite(field.offset, field.kind, "literal", f".LC{offset:x}", 0, encoded, tuple(nested))
+
+
 def make_slice(
     arch: str,
     section: SectionView,
@@ -144,6 +162,7 @@ def make_slice(
         saved_regs=saved,
         linked=linked,
         alignment_nops=alignment_nops,
+        section_alignment=section.alignment if not linked and arch in ("sh2_be", "sh4_le") else 1,
     )
 
 
@@ -192,12 +211,23 @@ class BinaryImage:
         if section.executable or sites or fixups:
             adapter = get_adapter(self.arch)
             taken = covered_bytes(adapter, sites)
-            sites += [site for site in fixups if taken.isdisjoint(covered_bytes(adapter, [site]))]
+            sites += [site for site in fixups
+                      if site.target_kind == "invalid" or taken.isdisjoint(covered_bytes(adapter, [site]))]
         if section.executable:
             taken = covered_bytes(adapter, sites)
             for field in adapter.pcrel_fields(code, va, sites, linked=True):
-                inside = va <= field.target < va + size
-                if not inside and taken.isdisjoint(field.byte_range):
+                # A compiled load may already have supplied the cell. Its image fixups
+                # still have to fit the cell, even when it is beyond the function.
+                if self.fixups and isinstance(adapter, ShAdapter) and field.read_width:
+                    nested = self.fixups_in(field.target, field.read_width)
+                    if any(site.target_kind == "invalid" for site in nested):
+                        sites.append(RelocSite(field.offset, field.kind, "invalid", "cut literal fixup"))
+                        continue
+                if field.inside(va, size) or not taken.isdisjoint(field.byte_range):
+                    continue
+                if field.read_width:
+                    sites.append(literal_site(field, section, field.target - section.va, adapter))
+                else:
                     sites.append(address_site(field.offset, field.kind, field.target))
         return make_slice(
             self.arch,
@@ -215,6 +245,9 @@ class BinaryImage:
         """Recorded relocations of a range, with offsets from its start."""
         low = bisect.bisect_left(self.fixups, va - _LONGEST_FIELD + 1, key=lambda item: item[0])
         high = bisect.bisect_left(self.fixups, va + size, key=lambda item: item[0])
+        if self.arch in ("sh2_be", "sh4_le"):
+            return [item for address, site in self.fixups[low:high]
+                    if (item := bounded_site(site, address, va, va + size))]
         found = []
         end = va
         for address, site in self.fixups[low:high]:

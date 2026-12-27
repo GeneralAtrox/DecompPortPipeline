@@ -8,6 +8,7 @@ from collections import defaultdict
 from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 from arch import ArchError, get_adapter, mips
+from arch.sh import ShAdapter
 from core.schema import RelocSite, SliceRecord
 from formats import BinaryImage, FormatError
 from formats.base import (
@@ -27,8 +28,7 @@ _LOW = "R_PPC_ADDR16_LO"
 _UNKNOWN = "unresolved"
 # The sections that a linker reaches through each register of small data.
 _SMALL_DATA_BANKS = {2: frozenset({".sdata2", ".sbss2"}), 13: frozenset({".sdata", ".sbss"})}
-# Offsets in the thread's block, which `fs` leads to. The C run-time defines the names, and no map
-# lists them.
+# Offsets in the thread's block, defined by the C run-time.
 _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
 
 
@@ -48,8 +48,7 @@ class LinkedTarget:
     """
 
     def __init__(
-        self,
-        image: BinaryImage,
+        self, image: BinaryImage,
         symbols: Mapping[str, int | Collection[int]] | None = None,
         sections: Mapping[str, tuple[int, int]] | None = None,
         inferred: Mapping[str, int] | None = None,
@@ -99,14 +98,8 @@ class LinkedTarget:
                 anchors.add(initial)
             self._gp = mips.gp_evidence(anchors)
 
-    def slice_for(
-        self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None
-    ) -> SliceRecord:
-        """The target of `compiled`, with the fields that the compiled relocations name resolved.
-
-        The size is never taken from the compiled function: one that lacks the target's last
-        instructions would then look complete.
-        """
+    def slice_for(self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None) -> SliceRecord:
+        """Resolve the compiled sites in an independently sized target."""
         name = compiled.symbol_id
         va = self._address_of(name) if va is None else va
         size = self._size_at(name, va) if size is None else size
@@ -116,14 +109,21 @@ class LinkedTarget:
         section = self.image.section_at(va, size)
         code = section.read(va - section.va, size)
         data = not section.executable and not compiled.executable
-        sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name,
+        relocs = compiled.relocs
+        if isinstance(self._adapter, ShAdapter):
+            relocs = self._adapter.checked_sites(compiled.raw_bytes, compiled.va, relocs, compiled.executable)
+            relocs = self._adapter.checked_sites(code, va, relocs, section.executable,
+                                                 resolve=lambda key: self._address_of(key, strict=False))
+        sites = self._describe_all(relocs, code, va, range(va, va + size), name,
                                    data=data, candidate=(compiled.raw_bytes, compiled.va))
         result = self.image.slice_va(va, size, name, sites)
         return dataclasses.replace(result, gp_base=self._gp) if self._gp is not None else result
 
-    def _address_of(self, name: str) -> int | None:
+    def _address_of(self, name: str, *, strict: bool = True) -> int | None:
         vas = self._vas_of.get(name, ())
         if len(vas) > 1:
+            if not strict:
+                return None
             raise FormatError(f"{name} is at {len(vas)} addresses; say which one is meant")
         return next(iter(vas), stated_address(name))
 
@@ -156,11 +156,12 @@ class LinkedTarget:
         strays = self._strays(sites, addresses, outside) if self._inferred or outside else {}
         for site in sites:
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
-            if start + len(mask) > len(code):
+            if start >= len(code) or (start + len(mask) > len(code) and site.target_kind != "invalid"):
                 continue
             record, address = recorded.get(start), addresses.get(site.offset)
-            if site.offset in invalid:
-                found.append(RelocSite(site.offset, site.kind, "invalid", "incompatible instruction"))
+            if site.offset in invalid or site.target_kind == "invalid":
+                found.append(site if site.target_kind == "invalid" else
+                             RelocSite(site.offset, site.kind, "invalid", "incompatible instruction"))
                 continue
             if record and address is None:  # it refers to a module that is not at hand
                 found.append(record)
@@ -210,7 +211,7 @@ class LinkedTarget:
     ) -> tuple[dict[int, int], set[int]]:
         """Resolved addresses including addends, and offsets whose instructions contradict the sites."""
         found, halves, invalid = {}, [], set()
-        if sites and not data:
+        if sites and not data and not isinstance(self._adapter, ShAdapter):
             for (raw, base), linked in (((code, va), True), (candidate, False)):
                 if raw:
                     checked = self._adapter.checked_sites(raw, sites, linked=linked, base_va=base)
@@ -221,6 +222,8 @@ class LinkedTarget:
         fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}
         for site in sites:
+            if site.target_kind == "invalid":
+                continue
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
             if start + len(mask) > len(code):
                 continue
@@ -243,6 +246,8 @@ class LinkedTarget:
                 base = self._bases.get(small_data_register(code, start))
                 if base is not None:
                     found[site.offset] = base + _signed16(field & 0xFFFF) & self._wrap
+            elif site.kind in ("R_SH_REL32", "SYSROF_REL32"):
+                found[site.offset] = (va + start + field) & self._wrap
             elif site.kind in ABSOLUTE_KINDS:
                 found[site.offset] = field
         if halves:
@@ -256,14 +261,11 @@ class LinkedTarget:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:
             strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *mips.PROFILES)
-            kind = "invalid" if strict else "address"
-            return RelocSite(site.offset, site.kind, kind, _UNKNOWN)
+            return RelocSite(site.offset, site.kind, "invalid" if strict else "address", _UNKNOWN)
         at_end = site.target_kind == "self" and address == span.stop
-        if address in span or at_end:
-            return RelocSite(
-                site.offset, site.kind, "self", symbol_id, address - span.start,
-                has_vector_twin=self._has_vector_twin(symbol_id, span.start),
-            )  # fmt: skip
+        if (address in span and site.target_kind != "literal") or at_end:
+            twin = self._has_vector_twin(symbol_id, span.start)
+            return RelocSite(site.offset, site.kind, "self", symbol_id, address - span.start, has_vector_twin=twin)
         base = address - site.addend & self._wrap
         length = len(site.target_const_bytes or b"")
         section = self._section(base, length)
@@ -287,26 +289,25 @@ class LinkedTarget:
         plain = RelocSite(
             site.offset, site.kind, storage, name, site.addend,
             has_vector_twin=self._has_vector_twin(without_local_index(name), base),
-        )  # fmt: skip
+        )
         if section is None or section.bss or not site.target_const_bytes:
             return plain
         if not has_copies and self._is_elsewhere(site.target_name, base):
             return plain  # equal content there proves nothing
+        if site.target_kind == "literal" and base + length > section.va + len(section.data):
+            return RelocSite(site.offset, site.kind, "invalid", "incomplete literal")
         content = section.read(base - section.va, length)
         try:
             nested = self._describe_all(site.target_relocs, content, base, span, symbol_id,
                                         data=storage in ("const", "data", "unclassified"), in_eh=in_eh)
             starts = {self._adapter.reloc_field(s.kind, s.offset)[0] for s in nested}
-            # Pointers in a .rel's data that the compiled object does not have.
-            records = self._recorded(base, len(content)).items()
+            records = self._recorded(base, len(content)).items()  # .rel data pointers absent from object
             nested += [record for start, record in records if start not in starts]
             content = self._adapter.mask_relocs(content, nested)
         except (ArchError, FormatError):  # the range cuts a pointer in two: another object
             return plain
         encoded = base64.b64encode(content).decode("ascii")
-        return dataclasses.replace(
-            plain, target_const_bytes_b64=encoded, target_relocs=tuple(nested)
-        )
+        return dataclasses.replace(plain, target_const_bytes_b64=encoded, target_relocs=tuple(nested))
 
     def _section(self, address: int, size: int) -> SectionView | None:
         try:
@@ -378,13 +379,7 @@ class LinkedTarget:
         return name.startswith(SCALAR_DELETE) and address not in self._vas_of.get(twin, {address})
 
     def _name(self, address: int, wanted: str, *, by_content: bool = False) -> str:
-        """The name to show for an address: the compiled one where that is known to be right.
-
-        A name with several addresses does not say which one is meant. Where the content has to be
-        the proof, the address is shown. Functions and variables have no content to compare: their
-        name gets the address as its index, so that it stands for one of them within a function.
-        The same goes for the name that is known at an address where the compiled one is not.
-        """
+        """The name to show for an address; disambiguate multi-address names with `#va` or address."""
         plain = address_site(0, "", address).target_name
         name = without_local_index(wanted)
         known = self._vas_of.get(name, ())

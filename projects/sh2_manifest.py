@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from compilers.catalogue import CATALOGUE
-from compilers.sh2_drivers import FAMILIES, check_flags, find_compiler, staged
+from compilers.sh2_drivers import FAMILIES, dreamcast_profile, find_compiler, full_flags, staged
 from compilers.sh2_matrix import Anchor
 from core.cleanroom import assert_clean_room_path
 from formats import BinaryImage, FormatError, ObjectUnit, load_flat_image
@@ -223,7 +223,7 @@ def _compiler_flags(compiler: Mapping[str, Any]) -> tuple[str, ...]:
     spec = CATALOGUE.get(str(compiler.get("id")))
     if spec and spec.family in FAMILIES:
         try:
-            check_flags(flags, spec.family)
+            full_flags(spec.family, (), fixed=flags)
         except ValueError as error:
             raise ManifestError(f"the compiler's flags: {error}") from error
     return flags
@@ -247,9 +247,12 @@ def load_manifest(path: str | Path) -> Manifest:
     except (TypeError, ValueError) as error:
         raise ManifestError(f"{path.name}: {error}") from error
     pins = _object(row.get("pinned_headers", {}), {INTRINSICS_HEADER}, "pinned_headers")
+    flags = _compiler_flags(compiler)
+    image = load_image(row, root)
+    if (image.arch == "sh4_le") != dreamcast_profile("shc", flags):
+        raise ManifestError("the Dreamcast SHC flags and arch sh4_le must be selected together")
     return Manifest(
-        load_image(row, root), str(_need(compiler, "id", "the compiler")),
-        _compiler_flags(compiler),
+        image, str(_need(compiler, "id", "the compiler")), flags,
         symbols, headers, sources,
         {name: str(value) for name, value in pins.items()}, found,
     )  # fmt: skip
@@ -281,10 +284,12 @@ def verify_manifest(manifest: Manifest) -> tuple[tuple[LintFinding, ...], list[U
     if compiler is None:
         raise CompilerUnavailable(reason)
     results = []
+    fixed = manifest.flags if dreamcast_profile(compiler.family, manifest.flags) else None
     with staged(compiler) as stage:
         for unit in manifest.units:
             try:
-                made = stage.compile(manifest.sources[unit.source], manifest.flags, manifest.headers)
+                made = stage.compile(manifest.sources[unit.source], () if fixed else manifest.flags,
+                                     manifest.headers, fixed=fixed)
                 results.append(_judge(manifest, unit, made.unit(), space))
             except (CompileError, FormatError, StandinError) as error:
                 results.append(UnitResult(unit.source, error=str(error)))

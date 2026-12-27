@@ -102,6 +102,7 @@ class Trial:
     vector: Vector
     flags: Flags
     matches: dict[str, FunctionMatch] = field(default_factory=dict)
+    fixed: Flags | None = None
 
     @property
     def exact(self) -> int:
@@ -155,7 +156,7 @@ class MatrixResult:
         family = "shc" if trial.vector.compiler_id.startswith("shc") else "gnu_sh"
         return {
             "compiler_id": trial.vector.compiler_id,
-            "base_flags": list(full_flags(family, trial.flags)),
+            "base_flags": list(full_flags(family, trial.flags, trial.fixed)),
             "exact_anchors": trial.exact,
             "total_anchors": len(self.anchors),
             "mean_masked_byte_score": round(trial.mean, 6),
@@ -199,10 +200,11 @@ def _try(
     stage: Stage, vector: Vector, flags: Flags, anchors: Sequence[Anchor], image: BinaryImage,
     symbols: Mapping[str, int], headers: Mapping[str, str],
 ) -> Trial:  # fmt: skip
-    trial = Trial(vector, flags)
+    fixed = stage.compiler.dreamcast_flags() if image.arch == "sh4_le" else None
+    trial = Trial(vector, flags, fixed=fixed)
     for anchor in anchors:
         try:
-            unit = stage.compile(anchor.source, flags, headers).unit()
+            unit = stage.compile(anchor.source, flags, headers, fixed=fixed).unit()
             match = compare_function(unit, anchor.name, image, anchor.va, symbols)
         except (CompileError, CompilerUnavailable, FormatError, ArchError) as error:
             match = FunctionMatch(False, 0.0, 0, (str(error)[-400:],))
@@ -225,6 +227,11 @@ def run_matrix(
     affect the winner, its open flags or the best profile of another compiler."""
     if len({anchor.name for anchor in anchors}) != len(anchors):
         raise ValueError("two anchors have the same name")
+    if image.arch == "sh4_le":
+        # The Dreamcast profile already fixes the CPU, endianness and optimization choices.
+        compilers = [cc for cc in compilers if cc.family == "shc"]
+        missing = {name: why for name, why in (missing or {}).items() if name.startswith("shc")}
+        axes = {"shc": ()}
     own_axes: dict[str, tuple[Axis, ...]] = {}
     refused: dict[str, tuple[str, ...]] = {}
     trials: list[Trial] = []

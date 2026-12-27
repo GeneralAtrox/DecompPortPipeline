@@ -1,8 +1,6 @@
 """SuperH code: the switch tables between instructions, and what each function consists of.
 
-A load from a literal pool only reaches forward. So one pass from the start of a function meets
-every load before the pool it reads, and can leave the pools out of the decoding. How large a switch
-is may also depend on what comes back from further down, so that is found by following the branches.
+Literal loads reach forward, so one pass can skip pools. Switches may need backward edges too.
 """
 from __future__ import annotations
 
@@ -277,10 +275,10 @@ class _Ways:
         return None
 
 
-def follow(text: CodeText, *entries: int) -> Reach:
-    """The function at the first of `entries`, by every way that its branches and switches can go.
-    Where ways meet, only what holds on all of them does: code is read again if one that comes back
-    from further down changes that. Other entries are more places that something unknown jumps to."""
+def follow(text: CodeText, *entries: int, include_calls: bool = False,
+           relocated: dict[int, tuple[int, ...]] | None = None) -> Reach:
+    """Follow branches and switches, using resolved destinations at relocated instructions."""
+    relocated = relocated or {}
     base, end, words, read = text.base, text.end, text.words, text.read
     reach, ways, tables = Reach(entries[0]), _Ways(), {}
     start = DispatchTracker(read, entries[0])
@@ -303,12 +301,15 @@ def follow(text: CodeText, *entries: int) -> Reach:
             tables[pc] = table
             targets += table.targets
         if branch and branch.target is not None:
-            if branch.kind == "bsr":
-                reach.calls.add(branch.target)
-            elif base <= branch.target < end:
-                targets.append(branch.target)
-            else:
-                reach.leaves.add(branch.target)
+            for dest in relocated.get(pc, (branch.target,)):
+                if branch.kind == "bsr":
+                    reach.calls.add(dest)
+                    if include_calls and base <= dest < end:
+                        ways.add(dest, (pc, True), start.fresh(dest))
+                elif base <= dest < end:
+                    targets.append(dest)
+                else:
+                    reach.leaves.add(dest)
         for target in {*targets}:
             ways.add(target, (pc, True), tracker.went(True))
         if after < end and (branch is None or branch.falls_through):

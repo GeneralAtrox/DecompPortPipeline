@@ -178,10 +178,15 @@ def check_flags(flags: Sequence[str], family: str | None = None, *, allow_dreamc
             raise ValueError(f"flags {' and '.join(given)} contradict each other")
 
 
+def dreamcast_profile(family: str, flags: Sequence[str]) -> bool:
+    """Only the complete SHC profile opts in to the little-endian target."""
+    return family == "shc" and set(DREAMCAST_SHC_FLAGS) <= set(flags)
+
+
 def full_flags(family: str, flags: Sequence[str], fixed: Sequence[str] | None = None) -> tuple[str, ...]:
     """All flags of a command: the CPU and the byte order first, each once, then the others. What
     `flags` do not choose is the default, or is left to the compiler if `fixed` is given."""
-    dreamcast = fixed is not None and family == "shc" and set(DREAMCAST_SHC_FLAGS) <= set(fixed)
+    dreamcast = fixed is not None and dreamcast_profile(family, fixed)
     check_flags([*(fixed or ()), *flags], family, allow_dreamcast=dreamcast)
     if fixed is not None:
         return (*fixed, *flags)

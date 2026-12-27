@@ -40,6 +40,10 @@ class PcRelField:
     kind: str  # relocation kind that masks exactly this field
     target: int
     insn_end: int  # offset just past the instruction
+    read_width: int = 0  # literal bytes needed in addition to the instruction
+
+    def inside(self, base: int, size: int) -> bool:
+        return base <= self.target <= base + size - max(1, self.read_width)
 
     @property
     def byte_range(self) -> range:
