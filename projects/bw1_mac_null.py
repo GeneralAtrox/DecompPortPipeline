@@ -96,6 +96,10 @@ def _eval_pp(expr: str, version: int, *, windows: bool = False) -> bool | None:
                 return fn(version, r.value)
             if isinstance(r, ast.Name) and r.id == "BUILD_VERSION" and isinstance(l, ast.Constant) and isinstance(l.value, int):
                 return fn(l.value, version)
+            lv = l.value if isinstance(l, ast.Constant) and isinstance(l.value, int) else walk(l)
+            rv = r.value if isinstance(r, ast.Constant) and isinstance(r.value, int) else walk(r)
+            if lv is not None and rv is not None:
+                return fn(int(lv), int(rv))
         return None
 
     return walk(root)

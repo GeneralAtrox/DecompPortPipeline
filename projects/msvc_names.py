@@ -213,7 +213,9 @@ class NameReader:
 
     def _type(self) -> _Type:
         if digit := self.has(r"\d"):
-            return self._seen[int(digit)] if int(digit) < len(self._seen) else _UNKNOWN
+            if int(digit) >= len(self._seen):
+                raise UnreadableError(f"bad backreference {digit}")
+            return self._seen[int(digit)]
         if name := self.has(r"[C-KM-OX]|_[A-Z]|\$\$T"):
             return _PLAIN.get(name, _UNKNOWN)
         if self.has("[TUV]"):

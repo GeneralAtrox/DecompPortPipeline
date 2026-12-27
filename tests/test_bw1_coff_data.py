@@ -296,3 +296,16 @@ def test_new_translation_unit_has_no_baseline(work):
     with repo.changed({path: RECORD}):
         result = lint(Change(work, repo.base))
         assert any(f.rule == "unplaced-coff-data" for f in result.reports[path].bans)
+
+
+@pytest.mark.plant
+def test_r2_malformed_guard_backref_and_compared_version_predicate():
+    # R2-1: unresolved MSVC type backreference '0' with no prior parameter type must not exempt a guard.
+    bad = parse_coff_object(object_bytes("_?$S1@?1??F@@YAX0@Z@4IA", ".bss"), build_id=BUILD)
+    assert coff_findings(bad, Source("a.cpp", "void F();"), placed_in([]))
+    # R2-2: compared version predicate defined(VERSION_BW1W100) == 1 is inactive under BW1W120.
+    header = "#if defined(VERSION_BW1W100) == 1\nstatic int X;\n#endif\n"
+    obj = parse_coff_object(object_bytes("_X", ".bss"), build_id=BUILD)
+    assert coff_findings(obj, Source("a.cpp", "#include \"a.h\"\n"), placed_in([("a.h", header)]), {"_X"})
+    active_header = "#if defined(VERSION_BW1W120) == 1\nstatic int X;\n#endif\n"
+    assert not coff_findings(obj, Source("a.cpp", "#include \"a.h\"\n"), placed_in([("a.h", active_header)]), {"_X"})
