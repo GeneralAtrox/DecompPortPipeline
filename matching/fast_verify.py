@@ -17,6 +17,7 @@ from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
 from matching.address_proof import KnownSymbols
 from matching.alignment import Alignment, Listing, MismatchClass, align, diff_lines
+from matching.field_proof import ARM_ARCHES, direct_target, verified_sites
 from matching.linked_target import SMALL_DATA_KIND, SMALL_DATA_REGISTERS, LinkedTarget, small_data_register
 from matching.mismatch import semantic_excess
 from matching.reloc_compare import RelocComparer
@@ -39,19 +40,16 @@ class _Side:
     """One function with its linker-written fields zeroed."""
 
     def __init__(
-        self, record: SliceRecord, adapter: ArchAdapter, *, is_code: bool, known: KnownSymbols | None = None
+        self, record: SliceRecord, adapter: ArchAdapter, *, known: KnownSymbols | None = None
     ) -> None:
         self.record, self.adapter, self.known = record, adapter, known
-        self.relocs = record.relocs
         self.code = record.raw_bytes
-        if is_code and self.relocs:
-            self.relocs = adapter.checked_sites(
-                self.code, self.relocs, linked=record.linked, base_va=record.va)
+        self.relocs = verified_sites(adapter, record, self.code, known)
         self.masked = self._without_fields(self.code)
 
     def _without_fields(self, code: bytes) -> bytes:
         sites = self.relocs
-        if self.adapter.name in ("ppc_64_be", "x86_64", "mips_32_le"):
+        if self.adapter.name in (*ARM_ARCHES, "ppc_64_be", "x86_64", "mips_32_le", "mips_32_be"):
             sites = tuple(s for s in sites if s.target_kind != "invalid")
         masked = bytearray(self.adapter.mask_relocs(code, sites))
         for site in sites:
@@ -197,20 +195,22 @@ def verify_slice(
     So they are left out where the sizes differ; anything else at the end, `int3` too, is compared.
     Give the same `sides` with every candidate for a target, so that it is decoded only once.
     `probe` names what moved code of a linked target refers to. It is for the listing alone.
-    `known_symbols` give the linked addresses of an object's names; a linked target has its own.
+    `known_symbols` can also prove named destinations in a stripped ARM image.
     """
     started = time.perf_counter()
     if target.size != compiled.size:
         target, compiled = _without_alignment(target), _without_alignment(compiled)
     same_arch = target.arch == compiled.arch or get_adapter(target.arch) is get_adapter(compiled.arch)
+    if same_arch and target.linked and target.arch in ARM_ARCHES:
+        target = direct_target(target, compiled, known_symbols)
+    sides = None if target.linked and known_symbols else sides
     ours = sides.get(target) if sides is not None else None
     if ours is None:
-        ours = _Side(target, arch_adapter or get_adapter(target.arch), is_code=target.executable)
+        ours = _Side(target, arch_adapter or get_adapter(target.arch), known=known_symbols)
         if sides is not None:
             sides[target] = ours
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
-    known = None if target.linked else known_symbols
-    theirs = _Side(compiled, adapter, is_code=compiled.executable, known=known)
+    theirs = _Side(compiled, adapter, known=None if target.linked and not compiled.linked else known_symbols)
     same_bytes = same_arch and ours.masked == theirs.masked
     found = _compare_references(ours, theirs)
     exact_bytes = same_bytes and not found.wrong_register
@@ -249,7 +249,7 @@ def _bare_listing(target: _Side, compiled: _Side) -> Listing:
             pair = int.from_bytes(kept), int.from_bytes(compiled.masked[part])
             patterns[insn.size].add(pair)
     record = dataclasses.replace(target.record, relocs=())
-    bare = _Side(record, target.adapter, is_code=record.executable)
+    bare = _Side(record, target.adapter)
     inner = {
         field.offset for field in bare.fields if 0 < field.target - bare.record.va < bare.record.size
     }

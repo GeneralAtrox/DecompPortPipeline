@@ -8,6 +8,7 @@ from __future__ import annotations
 import struct
 from collections.abc import Collection, Mapping
 
+from arch import mips
 from core.schema import RelocSite
 from formats import BinaryImage
 from matching.ppc_flow import written
@@ -16,6 +17,19 @@ SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
 SMALL_DATA_REGISTERS = (2, 13)  # .sdata2 and .sdata
 HIGH_HALF = {"R_PPC_ADDR16_HA": 0x8000, "R_PPC_ADDR16_HI": 0}  # what is added before the shift
 _START_UP_BYTES = 32
+
+
+def gp_evidence(image: BinaryImage, symbols, gp_base: int | None) -> int | None:
+    if image.arch not in (*mips.PROFILES, mips.BIG):
+        return None
+    anchors = {s.va for s in image.symbols if s.name == "_gp"
+               and (s.section_index is not None or s.storage_class == "absolute")}
+    anchors.update(symbols.get("_gp", ()))
+    if gp_base is not None:
+        anchors.add(gp_base)
+    if initial := getattr(image, "gp0", 0):
+        anchors.add(initial)
+    return mips.gp_evidence(anchors)
 
 
 def small_data_register(code: bytes, offset: int) -> int:

@@ -15,9 +15,10 @@ from formats.base import (
 )
 from formats.win32_eh import eh_extent_problem, exception_site
 from matching.address_proof import ABSOLUTE_KINDS
+from matching.field_proof import ARM_ARCHES, arm_addresses, checked
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.linked_addrs import (
-    HIGH_HALF as _HIGH, SMALL_DATA_KIND, SMALL_DATA_REGISTERS, join_halves as _join_halves,
+    gp_evidence, HIGH_HALF as _HIGH, SMALL_DATA_KIND, SMALL_DATA_REGISTERS, join_halves as _join_halves,
     signed16 as _signed16, small_data_bases as _small_data_bases, small_data_register,
 )
 from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
@@ -88,16 +89,7 @@ class LinkedTarget:
             for name, offset in _THREAD_BLOCK.items():
                 self._vas_of.setdefault(name, {offset})
         self._bases = _small_data_bases(image, self._vas_of) if image.arch == "ppc_32_be" else {}
-        self._gp = None
-        if image.arch in mips.PROFILES:
-            anchors = {s.va for s in image.symbols if s.name == "_gp"
-                       and (s.section_index is not None or s.storage_class == "absolute")}
-            anchors.update(self._vas_of.get("_gp", ()))
-            if gp_base is not None:
-                anchors.add(gp_base)
-            if initial := getattr(image, "gp0", 0):
-                anchors.add(initial)
-            self._gp = mips.gp_evidence(anchors)
+        self._gp = gp_evidence(image, self._vas_of, gp_base)
 
     def slice_for(
         self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None
@@ -109,6 +101,9 @@ class LinkedTarget:
         """
         name = compiled.symbol_id
         va = self._address_of(name) if va is None else va
+        tagged = va
+        if va is not None and self.image.arch in ("arm_32_le", "thumb_32_le"):
+            va &= ~1
         size = self._size_at(name, va) if size is None else size
         if va is None or size is None or size <= 0:
             missing = "address" if va is None else "size"
@@ -117,8 +112,8 @@ class LinkedTarget:
         code = section.read(va - section.va, size)
         data = not section.executable and not compiled.executable
         sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name,
-                                   data=data, candidate=(compiled.raw_bytes, compiled.va))
-        result = self.image.slice_va(va, size, name, sites)
+                                   data=data, candidate=(compiled.raw_bytes, compiled.va, tagged))
+        result = self.image.slice_va(tagged, size, name, sites)
         return dataclasses.replace(result, gp_base=self._gp) if self._gp is not None else result
 
     def _address_of(self, name: str) -> int | None:
@@ -147,7 +142,7 @@ class LinkedTarget:
 
     def _describe_all(
         self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str,
-        *, data: bool = False, in_eh: bool = False, candidate: tuple[bytes, int] = (b"", 0),
+        *, data: bool = False, in_eh: bool = False, candidate: tuple[bytes, int, int] = (b"", 0, 0),
     ) -> list[RelocSite]:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
@@ -182,6 +177,8 @@ class LinkedTarget:
                 base, size = address - site.addend & self._wrap, len(made.target_const_bytes)
                 if not self._is_whole_table(base, size, span, others):
                     made = dataclasses.replace(made, target_const_bytes_b64=None, target_relocs=())
+            if self.image.arch in ARM_ARCHES and address is not None:
+                made = dataclasses.replace(made, symbol_va=(address - made.addend) & self._wrap)
             found.append(made)
         return found
 
@@ -206,17 +203,20 @@ class LinkedTarget:
 
     def _addresses(
         self, code: bytes, va: int, sites: Sequence[RelocSite],
-        recorded: Mapping[int, RelocSite], data: bool, candidate: tuple[bytes, int],
+        recorded: Mapping[int, RelocSite], data: bool, candidate: tuple[bytes, int, int],
     ) -> tuple[dict[int, int], set[int]]:
         """Resolved addresses including addends, and offsets whose instructions contradict the sites."""
         found, halves, invalid = {}, [], set()
-        if sites and not data:
-            for (raw, base), linked in (((code, va), True), (candidate, False)):
+        if sites:
+            adapter = get_adapter(self.image.code_arch(candidate[2] if candidate[0] else va))
+            for (raw, base), linked in (((code, va), True), (candidate[:2], False)):
                 if raw:
-                    checked = self._adapter.checked_sites(raw, sites, linked=linked, base_va=base)
-                    invalid.update(s.offset for s in checked if s.target_kind == "invalid")
-            if self.image.arch in mips.PROFILES:
-                found.update(mips.linked_addresses(code, sites, self._gp, va))
+                    rows = checked(adapter, raw, sites, base, linked, data)
+                    invalid.update(s.offset for s in rows if s.target_kind == "invalid")
+            if adapter.name in ARM_ARCHES:
+                return arm_addresses(adapter, code, sites, va, data), invalid
+            if isinstance(adapter, mips.MipsAdapter) and not data:
+                found.update(adapter.addresses(code, sites, self._gp, va))
         absolute = data and (self.image.arch != "x86_32" or all(s.kind in ABSOLUTE_KINDS for s in sites))
         fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}
@@ -255,7 +255,7 @@ class LinkedTarget:
     ) -> RelocSite:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:
-            strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *mips.PROFILES)
+            strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *mips.PROFILES, mips.BIG, *ARM_ARCHES)
             kind = "invalid" if strict else "address"
             return RelocSite(site.offset, site.kind, kind, _UNKNOWN)
         at_end = site.target_kind == "self" and address == span.stop

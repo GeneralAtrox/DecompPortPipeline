@@ -11,6 +11,7 @@ from functools import cached_property
 from typing import Iterable, Mapping, Sequence
 
 from arch import get_adapter, has_adapter
+from arch.arm import THUMB
 from core.schema import RelocSite, SliceRecord
 from formats.base import (
     SCALAR_DELETE,
@@ -234,14 +235,14 @@ class ObjectUnit:
         recorded = self.relocs_by_section.get(section.index, ())
         sites = tuple(self._resolve(reloc, _Walk(*frame), 0) for reloc in recorded)
         code, padding = section.read(0, section.size), symbol.alignment_nops
-        return self.arch, self.format_name, section.name, section.va, code, padding, sites
+        return THUMB if symbol.is_thumb else self.arch, self.format_name, section.name, section.va, code, padding, sites
 
     def _slice(self, symbol: SymbolDef, section: SectionView, size: int) -> SliceRecord:
         start = symbol.offset
         code = section.read(start, size)
         sites = self._references(section, start, code, symbol.name)
         return make_slice(
-            self.arch, section, code, section.va + start, symbol.name, sites, self.build_id,
+            THUMB if symbol.is_thumb else self.arch, section, code, section.va + start, symbol.name, sites, self.build_id,
             self.binary_id, alignment_nops=symbol.alignment_nops,
         )
 
@@ -259,7 +260,7 @@ class ObjectUnit:
         ]
         sites = [self._resolve(reloc, context(), depth) for reloc in recorded]
         if section.executable and (walk is None or self.arch == "x86_32"):
-            adapter = get_adapter(self.arch)
+            adapter = get_adapter(THUMB if walk is None and self.symbol(name).is_thumb else self.arch)
             taken = covered_bytes(adapter, sites)
             at_offset = {reloc.offset: i for i, reloc in enumerate(recorded)}
             wrap = 1 << (64 if "_64" in self.arch else 32)

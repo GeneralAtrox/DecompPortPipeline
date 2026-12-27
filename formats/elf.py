@@ -12,7 +12,7 @@ from elftools.construct import ConstructError
 from elftools.elf import enums
 from elftools.elf.elffile import ELFFile
 
-from arch import ArchError
+from arch import ArchError, get_adapter, has_adapter
 from core.schema import RelocSite
 from formats.archive import archive_members
 from formats.base import (
@@ -24,6 +24,7 @@ from formats.base import (
     StorageClass,
     SymbolDef,
     address_site,
+    bad_site_offsets,
     c_string,
     take,
 )
@@ -42,9 +43,12 @@ _MACHINES = {
     40: ("arm", enums.ENUM_RELOC_TYPE_ARM),
     42: ("sh", SH_KINDS),
     62: ("x86", enums.ENUM_RELOC_TYPE_x64),
-    183: ("arm", enums.ENUM_RELOC_TYPE_AARCH64),
+    183: ("arm", {**enums.ENUM_RELOC_TYPE_AARCH64, "R_AARCH64_LDST128_ABS_LO12_NC": 299}),
 }
 _PCREL_BIAS = {
+    "R_ARM_CALL": 8, "R_ARM_JUMP24": 8, "R_ARM_LDR_PC_G0": 8,
+    "R_ARM_THM_CALL": 4, "R_ARM_THM_JUMP24": 4, "R_ARM_THM_PC8": 4, "R_ARM_THM_PC12": 4,
+    "R_ARM_THM_JUMP11": 4, "R_ARM_THM_JUMP8": 4,
     "R_MIPS_PC16": 4,  # branches count from the address of the delay slot
     "R_386_PC32": 4, "R_386_PLT32": 4, "R_386_PC16": 2, "R_386_PC8": 1,
     "R_X86_64_PC32": 4, "R_X86_64_PLT32": 4, "R_X86_64_GOTPCREL": 4, "R_X86_64_GOTPCRELX": 4,
@@ -201,6 +205,9 @@ class _ElfReader:
                 storage, size = "section", 0
             text = c_string(strings, name, "symbol name") if name else ""
             base = section.va if section else 0
+            thumb = self.header.e_machine == "EM_ARM" and kind == _STT_FUNC and bool(value & 1)
+            if thumb:
+                value &= ~1
             offset = value if relocatable else value - base
             symbols[index] = SymbolDef(
                 name=text or (section.name if section else ""),
@@ -210,7 +217,7 @@ class _ElfReader:
                 va=base + offset,
                 size=size,
                 storage_class=storage,
-                is_function=kind == _STT_FUNC,
+                is_function=kind == _STT_FUNC, is_thumb=thumb,
                 is_comdat=bool(section and section.is_comdat),
                 is_weak=binding == _STB_WEAK,
             )
@@ -287,6 +294,12 @@ def parse_elf_object(data: bytes, binary_id: str = "", build_id: str = "") -> Ob
             state = symbol.storage_class if symbol.section_index is None else "defined"
             state = "extern" if state in ("undefined", "common") else state
             sites.append(RelocSite(offset, kind, state, symbol.name, addend))
+    if has_adapter(reader.arch):
+        adapter = get_adapter(reader.arch)
+        for number, sites in relocs.items():
+            section = sections[number]
+            if bad := bad_site_offsets(adapter, sites, section.size):
+                raise FormatError(f"invalid or overlapping relocation at {section.name}+{min(bad):#x}")
     unit = ObjectUnit(
         format_name="elf",
         arch=reader.arch,

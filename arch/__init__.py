@@ -8,6 +8,8 @@ from arch.base import (
     InsnView as InsnView,
     PcRelField as PcRelField,
 )
+from arch.arm import ArmAdapter
+from arch.arm64 import Arm64Adapter
 from arch.m68k import M68kAdapter
 from arch.mips import MipsAdapter, PROFILES
 from arch.ppc import PpcAdapter
@@ -27,6 +29,10 @@ _ADAPTERS: dict[str, ArchAdapter] = {
         ShAdapter("sh4_le"),
         M68kAdapter(),
         MipsAdapter(),
+        MipsAdapter(big=True),
+        ArmAdapter(),
+        ArmAdapter(thumb=True),
+        Arm64Adapter(),
     )
 }
 _ADAPTERS.update(dict.fromkeys(PROFILES, _ADAPTERS["mips_32_le"]))

@@ -7,8 +7,9 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Literal, Sequence
 
-from arch import ArchAdapter, get_adapter
-from arch.ppc import relocation_width
+from arch import ArchAdapter, ArchError, get_adapter
+from arch.arm import ARM, THUMB
+from arch.ppc import instruction_offset_ok, relocation_width
 from core.schema import RelocSite, SliceRecord
 
 Endianness = Literal["little", "big"]
@@ -65,6 +66,7 @@ class SymbolDef:
     weak_default: str | None = None  # what an undefined weak external falls back to
     alignment_nops: int = 0  # bytes at the end of a COMDAT function that are only padding
     dropped_padding: int = 0  # bytes behind any other function that are left out of `size`
+    is_thumb: bool = False
 
     def sized(self, size: int, alignment_nops: int, dropped_padding: int) -> SymbolDef:
         """A copy with these changed. `dataclasses.replace` takes three times as long, which
@@ -72,7 +74,7 @@ class SymbolDef:
         return SymbolDef(
             self.name, self.section, self.section_index, self.offset, self.va, size,
             self.storage_class, self.is_function, self.is_comdat, self.is_weak,
-            self.weak_default, alignment_nops, dropped_padding,
+            self.weak_default, alignment_nops, dropped_padding, self.is_thumb,
         )  # fmt: skip
 
 
@@ -107,6 +109,36 @@ def covered_bytes(adapter: ArchAdapter, relocs: Iterable[RelocSite]) -> set[int]
     return covered
 
 
+def bad_site_offsets(
+    adapter: ArchAdapter, sites: Sequence[RelocSite], size: int, base: int = 0
+) -> set[int]:
+    """Check complete write extents, including collisions across relocation tables."""
+    bad, end, previous = set(), 0, 0
+    for site in sorted(sites, key=lambda s: s.offset):
+        at, kind = site.offset, site.kind
+        try:
+            width = (relocation_width(kind) if kind.startswith("R_PPC")
+                     else len(adapter.reloc_field(kind, at)[1]))
+        except ArchError:
+            # Preserve parsed metadata for relocations without a verification adapter.
+            width = {"R_ARM_ABS8": 1, "R_ARM_ABS16": 2, "R_AARCH64_ABS16": 2,
+                     "R_AARCH64_PREL16": 2, "R_AARCH64_PREL64": 8}.get(kind, 4)
+        alignment = 1
+        if kind.startswith("R_ARM_THM_"):
+            alignment = 2
+        elif kind.startswith(("R_ARM_", "R_AARCH64_", "R_MIPS_")):
+            alignment = min(width, 4)
+        if kind.startswith("R_PPC") and not instruction_offset_ok(kind, at):
+            bad.add(at)
+        if (base + at) % alignment or at + width > size:
+            bad.add(at)
+        if at < end:
+            bad.update((previous, at))
+        if at + width > end:
+            previous, end = at, at + width
+    return bad
+
+
 def make_slice(
     arch: str,
     section: SectionView,
@@ -125,7 +157,10 @@ def make_slice(
     stack, saved = 0, ()
     if section.executable:
         adapter = get_adapter(arch)
-        adapter.mask_relocs(code, relocs)  # raises for an unknown kind or a field cut in two
+        for site in relocs:
+            start, mask = adapter.reloc_field(site.kind, site.offset)
+            if start + len(mask) > len(code):
+                raise ArchError(f"{site.kind} at {site.offset:#x} runs past the end of the code")
         frame = adapter.analyze_frame(code, relocs)
         stack, saved = frame.stack_size, frame.saved_regs
     return SliceRecord(
@@ -174,6 +209,11 @@ class BinaryImage:
         section = self.section_at(va, size)
         return section.read(va - section.va, size)
 
+    def code_arch(self, va: int) -> str:
+        if self.arch == ARM and (va & 1 or any(s.is_thumb and s.va == va for s in self.symbols)):
+            return THUMB
+        return self.arch
+
     def slice_va(
         self, va: int, size: int, symbol_id: str, relocs: Sequence[RelocSite] | None = None
     ) -> SliceRecord:
@@ -184,12 +224,15 @@ class BinaryImage:
         `address`. Absolute addresses in a file without relocation records cannot be detected.
         Targets carry no constant bytes: an image does not say where a constant ends.
         """
+        arch = self.code_arch(va)
+        if arch == THUMB:
+            va &= ~1
         section = self.section_at(va, size)
         code = section.read(va - section.va, size)
         sites = list(relocs or ())
         fixups = self.fixups_in(va, size)
         if section.executable or sites or fixups:
-            adapter = get_adapter(self.arch)
+            adapter = get_adapter(arch)
             taken = covered_bytes(adapter, sites)
             sites += [site for site in fixups if taken.isdisjoint(covered_bytes(adapter, [site]))]
         if section.executable:
@@ -199,7 +242,7 @@ class BinaryImage:
                 if not inside and taken.isdisjoint(field.byte_range):
                     sites.append(address_site(field.offset, field.kind, field.target))
         return make_slice(
-            self.arch,
+            arch,
             section,
             code,
             va,

@@ -197,6 +197,7 @@ class RelocSite(Record):
     has_vector_twin: bool = False
     is_local: bool = False
     target_section: str | None = None
+    symbol_va: int | None = None  # linked symbol base for rechecking decoded ARM addresses
 
     def __post_init__(self) -> None:
         require(self.offset >= 0, "relocation offset is negative")

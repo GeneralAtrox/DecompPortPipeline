@@ -19,6 +19,7 @@ from matching.fast_verify import VerifyReport, verify_slice
 from matching.jump_flow_plants import flow_faults, sound_flows
 from matching.jump_table_plants import compilers, sound_tables, table_faults
 from matching.address_plants import address_controls, address_faults
+from matching.nintendo_plants import nintendo_controls, nintendo_faults
 from matching.past_end_plants import past_end_controls, past_end_faults
 from matching.verify_input_plants import input_controls, input_faults
 from matching.win32_plants import win32_controls, win32_faults
@@ -361,7 +362,6 @@ def correct_answers() -> dict[str, tuple[SliceRecord, SliceRecord]]:
 
 
 def run_planted_self_test() -> dict:
-    """`passed` is true only if every fault is rejected and every correct answer accepted."""
     rows = {
         (gate, arch): {"gate": gate, "fault": text, "arch": arch, "planted": 0, "rejected": 0}
         for gate, text in GATES.items()
@@ -376,20 +376,22 @@ def run_planted_self_test() -> dict:
         row["rejected"] += rejected
         if not rejected:
             survived.append(f"gate {fault.gate} {fault.arch}: {fault.name}")
-    for arch, name, rejected in (*past_end_faults(), *address_faults(), *input_faults(), *win32_faults()):
+    for arch, name, rejected in itertools.chain(
+        past_end_faults(), address_faults(), input_faults(), win32_faults(), nintendo_faults()
+    ):
+        rows.setdefault((2, arch), dict(gate=2, fault=GATES[2], arch=arch, planted=0, rejected=0))
         rows[2, arch]["planted"] += 1
         rows[2, arch]["rejected"] += rejected
         if not rejected:
             survived.append(f"gate 2 {arch}: {name}")
     answers = {name: verify_slice(*pair).verified for name, pair in correct_answers().items()}
     answers |= past_end_controls() | address_controls() | input_controls() | _mismatch_controls()
-    answers |= win32_controls()
+    answers |= win32_controls() | nintendo_controls()
     refused = [name for name, accepted in answers.items() if not accepted]
     unplanted = [f"gate {gate} {arch}" for (gate, arch), row in rows.items() if not row["planted"]]
     return {
         "passed": not (survived or refused or unplanted),
-        "planted": sum(row["planted"] for row in rows.values()),
-        "rejected": sum(row["rejected"] for row in rows.values()),
+        **{key: sum(row[key] for row in rows.values()) for key in ("planted", "rejected")},
         "survived": survived,
         "correct_answers": len(answers),
         "correct_answers_refused": refused,

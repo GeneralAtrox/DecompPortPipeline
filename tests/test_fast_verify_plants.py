@@ -37,15 +37,13 @@ def replaced(record: SliceRecord, index: int, **changes) -> SliceRecord:
     return dataclasses.replace(record, relocs=tuple(relocs))
 
 
-# --- the built-in self-test -------------------------------------------------------------------
-
-
 @pytest.mark.plant
 def test_plant_every_gate_rejects_its_faults(capsys):
     assert dp.main(["verify", "--plant", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     rows = {(row["gate"], row["arch"]): row for row in result["gates"]}
-    assert set(rows) == {(g, a) for g in range(1, 6) for a in ("x86_32", "ppc_32_be")}
+    extra = {(2, a) for a in ("arm_32_le", "thumb_32_le", "arm_64_le", "mips_32_be")}
+    assert set(rows) == extra | {(g, a) for g in range(1, 6) for a in ("x86_32", "ppc_32_be")}
     assert all(row["planted"] == row["rejected"] > 0 for row in rows.values())
     assert not result["survived"] and not result["correct_answers_refused"]
 
