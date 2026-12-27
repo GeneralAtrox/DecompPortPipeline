@@ -12,8 +12,8 @@ from pathlib import Path
 from projects.base import AdapterError, read_input
 
 _SYMBOL = re.compile(
-    r"^(?P<name>\S+) = (?P<section>[^:]+):0x(?P<va>[0-9A-Fa-f]+); // type:(?P<type>\w+)"
-    r"(?: size:0x(?P<size>[0-9A-Fa-f]+))?",
+    r"^(?P<name>\S+) = (?P<section>[^:\n]+):0x(?P<va>[0-9A-Fa-f]+); // type:(?P<type>\w+)"
+    r"(?: size:0x(?P<size>[0-9A-Fa-f]+))?(?P<attributes>[^\n]*)",
     re.MULTILINE,
 )
 _SPLIT_UNIT = re.compile(r"^([^\s:][^:\n]*):\s*$", re.MULTILINE)
@@ -78,10 +78,15 @@ def units_of_splits(path: Path) -> list[str]:
     return [name for name in _SPLIT_UNIT.findall(read_input(path)) if name != "Sections"]
 
 
+def symbol_rows(path: Path) -> Iterator[re.Match[str]]:
+    """All DTK definitions, retaining section, scope and repeated local names."""
+    return _SYMBOL.finditer(read_input(path))
+
+
 def symbols_of(path: Path) -> dict[str, Symbol]:
     """A symbols.txt by name. Of a name that stands there twice the first is taken."""
     found: dict[str, Symbol] = {}
-    for match in _SYMBOL.finditer(read_input(path)):
+    for match in symbol_rows(path):
         size = int(match["size"] or "0", 16)
         entry = Symbol(int(match["va"], 16), size, match["type"] == "function")
         found.setdefault(match["name"], entry)
@@ -92,7 +97,7 @@ def symbol_vas_of(path: Path) -> dict[str, set[int]]:
     """All addresses of each name in a symbols.txt. A constant that a header puts into many files is
     there once for each of them."""
     found: dict[str, set[int]] = {}
-    for match in _SYMBOL.finditer(read_input(path)):
+    for match in symbol_rows(path):
         found.setdefault(match["name"], set()).add(int(match["va"], 16))
     return found
 

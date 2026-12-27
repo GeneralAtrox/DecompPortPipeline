@@ -746,6 +746,7 @@ D:\DecompilePipeline\
     ├── test_broker_and_starter.py
     ├── test_bw1_rank4.py
     ├── test_bw1_coff_data.py       # Versioned writable definitions and change-aware COFF placement
+    ├── test_bw1_data_lint.py       # Shared COFF definitions and per-unit VC6 iostream storage
     ├── test_bw1_build.py
     ├── test_dossier_constants.py
     ├── test_reloc_initializers.py
