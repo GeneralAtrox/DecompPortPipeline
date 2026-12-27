@@ -133,6 +133,59 @@ def test_conditional_recipe_refused(work, branch, assignment):
 
 
 @pytest.mark.plant
+@pytest.mark.parametrize("unit, table", [
+    ("LHAudio/File.cpp", "cflags_lhaudio"), ("Lionhead/Log.cpp", "cflags_lhlog"),
+])
+@pytest.mark.parametrize("source, mutation", [
+    ("cflags_base", 'cflags_base = ["/O1" if f == "/O2" else f for f in cflags_base]'),
+    ("list(cflags_base)", 'cflags_base.append("/O1")'),
+    ("cflags_base if enabled else []", 'cflags_base.append("/O1")'),
+    ("{f for f in cflags_base}", 'cflags_base.append("/O1")'),
+    ("{f: f for f in cflags_base}", 'cflags_base.append("/O1")'),
+    ("cflags_base", 'cflags_base.append("/Gy")'),
+    ("cflags_base", 'cflags_base = ["/Z7" if f == "/Zi" else f for f in cflags_base]'),
+])
+def test_inherited_conditional_flags_refused(work, unit, table, source, mutation):
+    text = f"""
+cflags_base = ["/Zi", "/GR", "/O2"]
+if config.version == "BW1W120":
+    {mutation}
+shared = {source}
+cflags_lhaudio = [*(f.replace("old", "new") for f in shared if f != "/GR"), "/GX"]
+cflags_lhlog = [f for f in shared if f != "/GR"]
+""" + CONFIGURE.replace("cflags_audio", "cflags_lhaudio")
+    (work / "configure.py").write_text(text, encoding="utf-8")
+    (work / "build.ninja").write_text(NINJA, encoding="utf-8")
+    graph = Ninja(work, {**TREES, "BW1W130": TREES["BW1W120"]})
+    assert graph.for_unit("BW1W130", "Black/Other.cpp").compiler == "ICC/5.0.1"
+    with pytest.raises(AdapterError, match=f"unknown flag override for {table}"):
+        graph.for_unit("BW1W120", unit)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("mutation", [
+    "other, cflags_audio = pair", "[other, [*cflags_audio]] = pair",
+    "cflags_audio[:] = replacement", "cflags_audio[i] = flag", "cflags_audio[i] += suffix",
+    "del cflags_audio[i]", "result = cflags_audio.append('/Gy')", "cflags_audio.extend(more)",
+    "cflags_audio.insert(0, flag)", "removed = cflags_audio.pop()", "cflags_audio.remove(flag)",
+    "cflags_audio.clear()", "cflags_audio.sort()", "cflags_audio.reverse()",
+    "cflags_audio.update(more)", "cflags_audio.setdefault(key, value)",
+])
+def test_nested_conditional_flag_mutation_refused(work, mutation):
+    text = CONFIGURE + f"""
+if outer:
+    if first:
+        pass
+    elif second:
+        {mutation}
+"""
+    (work / "configure.py").write_text(text, encoding="utf-8")
+    (work / "build.ninja").write_text(NINJA, encoding="utf-8")
+    with pytest.raises(AdapterError, match="unknown flag override for cflags_audio"):
+        Ninja(work, TREES).for_unit("BW1W120", "LHAudio/File.cpp")
+
+
+@pytest.mark.plant
 @pytest.mark.parametrize("build, unit, operand", [
     ("BW1W120", "Lionhead/Log.cpp", "Log.cpp"),
     ("BW1W130", "Black/Other.cpp", r"src\Black\Other.cpp"),

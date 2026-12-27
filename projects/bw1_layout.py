@@ -108,6 +108,28 @@ class CompileSettings:
     function_sections: bool
 
 
+_MUTATORS = frozenset("append extend insert pop remove clear sort reverse update setdefault".split())
+
+
+def _targets(target: ast.expr) -> Iterable[str]:
+    match target:
+        case ast.Tuple(elts=items) | ast.List(elts=items):
+            for item in items:
+                yield from _targets(item)
+        case ast.Starred(value=base) | ast.Subscript(value=base):
+            yield from _targets(base)
+        case ast.Name() | ast.Attribute():
+            yield ast.unparse(target)
+
+
+def _loads(value: ast.expr) -> Iterable[str]:
+    for node in ast.walk(value):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            yield node.id
+        elif isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load):
+            yield ast.unparse(node)
+
+
 class CompileTables:
     """Read the library defaults and object overrides without running the build script."""
 
@@ -117,9 +139,7 @@ class CompileTables:
                        if isinstance(n, ast.Assign) and len(n.targets) == 1}
         self.makers = {n.name: n for n in body if isinstance(n, ast.FunctionDef)}
         self.gy, self.debug, self.conditional = {}, {}, set()
-        for branch in body:
-            if isinstance(branch, ast.If):
-                self._overrides(branch, simple=True)
+        self._conditional_settings(body)
         self.units = {}
         for lib in getattr(self.values.get("config.libs"), "elts", ()):
             if not isinstance(lib, ast.Dict):
@@ -135,27 +155,58 @@ class CompileTables:
                 key = name.casefold()
                 self.units[key] = (entries, call) if key not in self.units else None
 
-    def _overrides(self, branch: ast.If, *, simple: bool) -> None:
-        # Only the two known, single-condition rewrites can be replayed. An
-        # else or nested condition also depends on the enclosing branch.
-        simple = simple and not branch.orelse
-        for statement in (*branch.body, *branch.orelse):
+    def _conditional_settings(self, body: list[ast.stmt]) -> None:
+        dependents = {}
+        for statement in body:
             match statement:
                 case ast.If():
-                    self._overrides(statement, simple=False)
+                    self._overrides(statement)
+                    continue
+                case ast.Assign(targets=targets, value=value):
+                    names = {name for t in targets for name in _targets(t)}
+                case ast.AnnAssign(target=t, value=ast.expr() as value) | ast.AugAssign(target=t, value=value):
+                    names = set(_targets(t))
+                case _:
+                    continue
+            # Check config.libs per recipe so an override cannot invalidate unrelated units.
+            names.discard("config.libs")
+            if names:
+                for source in _loads(value):
+                    dependents.setdefault(source, set()).update(names - {source})
+
+        # Even known rewrites can only be replayed on their own table. A derived
+        # expression may filter out or change the affected flags.
+        pending = list(self.conditional | self.gy.keys() | self.debug.keys())
+        while pending:
+            for name in dependents.get(pending.pop(), ()):
+                if name not in self.conditional:
+                    self.conditional.add(name)
+                    pending.append(name)
+
+    def _overrides(self, branch: ast.If) -> None:
+        # Only the two known, single-condition rewrites can be replayed. An
+        # else or nested condition also depends on the enclosing branch.
+        simple = not branch.orelse
+        for statement in (branch.test, *branch.body, *branch.orelse):
+            match statement:
                 case ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="append"),
-                                             args=[arg])):
-                    if simple and isinstance(arg, ast.Constant) and arg.value == "/Gy" and name not in self.gy:
-                        self.gy[name] = branch.test
-                    else:
-                        self.conditional.add(name)
+                                             args=[ast.Constant(value="/Gy")], keywords=[])) if (
+                        simple and name not in self.gy):
+                    self.gy[name] = branch.test
+                    continue
                 case ast.Assign(targets=[ast.Name(id=name)], value=expr) if (
                         simple and name not in self.debug and self._debug_override(name, expr)):
                     self.debug[name] = branch.test
-                case ast.Assign(targets=targets):
-                    self.conditional.update(ast.unparse(t) for t in targets)
-                case ast.AugAssign(target=t) | ast.AnnAssign(target=t):
-                    self.conditional.add(ast.unparse(t))
+                    continue
+            for node in ast.walk(statement):
+                match node:
+                    case ast.Assign(targets=targets) | ast.Delete(targets=targets):
+                        for target in targets:
+                            self.conditional.update(_targets(target))
+                    case ast.AugAssign(target=t) | ast.AnnAssign(target=t) | ast.NamedExpr(target=t):
+                        self.conditional.update(_targets(t))
+                    case ast.Call(func=ast.Attribute(value=base, attr=method)) if method in _MUTATORS:
+                        self.conditional.update(_targets(base))
 
     @staticmethod
     def _debug_override(name, expr):
@@ -171,9 +222,9 @@ class CompileTables:
     def _has_gy(self, node, build, depth=0):
         if depth > 12:
             raise ValueError("recursive flag table")
+        if depth == 0 and node is not None and not self.conditional.isdisjoint(_loads(node)):
+            raise ValueError(f"unknown flag override for {ast.unparse(node)}")
         if isinstance(node, ast.Name):
-            if node.id in self.conditional:
-                raise ValueError(f"unknown flag override for {node.id}")
             if node.id in self.gy:
                 return self._value(self.gy[node.id], build)
             node = self.values.get(node.id)
