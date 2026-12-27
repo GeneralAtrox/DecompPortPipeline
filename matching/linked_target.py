@@ -149,7 +149,7 @@ class LinkedTarget:
 
     def _describe_all(
         self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str,
-        *, data: bool = False,
+        *, data: bool = False, in_eh: bool = False,
     ) -> list[RelocSite]:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
@@ -171,7 +171,7 @@ class LinkedTarget:
                 found.append(RelocSite(site.offset, site.kind, "address", name))
                 continue
             register = small_data_register(code, start) if site.kind == SMALL_DATA_KIND else None
-            made = self._describe(site, address, span, symbol_id, register)
+            made = self._describe(site, address, span, symbol_id, register, in_eh=in_eh)
             if made.target_const_bytes and is_code_table(site, len(span)):
                 others = {
                     (addresses[one.offset] - one.addend & self._wrap) + size for one in sites
@@ -247,6 +247,7 @@ class LinkedTarget:
         span: range,
         symbol_id: str,
         register: int | None = None,
+        *, in_eh: bool = False,
     ) -> RelocSite:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:
@@ -262,7 +263,9 @@ class LinkedTarget:
         section = self._section(base, length)
         if self._tables:
             wanted, sizes = without_local_index(site.target_name), self._sizes_at.get(base, ())
-            problem = eh_extent_problem(wanted, length, sizes) if exception_site(site) else None
+            # Follow expanded contributions without requiring bodies for ordinary callees.
+            in_eh = exception_site(site) or (in_eh and site.target_kind in ("const", "data", "code"))
+            problem = eh_extent_problem(wanted, length, sizes) if in_eh else None
             if not problem and site.target_kind in ("const", "data"):
                 problem = self._tables.problem(base, wanted, length, sizes)
             if problem:
@@ -286,7 +289,7 @@ class LinkedTarget:
         content = section.read(base - section.va, length)
         try:
             nested = self._describe_all(site.target_relocs, content, base, span, symbol_id,
-                                        data=storage in ("const", "data"))
+                                        data=storage in ("const", "data"), in_eh=in_eh)
             starts = {self._adapter.reloc_field(s.kind, s.offset)[0] for s in nested}
             # Pointers in a .rel's data that the compiled object does not have.
             records = self._recorded(base, len(content)).items()

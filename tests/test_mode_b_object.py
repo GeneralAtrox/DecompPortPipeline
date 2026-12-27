@@ -10,7 +10,7 @@ from matching.fast_verify import verify_object_against_target, verify_slice
 from matching.linked_target import LinkedTarget
 from matching.win32_plants import EH_FAULTS, EH_SIZES, HANDLER, eh_linked, eh_object, eh_results, mode_b
 from symbols.debug_fixtures import CODE_VA
-from tests.binary_fixtures import COFF_COMDAT, COFF_TEXT, Sec, Sym, coff_object
+from tests.binary_fixtures import COFF_COMDAT, COFF_RDATA, COFF_TEXT, Sec, Sym, coff_object
 
 
 def linked(unit):
@@ -86,6 +86,17 @@ def test_missing_handler_evidence_is_not_proof_by_name():
     assert not verify_slice(record, missing).verified
 
 
+def with_selection(sections, names, selection):
+    raw = bytearray(coff_object(sections, names))
+    # Append the section definition's auxiliary record before the COFF string table.
+    table, count = struct.unpack_from("<II", raw, 8)
+    end = table + 18 * count
+    struct.pack_into("<I", raw, 12, count + 1)
+    raw[end - 1] = 1
+    raw[end:end] = struct.pack("<12xHB3x", 1, selection)
+    return parse_coff_object(bytes(raw), build_id="plant")
+
+
 @pytest.mark.plant
 @pytest.mark.parametrize("section", [".text$x", ".text"])
 @pytest.mark.parametrize("selection", [1, 2, 3, 5, 6])
@@ -93,15 +104,39 @@ def test_only_associative_coff_selection_supplies_an_owner(section, selection):
     main = Sec(".text", b"\x68\0\0\0\0\xc3", COFF_TEXT | COFF_COMDAT, ((1, 1, 6),))
     stub = Sec(section, b"\xc3", COFF_TEXT | COFF_COMDAT)
     names = [Sym("_f", 1, 0, True), Sym(HANDLER, 2, 0, True, True), Sym(section, 2, local=True)]
-    raw = bytearray(coff_object([main, stub], names))
-    # Append the section definition's auxiliary record before the COFF string table.
-    table, count = struct.unpack_from("<II", raw, 8)
-    end = table + 18 * count
-    struct.pack_into("<I", raw, 12, count + 1)
-    raw[end - 1] = 1
-    raw[end:end] = struct.pack("<12xHB3x", 1, selection)
-    unit = parse_coff_object(bytes(raw), build_id="plant")
+    unit = with_selection([main, stub], names, selection)
     assert mode_b(unit, unit).accepted == (selection == 5)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("selection", [1, 2, 3, 4, 5, 6])
+def test_rdata_states_require_associative_ownership(selection):
+    main = Sec(".text", b"\x68\0\0\0\0\xc3", COFF_TEXT | COFF_COMDAT, ((1, 1, 6),))
+    stub = Sec(".text", b"\xb8\0\0\0\0\xc3", COFF_TEXT, ((1, 2, 6),))
+    info = Sec(".rdata", bytes(28), COFF_RDATA, ((8, 3, 6),))
+    states = Sec(".rdata", bytes(16), COFF_RDATA | COFF_COMDAT)
+    names = [Sym("_f", 1, 0, True), Sym(HANDLER, 2, 0, True, True), Sym("_info", 3, local=True),
+             Sym("_states", 4, local=True), Sym(".rdata", 4, local=True)]
+    unit = with_selection([main, stub, info, states], names, selection)
+    assert mode_b(unit, unit).accepted == (selection == 5)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("fault", ["replaceable states", "short states"])
+def test_rdata_states_require_owner_and_full_extent_on_every_path(fault):
+    assert eh_results(rdata=True) == (True, True, True)
+    assert eh_results(fault, rdata=True) == (False, False, False)
+    report = verify_object_against_target(eh_linked(EH_SIZES), eh_object(fault, rdata=True),
+                                          "_f", va=CODE_VA, size=6)
+    reason = "wrong EH association for _states" if fault == "replaceable states" else "target sizes [16]"
+    assert report.exact_bytes and not report.exact_relocs and report.match_ratio < 1
+    assert reason in report.reloc_mismatches[0]
+
+
+def test_eh_sizes_stop_at_ordinary_callees():
+    known = (*EH_SIZES, (CODE_VA + 0x40, "_destroy", 1), (CODE_VA + 0x50, "_runtime", 1))
+    report = verify_object_against_target(eh_linked(known), eh_object(rdata=True), "_f", va=CODE_VA, size=6)
+    assert report.verified
 
 
 @pytest.mark.plant

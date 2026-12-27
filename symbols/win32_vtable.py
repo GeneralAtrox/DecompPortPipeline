@@ -109,12 +109,12 @@ class Win32Tables:
             return f"wrong vtable owner for {name} at {va:#x} (offset {owner.offset})"
         if decorated and tables and name not in tables and self.named.get(va) != name:
             return f"wrong vtable symbol {name} at {va:#x}"
+        # An independently bounded slot run takes precedence over stale symbol sizes.
+        if boundary is not None:
+            return None if length == boundary else f"vtable {name} has {length} bytes, RTTI shows {boundary}"
         known = {size for one, size in sizes if size > 0 and one == name}
         if not known:
             known = {size for one, size in sizes if size > 0 and one.startswith("??_7")}
-        # Ambiguous sizes cannot cancel a boundary established by the locator and slots.
-        if boundary is not None and length != boundary:
-            return f"vtable {name} has {length} bytes, RTTI shows {boundary}"
         if len(known) == 1 and (size := known.pop()) != length:
             return f"vtable {name} has {length} bytes, target has {size}"
         return None

@@ -69,8 +69,7 @@ def test_short_symbol_size_cannot_hide_a_second_rtti_slot(sizes):
     target = table_target(sizes=sizes, rtti=True)
     report = table_result(target, table_object((FIRST,)))
     assert report.exact_bytes and not report.exact_relocs and report.match_ratio < 1
-    # A single explicit size must agree too. Multiple sizes leave RTTI to settle the boundary.
-    assert table_result(target, table_object()).verified == (len(sizes) > 1)
+    assert table_result(target, table_object()).verified
 
 
 @pytest.mark.plant

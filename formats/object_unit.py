@@ -138,6 +138,7 @@ class _Walk:
     name: str
     seen: set[tuple[int, int]] = field(default_factory=set)
     expanded: dict[tuple[int, int, str], RelocSite] = field(default_factory=dict)
+    in_eh: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -310,14 +311,8 @@ class ObjectUnit:
         return twin is not None and twin.section_index is not None and not twin.is_weak
 
     def _describe(
-        self,
-        offset: int,
-        kind: str,
-        section: SectionView,
-        address: int,
-        symbol: SymbolDef | None,
-        walk: _Walk,
-        depth: int,
+        self, offset: int, kind: str, section: SectionView, address: int,
+        symbol: SymbolDef | None, walk: _Walk, depth: int,
     ) -> RelocSite:
         """Describe the target at `address` in `section`, which `symbol` names if it is known."""
         anchor = symbol.offset if symbol else address
@@ -337,6 +332,8 @@ class ObjectUnit:
             return RelocSite(offset, kind, "bss", name, addend, is_local=is_static)
         local_label = self.arch == "x86_32" and is_static and _INITIALIZER.fullmatch(name)
         eh = self.arch == "x86_32" and self.format_name == "coff" and contribution(section, name)
+        # Ordinary data can hold FuncInfo and unwind tables. Named callees remain functions.
+        eh = eh or (walk.in_eh and not section.executable)
         if eh and not belongs_to(section, walk.section, self._section_by_index):
             return RelocSite(offset, kind, "invalid", f"wrong EH association for {name}")
         if section.executable and not _is_anonymous(symbol) and not (local_label or eh):
@@ -357,6 +354,8 @@ class ObjectUnit:
             return RelocSite(offset, kind, "unexpanded", name, addend, is_local=is_static)
         walk.seen.add((section.index, low))
         content = section.read(low, high - low)
+        if eh and not walk.in_eh:
+            walk = dataclasses.replace(walk, in_eh=True)
         nested = tuple(self._references(section, low, content, name, walk, depth + 1))
         if nested and has_adapter(self.arch):
             content = get_adapter(self.arch).mask_relocs(content, nested)

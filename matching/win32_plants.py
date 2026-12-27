@@ -31,7 +31,7 @@ def _jump(offset, name):
     return RelocSite(offset, "IMAGE_REL_I386_REL32", "extern", name)
 
 
-def eh_object(fault="", *, shared=False, handler=HANDLER):
+def eh_object(fault="", *, shared=False, handler=HANDLER, rdata=False):
     """The stub loads FuncInfo, which points back to two states and their cleanup funclet."""
     stub = (b"\xb9" if fault == "handler" else b"\xb8") + bytes(4) + b"\xe9" + bytes(4)
     text = b"\xe9" + bytes(4) + stub
@@ -40,12 +40,16 @@ def eh_object(fault="", *, shared=False, handler=HANDLER):
     owner = None if shared else 1
     data_owner = 4 if fault == "association" else owner
     loose_code, loose_data = fault == "replaceable code", fault == "replaceable data"
+    # In the split layout neither FuncInfo nor its state table has an EH name or section.
+    info_name, state_index = (".rdata", 5) if rdata else (".xdata$x", 3)
+    info_offset = 0 if rdata else 16
+    info = data[16:] if rdata else data
     sections = (
         SectionView(1, ".text", 0, 6, 0, _PUSH, True, True, is_comdat=True),
         SectionView(2, ".text$x", 0, len(text), 0, text, True, True,
                     is_comdat=not shared, associated_with=None if loose_code else owner,
                     is_replaceable=loose_code),
-        SectionView(3, ".xdata$x", 0, len(data), 0, data, readonly=True,
+        SectionView(3, info_name, 0, len(info), 0, info, readonly=True,
                     is_comdat=not shared, associated_with=None if loose_data else data_owner,
                     is_replaceable=loose_data),
         SectionView(4, ".text", 0, 6, 0, _PUSH, True, True, is_comdat=True),
@@ -55,16 +59,22 @@ def eh_object(fault="", *, shared=False, handler=HANDLER):
         SymbolDef("_g", ".text", 4, 0, 0, 6, "external", True),
         SymbolDef(handler, ".text$x", 2, 5, 5, 5 if fault == "short handler" else 10, "static", True),
         SymbolDef("_cleanup", ".text$x", 2, 0, 0, 5, "static", True),
-        SymbolDef("_info", ".xdata$x", 3, 16, 16, 28, "static"),
-        SymbolDef("_states", ".xdata$x", 3, 0, 0, 8 if fault == "short states" else 16, "static"),
+        SymbolDef("_info", info_name, 3, info_offset, info_offset, 28, "static"),
+        SymbolDef("_states", info_name, state_index, 0, 0, 8 if fault == "short states" else 16, "static"),
         *(SymbolDef(n, None, None, 0, 0, 0, "undefined") for n in ("_destroy", "_bad", "_runtime")),
     )
     sites = {
         1: (_pointer(1, handler),), 4: (_pointer(1, handler),),
         2: (_jump(1, "_bad" if fault == "cleanup" else "_destroy"),
             _pointer(6, "_info"), _jump(11, "_runtime")),
-        3: (_pointer(12, "_cleanup"), _pointer(24, "_states")),
+        3: (_pointer(info_offset + 8, "_states"),),
     }
+    if rdata:
+        loose = fault == "replaceable states"
+        sections += (SectionView(5, ".rdata", 0, 16, 0, data[:16], readonly=True,
+                                 is_comdat=not shared, associated_with=None if loose else owner,
+                                 is_replaceable=loose),)
+    sites[state_index] = (_pointer(12, "_cleanup"), *sites.get(state_index, ()))
     if fault == "extern handler":
         undefined = SymbolDef(handler, None, None, 0, 0, 0, "undefined")
         sites = {1: (RelocSite(1, "IMAGE_REL_I386_DIR32", "extern", handler),)}
@@ -89,10 +99,11 @@ def mode_b(target, compiled, names=("_f",)):
     return judge_mode_b("a.obj", pairs, {"plant": frozenset(names)}, blocker, lambda _: False)
 
 
-def eh_results(fault="", shared=False):
-    target, compiled = eh_object(shared=shared), eh_object(fault, shared=shared)
+def eh_results(fault="", shared=False, *, rdata=False):
+    target = eh_object(shared=shared, rdata=rdata)
+    compiled = eh_object(fault, shared=shared, rdata=rdata)
     names = ("_f", "_g") if shared else ("_f",)
-    linked = eh_linked()
+    linked = eh_linked(EH_SIZES if rdata else ())
     objects = [verify_object_against_target(target, compiled, n) for n in names]
     images = [verify_object_against_target(linked, compiled, n, va=CODE_VA + 6 * i, size=6)
               for i, n in enumerate(names)]
@@ -134,6 +145,9 @@ def table_result(target, compiled):
 
 
 def win32_faults():
+    for fault in ("replaceable states", "short states"):
+        for path, accepted in zip(_PATHS, eh_results(fault, rdata=True)):
+            yield ARCH, f"EH .rdata {fault} ({path})", not accepted
     for fault in EH_FAULTS:
         for path, accepted in zip(_PATHS, eh_results(fault)):
             yield ARCH, f"EH {fault} ({path})", not accepted
@@ -142,8 +156,10 @@ def win32_faults():
         report = verify_object_against_target(target, eh_object(fault), "_f", va=CODE_VA, size=6)
         yield ARCH, f"EH {fault} (linked)", not report.exact_relocs
     for sizes in ((4,), (4, 12)):
-        report = table_result(table_target(sizes=sizes, rtti=True), table_object((FIRST,)))
-        yield ARCH, f"short vtable (RTTI with sizes {sizes})", not report.exact_relocs
+        target = table_target(sizes=sizes, rtti=True)
+        report = table_result(target, table_object((FIRST,)))
+        complete = table_result(target, table_object())
+        yield ARCH, f"short vtable (RTTI with sizes {sizes})", not report.exact_relocs and complete.verified
     for slots in ((FIRST, SECOND, FIRST), (SECOND, FIRST, FIRST)):
         report = table_result(table_target(sizes=()), table_object(slots))
         yield ARCH, f"unreadable vtable ({slots})", not report.exact_relocs
@@ -161,6 +177,10 @@ def win32_controls():
     return {
         "owned EH": all(eh_results()),
         "shared EH": all(eh_results(shared=True)),
+        "split .rdata EH": all(eh_results(rdata=True)),
+        **{f"complete RTTI vtable with sizes {sizes}":
+           table_result(table_target(sizes=sizes, rtti=True), table_object()).verified
+           for sizes in ((4,), (4, 12))},
         "sized vtable": table_result(table_target(), table_object()).verified,
         "RTTI vtable": table_result(table_target(sizes=(), rtti=True), table_object()).verified,
         "secondary vtable": table_result(table_target(sizes=(), rtti=True, name=SECONDARY, secondary=True),
