@@ -77,7 +77,14 @@ def _writes(word: int) -> int | None:
     """Destination GPR, zero for no write, None for a possible barrier."""
     op = word >> 26
     if op == 0:
+        # JALR writes its encoded rd before the delay slot. JR has no link.
+        if word & 63 == 8:
+            return 0
         return None if word & 63 in (12, 13) else word >> 11 & 31
+    if op == 3 or op == 1 and word >> 16 & 31 in (16, 17, 18, 19):
+        return 31
+    if op == 2 or _branch(word):
+        return 0
     if op in (40, 41, 42, 43, 44, 45, 46, 57, 58, 61, 62, 63):
         return 0
     if 8 <= op <= 15 or op in (24, 25) or op in _MEMORY:
@@ -85,7 +92,56 @@ def _writes(word: int) -> int | None:
     return None
 
 
-def split_addresses(code: bytes, sites: Sequence[RelocSite]) -> dict[int, int]:
+def _direct_fields(code: bytes, base_va: int) -> Iterator[PcRelField]:
+    for at, word in _words(code):
+        pc = base_va + at
+        if word >> 26 in (2, 3):
+            kind, target = JUMP, jump_target(word, pc)
+        elif _branch(word):
+            kind, target = BRANCH, (pc + 4 + 4 * _low(word)) & _WRAP
+        else:
+            continue
+        yield PcRelField(at, 4, kind, target, at + 4)
+
+
+def _local_edges(
+    code: bytes, sites: Sequence[RelocSite], base_va: int, linked: bool
+) -> dict[int, int]:
+    """Before linking, a relocated transfer holds an addend instead of its destination."""
+    reloc = {s.offset: s for s in sites if s.kind in (JUMP, BRANCH)} if not linked else {}
+    edges = {}
+    for field in _direct_fields(code, base_va):
+        if site := reloc.get(field.offset):
+            if site.target_kind != "self":
+                continue
+            target = site.addend
+        else:
+            target = (field.target - base_va) & _WRAP
+        if 0 <= target < len(code):
+            edges[field.offset] = target
+    return edges
+
+
+def _gp_end(code: bytes, sites: Sequence[RelocSite], base_va: int, linked: bool) -> int:
+    """The entry GP cannot be trusted after a possible write, including on a later iteration."""
+    for at, word in _words(code):
+        if _writes(word) in (None, 28):
+            break
+    else:
+        return len(code)
+    end = at + 4
+    # A taken transfer executes its slot first. Descending source order also covers
+    # chains of backward edges that carry a clobbered GP to progressively earlier uses.
+    edges = _local_edges(code, sites, base_va, linked)
+    for source, target in reversed(edges.items()):
+        if source >= end or source + 4 == at:
+            end = min(end, target)
+    return end
+
+
+def split_addresses(
+    code: bytes, sites: Sequence[RelocSite], *, base_va: int = 0, linked: bool = False
+) -> dict[int, int]:
     """A low operand must consume a live LUI of the same symbol and addend.
 
     A branch takes effect after its delay slot. Don't propagate register values into
@@ -94,9 +150,12 @@ def split_addresses(code: bytes, sites: Sequence[RelocSite]) -> dict[int, int]:
     halves = {s.offset: s for s in sites if s.kind in (HIGH, LOW)}
     if not halves:
         return {}
+    incoming = set(_local_edges(code, sites, base_va, linked).values())
     live, found = {}, {}
     delay = False
     for at, word in _words(code):
+        if at in incoming:
+            live.clear()
         site = halves.get(at)
         rs, rt = word >> 21 & 31, word >> 16 & 31
         if site and site.kind == LOW and rs in live and _compatible(LOW, word):
@@ -104,10 +163,7 @@ def split_addresses(code: bytes, sites: Sequence[RelocSite]) -> dict[int, int]:
             same_symbol = high.target_name == site.target_name and high.addend == site.addend
             if same_symbol and (word >> 26 != 13 or _low(word) >= 0):
                 found[at] = found[high.offset] = (bits + _low(word)) & _WRAP
-        transfer = _transfer(word)
-        if transfer:
-            live.pop(31, None)
-        elif (dest := _writes(word)) is None:
+        if (dest := _writes(word)) is None:
             live.clear()
         else:
             live.pop(dest, None)
@@ -115,15 +171,18 @@ def split_addresses(code: bytes, sites: Sequence[RelocSite]) -> dict[int, int]:
             live[rt] = site, (word & 0xFFFF) << 16
         if delay:
             live.clear()
-        delay = transfer
+        delay = _transfer(word)
     return found
 
 
-def linked_addresses(code: bytes, sites: Sequence[RelocSite], gp: int | None) -> dict[int, int]:
-    found = split_addresses(code, sites)
-    if gp is not None:
+def linked_addresses(
+    code: bytes, sites: Sequence[RelocSite], gp: int | None, base_va: int = 0
+) -> dict[int, int]:
+    found = split_addresses(code, sites, base_va=base_va, linked=True)
+    if gp is not None and any(s.kind == GP for s in sites):
+        end = _gp_end(code, sites, base_va, True)
         for site in sites:
-            if site.kind == GP and site.offset + 4 <= len(code):
+            if site.kind == GP and site.offset + 4 <= end:
                 word = struct.unpack_from("<I", code, site.offset)[0]
                 found[site.offset] = (gp + _low(word)) & _WRAP
     return found
@@ -151,15 +210,12 @@ class MipsAdapter(ArchAdapter):
         return offset, _MASKS[kind]
 
     def checked_sites(
-        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool
+        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool, base_va: int = 0
     ) -> Sequence[RelocSite]:
-        pairs = split_addresses(code, sites)
+        pairs = split_addresses(code, sites, base_va=base_va, linked=linked)
         gp_end = len(code)
         if any(s.kind == GP for s in sites):
-            for at, word in _words(code):
-                if not _transfer(word) and _writes(word) in (None, 28):
-                    gp_end = at + 4
-                    break
+            gp_end = _gp_end(code, sites, base_va, linked)
         checked = []
         for site in sites:
             at = site.offset
@@ -175,17 +231,7 @@ class MipsAdapter(ArchAdapter):
     def pcrel_fields(
         self, code: bytes, base_va: int, relocs: Sequence[RelocSite] = (), *, linked: bool = False
     ) -> list[PcRelField]:
-        fields = []
-        for at, word in _words(code):
-            pc = base_va + at
-            if word >> 26 in (2, 3):
-                kind, target = JUMP, jump_target(word, pc)
-            elif _branch(word):
-                kind, target = BRANCH, (pc + 4 + 4 * _low(word)) & _WRAP
-            else:
-                continue
-            fields.append(PcRelField(at, 4, kind, target, at + 4))
-        return fields
+        return list(_direct_fields(code, base_va))
 
     def analyze_frame(self, code: bytes, relocs: Sequence[RelocSite] = ()) -> FrameInfo:
         stack, saved, fp = 0, [], False

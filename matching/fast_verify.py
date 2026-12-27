@@ -45,7 +45,8 @@ class _Side:
         self.relocs = record.relocs
         self.code = record.raw_bytes
         if is_code and self.relocs:
-            self.relocs = adapter.checked_sites(self.code, self.relocs, linked=record.linked)
+            self.relocs = adapter.checked_sites(
+                self.code, self.relocs, linked=record.linked, base_va=record.va)
         self.masked = self._without_fields(self.code)
 
     def _without_fields(self, code: bytes) -> bytes:

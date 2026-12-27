@@ -68,7 +68,7 @@ class ArchAdapter(ABC):
     name: str
 
     def checked_sites(
-        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool
+        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool, base_va: int = 0
     ) -> Sequence[RelocSite]:
         """Mark incompatible instruction fields before the verifier masks their bytes."""
         return sites

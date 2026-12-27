@@ -117,7 +117,7 @@ class LinkedTarget:
         code = section.read(va - section.va, size)
         data = not section.executable and not compiled.executable
         sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name,
-                                   data=data, candidate=compiled.raw_bytes)
+                                   data=data, candidate=(compiled.raw_bytes, compiled.va))
         result = self.image.slice_va(va, size, name, sites)
         return dataclasses.replace(result, gp_base=self._gp) if self._gp is not None else result
 
@@ -147,7 +147,7 @@ class LinkedTarget:
 
     def _describe_all(
         self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str,
-        *, data: bool = False, in_eh: bool = False, candidate: bytes = b"",
+        *, data: bool = False, in_eh: bool = False, candidate: tuple[bytes, int] = (b"", 0),
     ) -> list[RelocSite]:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
@@ -205,18 +205,18 @@ class LinkedTarget:
         return int.from_bytes(section.read(va - section.va, ENTRY), self.image.endianness)
 
     def _addresses(
-        self, code: bytes, va: int, sites: Sequence[RelocSite], recorded: Mapping[int, RelocSite],
-        data: bool, candidate: bytes,
+        self, code: bytes, va: int, sites: Sequence[RelocSite],
+        recorded: Mapping[int, RelocSite], data: bool, candidate: tuple[bytes, int],
     ) -> tuple[dict[int, int], set[int]]:
         """Resolved addresses including addends, and offsets whose instructions contradict the sites."""
         found, halves, invalid = {}, [], set()
         if sites and not data:
-            for raw, linked in ((code, True), (candidate, False)):
+            for (raw, base), linked in (((code, va), True), (candidate, False)):
                 if raw:
-                    checked = self._adapter.checked_sites(raw, sites, linked=linked)
+                    checked = self._adapter.checked_sites(raw, sites, linked=linked, base_va=base)
                     invalid.update(s.offset for s in checked if s.target_kind == "invalid")
             if self.image.arch in mips.PROFILES:
-                found.update(mips.linked_addresses(code, sites, self._gp))
+                found.update(mips.linked_addresses(code, sites, self._gp, va))
         absolute = data and (self.image.arch != "x86_32" or all(s.kind in ABSOLUTE_KINDS for s in sites))
         fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}

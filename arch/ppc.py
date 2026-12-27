@@ -172,7 +172,7 @@ class PpcAdapter(ArchAdapter):
         self._decoders = DecoderPool(capstone.CS_ARCH_PPC, mode)
 
     def checked_sites(
-        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool
+        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool, base_va: int = 0
     ) -> Sequence[RelocSite]:
         if self.name not in ("ppc_32_be", "ppc_64_be"):
             return sites

@@ -765,6 +765,7 @@ D:\DecompilePipeline\
     ├── test_gc_rank8.py
     ├── test_gc_rank8_relocations.py
     ├── test_ps_rank9.py           # Synthetic PPC64, x86-64, MIPS32 LE, PS-X EXE, ELF and SDK proof gates
+    ├── test_ps_rank9_relocations.py # EIP-relative operands, MIPS link registers and incoming control flow
     ├── test_header_snapshot.py
     ├── test_mode_a_gates.py
     ├── test_mode_b_object.py

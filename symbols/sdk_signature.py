@@ -142,7 +142,8 @@ def _signature(
             relocs.append(RelocSite(site.offset - offset, site.kind, site.target_kind,
                                     site.target_name, site.addend))  # fmt: skip
     if adapter.name in ("mips_32_le", "ppc_64_be", "x86_64"):
-        if any(s.target_kind == "invalid" for s in adapter.checked_sites(code, relocs, linked=False)):
+        checked = adapter.checked_sites(code, relocs, linked=False, base_va=section.va + offset)
+        if any(s.target_kind == "invalid" for s in checked):
             return "incompatible relocation instruction"
     pattern = int.from_bytes(mask, "big")
     content = int.from_bytes(code, "big") & pattern, pattern

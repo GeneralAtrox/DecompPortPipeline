@@ -311,6 +311,25 @@ def test_signed_low_and_register_proof():
     assert not verify_slice(wrong, wrong).verified
 
 
+@pytest.mark.plant
+@pytest.mark.parametrize("arch,raw,sites,code,dest", [
+    (X64, bytes.fromhex("67 ff 15") + le(0), [site("R_X86_64_32", 3)],
+     bytes.fromhex("67 ff 15") + le(0x1000), 0x1000),
+    (MIPS, le(0x3C020000, 0x03201009, 0x8C430000), [site("R_MIPS_HI16"), site("R_MIPS_LO16", 8)],
+     le(0x3C028002, 0x03201009, 0x8C438000), VA + 0x8000),
+    (MIPS, le(0x0320E009, 0x8F820000), [site("R_MIPS_GPREL16", 4)],
+     le(0x0320E009, 0x8F820020), VA + 32),
+    (MIPS, le(0x10000002, 0, 0x3C020000, 0x8C430000), [site("R_MIPS_HI16", 8), site("R_MIPS_LO16", 12)],
+     le(0x10000002, 0, 0x3C028002, 0x8C438000), VA + 0x8000),
+], ids=["eip-absolute", "jalr-high", "jalr-gp", "skipped-high"])
+def test_r1_invalid_operand(arch, raw, sites, code, dest):
+    unit = record(arch, raw, sites)
+    target = linked(unit, code, dest, _gp=VA)
+    assert not verify_slice(target, unit).verified
+    assert target.relocs[-1].target_kind == "invalid"
+    assert not verify_slice(unit, unit).verified
+
+
 def psx(pc=VA, start=VA, size=8, bss=VA + 16, length=4, sp=VA + 64, delta=8):
     data = bytearray(0x800)
     data[:8] = b"PS-X EXE"
