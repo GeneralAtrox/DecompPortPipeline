@@ -204,6 +204,7 @@ def test_close_ends_the_child_of_a_script_that_died_first(work):
         assert child.is_running() and not backend.alive()
         backend.close()
         assert not child.is_running() and not folder.exists()
+        assert backend._folder is None and backend._process is None
     finally:
         if child.is_running():
             child.kill()

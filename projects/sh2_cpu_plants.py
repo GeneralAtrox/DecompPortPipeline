@@ -19,10 +19,11 @@ from compilers.sh2_cpu_plants import (
     small_game,
 )
 from core.stamp import short_temp_dir
-from matching.sh_fixtures import TEXT_VA
-from matching.sh_outcomes import Outcome
+from formats.elf import parse_elf_object
+from matching.sh_fixtures import TEXT_VA, Content, Fixture, write_elf
+from matching.sh_outcomes import Outcome, judged
 from matching.sh_plants import ShPlantResult, run_plants
-from matching.sh_verify import OPCODE, SIZE, ShIssue, ShReport
+from matching.sh_verify import CPU, OPCODE, SIZE, ShFunction, ShIssue, ShReport, ShTu, verify_sh_tu
 from projects.sh2_manifest import UnitResult, load_manifest, verify_manifest
 
 _FORBIDDEN = {
@@ -108,7 +109,27 @@ def _match_errors(cpu: str, *cases: Sequence[str]) -> list[str]:
     return found
 
 
+def instruction(word: int) -> Fixture:
+    # The object and image agree exactly. Only the selected CPU can disqualify the opcode.
+    code = word.to_bytes(2, "big") + bytes.fromhex("0009 000B 0009")
+    if word & 0xF0FF == 0x0023:  # braf does not return
+        code = code[:4]
+    tu = ShTu(TEXT_VA, TEXT_VA + len(code), (ShFunction("f", TEXT_VA),))
+    return Fixture(Content(code, {"f": 0}), write_elf, parse_elf_object, code, tu)
+
+
+def _forbidden_instructions() -> list[Outcome]:
+    found = []
+    for word in (0x0127, 0x312D, 0x3125, 0x0123, 0x0103, 0x4110, 0x012F, 0x8D00, 0x8F00):
+        fixture = instruction(word)
+        for flag in (SH1, "-cpu=sh1"):
+            report = verify_sh_tu(fixture.unit, fixture.image, fixture.tu, {}, flags=[flag])
+            found.append(judged(f"{flag} {word:#06x}", report, CPU, at=0, users=["f"]))
+    return found
+
+
 FAULTS = {
+    "sh2_instruction_on_sh1": _forbidden_instructions,
     "manifest_with_forbidden_flags": _forbidden,
     "verify_failure_as_opcode_mismatch": _failed_comparison,
 }

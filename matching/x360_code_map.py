@@ -27,7 +27,7 @@ class JumpTable:
     targets: tuple[int, ...]
     base: int = 0
     shift: int = 0
-    is_bounded: bool = True  # False where the end was found from the entries themselves
+    is_bounded: bool = True
 
     @property
     def size(self) -> int:
@@ -83,10 +83,17 @@ class _Registers:
         self._serial += 1
         self.gpr[register] = ("value", self._serial)
 
-    def step(self, word: int, following: int) -> None:
+    def step(self, word: int, taken: bool) -> None:
         """Take account of one instruction. Memory is only followed for what a second load of the
         same local variable gives."""
         opcode, rd, ra, rb = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
+        if opcode in (10, 11) or opcode == 31 and word >> 1 & 0x3FF in (0, 32):
+            self.limits.pop(word >> 23 & 7, None)
+        elif opcode in (13, 28, 29) or opcode in (20, 21, 23, 30, 31) and word & 1:
+            self.limits.pop(0, None)  # recording arithmetic replaces CR0
+        elif opcode in (16, 18, 19) and word & 1:
+            self.limits.clear()
+            self.ctr = None
         made: tuple[int, _Value] | None = None
         immediate = signed(word & 0xFFFF, 16)
         if opcode == 15 or opcode == 14 and ra:  # lis, addi; `li` makes no address
@@ -97,14 +104,12 @@ class _Registers:
         elif opcode == 10 and not word >> 21 & 1:  # cmplwi
             self.limits[word >> 23 & 7] = self.get(ra), word & 0xFFFF
         elif opcode in (16, 19):
-            self._branch(word, following)
-        elif opcode == 18 and not word & 1:  # whoever comes to the next word is not from here
-            self.gpr.clear()
+            self._branch(word, taken)
         elif opcode == 32:  # lwz
             made = rd, ("memory", self.get(ra), immediate, self._epoch)
         elif opcode == 21 and not word & 1:  # rlwinm rA, rS, SH, MB, ME
             shift, last, source = rb, word >> 1 & 31, self.get(rd)
-            if shift + last == 31 and shift:
+            if shift + last == 31 and shift and not word >> 6 & 31:
                 made = ra, ("scaled", source, shift)
             elif not shift and last == 31:  # clrlwi: a narrower index
                 made = ra, ("masked", source, word >> 6 & 31)
@@ -129,8 +134,6 @@ class _Registers:
             return rd, self._load(_LOADS[extended], self.get(ra), self.get(rb))
         elif extended == 266 and not word & 1:  # add
             return rd, self._sum(self.get(ra), self.get(rb))
-        elif extended == 32:  # cmplw
-            self.limits.pop(word >> 23 & 7, None)
         elif extended in (151, 183, 215, 247, 407, 439, 149, 181, 231, 663, 727):  # stores
             self._epoch += 1
         return None
@@ -157,26 +160,43 @@ class _Registers:
         self._serial += 1
         return ("value", self._serial)
 
-    def _branch(self, word: int, following: int) -> None:
-        """`bgt` or `bge` to the default case leaves the index below a limit, and so does `ble`
-        over a jump to a default case that is too far away for `bgt`."""
-        if word >> 26 == 19:
-            if word >> 1 & 0x3FF not in (16, 528):
-                return
-            if word >> 21 & 0x14 == 0x14 and not word & 1:
-                self.gpr.clear()
-                return
-        options, field, bit = word >> 21 & 31, word >> 18 & 7, word >> 16 & 3
-        if field not in self.limits:
+    def _branch(self, word: int, taken: bool) -> None:
+        """Only the edge leading to the dispatch proves an upper bound."""
+        if word >> 26 == 19 and word >> 1 & 0x3FF not in (16, 528):
+            self.limits.clear()  # a logical operation on condition bits
+            return
+        options, field, bit = word >> 21 & 0x1C, word >> 18 & 7, word >> 16 & 3
+        if field not in self.limits or word & 1:
             return
         value, limit = self.limits[field]
-        if options & 0x1C == 0x0C and bit == 1:  # taken if greater
+        if bit == 1 and options == (4 if taken else 12):  # ble taken, bgt not taken
             self.bounds[value] = limit + 1
-        elif options & 0x1C == 0x04 and bit == 0:  # taken if not less
+        elif bit == 0 and options == (12 if taken else 4):  # blt taken, bge not taken
             self.bounds[value] = limit
-        elif word & 0xFFFC == 8 and following >> 26 == 18 and not following & 1:
-            if options & 0x1C == 0x04 and bit == 1:  # taken if not greater
-                self.bounds[value] = limit + 1
+
+
+def _dispatch_path(words: tuple[int, ...], at: int, seen: bytearray, branches: dict[int, list[int]]):
+    """Walk the unique incoming edge backwards. Stop at joins, including a default
+    arm that rejoins the dispatch. Never execute the skipped arm in the register model."""
+    path = []
+    first = max(0, at - _WINDOW)
+    while at > first:
+        incoming = branches.get(at, ())
+        previous = words[at - 1]
+        opcode = previous >> 26
+        stops = opcode == 18 and not previous & 3 or (
+            opcode == 19 and previous >> 21 & 0x14 == 0x14
+            and not previous & 1 and previous >> 1 & 0x3FF in (16, 528)
+        )
+        falls = seen[at - 1] == CODE and not stops
+        if len(incoming) + falls != 1:
+            break
+        source = at - 1 if falls else incoming[0]
+        if not first <= source < at:
+            break
+        path.append((words[source], not falls))
+        at = source
+    return reversed(path)
 
 
 def _entries(read: Reader, va: int, size: int, count: int) -> tuple[int, ...]:
@@ -196,14 +216,14 @@ def _limit(state: _Registers, index: _Value) -> int | None:
 
 
 def _table(
-    read: Reader, start: int, words: tuple[int, ...], at: int, seen: bytearray
+    read: Reader, start: int, words: tuple[int, ...], at: int, seen: bytearray,
+    branches: dict[int, list[int]],
 ) -> JumpTable | bool:
     """The table behind the jump at word `at`; False for a jump through a plain pointer, True for
     one that does load from a table but whose table is not understood."""
     state = _Registers()
-    for index in range(max(0, at - _WINDOW), at):
-        if seen[index] != TABLE:
-            state.step(words[index], words[index + 1])
+    for word, taken in _dispatch_path(words, at, seen, branches):
+        state.step(word, taken)
     value, jump, end = state.ctr, start + 4 * at, start + 4 * len(words)
     if value is None or value[0] not in ("load", "place"):
         return False
@@ -212,23 +232,21 @@ def _table(
     if (size == 4) != (value[0] == "load"):
         return True
     count = _limit(state, index)
-    is_bounded = count is not None and count <= _MAX_CASES
-    if not is_bounded:
-        if size != 4 or not start <= table < end:
+    if not count or count > _MAX_CASES or table % size:
+        return True
+    stop = table + count * size
+    if table < end and start < stop:
+        if table < start or stop > end or CODE in seen[(table - start) // 4 : (stop - start + 3) // 4]:
             return True
-        count, inside = 0, (table - start) // 4
-        while inside + count < len(words) and start <= words[inside + count] < end:
-            if seen[inside + count] == CODE:
-                break
-            count += 1
     try:
         entries = _entries(read, table, size, count)
-    except ValueError:
+    except (ValueError, struct.error):
         return True
     targets = entries if size == 4 else tuple(base + (entry << shift) for entry in entries)
-    if not targets or any(not start <= target < end or target & 3 for target in targets):
+    if any(not start <= target < end or target & 3 or (table & ~3) <= target < stop
+           or seen[(target - start) // 4] == TABLE for target in targets):
         return True
-    return JumpTable(jump, table, size, targets, base, shift, is_bounded)
+    return JumpTable(jump, table, size, targets, base, shift)
 
 
 def map_code(read: Reader, start: int, size: int) -> CodeMap:
@@ -237,11 +255,12 @@ def map_code(read: Reader, start: int, size: int) -> CodeMap:
         raise ValueError(f"{start:#x}+{size:#x} is not whole instructions")
     words = struct.unpack(f">{size // 4}I", read(start, size))
     found = CodeMap(start, words, bytearray(len(words)))
+    branches: dict[int, list[int]] = {}
     marks, work, jumps = found.marks, [0], []
     while work or jumps:
         if not work:
             # Tables last: by now everything reached without them is known to be code.
-            work += _follow_jump(found, read, jumps.pop())
+            work += _follow_jump(found, read, jumps.pop(), branches)
             continue
         index = work.pop()
         while 0 <= index < len(words) and marks[index] == UNREACHED:
@@ -249,10 +268,14 @@ def map_code(read: Reader, start: int, size: int) -> CodeMap:
             marks[index] = CODE
             opcode, always = word >> 26, word >> 21 & 0x14 == 0x14
             if opcode == 18 and not word & 3:
-                index += signed(word & 0x03FFFFFC, 26) // 4
+                target = index + signed(word & 0x03FFFFFC, 26) // 4
+                branches.setdefault(target, []).append(index)
+                index = target
                 continue
             if opcode == 16 and not word & 3:
-                work.append(index + signed(word & 0xFFFC, 16) // 4)
+                target = index + signed(word & 0xFFFC, 16) // 4
+                branches.setdefault(target, []).append(index)
+                work.append(target)
             elif opcode == 19 and always and not word & 1:
                 if word >> 1 & 0x3FF == 528:
                     jumps.append(index)
@@ -263,8 +286,8 @@ def map_code(read: Reader, start: int, size: int) -> CodeMap:
     return found
 
 
-def _follow_jump(found: CodeMap, read: Reader, index: int) -> list[int]:
-    table = _table(read, found.start, found.words, index, found.marks)
+def _follow_jump(found: CodeMap, read: Reader, index: int, branches: dict[int, list[int]]) -> list[int]:
+    table = _table(read, found.start, found.words, index, found.marks, branches)
     if not isinstance(table, JumpTable):
         (found.unresolved if table else found.tail_jumps).append(found.start + 4 * index)
         return []

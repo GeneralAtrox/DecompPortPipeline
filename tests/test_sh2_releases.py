@@ -91,6 +91,18 @@ def test_every_release_on_this_machine_is_found_and_compiles(name):
     assert {"table", "scale"} <= targets
 
 
+def test_game_header_precedes_cached_sdk_and_does_not_persist():
+    stage = stage_of(R26)
+    source = "#include <machine.h>\n#ifndef FROM_GAME\n#define FROM_GAME 4\n#endif\nint f(void) { return FROM_GAME; }\n"
+    with_game = stage.compile(source, headers={"machine.h": "#define FROM_GAME 8\n"})
+    sdk_only = stage.compile(source)
+    def code(made):
+        return next(section.data for section in made.unit().sections if section.executable)
+
+    assert code(with_game) == code(stage.compile("int f(void) { return 8; }\n"))
+    assert code(sdk_only) == code(stage.compile("int f(void) { return 4; }\n"))
+
+
 ANCHOR = Anchor(probe.FUNCTION, TEXT_VA, "multiply", probe.SOURCE)
 FAILURE = "compiler failed before comparison"
 

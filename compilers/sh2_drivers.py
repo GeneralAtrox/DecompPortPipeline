@@ -2,19 +2,19 @@
 
 SHC 5.0 keeps the paths that it hands to its stages in a buffer of about 128 characters and fails
 with `3320 (F)` when they do not fit. The GNU driver finds its stages by a prefix, not by where it
-is. So all files of a compiler are copied into one short folder, and it is given relative names.
-Its own headers go there too, into a folder that is searched behind the game's.
+is. The tools and their headers share a short, process-private read-only installation.
+Each stage has a separate working directory for the source, game headers and all outputs.
 Only compilers are started here, never what they make.
 """
 from __future__ import annotations
 
-import itertools
+import atexit
 import os
 import re
 import shutil
 import subprocess
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Iterator, Mapping, Sequence
@@ -24,7 +24,7 @@ from compilers.registry import CompilerRegistry, load_registry
 from core.cleanroom import assert_clean_room_path
 from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
-from core.stamp import compiler_identity_stamp, short_temp_dir
+from core.stamp import compiler_identity_stamp, hash_file, short_temp_dir
 from formats import FormatError, ObjectUnit
 from formats.elf import MAGIC as ELF_MAGIC, parse_elf_object
 from formats.sh_coff import is_sh_coff, parse_sh_coff_object
@@ -65,7 +65,6 @@ _TARGET_FLAG = re.compile(
     r"-m(?:[^a-z].*|(?:sh|cpu|arch|big|little).*|[bl](?:[^a-z].*)?)?|-(?:cp|en).*", re.IGNORECASE
 )
 _HEADER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,30}")
-_counter = itertools.count()
 
 
 @dataclass(frozen=True)
@@ -197,7 +196,8 @@ class Stage:
     compiler: Sh2Compiler
     folder: Path
     timeout_s: float | None = None
-    _lock: threading.Lock = field(default_factory=threading.Lock)
+    installation: Path | None = None
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
 
     def __post_init__(self) -> None:
         if self.timeout_s is None:
@@ -246,20 +246,22 @@ class Stage:
         return data.replace(b"\n", b"\r\n") if self.compiler.family == "shc" else data
 
     def _command(self, flags: Sequence[str]) -> list[str]:
-        program = str(self.folder / _TOOLS / self.compiler.files[0].name)
+        program = str((self.installation or self.folder) / _TOOLS / self.compiler.files[0].name)
         if self.compiler.family == "shc":
-            return [program, _SOURCE, *flags, f"-include={_HEADERS},{_SYSTEM}", f"-object={_OBJECT}"]
-        own = ["-isystem", _SYSTEM]  # behind -I, so that a header of the game goes first
+            # SHC treats the dash in dp-... as another option. SHC_INC follows -include.
+            return [program, _SOURCE, *flags, f"-include={_HEADERS}", f"-object={_OBJECT}"]
+        system = os.path.relpath((self.installation or self.folder) / _SYSTEM, self.folder)
+        own = ["-isystem", Path(system).as_posix()]  # behind -I, so that a header of the game goes first
         return [program, "-c", _SOURCE, "-o", _OBJECT, f"-I{_HEADERS}", *own, *flags]
 
     def environment(self) -> dict[str, str]:
         """Only what the compiler needs, so that nothing of this machine changes its code."""
-        tools, scratch = str(self.folder / _TOOLS), str(self.folder / _SCRATCH)
+        tools, scratch = str((self.installation or self.folder) / _TOOLS), str(self.folder / _SCRATCH)
         found = {name: os.environ[name] for name in ("SystemRoot", "windir") if name in os.environ}
         found["PATH"] = tools
         if self.compiler.family == "shc":
             return found | {
-                "SHC_LIB": tools, "SHC_INC": str(self.folder / _HEADERS), "SHC_TMP": scratch
+                "SHC_LIB": tools, "SHC_INC": str((self.installation or self.folder) / _SYSTEM), "SHC_TMP": scratch
             }  # fmt: skip
         return found | {"GCC_EXEC_PREFIX": tools + os.sep}
 
@@ -286,23 +288,52 @@ class Stage:
         return code, path.read_bytes().decode("latin-1").strip()[-2000:]
 
 
+_install_lock = threading.Lock()
+_installations: dict[tuple, Path] = {}
+
+
+def _install(compiler: Sh2Compiler) -> Path:
+    """Publish a complete immutable tree once per process and exact set of input bytes.
+
+    Name collisions follow the compiler's override order. Never hard-link an SDK file:
+    changing or cleaning the staged copy must leave the original alone.
+    """
+    files = {Path(_TOOLS, source.name): source for source in compiler.files}
+    for name, source in compiler.headers:
+        relative = Path(name)
+        if relative.anchor or ".." in relative.parts:
+            raise ValueError(f"invalid compiler header path: {name!r}")
+        files[Path(_SYSTEM, relative)] = source
+    identity = tuple((name, hash_file(source)) for name, source in files.items())
+    pid = os.getpid()
+    key = pid, compiler.compiler_id, compiler.family, compiler.stamp, identity
+    with _install_lock:
+        if key in _installations:
+            return _installations[key]
+        with ExitStack() as resources:
+            root = resources.enter_context(short_temp_dir(f"sh2-tools-{compiler.compiler_id}"))
+            if len(str(root / _TOOLS)) >= MAX_FOLDER:
+                raise CompilerUnavailable(f"{root} is too long for SHC")
+            (root / _TOOLS).mkdir()
+            (root / _SYSTEM).mkdir()
+            for name, digest in identity:
+                target = root / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(files[name], target)
+                if hash_file(target) != digest:
+                    raise CompilerUnavailable(f"{files[name]} changed during staging")
+                target.chmod(0o555 if name.parent == Path(_TOOLS) else 0o444)
+            owned = resources.pop_all()
+            atexit.register(lambda: owned.close() if os.getpid() == pid else None)
+            _installations[key] = root
+            return root
+
+
 @contextmanager
 def staged(compiler: Sh2Compiler, timeout_s: float | None = None) -> Iterator[Stage]:
-    """`compiler` in a folder of its own, which is deleted afterwards."""
-    key = f"sh2-{compiler.compiler_id}-{os.getpid()}-{next(_counter)}"
-    with short_temp_dir(key) as folder:
-        tools = folder / _TOOLS
-        if len(str(tools)) >= MAX_FOLDER:
-            raise CompilerUnavailable(f"{tools} is too long for SHC")
-        tools.mkdir()
-        for source in compiler.files:
-            shutil.copyfile(source, tools / source.name)
-        (folder / _SYSTEM).mkdir()
-        for name, source in compiler.headers:
-            path = folder / _SYSTEM / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, path)
-        yield Stage(compiler, folder, timeout_s)
+    """Keep only compiler inputs between stages. Even concurrent invocations have private outputs."""
+    with short_temp_dir(f"sh2-{compiler.compiler_id}") as folder:
+        yield Stage(compiler, folder, timeout_s, _install(compiler))
 
 
 def compile_once(

@@ -15,7 +15,7 @@ from typing import Iterable, Sequence
 
 from arch import get_adapter
 from arch.sh_code import Table, sweep
-from arch.sh_insns import NOP, branch_of, halfwords, pool_load
+from arch.sh_insns import NOP, SH2_ONLY, branch_of, halfwords, pool_load
 from core.cleanroom import assert_clean_room_path
 from formats import BinaryImage, FormatError, SectionView
 
@@ -32,11 +32,6 @@ _SLOTS = {
 }  # fmt: skip
 _MACS = {"mach", "macl"}
 _ROTCL, _DIV1 = (0xF0FF, 0x4024), (0xF00F, 0x3004)
-# What only the SH-2 has, by (mask, value)
-_SH2_ONLY = {
-    "bt.s/bf.s": (0xFD00, 0x8D00), "braf/bsrf": (0xF0DF, 0x0003), "dmul.l": (0xF007, 0x3005),
-    "mac.l": (0xF00F, 0x000F), "dt": (0xF0FF, 0x4010), "mul.l": (0xF00F, 0x0007),
-}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -180,7 +175,7 @@ def function_facts(code: bytes, va: int, arch: str) -> FunctionFacts:
         sum(1 for a, b in zip(inner, [*inner[1:], -1]) if b != a + 2),
         tuple(_switch_kind(table, words, va) for table in found.tables),
         _divide_helper([word for _, word in found.insns]), tuple(paddings),
-        tuple(n for n, pattern in _SH2_ONLY.items() if any(_is(w, pattern) for _, w in found.insns)),
+        tuple(n for n, pattern in SH2_ONLY.items() if any(_is(w, pattern) for _, w in found.insns)),
     )  # fmt: skip
 
 

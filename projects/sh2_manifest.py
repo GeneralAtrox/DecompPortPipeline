@@ -295,7 +295,9 @@ def _judge(manifest: Manifest, unit: Unit, made: ObjectUnit, space: Workspace) -
     foreign = lint_externals(made, space, unit.source)
     names = {function.name for function in unit.tu.functions}
     if set(unit.compiled) == names:
-        report = verify_sh_tu(made, manifest.image, unit.tu, manifest.symbols)
+        report = verify_sh_tu(made, manifest.image, unit.tu, manifest.symbols, flags=manifest.flags)
         return UnitResult(unit.source, report, findings=(*lint_object(made, unit.tu), *foreign))
-    report = verify_with_standins(made, manifest.image, unit.tu, manifest.symbols, unit.compiled)
+    report = verify_with_standins(
+        made, manifest.image, unit.tu, manifest.symbols, unit.compiled, flags=manifest.flags
+    )
     return UnitResult(unit.source, report, findings=foreign)

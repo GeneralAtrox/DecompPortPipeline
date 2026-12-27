@@ -331,12 +331,13 @@ def verify_with_standins(
     tu: ShTu,
     symbols: Mapping[str, int],
     compiled: Collection[str],
+    *, flags: Collection[str] = (),
 ) -> ShReport:
     """Like `verify_sh_tu`, for an object that has only the functions `compiled` of the file."""
     standins = tuple(f.name for f in tu.functions if f.name not in compiled)
     if not standins or unit.arch != image.arch:
-        return verify_sh_tu(unit, image, tu, symbols)
+        return verify_sh_tu(unit, image, tu, symbols, flags=flags)
     whole, wrong, notes = compose(unit, image, tu, symbols, compiled)
     known = {**{function.name: function.va for function in tu.functions}, **symbols}
-    report = verify_sh_tu(whole, image, tu, known, standins=standins)
+    report = verify_sh_tu(whole, image, tu, known, standins=standins, flags=flags)
     return replace(report, issues=(*report.issues, *wrong), notes=(*report.notes, *notes))
