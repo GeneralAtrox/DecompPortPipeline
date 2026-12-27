@@ -47,7 +47,37 @@ static const EXPORT(int) FoldedInt = 2;
 static EXPORT(float) MultiA, MultiB = 1.0f;
 static EXPORT(float) (*StaticHook)(int) = 0;
 """
+_DECORATED = """static __declspec(dllexport) EXPORT(int) X = 1;
+static DECOR(api) EXPORT(float) Y = 1;
+static __attribute__((aligned(16))) EXPORT(float) Attr = 1;
+static alignas(16) EXPORT(float) Aligned = 1;
+[[maybe_unused]] static EXPORT(int) Standard = 1;
+static EXPORT(float) const Z = 1.0f;
+extern EXPORT(float) const Ext;
+static EXPORT(int) const FoldedAfter = 1;
+// BW1W120 00500070 BW1M119 null
+static DECOR(api) EXPORT(float) volatile PlacedDecorated = 1;
+"""
+_NESTED = """static EXPORT(float)
+(*Wrapped)(int) = 0;
+EXPORT(float) ((*Grid))[4] = 0;
+EXPORT(float) (*(Inner))[4] = 0;
+EXPORT(float) ((*Hook))(int) = 0;
+EXPORT(float) (*First), ((*(SecondGrid)))[4];
+// BW1W120 00500074 BW1M119 null
+static EXPORT(float)
+((*(PlacedGrid)))[4] = 0;
+"""
+_COMPOUND = """static const EXPORT(float*) Ptr = 0;
+static const EXPORT(long double) Wide = 1.0L;
+static EXPORT(const char*) Text = 0;
+static const EXPORT(Pair<int, float>) PairValue = {};
+static const EXPORT(unsigned long) FoldedLong = 1;
+"""
 _CALLS = """MACRO(x)(y);
+WRITE_SAFE(a)(*b);
+DECLARE_LIST(Room)
+Notify(value);
 WRITE_SAFE(a)(b);
 LH_ASSERT(a != b);
 NEW(116) CameraModeNew3(this);
@@ -85,6 +115,9 @@ _SOURCES = {  # what stands in a source, and the variables in it that need an ad
     "a type macro": ("EXPORT(float) SneakyFirst, SneakySecond = 1.0f;\nEXPORT(int) Uno, Dos;\n", ("SneakyFirst", "SneakySecond", "Uno", "Dos")),
     "a type macro before parentheses": (_PARENTHESIZED, ("SneakyHook", "SneakyRows", "SneakyParen", "SneakyBare", "HookA", "HookB")),
     "specifiers and a type macro": (_SPECIFIERS, ("SneakyStatic", "SneakyConst", "FoldedConst", "MultiA", "MultiB", "StaticHook")),
+    "attributes, stacked macros and qualifiers": (_DECORATED, ("X", "Y", "Attr", "Aligned", "Standard", "Z")),
+    "wrapped and nested pointers": (_NESTED, ("Wrapped", "Grid", "Inner", "Hook", "First", "SecondGrid")),
+    "compound type arguments": (_COMPOUND, ("Ptr", "Wide", "Text", "PairValue")),
     "statement and COM macros": (_CALLS, ()),
     "a class with two heads": (_ARMS + "static float SneakyAfterIfdef = 1.0f;\n", ("SneakyAfterIfdef",)),
     "a function with two heads": (_BODIES + "static float SneakyAfterBody = 1.0f;\n", ("SneakyAfterBody",)),
@@ -124,6 +157,8 @@ def declarations(repo: Path) -> Table:
     data = [d.qualified() for d in Source(ROOM_H, _HEADER).decls if d.kind == "data" and d.scope == ("Room",)]
     faults["members after a type macro"] = data != ["Room::SneakyH1", "Room::SneakyH2", "Room::StatMember"]
     faults["an inline function after a type macro"] = not any("missing-address: InlFn():" in line for line in _lines(output, "REVIEW"))
+    faults["chained dereference call taken for a variable"] = bool(Source(ROOM_CPP, "WRITE_SAFE(a)(*b);").decls)
+    controls["extern survives a trailing qualifier"] = any("missing-address: Ext:" in line for line in _lines(output, "REVIEW"))
     controls["statement and COM macros declare no variables or functions"] = not Source(ROOM_CPP, _CALLS).decls
     controls["ordinary members and function declarations need no data address"] = not lint_bw1_data(_HEADER, ROOM_CPP)
     for n, (how, (text, names)) in enumerate(_SOURCES.items()):

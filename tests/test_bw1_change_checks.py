@@ -34,6 +34,7 @@ def test_plant_suites(suite, least, controls):
 
 
 @pytest.mark.parametrize("declarator", [
+    "((*Hook))[4] = 0", "(*(Hook))[4] = 0", "(((*((Hook)))))[4] = 0", "((*Hook))(int)", "(*Hook) = 0",
     "(*Hook)(int a, int b) = 0", "(__cdecl* Hook)(int)", "(*Hook)[4] = 0", "(&Hook)[4] = Rows", "(Hook)", "(Hook) = 3.0f",
 ])
 def test_parenthesized_declarator_after_type_macro(declarator):
@@ -48,7 +49,7 @@ def test_parenthesized_declarator_after_type_macro(declarator):
 @pytest.mark.parametrize("prefix, declarators", [
     ("static", "A, B = 1.0f"), ("extern", "A, B"), ("extern const", "A, B"),
     ("static volatile", "(*A)(int), (*B)[4]"), ("extern", "(*A)(int), (*B)(int)"),
-    ("mutable", "A, B"), ("register", "A, B"),
+    ("mutable", "A, B"), ("register", "A, B"), ("static", "(*A), ((*(B)))[4]"),
 ])
 def test_type_macro_keeps_shared_specifiers_and_offsets(prefix, declarators):
     source = Source("Room.cpp", f"{prefix} EXPORT(float) {declarators};")
@@ -84,6 +85,73 @@ __forceinline EXPORT(float) Forced() { return 0.0f; }
         assert is_inline_decl(d) and "inline" in d.head and d.body
 
 
+@pytest.mark.parametrize("attribute", [
+    "__declspec(dllexport)", "__attribute__((aligned(16)))", "alignas(16)", "[[maybe_unused]]",
+    "DECOR(api)", "DECOR(api) OTHER(detail)", "__declspec(align(16)) DECOR(api) [[maybe_unused]]",
+])
+def test_type_macro_after_attributes_and_decorators(attribute):
+    text = f"static {attribute} EXPORT(int) X = 1;\n"
+    (d,) = Source("Room.cpp", text).decls
+    assert (d.kind, d.name, " ".join(d.head.split())) == ("data", "X", "static int X = 1")
+    assert len(lint_bw1_data(text)) == 1
+    assert not lint_bw1_data("// BW1W120 00500000 BW1M119 null\n" + text)
+    (method,) = Source("Room.h", f"class Room {{ inline {attribute} virtual EXPORT(float) Width(); }};").decls
+    assert method.qualified() == "Room::Width" and method.virtual and is_inline_decl(method)
+
+
+def test_trailing_qualifiers_preserve_storage_and_folding():
+    text = """static EXPORT(float) const Z = 1.0f;
+extern EXPORT(float) const Ext;
+static EXPORT(int) const Count = 1;
+static EXPORT(float) volatile (*Hook)(int) = 0;
+"""
+    z, ext, count, hook = Source("Room.cpp", text).decls
+    assert " ".join(z.head.split()) == "static float const Z = 1.0f" and not is_folded(z)
+    assert " ".join(ext.head.split()) == "extern float const Ext"
+    assert is_folded(count)
+    assert " ".join(hook.head.split()) == "static float volatile (*Hook)(int) = 0"
+    assert [f.line for f in lint_bw1_data(text)] == [1, 4]
+
+
+@pytest.mark.parametrize("argument, value", [
+    ("float*", "0"), ("long double", "1.0L"), ("const char*", "0"), ("Pair<int, float>", "{}"),
+])
+def test_macro_keeps_addressable_type(argument, value):
+    text = f"static const EXPORT({argument}) Value = {value};"
+    (d,) = Source("Room.cpp", text).decls
+    assert (d.kind, d.name) == ("data", "Value") and d.head.startswith("static const " + argument + " ")
+    assert not is_folded(d) and len(lint_bw1_data(text)) == 1
+    assert not lint_bw1_data("// BW1W120 00500000 BW1M119 null\n" + text)
+
+
+def test_wrapped_type_macro_keeps_offsets_and_separates_calls():
+    text = "static EXPORT(float)\n(*Wrapped)(int) = 0,\n((*(Grid)))[4] = 0;"
+    source = Source("Room.cpp", text)
+    assert [(d.name, d.start) for d in source.decls] == [("Wrapped", 1), ("Grid", 3)]
+    for d in source.decls:
+        assert d.kind == "data" and d.offset + d.head.index(d.name) == text.index(d.name)
+        assert d.head.count("\n") == text.count("\n")
+    assert [f.line for f in lint_bw1_data(text)] == [1, 3]
+    assert not Source("Room.cpp", "DECLARE_LIST(Room)\nNotify(value);").decls
+    assert not lint_bw1_data("// BW1W120 00500000 BW1M119 null\nstatic\nEXPORT(float)\n(*Wrapped)(int) = 0;")
+
+
+@pytest.mark.parametrize("header, definition, excused", [
+    ("static int Count;", "static int Count = 1;", False),
+    ("static int Count;", "int Count = 1;", False),
+    ("extern int Count;", "static int Count = 1;", False),
+    ("extern int Count;", "static DECOR(api) EXPORT(int) Count = 1;", False),
+    ("extern int Count;", "int Count = 1;", True),
+    ("extern EXPORT(float) const Count;", "float const Count = 1;", True),
+])
+def test_header_excuse_requires_matching_external_data(work, header, definition, excused):
+    (work / "src").mkdir()
+    text = "extern void F();\n// BW1W120 00500000 BW1M119 null\n" + header
+    (work / "src/Other.h").write_text(text, encoding="utf-8")
+    (finding,) = lint_bw1_data(definition, "Room.cpp")
+    assert placed_in_headers(work)(finding) is excused
+
+
 def test_type_macro_placed_by_extern_in_header(work):
     header = "// BW1W120 00500000 BW1M119 null\nextern EXPORT(int) PlacedExt;\n"
     cpp = "EXPORT(int) PlacedExt = 5;\n"
@@ -102,6 +170,9 @@ def test_chained_calls_and_real_function_pointer_are_not_type_macros():
     MACRO(x)(y);
     MACRO(x)(y)(z);
     WRITE_SAFE(a)(b);
+    WRITE_SAFE(a)(*b);
+    WRITE_SAFE(a)(&b);
+    WRITE_SAFE(a)(*b), 3;
     LH_ASSERT(x);
     NEW(116) CameraModeNew3(this);
     DECLARE_LH_LINKED_LIST(Room)

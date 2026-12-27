@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass
 from functools import cache
 from pathlib import Path, PurePosixPath
 
@@ -18,7 +19,8 @@ from projects.bw1_mac_types import base_name
 _RULE = "unannotated-data"
 _SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
 _COLON = re.compile(r"\b(BW1[WM]\w+):")
-_DECLARED = re.compile(r"^[ \t]*extern\b[^;{}]*;", re.MULTILINE)
+_EXTERN = re.compile(r"\bextern\b")
+_STATIC = re.compile(r"\bstatic\b")
 _WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|size_t|u?int\d+_t|enum|u?int|DWORD|WORD|BYTE)"
 # `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
 # has one, as `static const float` has: the code loads it from there.
@@ -60,14 +62,22 @@ def _class_of(d: Decl) -> str:
     return base_name(own[-1]) if own else ""
 
 
+def _extern_declaration(d: Decl) -> bool:
+    return bool(_EXTERN.search(d.head)) and not _STATIC.search(d.head) and "=" not in d.head
+
+
 def unplaced(source: Source) -> Iterator[Decl]:
     """The variables that a source defines at file scope without an address comment above them."""
     for d in source.decls:
         if d.comments or d.template or d.in_class or not is_variable(d):
             continue  # what stands inside a class has its place there
-        is_extern = bool(re.search(r"\bextern\b", d.head)) and "=" not in d.head
-        if not is_extern and not is_folded(d):
+        if not _extern_declaration(d) and not is_folded(d):
             yield d
+
+
+@dataclass(frozen=True, kw_only=True)
+class _DataFinding(Finding):
+    external_name: str | None
 
 
 def lint_bw1_data(text: str, path: str = "work.cpp") -> tuple[Finding, ...]:
@@ -78,7 +88,8 @@ def lint_bw1_data(text: str, path: str = "work.cpp") -> tuple[Finding, ...]:
         if _class_of(d):
             found.append(Finding(_RULE, d.start, f"{d.qualified()}: its header has to have its address", "review"))
         else:
-            found.append(Finding(_RULE, d.start, f"{d.qualified()}: no `// BW1W...` address comment above it"))
+            external = None if _STATIC.search(d.head) else d.qualified()
+            found.append(_DataFinding(_RULE, d.start, f"{d.qualified()}: no `// BW1W...` address comment above it", external_name=external))
     return tuple(found)
 
 
@@ -88,7 +99,7 @@ def check_wave_members(files: Mapping[str, str], added: Mapping[str, set[int]]) 
     for path, text in files.items():
         if _suffix(path) not in _SOURCES:
             for d in _read(path, text).decls:
-                if d.kind == "data" and d.scope and re.search(r"\bstatic\b", d.head) and not d.comments:
+                if d.kind == "data" and d.scope and _STATIC.search(d.head) and not d.comments:
                     bare[base_name(d.scope[-1]), d.name] = path
     found = {}
     for path, text in files.items():
@@ -109,8 +120,10 @@ def placed_in_headers(root: Path) -> Callable[[Finding], bool]:
         found = set()
         for path in sorted((root / "src").rglob("*.h")):
             text = path.read_text(encoding="utf-8", errors="replace")
-            if _DECLARED.search(text):
-                found |= {d.qualified() for d in _read(path.as_posix(), text).decls if d.kind == "data" and d.comments}
+            if "extern" in text:
+                for d in _read(path.as_posix(), text).decls:
+                    if d.kind == "data" and d.comments and _extern_declaration(d):
+                        found.add(d.qualified())
         return frozenset(found)
 
-    return lambda finding: finding.rule == _RULE and finding.text.partition(": ")[0] in placed()
+    return lambda finding: isinstance(finding, _DataFinding) and finding.external_name is not None and finding.external_name in placed()
