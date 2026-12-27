@@ -9,7 +9,6 @@ import ctypes
 import hashlib
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes as wt
 from pathlib import Path
 
@@ -23,7 +22,6 @@ _WRITABLE = 0x04 | 0x08 | 0x40 | 0x80
 _GONE_SECONDS = 10.0
 # Another program, such as a launcher, can hold an ended clone open. It is empty by then.
 _ENDED_GONE_SECONDS = 1.0
-_READ_STEP, _READERS = 1 << 22, 8
 _GIB = 1 << 30
 _SPARE_COMMIT, _SPARE_RAM = 8 * _GIB, 4 * _GIB
 
@@ -102,16 +100,11 @@ class Clone(Memory):
     def __exit__(self, *_) -> None:
         self.close()
 
-    def read_writable(self) -> list[tuple[int, bytearray]]:
-        """(base, bytes) of the program's own data, heaps and stacks. Files and sections mapped into it
+    def writable(self) -> list[tuple[int, int]]:
+        """(base, size) of the program's own data, heaps and stacks. Files and sections mapped into it
         are left out: a clone shares those with the live program, so they are not from its moment."""
-        memory = [(r.base, bytearray(r.size)) for r in self.regions()
-                  if r.kind in (win.IMAGE, win.PRIVATE) and r.protect & _WRITABLE]  # fmt: skip
-        parts = [(base + at, memoryview(data)[at : at + _READ_STEP])
-                 for base, data in memory for at in range(0, len(data), _READ_STEP)]  # fmt: skip
-        with ThreadPoolExecutor(_READERS) as readers:
-            list(readers.map(lambda part: self.read_into(*part), parts))
-        return memory
+        return [(r.base, r.size) for r in self.regions()
+                if r.kind in (win.IMAGE, win.PRIVATE) and r.protect & _WRITABLE]  # fmt: skip
 
     def close(self) -> None:
         """Returns once the clone is gone. After a failure, closing again goes on from where it stopped."""

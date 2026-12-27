@@ -14,33 +14,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Iterator
 
+from capture.changes import Changes
 from core.codec import require
 
-PAGE = 4096
-_BLOCK = 16 * PAGE
-_MAX_RUN = 1 << 20
 _VERSION = 1
-
-
-def changed_runs(new: bytearray, old: bytearray | None) -> Iterator[tuple[int, int]]:
-    """(offset, size) of the runs of pages that differ from `old`, or of everything without one."""
-    if old is None or len(old) != len(new):
-        yield from ((at, min(_MAX_RUN, len(new) - at)) for at in range(0, len(new), _MAX_RUN))
-        return
-    if new == old:  # not as memoryviews: those compare item by item
-        return
-    start = None
-    for block in range(0, len(new), _BLOCK):
-        same_block = new[block : block + _BLOCK] == old[block : block + _BLOCK]
-        for at in range(block, min(block + _BLOCK, len(new)), PAGE):
-            same = same_block or new[at : at + PAGE] == old[at : at + PAGE]
-            if start is not None and (same or at - start >= _MAX_RUN):
-                yield start, at - start
-                start = None
-            if not same and start is None:
-                start = at
-    if start is not None:
-        yield start, len(new) - start
 
 
 class Recorder:
@@ -49,7 +26,6 @@ class Recorder:
         (folder / "run.json").write_text(json.dumps({"version": _VERSION, **facts}, indent=1), "utf-8")
         self._pages = open(folder / "pages.bin", "wb")
         self._lines = open(folder / "snapshots.jsonl", "w", encoding="utf-8", newline="\n")
-        self._last: dict[int, bytearray] = {}
         self._packers = ThreadPoolExecutor(min(8, os.cpu_count() or 1))
         self.count = self.stored = 0
 
@@ -61,28 +37,18 @@ class Recorder:
         self._pages.close()
         self._lines.close()
 
-    def add(self, at: float, pause_ms: float, memory: Iterable[tuple[int, bytearray]]) -> int:
-        """Store one snapshot; returns how many bytes of memory had changed."""
-        kept: dict[int, bytearray] = {}
-        regions, runs, waiting = [], [], []
-        for base, data in memory:
-            regions.append((base, len(data)))
-            for offset, size in changed_runs(data, self._last.get(base)):
-                part = memoryview(data)[offset : offset + size]
-                waiting.append((base + offset, size, self._packers.submit(zlib.compress, part, 1)))
-            kept[base] = data
-        for va, size, packing in waiting:
-            packed = packing.result()
-            runs.append((va, size, self.stored, len(packed)))
-            self._pages.write(packed)
-            self.stored += len(packed)
+    def add(self, at: float, pause_ms: float, changes: Changes) -> None:
+        packed = self._packers.map(lambda run: zlib.compress(run[1], 1), changes.runs)
+        runs = []
+        for (va, data), part in zip(changes.runs, packed):
+            runs.append((va, len(data), self.stored, len(part)))
+            self._pages.write(part)
+            self.stored += len(part)
         self._pages.flush()
-        row = {"t": round(at, 6), "pause_ms": round(pause_ms, 3), "regions": regions, "runs": runs}
+        row = {"t": round(at, 6), "pause_ms": round(pause_ms, 3), "regions": changes.regions, "runs": runs}
         self._lines.write(json.dumps(row, separators=(",", ":")) + "\n")
         self._lines.flush()
-        self._last = kept
         self.count += 1
-        return sum(size for _, size, _ in waiting)
 
 
 @dataclass(frozen=True)
