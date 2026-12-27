@@ -7,6 +7,7 @@ import pytest
 from formats import load_object
 from modes.matched_items import matched_items
 from modes.mode_a_lint import lint_source
+from modes.mode_plants import OFFSET_CONTROLS, OFFSET_FAULTS
 from modes.plants_scope import run_item_plants, run_scope_plants
 from projects.authentic import authentic_sources
 from projects.base import get_adapter
@@ -46,3 +47,15 @@ def test_the_items_of_a_real_unit():
     target, compiled = (load_object(path, "BW1") for path in pair)
     sections = {item.split()[0] for item in matched_items(target, compiled)}
     assert {".text", ".data", ".rdata", ".rdata$r", ".bss"} <= sections
+
+
+@pytest.mark.parametrize("source", OFFSET_FAULTS)
+def test_commuted_object_offsets_are_banned(source):
+    bans = [f for f in lint_source(source).bans if f.rule == "offset-cast"]
+    assert bans
+    assert all(f.text.count("(") == f.text.count(")") for f in bans)
+
+
+@pytest.mark.parametrize("source", OFFSET_CONTROLS)
+def test_ordinary_index_and_buffer_expressions_are_accepted(source):
+    assert not lint_source(source).bans

@@ -107,6 +107,11 @@ class _Casts:
         if not chain or chain[-1] in ("[", "("):
             return False
         kind = known_type(self.function, chain, self.members)
+        if kind is None and len(chain) == 1 and "::" in self.function.name and chain[0].startswith("m_"):
+            # Implicit member of a method. An explicit buffer type still takes precedence.
+            kind = known_type(self.function, ["this", chain[0]], self.members)
+            if kind is None:
+                return True
         return self._is_self(chain) or kind is not None and kind[1] == 1 and not is_raw(kind[0])
 
     def _expression(self, lo: int, hi: int) -> list[str]:
@@ -167,12 +172,11 @@ class _Casts:
                 found[-1].append(text)
                 at += 1
 
-    def _terms(self, at: int) -> tuple[bool, bool]:
-        """Whether the sum from `at` on has a term of numbers alone, and one with a name."""
-        numbers = [
-            any(map(_NUMBER.fullmatch, term)) and not any(map(_NAME.fullmatch, term)) for term in self._sum(at)
-        ]
-        return any(numbers), not all(numbers)
+    @staticmethod
+    def _offset(terms: list[list[str]]) -> str | None:
+        """Whether all or only some terms are numeric."""
+        numbers = [any(map(_NUMBER.fullmatch, term)) and not any(map(_NAME.fullmatch, term)) for term in terms]
+        return None if not any(numbers) else "number" if all(numbers) else "mixed"
 
     def _fixed(self, terms: list[list[str]]) -> list[str]:
         declared = {*self.function.values, *self.function.pointers} - self.constants
@@ -190,30 +194,35 @@ class _Casts:
             is_read = self.word(start - 1) == "*" and not re.match(r"[\w)\]]", self.word(start - 2))
         return start, end, is_wrapped, is_read
 
-    def _fixed_offset(self, start: int, end: int) -> list[str]:
-        """The constants that are added to, or index, the value from `start` to `end`."""
-        start, end, is_wrapped, is_read = self._around(start, end)
-        after, found = self.word(end), []
-        if after == "[" and is_wrapped or after in ("+", "-") and not is_read:
-            found = self._fixed(self._sum(end + 1))
-        if self.word(start - 1) == "+" and not is_read:
-            at = start - 2
-            while at >= 0 and self.word(at) not in _STARTS:
-                at -= 1
-            found += self._fixed([[word.text for word in self.words[at + 1 : start - 1]]])
-        return found
+    def _left(self, end: int, subscript: bool) -> list[str]:
+        """The sum before +, or just the postfix operand before [ in e.g. &9[p]."""
+        if subscript and self.word(end - 1) == "]":
+            return []  # a lookup, not a fixed index
+        at, depth = end, 0
+        while at:
+            text = self.word(at - 1)
+            if not depth and text in _STARTS:
+                break
+            at -= 1
+            depth += (text in (")", "]")) - (text in ("(", "["))
+            if subscript and not depth:
+                if text == "(" and _NAME.fullmatch(self.word(at - 1)) and self.word(at - 1) != "return":
+                    return []  # a call, not a parenthesized offset
+                break
+        return [w.text for w in self.words[at:end]] if not depth else []
 
-    def _offset(self, start: int, end: int) -> str | None:
-        """What is added to, or indexes, the value from `start` to `end`: "number", "mixed", None."""
-        start, end, is_wrapped, is_read = self._around(start, end)
-        after = self.word(end)
-        if after == "[" and is_wrapped or after in ("+", "-") and not is_read:
-            numbers, names = self._terms(end + 1)
-            return None if not numbers else "mixed" if names else "number"
-        before, number = self.word(start - 1), self.word(start - 2)
-        if before == "+" and _NUMBER.fullmatch(number) and self.word(start - 3) in ("(", ",", "=", "return"):
-            return "number"
-        return None
+    def _offset_terms(self, start: int, end: int) -> list[list[str]]:
+        """Offsets on either side of the cast or stored address, including reversed subscripts."""
+        start, end, wrapped, read = self._around(start, end)
+        before, after = self.word(start - 1), self.word(end)
+        right = after == "[" and wrapped or after in ("+", "-") and not read
+        terms = self._sum(end + 1) if right else []
+        subscript = before == "[" and after == "]"
+        if read or not (before == "+" or subscript) or self._offset(terms) == "number":
+            return terms
+        if left := self._left(start - 1, subscript):
+            terms.append(left)
+        return terms
 
     def findings(self) -> Iterator[Finding]:
         for at in range(len(self.words)):
@@ -236,17 +245,12 @@ class _Casts:
         """Treat a stored address like a cast, including reversed sums and wrapped aliases."""
         _, end, _, read = self._around(at, at + 1)
         op = self.word(end)
-        if op in ("[", "+=", "-=") and not read:
-            fixed = self._fixed(self._sum(end + 1))
-            number = self._terms(end + 1) == (True, False)
-        else:
-            fixed = self._fixed_offset(at, at + 1)
-            number = self._offset(at, at + 1) == "number"
-        if number:
+        terms = self._sum(end + 1) if op in ("[", "+=", "-=") and not read else self._offset_terms(at, at + 1)
+        if self._offset(terms) == "number":
             step = op in ("+=", "-=") and word.text not in self.function.values
             severity = "review" if step and not self._is_far(word.text, end + 1) else "ban"
             yield self._finding(word, f"{word.text} is an object address with a number added", severity)
-        elif word.text in self.selves and fixed:
+        elif word.text in self.selves and (fixed := self._fixed(terms)):
             yield self._finding(word, f"{word.text} is `this` as bytes, and {fixed[0]} is added")
 
     def _is_far(self, name: str, at: int) -> bool:
@@ -261,7 +265,7 @@ class _Casts:
         """`(T*)this + 69`. One `T` further may be what lies behind the object."""
         chain, end = self._operand(inner)
         if stars and self._is_self(chain):
-            fixed = [text for text in self._fixed_offset(at, end) if text not in ("0", "1")]
+            fixed = [text for text in self._fixed(self._offset_terms(at, end)) if text not in ("0", "1")]
             if fixed:
                 text = f"{chain[0]} is cast to {' '.join(names)} and {fixed[0]} added: name the member"
                 yield self._finding(self.words[at], text)
@@ -294,10 +298,11 @@ class _Casts:
         shown = "->".join(name for name in chain if name not in ("[", "("))
         if is_object and stars and self.word(at - 1) == "=" and self.word(end) in (";", ","):
             self.aliases.add(self.word(at - 2))
-        added = self._offset(at, end)
+        terms = self._offset_terms(at, end)
+        added = self._offset(terms)
         if added == "number" and is_object:
             yield self._finding(self.words[at], f"{shown} is cast and a number added: name the member")
-        elif is_self and (fixed := self._fixed_offset(at, end)):
+        elif is_self and (fixed := self._fixed(terms)):
             yield self._finding(self.words[at], f"{shown} is cast and {fixed[0]} added: name the member")
         elif added and stars and (kind is None or is_object):
             text = f"{shown} is cast and a number added; its type is not known here"
@@ -307,9 +312,14 @@ class _Casts:
         """`*(int*)(p + 0x24)`, where `p` is an integer."""
         if not stars or self.word(inner) != "(":
             return
-        start = inner + 1
-        if _NUMBER.fullmatch(self.word(start)) and self.word(start + 1) == "+":
-            start += 2
+        start, limit = inner + 1, closing(self.words, inner)
+        while self.word(start) == "(" and closing(self.words, start) == limit - 1:
+            start, limit = start + 1, limit - 1
+        while True:
+            stop = closing(self.words, start) + 1 if self.word(start) == "(" else start + 1
+            if self.word(stop) != "+" or self._offset([[w.text for w in self.words[start:stop]]]) != "number":
+                break
+            start = stop + 1
         # Only a bare name, possibly wrapped. A nested cast has its own judgment.
         pos = start
         while self.word(pos) == "(":
@@ -322,7 +332,7 @@ class _Casts:
                 return
             end += 1
         kind = known_type(self.function, [name], self.members)
-        if self._offset(start, end) == "number":
+        if self._offset(self._offset_terms(start, end)) == "number":
             if kind and not kind[1] and is_integer(kind[0]):
                 yield self._finding(self.words[at], f"the number {name} is used as an address")
             elif kind and kind[1] == 1 and not is_raw(kind[0]):

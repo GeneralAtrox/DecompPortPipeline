@@ -105,8 +105,69 @@ def run_object_plants() -> PlantReport:
 Authentic = Sequence[tuple[Path, LintPolicy]]
 
 
+OFFSET_FAULTS = (
+    "int T::get() { char* p = (char*)this; return 0x24[p]; }",
+    "int T::get() { char* p = (char*)this; return *(int*)&0x24[p]; }",
+    "int T::get() { int* p = (int*)this; return 9[p]; }",
+    "int T::get() { return 0x24[(char*)this]; }",
+    "int T::get() { return 0x24[(char*)m_obj]; }",
+    "int get(T* obj) { return *(int*)((0x24) + (char*)obj); }",
+    "int get(uintptr_t u) { return *(int*)((0x24) + u); }",
+    "int get(uintptr_t u) { return *(int*)(0x20 + 4 + u); }",
+    "int T::get() { char* p = (char*)this; return *(int*)((0x24) + p); }",
+    "int T::get() { char* p = (char*)this; return (0x24)[p]; }",
+    "int T::get() { char* p = (char*)this; return (0x20 + 4)[p]; }",
+    "int T::get() { char* p = (char*)this; return *(int*)((0x24) + (p)); }",
+    "int T::get() { return 0x24[((char*)this)]; }",
+    "int T::get() { char* p = (char*)this; return 0x24[(p)]; }",
+    "int T::get() { return (0x24)[(char*)this]; }",
+    "int get(T* obj) { return *(int*)(0x20 + 4 + (char*)obj); }",
+    "int get(uintptr_t u) { return *(int*)(((0x24) + u)); }",
+    "int get(uintptr_t u) { return *(int*)((0x20 + 4) + (u)); }",
+)
+OFFSET_CONTROLS = (
+    "int get(int* arr) { return 0[arr]; }",
+    "int T::get(char* m_buf) { return 9[(char*)m_buf]; }",
+    "int T::get(int* n) { char* p = (char*)this; return *(int*)(n[3] + p); }",
+    "int get(int* arr) { return arr[0]; }",
+    "int get(int* arr, int i) { return arr[i]; }",
+    "int get(char* buf) { return *(int*)(buf + 0x10); }",
+    "int get(char* buf) { return *(int*)(0x10 + buf); }",
+    "int T::get() { char* p = (char*)this; return *(int*)(p + sizeof(T)); }",
+    "int T::get(int n) { char* p = (char*)this; return *(int*)((p) + n); }",
+)
+VOLATILE_STORAGE = (
+    "int (* volatile fp)();", "static int (* volatile fp)();", "int (* volatile fp)() = 0;",
+    "int* (* volatile fp)(int);", "static int (* volatile fp)(int) = 0;",
+    "T* volatile g;", "T* volatile g = 0;", "T* volatile g(0);",
+    "static T* volatile g;", "static volatile T* g;", "static volatile T* g = 0;", "static volatile T* g(0);",
+    "volatile int g;", "volatile int g = 0;", "volatile int g(0);",
+    "int (__stdcall * volatile fp)(int);", "int (*a)(), (* volatile b)();", "volatile int g(*p);",
+    "int (* volatile tbl[(4)])();", "int (* volatile tbl[4])();", "static volatile Regs* g(0);", "volatile Regs* g(p);",
+    "void f() { static int (* volatile fp)(); }", "struct T { static int (* volatile fp)(); };",
+)
+VOLATILE_NONSTORAGE = (
+    "struct T { int f() volatile; };", "struct T { int f() const volatile; };", "int f() volatile;",
+    "struct T { volatile unsigned int* f() volatile; };", "volatile unsigned int* T::f() volatile { return 0; }",
+    "volatile Regs& get_hw() { return *hw; }", "volatile int fn() { return 0; }",
+    "static volatile int fn();", "volatile unsigned int* (get_hw)();", "volatile Regs* fn(uint32_t);",
+    "volatile T* fn();", "static volatile T* fn(void);", "int T::f() volatile { return 0; }",
+    "volatile int fn(int x);", "Regs* volatile get_hw();", "volatile Regs* get_hw();",
+    "typedef int (* volatile fp)();", "struct T { int (* volatile fp)(); };",
+    "void f() { int (* volatile fp)(); }", "void call(int (* volatile fp)());",
+    "volatile Regs* fn(Regs);", "typedef int Index; volatile Regs* fn(Index);",
+    "int (* volatile fn())();", "volatile int (*fp)();", "static int g = *(volatile int*)p;",
+    "static int fn(volatile int x);", "void f(volatile Regs*);",
+)
+
+
 def _steer_plants() -> PlantReport:
     faults, controls = {}, {}
+    for source in OFFSET_FAULTS:
+        bans = [f.text for f in lint_source(source).bans if f.rule == "offset-cast"]
+        faults[source] = not bans or any(text.count("(") != text.count(")") for text in bans)
+    for source in OFFSET_CONTROLS:
+        controls[source] = lint_source(source).passed
     for expr in ("(this + 0)", "(0 + (uintptr_t)this)", "(1 ? this : 0)",
                  "(obj + 0)", "(0 ? 0 : (uintptr_t)obj)", "(n ? buf : (char*)obj)", "p", "q", "v", "o"):
         source = (
@@ -143,7 +204,7 @@ def _steer_plants() -> PlantReport:
 
     starter = "int f(int x) { return x; }"
     for source in (
-        "volatile int g;", "int f(){static volatile int g; return g;}",
+        *VOLATILE_STORAGE, "int f(){static volatile int g; return g;}",
         "static volatile unsigned int* s_hw;", "volatile unsigned int* s_hw(0);",
         "volatile int g = read();", "volatile int values[4];",
         "void f(){ x = a; x = b; }", "void f(){if(c){use(x);}else use(x);}",
@@ -151,6 +212,7 @@ def _steer_plants() -> PlantReport:
     ):
         faults[source] = classify_steers(starter, source) != "ban" or not ban_findings(source)
     for source in (
+        *VOLATILE_NONSTORAGE,
         "int f(int x){volatile int y = x; return y;}", "int f(int* p){return *(volatile int*)p;}",
         "volatile unsigned int* get_hw() { return (volatile unsigned int*)0x40000000; }",
         "volatile unsigned int* get_hw();", "static volatile unsigned int* get_hw(int index);",

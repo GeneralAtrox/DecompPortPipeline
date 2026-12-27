@@ -13,6 +13,9 @@ from typing import Literal
 
 from matching.cxx_source import ASSIGNMENTS, BUILTIN, Range, SourceError, Stmt
 from matching.cxx_types import TypedFunction
+from modes.lint_code import RAW
+from modes.lint_facts import declared_in
+from modes.lint_scope import file_scope
 from modes.lint_text import Finding, Word, blanked, closing, comments, functions, joined, line_of, views, words_of
 
 Tier = Literal["ban", "match_only", "content", "control"]
@@ -125,29 +128,62 @@ def _body(fn: TypedFunction, scope: str, start_line: int) -> Iterator[_Steer]:
                 yield mark("identical-arms", node.op, " ".join(left))
 
 
-def _pointer_return(words: list[Word], begin: int, opening: int) -> bool:
-    """A pointer-returning definition or prototype, before the function's name."""
-    if opening >= len(words) or words[opening].text != "(" or not words[opening - 1].text.isidentifier():
-        return False
-    head = [w.text for w in words[begin:opening - 1]]
-    if "*" not in head or "=" in head or "," in head:
-        return False
-    end = closing(words, opening)
-    after = end + 1
-    while after < len(words) and words[after].text in ("const", "noexcept", "override", "final"):
-        after += 1
-    if after >= len(words):
-        return False
-    if words[after].text == "{":
+def _parameters(params: list[str], types: set[str]) -> bool:
+    """Recognize parameter declarations without mistaking g(0) or g(p) for a prototype."""
+    if not params or params[0] in BUILTIN or params == [".", ".", "."]:
         return True
-    # A direct initializer such as s_hw(0) is still storage.
-    params = words[opening + 1:end]
-    return words[after].text == ";" and (
-        not params or params[0].text in BUILTIN
-        or len(params) > 1 and params[0].text.isidentifier() and (
-            params[1].text.isidentifier() or params[1].text in ("*", "&", "::")
+    if not params[0].isidentifier():
+        return False
+    if len(params) == 1:
+        return params[0] in types or params[0].endswith("_t")
+    return params[1].isidentifier() or params[1] in ("*", "&", "&&", "::", "[")
+
+
+def _volatile_storage(words: list[Word], begin: int, at: int, types: set[str]) -> bool:
+    """At file scope or with static, distinguish the object declarator from its function types."""
+    depth = 0
+    for pos in range(begin, at):
+        token = words[pos].text
+        if token in ("typedef", "using"):
+            return False
+        if token == "," and not depth:
+            begin = pos + 1
+        depth += (token in ("(", "[")) - (token in (")", "]"))
+    opening = begin
+    while opening < len(words) and words[opening].text not in ("(", ";", "=", "{", "}", "["):
+        opening += 1
+    head = [w.text for w in words[begin:opening]]
+    if "typedef" in head or "using" in head or ("<" in head and any(name.endswith("_cast") for name in head)):
+        return False
+    if opening >= len(words) or words[opening].text != "(":
+        return at < opening
+    end = closing(words, opening)
+    inside = [w.text for w in words[opening + 1:end]]
+    called = end + 1 < len(words) and words[end + 1].text == "("
+    if at > opening:
+        # (* volatile fp)(...) names storage, including arrays and calling conventions.
+        # In fn(int (* volatile fp)()) the outer parentheses contain a parameter.
+        name = at + 1
+        while name < end and words[name].text in ("const", "volatile"):
+            name += 1
+        return (
+            called and name < end and words[name].text.isidentifier()
+            and (name + 1 == end or words[name + 1].text == "[")
+            and any(w.text == "*" for w in words[opening + 1:at])
         )
-    )
+    if called:
+        if "*" in inside:
+            return False  # the volatile qualifies the pointed-to function's return type
+        # (name)(parameters)
+        opening = end + 1
+        end = closing(words, opening)
+        inside = [w.text for w in words[opening + 1:end]]
+    if end + 1 < len(words) and words[end + 1].text in (
+        "{", "const", "volatile", "noexcept", "override", "final", "&", "&&", "throw"
+    ):
+        return False
+    # The return type itself can also name an unnamed parameter.
+    return not _parameters(inside, types.union(head[:-1]))
 
 
 def _scan(source: str) -> Iterator[_Steer]:
@@ -174,6 +210,11 @@ def _scan(source: str) -> Iterator[_Steer]:
             except SourceError:
                 pass
         words = words_of(view)
+        outer = file_scope(view) if "volatile" in view else ""
+        types = set(RAW)
+        if outer:
+            types.update(name for name, _ in declared_in(view).typedefs)
+            types.update(re.findall(r"\b(?:struct|class|union|enum)\s+(\w+)", view))
         begin = 0
         for i, word in enumerate(words):
             if word.text in (";", "{", "}"):
@@ -193,12 +234,9 @@ def _scan(source: str) -> Iterator[_Steer]:
                 if w.text in (";", "=", "{", "}", ")", ",", "[", "("):
                     break
                 suffix.append(w.text)
-            cast = prefix.count("(") > prefix.count(")") or "<" in prefix and any(
-                name.endswith("_cast") for name in prefix
-            )
             static = "static" in prefix or "static" in suffix
-            returns_pointer = not scope and _pointer_return(words, begin, i + 1 + len(suffix))
-            tier = "ban" if not cast and not returns_pointer and (not scope or static) else "match_only"
+            storage = (static or not outer[word.start].isspace()) and _volatile_storage(words, begin, i, types)
+            tier: Tier = "ban" if storage else "match_only"
             yield _Steer(tier, "volatile", line, scope, " ".join(suffix))
 
 

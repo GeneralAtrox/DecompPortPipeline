@@ -7,7 +7,8 @@ import pytest
 from compilers.catalogue import CATALOGUE
 from core.c_phases import SAFE_PRAGMAS
 from matching.starter import synthesize_starter
-from modes.mode_plants import suites
+from modes.lint_steers import ban_findings, classify_steers, has_match_only_steer
+from modes.mode_plants import VOLATILE_NONSTORAGE, VOLATILE_STORAGE, suites
 from modes.plants_mode_a import run_lint_plants
 from projects.authentic import authentic_sources
 
@@ -48,3 +49,21 @@ def test_a_starter_holds_no_alias_no_numbered_names_and_no_notes():
     source = synthesize_starter("?Get@Abode@@QAEHH@Z", 0x1000, ghidra_code=ghidra).source_code
     assert "this" in source and "self" not in source and "//" not in source
     assert "arg1" not in source and "param_" not in source
+
+
+@pytest.mark.parametrize("source", VOLATILE_STORAGE)
+def test_volatile_storage_is_banned(source):
+    assert classify_steers("int x;", source) == "ban"
+    assert any(f.text.startswith("volatile ") for f in ban_findings(source))
+
+
+@pytest.mark.parametrize("source", VOLATILE_NONSTORAGE)
+def test_volatile_without_global_or_static_storage_requires_verification(source):
+    assert classify_steers("int x;", source) == "match_only"
+    assert has_match_only_steer("int x;", source)
+    assert not ban_findings(source)
+
+
+def test_volatile_storage_line_among_declarations():
+    source = "typedef int (* volatile Callback)();\nint (* volatile fp)();\nint f() volatile;"
+    assert [f.line for f in ban_findings(source)] == [2]
