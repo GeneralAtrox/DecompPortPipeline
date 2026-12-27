@@ -30,7 +30,9 @@ def order_tasks(tasks: Sequence[FunctionTask]) -> list[FunctionTask]:
     by_id = {task.fn_id: task for task in tasks}
     if len(by_id) != len(tasks):
         raise ValueError("two tasks have the same function id")
-    return [by_id[fn] for fn in bottom_up_order({fn: by_id[fn].callees for fn in by_id})]
+    ranks = {t.fn_id: t.prepare_rank for t in tasks if t.prepare_rank is not None}
+    order = bottom_up_order({fn: task.callees for fn, task in by_id.items()}, ranks)
+    return [by_id[fn] for fn in order]
 
 
 class Orchestrator:

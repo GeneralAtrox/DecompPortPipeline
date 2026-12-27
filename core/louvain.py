@@ -9,6 +9,7 @@ from __future__ import annotations
 import heapq
 from collections import defaultdict
 from collections.abc import Collection, Mapping
+from itertools import groupby
 
 Graph = Mapping[str, Collection[str] | Mapping[str, float]]
 _Adjacency = dict[str, dict[str, float]]
@@ -93,7 +94,7 @@ def louvain_communities(graph: Graph) -> list[list[str]]:
         adjacency, loops, members = joined, joined_loops, merged
 
 
-def _fewest_first(needs: Mapping[str, set[str]], tiebreak: Mapping[str, int]) -> list[str]:
+def _fewest_first(needs: Mapping[str, set[str]], tiebreak: Mapping[str, tuple[int, int]]) -> list[str]:
     """Take the item that needs the fewest untaken ones, again and again. A cycle does not stop
     it: its member with the fewest open needs goes first."""
     open_count = {item: len(wanted) for item, wanted in needs.items()}
@@ -101,7 +102,7 @@ def _fewest_first(needs: Mapping[str, set[str]], tiebreak: Mapping[str, int]) ->
     for item, wanted in needs.items():
         for other in wanted:
             users[other].append(item)
-    heap = [(count, tiebreak.get(item, 0), item) for item, count in open_count.items()]
+    heap = [(count, tiebreak[item], item) for item, count in open_count.items()]
     heapq.heapify(heap)
     order: list[str] = []
     taken: set[str] = set()
@@ -114,29 +115,84 @@ def _fewest_first(needs: Mapping[str, set[str]], tiebreak: Mapping[str, int]) ->
         for user in users[item]:
             if user not in taken:
                 open_count[user] -= 1
-                heapq.heappush(heap, (open_count[user], tiebreak.get(user, 0), user))
+                heapq.heappush(heap, (open_count[user], tiebreak[user], user))
     return order
 
 
-def bottom_up_communities(graph: Graph) -> list[list[str]]:
-    """The communities, those that wait for the fewest others first, and inside each the leaves
-    first, so that a function's matched callees are there before the function."""
-    calls = {node: {c for c in graph[node] if c in graph and c != node} for node in graph}
-    groups = {group[0]: group for group in louvain_communities(graph)}
+def _components(calls: dict[str, set[str]]) -> dict[str, set[str]]:
+    """Kosaraju's two passes, using explicit stacks even for long chains of callees."""
+    callers: dict[str, list[str]] = defaultdict(list)
+    seen = set()
+    finished = []
+    for root in calls:
+        if root in seen:
+            continue
+        seen.add(root)
+        stack = [(root, iter(calls[root]))]
+        while stack:
+            node, edges = stack[-1]
+            callee = next(edges, None)
+            if callee is None:
+                finished.append(node)
+                stack.pop()
+                continue
+            callers[callee].append(node)
+            if callee not in seen:
+                seen.add(callee)
+                stack.append((callee, iter(calls[callee])))
+
+    components = {}
+    for root in reversed(finished):
+        if root not in seen:
+            continue
+        seen.remove(root)
+        members = {root}
+        pending = [root]
+        while pending:
+            for caller in callers[pending.pop()]:
+                if caller in seen:
+                    seen.remove(caller)
+                    members.add(caller)
+                    pending.append(caller)
+        components[min(members)] = members
+    return components
+
+
+def _dependencies(calls: dict[str, set[str]], groups: Mapping[str, Collection[str]]) -> dict[str, set[str]]:
     home = {node: label for label, group in groups.items() for node in group}
-    needs = {
+    return {
         label: {home[callee] for node in group for callee in calls[node]} - {label}
         for label, group in groups.items()
     }
-    done: set[str] = set()
+
+
+def bottom_up_communities(graph: Graph, ranks: Mapping[str, int] | None = None) -> list[list[str]]:
+    """Return contiguous runs of a community. Dependencies can require revisiting one."""
+    calls = {node: {c for c in graph[node] if c in graph and c != node} for node in graph}
+    components = _components(calls)
+    needs = _dependencies(calls, components)
+
+    # Even a DAG can have mutually dependent Louvain communities. Use their old leaf-first
+    # order as a preference only, never as a substitute for the function dependencies.
+    groups = {group[0]: group for group in louvain_communities(graph)}
+    labels = _fewest_first(_dependencies(calls, groups), dict.fromkeys(groups, (0, 0)))
+    community = {node: i for i, label in enumerate(labels) for node in groups[label]}
+    priority = ranks or {}
+    last = max(priority.values(), default=-1) + 1
+    key = {node: (priority.get(node, last), community[node]) for node in calls}
+    tie = {label: min(key[n] for n in members) for label, members in components.items()}
+
+    # The condensed graph is acyclic, so the fewest open dependencies is always zero.
     ordered = []
-    for label in _fewest_first(needs, {}):
-        inside = set(groups[label])
-        outside = {node: len(calls[node] - inside - done) for node in inside}
-        ordered.append(_fewest_first({node: calls[node] & inside for node in inside}, outside))
-        done |= inside
-    return ordered
+    for label in _fewest_first(needs, tie):
+        members = components[label]
+        if len(members) == 1:
+            ordered.append(label)
+        else:
+            inside = {node: calls[node] & members for node in members}
+            ordered.extend(_fewest_first(inside, key))
+    return [list(run) for _, run in groupby(ordered, community.__getitem__)]
 
 
-def bottom_up_order(graph: Graph) -> list[str]:
-    return [node for group in bottom_up_communities(graph) for node in group]
+def bottom_up_order(graph: Graph, ranks: Mapping[str, int] | None = None) -> list[str]:
+    return [node for group in bottom_up_communities(graph, ranks) for node in group]

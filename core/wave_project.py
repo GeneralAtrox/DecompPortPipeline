@@ -285,7 +285,7 @@ def load_wave(
     unknown = sorted(set(allow_asm) - names_in_wave)
     require(not unknown, f"no such function to allow assembler in: {', '.join(unknown)}")
     specs: dict[str, FunctionSpec] = {}
-    for row in rows:
+    for position, row in enumerate(rows):
         name = row["name"]
         builds, seen, caps, callees, compilers, missing = [], set(), set(), set(), [], []
         hashed: dict[Path, str] = {}
@@ -326,6 +326,7 @@ def load_wave(
             name, tuple(sorted(n for n in callees if n in names_in_wave and n != name)),
             mode_cap="mode_b" if "mode_b" in caps else None, unit=row["unit"],
             missing_builds=tuple(missing), header_wave_id=header_id,
+            prepare_rank=position if index.get("ordering") == "function-map/1" else None,
             policy=SourcePolicy(name in allow_asm, allow_tuning, allow_tu_local_inline),
         )  # fmt: skip
         arch, compiler = compilers[0] if compilers else ("", "")

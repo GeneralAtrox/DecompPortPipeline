@@ -40,6 +40,7 @@ class FunctionTask:
     policy: SourcePolicy = STRICT  # what its source may hold
     header_wave_id: str = ""  # the content of the headers that it is compiled against
     technique_stamp: str = "6c/1"
+    prepare_rank: int | None = field(default=None, compare=False)  # scheduling only
 
     @property
     def is_capped(self) -> bool:

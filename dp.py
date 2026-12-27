@@ -272,6 +272,7 @@ def add_prepare_command(commands: argparse._SubParsersAction) -> argparse.Argume
     parser.add_argument("--project", help="the workspace's project.json")
     parser.add_argument("--unit", help="only the functions of this unit or class")
     parser.add_argument("--wave", help="take the types from this frozen wave")
+    parser.add_argument("--runtime-evidence", help="primary PE observer JSON for ordering and dossiers")
     parser.add_argument("--no-ghidra", action="store_true", help="draft with Zword alone")
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
@@ -289,7 +290,8 @@ def run_prepare(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
         parser.error("give --project, or --plant")
     from core.prepare import run_prepare as prepare
 
-    return prepare(args.project, args.unit, args.wave, args.json, ghidra=not args.no_ghidra)
+    return prepare(args.project, args.unit, args.wave, args.json, ghidra=not args.no_ghidra,
+                   runtime_evidence=args.runtime_evidence)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -301,6 +303,9 @@ def main(argv: list[str] | None = None) -> int:
     verify = add_verify_command(commands)
     onboard = add_onboard_command(commands)
     prepare = add_prepare_command(commands)
+    mapping = commands.add_parser("map-functions", help="rank named functions of the primary x86-32 PE")
+    mapping.add_argument("--project", required=True, help="the workspace's project.json")
+    mapping.add_argument("--runtime-evidence", help="build-bound observer JSON")
     permute = add_permute_command(commands)
     wave = add_wave_command(commands)
     audit = add_audit_command(commands)
@@ -324,6 +329,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_onboard(args, onboard)
     if args.command == "prepare":
         return run_prepare(args, prepare)
+    if args.command == "map-functions":
+        from core.function_mapping import run_map_functions
+
+        return run_map_functions(args.project, args.runtime_evidence)
     if args.command == "permute":
         return run_permute(args, permute)
     if args.command == "wave":
