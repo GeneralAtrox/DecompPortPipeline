@@ -12,6 +12,13 @@ from arch.ppc_vmx128 import VECTOR_OPCODES, decode_other, decode_vector, stored_
 from core.schema import RelocSite
 
 _REL24, _REL14 = "R_PPC_REL24", "R_PPC_REL14"
+_BRANCH_FORMS = {
+    (18, False): (_REL24, "R_PPC_PLTREL24", "R_PPC_LOCAL24PC"),
+    (18, True): ("R_PPC_ADDR24",),
+    (16, False): (_REL14, "R_PPC_REL14_BRTAKEN", "R_PPC_REL14_BRNTAKEN"),
+    (16, True): ("R_PPC_ADDR14", "R_PPC_ADDR14_BRTAKEN", "R_PPC_ADDR14_BRNTAKEN"),
+}
+_BRANCH_KINDS = {kind for kinds in _BRANCH_FORMS.values() for kind in kinds}
 _COFF = "IMAGE_REL_PPC_"  # Xbox 360 objects
 
 # Bits written in the 32-bit instruction word that holds the relocated field. ELF gives the offset
@@ -54,6 +61,55 @@ _STACK_PROBE = "_RtlCheckStack12"  # touches the pages of a large Xbox 360 frame
 _PROLOGUE_WORDS = 64
 # "gekko" is GameCube, Wii and Wii U code; "xenon" is Xbox 360 code. Both are 32-bit programs.
 _VARIANTS = ("", "gekko", "xenon")
+
+
+def relocation_width(kind: str) -> int:
+    """Bytes at the relocation address, distinct from the containing instruction's mask."""
+    if kind in _DATA:
+        return len(_DATA[kind])
+    if kind in _IN_WORD:
+        return 2 if _IN_WORD[kind] == b"\0\0\xff\xff" and kind != "R_PPC_EMB_SDA21" else 4
+    raise ArchError(f"unknown PowerPC relocation kind {kind!r}")
+
+
+def instruction_offset_ok(kind: str, offset: int) -> bool:
+    """Check the actual write before aligning its instruction for masking."""
+    if kind in _IN_WORD or kind == "R_PPC_ADDR32":
+        return offset % 4 == 4 - relocation_width(kind)
+    return True
+
+
+def compatible_instruction(kind: str, word: int, *, linked: bool = True) -> bool:
+    """Can this instruction encode the address named by the relocation?"""
+    opcode, ra = word >> 26, word >> 16 & 31
+    if kind == "R_PPC_ADDR32":
+        return word == 0  # only a placeholder can surrender the entire instruction word
+    if opcode in (16, 18) or kind in _BRANCH_KINDS:
+        return kind in _BRANCH_FORMS.get((opcode, bool(word & 2)), ())
+    if kind in ("R_PPC_ADDR16_HA", "R_PPC_ADDR16_HI"):
+        return opcode == 15 and ra == 0  # lis, not a sum with another register
+    if kind == "R_PPC_EMB_SDA21":
+        # Before linking, the compiler may leave the bank register for the linker.
+        bank = ra in (2, 13) or (not linked and ra == 0)
+        return bank and (opcode == 14 or 32 <= opcode <= 55)
+    if kind == "R_PPC_ADDR16_LO":
+        return opcode in (14, 24) or 32 <= opcode <= 55
+    return True
+
+
+def checked_instruction_sites(
+    code: bytes, sites: Sequence[RelocSite], *, linked: bool
+) -> Iterator[RelocSite]:
+    """Keep invalid fields visible to the comparator even when their masks erase the evidence."""
+    for site in sites:
+        start = site.offset & ~3
+        word = int.from_bytes(code[start : start + 4], "big")
+        if not instruction_offset_ok(site.kind, site.offset):
+            yield RelocSite(site.offset, site.kind, "invalid", "misaligned instruction field")
+        elif not compatible_instruction(site.kind, word, linked=linked):
+            yield RelocSite(site.offset, site.kind, "invalid", f"{site.kind} on {word:#010x}")
+        else:
+            yield site
 
 
 def _signed(value: int, bits: int) -> int:

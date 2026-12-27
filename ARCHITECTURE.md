@@ -760,6 +760,8 @@ D:\DecompilePipeline\
     ├── test_dual_proving_ground.py
     ├── test_fast_verify_plants.py
     ├── test_formats_and_arch.py
+    ├── test_gc_rank8.py
+    ├── test_gc_rank8_relocations.py
     ├── test_header_snapshot.py
     ├── test_mode_a_gates.py
     ├── test_mode_b_object.py
@@ -862,7 +864,7 @@ Each entry of `symbol_priors` is one of these (a folder of a library must hold a
 Only the files that a donor needs are copied, to `.work/onboard/library/`, and checked against the catalogue's SHA-256. The clean-room check covers the folder and the resolved path of every file. A host that is not configured or does not answer is a warning.
 
 ### 4.2 `SliceRecord` & `FastVerifyResult`
-- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint}`
+- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, executable, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint}`
 - `FastVerifyResult`: `{build_id, symbol_id, exact_bytes: bool, exact_relocs: bool, verified: bool, match_ratio: float, compiled_size: int, target_size: int, frame_delta: int, saved_reg_diff: [str], reloc_mismatches: [str], diff_shapes: [str], elapsed_ms: float}`
 
 ### 4.3 `HeaderChangeRequest`

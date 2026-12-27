@@ -7,6 +7,8 @@ from typing import Iterator
 
 from elftools.elf.enums import ENUM_RELOC_TYPE_PPC
 
+from arch import ArchError
+from arch.ppc import instruction_offset_ok, relocation_width
 from core.schema import RelocSite
 from formats.base import BinaryImage, FormatError, SectionView, address_site, take
 from formats.elf import SectionHeader, parse_elf_image, stored_bytes
@@ -14,7 +16,7 @@ from formats.elf import SectionHeader, parse_elf_image, stored_bytes
 ARCH = "ppc_32_be"
 _DOL_HEADER = 0x100
 _DOL_NAMES = [f".text{i}" for i in range(7)] + [f".data{i}" for i in range(11)]
-_RAM = range(0x80000000, 0x98000000)  # cached main memory of both consoles
+_RAM = (range(0x80000000, 0x81800000), range(0x90000000, 0x94000000))  # MEM1, Wii MEM2
 
 _REL_HEADER_SIZES = {1: 0x40, 2: 0x48, 3: 0x4C}
 _REL_KINDS = {
@@ -26,6 +28,10 @@ _RPL_OSABI = 0xCA
 _SHF_RPL_ZLIB = 0x08000000
 
 
+def _in_ram(address: int, size: int) -> bool:
+    return any(address in bank and address + size <= bank.stop for bank in _RAM)
+
+
 def is_dol(data: bytes) -> bool:
     """A .dol has no signature: check that the header describes a program loaded into RAM."""
     if len(data) < _DOL_HEADER:
@@ -33,9 +39,12 @@ def is_dol(data: bytes) -> bool:
     fields = struct.unpack_from(">57I", data)
     offsets, addresses, sizes, entry = fields[:18], fields[18:36], fields[36:54], fields[56]
     used = [row for row in zip(offsets, addresses, sizes) if row[2]]
+    spans = sorted((a, a + s) for _, a, s in used)
     return (
         bool(used)
-        and all(o >= _DOL_HEADER and o + s <= len(data) and a in _RAM for o, a, s in used)
+        and all(o >= _DOL_HEADER and o + s <= len(data) and _in_ram(a, s) for o, a, s in used)
+        and all(end <= start for (_, end), (start, _) in zip(spans, spans[1:]))
+        and (not fields[55] or _in_ram(fields[54], fields[55]))
         and any(a <= entry < a + s for a, s in zip(addresses[:7], sizes[:7]))
     )
 
@@ -93,7 +102,8 @@ def parse_rel(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryIma
         raise FormatError("not a .rel module")
     module, _, _, count, table = struct.unpack_from(">5I", data)
     bss_size, _, imports, imports_size = struct.unpack_from(">4I", data, 0x20)
-    prolog_section, prolog = data[0x30], struct.unpack_from(">I", data, 0x34)[0]
+    if imports_size % 8 or imports + imports_size > len(data):
+        raise FormatError("invalid REL import table extent")
     sections: dict[int, SectionView] = {}
     bss_va = (len(data) + 31) & ~31
     for index in range(count):
@@ -115,6 +125,17 @@ def parse_rel(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryIma
             bss=is_bss,
             access_known=is_bss,
         )
+    entry_point = None
+    for i, name in enumerate(("prolog", "epilog", "unresolved")):
+        index = data[0x30 + i]
+        offset, = struct.unpack_from(">I", data, 0x34 + i * 4)
+        if index == offset == 0:
+            continue  # absent
+        section = sections.get(index)
+        if not section or section.bss or not section.executable or offset >= section.size:
+            raise FormatError(f"invalid REL {name} in section {index} at {offset:#x}")
+        if i == 0:
+            entry_point = section.va + offset
     fixups = []
     for entry in range(imports, imports + imports_size, 8):
         source, position = struct.unpack(">II", take(data, entry, 8, "import table"))
@@ -124,7 +145,7 @@ def parse_rel(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryIma
         arch=ARCH,
         endianness="big",
         sections=tuple(sections.values()),
-        entry_point=sections[prolog_section].va + prolog if prolog_section in sections else None,
+        entry_point=entry_point,
         fixups=tuple(sorted(fixups, key=lambda item: item[0])),
         build_id=build_id,
         binary_id=binary_id,
@@ -150,18 +171,28 @@ def _rel_fixups(
             continue
         if number in (_REL_NONE, _REL_SKIP, _REL_MARK):
             continue
-        if section is None or number not in _REL_KINDS or offset >= section.size:
+        if section is None or number not in _REL_KINDS:
             raise FormatError(f"bad relocation of type {number} at {position - 8:#x}")
         kind, va = _REL_KINDS[number], section.va + offset
+        try:
+            width = relocation_width(kind)
+        except ArchError as error:
+            raise FormatError(str(error)) from error
+        if offset + width > section.size:
+            raise FormatError(f"{kind} at {offset:#x} exceeds section {section.index}")
         if source == 0:
-            yield va, address_site(0, kind, addend)
+            site = address_site(0, kind, addend)
         elif source == module:
             if target_section not in sections:
                 raise FormatError(f"relocation at {va:#x} targets empty section {target_section}")
-            yield va, address_site(0, kind, sections[target_section].va + addend)
+            site = address_site(0, kind, sections[target_section].va + addend)
         else:
             name = f"module{source}:section{target_section}"
-            yield va, RelocSite(0, kind, "extern", name, addend)
+            site = RelocSite(0, kind, "extern", name, addend)
+        # Retain the actual byte range for overlap checks, even for an invalid instruction field.
+        if section.executable and not instruction_offset_ok(kind, offset):
+            site = RelocSite(0, kind, "invalid", "misaligned REL field")
+        yield va, site
 
 
 def is_rpx(data: bytes) -> bool:

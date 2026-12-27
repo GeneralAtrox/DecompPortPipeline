@@ -16,6 +16,7 @@ from typing import Any
 
 from arch import ArchAdapter, get_adapter
 from arch.base import FrameInfo, PcRelField
+from arch.ppc import checked_instruction_sites
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
@@ -31,12 +32,7 @@ MAX_NOTES = 8
 
 @dataclass(frozen=True)
 class VerifyReport(FastVerifyResult):
-    """A FastVerifyResult with a side-by-side listing of what differs; empty when verified.
-
-    `shifted_at` is where the code of a linked target stops lying where the compiled code has it.
-    The target's references were read at the compiled places, so `reloc_mismatches` say nothing from
-    there on. The listing does: it reads them where the instructions really are.
-    """
+    """From `shifted_at` onward only the listing reads references at their moved locations."""
 
     diff_lines: tuple[str, ...] = ()
     shifted_at: int | None = None
@@ -48,11 +44,13 @@ class _Side:
     """One function with its linker-written fields zeroed."""
 
     def __init__(
-        self, record: SliceRecord, adapter: ArchAdapter, known: KnownSymbols | None = None
+        self, record: SliceRecord, adapter: ArchAdapter, *, is_code: bool, known: KnownSymbols | None = None
     ) -> None:
         self.record, self.adapter, self.known = record, adapter, known
         self.relocs = record.relocs
         self.code = record.raw_bytes
+        if is_code and record.arch == "ppc_32_be":
+            self.relocs = tuple(checked_instruction_sites(self.code, self.relocs, linked=record.linked))
         self.masked = self._without_fields(self.code)
 
     def _without_fields(self, code: bytes) -> bytes:
@@ -103,7 +101,7 @@ def _register_problem(
     """An EMB_SDA21 instruction whose base register is not what the linker would write."""
     wanted = small_data_register(target.code, one.offset)
     actual = small_data_register(compiled.code, other.offset)
-    if actual == wanted or actual == 0 and wanted in SMALL_DATA_REGISTERS:
+    if actual in (0, wanted) and (wanted in SMALL_DATA_REGISTERS or wanted == 0 and not target.record.linked):
         return None
     return f"small-data base register is r{actual}, target has r{wanted}"
 
@@ -142,17 +140,17 @@ def _compare_references(
             s for s in theirs if compiled.adapter.reloc_field(s.kind, s.offset)[0] in arrived
         ]
         target_place = moved.__getitem__
-    functions = target.record, compiled.record
-    comparer = RelocComparer(target.adapter, compiled.adapter, functions, compiled.known)
-    for one, other, reason in comparer.compare(ours, theirs, target_place):
-        found.add(reason, one and one.offset, other and other.offset)
-
     by_start = {s.offset & ~3: s for s in theirs if s.kind == SMALL_DATA_KIND}
     for one in ours:
         other = by_start.get(target_place(one.offset & ~3)) if one.kind == SMALL_DATA_KIND else None
         if other and (reason := _register_problem(target, compiled, one, other)):
             found.add(reason, one.offset, other.offset)
             found.wrong_register = True
+
+    functions = target.record, compiled.record
+    comparer = RelocComparer(target.adapter, compiled.adapter, functions, compiled.known)
+    for one, other, reason in comparer.compare(ours, theirs, target_place):
+        found.add(reason, one and one.offset, other and other.offset)
 
     for offset, distance in compiled.references_without_reloc():
         found.add(f"branch to {distance:+#x} has no relocation", None, offset)
@@ -207,11 +205,12 @@ def verify_slice(
     same_arch = target.arch == compiled.arch
     ours = sides.get(target) if sides is not None else None
     if ours is None:
-        ours = _Side(target, arch_adapter or get_adapter(target.arch))
+        ours = _Side(target, arch_adapter or get_adapter(target.arch), is_code=target.executable)
         if sides is not None:
             sides[target] = ours
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
-    theirs = _Side(compiled, adapter, None if target.linked else known_symbols)
+    known = None if target.linked else known_symbols
+    theirs = _Side(compiled, adapter, is_code=compiled.executable, known=known)
     same_bytes = same_arch and ours.masked == theirs.masked
     found = _compare_references(ours, theirs)
     exact_bytes = same_bytes and not found.wrong_register
@@ -249,7 +248,8 @@ def _bare_listing(target: _Side, compiled: _Side) -> Listing:
         else:
             pair = int.from_bytes(kept), int.from_bytes(compiled.masked[part])
             patterns[insn.size].add(pair)
-    bare = _Side(dataclasses.replace(target.record, relocs=()), target.adapter)
+    record = dataclasses.replace(target.record, relocs=())
+    bare = _Side(record, target.adapter, is_code=record.executable)
     inner = {
         field.offset for field in bare.fields if 0 < field.target - bare.record.va < bare.record.size
     }

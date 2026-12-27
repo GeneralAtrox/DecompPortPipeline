@@ -171,7 +171,11 @@ class RelocComparer:
         ):
             for site in sites:
                 start = adapter.reloc_field(site.kind, site.offset)[0]
-                rows[place(start)][side].append(site)
+                # Movement maps instruction starts. Keep the actual PPC byte within that word.
+                at = place(start)
+                if adapter.name == "ppc_32_be":
+                    at += site.offset - start
+                rows[at][side].append(site)
         for _, (ours, theirs) in sorted(rows.items()):
             for one, other in itertools.zip_longest(ours, theirs):
                 if one is None:
