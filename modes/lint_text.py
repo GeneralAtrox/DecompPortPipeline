@@ -132,19 +132,58 @@ def closing(words: list[Word], at: int) -> int:
 Fields = dict[str, tuple[str, int]]
 
 
-def record_fields(records: dict[str, Fields], scope: str, name: str) -> Fields | None:
+def record_owner(records: dict[str, Fields], scope: str, name: str) -> str | None:
     """Prefer a lexical owner. A short name alone must identify a unique record."""
     while scope:
         if (key := scope + "::" + name) in records:
-            return records[key]
+            return key
         scope = scope.rpartition("::")[0]
     if name in records:
-        return records[name]
+        return name
     if "::" not in name:
-        matches = [fields for key, fields in records.items() if key.endswith("::" + name)]
+        matches = [key for key in records if key.endswith("::" + name)]
         if len(matches) == 1:
             return matches[0]
     return None
+
+
+class Binding(NamedTuple):
+    base: str
+    depth: int  # -1 for a value
+    start: int
+    end: int
+
+
+def statement_end(words: list[Word], at: int) -> int:
+    """Last token of a loop body, including a single unbraced statement."""
+    while at < len(words):
+        token = words[at].text
+        if token == "{":
+            return closing(words, at)
+        if token in (";", "}"):
+            return at
+        if token in ("(", "["):
+            at = closing(words, at)
+        at += 1
+    return len(words)
+
+
+def _scope_ends(words: list[Word], end: int) -> dict[int, int]:
+    """Map each token to its enclosing block or for-init scope's end."""
+    ends, stack = {}, [end]
+    for i, word in enumerate(words):
+        while len(stack) > 1 and word.start >= stack[-1]:
+            stack.pop()
+        if word.text == "{":
+            stop = closing(words, i)
+        elif word.text == "for" and i + 1 < len(words) and words[i + 1].text == "(":
+            stop = statement_end(words, closing(words, i + 1) + 1)
+        else:
+            ends[word.start] = stack[-1]
+            continue
+        if stop < len(words):
+            stack.append(words[stop].start)
+    return ends
 
 
 @dataclass(frozen=True)
@@ -162,27 +201,27 @@ class Function:
     body_start: int = 0
 
     @cached_property
-    def declarations(self) -> dict[str, tuple[str, int, int]]:
-        """Type, pointer depth (-1 for a value) and declaration offset for alias lookup."""
-        found = {}
+    def declarations(self) -> dict[str, list[Binding]]:
+        """Keep each declaration until the end of its block or loop."""
+        found: dict[str, list[Binding]] = {}
+        end = self.body_start + len(self.body)
+        ends = _scope_ends(self.words, end)
         for text, offset in ((self.parameters, None), (self.body, self.body_start)):
             clean = _NEEDLESS.sub(lambda m: " " * len(m[0]), text)
             for pattern in (_POINTER, _PLAIN):
                 for match in pattern.finditer(clean):
                     base, *stars, name = match.groups()
-                    if base not in CONTROL and base not in ("delete", "new", "goto", "case"):
+                    if base not in CONTROL and base not in ("delete", "new", "goto", "case", "typedef", "using"):
                         depth = stars[0].count("*") if stars else -1
-                        at = self.offset if offset is None else offset + match.start()
-                        found[name] = " ".join(base.split()), depth, at
+                        at = self.body_start if offset is None else offset + match.start(pattern.groups)
+                        binding = Binding(" ".join(base.split()), depth, at, ends.get(at, end))
+                        found.setdefault(name, []).append(binding)
+        for bindings in found.values():
+            bindings.sort(key=lambda b: b.start, reverse=True)
         return found
 
-    @cached_property
-    def pointers(self) -> Fields:
-        return {name: (base, depth) for name, (base, depth, _) in self.declarations.items() if depth >= 0}
-
-    @cached_property
-    def values(self) -> dict[str, str]:
-        return {name: base for name, (base, depth, _) in self.declarations.items() if depth < 0}
+    def binding(self, name: str, offset: int) -> Binding | None:
+        return next((b for b in self.declarations.get(name, ()) if b.start <= offset < b.end), None)
 
 
 def _header(words: list[Word], lo: int, brace: int) -> tuple[int, int] | None:
@@ -208,6 +247,15 @@ _SCOPE = re.compile(
     r"\b(?:class|struct|union)\s+(\w+)\s*(?:final\s*)?(?::[^;{}]*)?\{"
     r"|\bnamespace\s+(\w+(?:\s*::\s*\w+)*)\s*\{"
 )
+
+
+def scope_heads(view: str) -> dict[int, str]:
+    """Relative owners by opening brace. A linkage specification keeps its parent's bindings."""
+    heads = {m.end() - 1: m[1] or "".join(m[2].split()) for m in _SCOPE.finditer(view)}
+    heads.update((m.end() - 1, "") for m in re.finditer(r'\b(?:extern\s*"[^"]*"|namespace)\s*\{', view))
+    return heads
+
+
 _ATTRIBUTES = _BESIDE | {"alignas", "_Alignas"}
 
 
@@ -244,7 +292,7 @@ def _fields(words: list[Word], at: int, end: int) -> dict[str, tuple[str, int]]:
             if not {"(", "typedef", "using"}.intersection(decl):
                 names = [w for w in decl if w.isidentifier()]
                 if len(names) >= 2:
-                    base = " ".join(names[:-1])
+                    base = ("::" if "::" in decl else " ").join(names[:-1])
                 if base and names:
                     # An array already names storage, even when its elements are objects.
                     fields[names[-1]] = (base + "[]", 0) if "[" in decl else (base, decl.count("*"))
@@ -296,11 +344,13 @@ def functions(view: str) -> Iterator[Function]:
             last = words[end].start if end < len(words) else len(view)
             owner = qualified.rpartition("::")[0]
             scope = stack[-1]
-            members = record_fields(records, scope, owner) if owner else records.get(scope)
+            full = "::".join(filter(None, (scope, owner)))
+            if owner:
+                full = record_owner(records, scope, owner) or full
             yield Function(
                 qualified, words[name].start, view[words[opening].start : words[close].start + 1],
-                view[words[at].start : last + 1], words[at + 1 : end], members, records,
-                "::".join(filter(None, (scope, owner))), words[at].start,
+                view[words[at].start : last + 1], words[at + 1 : end], records.get(full), records,
+                full, words[at].start,
             )  # fmt: skip
             at = end
         elif text == "{":

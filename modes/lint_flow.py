@@ -26,22 +26,28 @@ class _Casts:
 
     def __init__(self, view: str, function: Function, members: Mapping[str, str], scopes: AliasScopes) -> None:
         self.scopes = scopes
-        facts = scopes.at(function.offset)
+        facts = scopes.at(function.body_start)
         self.view, self.function, self.members, self.facts = view, function, members, facts
-        self.aliases: set[str] = set()
+        self.position = function.body_start
+        self.aliases: set[tuple[str, int]] = set()
         self.constants = facts.constants | fixed_locals(function.body, facts)
         self.words = with_plain_casts(function.words)
         self.selves = frozenset()
-        self.words = expanded(self.words, facts, self._selves())
+        self.words = expanded(self.words, facts, frozenset(name for name, _ in self._selves()))
         self.selves = self._selves()
-        for name in self.selves:
+        for name, start in self.selves:
+            self.position = start
             base, depth = self._type([name]) or ("", -1)
             if depth == 1 and is_raw(base) or depth == 0 and is_integer(base):
-                self.aliases.add(name)
+                self.aliases.add((name, start))
 
-    def _selves(self) -> frozenset[str]:
+    def _key(self, name: str) -> tuple[str, int]:
+        decl = self.function.binding(name, self.position)
+        return name, decl.start if decl else self.function.body_start
+
+    def _selves(self) -> frozenset[tuple[str, int]]:
         """Aliases of this, and object pointers stored in a raw pointer or integer."""
-        found: set[str] = set()
+        found: set[tuple[str, int]] = set()
         while True:
             before = len(found)
             self.selves = frozenset(found)
@@ -54,15 +60,17 @@ class _Casts:
                 name = self.word(at - 1)
                 if not _NAME.fullmatch(name):
                     continue
+                self.position = word.start
                 dst = self._type([name])
-                base = self.function.values.get(name)
+                decl = self.function.binding(name, self.position)
+                base = decl.base if decl and decl.depth < 0 else ""
                 direct = base and self.word(star) == base.split()[-1] and dst and not dst[1] and is_integer(dst[0])
                 if word.text == "=" or self.word(star) == "*" or direct:
                     chain, end = self._operand(at + 1)
                     if not chain or self.word(end) not in (";", ",", ")", "}"):
                         continue
                     if self._is_self(chain) or dst and is_raw(dst[0]) and self._object(chain):
-                        found.add(name)
+                        found.add(self._key(name))
             if len(found) == before:
                 return frozenset(found)
 
@@ -78,7 +86,7 @@ class _Casts:
         names = [text for text in inside if text not in ("*", "&", "::", "const", "volatile")]
         if not names or not all(map(_NAME.fullmatch, names)) or "this" in names:
             return None
-        names, stars = self.scopes.at(self.words[at].start).plain(names, inside.count("*"))
+        names, stars = self.scopes.at(self.position).plain(["::".join(names)] if "::" in inside else names, inside.count("*"))
         follows = self.word(end + 1)
         if not stars and not all(name in RAW for name in names) or not re.match(r"[\w(&*]", follows):
             return None
@@ -107,11 +115,16 @@ class _Casts:
         return chain, at
 
     def _type(self, chain: list[str]) -> tuple[str, int] | None:
-        if kind := known_type(self.function, chain, self.members):
-            facts = self.facts
-            if len(chain) == 1 and (decl := self.function.declarations.get(chain[0])):
-                facts = self.scopes.at(decl[2])
-            names, stars = facts.plain(kind[0].split(), kind[1])
+        decl = self.function.binding(chain[0], self.position)
+        if kind := known_type(self.function, chain, self.members, decl):
+            base, stars, owner = kind
+            facts = self.scopes.at(decl.start) if len(chain) == 1 and decl else self.facts
+            while owner:
+                if (qualified := owner + "::" + base) in facts.types:
+                    base = qualified
+                    break
+                owner = owner.rpartition("::")[0]
+            names, stars = facts.plain(base.split(), stars)
             return " ".join(names), stars
         return None
 
@@ -189,7 +202,7 @@ class _Casts:
         return None if not any(numbers) else "number" if all(numbers) else "mixed"
 
     def _fixed(self, terms: list[list[str]]) -> list[str]:
-        declared = {*self.function.values, *self.function.pointers} - self.constants
+        declared = {n for n in self.function.declarations if self.function.binding(n, self.position)} - self.constants
         return constant_terms(terms, self.constants, declared)
 
     def _around(self, start: int, end: int) -> tuple[int, int, bool, bool]:
@@ -235,7 +248,8 @@ class _Casts:
         return terms
 
     def findings(self) -> Iterator[Finding]:
-        for at in range(len(self.words)):
+        for at, word in enumerate(self.words):
+            self.position = word.start
             if cast := self._cast(at):
                 if all(name in RAW for name in cast[1]):
                     yield from self._judge(at, *cast)
@@ -243,8 +257,8 @@ class _Casts:
                     yield from self._other_type(at, *cast)
             yield from self._overlay(at)
         for at, word in enumerate(self.words):
-            is_alias = word.text in self.aliases and self.word(at - 1) not in (".", "->")
-            if is_alias:
+            self.position = word.start
+            if self.aliases and self._key(word.text) in self.aliases and self.word(at - 1) not in (".", "->"):
                 yield from self._alias_offset(at, word)
             if word.text == "this" and self.word(at + 1) == "-":
                 chain, _ = self._operand(at + 2)
@@ -257,19 +271,20 @@ class _Casts:
         op = self.word(end)
         terms = self._sum(end + 1) if op in ("[", "+=", "-=") and not read else self._offset_terms(at, at + 1)
         if self._offset(terms) == "number":
-            step = op in ("+=", "-=") and word.text not in self.function.values
+            decl = self.function.binding(word.text, self.position)
+            step = op in ("+=", "-=") and (not decl or decl.depth >= 0)
             severity = "review" if step and not self._is_far(word.text, end + 1) else "ban"
             yield self._finding(word, f"{word.text} is an object address with a number added", severity)
-        elif word.text in self.selves and (fixed := self._fixed(terms)):
+        elif self._key(word.text) in self.selves and (fixed := self._fixed(terms)):
             yield self._finding(word, f"{word.text} is `this` as bytes, and {fixed[0]} is added")
 
     def _is_far(self, name: str, at: int) -> bool:
         """Whether the number at `at` takes a pointer to `this` further than a loop's step."""
         text = self.word(at).rstrip("uUlL")
-        return name in self.selves and (not re.fullmatch(r"0[xX][0-9a-fA-F]+|\d+", text) or _value(text) > _STEP)
+        return self._key(name) in self.selves and (not re.fullmatch(r"0[xX][0-9a-fA-F]+|\d+", text) or _value(text) > _STEP)
 
     def _is_self(self, chain: list[str]) -> bool:
-        return len(chain) == 1 and (chain[0] == "this" or chain[0] in self.selves)
+        return len(chain) == 1 and (chain[0] == "this" or self._key(chain[0]) in self.selves)
 
     def _other_type(self, at: int, inner: int, names: list[str], stars: int) -> Iterator[Finding]:
         """`(T*)this + 69`. One `T` further may be what lies behind the object."""
@@ -287,7 +302,7 @@ class _Casts:
         end = closing(self.words, at)
         inside = [word.text for word in self.words[at + 1 : end]]
         names = [text for text in inside if _NAME.fullmatch(text) and text not in ("const", "volatile", "struct")]
-        names, stars = self.scopes.at(self.words[at].start).plain(names, inside.count("*"))
+        names, stars = self.scopes.at(self.position).plain(["::".join(names)] if "::" in inside else names, inside.count("*"))
         if len(names) != 1 or names[0] not in self.facts.overlays or not (stars or "&" in inside):
             return
         inner = end + 1
@@ -307,7 +322,7 @@ class _Casts:
         is_object = self._object(chain)
         shown = "->".join(name for name in chain if name not in ("[", "("))
         if is_object and stars and self.word(at - 1) == "=" and self.word(end) in (";", ","):
-            self.aliases.add(self.word(at - 2))
+            self.aliases.add(self._key(self.word(at - 2)))
         terms = self._offset_terms(at, end)
         added = self._offset(terms)
         if added == "number" and is_object:
@@ -324,7 +339,7 @@ class _Casts:
             return
         facts = self.scopes.at(self.words[at].start)
         chain = address_base(self.words[inner + 1 : closing(self.words, inner)], facts)
-        if not chain or len(chain) == 1 and chain[0] in self.aliases:
+        if not chain or len(chain) == 1 and self._key(chain[0]) in self.aliases:
             return
         name = ".".join(chain)
         kind = self._type(chain)

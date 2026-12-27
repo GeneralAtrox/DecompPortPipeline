@@ -95,3 +95,42 @@ int f(Addr u) {
     assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [5, 7]
     cycle = Facts({"A": (("B",), 1), "B": (("A",), 0)})
     assert cycle.plain(["A"], 0) == (["A"], 1)
+
+
+def test_parameter_local_and_loop_bindings_change_only_inside_their_scopes():
+    source = """struct T {};
+int f(T* p) {
+    consume(((char*)p)[9]);
+    { char* p = get(); consume(((char*)p)[9]); }
+    for (int p=0; p<4; ++p) { consume(*(int*)(p+4)); }
+    return ((char*)p)[9];
+}
+int g() {
+    char* p = get();
+    for (int p=0; p<4; ++p) consume(*(int*)(p+4));
+    return *(int*)(p+4);
+}
+"""
+    assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [3, 5, 6, 10]
+
+
+def test_shadowed_object_address_does_not_taint_the_outer_buffer():
+    source = """int T::read(char* p) {
+    { char* p = (char*)this; consume(p[9]); }
+    return p[9];
+}"""
+    assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [2]
+
+
+def test_qualified_aliases_keep_their_record_and_namespace_owners():
+    source = """using Addr = char*;
+namespace A { using Addr = uintptr_t; struct T { using Byte = char; Byte* m_buf; int read(Addr); }; }
+namespace B { using Addr = char*; struct T { using Byte = T; Byte* m_buf; int read(Addr); }; }
+int A::T::read(Addr u) { consume(9[(char*)m_buf]); return *(int*)(u+4); }
+int B::T::read(Addr u) { consume(9[(char*)m_buf]); return *(int*)(u+4); }
+int g(A::Addr u) { return *(int*)(u+4); }
+int h(Addr u) { return *(int*)(u+4); }
+"""
+    bans = [f for f in lint_source(source).bans if f.rule == "offset-cast"]
+    assert [f.line for f in bans] == [4, 5, 6]
+    assert "number u" in bans[0].text and "m_buf" in bans[1].text

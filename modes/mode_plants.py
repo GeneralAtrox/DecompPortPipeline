@@ -106,6 +106,10 @@ Authentic = Sequence[tuple[Path, LintPolicy]]
 
 
 OFFSET_FAULTS = (
+    "struct T { int a,b,c; }; int f(T* p){ for(int p=0;p<4;++p){} return ((char*)p)[9]; }",
+    "struct T { typedef uintptr_t Addr; int f(Addr u); }; int T::f(Addr u){ return *(int*)(u+4); }",
+    "namespace N { typedef uintptr_t Addr; } namespace N { int f(Addr u){ return *(int*)(u+4); } }",
+    "struct T { typedef T* Ptr; Ptr m_obj; int f(); }; int T::f(){ return 9[(char*)m_obj]; }",
     "namespace A { struct T { T* m_obj; int f(); }; } namespace B { struct T { char* m_obj; }; } int A::T::f(){ return 9[(char*)m_obj]; }",
     "using Addr = uintptr_t; int f(Addr u) { { using Addr = char*; } return *(int*)(0x24+u); }",
     "using Addr = std::uintptr_t; int f(Addr u){ return *(int*)(0x24+u); }",
@@ -153,6 +157,8 @@ OFFSET_FAULTS = (
     "using Addr = uintptr_t; int f(Addr u) { return *(int*)((2*8)+(4+(u-(2+3)))); }",
 )
 OFFSET_CONTROLS = (
+    "int f(char* p){ { int p=0; } return *(int*)(p+4); }",
+    "struct T { typedef char Byte; Byte* m_buf; int f(); }; int T::f(){ return 9[(char*)m_buf]; }",
     "struct T { alignas(16) char m_buf[16]; int f(){ return 9[(char*)m_buf]; } };",
     "struct T { char* (m_buf); int f(){ return 9[(char*)m_buf]; } };",
     "struct T { __declspec(align(16)) [[maybe_unused]] char m_buf[16]; int f(){ return 9[(char*)m_buf]; } };",
@@ -183,6 +189,14 @@ OFFSET_CONTROLS = (
     "int f(uintptr_t u) { return *(int*)(u + sizeof(T)); }",
 )
 VOLATILE_STORAGE = (
+    "namespace N { typedef volatile int V; } N::V g;",
+    'extern "C" { typedef volatile int V; } V g;',
+    "namespace N { int value; } volatile int g(N::value);",
+    "struct Config { enum { Count=4 }; }; volatile int g(Config::Count);",
+    "int f(int N,int b){ static volatile int g(N*b); return g; }",
+    "int f(int value_t){ static volatile int g(value_t); return g; }",
+    "typedef int (* volatile VFn)(); VFn handler;",
+    "int f(){ int value_t = 1; static volatile int g(value_t); return g; }",
     "int f_t(); volatile int g(f_t());",
     "volatile int g(int(42));",
     "int N, b; volatile int g(N*b);",
@@ -220,6 +234,14 @@ VOLATILE_STORAGE = (
     "volatile int g(a[0]+1);",
 )
 VOLATILE_NONSTORAGE = (
+    'extern "C" { typedef int Index; } volatile int f(Index);',
+    "namespace N { typedef int (*Cb)(); } namespace N { volatile int f(Cb); }",
+    "volatile int f(int (*p)[4]);",
+    "volatile int f(int (&a)[4]);",
+    "volatile int f(int (&cb)());",
+    "using Fn = void (*)(volatile int*); Fn handler;",
+    "typedef volatile int (*Fn)(); Fn handler;",
+    "typedef volatile int Read(); Read f;",
     "typedef int (*A)(), (*B)(); volatile int f(B);",
     "typedef int A[4], B[8]; volatile int f(B);",
     "typedef int (*Cb[4])(); volatile int f(Cb);",

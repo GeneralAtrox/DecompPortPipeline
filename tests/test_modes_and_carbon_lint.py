@@ -99,3 +99,50 @@ void f(){ using N = int; }
 volatile int g(N*b);
 """
     assert [f.line for f in ban_findings(source)] == [6]
+
+
+def test_qualified_types_values_and_linkage_survive_scope_exit():
+    source = """namespace N { extern "C" { typedef int Index; } using V = volatile int; int count; }
+namespace Other { using V = int; using count = int; }
+struct Config { enum { Low, High = 4 }; };
+namespace N { volatile int read(Index); }
+volatile int a(N::count);
+volatile int b(Config::High);
+volatile int read(Other::count);
+N::V saved;
+Other::V ordinary;
+namespace More { int count{1}; volatile int c(More::count); }
+"""
+    assert [f.line for f in ban_findings(source)] == [5, 6, 8, 10]
+
+
+def test_static_initializers_use_visible_parameters_and_local_values():
+    source = """typedef int value_t;
+void f(int N, int b) {
+    static volatile int product(N*b);
+    { int value_t{1}; static volatile int g(value_t); }
+    static volatile int read(value_t);
+}
+volatile int read(value_t);
+"""
+    assert [f.line for f in ban_findings(source)] == [3, 4]
+
+
+def test_function_signature_qualifiers_do_not_qualify_callback_storage():
+    source = """using V = volatile int;
+typedef V (*Read)(), (* volatile Saved)();
+using Write = void (*)(V*);
+Read read;
+Write write;
+Saved saved;
+using Flagged = void (* volatile)(volatile int*);
+Flagged flagged;
+"""
+    assert [f.line for f in ban_findings(source)] == [6, 8]
+
+
+@pytest.mark.parametrize("declarator", ["(*p)[4]", "(&a)[4]", "(&cb)()"])
+def test_grouped_parameter_does_not_hide_a_later_storage_declarator(declarator):
+    prototype = f"volatile int f(int {declarator})"
+    assert classify_steers(prototype + ";") == "match_only"
+    assert [f.line for f in ban_findings(prototype + ", saved;")] == [1]

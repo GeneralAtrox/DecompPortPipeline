@@ -155,8 +155,8 @@ def _judged(text: str, path: str, policy: LintPolicy, beside: Iterable[Declared]
     found += lint_code.identifiers(code)
     found += lint_code.macros(whole)
     for view in views(code):
-        scopes = AliasScopes(view, facts)
         defined = list(functions(view))
+        scopes = AliasScopes(view, facts, defined)
         found += lint_code.stubs(view, defined)
         if suffix not in _INCLUDED:
             found += lint_code.foreign_inlines(code, view, defined, policy.allow_tu_local_inline)

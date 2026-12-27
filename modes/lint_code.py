@@ -6,7 +6,7 @@ import re
 from typing import Iterable, Iterator, Mapping
 
 from modes.lint_scope import free_inlines
-from modes.lint_text import Finding, Function, blanked, closing, line_of, record_fields, words_of
+from modes.lint_text import Binding, Finding, Function, blanked, closing, line_of, record_owner, words_of
 
 ASM = re.compile(r"\b(?:asm|_asm|__asm|__asm__)\b")
 _RAW_BYTES = re.compile(
@@ -188,24 +188,24 @@ def is_integer(base: str) -> bool:
     return all(word in _INTEGERS for word in base.split())
 
 
-def known_type(function: Function, chain: list[str], members: Mapping[str, str]) -> tuple[str, int] | None:
-    """(type, number of `*`) of a name, or of the last member of `a->b.c`; None where unknown."""
+def known_type(
+    function: Function, chain: list[str], members: Mapping[str, str], binding: Binding | None
+) -> tuple[str, int, str] | None:
+    """Base, pointer depth and declaring record of a name or member."""
     if len(chain) == 1:
         if chain[0] == "this":
-            return "this", 1
-        if found := function.pointers.get(chain[0]):
-            return found
-        if kind := function.values.get(chain[0]):
-            return kind, 0
+            return "this", 1, ""
+        if binding:
+            return binding.base, max(0, binding.depth), ""
         if "::" not in function.name and function.members is None:
             return None
     if len(chain) == 1 or len(chain) == 2 and chain[0] == "this":
         if function.members and chain[-1] in function.members:
-            return function.members[chain[-1]]
-    elif len(chain) == 2:
-        owner = function.pointers.get(chain[0], ("", 0))[0] or function.values.get(chain[0])
-        if owner and (fields := record_fields(function.records, function.scope, owner)) and chain[-1] in fields:
-            return fields[chain[-1]]
+            return *function.members[chain[-1]], function.scope
+    elif len(chain) == 2 and binding:
+        owner = record_owner(function.records, function.scope, binding.base)
+        if owner and chain[-1] in function.records[owner]:
+            return *function.records[owner][chain[-1]], owner
     if (kind := members.get(chain[-1])) is None:
         return None
-    return kind.rstrip("*& "), kind.count("*")
+    return kind.rstrip("*& "), kind.count("*"), ""

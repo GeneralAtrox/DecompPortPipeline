@@ -14,8 +14,8 @@ from typing import Literal
 from matching.cxx_source import ASSIGNMENTS, BUILTIN, Range, SourceError, Stmt
 from matching.cxx_types import TypedFunction
 from modes.lint_code import RAW
-from modes.lint_scope import FileNames, declarators, file_scope
-from modes.lint_text import Finding, Word, blanked, closing, comments, functions, joined, line_of, views, words_of
+from modes.lint_scope import FileNames, declarators, file_scope, qualified
+from modes.lint_text import Finding, Word, blanked, closing, comments, functions, joined, line_of, scope_heads, views, words_of
 
 Tier = Literal["ban", "match_only", "content", "control"]
 _SCALAR = re.compile(r"(?:(?:unsigned|signed|short|long|int|char|float|double|bool|__int\d+)\s*)+\**$")
@@ -131,18 +131,22 @@ def _parameters(params: list[str], names: FileNames, head: list[str]) -> bool:
     """A prior value declaration outweighs spelling conventions such as N or a_t."""
     if not params or params == [".", ".", "."]:
         return True
-    first = params[0]
-    if not first.isidentifier() or first in names.values:
+    params = qualified(params)
+    first = params[0].removeprefix("::")
+    binding = names.visible.get(first)
+    if binding == "value" or not all(part.isidentifier() for part in first.split("::")):
         return False
-    known = first in BUILTIN or first in names.types or first in head or first.endswith("_t")
+    known = first in BUILTIN or binding is not None or first in head or first.endswith("_t") or "::" in first
     if len(params) == 1:
         return known
     if params[1] == "(":
-        # T (*cb)(...) is a callback parameter. fn() and int(42) are initializers.
-        return "*" in params[2:4] and any(a == ")" and b == "(" for a, b in zip(params, params[1:]))
+        # A grouped pointer/reference declarator can name a callback or an array.
+        end = closing([Word(t, 0) for t in params], 1)
+        return (end + 1 < len(params) and params[end + 1] in ("(", "[")
+                and any(t in ("*", "&", "&&") for t in params[2:min(end, 4)]))
     if params[1] == "[":
-        return first in BUILTIN or first in names.types
-    if params[1].isidentifier() or params[1] == "::":
+        return first in BUILTIN or binding is not None
+    if params[1].isidentifier():
         return True
     if params[1] in ("*", "&", "&&"):
         return len(params) == 2 or (known or first[0].isupper()) and (
@@ -240,9 +244,10 @@ def _volatile_storage(words: list[Word], begin: int, at: int, names: FileNames) 
 def _scan(source: str) -> Iterator[_Steer]:
     source = joined(source)
     for view in views(blanked(source)):
-        spans = []
+        spans, bodies = [], {}
         for func in functions(view):
-            brace = view.find("{", func.offset)
+            brace = func.body_start
+            bodies[brace] = func
             end = brace + len(func.body)
             spans.append((func.offset, brace, end, func.name))
             # Restore literal contents so different strings of the same length stay different.
@@ -262,24 +267,22 @@ def _scan(source: str) -> Iterator[_Steer]:
                 pass
         words = words_of(view)
         outer = file_scope(view) if "volatile" in view else ""
-        names = FileNames(set(RAW))
-        parents = []
+        names = FileNames(RAW)
+        heads = scope_heads(view) if outer else {}
         begin = 0
         for i, word in enumerate(words):
             if outer:
-                if word.text in ("struct", "class", "enum", "union") and i + 1 < len(words):
-                    names.types.add(words[i + 1].text)
-                elif word.text == "{":
-                    parents.append(names)
-                    names = names.nested()
-                elif word.text == "}" and parents:
-                    names = parents.pop()
-                elif word.text == ";" and (outer[word.start] == ";" or words[begin].text in ("using", "typedef")):
-                    names.declare(words, begin, i)
-            if word.text in (";", "{", "}"):
+                names.track(words, begin, i, heads, bodies)
+            if word.text in (";", "{", "}") or word.text == ":" and words[i - 1].text in ("private", "public", "protected"):
                 begin = i + 1
-            if word.text not in ("volatile", "__assume") and word.text not in names.volatile:
-                continue
+            if word.text not in ("volatile", "__assume"):
+                if not outer or not word.text.isidentifier():
+                    continue
+                start = i
+                while start >= begin + 2 and words[start - 1].text == "::" and words[start - 2].text.isidentifier():
+                    start -= 2
+                if names.visible.get("".join(w.text for w in words[start:i + 1])) != "volatile":
+                    continue
             line = line_of(view, word.start)
             scope = next((name for lo, _, hi, name in spans if lo <= word.start < hi), "")
             after = words[i + 1].text if i + 1 < len(words) else ""

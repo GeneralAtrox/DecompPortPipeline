@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator, Sequence
-from dataclasses import dataclass, field
+from typing import Generic, TypeVar
 
-from modes.lint_text import Finding, Function, Word, closing, line_of
+from modes.lint_text import CONTROL, Finding, Function, Word, closing, line_of, statement_end
 
 _BRACE = re.compile(r"[{}]")
 _OPEN_SCOPE = re.compile(r"\bnamespace\b[^()=]*$|\bextern\s*(?:\"[^\"]*\")?\s*$")
@@ -62,21 +62,129 @@ def declarators(words: list[Word], begin: int) -> Iterator[tuple[int, int]]:
     yield begin, min(pos, len(words))
 
 
-@dataclass
-class FileNames:
-    """Names introduced by completed file-scope declarations, in source order."""
+_T = TypeVar("_T")
 
-    types: set[str]
-    values: set[str] = field(default_factory=set)
-    volatile: set[str] = field(default_factory=set)
 
-    def nested(self) -> FileNames:
-        return FileNames(self.types.copy(), self.values.copy(), self.volatile.copy())
+class Bindings(Generic[_T]):
+    """Visible names and the declarations owned by each open scope.
+
+    Snapshots remain usable for lookups at earlier source positions. Named scopes
+    export only their own declarations. Reopening one imports its qualified names.
+    """
+
+    def __init__(self, initial: dict[str, _T]):
+        self.visible = initial
+        self.owned: dict[str, _T] = {}
+        self.parents: list[tuple[str | None, dict[str, _T], dict[str, _T]]] = []
+
+    def define(self, name: str, value: _T) -> None:
+        self._publish({name: value})
+
+    def _publish(self, additions: dict[str, _T]) -> None:
+        self.owned.update(additions)
+        self.visible = {**self.visible, **additions}
+        # A name may already be qualified inside its own namespace or record.
+        for owner, _, _ in reversed(self.parents):
+            if owner is None:
+                break
+            if owner:
+                additions = {owner + "::" + k: v for k, v in additions.items()}
+                self.visible.update(additions)
+
+    def enter(self, name: str | None, method: str = "") -> None:
+        self.parents.append((name, self.visible, self.owned))
+        self.owned = {}
+        if owner := name or method:
+            for part in owner.split("::"):
+                prefix = part + "::"
+                imported = {k[len(prefix):]: v for k, v in self.visible.items() if k.startswith(prefix)}
+                self.visible = {**self.visible, **imported}
+
+    def leave(self) -> None:
+        if not self.parents:
+            return
+        exported = self.owned
+        name, self.visible, self.owned = self.parents.pop()
+        if name is not None and exported:
+            prefix = name + "::" if name else ""
+            self._publish({prefix + k: v for k, v in exported.items()})
+
+
+def qualified(tokens: list[str]) -> list[str]:
+    """Coalesce qualified names while preserving declarators and expression operators."""
+    result = []
+    for token in tokens:
+        if token == "::":
+            if result and (result[-1].isidentifier() or "::" in result[-1]):
+                result[-1] += token
+            else:
+                result.append(token)
+        elif result and result[-1].endswith("::"):
+            result[-1] += token
+        else:
+            result.append(token)
+    return result
+
+
+class FileNames(Bindings[str]):
+    """Types, volatile storage aliases and values visible at a declaration."""
+
+    def __init__(self, types: Iterable[str]):
+        super().__init__(dict.fromkeys(types, "type"))
+        self.loop_ends: list[int] = []
+
+    def track(self, words: list[Word], begin: int, i: int, heads: dict[int, str], bodies: dict[int, Function]) -> None:
+        token, at = words[i]
+        if token == "for" and i + 1 < len(words) and words[i + 1].text == "(":
+            self.enter(None)
+            self.loop_ends.append(statement_end(words, closing(words, i + 1) + 1))
+        elif token in ("struct", "class", "enum", "union") and i + 1 < len(words):
+            if words[i + 1].text.isidentifier():
+                self.define(words[i + 1].text, "type")
+        elif token == "{":
+            fn = bodies.get(at)
+            if words[begin].text == "enum":
+                self._enumerators(words, begin, i)
+            elif not fn and at not in heads and i > begin and words[i - 1].text.isidentifier():
+                self.declare(words, begin, i)  # a braced initializer
+            self.enter(heads.get(at), fn.name.rpartition("::")[0] if fn else "")
+            if fn:
+                for name in fn.declarations:
+                    if fn.binding(name, at):
+                        self.define(name, "value")
+        elif token == "}":
+            self.leave()
+        elif token == ";":
+            self.declare(words, begin, i)
+        while self.loop_ends and self.loop_ends[-1] == i:
+            self.loop_ends.pop()
+            self.leave()
+
+    def _enumerators(self, words: list[Word], begin: int, brace: int) -> None:
+        scoped = words[begin + 1].text in ("class", "struct")
+        tag = words[begin + 1 + scoped].text
+        for lo, hi in declarators(words, brace + 1):
+            if lo < hi and (name := words[lo].text).isidentifier():
+                if not scoped:
+                    self.define(name, "value")
+                if tag.isidentifier():
+                    self.define(tag + "::" + name, "value")
 
     def declare(self, words: list[Word], begin: int, end: int) -> None:
+        if begin < end and words[begin].text == "for":
+            begin += 2
+        while begin + 1 < end:
+            if words[begin].text in ("alignas", "_Alignas", "__declspec", "__attribute__") and words[begin + 1].text == "(":
+                begin = closing(words, begin + 1) + 1
+            elif words[begin].text == words[begin + 1].text == "[":
+                begin = closing(words, begin) + 1
+            else:
+                break
         if begin >= end:
             return
         first = words[begin].text
+        if first in CONTROL or not first.isidentifier() or self.visible.get(first) == "value":
+            return
         if first == "using":
             if begin + 2 < end and words[begin + 2].text == "=":
                 self._alias(words[begin + 1].text, [w.text for w in words[begin + 3:end]])
@@ -88,7 +196,8 @@ class FileNames:
             part = [w.text for w in words[lo:hi]]
             stop = next((i for i, t in enumerate(part) if t in ("(", "[", "=")), len(part))
             # A callback's name, including an array of callbacks, is inside (*name ...).
-            if part[stop:stop + 1] == ["("] and "*" in part[stop + 1:stop + 3]:
+            group = part[stop:stop + 1] == ["("] and "*" in part[stop + 1:stop + 3]
+            if group and closing(words, lo + stop) + 1 < hi:
                 pos = part.index("*", stop) + 1
                 while pos < len(part) and part[pos] in ("*", "const", "volatile", "("):
                     pos += 1
@@ -101,17 +210,25 @@ class FileNames:
                 if lo == begin:
                     split = next((i for i, t in enumerate(prefix) if t in ("*", "&", "(")), pos)
                     base, prefix = prefix[:split], prefix[split:]
-                self._alias(name, base + prefix)
+                self._alias(name, base + prefix + part[pos + 1:])
             else:
-                self.values.add(name)
+                self.define(name, "value")
 
     def _alias(self, name: str, specifiers: list[str]) -> None:
-        self.types.add(name)
-        self.values.discard(name)
-        if "volatile" in specifiers or self.volatile.intersection(specifiers):
-            self.volatile.add(name)
+        """Only a qualifier on the object survives a function or callback declarator."""
+        spec = qualified(specifiers)
+        stop = next((i for i, t in enumerate(spec) if t in ("(", "[")), len(spec))
+        if spec[stop:stop + 1] == ["("]:
+            # The return type and parameters do not qualify a callback pointer.
+            end = closing([Word(t, 0) for t in spec], stop)
+            group = spec[stop + 1:end]
+            spec = group if "*" in group[:2] and spec[end + 1:end + 2] == ["("] else []
         else:
-            self.volatile.discard(name)
+            spec = spec[:stop]
+        start = max((i + 1 for i, t in enumerate(spec) if t in ("*", "&", "&&")), default=0)
+        spec = spec[start:]
+        volatile = any(t == "volatile" or self.visible.get(t.lstrip(":")) == "volatile" for t in spec)
+        self.define(name, "volatile" if volatile else "type")
 
 
 def _prototypes(outer: str) -> Iterator[tuple[str, list[str]]]:

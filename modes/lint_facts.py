@@ -9,7 +9,8 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
 from modes.lint_code import RAW, is_integer
-from modes.lint_text import Word, closing, functions, words_of
+from modes.lint_scope import Bindings, qualified
+from modes.lint_text import Function, Word, closing, functions, scope_heads, words_of
 
 _TYPEDEF = re.compile(r"\btypedef\b([^;{}()\[\]]+);")
 _USING = re.compile(r"\busing\s+(\w+)\s*=\s*([^;{}()\[\]]+);")
@@ -64,41 +65,36 @@ class Facts:
 class AliasScopes:
     """Alias bindings at each declaration or cast, restoring the parent at closing braces."""
 
-    def __init__(self, view: str, initial: Facts):
+    def __init__(self, view: str, initial: Facts, defined: Sequence[Function]):
         self.starts, self.frames = [0], [initial]
         if "using" not in view and "typedef" not in view:
             return
-        stack = []
-        current = initial
+        heads = scope_heads(view)
+        methods = {fn.body_start: fn.name.rpartition("::")[0] for fn in defined}
+        names = Bindings(dict(initial.types))
         for token in re.finditer(rf"[{{}}]|{_TYPEDEF.pattern}|{_USING.pattern}", view):
+            before = names.visible
             if token[0] == "{":
-                stack.append(current)
-                continue
-            if token[0] == "}":
-                if not stack or (parent := stack.pop()) is current:
-                    continue
-                current = parent
+                names.enter(heads.get(token.start()), methods.get(token.start(), ""))
+            elif token[0] == "}":
+                names.leave()
             else:
-                types = dict(current.types)
                 for name, (base, stars) in _typedefs(token[0]):
-                    resolved, depth = current.plain(base, stars)
+                    resolved, depth = Facts(names.visible).plain(base, stars)
                     if name not in RAW and resolved != [name]:
-                        types[name] = tuple(resolved), depth
-                current = replace(current, types=types)
-            self.starts.append(token.end())
-            self.frames.append(current)
+                        names.define(name, (tuple(resolved), depth))
+            if names.visible is not before:
+                self.starts.append(token.start() if token[0] == "{" else token.end())
+                self.frames.append(replace(initial, types=names.visible))
 
     def at(self, offset: int) -> Facts:
         return self.frames[bisect_right(self.starts, offset) - 1]
 
 
 def _declared(text: str) -> tuple[list[str], int]:
-    words = [word.text for word in words_of(text) if word.text not in _IGNORED]
-    if words[:1] == ["::"]:
-        words = words[1:]
-    if words[:2] == ["std", "::"]:
-        words = words[2:]
-    return [word for word in words if _NAME.fullmatch(word)], words.count("*")
+    words = qualified([w.text for w in words_of(text) if w.text not in _IGNORED])
+    names = (w.removeprefix("::").removeprefix("std::") for w in words)
+    return [name for name in names if all(part.isidentifier() for part in name.split("::"))], words.count("*")
 
 
 def _names_in(value: str) -> frozenset[str] | None:
