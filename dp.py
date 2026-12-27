@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Callable, Iterator
 
+from capture.cli import add_capture_commands, run_capture
 from core.audit import add_audit_command, run_audit
 from core.config import load_config
 from core.gate import add_gate_command, run_gate
@@ -314,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     m68k = add_m68k_commands(commands)
     x360 = add_x360_commands(commands)
     bw1 = add_bw1_commands(commands)
+    capture = add_capture_commands(commands)
     for name, summary in STUBS.items():
         commands.add_parser(name, help=f"{summary} (not implemented yet)")
 
@@ -349,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_x360(args, x360)
     if args.command in bw1:
         return run_bw1(args)
+    if args.command in capture:
+        return run_capture(args)
     if args.command == "verify":
         if args.plant:
             with plant_run():
