@@ -180,6 +180,37 @@ def test_dict_library_unpack_conflict(tmp_path):
         ]""")
 
 
+def test_object_option_helper_does_not_add_units(tmp_path):
+    layout = _template(tmp_path, """[dict(lib="a", objects=[
+        Object(Matching, "x.c", extra_cflags=tools.helper(options=dict(
+            lib="b", objects=[Object(Matching, "x.c", mw_version="GC/9.9")]))),
+    ])]""", linker="GC/1.3.2")
+    assert [(u.module, u.name, layout.compiler_of(u)) for u in layout.units] == [("a", "x.c", "mwcc_2.4.2")]
+
+
+@pytest.mark.parametrize("objects", [
+    '[Object(Matching, "x.c", INNER)]',
+    '[Object(Matching, "x.c", extra_cflags=INNER)]',
+    '[Object(Matching, "x.c"), tools.helper(INNER, options=INNER)]',
+    '[Object(Matching, "x.c")] if INNER else []',
+    '[Object(Matching, "x.c") for item in INNER if INNER]',
+])
+def test_object_arguments_and_conditions_do_not_add_units(tmp_path, objects):
+    objects = objects.replace("INNER", 'Object(Matching, "hidden.c")')
+    layout = _template(tmp_path, f'[dict(lib="a", objects={objects})]')
+    assert [u.name for u in layout.units] == ["x.c"]
+
+
+@pytest.mark.parametrize("objects", [
+    "[A] + [B]", "[A] if enabled else [B]", "[A for item in items] + [B]",
+    "[*[A], B]", "list((A, B))", "tuple([A, B])", "{A, B}", "list(A for item in items) + [B]",
+])
+def test_object_collection_expressions(tmp_path, objects):
+    objects = objects.replace("A", 'Object(Matching, "a.c")').replace("B", 'CustomObject(Matching, "b.c")')
+    layout = _template(tmp_path, f'[dict(lib="a", objects={objects})]')
+    assert [u.name for u in layout.units] == ["a.c", "b.c"]
+
+
 def test_helper_unpack_is_not_a_library(tmp_path):
     layout = _template(tmp_path, """[
         {"lib": "a", "objects": [Object(Matching, "x.c")]},

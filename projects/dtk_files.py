@@ -101,16 +101,34 @@ def _compiler(options: dict[str, ast.expr], inherited: str | None = None) -> str
     return inherited
 
 
-def _objects(lib: str, node: ast.AST, compiler: str | None) -> Iterator[ConfiguredUnit]:
-    for call in ast.walk(node):
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
-            continue
-        maker, words = call.func.id, [a.value for a in call.args[1:] if isinstance(a, ast.Constant)]
-        if maker.endswith("Object") and words:
+def _objects(lib: str, node: ast.expr, compiler: str | None) -> Iterator[ConfiguredUnit]:
+    """Follow only collection elements. Object arguments and helper calls cannot declare units."""
+    match node:
+        case ast.List() | ast.Tuple() | ast.Set():
+            children = node.elts
+        case ast.Starred():
+            children = [node.value]
+        case ast.BinOp(op=ast.Add()):
+            children = [node.left, node.right]
+        case ast.IfExp():
+            children = [node.body, node.orelse]
+        case ast.ListComp() | ast.GeneratorExp():
+            children = [node.elt]
+        case ast.Call(func=ast.Name(id="list" | "tuple")):
+            children = node.args
+        case ast.Call(func=ast.Name(id=maker)) as call if maker.endswith("Object"):
+            words = [a.value for a in call.args[1:] if isinstance(a, ast.Constant)]
+            if not words:
+                return
             name = "/".join(str(word).replace("\\", "/") for word in words)
             options = tuple(ast.unparse(k) for k in call.keywords)
             selected = _compiler(_entries(call), compiler)
             yield ConfiguredUnit(name, maker, ast.unparse(call.args[0]), lib, options, selected)
+            return
+        case _:
+            return
+    for child in children:
+        yield from _objects(lib, child, compiler)
 
 
 def configured_project(root: Path) -> tuple[str | None, list[ConfiguredUnit]]:
