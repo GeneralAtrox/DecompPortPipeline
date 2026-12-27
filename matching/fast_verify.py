@@ -17,7 +17,7 @@ from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
 from matching.address_proof import KnownSymbols
 from matching.alignment import Alignment, Listing, MismatchClass, align, diff_lines
-from matching.field_proof import ARM_ARCHES, direct_target, verified_sites
+from matching.field_proof import PROOF_ARCHES, direct_target, verified_sites
 from matching.linked_target import SMALL_DATA_KIND, SMALL_DATA_REGISTERS, LinkedTarget, small_data_register
 from matching.mismatch import semantic_excess
 from matching.reloc_compare import RelocComparer
@@ -49,7 +49,7 @@ class _Side:
 
     def _without_fields(self, code: bytes) -> bytes:
         sites = self.relocs
-        if self.adapter.name in (*ARM_ARCHES, "ppc_64_be", "x86_64", "mips_32_le", "mips_32_be"):
+        if self.adapter.name in (*PROOF_ARCHES, "ppc_64_be", "x86_64"):
             sites = tuple(s for s in sites if s.target_kind != "invalid")
         masked = bytearray(self.adapter.mask_relocs(code, sites))
         for site in sites:
@@ -195,13 +195,13 @@ def verify_slice(
     So they are left out where the sizes differ; anything else at the end, `int3` too, is compared.
     Give the same `sides` with every candidate for a target, so that it is decoded only once.
     `probe` names what moved code of a linked target refers to. It is for the listing alone.
-    `known_symbols` can also prove named destinations in a stripped ARM image.
+    `known_symbols` can also prove named destinations in stripped ARM and MIPS images.
     """
     started = time.perf_counter()
     if target.size != compiled.size:
         target, compiled = _without_alignment(target), _without_alignment(compiled)
     same_arch = target.arch == compiled.arch or get_adapter(target.arch) is get_adapter(compiled.arch)
-    if same_arch and target.linked and target.arch in ARM_ARCHES:
+    if same_arch and target.linked and target.arch in PROOF_ARCHES:
         target = direct_target(target, compiled, known_symbols)
     sides = None if target.linked and known_symbols else sides
     ours = sides.get(target) if sides is not None else None

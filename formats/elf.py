@@ -4,7 +4,7 @@ from __future__ import annotations
 import functools
 import io
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Iterator, TypeVar
 
 from elftools.common.exceptions import ELFError
@@ -16,17 +16,8 @@ from arch import ArchError, get_adapter, has_adapter
 from core.schema import RelocSite
 from formats.archive import archive_members
 from formats.base import (
-    READ_ONLY_NAMES,
-    BinaryImage,
-    Endianness,
-    FormatError,
-    SectionView,
-    StorageClass,
-    SymbolDef,
-    address_site,
-    bad_site_offsets,
-    c_string,
-    take,
+    READ_ONLY_NAMES, BinaryImage, Endianness, FormatError, SectionView, StorageClass, SymbolDef,
+    address_site, bad_site_offsets, c_string, take,
 )
 from formats.elf_addends import implicit_addends
 from formats.elf_sh import SH_ARCHES, SH_KINDS, SH_MARKERS, data_offsets, sh_object, sh_rows
@@ -250,12 +241,22 @@ class _ElfReader:
             found.append((offset, self.kinds[number], info >> shift, *(addend or (None,))))
         return found
 
+    def check_relocs(self, sections: dict[int, SectionView], relocs: dict[int, list[RelocSite]]) -> None:
+        if not has_adapter(self.arch):
+            return
+        adapter = get_adapter(self.arch)
+        for number, sites in relocs.items():
+            section = sections[number]
+            base = 0 if self.header.e_type == "ET_REL" else section.va
+            if bad := bad_site_offsets(adapter, sites, section.size, base):
+                raise FormatError(f"invalid or overlapping relocation at {section.name}+{min(bad):#x}")
+
     def in_section(self, rows: list[Row], section: SectionView) -> list[tuple[int, str, int, int]]:
         """Rows with offsets from the start of the section they change, and with their addends.
 
         Normalize PC-relative addends to distances from the symbol.
         """
-        if self.header.e_type in ("ET_EXEC", "ET_DYN"):
+        if self.header.e_type != "ET_REL":
             rows = [(va - section.va, *rest) for va, *rest in rows]
         if self.arch in SH_ARCHES.values():
             return sh_rows(rows, section.data, self.endian, self.header.e_type == "ET_REL")
@@ -294,12 +295,7 @@ def parse_elf_object(data: bytes, binary_id: str = "", build_id: str = "") -> Ob
             state = symbol.storage_class if symbol.section_index is None else "defined"
             state = "extern" if state in ("undefined", "common") else state
             sites.append(RelocSite(offset, kind, state, symbol.name, addend))
-    if has_adapter(reader.arch):
-        adapter = get_adapter(reader.arch)
-        for number, sites in relocs.items():
-            section = sections[number]
-            if bad := bad_site_offsets(adapter, sites, section.size):
-                raise FormatError(f"invalid or overlapping relocation at {section.name}+{min(bad):#x}")
+    reader.check_relocs(sections, relocs)
     unit = ObjectUnit(
         format_name="elf",
         arch=reader.arch,
@@ -326,9 +322,7 @@ def parse_elf_archive(data: bytes, binary_id: str = "", build_id: str = "") -> l
 
 @_damage_is_format_error
 def parse_elf_image(
-    data: bytes,
-    binary_id: str = "",
-    build_id: str = "",
+    data: bytes, binary_id: str = "", build_id: str = "",
     format_name: str = "elf",
     read: SectionReader = stored_bytes,
 ) -> BinaryImage:
@@ -339,16 +333,15 @@ def parse_elf_image(
     sections = reader.sections() or dict(_segments(reader, data))
     tables = list(reader.tables(_SHT_SYMTAB)) or list(reader.tables(_SHT_DYNSYM))
     symbols = {table: reader.symbols(table, sections) for table in tables[:1]}
-    fixups = []
+    writes: dict[int, list[RelocSite]] = {}
     for table in reader.tables(_SHT_RELA, _SHT_REL):
         link = reader.headers[table].link
         if link not in symbols:
-            linked = link < len(reader.headers) and reader.headers[link].type in (
-                _SHT_SYMTAB,
-                _SHT_DYNSYM,
-            )
+            linked = link < len(reader.headers) and reader.headers[link].type in (_SHT_SYMTAB, _SHT_DYNSYM)
             symbols[link] = reader.symbols(link, sections) if linked else {}
-        fixups += _image_fixups(reader, table, sections, symbols[link])
+        _image_fixups(reader, table, sections, symbols[link], writes)
+    reader.check_relocs(sections, writes)
+    fixups = ((sections[i].va + s.offset, replace(s, offset=0)) for i in writes for s in writes[i])
     return BinaryImage(
         format_name=format_name,
         arch=reader.arch,
@@ -380,16 +373,27 @@ def _segments(reader: _ElfReader, data: bytes) -> Iterator[tuple[int, SectionVie
 
 
 def _image_fixups(
-    reader: _ElfReader, table: int, sections: dict[int, SectionView], symbols: dict[int, SymbolDef]
-) -> Iterator[tuple[int, RelocSite]]:
-    """The relocations that a linked file kept, found by address rather than by section."""
+    reader: _ElfReader, table: int, sections: dict[int, SectionView], symbols: dict[int, SymbolDef],
+    writes: dict[int, list[RelocSite]],
+) -> None:
+    """Respect sh_info when present. Dynamic tables can span multiple loaded sections."""
+    number = reader.headers[table].info
+    if number and not reader.headers[number].flags & _SHF_ALLOC:
+        return  # debug information
+    targets = [sections[number]] if number else sections.values()
     rows = reader.relocs(table)
-    for section in sections.values():
+    for section in targets:
         inside = [row for row in rows if section.va <= row[0] < section.va + section.size]
+        if not inside:
+            continue
+        rows = [row for row in rows if not section.va <= row[0] < section.va + section.size]
+        sites = writes.setdefault(section.index, [])
         for offset, kind, index, addend in reader.in_section(inside, section):
-            va, symbol = section.va + offset, symbols.get(index)
+            symbol = symbols.get(index)
             if symbol is None or symbol.storage_class == "section" or not symbol.name:
-                yield va, address_site(0, kind, (symbol.va if symbol else 0) + addend)
+                sites.append(address_site(offset, kind, (symbol.va if symbol else 0) + addend))
             else:
                 state = "extern" if symbol.section_index is None else "symbol"
-                yield va, RelocSite(0, kind, state, symbol.name, addend)
+                sites.append(RelocSite(offset, kind, state, symbol.name, addend))
+    if rows:
+        raise FormatError(f"relocation at {rows[0][0]:#x} outside its target section")

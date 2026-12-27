@@ -7,7 +7,7 @@ import dataclasses
 from collections import defaultdict
 from typing import Callable, Collection, Iterable, Mapping, Sequence
 
-from arch import ArchError, get_adapter, mips
+from arch import ArchError, get_adapter
 from core.schema import RelocSite, SliceRecord
 from formats import BinaryImage, FormatError
 from formats.base import (
@@ -15,7 +15,7 @@ from formats.base import (
 )
 from formats.win32_eh import eh_extent_problem, exception_site
 from matching.address_proof import ABSOLUTE_KINDS
-from matching.field_proof import ARM_ARCHES, arm_addresses, checked
+from matching.field_proof import PROOF_ARCHES, checked, linked_addresses
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.linked_addrs import (
     gp_evidence, HIGH_HALF as _HIGH, SMALL_DATA_KIND, SMALL_DATA_REGISTERS, join_halves as _join_halves,
@@ -177,7 +177,7 @@ class LinkedTarget:
                 base, size = address - site.addend & self._wrap, len(made.target_const_bytes)
                 if not self._is_whole_table(base, size, span, others):
                     made = dataclasses.replace(made, target_const_bytes_b64=None, target_relocs=())
-            if self.image.arch in ARM_ARCHES and address is not None:
+            if self.image.arch in PROOF_ARCHES and address is not None:
                 made = dataclasses.replace(made, symbol_va=(address - made.addend) & self._wrap)
             found.append(made)
         return found
@@ -213,10 +213,8 @@ class LinkedTarget:
                 if raw:
                     rows = checked(adapter, raw, sites, base, linked, data)
                     invalid.update(s.offset for s in rows if s.target_kind == "invalid")
-            if adapter.name in ARM_ARCHES:
-                return arm_addresses(adapter, code, sites, va, data), invalid
-            if isinstance(adapter, mips.MipsAdapter) and not data:
-                found.update(adapter.addresses(code, sites, self._gp, va))
+            if adapter.name in PROOF_ARCHES:
+                return linked_addresses(adapter, code, sites, va, data, self._gp), invalid
         absolute = data and (self.image.arch != "x86_32" or all(s.kind in ABSOLUTE_KINDS for s in sites))
         fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}
@@ -255,7 +253,7 @@ class LinkedTarget:
     ) -> RelocSite:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:
-            strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *mips.PROFILES, mips.BIG, *ARM_ARCHES)
+            strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *PROOF_ARCHES)
             kind = "invalid" if strict else "address"
             return RelocSite(site.offset, site.kind, kind, _UNKNOWN)
         at_end = site.target_kind == "self" and address == span.stop

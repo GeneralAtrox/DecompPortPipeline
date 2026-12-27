@@ -15,6 +15,7 @@ TCALL, TJUMP = "R_ARM_THM_CALL", "R_ARM_THM_JUMP24"
 LDR, LDR8, LDR12 = "R_ARM_LDR_PC_G0", "R_ARM_THM_PC8", "R_ARM_THM_PC12"
 ABS = "R_ARM_ABS32"
 _SHORT, _COND = "R_ARM_THM_JUMP11", "R_ARM_THM_JUMP8"
+BRANCHES = (CALL, JUMP, TCALL, TJUMP, _SHORT, _COND)
 _MASKS = {
     CALL: 0x00FFFFFF, JUMP: 0x00FFFFFF, TCALL: 0x2FFF07FF, TJUMP: 0x2FFF07FF,
     LDR: 0x00800FFF, LDR8: 0xFF, LDR12: 0x0FFF0080, ABS: 0xFFFFFFFF,
@@ -76,6 +77,59 @@ def _stops(word: int, thumb: bool) -> bool:
             or word == 0xE1A0F00E or word >> 24 == 0xEA)
 
 
+def _thumb_edge(word: int, pc: int) -> int | None:
+    """Direct conditional edges without a maskable relocation in this adapter."""
+    first, second = word & 0xFFFF, word >> 16
+    if first & 0xF500 == 0xB100:  # CBZ / CBNZ: i:imm5:0
+        return pc + 4 + (first >> 3 & 64) + (first >> 2 & 62)
+    if (first & 0xF800 == 0xF000 and second & 0xD000 == 0x8000
+            and (first >> 6 & 15) < 14):  # B<cond>.W: S:J2:J1:imm6:imm11:0
+        high = (first >> 10 & 1) << 19 | (second >> 11 & 1) << 18 | (second >> 13 & 1) << 17
+        return pc + 4 + 2 * _signed(high | (first & 63) << 11 | second & 2047, 20)
+    return None
+
+
+def _local_offset(kind: str, target: int, va: int, site: RelocSite | None, linked: bool) -> int | None:
+    if not linked and site and site.kind == kind:
+        return site.addend if site.target_kind == "self" else None
+    return (target - va) & _WRAP
+
+
+def _thumb_code(
+    code: bytes, va: int, sites: dict[int, RelocSite], linked: bool, incoming: set[int]
+) -> set[int]:
+    """Follow both paths of predicated transfers, even into a tentative pool.
+
+    IT state advances once per instruction, including a 32-bit instruction. A fresh
+    branch entry has no IT state. Revisit a halfword if its predication differs.
+    """
+    pending = [(at, 0) for at in {0, *incoming}]
+    seen, protected = set(), set()
+    while pending:
+        at, mask = pending.pop()
+        while 0 <= at <= len(code) - 2 and (at, mask) not in seen:
+            seen.add((at, mask))
+            first = int.from_bytes(code[at:at + 2], "little")
+            size = 2 if first < 0xE800 else 4
+            word = int.from_bytes(code[at:at + size], "little")
+            protected.update(range(at, at + size))
+            decoded = _thumb(word, va + at)
+            if decoded and decoded[0] not in (LDR8, LDR12):
+                local = _local_offset(*decoded, va, sites.get(at), linked)
+                if local is not None:
+                    pending.append((local, 0))
+            elif (target := _thumb_edge(word, va + at)) is not None:
+                pending.append(((target - va) & _WRAP, 0))
+            if not mask and _stops(word, True):
+                break
+            if first & 0xFF00 == 0xBF00 and first & 15:  # IT, excluding hints such as NOP
+                mask = first & 15
+            else:
+                mask = mask << 1 & 15
+            at += size
+    return protected
+
+
 def _scan(code: bytes, va: int, thumb: bool, sites: Sequence[RelocSite], linked: bool):
     """Only a referenced, aligned word behind a control-flow break can be a pool pointer."""
     by_offset = {s.offset: s for s in sites}
@@ -97,18 +151,19 @@ def _scan(code: bytes, va: int, thumb: bool, sites: Sequence[RelocSite], linked:
             kind, target = decoded
             target &= _WRAP
             fields.append(PcRelField(at, size, kind, target, at + size))
-            site = by_offset.get(at)
-            local = (target - va) & _WRAP
-            if not linked and site and site.kind == kind:
-                local = site.addend if site.target_kind == "self" else None
+            local = _local_offset(kind, target, va, by_offset.get(at), linked)
             if local is not None:
                 if kind in (LDR, LDR8, LDR12):
                     if local > at:
                         loads.add(local)
                 else:
                     incoming.add(local & ~3 if not thumb else local)
+        elif thumb and (target := _thumb_edge(word, va + at)) is not None:
+            incoming.add((target - va) & _WRAP)
         stopped = _stops(word, thumb)
         at += size
+    if thumb and pools:
+        incoming.update(_thumb_code(code, va, by_offset, linked, incoming))
     return fields, {p for p in pools if not any(p + i in incoming for i in range(4))}
 
 
@@ -139,13 +194,24 @@ class ArmAdapter(ArchAdapter):
     def pcrel_fields(self, code, base_va, relocs=(), *, linked=False):
         return _scan(code, base_va, self.thumb, relocs, linked)[0]
 
+    def check_mode(self, code: bytes, site: RelocSite) -> RelocSite:
+        """Only BLX immediate switches instruction sets on a direct transfer."""
+        if site.target_thumb is None or site.kind not in BRANCHES:
+            return site
+        word = int.from_bytes(code[site.offset:site.offset + 4], "little")
+        exchange = (site.kind == CALL and word >> 28 == 15
+                    or site.kind == TCALL and word & 0xD0000000 == 0xC0000000)
+        if (self.thumb ^ exchange) != site.target_thumb:
+            return replace(site, target_kind="invalid", target_name="wrong branch destination mode")
+        return site
+
     def checked_sites(self, code, sites, *, linked, base_va=0):
         fields, pools = _scan(code, base_va, self.thumb, sites, linked)
         allowed = {field.offset: field.kind for field in fields}
         allowed.update(dict.fromkeys(pools, ABS))
         alignment = 2 if self.thumb else 4
         return tuple(
-            s if not base_va % alignment and allowed.get(s.offset) == s.kind
+            self.check_mode(code, s) if not base_va % alignment and allowed.get(s.offset) == s.kind
             else replace(s, target_kind="invalid", target_name="incompatible ARM mode or operand")
             for s in sites
         )

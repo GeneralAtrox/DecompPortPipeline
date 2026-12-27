@@ -5,10 +5,11 @@ import base64
 import bisect
 import dataclasses
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Iterable, Iterator, Literal, Sequence
 
 from arch import ArchAdapter, ArchError, get_adapter
-from arch.arm import ARM, THUMB
+from arch.arm import ARM, BRANCHES, THUMB, ArmAdapter
 from arch.ppc import instruction_offset_ok, relocation_width
 from core.schema import RelocSite, SliceRecord
 
@@ -209,8 +210,16 @@ class BinaryImage:
         section = self.section_at(va, size)
         return section.read(va - section.va, size)
 
+    @cached_property
+    def _arm_modes(self) -> dict[int, set[bool]]:
+        modes = {}
+        for symbol in self.symbols:
+            if symbol.is_function and symbol.section_index is not None:
+                modes.setdefault(symbol.va, set()).add(symbol.is_thumb)
+        return modes
+
     def code_arch(self, va: int) -> str:
-        if self.arch == ARM and (va & 1 or any(s.is_thumb and s.va == va for s in self.symbols)):
+        if self.arch == ARM and (va & 1 or True in self._arm_modes.get(va, ())):
             return THUMB
         return self.arch
 
@@ -237,10 +246,26 @@ class BinaryImage:
             sites += [site for site in fixups if taken.isdisjoint(covered_bytes(adapter, [site]))]
         if section.executable:
             taken = covered_bytes(adapter, sites)
-            for field in adapter.pcrel_fields(code, va, sites, linked=True):
+            fields = adapter.pcrel_fields(code, va, sites, linked=True)
+            for field in fields:
                 inside = va <= field.target < va + size
                 if not inside and taken.isdisjoint(field.byte_range):
                     sites.append(address_site(field.offset, field.kind, field.target))
+            if isinstance(adapter, ArmAdapter) and self._arm_modes:
+                # Keep the ELF mode separately from the even address, including on JSON replay.
+                branches = {f.offset: f.target for f in fields if f.kind in BRANCHES}
+                for i, site in enumerate(sites):
+                    if site.offset not in branches:
+                        continue
+                    address = branches[site.offset]
+                    modes = self._arm_modes.get(address, ())
+                    if not modes and site.addend and site.target_kind != "self":
+                        modes = self._arm_modes.get((address - site.addend) & 0xFFFFFFFF, ())
+                    if len(modes) == 1:
+                        tagged = dataclasses.replace(site, target_thumb=next(iter(modes)))
+                        sites[i] = adapter.check_mode(code, tagged)
+                    elif modes:
+                        sites[i] = dataclasses.replace(site, target_kind="invalid", target_name="ambiguous ARM mode")
         return make_slice(
             arch,
             section,
