@@ -132,6 +132,42 @@ def test_unpacked_libraries(tmp_path):
     ]
 
 
+@pytest.mark.parametrize("declaration,expected", [
+    ("dict(**LIB)", "mwcc_2.4.2"),
+    ("dict(**LIB, **other)", "mwcc_2.4.2"),
+    ('dict(**LIB, compiler_version="GC/9.9")', "GC/9.9"),
+    ('{**dict(**LIB), "mw_version": "GC/1.2.5n"}', "mwcc_2.3.3"),
+])
+def test_dict_library_unpack(tmp_path, declaration, expected):
+    library = '{"lib": "a", "mw_version": "GC/1.3.2", "objects": [Object(Matching, "x.c")]}'
+    layout = _template(tmp_path, "[" + declaration.replace("LIB", library) + "]")
+    assert [(u.module, u.name, layout.compiler_of(u)) for u in layout.units] == [("a", "x.c", expected)]
+
+
+def test_dict_library_unpack_with_keyword(tmp_path):
+    layout = _template(tmp_path, """[
+        dict(**{"lib": "a", "objects": [Object(Matching, "x.c")]}, mw_version="GC/1.3.2"),
+    ]""")
+    assert [layout.compiler_of(u) for u in layout.units] == ["mwcc_2.4.2"]
+
+
+def test_dict_library_unpack_conflict(tmp_path):
+    with pytest.raises(AdapterError, match=r"conflicting compilers for x\.c: 'mwcc_2\.4\.2' and 'GC/9\.9'"):
+        _template(tmp_path, """[
+            {"lib": "a", "mw_version": "GC/1.3.2", "objects": [Object(Matching, "x.c")]},
+            dict(**{"lib": "b", "mw_version": "GC/9.9", "objects": [Object(Matching, "x.c")]}),
+        ]""")
+
+
+def test_helper_unpack_is_not_a_library(tmp_path):
+    layout = _template(tmp_path, """[
+        {"lib": "a", "objects": [Object(Matching, "x.c")]},
+        helper(**{"lib": "b", "objects": [Object(Matching, "y.c")]}),
+        helper(**dict(**{"lib": "c", "objects": [Object(Matching, "z.c")]})),
+    ]""")
+    assert [(u.module, u.name) for u in layout.units] == [("a", "x.c")]
+
+
 @pytest.mark.parametrize("key", ["mw_version", "compiler_version"])
 def test_literal_compilers_are_not_defaults(tmp_path, key):
     layout = _template(tmp_path, """[

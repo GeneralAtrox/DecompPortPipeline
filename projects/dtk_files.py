@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 
 from projects.base import AdapterError, read_input
 
@@ -54,6 +55,12 @@ def _label(node: ast.expr) -> str:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ast.unparse(node)
 
 
+def _is_mapping(node: ast.AST) -> TypeGuard[ast.Dict | ast.Call]:
+    return isinstance(node, ast.Dict) or (
+        isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict"
+    )
+
+
 def _entries(node: ast.Dict | ast.Call) -> dict[str, ast.expr]:
     """Expand literal ** mappings in source order without evaluating computed keys or values."""
     pairs = zip(node.keys, node.values) if isinstance(node, ast.Dict) else (
@@ -61,7 +68,7 @@ def _entries(node: ast.Dict | ast.Call) -> dict[str, ast.expr]:
     )
     entries = {}
     for key, value in pairs:
-        if key is None and isinstance(value, ast.Dict):
+        if key is None and _is_mapping(value):
             entries.update(_entries(value))
         elif isinstance(key, str):
             entries[key] = value
@@ -103,13 +110,12 @@ def configured_project(root: Path) -> tuple[str | None, list[ConfiguredUnit]]:
         if isinstance(table, ast.Assign) and isinstance(table.value, ast.Constant):
             if any(isinstance(t, ast.Attribute) and t.attr == "linker_version" for t in table.targets):
                 linker = table.value.value if isinstance(table.value.value, str) else None
-        if isinstance(table, ast.keyword) and table.arg is None:
+        # Mark ** operands before skipping their parent, even for nested unpacks.
+        if isinstance(table, ast.Dict):
+            unpacked.update(v for k, v in zip(table.keys, table.values) if k is None)
+        elif isinstance(table, ast.keyword) and table.arg is None:
             unpacked.add(table.value)
-        if not isinstance(table, ast.Dict):
-            continue
-        # ast.walk also visits each ** operand. It is part of its parent, not a second library.
-        unpacked.update(v for k, v in zip(table.keys, table.values) if k is None)
-        if table in unpacked:
+        if table in unpacked or not _is_mapping(table):
             continue
         entries = _entries(table)
         if "lib" in entries and "objects" in entries:
