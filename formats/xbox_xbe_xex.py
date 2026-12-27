@@ -6,7 +6,7 @@ An .xex is usually encrypted or LZX-compressed; neither is undone here. `read_xe
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from formats.base import BinaryImage, FormatError, SectionView, c_string, take
 from formats.xenon_pe import XenonImage, parse_xenon_pe
@@ -301,7 +301,7 @@ def xex_program(data: bytes, metadata: XexMetadata | None = None) -> bytes:
 
 def parse_xex(data: bytes, binary_id: str = "", build_id: str = "") -> XenonImage:
     metadata = read_xex(data)
-    return parse_xenon_pe(
+    image = parse_xenon_pe(
         xex_program(data, metadata),
         binary_id,
         build_id,
@@ -309,3 +309,12 @@ def parse_xex(data: bytes, binary_id: str = "", build_id: str = "") -> XenonImag
         image_base=metadata.image_base,
         entry_point=metadata.entry_point,
     )
+    if not metadata.blocks:
+        return image
+    va, gaps = metadata.image_base, []
+    for stored, zeros in metadata.blocks:
+        va += stored
+        if zeros:
+            gaps.append((va, va + zeros))
+        va += zeros
+    return replace(image, zero_fill=tuple(gaps))

@@ -16,7 +16,7 @@ from formats.base import FormatError, SectionView, SymbolDef
 from formats.coff_ppc import ADDR32, REFHI, REFLO, REFLO_DS, REL14, REL24, DS_OPCODES, split_address
 from formats.object_unit import ObjectUnit
 from formats.xenon_pdata import PdataEntry, decode_info
-from formats.xenon_pe import HIGH_ADJUSTED, WORD, base_relocations, parse_xenon_pe
+from formats.xenon_pe import HIGH_ADJUSTED, WORD, BaseRelocationIndex, base_relocations, parse_xenon_pe
 from matching.x360_code import (
     POOL, CompiledFunction, DataBlock, Field, Target, outside_addresses, private_variables, trimmed,
 )  # fmt: skip
@@ -189,7 +189,7 @@ class LinkedCode:
         ]
         self.rows = sorted(found, key=lambda row: row.va)
         self._starts = [row.va for row in self.rows]
-        self._relocs = {va: (kind, low) for va, kind, low in base_relocations(self.image)}
+        self._relocs = BaseRelocationIndex(base_relocations(self.image))
         self._sizes = {s.name: s.size for s in plain.symbols if s.section_index is not None}
         self._private = private_variables(plain)
         self._outside = outside_addresses(plain)
@@ -224,10 +224,11 @@ class LinkedCode:
 
     def _code_fields(self, start: int, code: bytes) -> tuple[Field, ...]:
         own, fields = (start, start + len(code)), []
+        relocations = self._relocs.instructions(*own)
         for offset in range(0, len(code) - 3, 4):
             va = start + offset
             (word,) = struct.unpack_from(">I", code, offset)
-            kind, low = self._relocs.get(va) or self._relocs.get(va + 2) or (None, 0)
+            kind, low = relocations.get(va, (None, 0))
             if kind == WORD:
                 fields.append(Field(offset, ADDR32, self._target(word, own)))
             elif kind == HIGH_ADJUSTED:
@@ -355,7 +356,7 @@ class LinkedCode:
         extent = own.start, own.start + len(own.code)
         fields = []
         for offset in range(0, end - va - 3):
-            if self._relocs.get(va + offset, ("", 0))[0] == WORD:
+            if self._relocs.by_address.get(va + offset, ("", 0))[0] == WORD:
                 (address,) = struct.unpack(">I", self.image.read_va(va + offset, 4))
                 fields.append(Field(offset, ADDR32, self._pointed(target.name, offset, address, extent)))
         return DataBlock(

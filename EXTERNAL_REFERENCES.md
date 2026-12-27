@@ -101,7 +101,7 @@ Documentation only. The verifier uses synthetic fixtures and imports no game cod
 
 ### 1.8 [freeqaz/rb3-xenon](https://github.com/freeqaz/rb3-xenon/tree/2545980) (Xbox 360, MSVC 16.00.10224)
 
-Revision `2545980` is CC0 and carries a `CLEANROOM.md`. This entry records methodology only. Keep upstream code, names and types out of the pipeline, fixtures and hints.
+Upstream revision `2545980` is CC0. The `CLEANROOM.md` marker exists only in the local `rb3-xenon` checkout. This entry records methodology only. Keep upstream code, names and types out of the pipeline, fixtures and hints.
 
 | Finding | Pipeline decision | Status |
 | --- | --- | --- |

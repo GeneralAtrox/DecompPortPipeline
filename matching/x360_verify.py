@@ -91,25 +91,25 @@ class _Check:
         if (
             length % 4 or function.entry % 4 or not 0 <= function.entry < length
             or any(row.end_va > length for row in function.unwind)
-            or any(field.offset + 4 > length for field in function.fields)
         ):
             binder.report(INSTRUCTION, function.entry, f"incomplete compiled function ({length:#x} bytes)")
             return binder.problems
+        offsets = set()
+        for field in function.fields:
+            offset = field.offset
+            if offset < 0 or offset % 4 or offset + 4 > length or offset in offsets:
+                binder.report(INSTRUCTION, offset, f"invalid or duplicate instruction relocation at {offset:#x}")
+                return binder.problems
+            offsets.add(offset)
         if size <= 0 or size not in (length - function.entry, function.body_size):
             binder.report(
                 INSTRUCTION, function.entry,
                 f"the function has {size:#x} bytes, and compiled code {length - function.entry:#x}",
             )  # fmt: skip
         try:
-            section = self._image.section_at(self._start, length)
-            offset = self._start - section.va
-            original = section.data[offset : offset + length]
-            in_code = section.executable and len(original) == length
+            original = self._image.read_code(self._start, length)
         except FormatError as error:
-            in_code, original = False, b""
             binder.report(INSTRUCTION, function.entry, str(error))
-        if not in_code:
-            binder.report(INSTRUCTION, function.entry, f"there is no code at {self._start:#x}")
             return binder.problems
         self._words = struct.unpack(f">{length // 4}I", original)
         self._own = struct.unpack(f">{length // 4}I", function.code)

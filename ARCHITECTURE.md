@@ -802,7 +802,7 @@ D:\DecompilePipeline\
     ├── test_x360_formats_and_verify.py
     ├── test_x360_expanded.py
     ├── test_x360_names.py
-    ├── test_x360_rank7.py         # COFF and LTCG body extents, PE and XEX compiler records, inferred anchor sizes
+    ├── test_x360_rank7.py         # COFF and LTCG relocations, stored code extents, PE and XEX compiler records, inferred anchor sizes
     ├── test_onboard_align.py
     └── test_wave_frozen_pch.py
 ```
