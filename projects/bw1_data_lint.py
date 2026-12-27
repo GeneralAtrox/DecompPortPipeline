@@ -9,18 +9,21 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
 
-from modes.lint_text import Finding, joined
-from projects.bw1_mac_source import Decl, Source
-from projects.bw1_mac_types import base_name
+from modes.lint_text import Finding, blanked, joined
+from projects.bw1_layout import WINDOWS_BUILDS
+from projects.bw1_mac_null import _PP, _eval_pp, guards_by_line
+from projects.bw1_mac_source import PP_END, Decl, Source
+from projects.bw1_mac_types import Mangled, base_name, cpp_type
 
 _RULE = "unannotated-data"
 _SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
 _COLON = re.compile(r"\b(BW1[WM]\w+):")
 _EXTERN = re.compile(r"\bextern\b")
 _STATIC = re.compile(r"\bstatic\b")
+_DECLARATOR = re.compile(r"\b(\w+)\s*(?=[=({\[]|\Z)")
 _WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|size_t|u?int\d+_t|enum|u?int|DWORD|WORD|BYTE)"
 # `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
 # has one, as `static const float` has: the code loads it from there.
@@ -65,6 +68,41 @@ def _read(path: str, text: str) -> Source:
     return Source(path, _COLON.sub(r"\1 ", joined(text)))
 
 
+def active_source(source: Source, build: str) -> Source:
+    """Keep physical line numbers and address comments, including those before a version switch."""
+    if build not in WINDOWS_BUILDS:
+        return source
+    text = joined(source.whole)
+    if "#" not in text:
+        return source if text == source.whole else Source(source.path, text)
+    code = blanked(text)
+    guards, _ = guards_by_line(code)
+    guards = guards[1:]  # zero-based, like lines below
+    version = WINDOWS_BUILDS.index(build)
+
+    @cache
+    def active(expr: str) -> bool | None:
+        return _eval_pp(expr, version, windows=True)
+
+    lines = text.split("\n")
+    switches: list[list[int]] = []
+    for i, line in enumerate(code.split("\n")):
+        if directive := _PP.match(line):
+            if directive[1].startswith("if"):
+                switches.append([i])
+            elif switches and directive[1] == "endif":
+                # Keep unresolved boundaries so a comment cannot cross into a different possible arm.
+                arms = switches.pop()
+                if all(active(guards[n + 1][-1]) is not None for n in arms):
+                    for n in (*arms, i):
+                        lines[n] = ""
+            elif switches:
+                switches[-1].append(i)
+        elif False in map(active, guards[i]):
+            lines[i] = ""
+    return source if lines == source.lines else Source(source.path, "\n".join(lines))
+
+
 def _suffix(path: str) -> str:
     return PurePosixPath(path.replace("\\", "/")).suffix.lower()
 
@@ -82,12 +120,32 @@ def extern_declaration(d: Decl) -> bool:
             and "=" not in d.head and _initializer(d) is None)
 
 
-def addressed(source: Source, d: Decl) -> bool:
-    return any(_ADDRESS.fullmatch(source.comments[line]["waddr"]) for line in d.comments)
+def addressed(source: Source, d: Decl, *, active_only: bool = False) -> bool:
+    # After build filtering, a remaining #endif can close an inactive address comment.
+    return any(_ADDRESS.fullmatch(source.comments[line]["waddr"])
+               and (not active_only or PP_END not in source.text[source.starts[line]:d.offset])
+               for line in d.comments)
 
 
 def internal(d: Decl) -> bool:
     return d.anonymous or not d.in_class and bool(_STATIC.search(d.head))
+
+
+def _header_const(d: Decl) -> bool:
+    """Only the object's own const gives it internal linkage, never a pointee's or initializer's."""
+    if d.c_linkage or d.template or d.scope != d.within or "const" not in d.head:
+        return False
+    name = _DECLARATOR.search(d.head)
+    if not name or name[1] != d.name:
+        return False
+    # Stop before the name so direct initializers and array bounds aren't parsed as parameter types.
+    prefix = d.head[:name.start()]
+    if _EXTERN.search(prefix) or re.search(r"\b(?:inline|volatile)\b", prefix):
+        return False
+    try:
+        return cpp_type(prefix).endswith(" const")
+    except Mangled:
+        return False
 
 
 def unplaced(source: Source) -> Iterator[Decl]:
@@ -150,6 +208,19 @@ def header_places(folders: Iterable[Path]) -> HeaderPlaces:
     )
 
 
+def _private_names(source: Source) -> set[str]:
+    """An extern declaration gives a later const definition in the same scope external linkage."""
+    private, external = set(), set()
+    for d in source.decls:
+        if d.local or d.in_class or not is_variable(d):
+            continue
+        if _EXTERN.search(d.head):
+            external.add(d.qualified())
+        elif _STATIC.search(d.head) or _header_const(d):
+            private.add(d.qualified())
+    return private - external
+
+
 class HeaderPlaces:
     """Only external data and static class members share addresses across files."""
 
@@ -160,17 +231,36 @@ class HeaderPlaces:
         return isinstance(finding, _DataFinding) and finding.external_name is not None and finding.external_name in self.names
 
     @cached_property
-    def names(self) -> frozenset[str]:
-        found = set()
+    def _places(self) -> tuple[frozenset[str], dict[str, frozenset[str]]]:
+        """Read the header iterator once, retaining the unfiltered index under the empty key."""
+        shared = set()
+        private = {key: set() for key in ("", *WINDOWS_BUILDS)}
         for path, text in self.headers:
-            if ("extern" in text or "static" in text) and ("BW1W" in text or "win1." in text):
+            if "static" in text or "const" in text or "extern" in text and ("BW1W" in text or "win1." in text):
                 source = _read(path, text)
                 for d in source.decls:
-                    if d.kind != "data" or internal(d) or not addressed(source, d):
-                        continue
-                    if extern_declaration(d) or d.in_class and _STATIC.search(d.head):
-                        found.add(d.qualified())
-        return frozenset(found)
+                    if d.kind == "data" and not internal(d) and addressed(source, d):
+                        if extern_declaration(d) or d.in_class and _STATIC.search(d.head):
+                            shared.add(d.qualified())
+                if not any(not d.local and not d.in_class and is_variable(d) for d in source.decls):
+                    continue
+                names = _private_names(source)
+                private[""].update(names)
+                for build in WINDOWS_BUILDS:
+                    active = active_source(source, build) if "#" in text else source
+                    private[build].update(names if active is source else _private_names(active))
+        return frozenset(shared), {key: frozenset(names) for key, names in private.items()}
+
+    @property
+    def names(self) -> frozenset[str]:
+        return self._places[0]
+
+    @property
+    def internal_names(self) -> frozenset[str]:
+        return self._places[1][""]
+
+    def internal_for(self, build: str) -> frozenset[str]:
+        return self._places[1].get(build, self.internal_names)
 
 
 def placed_in(headers: Iterable[tuple[str, str]]) -> HeaderPlaces:
