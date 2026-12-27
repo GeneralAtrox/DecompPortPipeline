@@ -28,6 +28,7 @@ from formats import XexUnsupportedError, load_binary, load_object
 from formats.base import BinaryImage, FormatError
 from formats.coff_ppc import ARCH as XENON
 from formats.object_unit import ObjectUnit
+from formats.xbox_xbe_xex import is_xex, xex_program
 
 IsAvailable = Callable[[str], bool]
 _INHERITED = 0.6  # how much of a program's certainty holds for a unit that shows nothing itself
@@ -143,9 +144,10 @@ def fingerprint_image(
     slots: tuple[int, ...] | None = None
     if image is None:
         return _with_gap(combine(clues), is_available)
-    if not clues and image.arch == XENON:
-        clues = msvc_modern.xenon_clues(data)
-        linked = tuple(sorted(compilers_in(data))) or None
+    if image.arch == XENON:
+        pe = xex_program(data) if is_xex(data) else data
+        clues = msvc_modern.xenon_clues(pe) or clues
+        linked = tuple(sorted(compilers_in(pe))) or None
     elif not clues and image.arch.startswith("ppc"):
         clues = mwcc.image_clues(image)
     elif not clues and image.arch.startswith("x86") and image.format_name == "pe":

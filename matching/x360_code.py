@@ -80,9 +80,10 @@ class CompiledFunction:
         return own[0] if own else len(self.code) - self.entry
 
 
-def trimmed(code: bytes, fields: Iterable[Field]) -> int:
-    """The length without the zeros that align whatever comes next."""
+def trimmed(code: bytes, fields: Iterable[Field], unwind: Iterable[PdataEntry]) -> int:
+    """Only zeros beyond every declared body, funclet and relocation can be alignment."""
     end, last = len(code), max((field.offset + 4 for field in fields), default=0)
+    last = max(last, max((row.end_va for row in unwind), default=0))
     while end - 4 >= last and not any(code[end - 4 : end]):
         end -= 4
     return end

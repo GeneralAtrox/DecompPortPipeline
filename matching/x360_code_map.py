@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
 from arch.ppc_vmx128 import VECTOR_OPCODES, decode_vector
+from formats.xenon_pe import XenonImage
 from matching.x360_flow import signed, written_registers
 
 Reader = Callable[[int, int], bytes]  # (address, size); raises ValueError where nothing is
@@ -266,6 +267,22 @@ def _table(
            for target in targets):
         return True
     return JumpTable(jump, table, size, targets, base, shift)
+
+
+def function_size(image: XenonImage, va: int) -> int:
+    """Use the unwind record or follow a leaf up to the next recorded function."""
+    entry = image.pdata.at(va)
+    if entry:
+        return entry.function_bytes
+    if image.pdata.covering(va):
+        raise ValueError(f"{va:#x} is inside another function")
+    after = next((begin for begin in image.pdata.begins if begin > va), None)
+    section = image.section_at(va)
+    limit = min(after or section.va + section.size, section.va + section.size, va + 0x10000)
+    found = map_code(image.read_va, va, limit - va)
+    # Code of the next function without a record is not reached from this one.
+    reached = found.offsets(CODE) + [r.stop - 4 for r in found.table_ranges]
+    return max(reached) + 4
 
 
 def map_code(read: Reader, start: int, size: int) -> CodeMap:

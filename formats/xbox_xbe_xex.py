@@ -6,7 +6,7 @@ An .xex is usually encrypted or LZX-compressed; neither is undone here. `read_xe
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from formats.base import BinaryImage, FormatError, SectionView, c_string, take
 from formats.xenon_pe import XenonImage, parse_xenon_pe
@@ -280,8 +280,9 @@ def read_xex(data: bytes) -> XexMetadata:
     )
 
 
-def _program(data: bytes, metadata: XexMetadata) -> bytes:
+def xex_program(data: bytes, metadata: XexMetadata | None = None) -> bytes:
     """The program as it lies in memory."""
+    metadata = metadata or read_xex(data)
     if metadata.encrypted or metadata.compression not in ("none", "basic"):
         state = "encrypted" if metadata.encrypted else f"{metadata.compression}-compressed"
         raise XexUnsupportedError(f"the XEX program is {state}; unpack it first", metadata)
@@ -300,11 +301,20 @@ def _program(data: bytes, metadata: XexMetadata) -> bytes:
 
 def parse_xex(data: bytes, binary_id: str = "", build_id: str = "") -> XenonImage:
     metadata = read_xex(data)
-    return parse_xenon_pe(
-        _program(data, metadata),
+    image = parse_xenon_pe(
+        xex_program(data, metadata),
         binary_id,
         build_id,
         format_name="xbox_xex",
         image_base=metadata.image_base,
         entry_point=metadata.entry_point,
     )
+    if not metadata.blocks:
+        return image
+    va, gaps = metadata.image_base, []
+    for stored, zeros in metadata.blocks:
+        va += stored
+        if zeros:
+            gaps.append((va, va + zeros))
+        va += zeros
+    return replace(image, zero_fill=tuple(gaps))

@@ -469,7 +469,7 @@ D:\DecompilePipeline\
 │   ├── x360_kit.py              # What the kit's headers give by themselves, without any macro of the project: their lines and their variables; and a source as the compiler reads it behind them
 │   ├── x360_pauses.py           # Whether each db16cyc of a source is in a function whose original has one; one that no code is made of is refused
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 68 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 41 correct inputs it must accept
+│   ├── x360_plants.py           # The 69 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 41 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
 │   ├── x360_confirm_plants.py  # Eleven more, from the third and fourth confirmation and after: neighbours passed beside floats, vectors and returned structures, places outside a variable, also 32 KiB away or outside every section, seven ways past the reader of the source
@@ -803,6 +803,7 @@ D:\DecompilePipeline\
     ├── test_x360_formats_and_verify.py
     ├── test_x360_expanded.py
     ├── test_x360_names.py
+    ├── test_x360_rank7.py         # COFF and LTCG relocations, stored code extents, PE and XEX compiler records, inferred anchor sizes
     ├── test_onboard_align.py
     └── test_wave_frozen_pch.py
 ```

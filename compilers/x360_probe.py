@@ -22,9 +22,9 @@ from compilers.rich import xenon_objects
 from compilers.x360_matrix import Anchor, FlagResult
 from compilers.x360_traits import census_of
 from formats.coff_ppc import ARCH
-from formats.xbox_xbe_xex import XexMetadata
+from formats.xbox_xbe_xex import XexMetadata, is_xex, xex_program
 from formats.xenon_pe import XenonImage
-from matching.x360_code_map import map_code
+from matching.x360_code_map import function_size, map_code
 from modes.mode_b_object import BlockerProvenance
 
 REPORT, DOCUMENT = "COMPILER_PROBE.md", "probe_report.json"
@@ -48,7 +48,9 @@ class TargetLook:
     build: str  # "ordinary", "ltcg", or "either" where the program has units of both kinds
 
 
-def read_anchor_file(path: str | Path, game: str = "") -> tuple[list[tuple[int, int]], list[Anchor]]:
+def read_anchor_file(
+    path: str | Path, game: str = "", *, image: XenonImage | None = None
+) -> tuple[list[tuple[int, int]], list[Anchor]]:
     """([(address, size or 0)], functions whose source is given). Two forms are understood: a batch
     list `{"games": {name: {"targets": [{"address": ...}]}}}`, of which `game` picks one, and
     `{"anchors": [{"va": ..., "size": ..., "name": ..., "source": path, "headers": {name: path}}]}`."""
@@ -63,6 +65,8 @@ def read_anchor_file(path: str | Path, game: str = "") -> tuple[list[tuple[int, 
     targets, anchors = [], []
     for row in document["anchors"]:
         va, size = int(str(row["va"]), 16), int(row.get("size") or 0)
+        if not size and image is not None:
+            size = function_size(image, va)
         targets.append((va, size))
         if "source" in row:
             # As bytes, since `read_text` would replace a carriage return that the lint refuses.
@@ -73,22 +77,6 @@ def read_anchor_file(path: str | Path, game: str = "") -> tuple[list[tuple[int, 
             }
             anchors.append(Anchor(row["name"], va, size, text, headers, Path(row["source"]).name))
     return targets, anchors
-
-
-def function_size(image: XenonImage, va: int) -> int:
-    """The size of a function: from its record, or up to where the code that starts there ends."""
-    entry = image.pdata.at(va)
-    if entry:
-        return entry.function_bytes
-    after = next((begin for begin in image.pdata.begins if begin > va), None)
-    section = image.section_at(va)
-    limit = min(after or section.va + section.size, section.va + section.size, va + 0x10000)
-    if image.pdata.covering(va):
-        raise ValueError(f"{va:#x} is inside another function")
-    found = map_code(image.read_va, va, limit - va)
-    # Code of the next function without a record is not reached from this one.
-    reached = found.offsets(1) + [r.stop - 4 for r in found.table_ranges]
-    return max(reached) + 4
 
 
 def look_at(image: XenonImage, va: int, size: int, build: str) -> TargetLook:
@@ -150,7 +138,8 @@ def probe_program(
 ) -> dict:
     """All that can be said without compiling anything."""
     started = time.perf_counter()
-    rows, pdata = xenon_objects(data), image.pdata
+    # Metadata can come from a separate packed file. Only unwrap the input being probed.
+    rows, pdata = xenon_objects(xex_program(data) if is_xex(data) else data), image.pdata
     plain, ltcg = sum(row.plain for row in rows), sum(row.ltcg for row in rows)
     build = "either" if plain and ltcg else "ltcg" if ltcg else "ordinary" if plain else "unknown"
     census = census_of(image)

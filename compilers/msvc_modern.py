@@ -103,6 +103,8 @@ def xenon_clues(data: bytes) -> list[Clue]:
     """The compilers of an unpacked Xbox 360 program, from its Rich header."""
     found = xenon_objects(data)
     total = sum(row.plain + row.ltcg for row in found)
+    if not total:
+        return []
     clues = []
     for row in found[:1]:
         objects = row.plain + row.ltcg

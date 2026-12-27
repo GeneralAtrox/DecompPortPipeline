@@ -13,6 +13,7 @@ from compilers.x360_drivers import LinkedUnit, Stage, XenonCompiler, staged
 from compilers.x360_traits import census_of
 from formats.xenon_pe import SymbolOverlay, XenonImage, parse_xenon_pe
 from matching.multi_ver import CompileError
+from matching.x360_code_map import function_size
 
 MAX_WORKERS = 2
 OPTIMIZE = ("/O1", "/O2", "/Ox", "/O2 /Os", "/O1 /Ot", "/Od")
@@ -182,11 +183,12 @@ def _judge(
         return FlagResult(name, flags, error=str(error)[-400:], seconds=time.perf_counter() - started)
     matched, missed = [], {}
     for anchor in anchors:
-        request = SourceRequest(
-            image, anchor.va, anchor.size, anchor.source, [f for f in flags if f != "/GL"],
-            anchor.headers, known, anchor.name, anchor.path, "/GL" in flags,
-        )  # fmt: skip
         try:
+            size = anchor.size or function_size(image, anchor.va)
+            request = SourceRequest(
+                image, anchor.va, size, anchor.source, [f for f in flags if f != "/GL"],
+                anchor.headers, known, anchor.name, anchor.path, "/GL" in flags,
+            )  # fmt: skip
             verdict = check_source(stage, request)
         except (CompileError, ValueError) as error:
             missed[anchor.name] = str(error)[-200:]

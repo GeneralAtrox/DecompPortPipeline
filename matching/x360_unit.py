@@ -16,7 +16,7 @@ from formats.base import FormatError, SectionView, SymbolDef
 from formats.coff_ppc import ADDR32, REFHI, REFLO, REFLO_DS, REL14, REL24, DS_OPCODES, split_address
 from formats.object_unit import ObjectUnit
 from formats.xenon_pdata import PdataEntry, decode_info
-from formats.xenon_pe import HIGH_ADJUSTED, WORD, base_relocations, parse_xenon_pe
+from formats.xenon_pe import HIGH_ADJUSTED, WORD, BaseRelocationIndex, base_relocations, parse_xenon_pe
 from matching.x360_code import (
     POOL, CompiledFunction, DataBlock, Field, Target, outside_addresses, private_variables, trimmed,
 )  # fmt: skip
@@ -92,13 +92,14 @@ class ObjectCode:
         section = self._sections[symbol.section_index]
         start, end = self._bounds(symbol, section)
         fields = self._fields(section, start, end, (section.index, start, end))
-        end = start + trimmed(section.read(start, end - start), fields)
         unwind = tuple(
             replace(entry, begin_va=entry.begin_va - start)
             for entry in self._unwind.get(section.index, ())
             if start <= entry.begin_va < end
         )
-        code = section.read(start, end - start)
+        # Virtual zero fill cannot complete a truncated instruction.
+        code = section.read(start, end - start)[: max(0, len(section.data) - start)]
+        code = code[: trimmed(code, fields, unwind)]
         return CompiledFunction(name, code, symbol.offset - start, fields, unwind, section.index, start)
 
     def _fields(
@@ -188,7 +189,7 @@ class LinkedCode:
         ]
         self.rows = sorted(found, key=lambda row: row.va)
         self._starts = [row.va for row in self.rows]
-        self._relocs = {va: (kind, low) for va, kind, low in base_relocations(self.image)}
+        self._relocs = BaseRelocationIndex(base_relocations(self.image))
         self._sizes = {s.name: s.size for s in plain.symbols if s.section_index is not None}
         self._private = private_variables(plain)
         self._outside = outside_addresses(plain)
@@ -211,21 +212,23 @@ class LinkedCode:
         end = min(after or section.va + section.size, section.va + section.size)
         follower = self.image.pdata.at(end)
         end -= 8 if follower and follower.exception_flag else 0
-        code = self.image.read_va(start, end - start)
+        stored = max(0, section.va + len(section.data) - start)
+        code = self.image.read_va(start, end - start)[:stored]
         fields = self._code_fields(start, code)
-        code = code[: trimmed(code, fields)]
         unwind = tuple(
             replace(row, begin_va=row.begin_va - start)
             for row in self.image.pdata.within(start, end)
         )
+        code = code[: trimmed(code, fields, unwind)]
         return CompiledFunction(name, code, va - start, fields, unwind, section.index, start)
 
     def _code_fields(self, start: int, code: bytes) -> tuple[Field, ...]:
         own, fields = (start, start + len(code)), []
+        relocations = self._relocs.instructions(*own)
         for offset in range(0, len(code) - 3, 4):
             va = start + offset
             (word,) = struct.unpack_from(">I", code, offset)
-            kind, low = self._relocs.get(va) or self._relocs.get(va + 2) or (None, 0)
+            kind, low = relocations.get(va, (None, 0))
             if kind == WORD:
                 fields.append(Field(offset, ADDR32, self._target(word, own)))
             elif kind == HIGH_ADJUSTED:
@@ -353,7 +356,7 @@ class LinkedCode:
         extent = own.start, own.start + len(own.code)
         fields = []
         for offset in range(0, end - va - 3):
-            if self._relocs.get(va + offset, ("", 0))[0] == WORD:
+            if self._relocs.by_address.get(va + offset, ("", 0))[0] == WORD:
                 (address,) = struct.unpack(">I", self.image.read_va(va + offset, 4))
                 fields.append(Field(offset, ADDR32, self._pointed(target.name, offset, address, extent)))
         return DataBlock(

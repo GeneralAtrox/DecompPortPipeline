@@ -98,26 +98,33 @@ def xenon_objects(data: bytes) -> tuple[XenonObjects, ...]:
     return tuple(sorted(found, key=lambda row: (-row.plain - row.ltcg, row.compiler_id)))
 
 
+def _rotate(word: int, count: int) -> int:
+    shift = count & 31
+    return ((word << shift) | (word >> (32 - shift))) & 0xFFFFFFFF
+
+
 def rich_header(data: bytes) -> tuple[ToolCount, ...]:
     """The tools recorded in a program, or nothing where the header is absent or damaged."""
     if data[:2] != b"MZ" or len(data) < 0x40:
         return ()
-    end = data.find(b"Rich", 0x40, struct.unpack_from("<I", data, 0x3C)[0])
-    if end < 0 or end + 8 > len(data):
+    (pe,) = struct.unpack_from("<I", data, 0x3C)
+    end = data.find(b"Rich", 0x40, pe)
+    if end < 0 or end % 4 or end + 8 > pe or pe > len(data):
         return ()
     (key,) = struct.unpack_from("<I", data, end + 4)
-    words = []
-    for at in range(end - 4, 0x3C, -4):
-        word = struct.unpack_from("<I", data, at)[0] ^ key
-        if word == 0x536E6144:  # "DanS"
-            break
-        words.append(word)
-    else:
+    marker = struct.pack("<4I", 0x536E6144 ^ key, key, key, key)  # DanS and three reserved words
+    start = data.rfind(marker, 0x40, end)
+    if start < 0 or (end - start) % 8:
         return ()
-    words = words[::-1][3:]  # after three words of padding: pairs of (tool, count)
-    return tuple(
-        ToolCount(tool >> 16, tool & 0xFFFF, count) for tool, count in zip(words[::2], words[1::2])
-    )
+    # The linker sets e_lfanew after computing the checksum. The offsets after it still count.
+    checksum = start + sum(_rotate(data[i], i) for i in range(start) if not 0x3C <= i < 0x40)
+    rows = []
+    for encoded, objects in struct.iter_unpack("<II", data[start + 16 : end]):
+        tool, count = encoded ^ key, objects ^ key
+        checksum += _rotate(tool, count)
+        if count:
+            rows.append(ToolCount(tool >> 16, tool & 0xFFFF, count))
+    return tuple(rows) if checksum & 0xFFFFFFFF == key else ()
 
 
 def compilers_in(data: bytes, *, ltcg_only: bool = False) -> Counter[str]:

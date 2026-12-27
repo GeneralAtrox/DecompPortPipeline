@@ -88,22 +88,31 @@ class _Check:
     def run(self, size: int) -> list[Problem]:
         function, binder = self._function, self.binder
         length = len(function.code)
-        if size not in (length - function.entry, function.body_size):
+        if (
+            length % 4 or function.entry % 4 or not 0 <= function.entry < length
+            or any(row.end_va > length for row in function.unwind)
+        ):
+            binder.report(INSTRUCTION, function.entry, f"incomplete compiled function ({length:#x} bytes)")
+            return binder.problems
+        offsets = set()
+        for field in function.fields:
+            offset = field.offset
+            if offset < 0 or offset % 4 or offset + 4 > length or offset in offsets:
+                binder.report(INSTRUCTION, offset, f"invalid or duplicate instruction relocation at {offset:#x}")
+                return binder.problems
+            offsets.add(offset)
+        if size <= 0 or size not in (length - function.entry, function.body_size):
             binder.report(
                 INSTRUCTION, function.entry,
                 f"the function has {size:#x} bytes, and compiled code {length - function.entry:#x}",
             )  # fmt: skip
         try:
-            original = self._image.read_va(self._start, length)
-            in_code = self._image.section_at(self._start).executable
+            original = self._image.read_code(self._start, length)
         except FormatError as error:
-            in_code, original = False, b""
             binder.report(INSTRUCTION, function.entry, str(error))
-        if not in_code:
-            binder.report(INSTRUCTION, function.entry, f"there is no code at {self._start:#x}")
             return binder.problems
-        self._words = struct.unpack(f">{length // 4}I", original[: length // 4 * 4])
-        self._own = struct.unpack(f">{length // 4}I", function.code[: length // 4 * 4])
+        self._words = struct.unpack(f">{length // 4}I", original)
+        self._own = struct.unpack(f">{length // 4}I", function.code)
         self._compare_unwind()
         if self._compare_words():
             for index in self._moved.keys() - self._compare_fields():

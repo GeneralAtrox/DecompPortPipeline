@@ -6,6 +6,7 @@ stripped or overwritten, so nothing here depends on them.
 """
 from __future__ import annotations
 
+import bisect
 import itertools
 import json
 import struct
@@ -35,6 +36,17 @@ class XenonImage(BinaryImage):
     effective_image_base: int = 0
     pdata: PdataTable = field(default_factory=PdataTable)
     millicode: Mapping[str, int] = field(default_factory=dict)
+    zero_fill: tuple[tuple[int, int], ...] = ()  # [start, end) VAs omitted by Basic XEX storage
+
+    def read_code(self, va: int, size: int) -> bytes:
+        """The stored bytes of a function. Ordinary memory reads can include zero fill."""
+        section = self.section_at(va, size)
+        offset = va - section.va
+        if not section.executable or offset + size > len(section.data):
+            raise FormatError(f"no complete executable bytes at {va:#x}+{size:#x}")
+        if any(begin < va + size and va < end for begin, end in self.zero_fill):
+            raise FormatError(f"XEX zero fill inside code at {va:#x}+{size:#x}")
+        return section.data[offset : offset + size]
 
     @cached_property
     def millicode_names(self) -> dict[int, str]:
@@ -81,7 +93,9 @@ def _sections(data: bytes, header: _Header, base: int, in_memory: bool) -> tuple
     sections = []
     for index, (name, rva, size, raw_size, raw, flags) in enumerate(header.sections, 1):
         start = rva if in_memory else raw
-        content = data[start : start + size] if in_memory else data[start : start + min(size, raw_size)]
+        executable = bool(flags & (_CODE | _EXECUTE))
+        extent = size if in_memory and not executable else min(size, raw_size)
+        content = data[start : start + extent]
         if start > len(data) or len(content) < min(size, raw_size):
             if not flags & _DISCARDABLE:
                 raise FormatError(f"section {name} is outside the program")
@@ -94,7 +108,7 @@ def _sections(data: bytes, header: _Header, base: int, in_memory: bool) -> tuple
                 size=size,
                 file_offset=start,
                 data=content,
-                executable=bool(flags & (_CODE | _EXECUTE)),
+                executable=executable,
                 readonly=not flags & _WRITE,
                 bss=not content,
             )
@@ -211,6 +225,34 @@ def base_relocations(image: XenonImage) -> Iterator[tuple[int, str, int]]:
             if number not in _RELOC_FIELDS:
                 raise FormatError(f"base relocation of unknown type {number} at {va:#x}")
             yield va, _RELOC_FIELDS[number], low
+
+
+class BaseRelocationIndex:
+    """Keep byte addresses for data, but allow just one field per instruction in code."""
+
+    def __init__(self, rows: Iterable[tuple[int, str, int]]) -> None:
+        self.by_address: dict[int, tuple[str, int]] = {}
+        for va, kind, low in rows:
+            if va in self.by_address:
+                raise FormatError(f"duplicate base relocation at {va:#x}")
+            self.by_address[va] = kind, low
+        self._addresses = sorted(self.by_address)
+
+    def instructions(self, start: int, end: int) -> dict[int, tuple[str, int]]:
+        first = bisect.bisect_left(self._addresses, start)
+        after = bisect.bisect_left(self._addresses, end)
+        fields = {}
+        for va in self._addresses[first:after]:
+            kind, low = self.by_address[va]
+            # Linkers can mark a split address at the word or at its low half.
+            within = (va - start) % 4
+            word = va - within
+            if within not in (0, 2) or (within and kind == WORD) or word + 4 > end:
+                raise FormatError(f"invalid {kind} relocation at {va:#x} in code")
+            if word in fields:
+                raise FormatError(f"multiple base relocations in instruction at {word:#x}")
+            fields[word] = kind, low
+        return fields
 
 
 @dataclass(frozen=True)

@@ -115,10 +115,10 @@ def _units(compiler_id: str) -> tuple[list[Row], dict[str, list[Verdict]]]:
 _RIGHT = "__emit(0x7FFFFB78);"
 _WAIT = f"""#include <xtl.h>
 #include <ppcintrinsics.h>
-extern volatile int g_go;
+extern int poll_go();
 void wait_for()
 {{
-    while (!g_go) {{
+    while (!poll_go()) {{
         {_RIGHT}
         {_RIGHT}
     }}
@@ -139,7 +139,7 @@ _FORMS = {  # what takes the place of the second one
     "comment": "__emit(/**/0x7FFFFB78);",
     "on a line with another": f"{_RIGHT} __emit(0x60000000);",
     "lines joined": "__emit(0x7FFF\\\nFB78);",
-    "behind a joined line": f"g_go; \\\n{_RIGHT}",
+    "behind a joined line": f"poll_go(); \\\n{_RIGHT}",
     "assembler": "__asm { or r31, r31, r31 }",
     "with another": f"{_RIGHT}\n__emit(0x7D6B5B78);",
 }
@@ -173,7 +173,7 @@ def _hints(compiler_id: str) -> tuple[list[Row], dict[str, list[Verdict]]]:
         flags = (*program.request.flags, "/D__emit=pause")
         rows.append(("F47", f"flag, {compiler_id}", wanted, refused(judged(flags=flags))))
         for form, count in (("one too few", 1), ("one too many", 3)):
-            source = _WAIT.replace(f"        {_RIGHT}\n", "").replace("(!g_go) {\n", "(!g_go) {\n" + f"        {_RIGHT}\n" * count)
+            source = _WAIT.replace(f"        {_RIGHT}\n" * 2, f"        {_RIGHT}\n" * count)
             rows.append(("F47", f"{form}, {compiler_id}", {INSTRUCTION}, judged(source=source).kinds))
         for is_ltcg in (False, True):
             controls.append(made_with(stage, _WAIT, _WAIT_NAME, is_ltcg)[1]())

@@ -25,16 +25,13 @@ from matching.x360_confirm_plants import (
 )  # fmt: skip
 from matching.x360_eighth_plants import EIGHTH_COMPILED, EIGHTH_CONTROLS, EIGHTH_FAULTS
 from matching.x360_fifth_plants import FIFTH_CONTROLS, FIFTH_FAULTS, FIFTH_GROUPS, fifth_controls
-from matching.x360_gate_plants import (
-    GATE_COMPILED, GATE_CONTROLS, GATE_FAULTS, GATE_GROUPS, gate_controls,
-)  # fmt: skip
+from matching.x360_forged import body_faults
+from matching.x360_gate_plants import GATE_COMPILED, GATE_CONTROLS, GATE_FAULTS, GATE_GROUPS, gate_controls
 from matching.x360_header_plants import HEADER_COMPILED, HEADER_CONTROLS, HEADER_FAULTS
 from matching.x360_kit_plants import KIT_COMPILED, KIT_CONTROLS, KIT_FAULTS
 from matching.x360_pause_plants import PAUSE_COMPILED, PAUSE_CONTROLS, PAUSE_FAULTS
 from matching.x360_programs import CONTROLS as PROGRAMS, OLD, Program, build_programs
-from matching.x360_review_plants import (
-    REVIEW_CONTROLS, REVIEW_FAULTS, REVIEW_GROUPS, forged_controls,
-)  # fmt: skip
+from matching.x360_review_plants import REVIEW_CONTROLS, REVIEW_FAULTS, REVIEW_GROUPS, forged_controls
 from matching.x360_seventh_plants import SEVENTH_COMPILED, SEVENTH_CONTROLS, SEVENTH_FAULTS
 from matching.x360_sixth_plants import SIXTH_COMPILED, SIXTH_CONTROLS, SIXTH_FAULTS
 from matching.x360_source import EXTRA_FUNCTION, check_source
@@ -73,6 +70,7 @@ FAULTS = {
     **HEADER_FAULTS,
     **EIGHTH_FAULTS,
     "F68": "unbounded or invalid Xenon switch table",
+    "F69": "missing, zero or partial final word of a declared body",
 }
 CONTROLS = {
     **PROGRAMS, **REVIEW_CONTROLS, **GATE_CONTROLS, **CONFIRM_CONTROLS, **FIFTH_CONTROLS, **SIXTH_CONTROLS,
@@ -389,6 +387,7 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
         controls[name] = next((told(v) for v in verdicts if not v.accepted), told(verdicts[0]))
     switches, errors = switch_plants()
     rows.extend(switches)
+    rows.extend(body_faults())
     controls["C41"] = ", ".join(errors) if errors else "MATCH_EXACT"
     faults: dict[str, list[Outcome]] = {name: [] for name in FAULTS}
     for name, variant, wanted, found in rows:
