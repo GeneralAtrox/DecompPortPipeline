@@ -24,7 +24,7 @@ from projects.ninja_graph import Edge, edge_key, read_graph
 from projects.wave_judge import execute
 
 _EXPORTS = ("lhlogr.dll", "lhaudiodllr.dll")  # configure.py reads what these export
-_ARCHIVER = Path("build/compilers/MSVC/6.5/lib.exe")
+ARCHIVER = Path("build/compilers/MSVC/6.5/lib.exe")
 _REMADE = frozenset({"copy_lib", "extract_lib_obj", "archive"})
 PATCHED = "predtk"  # the rule that makes the program that dtk reads, by a script of the project
 _TIMEOUT_S = 120.0
@@ -37,14 +37,14 @@ def run(command: Sequence[str | Path], folder: Path, timeout_s: float = _TIMEOUT
         raise AdapterError(f"{Path(command[0]).name} gave code {code}: {text[-400:]}")
 
 
-def git_bytes(root: Path, *words: str) -> bytes:
+def git_bytes(root: Path, *words: str, ok: tuple[int, ...] = (0,)) -> bytes:
     """What git prints, with the line endings of the commit."""
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
     command = ["git", "-c", "core.quotepath=off", "-c", "core.autocrlf=false", *words]
     done = SandboxExec.run(
         command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S
     )
-    if done.returncode:
+    if done.returncode not in ok:
         raise AdapterError(f"git {' '.join(words)}: {done.stderr.decode('utf-8', 'replace').strip()}")
     return done.stdout
 
@@ -78,34 +78,57 @@ def unpack(root: Path, ref: str | None, folder: Path, paths: Sequence[str]) -> t
 @dataclass
 class ProjectCopy:
     """`root` is the checkout that has the originals and `build/`. `folder` holds the copy, see `unpack`, and all that
-    is made anew for it."""
+    is made anew for it. `fallback` is a checkout that has what `root` lacks: that of a worktree has no `build/`."""
 
     root: Path
     build: str
     folder: Path
     _made: dict[str, Path] = field(default_factory=dict, repr=False)
     _members: dict[Path, dict[str, bytes]] = field(default_factory=dict, repr=False)
+    fallback: Path | None = field(default=None, kw_only=True)
+
+    def host(self, name: str | Path) -> Path:
+        """What the checkout holds by this name, or else the fallback."""
+        own = self.root / name
+        return own if self.fallback is None or own.exists() else self.fallback / name
 
     def configure(self) -> None:
         """Run the copy's own configure.py, beside the originals that it reads."""
-        original = self.root / "orig"
-        libraries = [p for name in ("libs", "directx7.0") for p in (original / name).rglob("*.lib")]
-        dlls = [p for p in (original / self.build).glob("*.dll") if p.name.lower() in _EXPORTS]
-        for path in (*libraries, *dlls):
-            copy = self.folder / path.relative_to(self.root)
-            copy.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, copy)
+        for name, suffix in (("libs", ".lib"), ("directx7.0", ".lib"), (self.build, ".dll")):
+            folder = self.host(Path("orig", name))
+            for path in folder.rglob(f"*{suffix}"):
+                if suffix == ".dll" and (path.parent != folder or path.name.lower() not in _EXPORTS):
+                    continue
+                copy = self.folder / "orig" / name / path.relative_to(folder)
+                copy.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, copy)
         run([sys.executable, "-B", "configure.py", "--version", self.build], self.folder)
 
     @cached_property
     def graph(self) -> dict[str, Edge]:
         return read_graph((self.folder / "build.ninja").read_text(encoding="utf-8"))
 
+    def from_originals(self, name: str) -> bool:
+        """Can the split make this object without borrowing any of the host's build outputs?"""
+        edge = self.graph.get(edge_key(name))
+        if edge is None:
+            return edge_key(name).startswith("orig/")
+        if edge.rule == "copy_lib":
+            return edge_key(edge.inputs[0]).startswith("orig/")
+        return edge.rule in _REMADE and all(self.from_originals(part) for part in edge.inputs)
+
+    def has_member(self, name: str) -> bool:
+        """Some versions list extra extraction rules for members of a different version's CRT."""
+        edge = self.graph.get(edge_key(name))
+        if edge is None or edge.rule != "extract_lib_obj":
+            return True
+        return edge.variables["member"] in self._library(self.input(edge.inputs[0]))
+
     def input(self, name: str) -> Path:
         """A file that the build reads: that of the checkout, or one of the shared libraries, made again."""
         edge = self.graph.get(edge_key(name))
         if edge is None or edge.rule not in _REMADE:
-            return self.root / name
+            return self.host(name)
         key = edge_key(name)
         if key in self._made:
             return self._made[key]
@@ -113,7 +136,7 @@ class ProjectCopy:
         made.parent.mkdir(parents=True, exist_ok=True)
         match edge.rule:
             case "copy_lib":
-                shutil.copyfile(self.root / edge.inputs[0], made)
+                shutil.copyfile(self.host(edge.inputs[0]), made)
             case "extract_lib_obj":
                 members, member = self._library(self.input(edge.inputs[0])), edge.variables["member"]
                 if member not in members:
@@ -129,7 +152,7 @@ class ProjectCopy:
         made.unlink(missing_ok=True)  # it would add to a library that is there
         parts = made.with_suffix(".rsp")
         parts.write_text("\n".join(map(str, objects)), encoding="utf-8")
-        run([self.root / _ARCHIVER, "/nologo", "/ignore:4078", f"/out:{made}", f"@{parts}"], self.folder)
+        run([self.host(ARCHIVER), "/nologo", "/ignore:4078", f"/out:{made}", f"@{parts}"], self.folder)
 
     def _library(self, path: Path) -> dict[str, bytes]:
         if path not in self._members:
@@ -146,5 +169,5 @@ class ProjectCopy:
             return None
         made = self.folder / PureWindowsPath(edge.output)
         made.parent.mkdir(parents=True, exist_ok=True)
-        run([sys.executable, "-B", "tools/pre_dtk_patch.py", self.root / edge.inputs[0], made], self.folder)
+        run([sys.executable, "-B", "tools/pre_dtk_patch.py", self.host(edge.inputs[0]), made], self.folder)
         return made

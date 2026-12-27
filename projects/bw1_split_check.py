@@ -8,7 +8,8 @@ nothing and write nothing. The first may write: it only tidies what was edited b
 tells symbols that settle late from those that never do; both fail.
 
 With --base, a fault that the split of the merge base has too, change for change, is not the change's: it is named, and
-does not fail. (BW1W130 at fad588713 only settles in its third pass.)
+does not fail. (BW1W130 at fad588713 only settles in its third pass.) A change that works on some units may then not edit
+the symbols of others either, see `bw1_split_scope`: a pass over a whole symbols.txt belongs into a commit of its own.
 
 dtk changes the config files that it reads, so it gets copies of them in a temp folder. The checkout is only read, its
 index included, and no game program is run: dtk reads the original as data.
@@ -17,12 +18,15 @@ index included, and no game program is run: dtk reads the original as data.
   python dp.py bw1-split --repo C:/path/to/checkout --build BW1W130 --ref my-branch
   python dp.py bw1-split --repo C:/path/to/checkout --base origin/main            # each build whose split changed
 
+A worktree needs no build/ and no orig/ of its own: what it lacks is read from the checkout that it belongs to, and the
+program that dtk reads is made again from the original. What dtk made of a commit is kept, see `bw1_split_cache`.
+
 The library objects that dtk is given are those that the configure.py of the same commit names, made again from the
 libraries in orig. So a checkout that never ran configure.py for a build, or ran it at another commit, is checked too.
 With --base, a build is checked if its config, its library objects or the original that dtk is given changed.
 
-Exit codes: 0 idempotent, or no build's split changed; 1 not idempotent; 2 bad input; 4 no verdict: dtk or the
-original is not here, or configure.py or dtk failed.
+Exit codes: 0 idempotent, or no build's split changed; 1 not idempotent, or symbols of other units edited; 2 bad input;
+4 no verdict: dtk or the original is not here, or configure.py or dtk failed.
 """
 from __future__ import annotations
 
@@ -37,7 +41,7 @@ import tarfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict
 from pathlib import Path
 
 if not __package__:  # run by its path: the folder above `projects` is what it is imported from
@@ -47,105 +51,21 @@ from core.ram_brake import RamBrake
 from core.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
+from projects.bw1_change import Change, commit_id, merge_base, refuse_options
 from projects.bw1_cli import add_bw1_commands
 from projects.bw1_layout import WINDOWS_BUILDS
 from projects.bw1_project_copy import git_bytes as _git
-from projects.bw1_split_edits import FileEdits, edits_of
-from projects.bw1_split_inputs import built_checkout, changed_builds, refuse_options, split_inputs
+from projects.bw1_split_cache import cache_folder, entry_of, read_entry, write_entry
+from projects.bw1_split_inputs import DTK, built_checkout, changed_builds, digest_of_inputs, first_with, split_inputs
+from projects.bw1_split_pass import MOST_PASSES, PASSES, SplitPass, is_inherited, problems_of, read_pass
+from projects.bw1_split_scope import scope_checks
 
-DTK = "build/tools/dtk.exe"
-PASSES = 2  # that a verdict takes
-MOST_PASSES = 3  # after a bad second one
 BAD_INPUT, NO_VERDICT = 2, 4
 TIMEOUT_S = 1200.0  # of the whole check, for the gates that run it: five builds and their merge base
 _PASS_TIMEOUT_S = 180.0
-_AT_ONCE = 2  # builds: dtk uses every core by itself
-_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
-_WROTE = re.compile(r"\bWriting updated\s+(\S.*?)\s*$", re.MULTILINE)
-_FOUND = re.compile(r"(?:([^\s:]+):\s+)?x86 analysis:\s+(\d+) functions? discovered")
-_COMPLETED = "Splitting completed"
+_AT_ONCE = max(2, min(3, (os.cpu_count() or 4) // 4))  # builds, of some 110 MB each: five are hardly faster than three, and slow all else down
 
 type Split = Callable[[Path], str]  # one pass in a sandbox: what dtk printed
-
-
-# --- what a pass did ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class SplitPass:
-    """`changed` are the files whose bytes differ after the pass, with the first line that does, and `edits` has the same
-    files with every line that it took away or added."""
-
-    wrote: tuple[str, ...]
-    discovered: tuple[tuple[str, int], ...]  # (module, functions), of the modules with any
-    changed: tuple[str, ...]
-    edits: Mapping[str, FileEdits]
-    complete: bool  # it printed an analysis and its last line: else its silence proves nothing
-
-    @property
-    def is_clean(self) -> bool:
-        return self.complete and not (self.wrote or self.discovered or self.changed)
-
-    def __str__(self) -> str:
-        said = [f"{count} functions discovered in {module}" for module, count in self.discovered]
-        said += [f"`Writing updated {name}`" for name in self.wrote]
-        said += [f"changed {name}" for name in self.changed]
-        if not self.complete:
-            said.append("the output is not that of a complete split")
-        return "; ".join(said) or "nothing discovered, nothing written"
-
-
-def _first_change(name: str, before: bytes | None, after: bytes | None) -> str:
-    if before is None or after is None:
-        return f"{name} ({'made' if before is None else 'removed'})"
-    old, new = before.splitlines(), after.splitlines()
-    at = next((i for i, (a, b) in enumerate(zip(old, new)) if a != b), min(len(old), len(new)))
-    lines = [(side[at] if at < len(side) else b"").decode("utf-8", "replace") for side in (old, new)]
-    return f"{name}:{at + 1} (`{lines[0]}` -> `{lines[1]}`)"
-
-
-def read_pass(output: str, before: Mapping[str, bytes], after: Mapping[str, bytes]) -> SplitPass:
-    """What one `dtk coff split` did, from its output and the config files before and after it."""
-    text = _ANSI.sub("", output).replace("\r\n", "\n")
-    found = [(module or "?", int(count)) for module, count in _FOUND.findall(text)]
-    names = [name for name in sorted(before.keys() | after.keys()) if before.get(name) != after.get(name)]
-    return SplitPass(
-        tuple(name.replace("\\", "/") for name in _WROTE.findall(text)),
-        tuple((module, count) for module, count in found if count),
-        tuple(_first_change(name, before.get(name), after.get(name)) for name in names),
-        {name: edits_of(before.get(name), after.get(name)) for name in names},
-        bool(found) and _COMPLETED in text,
-    )
-
-
-def problems_of(passes: Sequence[SplitPass]) -> tuple[str, ...]:
-    """Why these passes, one after another over the same files, do not show an idempotent split."""
-    if len(passes) < PASSES:
-        return (f"{len(passes)} pass(es) show nothing: it takes {PASSES}",)
-    found = [f"pass {n}: {one}" for n, one in enumerate(passes, 1) if n > 1 and not one.is_clean]
-    if not passes[0].complete:
-        found.insert(0, f"pass 1: {passes[0]}")
-    if found and passes[-1].is_clean:
-        found.append(f"it settles in pass {len(passes)}")
-    return tuple(found)
-
-
-def is_inherited(passes: Sequence[SplitPass], base: Sequence[SplitPass]) -> bool:
-    """Whether the passes after the first do nothing that those of the merge base did not do at the same point: each file
-    that one changes, the base's changed too, and with the same line edits, which are all that happened to its bytes."""
-    if len(base) < PASSES or not all(one.complete for one in (*passes, *base)):
-        return False
-    for n, one in enumerate(passes[1:], 1):
-        if one.is_clean:
-            continue
-        if n >= len(base):
-            return False
-        counts = dict(base[n].discovered)
-        if not set(one.wrote) <= set(base[n].wrote) or any(count > counts.get(module, 0) for module, count in one.discovered):
-            return False
-        if not all(name in base[n].edits and edits.is_part_of(base[n].edits[name]) for name, edits in one.edits.items()):
-            return False
-    return True
 
 
 def snapshot(folder: Path) -> dict[str, bytes]:
@@ -158,8 +78,12 @@ def run_passes(sandbox: Path, split: Split) -> tuple[SplitPass, ...]:
     while len(passes) < PASSES or len(passes) < MOST_PASSES and not passes[-1].is_clean:
         RamBrake().admit()
         before = snapshot(config)
-        output = split(sandbox)
-        passes.append(read_pass(output, before, snapshot(config)))
+        try:
+            output = split(sandbox)
+        finally:  # dtk removes none of them, and without its splits.txt it says something else, which is no verdict
+            if lost := sorted(before.keys() - (after := snapshot(config)).keys()):
+                raise AdapterError(f"{len(lost)} files went from the temp folder during the split, {lost[0]} among them")
+        passes.append(read_pass(output, before, after))
     return tuple(passes)
 
 
@@ -226,8 +150,16 @@ def dtk_split(dtk: Path) -> Split:
     return split
 
 
-def split_passes(root: Path, built: Path, build: str, ref: str | None, split: Split) -> tuple[SplitPass, ...]:
-    """The passes over one build's config, in a temp folder. `built` is the checkout with the originals and the tools."""
+def split_passes(
+    root: Path, built: Path, build: str, ref: str | None, split: Split, cache: Path | None = None) -> tuple[SplitPass, ...]:
+    """The passes over one build's config, in a temp folder. `built` is the checkout with the originals. What came out
+    for a commit stands in the folder `cache` from then on, if there is one."""
+    entry = None
+    if cache is not None and ref is not None:
+        ref = commit_id(root, ref)
+        entry = entry_of(cache, ref, build, *digest_of_inputs(root, built, build))
+        if (known := read_entry(entry)) is not None:
+            return known
     RamBrake().admit()
     with short_temp_dir(f"dp-split:{root}:{build}:{ref}:{os.getpid()}") as sandbox:
         fill_sandbox(sandbox, root, build, ref)
@@ -237,10 +169,17 @@ def split_passes(root: Path, built: Path, build: str, ref: str | None, split: Sp
         objects, program = split_inputs(root, built, build, ref, sandbox / "project")
         text = sandbox_config(config.read_text(encoding="utf-8"), objects, built, program)
         (sandbox / "split.yml").write_text(text, encoding="utf-8", newline="\n")
-        return run_passes(sandbox, split)
+        passes = run_passes(sandbox, split)
+        # What was taken from the host's build/ as it stands is in no entry's name.
+        is_made = program is not None and all(Path(path).is_relative_to(sandbox) for own in objects.values() for _, path in own)
+    if entry is not None and is_made and all(one.complete for one in passes):
+        write_entry(entry, passes)
+    return passes
 
 
-def check_build(root: Path, build: str, ref: str | None = None, split: Split | None = None, base: str | None = None) -> GateCheck:
+def check_build(
+    root: Path, build: str, ref: str | None = None, split: Split | None = None, base: str | None = None,
+    cache: Path | None = None) -> GateCheck:
     """Whether the split of one build is idempotent. `passed` is None where this machine can't tell. `base` is the
     commit whose own faults are not held against the config that is checked. Raises AdapterError for what is no revision."""
     refuse_options(ref, base)
@@ -248,13 +187,12 @@ def check_build(root: Path, build: str, ref: str | None = None, split: Split | N
     try:
         if (built := built_checkout(root, build)) is None:
             return GateCheck(label, None, f"no orig/{build}/*.exe: the original is not here")
-        dtk = built / DTK
-        if split is None and not dtk.is_file():
+        if split is None and not (dtk := first_with(root, built, DTK)).is_file():
             return GateCheck(label, None, f"{dtk} is not here")
         split = split or dtk_split(dtk)
-        passes = split_passes(root, built, build, ref, split)
+        passes = split_passes(root, built, build, ref, split, cache)
         problems = problems_of(passes)
-        excused = bool(problems and base) and is_inherited(passes, split_passes(root, built, build, base, split))
+        excused = bool(problems and base) and is_inherited(passes, split_passes(root, built, build, base, split, cache))
     except (OSError, AdapterError, subprocess.TimeoutExpired) as error:
         return GateCheck(label, None, str(error), time.perf_counter() - started)
     detail = " | ".join(problems) or f"pass 1: {passes[0]} | pass 2: {passes[1]}"
@@ -263,9 +201,11 @@ def check_build(root: Path, build: str, ref: str | None = None, split: Split | N
     return GateCheck(label, excused or not problems, detail, time.perf_counter() - started)
 
 
-def merge_base(root: Path, base: str, ref: str | None = None) -> str:
-    refuse_options(base, ref)
-    return _git(root, "merge-base", "--end-of-options", base, ref or "HEAD").decode().strip()
+def _scope(change: Change, builds: Sequence[str]) -> list[GateCheck]:
+    try:
+        return scope_checks(change, builds)
+    except (OSError, AdapterError, subprocess.TimeoutExpired) as error:
+        return [GateCheck("unit scope", None, str(error))]
 
 
 # --- the command -------------------------------------------------------------------------------
@@ -276,23 +216,27 @@ def run(args: argparse.Namespace) -> int:
     if not (root / "config").is_dir():
         print(f"bw1-split: not a bw1-decomp checkout: {root}", file=sys.stderr)
         return BAD_INPUT
-    builds, old = tuple(dict.fromkeys(args.build or WINDOWS_BUILDS)), None
+    builds, old, scope = tuple(dict.fromkeys(args.build or WINDOWS_BUILDS)), None, []
     if unknown := set(builds) - set(WINDOWS_BUILDS):
         print(f"bw1-split: no such build: {', '.join(sorted(unknown))}", file=sys.stderr)
         return BAD_INPUT
     try:
         refuse_options(args.ref, args.base)
         if args.ref is not None:
-            args.ref = _git(root, "rev-parse", "--verify", "--end-of-options", f"{args.ref}^{{commit}}").decode().strip()
+            args.ref = commit_id(root, args.ref)
         if args.base is not None:
             old = merge_base(root, args.base, args.ref)
+            scope = _scope(Change(root, old, args.ref), builds)
             changed = changed_builds(root, old, args.ref)
             builds = tuple(build for build in builds if build in changed)
     except (OSError, AdapterError) as error:
         print(f"bw1-split: {error}", file=sys.stderr)
         return BAD_INPUT
     with ThreadPoolExecutor(_AT_ONCE) as pool:
-        checks = list(pool.map(lambda build: check_build(root, build, args.ref, base=old), builds))
+        cache = cache_folder(root)
+        # The later builds first: BW1W130 takes longest.
+        found = [*pool.map(lambda build: check_build(root, build, args.ref, base=old, cache=cache), reversed(builds))]
+    checks = [*reversed(found), *scope]
     if args.json:
         print(json.dumps({"passed": _verdict(checks), "checks": [asdict(check) for check in checks]}, indent=2))
     else:

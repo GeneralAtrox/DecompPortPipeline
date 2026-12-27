@@ -12,6 +12,7 @@ from modes.mode_a_linked import LINK_TOOLS, LINT_ROOTS, _hook_command, lint_tool
 from projects.base import GateCheck
 from projects.bw1_data_lint import check_wave_members, lint_bw1_data, placed_in_headers
 from projects.bw1_gates import CLANG_FORMAT, static_checks, wave_hooks
+from projects.bw1_lint_plants import lint_tables
 from projects.bw1_mac_null import lint_bw1_mac_null
 from projects.bw1_mac_source import Source
 from projects.bw1_relink_plants import relink_tables
@@ -296,6 +297,7 @@ def run_bw1_gate_plants() -> PlantReport:
         faults["change in the checkout's files"] = _git(root, "status", "--porcelain").splitlines() != [
             "D src/Black/Gone.cpp", " M src/Black/New.cpp"]
     parts += relink_tables()
+    parts += lint_tables()
     with short_temp_dir("dp-plants:bw1-data") as root:
         parts.append(variables(root))
     for own_faults, own_controls in parts:

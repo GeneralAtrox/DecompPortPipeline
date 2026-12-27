@@ -51,7 +51,7 @@ D:\DecompilePipeline\
 ├── config.json                   # Default model, token, attempt, worker & RAM-brake settings
 ├── config.local.json             # Git-ignored local paths (zword, ghidra, llvm, compilers, short_tmp)
 ├── machines.local.json           # Distributed hosts (local, Laptop2, MAGNUS)
-├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify | x360-probe | x360-verify | bw1-split
+├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify | x360-probe | x360-verify | bw1-split | bw1-lint
 │
 ├── core/
 │   ├── codec.py                  # Strict JSON decoding (duplicate/unknown keys, BOM, exact types) into typed records
@@ -434,7 +434,7 @@ D:\DecompilePipeline\
 │   ├── bw1_adapter.py           # 5-version Win32 + 4-version Mac PEF adapter for openblack/bw1-decomp
 │   ├── bw1_layout.py            # Its builds, units and symbols, read from the checkout
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
-│   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage
+│   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage, and Mode A's lint beside them
 │   ├── bw1_minmax_check.py      # Fails on the hand-written min/max that the project's own minmax-scan.py only lists; writes nothing
 │   ├── bw1_data_lint.py         # Variables at file scope without an address comment
 │   ├── bw1_gate_plants.py       # Planted faults and controls for its gates and variables, for `dp.py audit --plant`
@@ -452,12 +452,19 @@ D:\DecompilePipeline\
 │   ├── bw1_mac_tree.py          # Files of a checkout on disk or at a revision, and the lines a change edits
 │   ├── bw1_mac_virtual.py       # Whether a wrong signature is inherited: the virtual of a base class that a declaration overrides
 │   ├── bw1_ref_plants.py        # Planted faults and positive controls for the cross-check of a revision and of overrides, for `dp.py audit --plant`
-│   ├── bw1_split_check.py       # `dp.py bw1-split`: whether a second `dtk coff split` leaves a build's config alone, in a temp folder
+│   ├── bw1_split_check.py       # `dp.py bw1-split`: whether a second `dtk coff split` leaves a build's config alone, in a temp folder, and whether a change keeps to its units
 │   ├── bw1_split_inputs.py      # What dtk splits a build from, and for which builds a change of config/, configure.py or its tools made that another
 │   ├── bw1_split_input_plants.py # Planted faults and controls for it, for `dp.py audit --plant`
+│   ├── bw1_split_pass.py        # What one pass of dtk did to a build's config, and what the passes say together
+│   ├── bw1_split_scope.py       # Whether a change that works on some units edits the symbols of others
+│   ├── bw1_split_cache.py       # The passes over a commit, kept outside of every checkout by commit, build, dtk and inputs
+│   ├── bw1_split_run_plants.py  # Planted faults and controls for the scope, for worktrees without build/ and for the kept passes; `bw1_split_input_plants.py` runs them
 │   ├── bw1_split_edits.py       # The line edits of a split pass, and whether another pass made them too
 │   ├── bw1_split_plants.py      # Planted faults and positive controls for it, for `dp.py audit --plant`
-│   ├── bw1_cli.py               # `dp.py bw1-split` (`--repo`, `--base`, `--build`)
+│   ├── bw1_cli.py               # `dp.py bw1-split` (`--repo`, `--base`, `--build`, `--ref`) and `dp.py bw1-lint` (`--repo`, `--base`, `--ref`, files)
+│   ├── bw1_change.py            # Its files before and after a change, and the units that the change newly calls matching
+│   ├── bw1_lint.py              # `dp.py bw1-lint`: Mode A's lint, with this project's policy, over what a change touches; units that newly match as a whole
+│   ├── bw1_lint_plants.py       # Planted faults and controls for it and for its places in the gates; `bw1_gate_plants.py` runs them
 │   ├── bw1_comments.py          # The comments that it writes itself, by their whole form
 │   ├── bw1_mac_null.py          # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `bw1_mac_usage.py`
 │   ├── bw1_mac_data_use.py      # Whether a name in a function body is a use of a global or class `static`, for `bw1_mac_null.py`
@@ -543,7 +550,7 @@ D:\DecompilePipeline\
 │   ├── generic_splat.py         # splat + asm-differ adapter (N64/PS1/PS2/PSP/Saturn/GBA/NDS)
 │   ├── splat_yaml.py            # The part of YAML that splat's files use
 │   ├── wave_judge.py            # A proving wave before the Mode A judge in rounds, until one is accepted
-│   ├── waves.py                 # A finished wave for Mode A, with every text as it stood at the wave's first commit
+│   ├── waves.py                 # A finished wave for Mode A, with every text as it stood at the wave's first commit; units that newly match are judged as a whole
 │   ├── authentic.py             # Real sources that the lint must accept, each with its project's policy
 │   ├── worker_adapter.py        # Subtier 6C's worker: a model or a script, with four tools, a budget and a sandbox
 │   ├── mwcc.py                  # SDK sources and dtk units through the real mwcceppc
