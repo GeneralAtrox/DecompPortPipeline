@@ -6,7 +6,7 @@ import re
 import struct
 from collections import Counter
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Callable, Iterator
 
 from formats.base import BinaryImage, FormatError
 
@@ -187,8 +187,8 @@ def _msvc_locators(memory: Memory, descriptors: dict[int, str]) -> dict[int, tup
     return found
 
 
-def _msvc_bases(
-    memory: Memory, hierarchy: int, base: int, descriptors: dict[int, str]
+def msvc_bases(
+    memory: Memory, hierarchy: int, base: int, descriptor_at: Callable[[int], str | None]
 ) -> list[tuple[str, int]] | None:
     """Direct bases from a class hierarchy descriptor; None if any record is not one."""
     count, array = memory.number(hierarchy + 8), memory.number(hierarchy + 12)
@@ -201,10 +201,11 @@ def _msvc_bases(
             return None
         descriptor = memory.number(base + record)
         contained = memory.number(base + record + 4)
-        if descriptor is None or base + descriptor not in descriptors or contained is None:
+        name = descriptor_at(base + descriptor) if descriptor is not None else None
+        if name is None or contained is None:
             return None
         displacement = memory.number(base + record + 8, signed=True)
-        records.append((descriptors[base + descriptor], contained, displacement))
+        records.append((name, contained, displacement))
     bases, index = [], 1
     while index < len(records):
         mangled, contained, displacement = records[index]
@@ -226,7 +227,7 @@ def msvc_rtti(memory: Memory) -> RttiResult:
     tables: list[tuple[int, int, str, int, list]] = []
     for locator, (descriptor, offset, hierarchy) in _msvc_locators(memory, descriptors).items():
         base = locator - (memory.number(locator + 20) or 0) if memory.pointer == 8 else 0
-        bases = _msvc_bases(memory, hierarchy, base, descriptors)
+        bases = msvc_bases(memory, hierarchy, base, descriptors.get)
         if bases is None:
             continue  # a forged or damaged locator
         mangled = descriptors[descriptor]

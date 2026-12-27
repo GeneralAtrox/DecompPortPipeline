@@ -21,6 +21,7 @@ from matching.jump_table_plants import compilers, sound_tables, table_faults
 from matching.address_plants import address_controls, address_faults
 from matching.past_end_plants import past_end_controls, past_end_faults
 from matching.verify_input_plants import input_controls, input_faults
+from matching.win32_plants import win32_controls, win32_faults
 
 ONE, ONE_AND_ONE_ULP = 0x3F800000, 0x3F800001
 _X86, _PPC = "x86_32", "ppc_32_be"
@@ -375,13 +376,14 @@ def run_planted_self_test() -> dict:
         row["rejected"] += rejected
         if not rejected:
             survived.append(f"gate {fault.gate} {fault.arch}: {fault.name}")
-    for arch, name, rejected in (*past_end_faults(), *address_faults(), *input_faults()):
+    for arch, name, rejected in (*past_end_faults(), *address_faults(), *input_faults(), *win32_faults()):
         rows[2, arch]["planted"] += 1
         rows[2, arch]["rejected"] += rejected
         if not rejected:
             survived.append(f"gate 2 {arch}: {name}")
     answers = {name: verify_slice(*pair).verified for name, pair in correct_answers().items()}
     answers |= past_end_controls() | address_controls() | input_controls() | _mismatch_controls()
+    answers |= win32_controls()
     refused = [name for name, accepted in answers.items() if not accepted]
     unplanted = [f"gate {gate} {arch}" for (gate, arch), row in rows.items() if not row["planted"]]
     return {

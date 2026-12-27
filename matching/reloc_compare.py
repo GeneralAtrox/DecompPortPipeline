@@ -16,6 +16,7 @@ from typing import Callable, Iterable, Iterator
 from arch import ArchAdapter
 from core.schema import RelocSite, SliceRecord
 from formats.base import SCALAR_DELETE, VECTOR_DELETE, covered_bytes
+from formats.win32_eh import exception_site
 from matching.address_proof import PROVEN, STORAGE, KnownSymbols, prove_by_address
 from matching.jump_tables import ENTRY, REFERENCES, dispatched_tables, is_code_table
 
@@ -186,6 +187,8 @@ class RelocComparer:
             return f"kind is {compiled.kind}, target has {target.kind}"
         kinds = {target.target_kind, compiled.target_kind}
         wrong = f"refers to {label(compiled)}, target has {label(target)}"
+        if "invalid" in kinds:
+            return f"unproven: {wrong}"
         if _is_defaulted_destructor(target, compiled):
             if target.target_kind == "self":  # the slot of a vtable that leads to the function
                 return None if target.addend == compiled.addend else wrong
@@ -198,6 +201,17 @@ class RelocComparer:
 
         wanted, actual = (STORAGE.get(site.target_kind) for site in (target, compiled))
         is_other = bool(wanted and actual and wanted != actual)
+        # A linked image may fold equal frames and keep only one of their names.
+        # Never let that name stand in for the body or any edge of the frame.
+        if self._compiled_adapter.name == "x86_32" and (exception_site(compiled) or exception_site(target)):
+            linked = self._functions and self._functions[0].linked
+            if not (target.target_kind == compiled.target_kind and target.addend == compiled.addend
+                    and (linked or target.target_section == compiled.target_section)
+                    and _proven_extent(target, self._target_adapter)
+                    and _proven_extent(compiled, self._compiled_adapter)):
+                return f"unproven exception contribution: {wrong}"
+            return self._contents(target, compiled)
+
         if proof := self._by_address(target, compiled):
             # Not noted in `_stands_for_another`: the end of one variable is the start of the next,
             # and both names may come up again for themselves.
@@ -248,11 +262,14 @@ class RelocComparer:
         if reason := self._stands_for_another(target, compiled):
             return f"{reason}: {wrong}"
         self._seen.add((target.target_name, compiled.target_name))
-        if both:
-            if content[0] != content[1]:
-                return f"constant differs: {_first_difference(*content)} in {label(compiled)}"
-            for one, other, reason in self.compare(target.target_relocs, compiled.target_relocs):
-                return f"in {label(compiled)} at +{(one or other).offset:#x}: {reason}"
+        return self._contents(target, compiled) if both else None
+
+    def _contents(self, target: RelocSite, compiled: RelocSite) -> str | None:
+        content = target.target_const_bytes, compiled.target_const_bytes
+        if content[0] != content[1]:
+            return f"constant differs: {_first_difference(*content)} in {label(compiled)}"
+        for one, other, reason in self.compare(target.target_relocs, compiled.target_relocs):
+            return f"in {label(compiled)} at +{(one or other).offset:#x}: {reason}"
         return None
 
     def _by_address(self, target: RelocSite, compiled: RelocSite) -> str | None:

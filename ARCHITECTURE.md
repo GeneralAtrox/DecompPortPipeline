@@ -214,6 +214,7 @@ D:\DecompilePipeline\
 ├── formats/
 │   ├── base.py                   # SectionView, SymbolDef, BinaryImage (slices by address)
 │   ├── object_unit.py            # ObjectUnit: slices by symbol, relocations resolved down to constant bytes
+│   ├── win32_eh.py               # MSVC x86 exception contributions and associative COMDAT ownership
 │   ├── archive.py                # `ar` members: Windows .lib, GNU and BSD .a
 │   ├── pe_coff.py                # PE32/PE32+, DLLs, base relocations, .lib; finds the code and the constants of a dump that flags neither (SafeDisc)
 │   ├── coff_object.py            # COFF .obj and /bigobj, COMDATs, associative .rdata$r/.xdata
@@ -364,6 +365,7 @@ D:\DecompilePipeline\
 │   ├── plant_report.py           # The result of giving a matcher faults that it has to refuse.
 │   ├── psyq_reader.py            # PsyQ PS1 `.sym` files (`MND`): labels, source lines, functions, locals and types.
 │   ├── rtti.py                   # C++ run-time type information and vtables read from a program: MSVC, Itanium and MWCC.
+│   ├── win32_vtable.py           # Per-address MSVC x86 vtable bounds and complete object locator ownership
 │   ├── sdk_callees.py            # What the functions that a library function refers to look like in the program.
 │   ├── sdk_plants.py             # Lookalikes of library functions that `sdk_matcher` must refuse, on a program made for this.
 │   ├── sdk_signature.py          # The functions of static libraries, with every bit that a linker fills in left out.
@@ -375,6 +377,7 @@ D:\DecompilePipeline\
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
 │   ├── mismatch.py               # Typed mismatch classes from complete instruction alignments
 │   ├── linked_target.py          # Linked-image target slice builder & relocation resolver for .dol/.rel/.exe/.xbe
+│   ├── win32_plants.py           # Win32 handler, unwind state, cleanup and vtable faults for verify --plant
 │   ├── linked_addrs.py           # Small-data base discovery (PPC r2/r13) & 32-bit high/low relocation half joiner
 │   ├── address_proof.py          # Whether two names are one address by a list of symbols: the end of a variable, or a place in it
 │   ├── verify_inputs.py          # What `dp.py verify` compares: files, `--symbols`, or the program and symbols of a `--project` build
@@ -757,6 +760,8 @@ D:\DecompilePipeline\
     ├── test_formats_and_arch.py
     ├── test_header_snapshot.py
     ├── test_mode_a_gates.py
+    ├── test_mode_b_object.py
+    ├── test_win32_vtable.py
     ├── test_idiom_index.py
     ├── test_modes_and_carbon_lint.py
     ├── test_m68k_verify_plants.py

@@ -121,7 +121,8 @@ def size_by_next(symbols: Iterable[DebugSymbol], ends: dict[str, int]) -> list[D
         for low, high in zip(ordered, ordered[1:] + [ends.get(section, ordered[-1])]):
             following[section, low] = max(high - low, 0)
     return [
-        s if s.size else DebugSymbol(
+        # Neither linker padding nor an unrelated next symbol can size an MSVC vtable.
+        s if s.size or s.name.startswith("??_7") else DebugSymbol(
             s.name, s.va, following[s.section, s.va], s.kind, s.section, s.unit,
             s.locals_info, s.source_file, s.line,
         )  # fmt: skip

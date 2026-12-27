@@ -32,6 +32,7 @@ from matching.linked_addrs import (
     small_data_bases as _small_data_bases,
 )
 from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
+from symbols.win32_vtable import Win32Tables
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
 _LOW = "R_PPC_ADDR16_LO"
@@ -98,6 +99,7 @@ class LinkedTarget:
             for va in vas:
                 self._name_at.setdefault(va, name)
         self._named = sorted(self._name_at) if self._inferred else []
+        self._tables = Win32Tables(image, self._name_at) if image.arch == "x86_32" else None
         if image.arch == "x86_32":
             for name, offset in _THREAD_BLOCK.items():
                 self._vas_of.setdefault(name, {offset})
@@ -145,11 +147,12 @@ class LinkedTarget:
         return {self._adapter.reloc_field(site.kind, site.offset)[0]: site for site in found}
 
     def _describe_all(
-        self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str
+        self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str,
+        *, data: bool = False,
     ) -> list[RelocSite]:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
-        addresses = self._addresses(code, va, sites, recorded)
+        addresses = self._addresses(code, va, sites, recorded, data)
         found, outside = [], self._outside(code, sites, symbol_id if va == span.start else None)
         strays = self._strays(sites, addresses, outside) if self._inferred or outside else {}
         for site in sites:
@@ -200,11 +203,14 @@ class LinkedTarget:
         return int.from_bytes(section.read(va - section.va, ENTRY), self.image.endianness)
 
     def _addresses(
-        self, code: bytes, va: int, sites: Sequence[RelocSite], recorded: Mapping[int, RelocSite]
+        self, code: bytes, va: int, sites: Sequence[RelocSite], recorded: Mapping[int, RelocSite],
+        data: bool = False,
     ) -> dict[int, int]:
         """The full address, addend included, that each relocated field of linked code holds."""
         found, highs, lows = {}, defaultdict(list), defaultdict(list)
-        fields = self._adapter.pcrel_fields(code, va, sites, linked=True)
+        # A pointer in a Win32 state table or vftable can happen to decode as a branch.
+        absolute = data and self.image.arch == "x86_32" and all(s.kind in ABSOLUTE_KINDS for s in sites)
+        fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}
         for site in sites:
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
@@ -251,7 +257,14 @@ class LinkedTarget:
                 has_vector_twin=self._has_vector_twin(symbol_id, span.start),
             )  # fmt: skip
         base = address - site.addend & self._wrap
-        section = self._section(base, len(site.target_const_bytes or b""))
+        length = len(site.target_const_bytes or b"")
+        section = self._section(base, length)
+        if self._tables and site.target_kind in ("const", "data"):
+            problem = self._tables.problem(
+                base, without_local_index(site.target_name), length, self._sizes_at.get(base, ())
+            )
+            if problem:
+                return RelocSite(site.offset, site.kind, "invalid", problem)
         bank, held_by = _SMALL_DATA_BANKS.get(register), self._section_name(base, section)
         if bank and held_by and held_by not in bank:
             # No linker writes that. It is no address either, which a name such as `lbl_80310B3C` would match.
@@ -268,9 +281,10 @@ class LinkedTarget:
             return plain
         if not has_copies and self._is_elsewhere(site.target_name, base):
             return plain  # equal content there proves nothing
-        content = section.read(base - section.va, len(site.target_const_bytes))
+        content = section.read(base - section.va, length)
         try:
-            nested = self._describe_all(site.target_relocs, content, base, span, symbol_id)
+            nested = self._describe_all(site.target_relocs, content, base, span, symbol_id,
+                                        data=storage in ("const", "data"))
             starts = {self._adapter.reloc_field(s.kind, s.offset)[0] for s in nested}
             # Pointers in a .rel's data that the compiled object does not have.
             records = self._recorded(base, len(content)).items()

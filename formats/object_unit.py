@@ -23,6 +23,7 @@ from formats.base import (
     make_slice,
     places_referred_to,
 )
+from formats.win32_eh import belongs_to, contribution
 
 # Compiler-made names that differ from one compile to the next: MSVC, GCC/Clang, MWCC.
 _ANONYMOUS = re.compile(r"\$|\.L|@\d")
@@ -136,7 +137,7 @@ class _Walk:
     end: int
     name: str
     seen: set[tuple[int, int]] = field(default_factory=set)
-    initializers: dict[str, RelocSite] = field(default_factory=dict)
+    expanded: dict[tuple[int, int, str], RelocSite] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, eq=False)
@@ -149,7 +150,8 @@ class ObjectUnit:
 
     - `self`: inside the slice; the addend is the offset from its start
     - `function`, `bss`, `data`, `const`: by name; local data and constants also carry their bytes
-    - `code`: an unnamed fragment such as an exception handler, with its bytes
+    - `code`: a local fragment or exception handler, with its bytes
+    - `invalid`: an exception contribution with no valid owner or extent
     - `extern`, `absolute`: not defined in this object
     - `unexpanded`: already expanded for the same relocation, or nested too deeply; no bytes
     - `outside`: a decoded branch to no section; the name is the distance from the slice's start
@@ -334,17 +336,24 @@ class ObjectUnit:
         if section.bss:
             return RelocSite(offset, kind, "bss", name, addend, is_local=is_static)
         local_label = self.arch == "x86_32" and is_static and _INITIALIZER.fullmatch(name)
-        if section.executable and not _is_anonymous(symbol) and not local_label:
+        eh = self.arch == "x86_32" and self.format_name == "coff" and contribution(section, name)
+        if eh and not belongs_to(section, walk.section, self._section_by_index):
+            return RelocSite(offset, kind, "invalid", f"wrong EH association for {name}")
+        if section.executable and not _is_anonymous(symbol) and not (local_label or eh):
             return RelocSite(offset, kind, "function", name, addend)
         target_kind = "code" if section.executable else "const" if section.readonly else "data"
-        is_local = symbol is None or is_static
-        if not is_local and (depth or not section.readonly):
+        is_local = symbol is None or is_static or eh
+        table = self.arch == "x86_32" and name.startswith("??_7")
+        if not is_local and not table and (depth or not section.readonly):
             return RelocSite(offset, kind, target_kind, name, addend)
         # Only a completed expansion can supply the body of a later reference.
         # A back edge still hits seen while its initializer is being described.
-        if local_label and (prior := walk.initializers.get(name)):
+        key = section.index, low, name
+        if (local_label or eh or table) and (prior := walk.expanded.get(key)):
             return dataclasses.replace(prior, offset=offset, kind=kind, addend=addend)
         if (section.index, low) in walk.seen or depth >= _MAX_DEPTH:
+            if eh:
+                return RelocSite(offset, kind, "invalid", f"incomplete EH graph at {name}")
             return RelocSite(offset, kind, "unexpanded", name, addend, is_local=is_static)
         walk.seen.add((section.index, low))
         content = section.read(low, high - low)
@@ -354,10 +363,10 @@ class ObjectUnit:
         encoded = base64.b64encode(content).decode("ascii")
         site = RelocSite(
             offset, kind, target_kind, name, addend, encoded, nested, is_local=is_static,
-            target_section=section.name if local_label else None,
+            target_section=section.name if local_label or eh else None,
         )
-        if local_label:
-            walk.initializers[name] = site
+        if local_label or eh or table:
+            walk.expanded[key] = site
         return site
 
     def _covering(self, index: int, address: int) -> SymbolDef | None:

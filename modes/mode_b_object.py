@@ -111,7 +111,8 @@ def judge_mode_b(
         report = reports[place] = verify_slice(pair.target, pair.compiled)
         if not (report.verified and report.exact_bytes and report.exact_relocs):
             what = "bytes" if not report.exact_bytes else "references"
-            reasons.append(f"{place[1]} of {place[0]}: other {what} ({report.match_ratio:.1%})")
+            detail = f": {report.reloc_mismatches[0]}" if report.reloc_mismatches else ""
+            reasons.append(f"{place[1]} of {place[0]}: other {what} ({report.match_ratio:.1%}){detail}")
     if provenance is not None:
         listed = {name for names in expected.values() for name in names}
         reasons += [f"the blocker is not that of {name}" for name in sorted(filterfalse(provenance.covers, listed))]

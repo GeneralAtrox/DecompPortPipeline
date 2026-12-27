@@ -86,7 +86,20 @@ The audit of `0460f009` used methodology only. The repository carries a `CLEANRO
 
 ---
 
-### 1.7 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
+### 1.7 Win32 verifier audit (Rank 6)
+
+Documentation only. The verifier uses synthetic fixtures and imports no game code, names or types.
+
+| Audited source | Finding and pipeline decision | Status |
+| --- | --- | --- |
+| 1. [gruntz-decomp/docs/inline-solver.md](https://github.com/sushi-shi/gruntz-decomp/blob/b5b6262c0c1e8e74db88d35b63d2a9989e9f8915/docs/inline-solver.md) · VC5, CC0 | Inline budgets depend on the traced root and call order. Forced-inline replay cannot establish an ordinary build match in `matching/fast_verify.py`. | Rejected Anti-Pattern |
+| 2. [homm2-decomp/docs/compiler-re-allocation-order.md](https://github.com/sushi-shi/homm2-decomp/blob/7b2d92806c9dd7b061d0ca481ff7629fbb07829e/docs/compiler-re-allocation-order.md) · VC6 SP5, CC0 | Deferred emission depends on queue and source ownership. `formats/object_unit.py` follows recorded associations without a universal COMDAT ordering rewrite. | Rejected Anti-Pattern |
+| 3. [homm2-decomp/docs/linked-data-section-walls.md](https://github.com/sushi-shi/homm2-decomp/blob/7b2d92806c9dd7b061d0ca481ff7629fbb07829e/docs/linked-data-section-walls.md) · VC6, CC0 | Correct referents can coexist with different linked bytes. Rank 6 checks independent vtable extents and slot targets in `matching/linked_target.py` and `symbols/win32_vtable.py`. Raw-image normalization remains excluded. | In Gate |
+| 4. [scarface_decomp/docs/COMPILER_NOTES.md](https://github.com/scarface-decomp/scarface_decomp/blob/0e21e50fba64a2485c21ca0906e5ec5563ac45ed/docs/COMPILER_NOTES.md) · VC7.1, GPL-3.0 | Equal callers can have different cleanup paths or share a folded stub. Rank 6 follows the handler, state predecessors and cleanup relocations in `formats/object_unit.py`, `matching/reloc_compare.py` and `modes/mode_b_object.py`. `symbols/rtti.py` supplies the hierarchy for secondary-table ownership. Callee visibility can explain scratch-register preservation, so it cannot establish `/GL`. | In Gate |
+
+---
+
+### 1.8 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
 - **Saturn SH-1.** GNU `-m1` and Hitachi `-cpu=sh1` selection in `compilers/sh2_drivers.py` and `compilers/sh2_matrix.py` landed on `main` in `127f97e`.
 - **`ridgeracerpsp`** (PSP Allegrex SCE GCC 3.3.3, 100% M1 byte-exact & 100% M2 symbolic, `docs/HANDBOOK.md`): Reference for graduated M1/M2 verification separation.
 - **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.
