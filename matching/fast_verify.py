@@ -103,7 +103,7 @@ def _register_problem(
     """An EMB_SDA21 instruction whose base register is not what the linker would write."""
     wanted = small_data_register(target.code, one.offset)
     actual = small_data_register(compiled.code, other.offset)
-    if actual == wanted or actual == 0 and wanted in SMALL_DATA_REGISTERS:
+    if actual in (0, wanted) and (wanted in SMALL_DATA_REGISTERS or wanted == 0 and not target.record.linked):
         return None
     return f"small-data base register is r{actual}, target has r{wanted}"
 

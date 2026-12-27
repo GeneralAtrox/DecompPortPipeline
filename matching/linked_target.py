@@ -12,7 +12,7 @@ from collections import defaultdict
 from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 from arch import ArchError, get_adapter
-from arch.ppc import compatible_instruction
+from arch.ppc import compatible_instruction, instruction_offset_ok
 from core.schema import RelocSite, SliceRecord
 from formats import BinaryImage, FormatError
 from formats.base import (
@@ -27,13 +27,8 @@ from formats.win32_eh import eh_extent_problem, exception_site
 from matching.address_proof import ABSOLUTE_KINDS
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.linked_addrs import (
-    HIGH_HALF as _HIGH,
-    SMALL_DATA_KIND,
-    SMALL_DATA_REGISTERS,
-    join_halves as _join_halves,
-    signed16 as _signed16,
-    small_data_bases as _small_data_bases,
-    small_data_register,
+    HIGH_HALF as _HIGH, SMALL_DATA_KIND, SMALL_DATA_REGISTERS, join_halves as _join_halves,
+    signed16 as _signed16, small_data_bases as _small_data_bases, small_data_register,
 )
 from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
 from symbols.win32_vtable import Win32Tables
@@ -117,8 +112,11 @@ class LinkedTarget:
         if va is None or size is None or size <= 0:
             missing = "address" if va is None else "size"
             raise FormatError(f"the {missing} of {name} in {self.image.binary_id} is not known")
-        code = self.image.read_va(va, size)
-        sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name)
+        section = self.image.section_at(va, size)
+        code = section.read(va - section.va, size)
+        data = self.image.arch == "ppc_32_be" and not section.executable
+        sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name,
+                                   data=data, candidate=compiled.raw_bytes)
         return self.image.slice_va(va, size, name, sites)
 
     def _address_of(self, name: str) -> int | None:
@@ -147,11 +145,11 @@ class LinkedTarget:
 
     def _describe_all(
         self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str,
-        *, data: bool = False, in_eh: bool = False,
+        *, data: bool = False, in_eh: bool = False, candidate: bytes = b"",
     ) -> list[RelocSite]:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
-        addresses, invalid = self._addresses(code, va, sites, recorded, data)
+        addresses, invalid = self._addresses(code, va, sites, recorded, data, candidate)
         found, outside = [], self._outside(code, sites, symbol_id if va == span.start else None)
         strays = self._strays(sites, addresses, outside) if self._inferred or outside else {}
         for site in sites:
@@ -206,7 +204,7 @@ class LinkedTarget:
 
     def _addresses(
         self, code: bytes, va: int, sites: Sequence[RelocSite], recorded: Mapping[int, RelocSite],
-        data: bool = False,
+        data: bool, candidate: bytes,
     ) -> tuple[dict[int, int], set[int]]:
         """Resolved addresses including addends, and offsets whose instructions contradict the sites."""
         found, halves, invalid = {}, [], set()
@@ -220,13 +218,21 @@ class LinkedTarget:
             if start + len(mask) > len(code):
                 continue
             field = int.from_bytes(code[start : start + len(mask)], self.image.endianness)
-            if ppc and not data and not compatible_instruction(site.kind, field):
+            record = recorded.get(start)
+            if record and record.offset != site.offset:
                 invalid.add(site.offset)
                 continue
-            if start in recorded:
-                address = stated_address(recorded[start].target_name)
+            if ppc and not data and (
+                not instruction_offset_ok(site.kind, site.offset)
+                or not compatible_instruction(site.kind, field)
+                or site.kind == "R_PPC_ADDR32" and any(candidate[start:start + 4])
+            ):
+                invalid.add(site.offset)
+                continue
+            if record:
+                address = stated_address(record.target_name)
                 if address is not None:
-                    found[site.offset] = address + recorded[start].addend & self._wrap
+                    found[site.offset] = address + record.addend & self._wrap
             elif start in targets:
                 found[site.offset] = targets[start]
             elif self.image.format_name == "rel":
@@ -240,17 +246,12 @@ class LinkedTarget:
             elif site.kind in ABSOLUTE_KINDS:
                 found[site.offset] = field
         if halves:
-            found |= _join_halves(halves)
+            found |= _join_halves(code, halves)
         return found, invalid
 
     def _describe(
-        self,
-        site: RelocSite,
-        address: int | None,
-        span: range,
-        symbol_id: str,
-        register: int | None = None,
-        *, in_eh: bool = False,
+        self, site: RelocSite, address: int | None, span: range, symbol_id: str,
+        register: int | None = None, *, in_eh: bool = False,
     ) -> RelocSite:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:

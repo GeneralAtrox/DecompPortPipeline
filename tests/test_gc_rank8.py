@@ -270,19 +270,130 @@ def test_synthetic_slice_and_verify_latency(container):
         text = Sec(".text", raw, SHF_ALLOC | SHF_EXEC, sites)
         symbols = [Sym("f", 1, 0, True), Sym("base", 0), Sym("item", 0), Sym("dest", 0)]
         unit = parse_elf_object(elf_file([text], symbols), "unit")
+        sections = None
         if container == "dol":
             linked = words(0x3C608001, 0x38638010, 0x808D0004, 0x4800000D) + raw[16:]
             image = parse_dol(dol_file(linked + words(BLR), b""))
             names = {"base": 0x80008010, "item": 0x80004004, "_SDA_BASE_": 0x80004000}
         else:
             records = [(2, 6, 2, 0), (6, 4, 2, 0), (8, 109, 2, 4), (12, 10, 1, 24)]
-            image = parse_rel(rel_file(raw + words(BLR), records))
+            linked = raw[:8] + words(0x808D0000) + raw[12:]
+            image = parse_rel(rel_file(linked + words(BLR), records))
             bss = image.sections[-1].va
             names = {"base": bss, "item": bss + 4}
-        target = LinkedTarget(image, names | {"dest": image.entry_point + 24})
+            sections = {".sbss": (bss, 0x20)}
+        target = LinkedTarget(image, names | {"dest": image.entry_point + 24}, sections)
         report = verify_object_against_target(target, unit, "f", va=image.entry_point, size=24)
         assert report.verified, report
         times.append(report.elapsed_ms)
     p95 = statistics.quantiles(times, n=100)[94]
     print(f"ELF to {container} synthetic slice and verify p95 {p95:.3f} ms")
     assert p95 < 50
+
+
+def rel_check(word, offset, number, kind, at=0, *, candidate=None, bank=None):
+    image = parse_rel(rel_file(words(word, BLR), [(offset, number, 2, 0)]))
+    dest = image.sections[-1].va
+    code = words(word if candidate is None else candidate, BLR)
+    unit = compiled(code, [RelocSite(at, kind, "extern", "dest")])
+    return check(image, unit, {"dest": dest}, {bank: (dest, 4)} if bank else {})
+
+
+@plant
+@pytest.mark.parametrize("word", [0x38630004, 0x5464103A, 0x48000001])
+def test_r1_1_addr32_cannot_mask_instructions(word):
+    kind = "R_PPC_ADDR32"
+    assert rel_check(0, 0, 1, kind).verified
+    assert not rel_check(word, 0, 1, kind).verified
+    assert not rel_check(0, 0, 1, kind, candidate=word).verified
+    assert not rel_check(word, 0, 1, kind, candidate=0).verified
+
+
+def test_r1_1_addr32_in_data_keeps_its_full_value():
+    value = 0x38630004
+    image = parse_dol(dol_file(words(BLR), words(value)))
+    data = image.sections[1]
+    unit = make_slice(ARCH, data, words(0), 0, "ptr", [RelocSite(0, "R_PPC_ADDR32", "extern", "dest")],
+                      "plant", "unit")
+    target = LinkedTarget(image, {"dest": value}).slice_for(unit, va=data.va, size=4)
+    assert verify_slice(target, unit).verified
+
+
+def pair(middle, high=0x3C600000):
+    sites = [RelocSite(2, HA, "extern", "base"), RelocSite(10, LO, "extern", "base")]
+    unit = compiled(words(high, middle, 0x38A30000), sites)
+    code = words(high | 0x8001, middle, 0x38A38010)
+    return check(parse_dol(dol_file(code, b"")), unit, {"base": 0x80008010})
+
+
+@plant
+@pytest.mark.parametrize("middle", [0x38600000, 0x3C601234, 0x38640004, 0x80640000, 0x60830000,
+                                    0x48000005, 0x41820004, BLR, 0x7C0004AC])
+def test_r1_2_clobber_or_barrier_kills_high(middle):
+    assert not pair(middle).verified
+
+
+@plant
+def test_r1_2_only_lis_supplies_absolute_high():
+    for middle in (0x60000000, 0x38800000, 0x80830000, 0x90640000):
+        assert pair(middle).verified
+    assert not pair(0x60000000, 0x3C640000).verified
+    assert not rel_check(0x3C640000, 2, 5, HI, 2).verified
+    rows = [(0x3C608001, HA, 0), (0x38638010, LO, 0), (0x38A38010, LO, 0)]
+    assert not halves(rows).verified  # the first low overwrote r3
+
+
+@plant
+@pytest.mark.parametrize("reg,name,bank", BANKS)
+def test_r1_3_conflicting_startups_block_anchor(reg, name, bank):
+    other = words(0x3C408000, 0x60425000, 0x3DA08000, 0x61AD5000)
+    assert small_data(reg, {name: 0x80004000}, STARTUP * 2, bank).verified
+    assert not small_data(reg, {name: 0x80004000}, STARTUP + other, bank).verified
+    same_bank = STARTUP[:8] + other[8:] if reg == 2 else other[:8] + STARTUP[8:]
+    assert small_data(reg, {}, STARTUP + same_bank, bank).verified
+
+
+@plant
+@pytest.mark.parametrize("index", range(3), ids=["prolog", "epilog", "unresolved"])
+def test_r1_4_executable_flag_does_not_make_bss_code(index):
+    data = module()
+    data[0x60:0x64] = words(1)
+    data[0x30 + index] = 2
+    with pytest.raises(FormatError, match="invalid REL"):
+        parse_rel(bytes(data))
+
+
+@plant
+@pytest.mark.parametrize("word,number,kind", [(0x3C600000, 6, HA), (0x3C600000, 5, HI), (0x38630000, 4, LO)])
+def test_r1_5_halfword_must_write_the_exact_low_field(word, number, kind):
+    assert rel_check(word, 2, number, kind, 2).verified
+    for offset, at in ((1, 2), (0, 2), (2, 1), (1, 1), (0, 0)):
+        assert not rel_check(word, offset, number, kind, at).verified
+
+
+@plant
+@pytest.mark.parametrize("word,number,kind", [(0, 1, "R_PPC_ADDR32"), (0x48000001, 10, "R_PPC_REL24")])
+def test_r1_5_word_writes_must_be_aligned(word, number, kind):
+    assert not rel_check(word, 1, number, kind, 1).verified
+
+
+@plant
+def test_r1_5_direct_slices_preserve_the_rel_write_offset():
+    code = words(0x3C600000)
+    for offset, at in ((1, 1), (1, 2), (2, 1), (2, 2)):
+        image = parse_rel(rel_file(code, [(offset, 6, 2, 0)]))
+        target = image.slice_va(0x100, 4, "f")
+        unit = compiled(code, [RelocSite(at, HA, "address", f"0x{image.sections[-1].va:08X}")])
+        assert verify_slice(target, unit).verified == (offset == at == 2)
+
+
+@plant
+@pytest.mark.parametrize("reg", [0, 5, 31])
+def test_r1_6_rel_sda_requires_a_linked_bank(reg):
+    assert not rel_check(0x80600000 | reg << 16, 0, 109, SDA).verified
+
+
+@pytest.mark.parametrize("reg,bank", [(2, ".sbss2"), (13, ".sbss")])
+def test_r1_6_rel_sda_accepts_only_its_bank(reg, bank):
+    assert rel_check(0x80600000 | reg << 16, 0, 109, SDA, candidate=0x80600000, bank=bank).verified
+    assert not rel_check(0x80600000 | (15 - reg) << 16, 0, 109, SDA, bank=bank).verified

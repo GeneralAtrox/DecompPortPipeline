@@ -72,15 +72,26 @@ def relocation_width(kind: str) -> int:
     raise ArchError(f"unknown PowerPC relocation kind {kind!r}")
 
 
+def instruction_offset_ok(kind: str, offset: int) -> bool:
+    """Check the actual write before aligning its instruction for masking."""
+    if kind in _IN_WORD or kind == "R_PPC_ADDR32":
+        return offset % 4 == 4 - relocation_width(kind)
+    return True
+
+
 def compatible_instruction(kind: str, word: int) -> bool:
     """Can this linked instruction encode the address named by the relocation?"""
-    opcode = word >> 26
+    opcode, ra = word >> 26, word >> 16 & 31
+    if kind == "R_PPC_ADDR32":
+        return word == 0  # only a placeholder can surrender the entire instruction word
     if opcode in (16, 18) or kind in _BRANCH_KINDS:
         return kind in _BRANCH_FORMS.get((opcode, bool(word & 2)), ())
     if kind in ("R_PPC_ADDR16_HA", "R_PPC_ADDR16_HI"):
-        return opcode == 15  # addis (including lis)
-    if kind in ("R_PPC_ADDR16_LO", "R_PPC_EMB_SDA21"):
-        return opcode == 14 or 32 <= opcode <= 55 or (opcode == 24 and kind == "R_PPC_ADDR16_LO")
+        return opcode == 15 and ra == 0  # lis, not a sum with another register
+    if kind == "R_PPC_EMB_SDA21":
+        return ra in (2, 13) and (opcode == 14 or 32 <= opcode <= 55)
+    if kind == "R_PPC_ADDR16_LO":
+        return opcode in (14, 24) or 32 <= opcode <= 55
     return True
 
 

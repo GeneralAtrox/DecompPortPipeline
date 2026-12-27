@@ -8,7 +8,7 @@ from typing import Iterator
 from elftools.elf.enums import ENUM_RELOC_TYPE_PPC
 
 from arch import ArchError
-from arch.ppc import relocation_width
+from arch.ppc import instruction_offset_ok, relocation_width
 from core.schema import RelocSite
 from formats.base import BinaryImage, FormatError, SectionView, address_site, take
 from formats.elf import SectionHeader, parse_elf_image, stored_bytes
@@ -132,7 +132,7 @@ def parse_rel(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryIma
         if index == offset == 0:
             continue  # absent
         section = sections.get(index)
-        if not section or not section.executable or offset >= section.size:
+        if not section or section.bss or not section.executable or offset >= section.size:
             raise FormatError(f"invalid REL {name} in section {index} at {offset:#x}")
         if i == 0:
             entry_point = section.va + offset
@@ -181,14 +181,18 @@ def _rel_fixups(
         if offset + width > section.size:
             raise FormatError(f"{kind} at {offset:#x} exceeds section {section.index}")
         if source == 0:
-            yield va, address_site(0, kind, addend)
+            site = address_site(0, kind, addend)
         elif source == module:
             if target_section not in sections:
                 raise FormatError(f"relocation at {va:#x} targets empty section {target_section}")
-            yield va, address_site(0, kind, sections[target_section].va + addend)
+            site = address_site(0, kind, sections[target_section].va + addend)
         else:
             name = f"module{source}:section{target_section}"
-            yield va, RelocSite(0, kind, "extern", name, addend)
+            site = RelocSite(0, kind, "extern", name, addend)
+        # Retain the actual byte range for overlap checks, even for an invalid instruction field.
+        if section.executable and not instruction_offset_ok(kind, offset):
+            site = RelocSite(0, kind, "invalid", "misaligned REL field")
+        yield va, site
 
 
 def is_rpx(data: bytes) -> bool:
