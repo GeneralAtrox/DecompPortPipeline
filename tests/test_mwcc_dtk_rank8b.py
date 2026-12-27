@@ -75,11 +75,11 @@ def test_function_records_do_not_share_instructions():
     assert fingerprint_functions(records).compiler_id == "unknown"
 
 
-def _template(root, libraries):
+def _template(root, libraries, linker="GC/2.6"):
     folder = root / "config/TEST"
     folder.mkdir(parents=True)
     (folder / "config.yml").write_text("object: main.dol\nhash: " + "0" * 40 + "\n")
-    (root / "configure.py").write_text('config.linker_version = "GC/2.6"\nconfig.libs = ' + libraries)
+    (root / "configure.py").write_text(f'config.linker_version = "{linker}"\nconfig.libs = ' + libraries)
     return read_layout(root)
 
 
@@ -137,11 +137,32 @@ def test_unpacked_libraries(tmp_path):
     ("dict(**LIB, **other)", "mwcc_2.4.2"),
     ('dict(**LIB, compiler_version="GC/9.9")', "GC/9.9"),
     ('{**dict(**LIB), "mw_version": "GC/1.2.5n"}', "mwcc_2.3.3"),
+    ('dict(LIB, mw_version="GC/9.9")', "GC/9.9"),
+    ('dict(dict(**LIB), mw_version="GC/9.9")', "GC/9.9"),
+    ('dict({**LIB}, **other, mw_version="GC/9.9")', "GC/9.9"),
+    ('dict(LIB | {"mw_version": "GC/1.2.5n"})', "mwcc_2.3.3"),
 ])
 def test_dict_library_unpack(tmp_path, declaration, expected):
     library = '{"lib": "a", "mw_version": "GC/1.3.2", "objects": [Object(Matching, "x.c")]}'
     layout = _template(tmp_path, "[" + declaration.replace("LIB", library) + "]")
     assert [(u.module, u.name, layout.compiler_of(u)) for u in layout.units] == [("a", "x.c", expected)]
+
+
+def test_positional_dict_merge_order(tmp_path):
+    layout = _template(tmp_path, """[
+        dict({"lib": "old", "objects": [Object(Matching, "x.c")], "mw_version": "GC/1.3.2"},
+             **{"lib": "new"}, mw_version="GC/9.9"),
+    ]""")
+    assert [(u.module, u.name, layout.compiler_of(u)) for u in layout.units] == [("new", "x.c", "GC/9.9")]
+
+
+def test_positional_dict_conflict(tmp_path):
+    with pytest.raises(AdapterError, match=r"conflicting compilers for x\.c: 'mwcc_2\.4\.2' and 'GC/9\.9'"):
+        _template(tmp_path, """[
+            {"lib": "a", "objects": [Object(Matching, "x.c")]},
+            dict(dict(**{"lib": "b", "objects": [Object(Matching, "x.c")]}),
+                 mw_version="GC/9.9"),
+        ]""", linker="GC/1.3.2")
 
 
 def test_dict_library_unpack_with_keyword(tmp_path):
@@ -164,6 +185,10 @@ def test_helper_unpack_is_not_a_library(tmp_path):
         {"lib": "a", "objects": [Object(Matching, "x.c")]},
         helper(**{"lib": "b", "objects": [Object(Matching, "y.c")]}),
         helper(**dict(**{"lib": "c", "objects": [Object(Matching, "z.c")]})),
+        helper(**dict({"lib": "d", "objects": [Object(Matching, "d.c")]}, mw_version="GC/9.9")),
+        helper(**{**dict(dict({"lib": "e", "objects": [Object(Matching, "e.c")]}))}),
+        helper(dict({"lib": "f", "objects": [Object(Matching, "f.c")]}, mw_version="GC/9.9")),
+        helper({**{"lib": "g", "objects": [Object(Matching, "g.c")]}}),
     ]""")
     assert [(u.module, u.name) for u in layout.units] == [("a", "x.c")]
 
