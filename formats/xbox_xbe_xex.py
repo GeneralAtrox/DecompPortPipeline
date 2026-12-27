@@ -280,8 +280,9 @@ def read_xex(data: bytes) -> XexMetadata:
     )
 
 
-def _program(data: bytes, metadata: XexMetadata) -> bytes:
+def xex_program(data: bytes, metadata: XexMetadata | None = None) -> bytes:
     """The program as it lies in memory."""
+    metadata = metadata or read_xex(data)
     if metadata.encrypted or metadata.compression not in ("none", "basic"):
         state = "encrypted" if metadata.encrypted else f"{metadata.compression}-compressed"
         raise XexUnsupportedError(f"the XEX program is {state}; unpack it first", metadata)
@@ -301,7 +302,7 @@ def _program(data: bytes, metadata: XexMetadata) -> bytes:
 def parse_xex(data: bytes, binary_id: str = "", build_id: str = "") -> XenonImage:
     metadata = read_xex(data)
     return parse_xenon_pe(
-        _program(data, metadata),
+        xex_program(data, metadata),
         binary_id,
         build_id,
         format_name="xbox_xex",

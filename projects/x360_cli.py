@@ -93,7 +93,7 @@ def _probe(args: argparse.Namespace) -> int:
     image, data = _image(args.xex_or_pe), Path(args.xex_or_pe).read_bytes()
     packed = Path(args.xex).read_bytes() if args.xex else data
     metadata = read_xex(packed) if is_xex(packed) else None
-    targets, anchors = read_anchor_file(args.anchors, args.game) if args.anchors else ([], [])
+    targets, anchors = read_anchor_file(args.anchors, args.game, image=image) if args.anchors else ([], [])
     compilers, missing = installed_compilers()
     if args.xdk:
         compilers = [find_compiler(compiler.compiler_id, args.xdk)[0] for compiler in compilers]

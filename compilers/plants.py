@@ -12,7 +12,11 @@ from compilers.msvc6 import RTM_SP3
 from compilers.msvc_modern import ltcg_probe
 from compilers.rich import compilers_in
 from compilers.sh2_drivers import FIXED_FLAGS, Sh2Compiler, check_flags
+from compilers.x360_probe import probe_program
 from core.schema import RelocSite, SliceRecord
+from formats.xbox_xbe_xex import parse_xex
+from formats.xenon_pe import parse_xenon_pe
+from matching.x360_forged import BODY_VA, forged_pe, wrap_xex
 from symbols.debug_fixtures import build_elf, image
 from symbols.plant_report import PlantReport, judge_plants
 
@@ -90,7 +94,8 @@ def _fingerprint(records: list[SliceRecord], available: bool = True) -> Compiler
 
 def _rich(machine: int, *ids: int) -> bytes:
     header = bytearray(0x80)
-    key = 0x76543210
+    # The only stub bytes are MZ and each product contributes a one-bit rotation.
+    key = len(header) + ord("M") + 2 * ord("Z") + sum((product << 16 | 3000) << 1 for product in ids)
     words = [0x536E6144, 0, 0, 0]
     for product in ids:
         words.extend((product << 16 | 3000, 1))
@@ -99,6 +104,28 @@ def _rich(machine: int, *ids: int) -> bytes:
     header.extend(b"Rich" + struct.pack("<I", key))
     struct.pack_into("<I", header, 0x3C, len(header))
     return bytes(header) + b"PE\0\0" + struct.pack("<H", machine)
+
+
+def _xenon_rich(faults: dict[str, bool], controls: dict[str, bool]) -> None:
+    pe = forged_pe()
+    image = parse_xenon_pe(pe)
+    targets = [(BODY_VA, 0)]
+    expected = probe_program(pe, image, "plant", targets)
+    controls["Xenon Rich compiler and gap"] = (
+        expected["targets"][0]["build"] == "ordinary" and bool(expected["gaps"])
+        and fingerprint_image(pe, image).confidence == 0.99
+    )
+    for basic in (False, True):
+        data = wrap_xex(pe, basic)
+        actual = probe_program(data, parse_xex(data), "plant", targets)
+        layout = "basic" if basic else "plain"
+        faults[f"{layout} XEX loses compiler evidence"] = any(
+            actual[key] != expected[key] for key in ("compilers", "targets", "gaps")
+        )
+    for name, at, bit in (("build", 0x90, 1), ("count", 0x94, 2), ("count to zero", 0x94, 1)):
+        damaged = bytearray(pe)
+        damaged[at] ^= bit
+        faults[f"Rich {name} bit flip"] = _named(fingerprint_image(bytes(damaged), image))
 
 
 def _calls(*entries: str) -> bytes:
@@ -177,6 +204,7 @@ def run_compiler_plants() -> PlantReport:
         "an available compiler is not capped":
             _fingerprint([_record(_NEW_FRAME * 4, "ppc_32_be")]).mode_cap is None,
     }
+    _xenon_rich(faults, controls)
     for machine in (0x14C, 0x8664):
         for pair, version in ((43, "7.0"), (99, "7.1"), (113, "8.0"), (137, "9.0"),
                               (174, "10.0"), (210, "11.0"), (228, "12.0"), (264, "14.x")):

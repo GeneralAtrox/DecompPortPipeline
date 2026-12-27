@@ -16,7 +16,7 @@ Authoritative ledger of external decompilation repositories, tools, and research
 | # | Concrete Finding / Data Extracted | `DecompilePipeline` Impact / Target | Status |
 |---|---|---|---|
 | **H1** | **`/GL` Rich product IDs.** The verified decimal UTC LTCG C/C++ pairs include VC 7.0 `43/44`, VC 7.1 `99/100`, VC 8.0 `113/114`, VC 9.0 `137/138` and VC 10.0 `174/175`. | `compilers/rich.py` counts these objects. `compilers/msvc_modern.py` checks register reads before writes at entry. | **Landed on `main` (`fcb4756`)** |
-| **H2** | **Anonymous `/GL` COFF Truncation Gap:** `compilers/x360_drivers.py:98` checks only 4-byte `LTCG_MAGIC` (`\x00\x00\xff\xff`), missing Wine/wibo truncated `ANON_OBJECT_HEADER` `.obj`s. | Validate `len >= 32`, `Sig1==0`, `Sig2==0xFFFF`, `Version >= 1`, `Machine`, and `0 < SizeOfData <= len(data) - header`. | **Queued (Ranks 3–4)** |
+| **H2** | **Anonymous `/GL` COFF truncation.** The four-byte signature alone admits short headers and incomplete object payloads. | `formats/coff_ppc.py` checks the anonymous header and bounds `SizeOfData` before `compilers/x360_drivers.py` accepts an LTCG object. | **Landed (`e4b8806`)** |
 | **H3** | **Score-Steer Poisoning of `state/best/` (`steer_lint`):** Allowing local `volatile`, dead overwrites (`x=a; x=b`), identical arms, or 1-use dummy aliases to raise `match_ratio` on near-misses poisons subsequent waves' starting seeds. | `modes/lint_flow.py` and `modes/lint_steers.py` landed in `fcb4756`. The `ban` tier (global/static `volatile`, dead overwrites, identical arms, `__assume`) rejected in `mode_a_lint.py`; `match_only` tier blocked from persisting to `state/best/` (`core/orch_attempts.py`) or `idiom_index.py`. | **Landed on `main` (`b42dd41`, Rank 2)** |
 | **H4** | **Pre-Wave Cheap-Scorer Calibration Gate:** Scoring `<= 8` already-matched functions (bypassing `VerdictMemo`) + `<= 4` same-scope unmatched functions before launching a wave immediately catches cheap-vs-authoritative mismatches (prevents silent `0/N` wave runs like BW1 `PSysProperties`/`Wallhug`). | New `core/wave_calibrate.py` called at `Orchestrator.run_wave` startup (exit `2` on discrepancy). | **Landed on `main` (`b42dd41`, Rank 2)** |
 | **H5** | **Failure-Cause Clustering + Host-Only Dead-End Ledger:** Group/track open functions by host-computed `MismatchClass` + `sem_excess` (already landed at `matching/mismatch.py` @ `a3e4664`) rather than raw score, with `exhausted_6c_scope` stop rules and **zero persisted worker prose** (`orch_attempts.py:4`). | Plumb `MismatchClass` + `sem_excess` into `CheckResult`/`AttemptRecord`/`LedgerEntry`; stop blind cross-wave 6C retries unless `check_scope` / headers / technique stamp changed. | **Landed on `main` (`b42dd41`, Rank 2)** |
@@ -99,7 +99,20 @@ Documentation only. The verifier uses synthetic fixtures and imports no game cod
 
 ---
 
-### 1.8 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
+### 1.8 [freeqaz/rb3-xenon](https://github.com/freeqaz/rb3-xenon/tree/2545980) (Xbox 360, MSVC 16.00.10224)
+
+Revision `2545980` is CC0 and carries a `CLEANROOM.md`. This entry records methodology only. Keep upstream code, names and types out of the pipeline, fixtures and hints.
+
+| Finding | Pipeline decision | Status |
+| --- | --- | --- |
+| 1. MSVC `16.00.10224` produced ordinary machine code with `/O1 /Oi /GR /EHsc`. Identical COMDAT folding (ICF) can occur in this non-LTCG build. | `compilers/x360_probe.py` classifies builds from compiler product records. Folded addresses alone cannot establish `/GL`. | Rejected Anti-Pattern |
+| 2. A readable Rich record can still contain a damaged build or count. | `compilers/rich.py` verifies the DOS stub and rotated tool records against the stored key. `compilers/x360_probe.py` reads the embedded PE for plain and basic XEX files. | In Gate |
+| 3. Relocation fields can carry nonzero addends. | `formats/coff_ppc.py` decodes the addends and `matching/x360_verify.py` checks the referents. Reject objdiff-style relocation relaxation and assumptions of zero addends. | Rejected Anti-Pattern |
+| 4. Exception funclets can differ even when the main body agrees. | `matching/x360_unit.py` retains declared extents and `matching/x360_verify.py` compares the complete words and unwind records. Masked EH funclets earn no match credit. | Rejected Anti-Pattern |
+
+---
+
+### 1.9 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
 - **Saturn SH-1.** GNU `-m1` and Hitachi `-cpu=sh1` selection in `compilers/sh2_drivers.py` and `compilers/sh2_matrix.py` landed on `main` in `127f97e`.
 - **`ridgeracerpsp`** (PSP Allegrex SCE GCC 3.3.3, 100% M1 byte-exact & 100% M2 symbolic, `docs/HANDBOOK.md`): Reference for graduated M1/M2 verification separation.
 - **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.

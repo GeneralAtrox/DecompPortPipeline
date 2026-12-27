@@ -42,17 +42,17 @@ __forceinline void spin()
 _LOOPS = f"""#include <xtl.h>
 #include <ppcintrinsics.h>
 #include "spin.h"
-extern volatile int g_go; extern int g_n;
+extern int poll_go(); extern int g_n;
 int JOIN(coun, ted)(int n) {{ return n ^ 9; }}
 void wait_for()
 {{
-    while (!g_go) {{
+    while (!poll_go()) {{
         {_PAUSE}
     }}
 }}
 void wait_more()
 {{
-    while (g_go) spin();
+    while (poll_go()) spin();
 }}
 int target(int n)
 {{
@@ -81,10 +81,10 @@ _WRONG = {  # what takes the place of the first line of `target`, and what stand
 _CALLED = f"""#include <xtl.h>
 #include <ppcintrinsics.h>
 #include "spin.h"
-extern volatile int g_go; extern int g_n;
+extern int poll_go(); extern int g_n;
 @void wait_more(int n)
 {{
-    while (g_go != n) spin();
+    while (poll_go() != n) spin();
 }}
 {_ALONE.split(chr(10))[1].replace("{ g_n", "{ ? g_n")}
 """  # a function that has it only from a helper, and one that may call it

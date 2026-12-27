@@ -92,13 +92,14 @@ class ObjectCode:
         section = self._sections[symbol.section_index]
         start, end = self._bounds(symbol, section)
         fields = self._fields(section, start, end, (section.index, start, end))
-        end = start + trimmed(section.read(start, end - start), fields)
         unwind = tuple(
             replace(entry, begin_va=entry.begin_va - start)
             for entry in self._unwind.get(section.index, ())
             if start <= entry.begin_va < end
         )
-        code = section.read(start, end - start)
+        # Virtual zero fill cannot complete a truncated instruction.
+        code = section.read(start, end - start)[: max(0, len(section.data) - start)]
+        code = code[: trimmed(code, fields, unwind)]
         return CompiledFunction(name, code, symbol.offset - start, fields, unwind, section.index, start)
 
     def _fields(
@@ -211,13 +212,14 @@ class LinkedCode:
         end = min(after or section.va + section.size, section.va + section.size)
         follower = self.image.pdata.at(end)
         end -= 8 if follower and follower.exception_flag else 0
-        code = self.image.read_va(start, end - start)
+        stored = max(0, section.va + len(section.data) - start)
+        code = self.image.read_va(start, end - start)[:stored]
         fields = self._code_fields(start, code)
-        code = code[: trimmed(code, fields)]
         unwind = tuple(
             replace(row, begin_va=row.begin_va - start)
             for row in self.image.pdata.within(start, end)
         )
+        code = code[: trimmed(code, fields, unwind)]
         return CompiledFunction(name, code, va - start, fields, unwind, section.index, start)
 
     def _code_fields(self, start: int, code: bytes) -> tuple[Field, ...]:
