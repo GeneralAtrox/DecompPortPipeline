@@ -67,6 +67,16 @@ MIN_PRECISION = 0.99
         # A back edge enters the gap, but a dead load before its destination stays dead.
         ((0xA002, 9, 0xD002, 9, 0x4110, 0x8BFB, 11, 9, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), {20}),
         ((0xA002, 9, 0xD002, 9, 0x4110, 0x8BFC, 11, 9, 0x4F22, 0x2F86, 11, 9), {16}),
+        # bf reaches the second load. Its literal looks like a bra to the dead first load.
+        ((0xA002, 9, 0xD003, 0xD002, 0x4110, 0x8BFC, 11, 9, 0xAFF8, 9, 0x4F22, 0x2F86, 11, 9), {20}),
+        # Without bf the only edge cancels itself. Only the last frame is unambiguous.
+        ((0xA002, 9, 0xD003, 0xD002, 0x4110, 9, 11, 9, 0xAFF8, 9,
+          0x4F22, 0x2F86, 11, 9, 0x4F22, 0x2F86, 11, 9), {28}),
+        # A later bsr establishes the alignment even if the fill would claim its target as a slot.
+        *[
+            ((0x9002, 11, 9, 0, 0x1234, fill, 0x4F22, 0x2F86, 11, 9, 0xBFFA, 9), {12})
+            for fill in (0xA000, 0xB000, 0x4F22, 9)
+        ],
         # A halfword aligns the known entry after a short literal. Its bits have no meaning.
         *[
             ((0xD001, 0x9103, 11, 9, 16, 0x8C01, 0x1234, fill, 0x4F22, 0x2F86, 11, 9), {16})
@@ -80,6 +90,12 @@ MIN_PRECISION = 0.99
         *[
             ((0xC702, a, b, 0x301C, 11, 9, 0x1234, 0x5678, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), {20})
             for a, b in ((0x6106, 0x6002), (0x6102, 0x5001))
+        ],
+        # The slot still reads through r0 before rts, bra, jmp, bf/s, bt/s, bsr or jsr transfers.
+        *[
+            ((0xC701, a, branch, b, 0x1234, 0x5678, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), {16})
+            for branch in (11, 0xA008, 0x412B, 0x8F08, 0x8D08, 0xB008, 0x410B)
+            for a, b in ((0x6106, 0x6002), (0x6102, 0x5001), (0x6106, 0x6206))
         ],
         # Two postincrement word loads advance by four bytes. The last word is data too.
         ((0xC702, 0x6105, 0x6205, 0x6001, 11, 9, 0, 0, 0x4F22, 0x4F22, 0x2F86, 11, 9), {18}),

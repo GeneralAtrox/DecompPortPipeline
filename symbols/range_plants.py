@@ -185,6 +185,17 @@ def run_range_plants() -> PlantReport:
         "SH-4 pool reached by back edge": _sh4_offsets(
             0xA002, nop, 0xD002, nop, 0x4110, 0x8BFB, ret, nop, pr, r8, pr, r8, ret, nop
         ) != {20},
+        "SH-4 back edge in a newly found literal": _sh4_offsets(
+            0xA002, nop, 0xD003, 0xD002, 0x4110, 0x8BFC, ret, nop, 0xAFF8, nop, pr, r8, ret, nop
+        ) != {20},
+        "SH-4 fill before backward call target": any(
+            _sh4_offsets(0x9002, ret, nop, 0, 0x1234, fill, pr, r8, ret, nop, 0xBFFA, nop) != {12}
+            for fill in (0xA000, 0xB000, pr, nop)
+        ),
+        "SH-4 mova table read in return slot": any(
+            _sh4_offsets(0xC701, a, ret, b, 0x1234, 0x5678, pr, r8, pr, r8, ret, nop) != {16}
+            for a, b in ((0x6106, 0x6002), (0x6102, 0x5001))
+        ),
         "SH-4 fill after short literal": any(
             _sh4_offsets(0xD001, 0x9103, ret, nop, 16, 0x8C01, 0x1234, fill, pr, r8, ret, nop) != {16}
             for fill in (0xB000, 0xA000, pr, nop)

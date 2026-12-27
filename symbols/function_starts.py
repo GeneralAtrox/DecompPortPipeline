@@ -94,26 +94,36 @@ def _sh4_frame(word: int) -> bool:
 
 
 def _sh4_section(text: CodeText) -> set[int]:
-    """Revisit skipped code when a later reference supplies a missing entrance.
-
-    Each pass opens at least one new entrance or finishes. Rebuild the exclusions and starts
-    together so that a newly reachable load can invalidate even an already decoded literal.
-    """
+    """Rebuild both entrances and alignment from references still decoded as code."""
     reopened: set[int] = set()
+    fill: set[int] = set()
+    seen = set()
     while True:
-        starts, missed = _sh4_scan(text, reopened)
-        if not missed:
+        state = frozenset(reopened), frozenset(fill)
+        starts, entrances, aligned = _sh4_scan(text, reopened, fill)
+        if entrances == reopened and aligned == fill:
             return starts
-        reopened.update(missed)
+        if state in seen:
+            # A load can turn its only supporting branch into data. Keep just the
+            # starts shared by every interpretation in the repeating cycle.
+            while (entrances, aligned) != state:
+                other, entrances, aligned = _sh4_scan(text, entrances, aligned)
+                starts.intersection_update(other)
+            return starts
+        seen.add(state)
+        reopened, fill = entrances, aligned
 
 
-def _sh4_scan(text: CodeText, reopened: set[int]) -> tuple[set[int], set[int]]:
+def _sh4_scan(
+    text: CodeText, reopened: set[int], fill: set[int],
+) -> tuple[set[int], set[int], set[int]]:
     """Walk forward, marking PC-relative cells before their contents can be read as code."""
     words, base = text.words, text.base
     excluded = bytearray(len(words))  # literal cells and delay slots never become entrances
     skipped = bytearray(len(words))  # tentative gaps and padding may have a back edge
     targets, entries, starts = set(), set(), set()
     incoming = set()
+    possible_fill = set()
     short = 2  # distinguish a mov.w cell from a longword or a delay slot
 
     def reserve(address: int, width: int) -> None:
@@ -156,13 +166,17 @@ def _sh4_scan(text: CodeText, reopened: set[int]) -> tuple[set[int], set[int]]:
         if boundary:
             # Fill may precede a longword or align a known entry after a short literal.
             if pc not in incoming and pc not in reopened:
-                aligns_entry = excluded[index - 1] == short and pc not in targets and (
-                    pc + 2 in targets or pc + 2 in incoming
-                )
-                if pc % 4 and index + 1 < len(words) and (excluded[index + 1] or aligns_entry):
-                    excluded[index] = 1
-                    index += 1
-                    continue
+                if pc % 4 and index + 1 < len(words):
+                    aligns_entry = False
+                    if excluded[index - 1] == short and pc not in targets:
+                        aligns_entry = pc + 2 in targets or pc + 2 in incoming
+                        if not aligns_entry:
+                            possible_fill.add(pc)
+                            aligns_entry = pc in fill
+                    if excluded[index + 1] or aligns_entry:
+                        excluded[index] = 1
+                        index += 1
+                        continue
                 if word == 0 or (word == NOP and pc not in targets):
                     skipped[index] = word == NOP
                     index += 1
@@ -183,6 +197,11 @@ def _sh4_scan(text: CodeText, reopened: set[int]) -> tuple[set[int], set[int]]:
                     targets.add(value)
 
         if branch := branch_of(word, pc):
+            # The slot runs with the pre-transfer registers, even on a return.
+            if branch.delayed and index + 1 < len(words):
+                if r0 is not None and not excluded[index + 1]:
+                    follow_r0(words[index + 1], r0)
+                excluded[index + 1] = 1
             r0 = None
             if branch.target is not None and base <= branch.target < text.end:
                 if branch.is_call:
@@ -192,9 +211,6 @@ def _sh4_scan(text: CodeText, reopened: set[int]) -> tuple[set[int], set[int]]:
             if not branch.falls_through:
                 boundary = True
             first = None
-            # Neither a function entry nor a PC-relative load or branch belongs in a delay slot.
-            if branch.delayed and index + 1 < len(words):
-                excluded[index + 1] = 1
             index += 2 if branch.delayed else 1
             if branch.kind == "bra" and branch.target is not None and pc + 4 < branch.target < text.end:
                 # A forward jump can span other blocks or even whole functions. Skip only a
@@ -213,16 +229,22 @@ def _sh4_scan(text: CodeText, reopened: set[int]) -> tuple[set[int], set[int]]:
             first = None
         index += 1
 
-    missed = set()
-    for target in targets | incoming:
+    references = targets | incoming
+    # A call can name what looked like the delay slot of a branch in the fill.
+    aligned = {pc for pc in possible_fill if pc not in references and pc + 2 in references}
+    entrances = set()
+    for target in references:
         index = (target - base) // 2
         if excluded[index]:
             continue
         if skipped[index]:
-            missed.add(target)
-        elif target in targets and (index == 0 or target in entries or _sh4_frame(words[index])):
+            entrances.add(target)
+            continue
+        if target in reopened:
+            entrances.add(target)
+        if target in targets and (index == 0 or target in entries or _sh4_frame(words[index])):
             starts.add(target)
-    return starts, missed - reopened
+    return starts, entrances, aligned
 
 
 def _sh4_starts(image: BinaryImage) -> set[int]:
