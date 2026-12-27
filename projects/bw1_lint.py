@@ -22,7 +22,7 @@ import sys
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from functools import partial
+from functools import cache, partial
 from pathlib import Path, PurePosixPath
 
 if not __package__:  # run by its path: the folder above `projects` is what it is imported from
@@ -38,7 +38,7 @@ from projects.bw1_cli import BASE, add_bw1_commands
 from projects.bw1_coff_data import built_findings
 from projects.bw1_comments import COMMENTS
 from projects.bw1_data_lint import HeaderPlaces, check_wave_members, lint_bw1_data, placed_in, placed_in_headers
-from projects.bw1_layout import THIRD_PARTY
+from projects.bw1_layout import THIRD_PARTY, read_symbols
 from projects.bw1_mac_null import check_wave_mac_annotations, lint_bw1_mac_null
 from projects.bw1_project_copy import git_bytes
 from projects.waves import CONFIGURE, files_of_unit, sources_at
@@ -137,9 +137,10 @@ def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
         policy = checkout_policy(excuse)
         reports = lint_change(files, _manifest(change, folder), policy, before)
         if change.ref is None:
+            symbols = cache(read_symbols)
             for path, text in files.items():
                 if PurePosixPath(path).suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}:
-                    extra = built_findings(change.root, path, text, excuse)
+                    extra = built_findings(change.root, path, text, excuse, before=before.get(path), symbols=symbols)
                     reports[path] = LintReport((*reports[path].findings, *extra))
         return ChangeLint(change, change.newly_matching, reports)
 

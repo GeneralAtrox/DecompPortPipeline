@@ -62,8 +62,8 @@ def is_windows_only_path(
     return True
 
 
-def _eval_pp(expr: str, version: int) -> bool | None:
-    """Kleene 3-valued evaluation of `#if` `expr` in a Mac build at `version` (0..4)."""
+def _eval_pp(expr: str, version: int, *, windows: bool = False) -> bool | None:
+    """Evaluate a guard for Mac lint or an actual Windows build. Unknown conditions stay open."""
     text = _DEFINED.sub(lambda m: m[1] or m[2], expr)
     text = re.sub(r"!(?!=)", " not ", re.sub(r"(?<=\d)[uUlL]+\b", "", text).replace("&&", " and ").replace("||", " or ")).strip()
     try:
@@ -79,7 +79,11 @@ def _eval_pp(expr: str, version: int) -> bool | None:
             return True if True in vals else (False if all(v is False for v in vals) else None)
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
             return None if (v := walk(node.operand)) is None else not v
+        if windows and isinstance(node, ast.Constant) and isinstance(node.value, int):
+            return bool(node.value)
         if isinstance(node, ast.Name):
+            if windows:
+                return version == _VERSION_INDEX.get(node.id) if node.id.startswith("VERSION_BW1") else None
             return False if node.id in _WIN_MACROS else (True if node.id in _MAC_MACROS else (version == _VERSION_INDEX[node.id] if node.id in _VERSION_INDEX else None))
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and (fn := _AST_OPS.get(type(node.ops[0]))):
             l, r = node.left, node.comparators[0]

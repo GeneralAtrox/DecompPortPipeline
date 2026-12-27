@@ -160,17 +160,27 @@ class HeaderPlaces:
         return isinstance(finding, _DataFinding) and finding.external_name is not None and finding.external_name in self.names
 
     @cached_property
-    def names(self) -> frozenset[str]:
-        found = set()
+    def _places(self) -> tuple[frozenset[str], frozenset[str]]:
+        """Read the header iterator once. Internal definitions need no shared address."""
+        shared, private = set(), set()
         for path, text in self.headers:
-            if ("extern" in text or "static" in text) and ("BW1W" in text or "win1." in text):
+            if "static" in text or "extern" in text and ("BW1W" in text or "win1." in text):
                 source = _read(path, text)
                 for d in source.decls:
-                    if d.kind != "data" or internal(d) or not addressed(source, d):
-                        continue
-                    if extern_declaration(d) or d.in_class and _STATIC.search(d.head):
-                        found.add(d.qualified())
-        return frozenset(found)
+                    if not d.local and not d.in_class and _STATIC.search(d.head) and is_variable(d):
+                        private.add(d.qualified())
+                    elif d.kind == "data" and not internal(d) and addressed(source, d):
+                        if extern_declaration(d) or d.in_class and _STATIC.search(d.head):
+                            shared.add(d.qualified())
+        return frozenset(shared), frozenset(private)
+
+    @property
+    def names(self) -> frozenset[str]:
+        return self._places[0]
+
+    @property
+    def internal_names(self) -> frozenset[str]:
+        return self._places[1]
 
 
 def placed_in(headers: Iterable[tuple[str, str]]) -> HeaderPlaces:
