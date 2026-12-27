@@ -8,7 +8,12 @@ from __future__ import annotations
 import struct
 from bisect import bisect_left
 from collections.abc import Iterator
+from functools import cache
 
+from arch import get_adapter
+from arch.sh_code import CodeText
+from arch.sh_insns import NOP, branch_of, pool_load
+from arch.sh_values import written
 from formats.base import BinaryImage, FormatError, SectionView
 from formats.xenon_pe import XenonImage
 from symbols.code_xrefs import function_starts
@@ -16,7 +21,6 @@ from symbols.rtti import extract_rtti
 
 _PPC_BLR = 0x4E800020
 SH4_ARCHES = ("sh4_le", "sh4")  # the first is the name of the adapter
-_SH4_RTS, _SH4_NOP = 0x000B, 0x0009
 _X86_PADDING = (0xCC, 0x90)
 
 
@@ -87,73 +91,185 @@ def _sh4_saves(word: int) -> bool:
     return word & 0xFF0F == 0x2F06 or word in (0x4F22, 0x4F12)
 
 
-def _constants(code: list[int]) -> set[int]:
-    """Indexes of the words that the code around them loads, so they are not code themselves."""
-    found = set()
-    for index, word in enumerate(code):
-        if word >> 12 == 0xD:  # mov.l @(disp,pc),Rn
-            place = (index & ~1) + 2 + 2 * (word & 0xFF)
-            found |= {place, place + 1}
-        elif word >> 12 == 9:  # mov.w @(disp,pc),Rn
-            found.add(index + 2 + (word & 0xFF))
-    return found
+def _sh4_frame(word: int) -> bool:
+    return _sh4_saves(word) or word >> 8 == 0x7F  # add #imm,r15
 
 
-def _first_of(code: list[int], constants: set[int], index: int) -> int | None:
-    """The start of the function whose first saves are at `index`. A few instructions can come
-    before the saves; before those, another function ends."""
-    for first in range(index, max(2, index - 10), -1):
-        if first - 1 in constants or code[first - 2] == _SH4_RTS:
-            last = first
-            while last > 2 and (last - 1 in constants or code[last - 1] == 0):
-                last -= 1
-            for at in (last - 2, last - 3):
-                distance = code[at] & 0xFFF
-                if code[at] >> 12 == 0xA and at + 2 + distance - (distance >> 11 << 12) == first:
-                    return None  # the function branches around constants in its middle
-            while first < index and code[first] in (0, _SH4_NOP):
-                first += 1
-            return first
-    return None
+@cache
+def _sh4_instruction(word: int) -> bool:
+    """The SH-4 decoder returns a data directive for an invalid halfword."""
+    decoded = get_adapter("sh4_le").disasm(word.to_bytes(2, "little"))
+    return bool(decoded) and not decoded[0].mnemonic.startswith(".")
+
+
+def _sh4_section(text: CodeText) -> set[int]:
+    """Rebuild both entrances and alignment from references still decoded as code."""
+    reopened: set[int] = set()
+    fill: set[int] = set()
+    seen = set()
+    while True:
+        state = frozenset(reopened), frozenset(fill)
+        starts, entrances, aligned = _sh4_scan(text, reopened, fill)
+        if entrances == reopened and aligned == fill:
+            return starts
+        if state in seen:
+            # A load can turn its only supporting branch into data. Keep just the
+            # starts shared by every interpretation in the repeating cycle.
+            while (entrances, aligned) != state:
+                other, entrances, aligned = _sh4_scan(text, entrances, aligned)
+                starts.intersection_update(other)
+            return starts
+        seen.add(state)
+        reopened, fill = entrances, aligned
+
+
+def _sh4_scan(
+    text: CodeText, reopened: set[int], fill: set[int],
+) -> tuple[set[int], set[int], set[int]]:
+    """Walk forward, marking PC-relative cells before their contents can be read as code."""
+    words, base = text.words, text.base
+    excluded = bytearray(len(words))  # literal cells and delay slots never become entrances
+    skipped = bytearray(len(words))  # tentative gaps and padding may have a back edge
+    targets, entries, starts = set(), set(), set()
+    incoming = set()
+    possible_fill = set()
+    short = 2  # distinguish a mov.w cell from a longword or a delay slot
+
+    def reserve(address: int, width: int) -> None:
+        place = (address - base) // 2
+        end = (address + width - base + 1) // 2
+        for at in range(place, min(len(words), end)):
+            excluded[at] = short if width == 2 else 1
+
+    def follow_r0(word: int, address: int) -> int | None:
+        # Read the cell before discarding the address for a load whose destination is r0.
+        if word & 0xF0FF in (0x6000, 0x6001, 0x6002, 0x6004, 0x6005, 0x6006):
+            width = 1 << (word & 3)  # mov.b/w/l @r0,Rn or @r0+,Rn
+            reserve(address, width)
+            if word & 4:
+                address += width
+        elif word & 0xF0F0 == 0x5000:  # mov.l @(disp,r0),Rn
+            reserve(address + 4 * (word & 15), 4)
+        elif word & 0xFFF0 in (0x8400, 0x8500):  # mov.b/w @(disp,r0),r0
+            width = 2 if word & 0x100 else 1
+            reserve(address + width * (word & 15), width)
+        return None if written(word) == 0 else address
+
+    def has_flow(at: int) -> bool:
+        address = base + 2 * at
+        return not excluded[at] and (
+            address in incoming or address in targets or branch_of(words[at], address) is not None
+        )
+
+    r0 = None  # address from mova, valid only along straight-line code
+    boundary = False
+    first = None
+    index = 0
+    while index < len(words):
+        pc, word = base + 2 * index, words[index]
+        if excluded[index]:
+            r0 = None
+            boundary = True
+            index += 1
+            continue
+        if boundary:
+            # Fill may precede a longword or align a known entry after a short literal.
+            if pc not in incoming and pc not in reopened:
+                if pc % 4 and index + 1 < len(words):
+                    aligns_entry = False
+                    # Neither an earlier nor a later reference can align an invalid opcode.
+                    if (
+                        excluded[index - 1] == short and pc not in targets
+                        and _sh4_instruction(words[index + 1])
+                    ):
+                        aligns_entry = pc + 2 in targets or pc + 2 in incoming
+                        if not aligns_entry:
+                            possible_fill.add(pc)
+                            aligns_entry = pc in fill
+                    if excluded[index + 1] or aligns_entry:
+                        excluded[index] = 1
+                        index += 1
+                        continue
+                if word == 0 or (word == NOP and pc not in targets):
+                    skipped[index] = word == NOP
+                    index += 1
+                    continue
+            # Even after ordinary zero or nop padding, a call or nearby frame
+            # can only establish an entry at a decodable instruction.
+            boundary = False
+            first = None
+            if _sh4_instruction(word):
+                entries.add(pc)
+                if pc not in incoming and pc not in reopened:
+                    first = index
+
+        if r0 is not None:
+            r0 = follow_r0(word, r0)
+        if load := pool_load(word, pc):
+            reserve(load.address, load.width or 4)
+            if load.kind == "mova":
+                r0 = load.address
+            if load.kind == "mov.l":
+                value = text.read(load.address, 4)
+                if value is not None and base <= value < text.end and not value % 2:
+                    targets.add(value)
+
+        if branch := branch_of(word, pc):
+            # The slot runs with the pre-transfer registers, even on a return.
+            if branch.delayed and index + 1 < len(words):
+                if r0 is not None and not excluded[index + 1]:
+                    follow_r0(words[index + 1], r0)
+                excluded[index + 1] = 1
+            r0 = None
+            if branch.target is not None and base <= branch.target < text.end:
+                if branch.is_call:
+                    targets.add(branch.target)
+                else:
+                    incoming.add(branch.target)
+            if not branch.falls_through:
+                boundary = True
+            first = None
+            index += 2 if branch.delayed else 1
+            if branch.kind == "bra" and branch.target is not None and pc + 4 < branch.target < text.end:
+                # A forward jump can span other blocks or even whole functions. Skip only a
+                # straight-line gap without another entrance. Leave pools out of this check too.
+                stop = (branch.target - base) // 2
+                if not any(map(has_flow, range(index, stop))):
+                    # A back edge can enter partway through. Leave the dead prefix alone.
+                    stop = next((i for i in range(index, stop) if base + 2 * i in reopened), stop)
+                    skipped[index:stop] = b"\x01" * (stop - index)
+                    index = stop
+            continue
+
+        if first is not None and index - first < 10 and _sh4_saves(word):
+            if index + 1 < len(words) and not excluded[index + 1] and _sh4_frame(words[index + 1]):
+                starts.add(base + 2 * first)
+            first = None
+        index += 1
+
+    references = targets | incoming
+    # A call can name what looked like the delay slot of a branch in the fill.
+    aligned = {pc for pc in possible_fill if pc not in references and pc + 2 in references}
+    entrances = set()
+    for target in references:
+        index = (target - base) // 2
+        if excluded[index]:
+            continue
+        if skipped[index]:
+            entrances.add(target)
+            continue
+        if target in reopened:
+            entrances.add(target)
+        if target in targets and (index == 0 or target in entries or _sh4_frame(words[index])):
+            starts.add(target)
+    return starts, entrances, aligned
 
 
 def _sh4_starts(image: BinaryImage) -> set[int]:
-    """What looks like the start of a function, and is referred to or follows another one."""
     found = set()
     for section in image.sections:
-        if not section.executable:
-            continue
-        code, base = _words(section, "<H"), section.va
-        constants = _constants(code)
-
-        def is_start(va: int) -> bool:
-            index = (va - base) // 2
-            if va & 1 or not 3 <= index < len(code):
-                return va == base
-            word = code[index]
-            saves = _sh4_saves(word) or word >> 8 == 0x7F
-            before = code[index - 3 : index]
-            returned = before[-2] == _SH4_RTS  # with its delay slot, and perhaps padding
-            return saves or returned or before[0] == _SH4_RTS and before[-1] == _SH4_NOP
-
-        for index, word in enumerate(code):
-            if _sh4_saves(word) and 3 <= index < len(code) - 1:
-                after = _sh4_saves(code[index + 1]) or code[index + 1] >> 8 == 0x7F
-                if after and not _sh4_saves(code[index - 1]):
-                    first = _first_of(code, constants, index)
-                    if first is not None:
-                        found.add(base + 2 * first)
-            if word >> 12 == 0xD:  # mov.l @(disp,pc),Rn: the constant may be a function
-                place = (index & ~1) + 2 + 2 * (word & 0xFF)
-                if place + 1 < len(code):
-                    value = code[place] | code[place + 1] << 16
-                    if base <= value < base + section.size and is_start(value):
-                        found.add(value)
-            elif word >> 12 == 0xB:
-                offset = word & 0xFFF
-                place = index + 2 + offset - ((offset & 0x800) << 1)
-                if 0 <= place < len(code) and is_start(base + 2 * place):
-                    found.add(base + 2 * place)
+        if section.executable:
+            found.update(_sh4_section(CodeText(section.data, section.va, "<")))
     return found
 
 

@@ -15,7 +15,7 @@ from formats.pe_coff import parse_pe
 from formats.xenon_pdata import parse_pdata
 from formats.xenon_pe import XenonImage
 from symbols.function_ranges import LostFunctionsError, function_ranges
-from symbols.function_starts import find_starts, fixed_registers
+from symbols.function_starts import find_starts, fixed_registers, flat_image
 from symbols.plant_report import PlantReport, judge_plants
 
 BASE, TEXT_VA, RDATA_VA, DATA_VA = 0x400000, 0x401000, 0x402000, 0x403000
@@ -155,6 +155,11 @@ def _accepted(parse, table: bytes) -> bool:
     return True
 
 
+def _sh4_offsets(*words: int, base: int = 0x8C010000) -> set[int]:
+    code = struct.pack(f"<{len(words)}H", *words)
+    return {va - base for va in find_starts(flat_image(code, base, "sh4", "plant"))}
+
+
 def run_range_plants() -> PlantReport:
     from core.onboard_symbols import _Unifier
 
@@ -169,7 +174,43 @@ def run_range_plants() -> PlantReport:
     plain, beside = program(name="plain", entry=None), program(extra=CODE_FLAGS)
     stub = DATA_VA + 0x1000
     labels = [va + LABEL for va in SIZES]
+    ret, nop, pr, r8 = 0x000B, 0x0009, 0x4F22, 0x2F86
     faults = {
+        "SH-4 mov.l pool saves": bool(_sh4_offsets(0xD001, ret, nop, 0, pr, r8, ret, nop)),
+        "SH-4 mov.w pool saves": bool(_sh4_offsets(0x9002, 0x9102, ret, nop, pr, r8, ret, nop)),
+        "SH-4 mova pool saves": bool(_sh4_offsets(0xC701, nop, ret, nop, pr, r8, ret, nop)),
+        "SH-4 bsr in pool": bool(_sh4_offsets(0xD001, nop, ret, nop, 0xB002, 0, nop, nop, pr, ret, nop)),
+        "SH-4 bsr in alignment fill": bool(_sh4_offsets(0xD001, ret, nop, 0xB003, 0, 0, nop, nop, pr, ret, nop)),
+        "SH-4 bra around inline pool": bool(_sh4_offsets(0xD001, 0xA003, nop, 0, pr, r8, pr, r8, ret, nop)),
+        "SH-4 pool reached by back edge": _sh4_offsets(
+            0xA002, nop, 0xD002, nop, 0x4110, 0x8BFB, ret, nop, pr, r8, pr, r8, ret, nop
+        ) != {20},
+        "SH-4 back edge in a newly found literal": _sh4_offsets(
+            0xA002, nop, 0xD003, 0xD002, 0x4110, 0x8BFC, ret, nop, 0xAFF8, nop, pr, r8, ret, nop
+        ) != {20},
+        "SH-4 fill before backward call target": any(
+            _sh4_offsets(0x9002, ret, nop, 0, 0x1234, fill, pr, r8, ret, nop, 0xBFFA, nop) != {12}
+            for fill in (0xA000, 0xB000, pr, nop)
+        ),
+        "SH-4 backward call to aligned data": bool(_sh4_offsets(
+            0x9002, ret, nop, 0, 0x1234, 0x8C31, 0x0020, 0xBFFD, nop
+        )),
+        "SH-4 mova table read in return slot": any(
+            _sh4_offsets(0xC701, a, ret, b, 0x1234, 0x5678, pr, r8, pr, r8, ret, nop) != {16}
+            for a, b in ((0x6106, 0x6002), (0x6102, 0x5001))
+        ),
+        "SH-4 fill after short literal": any(
+            _sh4_offsets(0xD001, 0x9103, ret, nop, 16, 0x8C01, 0x1234, fill, pr, r8, ret, nop) != {16}
+            for fill in (0xB000, 0xA000, pr, nop)
+        ),
+        "SH-4 pointer to leading nop": _sh4_offsets(
+            0xD001, nop, ret, nop, 12, 0x8C01, nop, 0xE001, ret, nop
+        ) != {12},
+        "SH-4 bsr to leading nop": _sh4_offsets(0xB004, nop, ret, nop, 0, 0, nop, 0xE001, ret, nop) != {12},
+        "SH-4 second mova literal": any(
+            _sh4_offsets(0xC702, a, b, 0x301C, ret, nop, 0x1234, 0x5678, pr, r8, pr, r8, ret, nop) != {20}
+            for a, b in ((0x6106, 0x6002), (0x6102, 0x5001))
+        ),
         "Xenon SDA scan": any(value is not None for value in registers),
         "Xenon split or shortened record": dict(function_ranges(image, labels_in_pdata)) != expected,
         "Xenon false leaf or exception header": find_starts(image) != set(expected),
@@ -209,6 +250,11 @@ def run_range_plants() -> PlantReport:
         "functions lost, though a label lies in code": _is_silent(beside, SIZES, [stub]),
     }
     controls = {
+        "SH-4 after bra-shaped data": _sh4_offsets(0xD001, nop, ret, nop, 0xA000, r8, pr, r8, ret, nop) == {12},
+        "SH-4 after one word": _sh4_offsets(0x9002, nop, ret, nop, pr, pr, r8, ret, nop) == {10},
+        "SH-4 indirect leaf": _sh4_offsets(0xD001, nop, ret, nop, 12, 0x8C01, 0xE001, ret, nop) == {12},
+        "SH-4 bsr to leaf": _sh4_offsets(0xB006, nop, 0xD001, ret, nop, 0, 0, 0, 0xE001, ret, nop) == {16},
+        "SH-4 PC aligned by VA": _sh4_offsets(0xD001, ret, nop, pr, r8, pr, r8, ret, nop, base=0x8C010002) == {10},
         "Xenon leaves and exact records": dict(function_ranges(image, {})) == expected,
         "SDA pattern would match on GameCube": fixed_registers(replace(image, arch="ppc_32_be"))
         == {2: 0x80001000, 13: 0x80002000},

@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import re
+import struct
 import time
 from collections import defaultdict
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 
@@ -36,6 +38,90 @@ SKIES_DC = REPO / ".work/truth/skies_us_1ST_READ.BIN"
 
 SDK_LIMIT_S = 25.0
 MIN_PRECISION = 0.99
+
+
+@plant
+@pytest.mark.parametrize("arch", ["sh4", "sh4_le"])
+@pytest.mark.parametrize(
+    "words,expected",
+    [
+        # The two halves of a longword and adjacent short literals look like a frame.
+        ((0xD001, 11, 9, 0, 0x4F22, 0x2F86, 11, 9), set()),
+        ((0x9002, 0x9102, 11, 9, 0x4F22, 0x2F86, 11, 9), set()),
+        ((0xC701, 9, 11, 9, 0x4F22, 0x2F86, 11, 9), set()),
+        # Branches in alignment fill and in the high half of a literal aim at a lone save.
+        ((0xD001, 11, 9, 0xB003, 0, 0xB001, 9, 9, 0x4F22, 11, 9), set()),
+        # A real call and a real pointer both aim inside a pool.
+        ((0xB004, 9, 0xD001, 11, 9, 0, 0x4F22, 0x2F86, 11, 9), set()),
+        ((0xD001, 0xD102, 11, 9, 12, 0x8C01, 0x4F22, 0x2F86, 11, 9), set()),
+        # A load-shaped constant cannot hide the real prologue that follows.
+        ((0xD001, 9, 11, 9, 0xD000, 0x2F86, 0x4F22, 0x2F86, 11, 9), {12}),
+        ((0x9002, 9, 11, 9, 0x4F22, 0x4F22, 0x2F86, 11, 9), {10}),
+        # A local bra jumps over the pool. A backward bsr instead names a leaf after it.
+        ((0xD001, 0xA003, 9, 0, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), set()),
+        ((0xD001, 9, 11, 9, 0, 0, 0xE001, 11, 9, 0xBFFB, 9), {12}),
+        # A dead load after bra cannot turn the next function into a pool.
+        ((0xA002, 9, 0xD001, 9, 11, 9, 0x4F22, 0x2F86, 11, 9), {12}),
+        # A forward bra can span a block reached by a later back edge, its pool and a real frame.
+        ((0xA00A, 9, 0xD001, 11, 9, 0, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9, 0xAFF4, 9), {16}),
+        # A back edge enters the gap, but a dead load before its destination stays dead.
+        ((0xA002, 9, 0xD002, 9, 0x4110, 0x8BFB, 11, 9, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), {20}),
+        ((0xA002, 9, 0xD002, 9, 0x4110, 0x8BFC, 11, 9, 0x4F22, 0x2F86, 11, 9), {16}),
+        # bf reaches the second load. Its literal looks like a bra to the dead first load.
+        ((0xA002, 9, 0xD003, 0xD002, 0x4110, 0x8BFC, 11, 9, 0xAFF8, 9, 0x4F22, 0x2F86, 11, 9), {20}),
+        # Without bf the only edge cancels itself. Only the last frame is unambiguous.
+        ((0xA002, 9, 0xD003, 0xD002, 0x4110, 9, 11, 9, 0xAFF8, 9,
+          0x4F22, 0x2F86, 11, 9, 0x4F22, 0x2F86, 11, 9), {28}),
+        # A later bsr establishes the alignment even if the fill would claim its target as a slot.
+        *[
+            ((0x9002, 11, 9, 0, 0x1234, fill, 0x4F22, 0x2F86, 11, 9, 0xBFFA, 9), {12})
+            for fill in (0xA000, 0xB000, 0x4F22, 9)
+        ],
+        # A backward bsr cannot turn an undecodable halfword into an aligned entry.
+        *[
+            ((0x9002, 11, 9, 0, 0x1234, fill, word, 0xBFFD, 9), expected)
+            for fill in (0x8C31, 0xA000, 9)
+            for word, expected in ((0x0020, set()), (0xFFFF, set()), (0xE001, {12}))
+        ],
+        # Treating the preceding mov.l as fill would expose its pool as a frame.
+        ((0x9002, 11, 9, 0, 0x1234, 0xD003, 0x0020, 0xBFFD, 9, 11, 9, 0, 0x4F22, 0x2F86, 11, 9), set()),
+        # A nearby frame cannot lend an invalid entry its prologue either.
+        ((0x9002, 11, 9, 0, 0x1234, 9, 0x0020, 0x4F22, 0x2F86, 11, 9, 0xBFF9, 9), set()),
+        # A halfword aligns the known entry after a short literal. Its bits have no meaning.
+        *[
+            ((0xD001, 0x9103, 11, 9, 16, 0x8C01, 0x1234, fill, 0x4F22, 0x2F86, 11, 9), {16})
+            for fill in (0xB000, 0xA000, 0x4F22, 9)
+        ],
+        # A pointer, a forward call and a backward call each name the leading nop.
+        ((0xD001, 9, 11, 9, 12, 0x8C01, 9, 0xE001, 11, 9), {12}),
+        ((0xB004, 9, 11, 9, 0, 0, 9, 0xE001, 11, 9), {12}),
+        ((11, 9, 9, 0xE001, 11, 9, 0xBFFA, 9), {4}),
+        # mova followed by postincrement or a scaled displacement reads two longwords.
+        *[
+            ((0xC702, a, b, 0x301C, 11, 9, 0x1234, 0x5678, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), {20})
+            for a, b in ((0x6106, 0x6002), (0x6102, 0x5001))
+        ],
+        # The slot still reads through r0 before rts, bra, jmp, bf/s, bt/s, bsr or jsr transfers.
+        *[
+            ((0xC701, a, branch, b, 0x1234, 0x5678, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), {16})
+            for branch in (11, 0xA008, 0x412B, 0x8F08, 0x8D08, 0xB008, 0x410B)
+            for a, b in ((0x6106, 0x6002), (0x6102, 0x5001), (0x6106, 0x6206))
+        ],
+        # Two postincrement word loads advance by four bytes. The last word is data too.
+        ((0xC702, 0x6105, 0x6205, 0x6001, 11, 9, 0, 0, 0x4F22, 0x4F22, 0x2F86, 11, 9), {18}),
+        # The same displacement after overwriting r0 or crossing a call is unrelated.
+        ((0xC702, 0x6002, 0x5101, 9, 11, 9, 0, 0, 0x4F22, 0x2F86, 11, 9), {16}),
+        ((0xC702, 0xE000, 0x5101, 9, 11, 9, 0, 0, 0x4F22, 0x2F86, 11, 9), {16}),
+        ((0xC702, 0x410B, 9, 0x5101, 11, 9, 0, 0, 0x4F22, 0x2F86, 11, 9), {16}),
+        # jsr @r0 uses a pointer from the pool.
+        ((0xD002, 0x400B, 9, 11, 9, 0, 16, 0x8C01, 0xE001, 11, 9), {16}),
+    ],
+)
+def test_sh4_pool_exclusion_and_real_entries(arch, words, expected):
+    base = 0x8C010000
+    code = struct.pack(f"<{len(words)}H", *words)
+    image = replace(flat_image(code, base, arch, "synthetic"), arch=arch)
+    assert find_starts(image) == {base + offset for offset in expected}
 
 
 @plant

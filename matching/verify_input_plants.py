@@ -352,7 +352,7 @@ def _section(code: bytes) -> SectionView:
 
 def _file_controls(files: _Files) -> Checks:
     one, both = files.hint("good.txt"), files.hint("good.txt", "a.bin", "b.bin")
-    code, at = _SH4[:8] + struct.pack("<5H", 0x2FE6, 0x4F22, 0, 0x000B, 0x0009), _DC + 8
+    code, at = _SH4 + struct.pack("<5H", 0x2FE6, 0x4F22, 0, 0x000B, 0x0009), _DC + len(_SH4)
     return {
         "constant of a .dol in a listed `.rodata`": lambda: files.loads_constant("one.dol")[0],
         "constant without a name": lambda: (

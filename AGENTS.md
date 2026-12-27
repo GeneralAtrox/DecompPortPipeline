@@ -11,6 +11,7 @@ Notes below catalogue the existing decompilation repositories, symbol libraries,
 ## Safety & Clean-Room Rules
 
 - **Clean-room truth clones:** Repos in `C:\Projects\Phangrade\External` that contain a `CLEANROOM.md` (`ac-decomp`, `halo2-decompiled`, `lom-decomp`, `melee`, `nfsu2-gba`, `pikmin`, `pikmin2`, `pso-decomp`, `radiant-dawn-decomp`, `rb3-xenon`, `smt4-decomp`, `so3-decomp`, `tlg`, `tp`, `White-Knight-Chronicles-2-JP-Byte-Match`, `xc2-decomp`) are **test truth only**. Do not copy their C, names, or types into DecompPipeline, and never pass them as hints to agents or translators.
+- **Dreamcast methodology only.** `consolesplayingconsoles/dc-decomp-kickoff` at `0460f009` has a `CLEANROOM.md` and attribution and noncommercial terms. Never import its code, names or types, including as hints. The installed Katana R9 has SHC 5.1 Release 04 despite the upstream Release 08 label. R10.1 has Release 11. We adopted SH-4 pool exclusion and an opt-in little-endian SHC profile. Relaxed SDK pool comparisons, mixed ASM+C and behavioral agreement cannot establish exact matches.
 - **Shipped binaries / PDB libraries:** Treat all `.exe`/`.dll`/binary artifacts in `Laptop2`'s PDB library and `C:\Projects\Phangrade` as **read-only static-analysis data — never execute them**.
 - **Custom local branches:** Do not blindly pull/overwrite `dp-fixes` branches on `dcrecomp`, `xboxrecomp`, or `XenonRecomp`.
 

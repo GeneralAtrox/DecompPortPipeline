@@ -42,6 +42,11 @@ TARGETS = {
     "shc": (("-cpu=sh2", "-cpu=sh1"), ("-endian=big",)),
     "gnu_sh": (("-m2", "-m1"), ("-mb",)),
 }
+FIXED_FLAGS = {name: tuple(group[0] for group in groups) for name, groups in TARGETS.items()}
+DREAMCAST_SHC_FLAGS = (
+    "-cpu=sh4", "-endian=little", "-fpu=single", "-division=cpu", "-round=nearest",
+    "-pic=0", "-macsave=0", "-optimize=1", "-size", "-string=const", "-section=p=P,c=C,d=D,b=B",
+)  # fmt: skip
 MAX_FOLDER = 32
 _TOOLS, _HEADERS, _SYSTEM, _SCRATCH = "b", "i", "h", "t"
 # From a folder that has the headers of a whole kit too, only what belongs to the compiler
@@ -70,6 +75,12 @@ class Sh2Compiler:
     files: tuple[Path, ...]  # the program to start first; a later file replaces one of its name
     stamp: str = ""
     headers: tuple[tuple[str, Path], ...] = ()  # its own, by the name in `#include <...>`
+
+    def dreamcast_flags(self, *, align16: bool = False) -> tuple[str, ...]:
+        """Pass as `fixed=compiler.dreamcast_flags()` to replace the default SH-2 target."""
+        if self.family != "shc":
+            raise ValueError("the Dreamcast SHC profile requires SHC")
+        return DREAMCAST_SHC_FLAGS + (("-align16",) if align16 else ())
 
 
 @dataclass(frozen=True)
@@ -150,11 +161,13 @@ def installed_compilers(
     return found, missing
 
 
-def check_flags(flags: Sequence[str], family: str | None = None) -> None:
+def check_flags(flags: Sequence[str], family: str | None = None, *, allow_dreamcast: bool = False) -> None:
     """Flags may only choose how code is made: none names a file or a folder. The CPU must be one of
     the Saturn's, the byte order big, and neither given in two ways. Without `family`, the flags of
-    either one will do."""
+    either one will do. Opt-in Dreamcast SH-4 SHC profiles pass `allow_dreamcast=True`."""
     groups = [group for name in ([family] if family else FAMILIES) for group in TARGETS[name]]
+    if allow_dreamcast and family in (None, "shc"):
+        groups = [(*g, "-cpu=sh4") if "-cpu=sh2" in g else (*g, "-endian=little") if "-endian=big" in g else g for g in groups]
     for flag in flags:
         if not _FLAG.fullmatch(flag) or _REFUSED_FLAG.fullmatch(flag):
             raise ValueError(f"flag {flag!r} is not allowed for a SuperH compiler")
@@ -169,7 +182,8 @@ def check_flags(flags: Sequence[str], family: str | None = None) -> None:
 def full_flags(family: str, flags: Sequence[str], fixed: Sequence[str] | None = None) -> tuple[str, ...]:
     """All flags of a command: the CPU and the byte order first, each once, then the others. What
     `flags` do not choose is the default, or is left to the compiler if `fixed` is given."""
-    check_flags([*(fixed or ()), *flags], family)
+    dreamcast = fixed is not None and family == "shc" and set(DREAMCAST_SHC_FLAGS) <= set(fixed)
+    check_flags([*(fixed or ()), *flags], family, allow_dreamcast=dreamcast)
     if fixed is not None:
         return (*fixed, *flags)
     chosen = [next((f for f in group if f in flags), group[0]) for group in TARGETS[family]]
