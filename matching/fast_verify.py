@@ -21,7 +21,7 @@ from arch.sh import ShAdapter, placement_errors
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
-from matching.address_proof import KnownSymbols
+from matching.address_proof import KnownSymbols, object_resolver
 from matching.alignment import Alignment, Listing, MismatchClass, align, diff_lines
 from matching.linked_target import SMALL_DATA_KIND, SMALL_DATA_REGISTERS, LinkedTarget, small_data_register
 from matching.mismatch import semantic_excess
@@ -53,8 +53,8 @@ class _Side:
         if is_code and record.arch == "ppc_32_be":
             self.relocs = tuple(checked_instruction_sites(self.code, self.relocs, linked=record.linked))
         if isinstance(adapter, ShAdapter):
-            self.relocs = adapter.checked_sites(self.code, record.va, self.relocs, is_code,
-                                                resolve=stated_address if record.linked else None)
+            resolve = stated_address if record.linked else object_resolver(record, known)
+            self.relocs = adapter.checked_sites(self.code, record.va, self.relocs, is_code, resolve=resolve)
         self.masked = self._without_fields(self.code)
 
     def _without_fields(self, code: bytes) -> bytes:
@@ -203,13 +203,15 @@ def verify_slice(
     if target.size != compiled.size:
         target, compiled = _without_alignment(target), _without_alignment(compiled)
     same_arch = target.arch == compiled.arch
+    known = None if target.linked else known_symbols
+    if known and target.arch in ("sh2_be", "sh4_le"):
+        sides = None  # SuperH branch reachability depends on the map as well as the target.
     ours = sides.get(target) if sides is not None else None
     if ours is None:
-        ours = _Side(target, arch_adapter or get_adapter(target.arch), is_code=target.executable)
+        ours = _Side(target, arch_adapter or get_adapter(target.arch), is_code=target.executable, known=known)
         if sides is not None:
             sides[target] = ours
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
-    known = None if target.linked else known_symbols
     theirs = _Side(compiled, adapter, is_code=compiled.executable, known=known)
     same_bytes = same_arch and ours.masked == theirs.masked
     found = _compare_references(ours, theirs)

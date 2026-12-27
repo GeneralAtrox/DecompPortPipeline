@@ -7,10 +7,10 @@ but only where neither name leaves open which variable is meant.
 """
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from typing import NamedTuple
 
-from core.schema import RelocSite
+from core.schema import RelocSite, SliceRecord
 from formats.base import READ_ONLY_NAMES, WRITABLE_NAMES
 
 
@@ -43,6 +43,26 @@ STORAGE = {
 }  # fmt: skip
 _CODE_SECTIONS = (".text", ".init", ".fini", ".code", "text", "code")
 _DATA_KINDS = {"data", "vtable", "rtti"}
+
+
+def object_resolver(record: SliceRecord, known: KnownSymbols | None) -> Callable[[str], int | None] | None:
+    """Translate linked symbol addresses to the coordinates of an object slice."""
+    if not known:
+        return None
+
+    def unique(name: str) -> int | None:
+        addresses = {place.va for place in known.get(name, ())}
+        return addresses.pop() if len(addresses) == 1 else None
+
+    start = unique(record.symbol_id)
+    if start is None:
+        return None
+
+    def resolve(name: str) -> int | None:
+        address = unique(name)
+        return None if address is None else record.va + address - start
+
+    return resolve
 
 
 def _storage(site: RelocSite, place: Place) -> str | None:

@@ -154,11 +154,15 @@ class ShAdapter(ArchAdapter):
     def _branch_targets(
         self, text: CodeText, sites: Sequence[RelocSite], resolve: Callable[[str], int | None] | None,
     ) -> dict[int, tuple[int, ...]]:
-        """A resolved relocation replaces the displacement, even in an image awaiting fixups."""
-        targets = {}
+        """A relocated branch never uses its encoded displacement, even without a known symbol."""
+        targets: dict[int, tuple[int, ...]] = {}
         for site in sites:
             pc = text.base + site.offset
-            if pc >= text.end or pc % 2 or site.kind not in BRANCH_KINDS or site.target_kind == "invalid":
+            if site.kind not in BRANCH_KINDS or not text.base <= pc < text.end or pc % 2:
+                continue
+            # An empty entry suppresses follow's default edge to the unpatched displacement.
+            targets[pc] = ()
+            if site.target_kind == "invalid":
                 continue
             if site.target_kind == "self":
                 anchor = text.base
@@ -167,10 +171,7 @@ class ShAdapter(ArchAdapter):
             if anchor is None:
                 continue
             dest = (anchor + site.addend) & 0xFFFFFFFF
-            if dest % 2:
-                continue
-            branch = branch_of(text.words[site.offset // 2], pc)
-            if branch and branch.target is not None:
+            if text.base <= dest < text.end and not dest % 2:
                 targets[pc] = (dest,)
         return targets
 

@@ -8,19 +8,24 @@ from core.schema import RelocSite
 from formats.base import address_site
 from formats.elf import parse_elf_object
 from formats.elf_sh import SH_KINDS
-from matching.fast_verify import LinkedTarget, verify_object_against_target
+from matching.address_proof import Place
+from matching.fast_verify import LinkedTarget, verify_object_against_target, verify_slice
 from matching.sh_fixtures import Content, Reloc, write_elf
 from tests.test_sega_rank10 import ARCHES, BASE, code, image
 from tests.test_sega_rank10_r2 import BRANCHES, DATA, WORK, candidate, check
 
 
-def parsed(arch, raw, branch, kind, call):
+def parsed(arch, raw, branch, kind, call, *, define_g=False):
     """Use real ELF32 RELA rows. Cancel the data field so only its instruction bytes differ."""
     order = "big" if arch == "sh2_be" else "little"
     endian = ">" if order == "big" else "<"
     value = int.from_bytes(raw[8:12], order, signed=True)
     rows = (call, Reloc(8, "work", -value))
-    data = bytearray(write_elf(Content(raw, {"f": 0}, relocs=rows), endian))
+    functions = {"f": 0}
+    if define_g:
+        functions["g"] = 32
+        raw = raw.ljust(32, b"\0") + code(arch, "000b 0009")
+    data = bytearray(write_elf(Content(raw, functions, relocs=rows), endian))
     headers = struct.unpack_from(endian + "I", data, 32)[0]
     rela = struct.unpack_from(endian + "I", data, headers + 4 * 40 + 16)[0]
     # The fixture writer defaults to DIR32. Replace just the type byte of each r_info.
@@ -82,3 +87,37 @@ def test_r3_2(arch, kind, source, mode):
         check(obj, target(12), valid=True)
         # A genuine branch to the pool still fails, whether encoded or recorded by the loader.
         check(obj, target(8))
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+@pytest.mark.parametrize("kind", DATA)
+@pytest.mark.parametrize("define_g", [False, True], ids=["external", "same-section"])
+def test_r4_1(arch, kind, define_g):
+    # A000 would branch into the pool at +8. The relocation goes to g outside f.
+    raw = code(arch, "d101 0009 a000 0009 0000 0000 000b 0009")
+    branch = "R_SH_IND12W"
+    obj = parsed(arch, raw, branch, kind, Reloc(4, "g", -4), define_g=define_g)
+    site = obj.slice_symbol("f").relocs[0]
+    target_kind = "function" if define_g else "extern"
+    assert (site.target_kind, site.target_name, site.addend) == (target_kind, "g", 0)
+    img = pending(arch, raw, 4, branch, 32, kind).image
+    target = LinkedTarget(img, {"work": WORK, "g": BASE + 32})
+    report = verify_object_against_target(target, obj, "f", va=BASE, size=len(raw))
+    assert report.verified and report.match_ratio == 1, report
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+@pytest.mark.parametrize("kind", DATA)
+def test_r4_1_known_symbol(arch, kind):
+    # The BSR goes to g+4. Only a symbol map places g relative to f in these objects.
+    def record(value):
+        raw = code(arch, "b000 0009 000b 0009 " + value + " 000b 0009")
+        return parsed(arch, raw, "R_SH_IND12W", kind, Reloc(0, "g", 0)).slice_symbol("f")
+
+    before, after = record("e000"), record("e001")
+    sides = {}
+    known = {"f": [Place(BASE, before.size)], "g": [Place(BASE + 4, 0)]}
+    report = verify_slice(before, after, sides=sides, known_symbols=known)
+    assert not report.verified and not report.exact_relocs and report.match_ratio < 1, report
+    known["g"] = [Place(BASE + 32, 0)]
+    assert verify_slice(before, after, sides=sides, known_symbols=known).verified
