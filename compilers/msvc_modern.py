@@ -4,10 +4,13 @@ from __future__ import annotations
 import re
 import struct
 
+import capstone as cs
+
 from compilers.clues import Clue
 from compilers.rich import object_tool, xenon_compiler_id, xenon_objects
 from formats import xbox_xbe_xex
-from formats.base import FormatError
+from formats.base import BinaryImage, FormatError
+from formats.pe_coff import parse_pe
 from formats.object_unit import ObjectUnit
 
 # The linker that ships with a compiler; a program is usually linked by its own compiler's.
@@ -129,3 +132,76 @@ def _xbe_libraries(data: bytes) -> dict[str, int]:
         return {row[0].rstrip(b"\0").decode("ascii"): row[3] for row in rows}
     except UnicodeDecodeError as error:
         raise FormatError(f"damaged .xbe library list: {error}") from error
+
+
+_ENTRY = {alias: full for full, *aliases in (
+    ("eax", "ax", "al", "ah"), ("ebx", "bx", "bl", "bh"), ("esi", "si"), ("edi", "di")
+) for alias in (full, *aliases)}
+
+
+def _entry_read(decoder: cs.Cs, code: bytes, start: int) -> bool:
+    """Inspect only the entry block. A save of a nonvolatile register is not an argument."""
+    live = set(_ENTRY.values())
+    for ins in decoder.disasm(code[start:start + 128], start, count=24):
+        if ins.group(cs.CS_GRP_JUMP) or ins.mnemonic in ("call", "ret", "retf", "int3"):
+            break
+        if ins.mnemonic in ("push", "pushal") and "[" not in ins.op_str:
+            continue
+        reads, writes = ins.regs_access()
+        left, _, right = ins.op_str.partition(", ")
+        clear = left == right and ins.mnemonic in ("xor", "sub", "sbb")
+        save = (ins.mnemonic == "mov" and re.search(r"\[e[bs]p\b", left)
+                and right in ("ebx", "esi", "edi"))
+        if not clear and not save and any(_ENTRY.get(ins.reg_name(r)) in live for r in reads):
+            return True
+        live.difference_update(_ENTRY.get(ins.reg_name(r)) for r in writes)
+        if not live:
+            break
+    return False
+
+
+def _direct_targets(code: bytes) -> set[int]:
+    """Decode on instruction boundaries, in chunks to bound Capstone's allocation."""
+    decoder = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32)
+    decoder.skipdata = True
+    targets = set()
+    start = 0
+    while start < len(code):
+        stop = start + 65536
+        for at, size, mnemonic, _ in decoder.disasm_lite(code[start:stop + 15], start):
+            if at >= stop:
+                break
+            start = at + size
+            if mnemonic == "call" and size == 5 and code[at] == 0xE8:
+                target = start + struct.unpack_from("<i", code, at + 1)[0]
+                # call $+5 / pop reg materializes the PC, without entering a function.
+                if 0 <= target < len(code) and not (target == start and 0x58 <= code[target] <= 0x5F):
+                    targets.add(target)
+    return targets
+
+
+def ltcg_probe(data: bytes | BinaryImage) -> float:
+    """Fraction of unique direct callees with unusual entry registers in x86 PE/XBE .text.
+
+    Also accepts raw x86 .text. Zero means no evidence, including no direct calls.
+    ECX and EDX alone are consistent with ordinary thiscall and fastcall.
+    """
+    if isinstance(data, bytes):
+        if xbox_xbe_xex.is_xbe(data):
+            data = xbox_xbe_xex.parse_xbe(data)
+        elif data.startswith(b"MZ"):
+            data = parse_pe(data)
+    if isinstance(data, BinaryImage):
+        if data.arch != "x86_32":
+            return 0.0
+        sections = [s.data for s in data.sections if s.executable and s.name == ".text"]
+    else:
+        sections = [data]
+    decoder = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32)
+    decoder.detail = True
+    hits = count = 0
+    for code in sections:
+        targets = _direct_targets(code)
+        count += len(targets)
+        hits += sum(_entry_read(decoder, code, at) for at in targets)
+    return hits / count if count else 0.0

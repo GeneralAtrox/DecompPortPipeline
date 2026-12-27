@@ -31,6 +31,7 @@ from matching.doctor_fixtures import (
     solve_window_offline,
     window_probe,
 )
+from matching.msvc7_plants import constant_plants, modern_plants
 from matching.permuter import permute_near_miss
 from matching.permuter_batch import compile_many_batch
 from matching.permuter_plants import BASE as _BASE
@@ -315,6 +316,8 @@ def run_phase4_matching_plants(folder: Path | None = None) -> dict[str, PlantRep
         "batch": judge_plants(*_batch_plants()),
         "x87": judge_plants(*x87_plants()),
         "alias": judge_plants(*alias_plants()),
+        "modern MSVC": modern_plants(),
+        "constants": constant_plants(),
         "window": judge_plants(*_window_plants()),
         "request": judge_plants(*_request_plants(folder / "headers")),
         "clean room": judge_plants(*_clean_room_plants(folder / "rooms")),

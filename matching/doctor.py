@@ -5,6 +5,7 @@ ever a proposal. The bytes and relocations of the function, compiled alone, deci
 """
 from __future__ import annotations
 
+import re
 import time
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from core.schema import FastVerifyResult
 from matching.cxx_source import SourceError
 from matching.cxx_types import TypedFunction
 from matching.doctor_evidence import Evidence
+from matching.doctor_rules_msvc7 import LTCG_RULE, MODERN_RULES
 from matching.doctor_rules_ppc import PPC_RULES
 from matching.doctor_rules_x86 import X86_RULES, Rule
 from matching.symbol_names import find_function
@@ -84,16 +86,25 @@ class DoctorOutcome:
     llm_tokens: int = 0
 
 
-def rules_for(arch: str, compiler: str) -> tuple[Rule, ...]:
+def rules_for(arch: str, compiler: str, *, ltcg: bool = False) -> tuple[Rule, ...]:
     """The rules for a compiler such as `msvc6.5_sp5` or `mwcc_2.4.7`; none for one not covered."""
+    compiler = compiler.lower()
+    if arch in ("ppc_xenon_be", "ppc_32_be") and compiler.startswith(("x360_", "xenon_", "msvc_xenon")):
+        return MODERN_RULES
+    version = re.match(r"msvc(\d+)", compiler)
+    if arch in ("x86_32", "x86_64") and version and int(version[1]) >= 7:
+        base = X86_RULES if arch == "x86_32" else ()
+        extra = (LTCG_RULE,) if ltcg and arch == "x86_32" else ()
+        return base + MODERN_RULES + extra
     for (its_arch, family), rules in _PACKS.items():
-        if arch == its_arch and compiler.lower().startswith(family):
+        if arch == its_arch and compiler.startswith(family):
             return rules
     return ()
 
 
 def classify_diff(
-    result: FastVerifyResult, source: str, *, arch: str, compiler: str, function: str | None = None
+    result: FastVerifyResult, source: str, *, arch: str, compiler: str, function: str | None = None,
+    ltcg: bool = False,
 ) -> list[DiffDiagnosis]:
     """What the difference looks like, the likeliest first. Empty for a match."""
     check_source(source)
@@ -101,7 +112,7 @@ def classify_diff(
         return []
     fn, seen = find_function(source, function or result.symbol_id), Evidence(result)
     found = []
-    for rule in rules_for(arch, compiler):
+    for rule in rules_for(arch, compiler, ltcg=ltcg):
         if finding := rule.test(seen, fn):
             found.append(DiffDiagnosis(rule.shape, *finding))
     return sorted(found, key=lambda one: -one.confidence)
@@ -109,12 +120,12 @@ def classify_diff(
 
 def propose_rewrites(
     source: str, diagnoses: Iterable[DiffDiagnosis], *, arch: str, compiler: str,
-    function: str, per_shape: int = PER_SHAPE,
+    function: str, per_shape: int = PER_SHAPE, ltcg: bool = False,
 ) -> list[RewriteCandidate]:  # fmt: skip
     """The rewrites that answer the diagnoses, in their order, without duplicates."""
     check_source(source)
     fn = find_function(source, function)
-    rules = {rule.shape: rule for rule in rules_for(arch, compiler)}
+    rules = {rule.shape: rule for rule in rules_for(arch, compiler, ltcg=ltcg)}
     seen, found = {_spelling(fn)}, []
     for diagnosis in diagnoses:
         rule = rules.get(diagnosis.shape)
@@ -154,6 +165,7 @@ def run_doctor(
     source: str, target: MatchGoal, compile_fn: Backend | CompileFn | None, *, arch: str,
     compiler: str, judge: Judge | None = None, first: VariantResult | None = None,
     max_rounds: int = 3, beam: int = 2, max_variants: int = 600, deadline_s: float = DEADLINE_S,
+    ltcg: bool = False,
 ) -> DoctorOutcome:  # fmt: skip
     """Diagnose, rewrite and compile until the function matches or nothing helps any more.
 
@@ -186,11 +198,11 @@ def run_doctor(
         for result in front:
             name = target.symbol
             found = classify_diff(
-                result.report, result.source, arch=arch, compiler=compiler, function=name
+                result.report, result.source, arch=arch, compiler=compiler, function=name, ltcg=ltcg
             )
             all_found += [one for one in found if number == 1]
             wave += propose_rewrites(
-                result.source, found, arch=arch, compiler=compiler, function=name
+                result.source, found, arch=arch, compiler=compiler, function=name, ltcg=ltcg
             )
         wave = [one for one in wave if one.source not in known][: max_variants - len(tried)]
         for one in wave:

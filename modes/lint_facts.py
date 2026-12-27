@@ -4,11 +4,13 @@ like, constants, structs that lay bytes over an object, and macros. One hidden n
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from modes.lint_code import RAW
-from modes.lint_text import Word, closing, words_of
+from modes.lint_code import RAW, is_integer
+from modes.lint_scope import Bindings, qualified
+from modes.lint_text import Function, Word, closing, functions, scope_heads, words_of
 
 _TYPEDEF = re.compile(r"\btypedef\b([^;{}()\[\]]+);")
 _USING = re.compile(r"\busing\s+(\w+)\s*=\s*([^;{}()\[\]]+);")
@@ -46,19 +48,53 @@ class Facts:
     macros: Mapping[str, Macro] = field(default_factory=dict)
 
     def plain(self, names: Iterable[str], stars: int) -> tuple[list[str], int]:
-        """A type without the other names that were given to it."""
+        """Resolve aliases until a concrete type or a cycle is reached."""
         found = list(names)
-        for _ in range(_PASSES):
-            if len(found) != 1 or found[0] not in self.types:
+        seen = set()
+        while len(found) == 1:
+            name = found[0].removeprefix("::").removeprefix("std::")
+            found = [name]
+            if name in seen or name not in self.types:
                 break
-            words, more = self.types[found[0]]
+            seen.add(name)
+            words, more = self.types[name]
             found, stars = list(words), stars + more
         return found, stars
 
 
+class AliasScopes:
+    """Alias bindings at each declaration or cast, restoring the parent at closing braces."""
+
+    def __init__(self, view: str, initial: Facts, defined: Sequence[Function]):
+        self.starts, self.frames = [0], [initial]
+        if "using" not in view and "typedef" not in view:
+            return
+        heads = scope_heads(view)
+        methods = {fn.body_start: fn.name.rpartition("::")[0] for fn in defined}
+        names = Bindings(dict(initial.types))
+        for token in re.finditer(rf"[{{}}]|{_TYPEDEF.pattern}|{_USING.pattern}", view):
+            before = names.visible
+            if token[0] == "{":
+                names.enter(heads.get(token.start()), methods.get(token.start(), ""))
+            elif token[0] == "}":
+                names.leave()
+            else:
+                for name, (base, stars) in _typedefs(token[0]):
+                    resolved, depth = Facts(names.visible).plain(base, stars)
+                    if name not in RAW and resolved != [name]:
+                        names.define(name, (tuple(resolved), depth))
+            if names.visible is not before:
+                self.starts.append(token.start() if token[0] == "{" else token.end())
+                self.frames.append(replace(initial, types=names.visible))
+
+    def at(self, offset: int) -> Facts:
+        return self.frames[bisect_right(self.starts, offset) - 1]
+
+
 def _declared(text: str) -> tuple[list[str], int]:
-    words = [word.text for word in words_of(text) if word.text not in _IGNORED]
-    return [word for word in words if _NAME.fullmatch(word)], words.count("*")
+    words = qualified([w.text for w in words_of(text) if w.text not in _IGNORED])
+    names = (w.removeprefix("::").removeprefix("std::") for w in words)
+    return [name for name in names if all(part.isidentifier() for part in name.split("::"))], words.count("*")
 
 
 def _names_in(value: str) -> frozenset[str] | None:
@@ -99,6 +135,22 @@ def _typedefs(code: str) -> Iterator[tuple[str, tuple[tuple[str, ...], int]]]:
         for other in others:
             more, stars = _declared(other)
             yield from ((name, (base, stars)) for name in more[:1])
+    for name, text in _USING.findall(code):
+        names, stars = _declared(text)
+        yield name, (tuple(names), stars)
+
+
+def _outside_functions(code: str) -> str:
+    """Keep names in headers, namespaces and class declarations available to the whole unit."""
+    if "typedef" not in code and "using" not in code:
+        return code
+    parts = []
+    start = 0
+    for fn in functions(code):
+        brace = code.find("{", fn.offset)
+        parts.append(code[start:brace])
+        start = brace + len(fn.body)
+    return "{}".join([*parts, code[start:]])
 
 
 def _structs(code: str) -> Iterator[tuple[tuple[str, ...], frozenset[str]]]:
@@ -128,10 +180,8 @@ def declared_in(code: str) -> Declared:
             values.append((name, body))
     enumerators = (re.match(r"\s*(\w+)", part) for body in _ENUM.findall(code) for part in body.split(","))
     named = ((name, _names_in(value)) for name, value in values)
-    # `using` stands behind the typedefs of its own text, and a later name counts.
-    using = ((name, _declared(text)) for name, text in _USING.findall(code))
     return Declared(
-        (*_typedefs(code), *((name, (tuple(names), stars)) for name, (names, stars) in using)), tuple(defines), macros,
+        tuple(_typedefs(_outside_functions(code))), tuple(defines), macros,
         frozenset(found[1] for found in enumerators if found),
         tuple((name, names) for name, names in named if names is not None),
         tuple(_structs(code)), frozenset(_BASE.findall(code)),
@@ -149,7 +199,7 @@ def _constants(texts: Sequence[Declared]) -> frozenset[str]:
     return frozenset(found)
 
 
-def facts_from(texts: Sequence[Declared]) -> Facts:
+def facts_from(texts: Sequence[Declared], *, scoped_last: bool = False) -> Facts:
     """What all the texts say together. Where two give one name, the last one counts."""
     types = {name: what for text in texts for name, what in text.typedefs}
     for name, has_parameters, names, stars in (one for text in texts for one in text.defines):
@@ -161,7 +211,13 @@ def facts_from(texts: Sequence[Declared]) -> Facts:
     overlays = {name for text in texts for names, kinds in text.structs if kinds & bytes_ for name in names}
     overlays -= {"", *(name for text in texts for name in text.bases)}
     macros = {name: macro for text in texts for name, macro in text.macros.items()}
-    return Facts(raw.types, _constants(texts), frozenset(overlays), macros)
+    visible = raw.types
+    if scoped_last and texts[-1].typedefs:
+        # The current view installs its aliases in lexical order. Keep header bindings until then.
+        local = {name for name, _ in texts[-1].typedefs}
+        visible = {name: kind for name, kind in raw.types.items() if name not in local}
+        visible.update((name, kind) for text in texts[:-1] for name, kind in text.typedefs if name in local)
+    return Facts(visible, _constants(texts), frozenset(overlays), macros)
 
 
 def fixed_locals(body: str, facts: Facts) -> frozenset[str]:
@@ -198,6 +254,54 @@ def constant_terms(terms: Iterable[list[str]], constants: frozenset[str], declar
         if is_fixed and not is_open:
             found.append(" ".join(term))
     return found
+
+
+def address_base(words: list[Word], facts: Facts) -> list[str] | None:
+    """One name or member plus or minus constant terms, with grouping on either side.
+    Split only additive expressions. In particular, never descend into a call or subscript.
+    """
+    constants = facts.constants
+    pending = [(0, len(words))]
+    base = None
+    fixed = False
+    while pending:
+        lo, hi = pending.pop()
+        start = at = lo
+        while at < hi:
+            token = words[at].text
+            if token == "(":
+                at = closing(words, at)
+            elif token in ("+", "-"):
+                if start < at:
+                    pending.append((start, at))
+                start = at + 1
+            at += 1
+        if start > lo:
+            pending.append((start, hi))
+        elif hi == lo:
+            return None
+        elif all(_NUMBER.fullmatch(w.text) or w.text in constants or w.text in
+                 ("(", ")", "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "~") for w in words[lo:hi]):
+            fixed = True
+        elif words[lo].text == "(":
+            close = closing(words, lo)
+            if close == hi - 1:
+                pending.append((lo + 1, hi - 1))
+                continue
+            cast = [w.text for w in words[lo + 1:close] if w.text not in _IGNORED]
+            names, stars = facts.plain(["".join(cast)] if "::" in cast else cast, 0)
+            if close >= hi or not names or stars or not is_integer(" ".join(names)):
+                return None
+            pending.append((close + 1, hi))
+        elif ((hi - lo) % 2 and words[lo].text not in constants
+              and all(w.text in (".", "->") for w in words[lo + 1:hi:2])
+              and all(w.text.isidentifier() for w in words[lo:hi:2])):
+            if base:
+                return None
+            base = [w.text for w in words[lo:hi:2]]
+        else:
+            return None
+    return base if fixed else None
 
 
 # --- words as a rule can read them --------------------------------------------------------------

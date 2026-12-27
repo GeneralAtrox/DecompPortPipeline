@@ -19,7 +19,7 @@ from core.cleanroom import assert_clean_room_path
 from core.schema import PAD_NAME
 from core.worker_policy import SourcePolicy, expanded_refusal
 from modes import lint_code
-from modes.lint_facts import Declared, declared_in, facts_from
+from modes.lint_facts import AliasScopes, Declared, declared_in, facts_from
 from modes.lint_flow import casts, jumps
 from modes.lint_scope import dummies
 from modes.lint_text import Finding, blanked, comments, functions, joined, line_of, views
@@ -147,7 +147,7 @@ def _judged(text: str, path: str, policy: LintPolicy, beside: Iterable[Declared]
     suffix = PurePosixPath(path.replace("\\", "/")).suffix.lower()
     is_header = suffix in HEADERS
     whole, code = _code(text)
-    facts = facts_from((*beside, declared_in(code)))
+    facts = facts_from((*beside, declared_in(code)), scoped_last=True)
     found = list(lint_code.anti_cheat(whole, code, policy.allow_asm_opcodes))
     found += _policy_findings(whole, code, policy, is_header, bool(found))
     for match in re.finditer(rf"\b{PAD_NAME}\w*", code):
@@ -156,13 +156,14 @@ def _judged(text: str, path: str, policy: LintPolicy, beside: Iterable[Declared]
     found += lint_code.macros(whole)
     for view in views(code):
         defined = list(functions(view))
+        scopes = AliasScopes(view, facts, defined)
         found += lint_code.stubs(view, defined)
         if suffix not in _INCLUDED:
             found += lint_code.foreign_inlines(code, view, defined, policy.allow_tu_local_inline)
             found += dummies(whole, view)
         for function in defined:
             found += lint_code.numbered_locals(view, function)
-            found += casts(view, function, policy.members, facts)
+            found += casts(view, function, policy.members, scopes)
             found += jumps(view, function)
     if policy.strict_no_quirk_comments:
         found += _comment_findings(whole, policy.comments)

@@ -3,11 +3,14 @@ let a unit whose compiler is missing pass uncapped."""
 from __future__ import annotations
 
 import base64
+import struct
 
 from compilers import mwcc
 from compilers.clues import Clue, CompilerFingerprint, combine
 from compilers.fingerprint import fingerprint_functions, fingerprint_image
 from compilers.msvc6 import RTM_SP3
+from compilers.msvc_modern import ltcg_probe
+from compilers.rich import compilers_in
 from core.schema import RelocSite, SliceRecord
 from symbols.debug_fixtures import build_elf, image
 from symbols.plant_report import PlantReport, judge_plants
@@ -84,6 +87,39 @@ def _fingerprint(records: list[SliceRecord], available: bool = True) -> Compiler
     return fingerprint_functions(records, None, lambda _: available)
 
 
+def _rich(machine: int, *ids: int) -> bytes:
+    header = bytearray(0x80)
+    key = 0x76543210
+    words = [0x536E6144, 0, 0, 0]
+    for product in ids:
+        words.extend((product << 16 | 3000, 1))
+    header[:2] = b"MZ"
+    header.extend(b"".join(struct.pack("<I", n ^ key) for n in words))
+    header.extend(b"Rich" + struct.pack("<I", key))
+    struct.pack_into("<I", header, 0x3C, len(header))
+    return bytes(header) + b"PE\0\0" + struct.pack("<H", machine)
+
+
+def _calls(*entries: str) -> bytes:
+    calls, bodies = bytearray(), bytearray()
+    for body in entries:
+        delta = 5 * len(entries) + 1 + len(bodies) - len(calls) - 5
+        calls.extend(b"\xe8" + struct.pack("<i", delta))
+        bodies.extend(bytes.fromhex(body) + b"\xc3")
+    return bytes(calls + b"\xc3" + bodies)
+
+
+def _xbe(text: bytes) -> bytes:
+    header = bytearray(0x400)
+    header[:4] = b"XBEH"
+    struct.pack_into("<3I", header, 0x104, 0x10000, len(header), 0x2000)
+    struct.pack_into("<3I", header, 0x118, 0x10200, 1, 0x10300)
+    struct.pack_into("<I", header, 0x128, 0x11000 ^ 0xA8FC57AB)
+    struct.pack_into("<6I", header, 0x300, 4, 0x11000, len(text), len(header), len(text), 0x10350)
+    header[0x350:0x356] = b".text\0"
+    return bytes(header) + text
+
+
 def run_compiler_plants() -> PlantReport:
     """`faults` map a name to whether the wrong answer was given."""
     noise = image(bytes(range(256)) * 4, bytes(64))
@@ -126,4 +162,24 @@ def run_compiler_plants() -> PlantReport:
         "an available compiler is not capped":
             _fingerprint([_record(_NEW_FRAME * 4, "ppc_32_be")]).mode_cap is None,
     }
+    for machine in (0x14C, 0x8664):
+        for pair, version in ((43, "7.0"), (99, "7.1"), (113, "8.0"), (137, "9.0"),
+                              (174, "10.0"), (210, "11.0"), (228, "12.0"), (264, "14.x")):
+            data = _rich(machine, pair, pair + 1)
+            expected = {"msvc" + version: 2}
+            controls[f"{machine:x} /GL {version}"] = (
+                compilers_in(data) == expected == compilers_in(data, ltcg_only=True)
+            )
+    mixed = _rich(0x14C, 95, 96, 99, 100)
+    controls["mixed /GL"] = (compilers_in(mixed)["msvc7.1"] == 4
+                              and compilers_in(mixed, ltcg_only=True)["msvc7.1"] == 2)
+    faults["non-LTCG product IDs"] = bool(compilers_in(_rich(0x14C, 30, 31, 97, 98, 135, 136), ltcg_only=True))
+    odd = _calls("8b08", "8b0b", "8b0e", "8b0f")
+    normal = _calls("8b01", "8b02", "5356578bf18b06", "33c08b08", "8bd98b03")
+    faults["saves, clears and fastcall imply /GL"] = bool(ltcg_probe(image(normal, odd)))
+    faults["carry mask implies /GL"] = ltcg_probe(_calls("39d119c0")) != 0.0  # cmp ecx, edx; sbb eax, eax
+    controls["sbb reads distinct registers"] = ltcg_probe(_calls("39d119d8")) == 1.0
+    faults["x64 ABI implies /GL"] = bool(ltcg_probe(image(odd, b"", "x86_64")))
+    controls["XBE custom register arguments"] = ltcg_probe(_xbe(odd)) == 1.0
+    controls["mixed PE entry registers"] = ltcg_probe(image(_calls("8b0b", "8b02"), b"")) == 0.5
     return judge_plants(faults, controls)

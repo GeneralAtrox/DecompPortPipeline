@@ -404,7 +404,11 @@ D:\DecompilePipeline\
 │   ├── x360_fifth_plants.py    # Two more, from the fifth confirmation: comments that end in a backslash with something behind it, vectors below a variable by an address in one register
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
+│   ├── dossier_constants.py      # Header expressions matching float32 and float64 constants within four ULPs
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter
+│   ├── doctor_rules_msvc7.py     # VC7+ frame and scheduling diagnostics, and aligned x86 locals under /GL
+│   ├── rewrites_loop.py          # 6D loop, bit-test and multi-use local reference rewrites
+│   ├── msvc7_plants.py           # Compiler isolation, rewrite compilation and floating-point precision checks
 │   ├── rewrites_alias.py         # Pointer casts kept in a typed local, and references that stand for a parameter
 │   ├── rewrites_x86_fp.py        # Other spellings of float arithmetic that MSVC 6 compiles to other x87 code
 │   ├── permuter_plants.py        # Rewrites that change a number, lose a `const` or do not compile, to reject
@@ -415,6 +419,7 @@ D:\DecompilePipeline\
 │   ├── lint_text.py             # C++ without comments and strings, one arm of each `#if` at a time, cut into functions
 │   ├── lint_code.py             # Tricks, decompiler names and hard-coded places that the lint refuses
 │   ├── lint_flow.py             # Member offsets written as numbers, and jumps
+│   ├── lint_steers.py           # Score steers banned outright or usable only after verification
 │   ├── lint_scope.py            # What a source has at file scope: inline helpers of its own, and dummy variables
 │   ├── lint_facts.py            # Aliases, constants, overlays and macros that could hide a cast of `this`
 │   ├── mode_a_lint.py           # Carbon lint; what one project allows comes in as its `LintPolicy`

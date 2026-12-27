@@ -11,7 +11,8 @@ from typing import Callable, Sequence
 from core.onboard_gates import print_gates
 from core.schema import RelocSite, SliceRecord
 from matching.doctor_fixtures import find_mwcc, has_msvc
-from modes.mode_a_lint import LintPolicy
+from modes.lint_steers import ban_findings, classify_steers, has_match_only_steer
+from modes.mode_a_lint import LintPolicy, lint_source
 from modes.mode_b_object import BlockerProvenance, ObjectPair, judge_mode_b
 from modes.plants_mode_a import run_cleanup_plants, run_linked_plants, run_lint_plants
 from modes.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_abi_plants, run_zword_plants
@@ -104,11 +105,259 @@ def run_object_plants() -> PlantReport:
 Authentic = Sequence[tuple[Path, LintPolicy]]
 
 
+OFFSET_FAULTS = (
+    "int f(char* p) { for (int p=1; p<3; ++p) if (p==2) continue; else return *(int*)(p+4); return 0; }",
+    "struct T {}; int f(T* p, int x) { if (int p=x) return p; return ((char*)p)[9]; }",
+    "struct T {}; int f(T* p, int x) { while (int p=x) return p; return ((char*)p)[9]; }",
+    "int f(char* p) { for (int i=0,p=1; i<2; ++i) return *(int*)(p+4); return 0; }",
+    "int f(char* p) { { int i=0,p=1; return *(int*)(p+4); } }",
+    "struct T { int a,b,c; }; int f(T* p){ for(int p=0;p<4;++p){} return ((char*)p)[9]; }",
+    "struct T { typedef uintptr_t Addr; int f(Addr u); }; int T::f(Addr u){ return *(int*)(u+4); }",
+    "namespace N { typedef uintptr_t Addr; } namespace N { int f(Addr u){ return *(int*)(u+4); } }",
+    "struct T { typedef T* Ptr; Ptr m_obj; int f(); }; int T::f(){ return 9[(char*)m_obj]; }",
+    "namespace A { struct T { T* m_obj; int f(); }; } namespace B { struct T { char* m_obj; }; } int A::T::f(){ return 9[(char*)m_obj]; }",
+    "using Addr = uintptr_t; int f(Addr u) { { using Addr = char*; } return *(int*)(0x24+u); }",
+    "using Addr = std::uintptr_t; int f(Addr u){ return *(int*)(0x24+u); }",
+    "using A=uintptr_t; using B=A; using C=B; using D=C; using E=D; using F=E; using G=F; int f(G u){ return *(int*)(4+u); }",
+    "int f(uintptr_t u){ return *(int*)((uintptr_t)u+4); }",
+    "struct T { uintptr_t m_addr; int f(){ return *(int*)(0x24+this->m_addr); } };",
+    "int f(uintptr_t u){ return *(int*)(4+static_cast<uintptr_t>(u)); }",
+    "struct T { uintptr_t addr; }; int f(T* obj){ return *(int*)(obj->addr+4); }",
+    "struct T { uintptr_t addr; }; int f(T obj){ return *(int*)(4+obj.addr); }",
+    "int T::get() { char* p = (char*)this; return 0x24[p]; }",
+    "int T::get() { char* p = (char*)this; return *(int*)&0x24[p]; }",
+    "int T::get() { int* p = (int*)this; return 9[p]; }",
+    "int T::get() { return 0x24[(char*)this]; }",
+    "int T::get() { return 0x24[(char*)m_obj]; }",
+    "int get(T* obj) { return *(int*)((0x24) + (char*)obj); }",
+    "int get(uintptr_t u) { return *(int*)((0x24) + u); }",
+    "int get(uintptr_t u) { return *(int*)(0x20 + 4 + u); }",
+    "int T::get() { char* p = (char*)this; return *(int*)((0x24) + p); }",
+    "int T::get() { char* p = (char*)this; return (0x24)[p]; }",
+    "int T::get() { char* p = (char*)this; return (0x20 + 4)[p]; }",
+    "int T::get() { char* p = (char*)this; return *(int*)((0x24) + (p)); }",
+    "int T::get() { return 0x24[((char*)this)]; }",
+    "int T::get() { char* p = (char*)this; return 0x24[(p)]; }",
+    "int T::get() { return (0x24)[(char*)this]; }",
+    "int get(T* obj) { return *(int*)(0x20 + 4 + (char*)obj); }",
+    "int get(uintptr_t u) { return *(int*)(((0x24) + u)); }",
+    "int get(uintptr_t u) { return *(int*)((0x20 + 4) + (u)); }",
+    "int T::f() { return 0x24[(char*)m_obj]; }",
+    "struct T { Obj* m_obj; int f(); }; int T::f() { return 0x24[(char*)m_obj]; }",
+    "struct T { T* m_obj; int f(); }; int T::f() { return 0x24[(char*)this->m_obj]; }",
+    "int T::f() { return 0x24[(char*)this->m_obj]; }",
+    "int f(uintptr_t u) { return *(int*)(0x28-4+u); }",
+    "int g(uintptr_t u) { return *(int*)(0x20+(4+u)); }",
+    "typedef uintptr_t Addr; int h(Addr u) { return *(int*)(0x24+u); }",
+    "using Addr2 = uintptr_t; int h2(Addr2 u) { return *(int*)(0x24+u); }",
+    "int f(uintptr_t u) { return *(int*)((0x28 - 4) + u); }",
+    "int f(uintptr_t u) { return *(int*)(u + (0x28 - 4)); }",
+    "int f() { typedef size_t Addr; Addr u = get(); return *(int*)(4+(u-(8-2))); }",
+    "int f() { using Addr = intptr_t; Addr u = get(); return *(int*)((u+4)-2); }",
+    "typedef unsigned int Addr; int f(Addr u) { return *(int*)(u-4); }",
+    "using Addr = uint32_t; int f(Addr u) { return *(int*)(4+u); }",
+    "typedef DWORD Word; using Addr = Word; int f(Addr u) { return *(int*)(4+u); }",
+    "struct U { char* m_obj; }; struct T { Obj* m_obj; int f(); }; int T::f() { return 9[(char*)m_obj]; }",
+    "struct T { Obj* m_obj; int f() { return 9[(char*)m_obj]; } };",
+    "using Addr = uintptr_t; int f(Addr u) { return *(int*)((2*8)+(4+(u-(2+3)))); }",
+)
+OFFSET_CONTROLS = (
+    "int f(char* p, int x) { if (int p=x) return p; return *(int*)(p+4); }",
+    "int f(char* p, int x) { while (int p=x) return p; return *(int*)(p+4); }",
+    "int f(char* p){ { int p=0; } return *(int*)(p+4); }",
+    "struct T { typedef char Byte; Byte* m_buf; int f(); }; int T::f(){ return 9[(char*)m_buf]; }",
+    "struct T { alignas(16) char m_buf[16]; int f(){ return 9[(char*)m_buf]; } };",
+    "struct T { char* (m_buf); int f(){ return 9[(char*)m_buf]; } };",
+    "struct T { __declspec(align(16)) [[maybe_unused]] char m_buf[16]; int f(){ return 9[(char*)m_buf]; } };",
+    "namespace A { struct T { char* m_obj; int f(); }; } namespace B { struct T { T* m_obj; }; } int A::T::f(){ return 9[(char*)m_obj]; }",
+    "struct T { char* addr; }; int f(T* obj){ return *(int*)(obj->addr+4); }",
+    "int get(int* arr) { return 0[arr]; }",
+    "int T::get(char* m_buf) { return 9[(char*)m_buf]; }",
+    "int T::get(int* n) { char* p = (char*)this; return *(int*)(n[3] + p); }",
+    "int get(int* arr) { return arr[0]; }",
+    "int get(int* arr, int i) { return arr[i]; }",
+    "int get(char* buf) { return *(int*)(buf + 0x10); }",
+    "int get(char* buf) { return *(int*)(0x10 + buf); }",
+    "int T::get() { char* p = (char*)this; return *(int*)(p + sizeof(T)); }",
+    "int T::get(int n) { char* p = (char*)this; return *(int*)((p) + n); }",
+    "struct T { char* m_buf; int f(); }; int T::f() { char* p = m_buf; return p[9]; }",
+    "struct T { int m_buf[16]; int f(); }; int T::f() { return 9[(char*)m_buf]; }",
+    "struct T { char* m_buf; int f(); }; int T::f() { return 9[(char*)m_buf]; }",
+    "class T { unsigned char* m_buf; public: int f(); }; int T::f() { return 9[(char*)m_buf]; }",
+    "struct T { uint8_t* m_buf; int f(); }; int T::f() { return 9[(char*)m_buf]; }",
+    "struct T { char* m_buf; int f(); }; int T::f() { return 9[(char*)this->m_buf]; }",
+    "struct T { char* m_buf{}; int f(); }; int T::f() { return 9[(char*)m_buf]; }",
+    "struct T { char *a, *m_buf; int f() { return 9[(char*)m_buf]; } };",
+    "using Addr = uintptr_t; int f() { typedef char* Addr; Addr buf = get(); return *(int*)(buf+4); }",
+    "struct T { char* m_buf; int f(); }; struct U { Obj* m_buf; }; int T::f() { return 9[(char*)m_buf]; }",
+    "struct T { Obj* m_buf; int f(char* m_buf) { return 9[(char*)m_buf]; } };",
+    "using Bytes = unsigned char*; int f(Bytes buf) { return *(int*)(4+(buf+2)); }",
+    "using Addr = size_t; int f(Addr u, int n) { return *(int*)((u)+n); }",
+    "int f(uintptr_t u) { return *(int*)(u + sizeof(T)); }",
+)
+VOLATILE_STORAGE = (
+    "typedef volatile unsigned int *Reg; static Reg port;",
+    "int f() { for (int N=1, b=2; N<3; ++N) if (N==2) continue; else { static volatile int g(N*b); return g; } return 0; }",
+    "int f(int x) { if (int value_t=x) { static volatile int g(value_t); return g; } return 0; }",
+    "int f(int x) { while (int value_t=x) { static volatile int g(value_t); return g; } return 0; }",
+    "namespace N { typedef volatile int V; } static ::N::V g;",
+    "namespace N { int a{1}, value{2}; } volatile int g(N::value);",
+    "namespace N { typedef volatile int V; } N::V g;",
+    'extern "C" { typedef volatile int V; } V g;',
+    "namespace N { int value; } volatile int g(N::value);",
+    "struct Config { enum { Count=4 }; }; volatile int g(Config::Count);",
+    "int f(int N,int b){ static volatile int g(N*b); return g; }",
+    "int f(int value_t){ static volatile int g(value_t); return g; }",
+    "typedef int (* volatile VFn)(); VFn handler;",
+    "int f(){ int value_t = 1; static volatile int g(value_t); return g; }",
+    "int f_t(); volatile int g(f_t());",
+    "volatile int g(int(42));",
+    "int N, b; volatile int g(N*b);",
+    "int a_t[4]; volatile int g(a_t[0]);",
+    "int cb; void f(){ typedef int (*cb)(); } volatile int g(cb);",
+    "typedef volatile int V; V g;",
+    "using V = volatile int; void f(){ static V g; }",
+    "int (* volatile fp)();", "static int (* volatile fp)();", "int (* volatile fp)() = 0;",
+    "int* (* volatile fp)(int);", "static int (* volatile fp)(int) = 0;",
+    "T* volatile g;", "T* volatile g = 0;", "T* volatile g(0);",
+    "static T* volatile g;", "static volatile T* g;", "static volatile T* g = 0;", "static volatile T* g(0);",
+    "volatile int g;", "volatile int g = 0;", "volatile int g(0);",
+    "int (__stdcall * volatile fp)(int);", "int (*a)(), (* volatile b)();", "volatile int g(*p);",
+    "int (* volatile tbl[(4)])();", "int (* volatile tbl[4])();", "static volatile Regs* g(0);", "volatile Regs* g(p);",
+    "void f() { static int (* volatile fp)(); }", "struct T { static int (* volatile fp)(); };",
+    "int n; volatile int g(n*2);", "int a[1]; volatile int h(a[0]);",
+    "volatile int fn(), var;",
+    "alignas(16) volatile int aligned;",
+    "static int (* volatile (fp))();",
+    "__declspec(align(16)) volatile int a;",
+    "[[maybe_unused]] volatile int b;",
+    "volatile int f(), *p;",
+    "static volatile int fn(), g = 0;",
+    "int (* volatile ((fp)))();",
+    "int (* volatile (fp)[3])();",
+    "int (* volatile ((fp)[3]))();",
+    "volatile int g(a + b);", "volatile int g(fn());",
+    "volatile int g(x->y);", "volatile int g(1 + 2);",
+    "__attribute__((aligned(16))) volatile int a;",
+    "volatile int f(int, int), g(), a[3];",
+    "volatile int g(a*b);", "volatile int g(a[0]+1);",
+)
+VOLATILE_NONSTORAGE = (
+    'extern "C" { typedef int Index; } volatile int f(Index);',
+    "namespace N { typedef int (*Cb)(); } namespace N { volatile int f(Cb); }",
+    "volatile int f(int (*p)[4]);", "volatile int f(int (&a)[4]);",
+    "volatile int f(int (&cb)());",
+    "using Fn = void (*)(volatile int*); Fn handler;",
+    "typedef volatile int (*Fn)(); Fn handler;",
+    "typedef volatile int Read(); Read f;",
+    "typedef int (*A)(), (*B)(); volatile int f(B);",
+    "typedef int A[4], B[8]; volatile int f(B);",
+    "typedef int (*Cb[4])(); volatile int f(Cb);",
+    "using V = volatile int; V f(int);",
+    "typedef volatile int V; void f(){ V local; }",
+    "struct T { int f() volatile; };", "struct T { int f() const volatile; };", "int f() volatile;",
+    "struct T { volatile unsigned int* f() volatile; };", "volatile unsigned int* T::f() volatile { return 0; }",
+    "volatile Regs& get_hw() { return *hw; }", "volatile int fn() { return 0; }",
+    "static volatile int fn();", "volatile unsigned int* (get_hw)();", "volatile Regs* fn(uint32_t);",
+    "volatile T* fn();", "static volatile T* fn(void);", "int T::f() volatile { return 0; }",
+    "volatile int fn(int x);", "Regs* volatile get_hw();", "volatile Regs* get_hw();",
+    "typedef int (* volatile fp)();", "struct T { int (* volatile fp)(); };",
+    "void f() { int (* volatile fp)(); }", "void call(int (* volatile fp)());",
+    "volatile Regs* fn(Regs);", "typedef int Index; volatile Regs* fn(Index);",
+    "int (* volatile fn())();", "volatile int (*fp)();", "static int g = *(volatile int*)p;",
+    "static int fn(volatile int x);", "void f(volatile Regs*);",
+    "typedef int (*Callback)(); volatile int fn(Callback);",
+    "using Callback = int (*)(); volatile int fn(Callback);",
+    "typedef void (*Cb)(int, float); volatile Regs* fn(Cb);",
+    "typedef int Arr[4]; volatile int fn(Arr);",
+    "using Arr = int[4]; volatile int fn(Arr);",
+    "volatile int f(), g(int, int);", "int f(volatile int x), y;",
+    "int* volatile f(), var;",
+    "[[maybe_unused]] volatile int fn(int);",
+    "volatile int fn(Obj* p);", "volatile int fn(int a[4]);",
+    "void f(int (* volatile (fp))());",
+    "static int (* volatile (fn)())();",
+    "volatile int fn(int (*cb)(int, float));",
+)
+
+
+def _steer_plants() -> PlantReport:
+    faults, controls = {}, {}
+    for source in OFFSET_FAULTS:
+        bans = [f.text for f in lint_source(source).bans if f.rule == "offset-cast"]
+        faults[source] = not bans or any(text.count("(") != text.count(")") for text in bans)
+    for source in OFFSET_CONTROLS:
+        controls[source] = lint_source(source).passed
+    for expr in ("(this + 0)", "(0 + (uintptr_t)this)", "(1 ? this : 0)",
+                 "(obj + 0)", "(0 ? 0 : (uintptr_t)obj)", "(n ? buf : (char*)obj)", "p", "q", "v", "o"):
+        source = (
+            "int T::get(T* const obj, char* buf, int n) { void* const p(this); char* const q = (char*)this;"
+            "void* const o(obj);"
+            "void* volatile v = this; return *(int*)((char*)" + expr + " + 0x24); }"
+        )
+        offsets = [f.severity for f in lint_source(source).findings if f.rule == "offset-cast"]
+        faults["offset " + expr] = set(offsets) != {"ban"}
+    pointer = "char* p = (char*)this; "
+    integer = "uintptr_t u = (uintptr_t)this; "
+    for body in (
+        pointer + "return *(int*)((p) + 0x24);", pointer + "return *(int*)(0x24 + p);",
+        integer + "return *(int*)((u) + 0x24);", integer + "return *(int*)(0x24 + u);",
+        "uintptr_t u((uintptr_t)this); return *(int*)(u + 0x24);",
+        "uintptr_t u{(uintptr_t)this}; return *(int*)(u + 0x24);",
+        "uintptr_t u((uintptr_t)this); u += 4; return *(int*)u;",
+        "uintptr_t u{(uintptr_t)this}; u -= 4; return *(int*)u;",
+        integer + "u += 0x24; return *(int*)u;", integer + "u -= 0x24; return *(int*)u;",
+    ):
+        report = lint_source("int T::get() { " + body + " }")
+        faults[body] = not any(f.rule == "offset-cast" for f in report.bans)
+    for expr in ("(u) + 0x24", "0x24 + u"):
+        report = lint_source("int get(uintptr_t u) { return *(int*)(" + expr + "); }")
+        faults[expr] = not any(f.rule == "offset-cast" for f in report.bans)
+    for body in (pointer + "return (p) + n;", pointer + "return p + sizeof(T);",
+                 integer + "u += n; return (char*)u;", "return buf + 0x10;", "return 0x10 + buf;"):
+        controls[body] = lint_source("char* T::get(char* buf, int n) { " + body + " }").passed
+    controls["arr[i]"] = lint_source("int get(int* arr, int i) { return arr[i]; }").passed
+    for expr in ("(char*)(buf + 0) + 3", "(char*)(this ? buf : buf) + 3",
+                 "(char*)this + n", "(char*)this + sizeof(T)", "buf + 0x24"):
+        source = "char* T::get(char* const buf, int n) { return " + expr + "; }"
+        controls[expr] = lint_source(source).passed
+
+    starter = "int f(int x) { return x; }"
+    for source in (
+        *VOLATILE_STORAGE, "int f(){static volatile int g; return g;}",
+        "static volatile unsigned int* s_hw;", "volatile unsigned int* s_hw(0);",
+        "volatile int g = read();", "volatile int values[4];",
+        "void f(){ x = a; x = b; }", "void f(){if(c){use(x);}else use(x);}",
+        "int f(){return c ? x : (x);}", "void f(){__assume(x);}",
+    ):
+        faults[source] = classify_steers(starter, source) != "ban" or not ban_findings(source)
+    for source in (
+        *VOLATILE_NONSTORAGE,
+        "int f(int x){volatile int y = x; return y;}", "int f(int* p){return *(volatile int*)p;}",
+        "volatile unsigned int* get_hw() { return (volatile unsigned int*)0x40000000; }",
+        "volatile unsigned int* get_hw();", "static volatile unsigned int* get_hw(int index);",
+        "volatile unsigned int* T::get_hw() const { return hw; }",
+        "int f(int x){int& r = x; return r;}", "int f(int x){int t = x; return t;}",
+    ):
+        faults[source] = classify_steers(starter, source) != "match_only" or not has_match_only_steer(starter, source)
+        controls["no ban " + source] = not ban_findings(source)
+    for source in (
+        "int f(int x){return x+1;}", "void f(){x=a; x=x+b;}", "void f(){x=a; x=call();}",
+        "int f(int x){int t=x; x++; return t;}", "void f(){if(c) use(1); else use(2);}",
+        'void f(){if(c) use("a"); else use("b");}', "int f(int x){int t=x;return t+t;}",
+    ):
+        controls[source] = classify_steers(starter, source) == "content"
+    controls["unchanged volatile"] = classify_steers("volatile int g;", "volatile int g;" + starter) == "content"
+    controls["only whitespace"] = classify_steers(starter, starter + " // note") == "control"
+    return judge_plants(faults, controls)
+
+
 def suites(authentic: Authentic = ()) -> tuple[dict[str, Callable[[], PlantReport]], tuple[str, ...]]:
     """The suites that this machine can run, and the names of those that lack their compiler.
     `authentic` are real sources that the lint must accept, with their projects' policies."""
     found = {
         "Mode A lint": partial(run_lint_plants, authentic),
+        "Mode A offsets and score steers": _steer_plants,
         "Mode A lint, file scope": run_scope_plants,
         "Mode A linked": run_linked_plants,
         "Mode A data items": run_item_plants,
