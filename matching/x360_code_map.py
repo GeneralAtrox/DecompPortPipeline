@@ -263,7 +263,7 @@ def _table(
         return True
     targets = entries if size == 4 else tuple(base + (entry << shift) for entry in entries)
     if any(not start <= target < end or target & 3 or (table & ~3) <= target < stop
-           or seen[(target - start) // 4] == TABLE for target in targets):
+           for target in targets):
         return True
     return JumpTable(jump, table, size, targets, base, shift)
 
@@ -310,8 +310,8 @@ def _follow_jump(found: CodeMap, read: Reader, index: int, branches: dict[int, l
     if not isinstance(table, JumpTable):
         (found.unresolved if table else found.tail_jumps).append(found.start + 4 * index)
         return []
+    # Keep ownership provisional. A case may branch or fall through into the table.
     found.tables.append(table)
-    _mark_table(found, table, TABLE)
     targets = [(target - found.start) // 4 for target in dict.fromkeys(table.targets)]
     for target in targets:
         # Count this edge at joins, but never trace a guard backwards through another bctr.
@@ -328,20 +328,11 @@ def _revalidate_tables(found: CodeMap, read: Reader, branches: dict[int, list[in
             valid.append(table)
         else:
             found.unresolved.append(table.jump_va)
-    if len(valid) != len(found.tables):
-        # Rebuild ownership so a rejected table cannot erase a shared valid range.
-        for table in found.tables:
-            _mark_table(found, table, UNREACHED)
-        found.tables = valid
-        for table in valid:
-            _mark_table(found, table, TABLE)
-
-
-def _mark_table(found: CodeMap, table: JumpTable, mark: int) -> None:
-    first = table.table_va - found.start
-    if 0 <= first < 4 * len(found.words):
-        for at in range(first // 4, min((first + table.size + 3) // 4, len(found.words))):
-            found.marks[at] = mark
+    found.tables = valid
+    # Only now has _table checked each range against all reachable CODE.
+    for span in found.table_ranges:
+        for at in range(span.start // 4, (span.stop + 3) // 4):
+            found.marks[at] = TABLE
 
 
 def _mark_padding(found: CodeMap) -> None:

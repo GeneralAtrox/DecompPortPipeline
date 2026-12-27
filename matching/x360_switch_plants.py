@@ -33,6 +33,7 @@ _PRESERVED = {"write other field": (0, 0x7C901120), "nonrecording vector": (6, 0
 _CASE_EDGES = {
     "case bypasses guard": "b", "case calls dispatch": "bl", "case branches to bctr": "bne",
 }
+HELPERS = {"overlapping helper": 0x40, "separate helper": 0x60, "fall-through into table": 0x3C}
 
 
 def switch(width: int, branch: str, fault: str = "") -> CodeMap:
@@ -86,6 +87,21 @@ def switch(width: int, branch: str, fault: str = "") -> CodeMap:
     data = struct.pack(f">{len(words)}I", *words).ljust(0x40, b"\0")
     data += b"".join(target.to_bytes(width, "big") for target in targets)
     data = data.ljust(0x50, b"\0") + struct.pack(">4I", *([_BLR] * 4))
+    if fault in HELPERS:
+        # Each lwzx entry also decodes as lwz r16,offset(r1). Case 0 sets r3 out of
+        # range and enters those loads, or a separate copy, before looping past the guard.
+        assert width == 4
+        helper = HELPERS[fault]
+        code = bytearray(data)
+        struct.pack_into(">II", code, 0x50, 0x38600003, 0x48000000 | ((helper - 0x54) & 0x03FFFFFC))
+        if helper == 0x3C:
+            # No back-edge here. The overlap alone must invalidate the table.
+            struct.pack_into(">I", code, helper, _NOP)
+            struct.pack_into(">I", code, 0x4C, _BLR)
+        else:
+            jump = 0x48000000 | ((dispatch - (helper + 12)) & 0x03FFFFFC)
+            code[helper:helper + 16] = data[0x40:0x4C] + struct.pack(">I", jump)
+        data = bytes(code)
     if fault in _CASE_EDGES or fault == "case repeats guard":
         # Case 0 jumps to +0x60, sets r3 out of range and loops back.
         data = data[:0x50] + struct.pack(">I", 0x48000010) + data[0x54:]
@@ -116,8 +132,11 @@ def switch_plants():
                     and found.offsets(TABLE) == list(range(0x40, 0x40 + 3 * width, 4))
                     and all(target - BASE in found.offsets(CODE) for target in CASES)):
                 errors.append(label)
-            for fault in FAULTS:
+            faults = (*FAULTS, *HELPERS) if width == 4 else FAULTS
+            for fault in faults:
                 found = switch(width, branch, fault)
                 refused = found.unresolved and not found.tables and TABLE not in found.marks
+                if fault in HELPERS:
+                    refused = refused and HELPERS[fault] in found.offsets(CODE)
                 rows.append(("F68", f"{label} {fault}", {"unresolved"}, {"unresolved"} if refused else set()))
     return rows, errors

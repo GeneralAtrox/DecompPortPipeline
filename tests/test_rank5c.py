@@ -20,7 +20,7 @@ from matching.sh_fixtures import TEXT_VA, coff_first_alone, coff_pair, patched, 
 from matching.sh_standin import verify_with_standins
 from matching.sh_verify import CPU, verify_sh_tu
 from matching.x360_code_map import CODE, TABLE
-from matching.x360_switch_plants import BASE, BRANCHES, CASES, FAULTS, WIDTHS, switch
+from matching.x360_switch_plants import BASE, BRANCHES, CASES, FAULTS, HELPERS, WIDTHS, switch
 from projects.bw1_replay import _history, replay
 from projects.sh2_cpu_plants import instruction
 from projects.sh2_manifest import Manifest, Unit, _judge, read_workspace
@@ -45,6 +45,16 @@ def test_reject_unsafe_table_even_if_the_first_two_cases_are_plausible(fault, wi
     found = switch(width, branch, fault)
     assert found.unresolved == [BASE + 4 * found.words.index(0x4E800420)]
     assert not found.tables and TABLE not in found.marks and not found.tail_jumps
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("branch", BRANCHES)
+@pytest.mark.parametrize("fault,helper", HELPERS.items())
+def test_case_helper_is_traversed_even_when_it_overlaps_the_table(branch, fault, helper):
+    found = switch(4, branch, fault)
+    assert found.unresolved == [BASE + 4 * found.words.index(0x4E800420)]
+    assert not found.tables and TABLE not in found.marks and not found.tail_jumps
+    assert set(range(helper, max(helper, 0x40) + 16, 4)) <= set(found.offsets(CODE))
 
 
 @pytest.mark.parametrize("variant", ["case repeats guard", "write other field", "nonrecording vector"])
