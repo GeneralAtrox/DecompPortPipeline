@@ -128,6 +128,34 @@ volatile int read(value_t);
     assert [f.line for f in ban_findings(source)] == [3, 4]
 
 
+def test_condition_values_shadow_types_in_both_arms_and_expire_afterward():
+    source = """typedef int value_t;
+void f(int x) {
+    if (int value_t=x) { static volatile int g(value_t); }
+    else if (x) { static volatile int h(value_t); }
+    else static volatile int i(value_t);
+    static volatile int after(value_t);
+    while (int value_t=x) static volatile int j(value_t);
+    static volatile int after_loop(value_t);
+}"""
+    assert [f.line for f in ban_findings(source)] == [3, 4, 5, 7]
+
+
+def test_global_pointer_aliases_and_braced_values_keep_their_qualifiers():
+    source = """namespace N {
+    typedef volatile int *Reg, (*Read)(), (*Bank)[4];
+    int a{1}, middle{get(1, 2)}, value{2};
+}
+static ::N::Reg port;
+const ::N::Bank bank = nullptr;
+static ::N::Read handler;
+volatile int g(N::middle);
+volatile int h(N::value);
+volatile int read(N::Reg);
+"""
+    assert [f.line for f in ban_findings(source)] == [5, 6, 8, 9]
+
+
 def test_function_signature_qualifiers_do_not_qualify_callback_storage():
     source = """using V = volatile int;
 typedef V (*Read)(), (* volatile Saved)();
@@ -137,6 +165,8 @@ Write write;
 Saved saved;
 using Flagged = void (* volatile)(volatile int*);
 Flagged flagged;
+using Run = void(int*, volatile int*);
+Run run;
 """
     assert [f.line for f in ban_findings(source)] == [6, 8]
 

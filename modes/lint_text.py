@@ -22,6 +22,7 @@ _CONDITION = re.compile(r"[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b")
 _TOKEN = re.compile(
     r"\.?\d(?:[eEpP][+-]|[\w.])*|[A-Za-z_$][\w$]*|->|::|\+\+|--|<<=|>>=|<<|>>|[-+*/%&|^=!<>]=|&&|\|\||\S"
 )
+HEADERS = frozenset(("if", "for", "while"))
 CONTROL = frozenset("if for while switch return sizeof catch do else".split())
 _BESIDE = frozenset(  # words with a parenthesis of their own beside a function's name
     "__declspec _declspec __attribute__ __attribute throw".split()
@@ -34,6 +35,7 @@ _POINTER = re.compile(
 _PLAIN = re.compile(
     r"(?:^|(?<=[;{}(,:]))\s*((?:::)?[A-Za-z_][\w:]*(?:\s+(?:char|int|short|long))*)\s+([A-Za-z_]\w*)\s*(?=[=;,)\[({])"
 )
+_NEXT = re.compile(r"((?:[*&]\s*)*)([A-Za-z_]\w*)\s*(?=[=;,\[({])")
 
 
 @dataclass(frozen=True)
@@ -129,6 +131,22 @@ def closing(words: list[Word], at: int) -> int:
     return len(words)
 
 
+def declarators(words: list[Word], begin: int, end: int | None = None) -> Iterator[tuple[int, int]]:
+    """Split at outer commas. Inside a known declaration, braces enclose initializers."""
+    pos, limit = begin, len(words) if end is None else end
+    while pos < limit:
+        token = words[pos].text
+        if token in (";", "}", ")", "]") or token == "{" and end is None:
+            break
+        if token in ("(", "[", "{"):
+            pos = closing(words, pos)
+        elif token == ",":
+            yield begin, pos
+            begin = pos + 1
+        pos += 1
+    yield begin, min(pos, limit)
+
+
 Fields = dict[str, tuple[str, int]]
 
 
@@ -155,29 +173,34 @@ class Binding(NamedTuple):
 
 
 def statement_end(words: list[Word], at: int) -> int:
-    """Last token of a loop body, including a single unbraced statement."""
+    """Last token of one complete statement, pairing each else with its nearest if."""
+    if at + 1 < len(words) and words[at].text in HEADERS and words[at + 1].text == "(":
+        stop = statement_end(words, closing(words, at + 1) + 1)
+        if words[at].text == "if" and stop + 1 < len(words) and words[stop + 1].text == "else":
+            return statement_end(words, stop + 2)
+        return stop
+    if at < len(words) and words[at].text == "{":
+        return closing(words, at)
     while at < len(words):
         token = words[at].text
-        if token == "{":
-            return closing(words, at)
         if token in (";", "}"):
             return at
-        if token in ("(", "["):
+        if token in ("(", "[", "{"):
             at = closing(words, at)
         at += 1
     return len(words)
 
 
 def _scope_ends(words: list[Word], end: int) -> dict[int, int]:
-    """Map each token to its enclosing block or for-init scope's end."""
+    """Map each token to its enclosing block or control statement's end."""
     ends, stack = {}, [end]
     for i, word in enumerate(words):
         while len(stack) > 1 and word.start >= stack[-1]:
             stack.pop()
         if word.text == "{":
             stop = closing(words, i)
-        elif word.text == "for" and i + 1 < len(words) and words[i + 1].text == "(":
-            stop = statement_end(words, closing(words, i + 1) + 1)
+        elif word.text in HEADERS and i + 1 < len(words) and words[i + 1].text == "(":
+            stop = statement_end(words, i)
         else:
             ends[word.start] = stack[-1]
             continue
@@ -202,20 +225,31 @@ class Function:
 
     @cached_property
     def declarations(self) -> dict[str, list[Binding]]:
-        """Keep each declaration until the end of its block or loop."""
+        """Keep each declaration until the end of its block or control statement."""
         found: dict[str, list[Binding]] = {}
         end = self.body_start + len(self.body)
         ends = _scope_ends(self.words, end)
+        indices = {w.start: i for i, w in enumerate(self.words)}
         for text, offset in ((self.parameters, None), (self.body, self.body_start)):
             clean = _NEEDLESS.sub(lambda m: " " * len(m[0]), text)
             for pattern in (_POINTER, _PLAIN):
                 for match in pattern.finditer(clean):
                     base, *stars, name = match.groups()
-                    if base not in CONTROL and base not in ("delete", "new", "goto", "case", "typedef", "using"):
-                        depth = stars[0].count("*") if stars else -1
-                        at = self.body_start if offset is None else offset + match.start(pattern.groups)
-                        binding = Binding(" ".join(base.split()), depth, at, ends.get(at, end))
-                        found.setdefault(name, []).append(binding)
+                    if base in CONTROL or base in ("delete", "new", "goto", "case", "typedef", "using"):
+                        continue
+                    depth = stars[0].count("*") if stars else -1
+                    at = self.body_start if offset is None else offset + match.start(pattern.groups)
+                    binding = Binding(" ".join(base.split()), depth, at, ends.get(at, end))
+                    found.setdefault(name, []).append(binding)
+                    if offset is None or at not in indices:
+                        continue  # each parameter has its own type
+                    parts = declarators(self.words, indices[at], len(self.words))
+                    next(parts)
+                    for lo, hi in parts:
+                        if lo < hi and (tail := _NEXT.match(clean, self.words[lo].start - offset)):
+                            depth = tail[1].count("*") if tail[1] else -1
+                            other = Binding(binding.base, depth, offset + tail.start(2), binding.end)
+                            found.setdefault(tail[2], []).append(other)
         for bindings in found.values():
             bindings.sort(key=lambda b: b.start, reverse=True)
         return found

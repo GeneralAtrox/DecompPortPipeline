@@ -14,8 +14,10 @@ from typing import Literal
 from matching.cxx_source import ASSIGNMENTS, BUILTIN, Range, SourceError, Stmt
 from matching.cxx_types import TypedFunction
 from modes.lint_code import RAW
-from modes.lint_scope import FileNames, declarators, file_scope, qualified
-from modes.lint_text import Finding, Word, blanked, closing, comments, functions, joined, line_of, scope_heads, views, words_of
+from modes.lint_scope import SPECIFIERS, FileNames, file_scope, qualified
+from modes.lint_text import (
+    Finding, Word, blanked, closing, comments, declarators, functions, joined, line_of, scope_heads, views, words_of,
+)
 
 Tier = Literal["ban", "match_only", "content", "control"]
 _SCALAR = re.compile(r"(?:(?:unsigned|signed|short|long|int|char|float|double|bool|__int\d+)\s*)+\**$")
@@ -272,14 +274,15 @@ def _scan(source: str) -> Iterator[_Steer]:
         begin = 0
         for i, word in enumerate(words):
             if outer:
-                names.track(words, begin, i, heads, bodies)
-            if word.text in (";", "{", "}") or word.text == ":" and words[i - 1].text in ("private", "public", "protected"):
-                begin = i + 1
+                begin = names.track(words, begin, i, heads, bodies)
             if word.text not in ("volatile", "__assume"):
                 if not outer or not word.text.isidentifier():
                     continue
                 start = i
-                while start >= begin + 2 and words[start - 1].text == "::" and words[start - 2].text.isidentifier():
+                while start >= begin + 2 and words[start - 1].text == "::":
+                    owner = words[start - 2].text
+                    if not owner.isidentifier() or owner in SPECIFIERS:
+                        break
                     start -= 2
                 if names.visible.get("".join(w.text for w in words[start:i + 1])) != "volatile":
                     continue

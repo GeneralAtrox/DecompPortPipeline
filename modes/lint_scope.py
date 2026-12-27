@@ -6,7 +6,7 @@ import re
 from collections.abc import Iterable, Iterator, Sequence
 from typing import Generic, TypeVar
 
-from modes.lint_text import CONTROL, Finding, Function, Word, closing, line_of, statement_end
+from modes.lint_text import CONTROL, HEADERS, Finding, Function, Word, closing, declarators, line_of, statement_end
 
 _BRACE = re.compile(r"[{}]")
 _OPEN_SCOPE = re.compile(r"\bnamespace\b[^()=]*$|\bextern\s*(?:\"[^\"]*\")?\s*$")
@@ -44,22 +44,6 @@ def file_scope(view: str) -> str:
             out.append("}" if all(stack) else " ")
     rest = view[at:]
     return "".join(out) + (rest if all(stack) else re.sub(r"[^\n]", " ", rest))
-
-
-def declarators(words: list[Word], begin: int) -> Iterator[tuple[int, int]]:
-    """Commas in parameter lists, attributes, array bounds and initializers are nested."""
-    pos = begin
-    while pos < len(words):
-        token = words[pos].text
-        if token in (";", "{", "}"):
-            break
-        if token in ("(", "["):
-            pos = closing(words, pos)
-        elif token == ",":
-            yield begin, pos
-            begin = pos + 1
-        pos += 1
-    yield begin, min(pos, len(words))
 
 
 _T = TypeVar("_T")
@@ -110,12 +94,17 @@ class Bindings(Generic[_T]):
             self._publish({prefix + k: v for k, v in exported.items()})
 
 
+SPECIFIERS = frozenset(
+    "static extern const volatile mutable register thread_local inline constexpr constinit typedef typename".split()
+)
+
+
 def qualified(tokens: list[str]) -> list[str]:
     """Coalesce qualified names while preserving declarators and expression operators."""
     result = []
     for token in tokens:
         if token == "::":
-            if result and (result[-1].isidentifier() or "::" in result[-1]):
+            if result and result[-1] not in SPECIFIERS and (result[-1].isidentifier() or "::" in result[-1]):
                 result[-1] += token
             else:
                 result.append(token)
@@ -131,13 +120,22 @@ class FileNames(Bindings[str]):
 
     def __init__(self, types: Iterable[str]):
         super().__init__(dict.fromkeys(types, "type"))
-        self.loop_ends: list[int] = []
+        self.statement_ends: list[int] = []
+        self.headers: dict[int, int] = {}
+        self.initializers: dict[int, int] = {}
 
-    def track(self, words: list[Word], begin: int, i: int, heads: dict[int, str], bodies: dict[int, Function]) -> None:
+    def track(self, words: list[Word], begin: int, i: int, heads: dict[int, str], bodies: dict[int, Function]) -> int:
+        """Update visible bindings and return the start of the current declaration."""
         token, at = words[i]
-        if token == "for" and i + 1 < len(words) and words[i + 1].text == "(":
+        if token in HEADERS and i + 1 < len(words) and words[i + 1].text == "(":
             self.enter(None)
-            self.loop_ends.append(statement_end(words, closing(words, i + 1) + 1))
+            self.statement_ends.append(statement_end(words, i))
+            self.headers[closing(words, i + 1)] = i
+        elif i in self.headers:
+            header = self.headers.pop(i)
+            if words[header].text != "for" and any(w.text in ("=", "{") for w in words[header + 2:i]):
+                self.declare(words, header + 2, i)
+            return i + 1
         elif token in ("struct", "class", "enum", "union") and i + 1 < len(words):
             if words[i + 1].text.isidentifier():
                 self.define(words[i + 1].text, "type")
@@ -145,8 +143,11 @@ class FileNames(Bindings[str]):
             fn = bodies.get(at)
             if words[begin].text == "enum":
                 self._enumerators(words, begin, i)
-            elif not fn and at not in heads and i > begin and words[i - 1].text.isidentifier():
-                self.declare(words, begin, i)  # a braced initializer
+            elif not fn and at not in heads and i > begin and (
+                words[i - 1].text.isidentifier() or words[i - 1].text in ("=", "]")
+            ):
+                # Resume the same declaration after a braced initializer, including later names.
+                self.initializers[closing(words, i)] = begin
             self.enter(heads.get(at), fn.name.rpartition("::")[0] if fn else "")
             if fn:
                 for name in fn.declarations:
@@ -156,9 +157,14 @@ class FileNames(Bindings[str]):
             self.leave()
         elif token == ";":
             self.declare(words, begin, i)
-        while self.loop_ends and self.loop_ends[-1] == i:
-            self.loop_ends.pop()
+        while self.statement_ends and self.statement_ends[-1] == i:
+            self.statement_ends.pop()
             self.leave()
+        if token == "}":
+            return self.initializers.pop(i, i + 1)
+        if token in (";", "{", "else") or token == ":" and words[i - 1].text in ("private", "public", "protected"):
+            return i + 1
+        return begin
 
     def _enumerators(self, words: list[Word], begin: int, brace: int) -> None:
         scoped = words[begin + 1].text in ("class", "struct")
@@ -192,9 +198,9 @@ class FileNames(Bindings[str]):
         if first in ("struct", "class", "enum", "union") and end == begin + 2:
             return  # a forward declaration introduces no variable
         base = []
-        for lo, hi in declarators(words, begin):
+        for lo, hi in declarators(words, begin, end):
             part = [w.text for w in words[lo:hi]]
-            stop = next((i for i, t in enumerate(part) if t in ("(", "[", "=")), len(part))
+            stop = next((i for i, t in enumerate(part) if t in ("(", "[", "{", "=")), len(part))
             # A callback's name, including an array of callbacks, is inside (*name ...).
             group = part[stop:stop + 1] == ["("] and "*" in part[stop + 1:stop + 3]
             if group and closing(words, lo + stop) + 1 < hi:
@@ -215,18 +221,22 @@ class FileNames(Bindings[str]):
                 self.define(name, "value")
 
     def _alias(self, name: str, specifiers: list[str]) -> None:
-        """Only a qualifier on the object survives a function or callback declarator."""
+        """Keep pointee qualifiers on ordinary pointers, excluding function signatures."""
         spec = qualified(specifiers)
         stop = next((i for i, t in enumerate(spec) if t in ("(", "[")), len(spec))
         if spec[stop:stop + 1] == ["("]:
             # The return type and parameters do not qualify a callback pointer.
             end = closing([Word(t, 0) for t in spec], stop)
             group = spec[stop + 1:end]
-            spec = group if "*" in group[:2] and spec[end + 1:end + 2] == ["("] else []
+            suffix = spec[end + 1:end + 2]
+            if "*" in group[:2] and suffix == ["("]:
+                spec = group
+            elif "*" in group[:2] and suffix == ["["]:
+                spec = spec[:stop] + group  # pointer to an array
+            else:
+                spec = []
         else:
             spec = spec[:stop]
-        start = max((i + 1 for i, t in enumerate(spec) if t in ("*", "&", "&&")), default=0)
-        spec = spec[start:]
         volatile = any(t == "volatile" or self.visible.get(t.lstrip(":")) == "volatile" for t in spec)
         self.define(name, "volatile" if volatile else "type")
 

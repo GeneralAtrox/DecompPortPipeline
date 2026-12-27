@@ -114,6 +114,26 @@ int g() {
     assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [3, 5, 6, 10]
 
 
+def test_nested_else_keeps_loop_declarators_until_the_last_arm():
+    source = """int f(char* p, int x) {
+    for (int i=get(1,2), p{3}; i<4; ++i)
+        if (x) { continue; }
+        else if (x<0) return int{0};
+        else consume(*(int*)(p+4));
+    return *(int*)(p+4);
+}"""
+    assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [5]
+
+
+def test_mixed_declarators_have_independent_pointer_depths():
+    source = """int f(int p) {
+    { char a{1}, *const p=get(); consume(*(int*)(p+4)); }
+    { int *q=get(), p=1; consume(*(int*)(p+4)); }
+    return *(int*)(p+4);
+}"""
+    assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [3, 4]
+
+
 def test_shadowed_object_address_does_not_taint_the_outer_buffer():
     source = """int T::read(char* p) {
     { char* p = (char*)this; consume(p[9]); }
