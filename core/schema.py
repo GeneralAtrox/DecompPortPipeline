@@ -233,6 +233,7 @@ class SliceRecord(Record):
     compiler_fingerprint: str | None = None
     linked: bool = False
     alignment_nops: int = 0
+    executable: bool = True  # older function records have no section flags
 
     def __post_init__(self) -> None:
         require(bool(_IDENTIFIER.fullmatch(self.arch)), f"bad arch {self.arch!r}")

@@ -294,7 +294,7 @@ class LinkedTarget:
         content = section.read(base - section.va, length)
         try:
             nested = self._describe_all(site.target_relocs, content, base, span, symbol_id,
-                                        data=storage in ("const", "data"), in_eh=in_eh)
+                                        data=storage in ("const", "data", "unclassified"), in_eh=in_eh)
             starts = {self._adapter.reloc_field(s.kind, s.offset)[0] for s in nested}
             # Pointers in a .rel's data that the compiled object does not have.
             records = self._recorded(base, len(content)).items()

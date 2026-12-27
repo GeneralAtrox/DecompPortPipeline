@@ -79,8 +79,8 @@ def instruction_offset_ok(kind: str, offset: int) -> bool:
     return True
 
 
-def compatible_instruction(kind: str, word: int) -> bool:
-    """Can this linked instruction encode the address named by the relocation?"""
+def compatible_instruction(kind: str, word: int, *, linked: bool = True) -> bool:
+    """Can this instruction encode the address named by the relocation?"""
     opcode, ra = word >> 26, word >> 16 & 31
     if kind == "R_PPC_ADDR32":
         return word == 0  # only a placeholder can surrender the entire instruction word
@@ -89,10 +89,27 @@ def compatible_instruction(kind: str, word: int) -> bool:
     if kind in ("R_PPC_ADDR16_HA", "R_PPC_ADDR16_HI"):
         return opcode == 15 and ra == 0  # lis, not a sum with another register
     if kind == "R_PPC_EMB_SDA21":
-        return ra in (2, 13) and (opcode == 14 or 32 <= opcode <= 55)
+        # Before linking, the compiler may leave the bank register for the linker.
+        bank = ra in (2, 13) or (not linked and ra == 0)
+        return bank and (opcode == 14 or 32 <= opcode <= 55)
     if kind == "R_PPC_ADDR16_LO":
         return opcode in (14, 24) or 32 <= opcode <= 55
     return True
+
+
+def checked_instruction_sites(
+    code: bytes, sites: Sequence[RelocSite], *, linked: bool
+) -> Iterator[RelocSite]:
+    """Keep invalid fields visible to the comparator even when their masks erase the evidence."""
+    for site in sites:
+        start = site.offset & ~3
+        word = int.from_bytes(code[start : start + 4], "big")
+        if not instruction_offset_ok(site.kind, site.offset):
+            yield RelocSite(site.offset, site.kind, "invalid", "misaligned instruction field")
+        elif not compatible_instruction(site.kind, word, linked=linked):
+            yield RelocSite(site.offset, site.kind, "invalid", f"{site.kind} on {word:#010x}")
+        else:
+            yield site
 
 
 def _signed(value: int, bits: int) -> int:

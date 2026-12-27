@@ -136,6 +136,7 @@ def make_slice(
         va=va,
         size=len(code),
         section=section.name,
+        executable=section.executable,
         raw_bytes_b64=base64.b64encode(code).decode("ascii"),
         relocs=relocs,
         frame_bytes=stack,
