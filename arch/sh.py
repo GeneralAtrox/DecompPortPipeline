@@ -154,7 +154,7 @@ class ShAdapter(ArchAdapter):
     def _branch_targets(
         self, text: CodeText, sites: Sequence[RelocSite], resolve: Callable[[str], int | None] | None,
     ) -> dict[int, tuple[int, ...]]:
-        """Object displacements are placeholders. In an image protect the encoded edge too."""
+        """A resolved relocation replaces the displacement, even in an image awaiting fixups."""
         targets = {}
         for site in sites:
             pc = text.base + site.offset
@@ -167,11 +167,11 @@ class ShAdapter(ArchAdapter):
             if anchor is None:
                 continue
             dest = (anchor + site.addend) & 0xFFFFFFFF
-            if dest % 2 or not text.base <= dest < text.end:
+            if dest % 2:
                 continue
             branch = branch_of(text.words[site.offset // 2], pc)
             if branch and branch.target is not None:
-                targets[pc] = (dest, branch.target) if resolve and branch.target != dest else (dest,)
+                targets[pc] = (dest,)
         return targets
 
     def checked_sites(

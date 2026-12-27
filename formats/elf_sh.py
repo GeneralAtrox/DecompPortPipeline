@@ -79,17 +79,16 @@ def marks_of(markers: Iterable[tuple[int, int, str]]) -> dict[int, tuple[Mark, .
 
 
 def sh_object(unit: ObjectUnit, markers: Iterable[tuple[int, int, str]]) -> ShObjectUnit:
-    """`unit` with its marks and with names as in C. For the relaxing linker GNU as also records
-    branches and loads inside one section; it has filled these in, so they are left out."""
+    """Keep branch addends even within a section. Only local pool loads are already resolved."""
     names = c_names(symbol.name for symbol in unit.symbols)
     home: Mapping[str, int | None] = {s.name: s.section_index for s in unit.symbols}
     relocs: dict[int, tuple[RelocSite, ...]] = {}
     for index, sites in unit.relocs_by_section.items():
         kept = []
         for site in sites:
-            if not holds_data(site.kind) and home.get(site.target_name) == index:
-                continue
             if KINDS[site.kind][0] == "pool":
+                if home.get(site.target_name) == index:
+                    continue
                 raise FormatError(f"load at {site.offset:#x} reads another section's constant")
             kept.append(replace(site, target_name=names[site.target_name]))
         relocs[index] = tuple(kept)

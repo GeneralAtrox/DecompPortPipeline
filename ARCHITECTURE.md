@@ -788,6 +788,7 @@ D:\DecompilePipeline\
     ├── test_schema.py
     ├── test_sega_rank10.py       # SuperH placement, pool ownership, relocation kinds and compiler probes
     ├── test_sega_rank10_r2.py    # SuperH relocation boundaries and relocated branch destinations
+    ├── test_sega_rank10_r3.py    # SuperH ELF branch addends and pending loader fixups
     ├── sh2_workspace.py
     ├── test_sh2_closing.py
     ├── test_sh2_formats_and_verify.py
