@@ -184,6 +184,7 @@ def _with(line: str) -> str:
 
 # Each with a part of the reason that it has to be refused for.
 POOR_SOURCES = {
+    "local volatile": (_with("volatile int seed = 1;"), "match_only"),
     "3: the lint has a note for review": (
         SOURCE.replace("}\n", "    goto x7;\nx7:\n    return;\n}\n"), "lint, review: goto",
     ),

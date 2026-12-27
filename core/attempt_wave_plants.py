@@ -249,7 +249,7 @@ class HeaderBench:
         )  # fmt: skip
         with patch.object(wave_headers, "digest_of", counted):
             orchestrator = Orchestrator(hooks, self.home, ram_brake=RamBrake(sampler=lambda: 10.0))
-            orchestrator.run_wave([spec.task for spec in self.specs.values()])
+            orchestrator.run_wave([spec.task for spec in self.specs.values()], skip_calibrate=True)
         return compiled
 
     def edit(self, *, is_hidden: bool) -> None:

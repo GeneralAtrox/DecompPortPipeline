@@ -41,6 +41,7 @@ class Match:
     best_source: bytes = b""
     best_check: CheckResult | None = None
     tried: tuple[str, ...] = ()
+    exhausted_6c: bool = False
 
 
 def match_function(
@@ -54,12 +55,14 @@ def match_function(
     start: Candidate | None = None,
     dead_ends: frozenset[bytes] = frozenset(),
     exhausted_6d: bool = False,
+    exhausted_6c: bool = False,
 ) -> Match:
     """`start` is an earlier source of the function with this wave's check of it, used if it matches
     or comes closer than the starter. `dead_ends` are sources that a worker need not try again.
     `exhausted_6d` says that 6D had `start` before, with all else as it is now: it is then no
     reason to pass over the worker."""
     tried: list[str] = []
+    stalled = False
     spent = {"attempts": 0, "output_tokens": 0}
     absent = f"no compiler here for {', '.join(task.missing_builds)}" if task.missing_builds else ""
 
@@ -75,11 +78,15 @@ def match_function(
         outcome: Outcome, ratio: float, reason: str = "", padding: int = 0,
         best: Candidate | None = None,
     ) -> Match:  # fmt: skip
-        entry = LedgerEntry(outcome, ratio, reason=clipped(reason), padding_count=padding, **spent)
+        entry = LedgerEntry(
+            outcome, ratio, reason=clipped(reason), padding_count=padding,
+            mismatch_class=best.check.mismatch_class if best else None,
+            sem_excess=best.check.sem_excess if best else 0, **spent,
+        )
         if best is None:
             return Match(entry)
         hashes = tuple(dict.fromkeys(tried))
-        return Match(entry, best_source=best.source, best_check=best.check, tried=hashes)
+        return Match(entry, best_source=best.source, best_check=best.check, tried=hashes, exhausted_6c=stalled)
 
     def note(source: bytes, check: CheckResult) -> None:
         if check.is_complete and not check.verified:
@@ -105,7 +112,7 @@ def match_function(
     fast_track = is_near and not is_done_in_6d
 
     # 6B
-    has_worker = not fast_track and hooks.worker is not None and not task.is_capped
+    has_worker = not exhausted_6c and not fast_track and hooks.worker is not None and not task.is_capped
     for name, tool, wanted in (
         ("probe", hooks.probe, not fast_track),
         ("doctor", hooks.doctor, has_worker),  # otherwise 6D is next, which begins with it
@@ -132,6 +139,10 @@ def match_function(
             return matched("MATCHED_6C", session.source, session.check, "worker")
         if session.outcome == "TAMPER":
             return stopped("TAMPER", check.match_ratio, session.tamper_reason or "")
+        stalled = (
+            session.outcome in ("STALL_CUTOFF", "TOKEN_CAP", "ATTEMPT_CAP")
+            and session.best_ratio <= check.match_ratio and not session.has_transient
+        )
         tried += session.tried
         if session.best_check is not None:
             source, check = session.best_source, session.best_check

@@ -20,6 +20,7 @@ from core.orch_types import Candidate, FunctionTask, Hooks, LedgerEntry, OrchSet
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
 from core.sealed_text import TamperError
 from core.verdict_memo import VerdictMemo
+from core.wave_calibrate import calibrate
 
 
 def order_tasks(tasks: Sequence[FunctionTask]) -> list[FunctionTask]:
@@ -49,10 +50,12 @@ class Orchestrator:
         self._sleep = sleep
         self._start: Candidate | None = None  # the current function's refuted match
 
-    def run_wave(self, tasks: Sequence[FunctionTask]) -> WaveReport:
+    def run_wave(self, tasks: Sequence[FunctionTask], *, skip_calibrate: bool = False) -> WaveReport:
         """One function's error is its own outcome. A host that stays short of RAM or a service
         that keeps refusing ends the wave, and leaves the rest without an outcome."""
         ordered = order_tasks(tasks)
+        if not skip_calibrate:
+            calibrate(ordered, self.hooks, self.sources, self.attempts, self.ram_brake)
         entries: dict[str, LedgerEntry] = {}
         reused: list[str] = []
         stopped = None
@@ -111,7 +114,7 @@ class Orchestrator:
         match: Match = match_function(
             task, prepared, self.hooks, self.settings, workspace=self.workspace,
             sleep=self._sleep, start=resume.start, dead_ends=resume.dead_ends,
-            exhausted_6d=resume.exhausted_6d,
+            exhausted_6d=resume.exhausted_6d, exhausted_6c=resume.exhausted_6c,
         )  # fmt: skip
         if match.check is None:
             try:

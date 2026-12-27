@@ -127,7 +127,8 @@ def run_wave(
         dataclasses.replace(made, check=counted), folder, OrchSettings(),
         ram_brake=RamBrake(sampler=lambda: 10.0),
     )  # fmt: skip
-    report = orchestrator.run_wave([spec.task])
+    # Count the cost of the matching loop separately from the calibration plants.
+    report = orchestrator.run_wave([spec.task], skip_calibrate=True)
     shards = orchestrator.memo.directory.glob("*.json")
     passes = sum(len(json.loads(shard.read_bytes())) for shard in shards)
     kept = read_ledger(folder).functions.get(name)

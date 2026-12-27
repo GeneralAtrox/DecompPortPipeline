@@ -17,6 +17,7 @@ from core.run_scope_plants import host_plants
 from core.sandbox import CheckResult, SessionLimits, WorkerTurn
 from core.sandbox_plants import run_session
 from core.verdict_memo import VerdictMemo, builds_of
+from core.wave_calibrate_plants import calibration_plants, dead_end_plants
 from core.wave_fixture import WaveResult, run_wave, small_spec, writes
 from core.wave_plants import NEAR, WANTED, object_plants, seal_plants, source_plants
 from core.worker_policy import SourcePolicy
@@ -212,6 +213,7 @@ def limit_plants(folder: Path) -> tuple[Checks, Checks]:
 
 
 GROUPS = {
+    "calibration": calibration_plants, "dead ends": dead_end_plants,
     "source": source_plants, "seal": seal_plants, "object": object_plants,
     "ledger": ledger_plants, "stamps": stamp_plants, "shared": shared_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
     "control bytes": lambda _: control_plants(), "includes": include_plants, "defined": definition_plants, "forms": form_plants,

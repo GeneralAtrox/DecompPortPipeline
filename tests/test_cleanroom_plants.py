@@ -14,7 +14,12 @@ import pytest
 
 from core.schema import CleanRoomViolation, SchemaError, assert_clean_room_path, load_project
 
-FORBIDDEN = ["ac-decomp", "melee", "pikmin", "pikmin2", "pso-decomp", "tp"]
+FORBIDDEN = [
+    "ac-decomp", "melee", "pikmin", "pikmin2", "pso-decomp", "tp",
+    "halo2-decompiled", "nfsu2-gba", "rb3-xenon", "White-Knight-Chronicles-2-JP-Byte-Match",
+    "tlg", "xc2-decomp", "so3-decomp", "lom-decomp", "radiant-dawn-decomp", "smt4-decomp",
+    "dc-decomp-kickoff",
+]
 DOCUMENTED_FLAGS = "/nologo /W0 /O2 /Og /Ob1 /MT /GR /G6 /DNDEBUG=1 /Zi".split()
 
 

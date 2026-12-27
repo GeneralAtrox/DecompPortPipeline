@@ -121,7 +121,8 @@ def wave(
     task = FunctionTask(fn_id, header_wave_id=headers, policy=policy or SourcePolicy(), **facts)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # that a best source could not be kept
-        seen.entry = orchestrator.run_wave([task]).entries[fn_id]
+        # These controls deliberately change the score table between waves.
+        seen.entry = orchestrator.run_wave([task], skip_calibrate=True).entries[fn_id]
     seen.kept = read_ledger(folder).functions.get(fn_id)
     seen.passes = len(list(orchestrator.memo.directory.glob("*.json")))
     return seen

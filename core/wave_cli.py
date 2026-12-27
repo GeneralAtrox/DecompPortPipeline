@@ -1,7 +1,7 @@
 """`dp.py permute` and `dp.py wave`. What they run is imported where it is used, so that `doctor`
 can report a missing package.
 
-Exit codes: 0 passed, or a wave ran to its end; 1 a gate failed or a worker tampered; 2 the input, a
+Exit codes: 0 passed; 1 a gate failed, a worker tampered or no function matched; 2 the input, a
 compiler or the local model's server is missing; 4 the host was too busy or short of RAM to say, or failed to check a match.
 """
 from __future__ import annotations
@@ -41,6 +41,7 @@ def add_permute_command(commands: argparse._SubParsersAction) -> argparse.Argume
 def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentParser:
     parser = commands.add_parser("wave", help="run a matching wave")
     parser.add_argument("--project", help="the workspace's project.json")
+    parser.add_argument("--skip-calibrate", action="store_true", help="omit live pre-wave control compiles")
     parser.add_argument("--unit", help="only the functions of this unit or file")
     parser.add_argument("--wave", help="compile against this frozen wave of headers")
     parser.add_argument(
@@ -276,7 +277,11 @@ def _wave(args: argparse.Namespace) -> int:
     )  # fmt: skip
     hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker)
     orchestrator = Orchestrator(hooks, root, OrchSettings.from_config(config))
-    report = orchestrator.run_wave([spec.task for spec in specs.values()])
+    tasks = [spec.task for spec in specs.values()]
+    if worker:
+        from dataclasses import replace
+        tasks = [replace(t, technique_stamp=f"{t.technique_stamp}/{args.local_provider}/{args.local_model}") for t in tasks]
+    report = orchestrator.run_wave(tasks, skip_calibrate=args.skip_calibrate)
     entries = {name: report.entries[name].to_json() for name in report.order if name in report.entries}
     matched = sum(e.outcome.startswith("MATCHED") for e in report.entries.values())
     tampered = any(e.outcome == "TAMPER" for e in report.entries.values())
@@ -303,4 +308,6 @@ def _wave(args: argparse.Namespace) -> int:
     if tampered:
         return 1
     is_open = any(e.outcome == "RETRY" for e in report.entries.values())
-    return _NO_VERDICT if report.stopped or is_open else 0
+    if report.stopped or is_open:
+        return _NO_VERDICT
+    return int(bool(report.order) and matched == 0)

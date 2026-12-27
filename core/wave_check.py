@@ -28,6 +28,7 @@ from core.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
 from core.unit_lines import aligned_to_compile
+from core.wave_stamp import stamped_hash
 from core.worker_expansion import expansion_refusal, left_out_before
 from core.worker_policy import STRICT, SourcePolicy, policy_refusal
 from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_object
@@ -332,12 +333,13 @@ def check_builds(
     except CleanRoomViolation as error:
         raise CompileError(f"not compiled: {error}") from error
     if snapshot:
-        assert_intact(snapshot, "before the compile")
+        assert_intact(snapshot, "before the compile", digest=stamped_hash)
     with ThreadPoolExecutor(max(1, min(workers, len(builds)))) as pool:
         found = list(pool.map(lambda build: _one(build, source, temp_root), builds))
     if snapshot:
-        assert_intact(snapshot, "after the compile")
+        assert_intact(snapshot, "after the compile", digest=stamped_hash)
     reports = [report for _, report, _, _ in found]
+    worst = min((r for r in reports if r and not r.verified), key=lambda r: r.match_ratio, default=None)
     verified = all(report is not None and report.verified for report in reports)
     detail = describe([
         (build.job.build_id, report, error) for build, (_, report, error, _) in zip(builds, found)
@@ -356,6 +358,8 @@ def check_builds(
         # One build that was compiled and differs is an answer, whatever became of the others.
         not verified and all(is_transient or r and r.verified for _, r, _, is_transient in found),
         any(is_transient for *_, is_transient in found),
+        mismatch_class=worst.mismatch_class if worst else None,
+        sem_excess=worst.sem_excess if worst else 0,
     )
 
 

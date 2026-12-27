@@ -6,6 +6,7 @@ from core.header_plants import run_header_plants
 from core.idiom_plants import run_idiom_plants
 from core.input_plants import run_input_plants
 from core.onboard_gates import print_gates
+from core.prepare_plants import scoped_plants
 from core.run_scope import plant_run
 from matching.broker_plants import run_broker_controls, run_broker_plants
 from matching.starter_abi_plants import run_abi_plants
@@ -25,6 +26,7 @@ def _broker_report() -> PlantReport:
 
 
 SUITES = {
+    "unit packets, SDK and references": scoped_plants,
     "programs and functions": run_input_plants,
     "constants and variables": run_access_plants,
     "headers, lean proof, canary": run_header_plants,

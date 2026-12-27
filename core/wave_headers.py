@@ -23,7 +23,8 @@ from core.onboard_headers import compile_flags, header_roots, outermost, refuse_
 from core.schema import BuildSpec
 from core.sealed_text import TamperError
 from core.snapshot_model import SnapshotError
-from core.stamp import hash_file, hash_tree
+from core.stamp import tree_digest, tree_files
+from core.wave_stamp import stamped_hash
 from matching.multi_ver import CompileJob, Toolchain
 
 Hashed = tuple[tuple[Path, str], ...]  # files and folders with what they hash to
@@ -45,8 +46,8 @@ def _named_files(flags: Iterable[str]) -> Iterator[str]:
 def digest_of(path: Path) -> str:
     """The hash of a file or a folder; one that is not there may not appear later either."""
     if path.is_dir():
-        return hash_tree(path)
-    return hash_file(path) if path.exists() else ABSENT
+        return tree_digest({p.relative_to(path).as_posix(): stamped_hash(p) for p in tree_files(path)})
+    return stamped_hash(path) if path.exists() else ABSENT
 
 
 def assert_unchanged(headers: Hashed, snapshot: Path | None) -> None:
@@ -60,7 +61,7 @@ def assert_unchanged(headers: Hashed, snapshot: Path | None) -> None:
             raise TamperError(f"the headers under {path} changed during the wave")
     if snapshot:
         try:
-            assert_intact(snapshot, "during the wave")
+            assert_intact(snapshot, "during the wave", digest=stamped_hash)
         except SnapshotError as error:
             raise TamperError(str(error)) from error
 

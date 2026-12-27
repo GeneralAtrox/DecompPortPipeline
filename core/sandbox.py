@@ -30,6 +30,7 @@ from core.sandbox_guard import (
     source_escape,
 )
 from core.worker_policy import STRICT, SourcePolicy
+from matching.mismatch import MismatchClass
 from matching.multi_ver import CompileError, CompilerUnavailable
 
 SUBTIER_6D = "subtier_6d"
@@ -62,6 +63,8 @@ class CheckResult:
     detail: str = ""
     is_transient: bool = False
     has_transient: bool = False
+    mismatch_class: MismatchClass | None = None
+    sem_excess: int = 0
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.match_ratio <= 1.0:
@@ -265,6 +268,7 @@ class SessionResult:
     header_request: HeaderChangeRequest | None = None
     history: tuple[float, ...] = ()
     tried: tuple[str, ...] = ()
+    has_transient: bool = False
 
     @property
     def accepted(self) -> bool:
@@ -296,6 +300,7 @@ class SandboxSession:
         self.best_check = self.baseline
         self.history: list[float] = []
         self.tried: list[str] = []
+        self.has_transient = False
         try:
             return self._turns()
         except TamperError as error:
@@ -310,7 +315,7 @@ class SandboxSession:
             "outcome": outcome, "attempts": self.attempts, "output_tokens": self.tokens,
             "best_ratio": self.best, "best_source": self.best_source,
             "history": tuple(self.history), "best_check": self.best_check,
-            "tried": tuple(self.tried),
+            "tried": tuple(self.tried), "has_transient": self.has_transient,
         }  # fmt: skip
         return SessionResult(**(values | extra))
 
@@ -361,6 +366,7 @@ class SandboxSession:
                     if seen[digest].is_complete and not seen[digest].verified:
                         self.tried.append(digest.hex())
                 check = seen[digest]
+            self.has_transient |= not check.is_complete
             detail = check.detail
             self.sandbox.verify_integrity()  # again, before anything is accepted
             self.history.append(check.match_ratio)

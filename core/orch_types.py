@@ -14,6 +14,7 @@ from core.config import PipelineConfig
 from core.sandbox import CheckResult, SessionLimits, WorkerRequest, WorkerTurn
 from core.schema import HeaderChangeRequest
 from core.worker_policy import STRICT, SourcePolicy
+from matching.mismatch import MismatchClass
 
 LEDGER_SCHEMA = "wave-ledger/1"
 Outcome = Literal[
@@ -38,6 +39,7 @@ class FunctionTask:
     missing_builds: tuple[str, ...] = ()
     policy: SourcePolicy = STRICT  # what its source may hold
     header_wave_id: str = ""  # the content of the headers that it is compiled against
+    technique_stamp: str = "6c/1"
 
     @property
     def is_capped(self) -> bool:
@@ -142,6 +144,8 @@ class LedgerEntry(Record):
     allow_asm: bool = False
     allow_tuning: bool = False
     allow_tu_local_inline: bool = False
+    mismatch_class: MismatchClass | None = None
+    sem_excess: int = 0
 
     @property
     def is_match(self) -> bool:

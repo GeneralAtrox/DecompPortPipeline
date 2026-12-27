@@ -216,8 +216,18 @@ def _mismatch_controls() -> dict[str, bool]:
     }
 
 
+def embedded_table(wrong: bool) -> tuple[SliceRecord, SliceRecord]:
+    """The PE addresses decode as more instructions than the object's section offsets."""
+    def table(data: str, case: int) -> SliceRecord:
+        site = RelocSite(1, "IMAGE_REL_I386_DIR32", "self", "f", case)
+        return _record(_X86, bytes.fromhex("c3 " + data), [site])
+
+    return table("40 41 40 00", 0), table("00 00 00 00", int(wrong))
+
+
 def planted_faults() -> Iterator[Fault]:
     x86, ppc = x86_sample(), ppc_sample(register=2)
+    yield Fault(4, _X86, "embedded .text switch", *embedded_table(True), _only_reference)
     yield from _bit_flips(x86_sample(), x86)
     yield from _bit_flips(ppc_sample(), ppc)
 
@@ -301,6 +311,7 @@ def planted_faults() -> Iterator[Fault]:
 def correct_answers() -> dict[str, tuple[SliceRecord, SliceRecord]]:
     """Pairs that must pass, although made-up names, kinds and the linked register differ."""
     return {
+        "embedded .text switch": embedded_table(False),
         "x86": (x86_sample(), x86_sample(table="$L7")),
         "x86 resolved call": (x86_sample(pcrel="PCREL32"), x86_sample()),
         "x86 weak destructor": (

@@ -28,7 +28,7 @@ from core.header_snapshot import assert_intact, snapshot_root
 from core.onboard import ingest, open_workspace
 from core.orch_types import Candidate, FunctionTask, Hooks, Prepared
 from core.prepare import INDEX_SCHEMA, OUTPUT, _verdict
-from core.prepare_inputs import current_symbols, load_programs
+from core.prepare_inputs import current_symbols, load_programs, matches_unit, unit_manifest
 from core.prepare_types import Types, live_header_id, type_roots
 from core.sandbox import CheckResult
 from core.schema import SliceRecord
@@ -70,6 +70,7 @@ class FunctionSpec:
     header_roots: Hashed = ()  # what is read live, and the hash that is in the verdict's key
     # The function that the dossier shows, and the names of its program; else the first build's.
     shown: tuple[SliceRecord, Mapping[int, str]] | None = None
+    reference: str = ""
 
     def listing(self) -> str:
         """Every instruction of the function, in the lines of the dossier's disassembly."""
@@ -113,6 +114,8 @@ def wave_hooks(
         support = {CHECK_SPEC: spec_text(sealed[task.fn_id], spec.snapshot)}
         if listing := spec.listing():
             support[TARGET_LISTING] = listing
+        if spec.reference:
+            support["reference.asm"] = spec.reference
         script = _CHECK_SCRIPT.format(repo=str(REPO))
         return Prepared(spec.starter, spec.dossier, spec.lean_context, script, support)
 
@@ -205,8 +208,7 @@ def toolchain_of(registry: CompilerRegistry, compiler: str) -> Toolchain | None:
 def _wanted(row: dict, unit: str | None) -> bool:
     if unit is None:
         return True
-    names = (row["unit"], Path(row["unit"]).stem, row["name"])
-    return unit.casefold() in (name.casefold() for name in names)
+    return unit.casefold() == row["name"].casefold() or matches_unit(row["name"], row["unit"], unit)
 
 
 def load_wave(
@@ -218,7 +220,9 @@ def load_wave(
     and `allow_tu_local_inline` helpers of their own that leave nothing in the object."""
     workspace = open_workspace(project_json)
     prepared = assert_clean_room_path(workspace.root / OUTPUT)
-    index = read_json(prepared / "index.json", None)
+    index = read_json(unit_manifest(prepared, unit)) if unit else None
+    if index is None:
+        index = read_json(prepared / "index.json")
     require(
         isinstance(index, dict) and index.get("schema") == INDEX_SCHEMA,
         "there are no packets: run `dp.py prepare --project` first",
@@ -226,7 +230,12 @@ def load_wave(
     ingested, _ = ingest(workspace)
     require(index["ingest_key"] == ingested["key"], "the packets are out of date: run prepare again")
     warnings: list[str] = []
-    programs = load_programs(workspace, current_symbols(workspace, ingested["key"]), warnings)
+    rows = [row for row in index["functions"] if _wanted(row, unit)]
+    require(bool(rows), f"no prepared function belongs to unit {unit!r}")
+    names_in_wave = {row["name"] for row in rows}
+    symbols = current_symbols(workspace, ingested["key"])
+    require(index.get("sdk_key", "") == symbols.get("sdk_key", ""), "SDK changed: run prepare again")
+    programs = load_programs(workspace, symbols, warnings, targets=names_in_wave)
     registry = load_registry(workspace.root)
     roots, frozen_wave = type_roots(workspace, wave_id, warnings)
     snapshot = snapshot_root(workspace.root) / wave_id if wave_id else None
@@ -249,9 +258,6 @@ def load_wave(
     # Without `--wave` the types may be a frozen wave's, but the compilers read the live headers.
     is_live = frozen_wave and not snapshot
     header_id = live_header_id(workspace) if is_live else types.header_id
-    rows = [row for row in index["functions"] if _wanted(row, unit)]
-    require(bool(rows), f"no prepared function belongs to unit {unit!r}")
-    names_in_wave = {row["name"] for row in rows}
     unknown = sorted(set(allow_asm) - names_in_wave)
     require(not unknown, f"no such function to allow assembler in: {', '.join(unknown)}")
     specs: dict[str, FunctionSpec] = {}
@@ -305,6 +311,7 @@ def load_wave(
             (prepared / row["dossier"]).read_text(encoding="utf-8"),
             "".join(f"{line}\n" for line in types.of(name)) or "// no types are known\n",
             arch, compiler, snapshot, tuple(hashed.items()), shown,
+            (prepared / row["reference"]).read_text(encoding="utf-8") if row.get("reference") else "",
         )  # fmt: skip
     if frozen_wave and not wave_id:
         warnings.append(f"types from {frozen_wave}; give --wave to compile against it")
