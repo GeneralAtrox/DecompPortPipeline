@@ -76,6 +76,17 @@ def _xenon(version: str, build: str, note: str, *kits: str) -> ToolchainSpec:
     return ToolchainSpec(name, "msvc_xenon", text, _XENON, places, headers=kits)
 
 
+def _ps2(version: str, date: str) -> ToolchainSpec:
+    """Metrowerks' compiler for the PlayStation 2 under the name it has at github.com/decompme/compilers.
+    Many need a licence, without which they stop. Versions and dates are those of the archives."""
+    folder = f"mwcps2-{version}-{date}"
+    driver = "mwccmips.exe" if version == "2.3" else "mwccps2.exe"
+    year = f"{19 if date.startswith('9') else 20}{date[:2]}"
+    text = f"CodeWarrior PS2 {version}, {year}-{date[2:4]}-{date[4:]}"
+    places = tuple(f"{root}{folder}" for root in ("", "ps2_compilers/", "PS2/"))
+    return ToolchainSpec(f"mwps2_{version}_{date}", "mwcc_ps2", text, (driver, "lmgr326b.dll"), places)
+
+
 _SPECS = (
     ToolchainSpec("msvc6.0_rtm_sp3", "msvc", "Visual C++ 6.0 to SP3, cl 12.00.8168 or 8447", _MSVC,
                   ("MSVC/6.0", "MSVC/6.3"), "msvc6.3"),
@@ -150,6 +161,13 @@ _SPECS = (
                   _katana_gcc(f"{_KATANA_R10}/Gnu", "990407"), ("Tools/DreamCast",)),
     ToolchainSpec("gnu_sh_2.9_991007", "gnu_sh", "GCC 2.9-SYSDEV-sh4p2_final-991007 for sh-elf",
                   _katana_gcc(f"{_KATANA_R9}/UtlDevGnu", "991007"), ("Tools/DreamCast",)),
+    *(_ps2(*build.split("-")) for build in (
+        "2.3-991202", "2.3.3-000906", "2.4-001213", "3.0-011126", "3.0.1-020123", "3.0.3-020716",
+        "3.0b22-020926", "3.0b38-030307", "3.0.1b44-030325", "3.0.1b51-030512", "3.0b50-030527",
+        "3.0b52-030722", "3.0.1b74-030811", "3.0.1b75-030916", "3.0.1b87-031208", "3.0.1b95-040309",
+        "3.0.1b103-040528", "3.0.1b119-040914", "3.0.1b145-050209", "3.0.1b151-050317",
+        "3.0.1b198-051011", "3.0.1b205-051227", "3.0.1b210-060308",
+    )),
     _xenon("14.00", "1863", "XDK 2099, 2005", "2099.11"),
     _xenon("14.00", "2110", "XDK 2417, 2005", "2417.4"),
     _xenon("14.00", "2909", "XDK 2920 to 4025, 2006", "3529", "2920", "3215.1", "3424", "4025"),

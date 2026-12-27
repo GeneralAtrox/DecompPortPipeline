@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections import Counter
 from typing import Iterable, NamedTuple
 
-from formats.ps2 import Ps2Part
+from formats.ps2 import Ps2Part, Ps2Program
 from symbols.ps2_functions import Ps2Function
 
 METROWERKS, GCC, UNKNOWN = "metrowerks", "gcc", "unknown"
@@ -56,9 +56,14 @@ def makers(part: Ps2Part, functions: Iterable[Ps2Function]) -> dict[int, Maker]:
     return found
 
 
+def all_makers(program: Ps2Program, functions: Iterable[Ps2Function]) -> dict[tuple[str, int], Maker]:
+    functions = list(functions)
+    return {(part.name, va): made for part in program.parts for va, made in makers(part, functions).items()}
+
+
 def lowest_cases(functions: Iterable[Ps2Function], made: dict[tuple[str, int], Maker]) -> Counter:
-    """How the lowest case of a `switch` is taken away, as (compiler, "addi" or "addiu"): a sign of
-    the version of the Metrowerks compiler, which changed from the first to the second."""
+    """How the lowest case of a `switch` is taken away, as (compiler, "addi" or "addiu"). GCC always
+    writes the second; Metrowerks' compiler changed from the first to it."""
     count: Counter = Counter()
     for function in functions:
         for table in function.tables:
@@ -66,3 +71,34 @@ def lowest_cases(functions: Iterable[Ps2Function], made: dict[tuple[str, int], M
                 kind = "addi" if table.lowest >> 26 == _ADDI else "addiu"
                 count[made[function.part, function.start].compiler, kind] += 1
     return count
+
+
+def copies(program: Ps2Program, functions: Iterable[Ps2Function], made: dict[tuple[str, int], Maker]) -> Counter:
+    """How many of Metrowerks' functions copy registers with `paddub`, and how many with `daddu`."""
+    count: Counter = Counter()
+    for function in functions:
+        if made[function.part, function.start].compiler == METROWERKS:
+            words = program.part(function.part).words(function.start, function.end)
+            count["paddub"] += any(word >> 26 == 28 and word & 0x7FF == 0x628 for word in words)
+            count["daddu"] += any(word >> 26 == 0 and word & 0x3F == 0x2D and not word >> 16 & 31 for word in words)
+    return count
+
+
+def dating(lowest: Counter, copied: Counter) -> list[str]:
+    """What the two signs say about the version of the Metrowerks compiler. Tried with the compilers
+    that run without a licence: 2.3 of 1999 copies with `paddub`, 3.0 of November 2001 to September
+    2002 with `daddu`, and all of them write `addi`. That `addiu` came around May 2003 is what
+    others report of later builds, which was not tried."""
+    old, new = lowest[METROWERKS, "addi"], lowest[METROWERKS, "addiu"]
+    said = []
+    if old and new:
+        said.append(f"code of two versions: {old} switches with addi and {new} with addiu")
+    elif old:
+        said.append(f"before May 2003: {old} switches with addi, none with addiu")
+    elif new:
+        said.append(f"after about May 2003: {new} switches with addiu, none with addi")
+    else:
+        said.append("no switch whose lowest case would tell the version")
+    if copied["paddub"] > 8:
+        said.append(f"{copied['paddub']} functions from before 3.0, which copy registers with paddub")
+    return said

@@ -295,6 +295,8 @@ class FunctionList:
             yield "ends in code that nothing reaches"
         if done.ran_into and flow(listing.code.word(max(own.end - 8, va))) != "call":
             yield f"runs into {done.ran_into:#x}"
+        if any(not table.is_bounded for table in done.tables):
+            yield "has a table whose size no comparison gives"
         if done.signs:
             yield "written by hand: it has instructions that no compiler uses"
         before = listing.found.get(listing.before(va))

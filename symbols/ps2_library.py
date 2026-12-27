@@ -17,7 +17,8 @@ from arch.mips_r5900 import GP, MEMORY, constants, jump_target
 from core.cleanroom import assert_clean_room_path
 from formats.base import BinaryImage, FormatError, c_string
 from formats.elf import parse_elf_image, stored_bytes, _ElfReader
-from formats.ps2 import Ps2Part, parse_program
+from formats.ps2 import Ps2Part, Ps2Program, parse_program
+from symbols.ps2_functions import Ps2Function
 
 JUMP, HIGH, LOW, SMALL = "jump", "high", "low", "gp"
 _FIELDS = {
@@ -25,6 +26,7 @@ _FIELDS = {
 }  # fmt: skip
 _MASKS = {JUMP: 0x03FFFFFF, HIGH: 0xFFFF, LOW: 0xFFFF, SMALL: 0xFFFF}
 _RELOCATIONS = 9  # SHT_REL
+_MEMORY = 0x2000000  # the size of the main memory
 
 
 class Known(NamedTuple):
@@ -98,6 +100,24 @@ def load_build(path: str | os.PathLike[str], name: str = "") -> SymbolBuild:
     if not any(symbol.is_function and symbol.size for symbol in image.symbols) or not linked:
         raise FormatError(f"{source.name} has no symbols or no relocations: it cannot name functions")
     return SymbolBuild(name or source.name, main, image, linked)
+
+
+def without_symbols(program: Ps2Program, functions: Iterable[Ps2Function], source: str) -> list[Known]:
+    """The functions of a program that has no relocations, to find the same code in another one. What
+    points into the program is taken as linked. Their only name is their place."""
+    found = []
+    for function in functions:
+        part = program.part(function.part)
+        words = tuple(part.words(function.start, function.end))
+        linked = {4 * at: JUMP for at, word in enumerate(words) if word >> 26 in (2, 3)}
+        linked.update({4 * at: SMALL for at, word in enumerate(words)
+                       if word >> 21 & 31 == GP and (word >> 26 in MEMORY or word >> 26 == 9)})  # fmt: skip
+        for pair in constants(list(words)):
+            if program.main.va <= pair.value < _MEMORY and words[pair.low // 4] >> 26 != 13:
+                linked.update({pair.high: HIGH, pair.low: LOW})
+        name = frozenset((f"{function.part}:{function.start:#x}",))
+        found.append(Known(name, function.start, words, linked, {}, source))
+    return found
 
 
 def outline(words: Iterable[int]) -> bytes:

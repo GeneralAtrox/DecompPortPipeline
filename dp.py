@@ -21,6 +21,7 @@ from core.wave_cli import add_permute_command, add_wave_command, run_permute, ru
 from projects.bw1.cli import add_bw1_commands, run_bw1
 from projects.m68k_cli import add_m68k_commands, run_m68k
 from projects.sh2_cli import add_sh2_commands, run_sh2
+from projects.ps2_cli import add_ps2_commands, run_ps2
 from projects.x360_cli import add_x360_commands, run_x360
 
 REPO = Path(__file__).resolve().parent
@@ -314,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     sh2 = add_sh2_commands(commands)
     m68k = add_m68k_commands(commands)
     x360 = add_x360_commands(commands)
+    ps2 = add_ps2_commands(commands)
     bw1 = add_bw1_commands(commands)
     capture = add_capture_commands(commands)
     for name, summary in STUBS.items():
@@ -349,6 +351,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_sh2(args, sh2)
     if args.command in x360:
         return run_x360(args, x360)
+    if args.command in ps2:
+        return run_ps2(args, ps2)
     if args.command in bw1:
         return run_bw1(args)
     if args.command in capture:

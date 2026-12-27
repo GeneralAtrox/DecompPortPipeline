@@ -57,8 +57,11 @@ class Library:
     def __init__(self, builds: Iterable[SymbolBuild]) -> None:
         self.by_outline: dict[bytes, list[Known]] = defaultdict(list)
         for build in builds:
-            for known in build.functions():
-                self.by_outline[outline(known.words)].append(known)
+            self.add(build.functions())
+
+    def add(self, functions: Iterable[Known]) -> None:
+        for known in functions:
+            self.by_outline[outline(known.words)].append(known)
 
     def fits(self, words: tuple[int, ...], start: int) -> list[Known]:
         return [known for known in self.by_outline.get(outline(words), ()) if not difference(known, words, start)]

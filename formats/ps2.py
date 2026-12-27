@@ -76,8 +76,9 @@ class Ps2Program:
         return self.main, *self.overlays
 
     def part(self, name: str) -> Ps2Part:
+        """By name, or by the number of an overlay: a linker may give two of them one name."""
         for part in self.parts:
-            if part.name == name:
+            if part.name == name or part.number and name == str(part.number):
                 return part
         raise OverlayError(f"there is no part {name!r}; there are {', '.join(p.name for p in self.parts)}")
 
