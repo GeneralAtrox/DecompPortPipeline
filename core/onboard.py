@@ -33,6 +33,7 @@ from core.process_share import share
 from core.project_files import require_files
 from core.schema import BinarySpec, BuildSpec, ProjectConfig, load_project
 from formats import XexUnsupportedError, load_binary, load_object
+from formats.apple_pef import parse_pef, pef_member
 from formats.base import BinaryImage, FormatError
 from formats.object_unit import ObjectUnit
 from symbols.debug_model import DebugExtraction, DebugFormatError, DebugSymbol
@@ -62,6 +63,8 @@ class Binary:
     @cached_property
     def parsed(self) -> tuple[BinaryImage | None, ObjectUnit | None]:
         """A linked program, or an object file. Neither for an encrypted Xbox 360 program."""
+        if self.spec.pef_member:
+            return parse_pef(self.data, self.spec.name, self.key), None
         if self.build.format == "flat":
             is_known = self.build.arch in SH4_ARCHES
             require(is_known, f"{self.key}: only sh4 has a known load address")
@@ -87,8 +90,8 @@ class Workspace:
     project_path: Path
     project: ProjectConfig
     binaries: list[Binary]
-    hints: dict[str, Path] = field(default_factory=dict)  # build id: symbols_hint
-    splits: dict[str, Path] = field(default_factory=dict)  # build id: the splits.txt beside it
+    hints: dict[str, Path] = field(default_factory=dict)  # binary key -> symbols
+    splits: dict[str, Path] = field(default_factory=dict)  # binary key -> splits
 
     @property
     def output(self) -> Path:
@@ -100,9 +103,9 @@ class Workspace:
         A hint that cannot be read is an error. A binary without debug information is not.
         """
         found = []
-        if binary.primary and (hint := self.hints.get(binary.build.id)):
+        if hint := self.hints.get(binary.key):
             found.append((hint.name, read_debug_file(hint)))
-        if binary.build.format != "flat":
+        if binary.build.format != "flat" and not binary.spec.pef_member:
             try:
                 found.append((binary.spec.name, read_debug_file(binary.path)))
             except DebugFormatError:
@@ -115,17 +118,15 @@ def binary_key(build: BuildSpec, index: int) -> str:
 
 
 def open_binary(root: Path, build: BuildSpec, index: int) -> Binary:
-    """Read one program of a build; an error if it is not the one that the project means."""
     spec, key = build.binaries[index], binary_key(build, index)
     file = assert_clean_room_path(root / spec.path)
-    data = file.read_bytes()
+    data = pef_member(file.read_bytes(), spec.sha1) if spec.pef_member else file.read_bytes()
     if spec.sha1 and hashlib.sha1(data).hexdigest() != spec.sha1:
         raise SchemaError(f"{key}: {spec.path} has another sha1 than the project gives")
     return Binary(key, build, spec, file, data, index == 0)
 
 
 def open_workspace(project_json: str | Path) -> Workspace:
-    """Load project.json, with its clean-room guards, and read every file it lists."""
     project = load_project(project_json)
     path = assert_clean_room_path(project_json)
     root = path.parent
@@ -136,16 +137,15 @@ def open_workspace(project_json: str | Path) -> Workspace:
         for index in range(len(build.binaries))
     ]
     require(len({b.key for b in binaries}) == len(binaries), "two binaries of a build share a name")
-    hints = {
-        build.id: assert_clean_room_path(root / build.symbols_hint)
-        for build in project.builds if build.symbols_hint
-    }  # fmt: skip
-    beside = {build: splits_beside(hint) for build, hint in hints.items()}
-    splits = {build: file for build, file in beside.items() if file}
+    hints, splits = {}, {}
+    for b in binaries:
+        if hint := b.spec.symbols_path or (b.build.symbols_hint if b.primary else None):
+            hints[b.key] = assert_clean_room_path(root / hint)
+            if beside := splits_beside(hints[b.key]):
+                splits[b.key] = beside
+        if b.spec.splits_path:
+            splits[b.key] = assert_clean_room_path(root / b.spec.splits_path)
     return Workspace(root, path, project, binaries, hints, splits)
-
-
-# --- where a debug symbol lies -----------------------------------------------------------------
 
 
 def _pe_base(data: bytes) -> int | None:
@@ -250,7 +250,7 @@ def _units(
                     functions[va] = dataclasses.replace(symbol, va=va)
     if not functions and image.arch == "x86_32" and len(program.linked or ()) > 1:
         functions = guessed_functions(image)  # several compilers, so it matters which made what
-    splits = workspace.splits.get(binary.build.id) if binary.primary else None
+    splits = workspace.splits.get(binary.key)
     ranges = read_splits(splits) if splits else ()
     groups = group_units(image, functions, ranges, binary.build.unit_compiler_overrides)
     found, unread = fingerprint_units(image, functions, groups, program, registry.is_available)

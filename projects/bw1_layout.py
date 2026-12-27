@@ -6,10 +6,12 @@ script, which would write a new build.ninja.
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.schema import BinarySpec
 from projects.base import AdapterError
 from projects.dtk_files import (
     ConfiguredUnit,
@@ -103,6 +105,42 @@ def read_symbols(root: Path, build: str) -> dict[str, Symbol]:
 def config_binaries(root: Path, build: str) -> list[tuple[str, str]]:
     """(path, SHA-1) of the binaries in a build's config.yml."""
     return hashed_objects(root / "config" / build / "config.yml")
+
+
+def binary_specs(root: Path, build: str, retail: dict[str, str] | None = None) -> tuple[BinarySpec, ...]:
+    """Pair each original with its own DTK lists. Windows config.yml describes a
+    preprocessed EXE, while build.sha1 names the original with its original hash.
+    Mac object names may identify a PEF fragment inside a resource fork.
+    """
+    folder = root / "config" / build
+    config = folder / "config.yml"
+    # Limit fields to the top level of each module. lib_objects has its own object keys.
+    text = config.read_text(encoding="utf-8") if config.is_file() else ""
+    main, _, modules = text.partition("\nmodules:")
+    records = [main, *re.split(r"(?m)^- ", modules)[1:]]
+    by_name, result = {}, []
+    for i, record in enumerate(records):
+        fields = dict(re.findall(r"(?m)^(?:  )?(name|object|hash|symbols|splits):[ \t]+(.+?)\s*$", record))
+        fields = {key: value.strip("\"'") for key, value in fields.items()}
+        if "object" not in fields:
+            continue
+        path = fields["object"]
+        name = fields.get("name", Path(path).name.split(":")[-1]) if i else Path(path).name
+        base = folder / name if i else folder
+        symbols = str(root / fields["symbols"]) if "symbols" in fields else str(base / "symbols.txt")
+        splits = str(root / fields["splits"]) if "splits" in fields else str(base / "splits.txt")
+        if retail is None:
+            container, separator, _ = path.partition(":")
+            result.append(BinarySpec(name, str(root / container), fields["hash"].lower(), symbols, splits, bool(separator)))
+        else:
+            by_name[Path(path).name.lower() if i else ""] = symbols, splits
+    for path, digest in (retail or {}).items():
+        if not path.startswith("orig/"):
+            continue
+        key = "" if path.lower().endswith(".exe") else Path(path).name.lower()
+        default = (str(folder / "symbols.txt"), str(folder / "splits.txt")) if not key else (None, None)
+        result.append(BinarySpec(Path(path).name, str(root / path), digest, *by_name.get(key, default)))
+    return tuple(result)
 
 
 def original_files(strings: Iterable[str], trees: Iterable[SourceTrees]) -> dict[str, str]:

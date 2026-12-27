@@ -13,7 +13,7 @@ from __future__ import annotations
 import ast
 import operator
 import re
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Set
 from functools import cache
 from pathlib import PurePosixPath
 
@@ -34,11 +34,6 @@ _MEMBER_OF = re.compile(r"(\w*)\s*(?:\.|->)\s*$")
 _TYPE_AT_END = re.compile(r"[\w>*&]$")
 _PP = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 _INLINE_KW = re.compile(r"\b(?:inline|__inline|__forceinline)\b")
-_WIN_PATH_CAMEL = re.compile(
-    r"(?<![A-Za-z])(?:Win32|Win64|WinMain|WinSock|Windows|DirectX|Direct3D|DirectDraw"
-    r"|DirectSound|DirectInput|D3D\d*|DDraw|DSound|DInput|LHWin)(?![a-z])"
-)
-_WIN_PATH_SEG = frozenset("win32 win64 winmain winsock windows directx direct3d directdraw directsound directinput d3d ddraw dsound dinput lhwin".split())
 _WIN_MACROS = frozenset("_WIN32 WIN32 _WIN64 WIN64 _WINDOWS WINDOWS __WIN32__ __WINDOWS__ _MSC_VER USE_WINDOWS_MESSAGEBOX __RADWIN__ __RADNT__".split())
 _MAC_MACROS = frozenset("__APPLE__ MACOS _MACOS TARGET_OS_MAC __MACOS__ __MWERKS__ __RADMAC__ __RADMACOSX__".split())
 _VERSION_INDEX = {"VERSION_BW1W100": 0, "VERSION_BW1W110": 1, "VERSION_BW1W120": 2, "VERSION_BW1W130": 3, "VERSION_BW1WCI": 4}
@@ -46,16 +41,25 @@ _AST_OPS = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, as
 _DEFINED = re.compile(r"\bdefined\s*\(\s*([A-Za-z_]\w*)\s*\)|\bdefined\s+([A-Za-z_]\w*)")
 
 
-@cache
-def is_windows_only_path(path: str) -> bool:
-    """True if `path` names a Windows-only subsystem (Win32, DirectX, D3D, LHWin, etc.). Mac has all of LHDLL."""
-    return any(
-        _WIN_PATH_CAMEL.search(part) or any(
-            tok in _WIN_PATH_SEG or re.fullmatch(r"d3d\d+", tok)
-            for tok in re.split(r"[^A-Za-z0-9]+", part.casefold())
-        )
-        for part in PurePosixPath(path.replace("\\", "/")).parts
-    )
+def unit_stem(path: str) -> str:
+    return path.replace("\\", "/").casefold().removeprefix("src/").rsplit(".", 1)[0]
+
+
+def is_windows_only_path(
+    path: str, windows: Set[str] = frozenset(), mac: Set[str] = frozenset(),
+    names: Set[str] = frozenset(), sources: Iterable[Source] = (),
+) -> bool:
+    """Require a Windows TU and no Mac TU, class, function, data or import.
+    Without checkout evidence a filename alone cannot exclude a declaration.
+    """
+    unit = unit_stem(path)
+    if unit not in windows or unit in mac or unit.split("/")[-1] in names:
+        return False
+    for source in sources:
+        for d in source.decls:
+            if d.name.casefold() in names or any(scope.casefold() in names for scope in d.scope):
+                return False
+    return True
 
 
 def _eval_pp(expr: str, version: int) -> bool | None:
@@ -341,7 +345,7 @@ def _judge(source: Source, whole: str, corpus: Corpus, added: set[int] | None = 
         if added is not None and line not in added and (d is None or d.start not in added):
             continue
         for build, value in mac.items():
-            excluded = is_windows_only_path(source.path) or is_guarded_for(line_guards(source)[0][line], build)
+            excluded = is_guarded_for(line_guards(source)[0][line], build)
             if value == "null" and not excluded:
                 found += _null(source, line, win, build, d, corpus)
             elif value == "inlined" and d and d.kind == "data":

@@ -1,0 +1,245 @@
+"""Read BW1's CL edges as data. Never run Ninja, cmd, or the post-compile labeler."""
+from __future__ import annotations
+
+import ntpath
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+from compilers.catalogue import CATALOGUE
+from core.header_escape import change_folders, shown_folders
+from core.schema import PchSpec
+from matching.multi_ver import Toolchain
+from projects.base import AdapterError
+from projects.bw1_layout import WINDOWS_BUILDS, SourceTrees
+from projects.ninja_graph import edge_key, read_graph
+
+DEFAULT_UNIT = "Black/Alignment.cpp"
+VERSIONS = dict(zip(WINDOWS_BUILDS, ("6.4", "6.4", "6.5", "6.5", "6.5")))
+_VAR = re.compile(r"\$(?:\{([\w.-]+)\}|([\w-]+))")
+_BUILD = re.compile(r"(?:^|/)(BW1W(?:\d+|CI))/", re.I)
+
+
+def _expand(value: str, variables: Mapping[str, str]) -> str:
+    def lookup(match):
+        key = match[1] or match[2]
+        if key not in variables:
+            raise AdapterError(f"unknown Ninja variable {key}")
+        return variables[key]
+
+    for _ in range(12):
+        if not _VAR.search(value):
+            return value
+        value = _VAR.sub(lookup, value)
+    raise AdapterError("recursive Ninja variable")
+
+
+def _argv(text: str) -> tuple[str, ...]:
+    """Windows argv quoting, including escaped quotes in string defines."""
+    args, arg, quoted, slashes = [], "", False, 0
+    for ch in text.strip() + " ":
+        if ch == "\\":
+            slashes += 1
+            continue
+        if ch == '"':
+            arg += "\\" * (slashes // 2)
+            if slashes % 2:
+                arg += ch
+            else:
+                quoted = not quoted
+        else:
+            arg += "\\" * slashes
+            if ch.isspace() and not quoted:
+                if arg:
+                    args.append(arg)
+                arg = ""
+            else:
+                arg += ch
+        slashes = 0
+    if quoted:
+        raise AdapterError("unclosed quote in Ninja flags")
+    return tuple(args)
+
+
+@dataclass(frozen=True)
+class Recipe:
+    root: Path
+    unit: str
+    compiler: str
+    executable: str
+    flags: tuple[str, ...]
+    source: str
+    path_map: str
+    pdb: str
+
+    @property
+    def compiler_id(self) -> str:
+        for key, spec in CATALOGUE.items():
+            if self.compiler in spec.places and spec.binaries[0].lower() == self.executable.lower():
+                return key
+        raise AdapterError(f"unregistered BW1 compiler {self.compiler}/{self.executable}")
+
+    @property
+    def toolchain(self) -> Toolchain:
+        home = self.root / "build/compilers" / self.compiler
+        names = CATALOGUE[self.compiler_id].files_in(self.compiler)
+        return Toolchain(tuple(home / name for name in names))
+
+    def real(self, path: str) -> Path:
+        for shown, real in shown_folders({"CL6_MAP": self.path_map}):
+            if (ntpath.normcase(path) + "\\").startswith(ntpath.normcase(shown) + "\\"):
+                return Path(real) / path[len(shown):].lstrip("\\/").replace("\\", "/")
+        return self.root / path.replace("\\", "/")
+
+    @property
+    def pch_path(self) -> Path | None:
+        return next((self.real(f[3:]) for f in self.flags if f.startswith("/Fp")), None)
+
+    @property
+    def pch(self) -> PchSpec | None:
+        header = next((f[3:] for f in self.flags if f.startswith("/Yu")), None)
+        if not header:
+            return None
+        if not self.pch_path:
+            raise AdapterError(f"{self.unit}: /Yu without /Fp")
+        return PchSpec(str(self.root / "src" / Path(self.unit).parent / header), self.pch_path.name)
+
+    @property
+    def base_flags(self) -> tuple[str, ...]:
+        flags = (f for f in self.flags if not f.startswith(("/Yu", "/Fp", "/FI")))
+        return change_folders(flags, lambda path: str(self.real(path)))
+
+    def job_flags(self) -> tuple[str, ...]:
+        # A temp source no longer has its own folder on the implicit search path.
+        flags = list(self.flags)
+        at = next((i for i, f in enumerate(flags) if f.startswith("/I")), len(flags))
+        flags[at:at] = ["/I", ntpath.dirname(self.source) or str(self.root / "src" / Path(self.unit).parent)]
+        return (*flags, "/c", "{src}", "/Fo{obj}", "/Fd{tmp}\\" + self.pdb)
+
+
+def _fallback(root: Path, build: str, unit: str, tree: SourceTrees) -> Recipe:
+    """Single game-code default for checkouts without generated compile edges."""
+    version = VERSIONS[build]
+    home = rf"C:\Black\build\compilers\MSVC\{version}"
+    paths = [r"C:\Black\include", r"C:\Black\orig\directx7.0\include", r"C:\Black\src",
+             rf"C:\Black\build\{build}\include", tree.released_headers,
+             tree.folders.get("Lionhead/LH3DLib/development", r"C:\Black\src\Lionhead\LH3DLib\development"),
+             home + r"\include"]
+    mapping = [f"{root / 'src' / name}={path}" for name, path in tree.folders.items() if path]
+    mapping += [f"{root / 'src/LHALL/Released/Headers'}={tree.released_headers}", rf"{root}=C:\Black"]
+    folder = tree.folders.get(Path(unit).parent.as_posix(), tree.game)
+    flags = ["/nologo", "/W0", "/O2", "/Og", "/Ob1", "/MT", "/GR"]
+    flags += [word for path in paths for word in ("/I", path)]
+    flags += [f"/DBUILD_VERSION={WINDOWS_BUILDS.index(build)}", f"/DVERSION_{build}", "/DNDEBUG=1",
+              "/Zi", "/D_GOLD", "/D_GOLD_", "/G6", *(["/Gy"] if build == "BW1W100" else [])]
+    flags += ['/DSOURCE_DIRECTORY="{}"'.format((folder + "\\").replace("\\", "\\\\")),
+              "/FIBlackPCH.h", "/YuBlackPCH.h", rf"/Fpbuild\{build}\src\Black\BlackPCH.pch"]
+    return Recipe(root, unit, f"MSVC/{version}", "cl.exe", tuple(flags), ntpath.join(folder, Path(unit).name),
+                  "|".join(mapping), "blackpch.pdb")
+
+
+class Ninja:
+    """One generated build graph, shared by every unit of a wave."""
+
+    def __init__(self, root: Path, trees: Mapping[str, SourceTrees]):
+        self.root, self.trees = root, trees
+        self.edges: dict[str, dict[str, Recipe]] = {}
+        self.builders: dict[tuple[str, str], Recipe] = {}
+        path = root / "build.ninja"
+        if not path.is_file():
+            return
+        text = re.sub(r"\$\r?\n[ \t]*", "", path.read_text(encoding="utf-8"))
+        globals_ = dict(re.findall(r"(?m)^([\w.-]+) *= *(.*)$", text))
+        rules = dict(re.findall(r"(?m)^rule (\S+)\n +command *= *(.*)$", text))
+        for edge in read_graph(text).values():
+            output = edge.output.replace("\\", "/")
+            found = _BUILD.search(output)
+            builder = edge.rule == "cl_pch" and output.endswith(".pch")
+            if not found or not edge.inputs or not (builder or output.endswith((".o", ".obj"))):
+                continue
+            source = edge.inputs[0].replace("\\", "/")
+            if not source.lower().endswith((".cpp", ".c", ".cxx")):
+                continue
+            build = found[1].upper()
+            unit = source.removeprefix("src/")
+            values = globals_ | edge.variables | {"in": source, "out": output}
+            if "cflags" not in values:
+                continue
+            version = _expand(values.get("compiler_version", "MSVC/" + VERSIONS[build]), values).replace("\\", "/")
+            exe = _expand(values.get("cl_exe", "cl.exe"), values)
+            command = rules.get(edge.rule, "")
+            # Read the compiler's arguments only, before the output and post-link steps.
+            args = re.search(r"(?:\$\{cl_exe\}|\$cl_exe|\b(?:i?cl)\.exe)\"?\s+(.*?)\s+/c\b", command)
+            flags = _argv(_expand(args[1] if args and not builder else "$cflags", values))
+            if flags[:2] == ("/nologo", "/nologo"):
+                flags = flags[1:]
+            if builder:
+                # HeaderCompiler.pch_builder turns these back into /Yc and a temporary /Fp.
+                context = flags
+                flags = tuple(f for f in context if not f.startswith("/Fd"))
+                flags += ("/Yu" + values["pch_header"], "/Fp" + edge.output)
+                values["pdb"] = next((f[3:] for f in context if f.startswith("/Fd")), "unit.pdb")
+            if any(f.startswith(("/Fo", "/Fd", "/Yc", "/YX", "@")) for f in flags):
+                raise AdapterError(f"{unit}: unexpected compiler output or response file")
+            shown = _expand(values.get("cl_src", source), values).strip('"')
+            pdb = ntpath.basename(_expand(values.get("pdb", "unit.pdb"), values))
+            recipe = Recipe(root, unit, version, exe, flags, shown, _expand(values.get("cl6_map", ""), values), pdb)
+            if builder:
+                self.builders[build, edge_key(output)] = recipe
+            else:
+                self.edges.setdefault(build, {})[edge_key(unit)] = recipe
+
+    def pch_builder(self, build: str, recipe: Recipe) -> Recipe:
+        """The PCH producer may have other defines and switches than its consumers."""
+        path = next(f[3:] for f in recipe.flags if f.startswith("/Fp"))
+        for (old, output), builder in self.builders.items():
+            if edge_key(path) == output.replace(old.lower(), build.lower()):
+                if old == build:
+                    return builder
+                if build not in self.edges:
+                    return self._retarget(builder, old, build)
+        return recipe
+
+    def for_unit(self, build: str, unit: str = DEFAULT_UNIT) -> Recipe:
+        key = edge_key(unit).removeprefix("src/")
+        own = self.edges.get(build, {})
+        if key in own:
+            return own[key]
+        if own and unit == DEFAULT_UNIT:
+            return next(iter(own.values()))
+        if not own:
+            # configure.py writes one build at a time. Carry the unit's switches
+            # across, substituting only version-specific paths and defaults.
+            for old, recipes in self.edges.items():
+                if key in recipes and old in self.trees and build in self.trees:
+                    return self._retarget(recipes[key], old, build)
+        return _fallback(self.root, build, unit, self.trees[build])
+
+    def _retarget(self, recipe: Recipe, old: str, new: str) -> Recipe:
+        before, after = self.trees[old], self.trees[new]
+        paths = {path.lower(): after.folders[key] for key, path in before.folders.items()
+                 if path and after.folders.get(key)}
+        paths[before.released_headers.lower()] = after.released_headers
+        pattern = re.compile("|".join(map(re.escape, sorted(paths, key=len, reverse=True))), re.I)
+
+        def swap(text: str) -> str:
+            text = pattern.sub(lambda m: paths[m[0].lower()], text.replace(old, new))
+            return re.sub(r"MSVC([\\/])" + re.escape(VERSIONS[old]) + r"(?=[\\/]|$)",
+                          lambda m: "MSVC" + m[1] + VERSIONS[new], text, flags=re.I)
+
+        flags = []
+        for flag in recipe.flags:
+            if flag.startswith("/DBUILD_VERSION="):
+                flag = f"/DBUILD_VERSION={WINDOWS_BUILDS.index(new)}"
+            elif flag.startswith("/DSOURCE_DIRECTORY="):
+                flag = swap(flag.replace("\\\\", "\\")).replace("\\", "\\\\")
+            elif flag == "/Gy" and old == "BW1W100" and recipe.pch:
+                continue
+            else:
+                flag = swap(flag)
+            flags.append(flag)
+        if new == "BW1W100" and recipe.pch and "/Gy" not in flags:
+            flags.append("/Gy")
+        return Recipe(self.root, recipe.unit, swap(recipe.compiler), recipe.executable, tuple(flags),
+                      swap(recipe.source), swap(recipe.path_map), recipe.pdb)

@@ -17,7 +17,7 @@ from core.onboard import Binary, Workspace, placed
 from core.onboard_symbols import SYMBOLS_SCHEMA, unify
 from core.onboard_units import read_splits
 from core.schema import SliceRecord
-from formats.base import FormatError
+from formats.base import BinaryImage, FormatError
 from symbols.function_ranges import LostFunctionsError, function_ranges
 from symbols.neutral_names import neutral_name
 
@@ -32,6 +32,14 @@ class Function:
     source_file: str | None
     binary: Binary
     record: SliceRecord
+
+
+class ProgramNames(dict[int, str]):
+    """Symbol addresses with the backing image for reading referenced constants."""
+
+    def __init__(self, image: BinaryImage, names: dict[int, str]):
+        super().__init__(names)
+        self.image = image
 
 
 @dataclass
@@ -103,7 +111,7 @@ def _program(
 ) -> Program:
     image = binary.image
     program = Program(binary)
-    program.names = {int(row["symbol_id"], 16): row["name"] for row in entry.get("names", ())}
+    program.names = ProgramNames(image, {int(row["symbol_id"], 16): row["name"] for row in entry.get("names", ())})
     sizes, units, data, unsized = _debug_functions(workspace, binary)
     ranges = dict(function_ranges(image, sizes, unsized))
     if unsized and not sizes and unsized.isdisjoint(ranges):
@@ -111,7 +119,7 @@ def _program(
             f"{binary.key}: none of its {len(unsized)} known functions has a size, and no function "
             "was found where they begin; left out"
         )
-    splits = workspace.splits.get(binary.build.id) if binary.primary else None
+    splits = workspace.splits.get(binary.key)
     splits = read_splits(splits) if splits else []
     details = entry.get("functions", {})
     wanted = {va: name for va, name in program.names.items() if va in ranges and va not in data}

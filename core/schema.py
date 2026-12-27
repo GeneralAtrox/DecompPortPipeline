@@ -59,6 +59,9 @@ class BinarySpec(Record):
     name: str
     path: str
     sha1: str | None = None
+    symbols_path: str | None = None
+    splits_path: str | None = None
+    pef_member: bool = False  # embedded fragment, identified by its SHA-1
 
     def __post_init__(self) -> None:
         require(bool(self.name and self.path), "binary needs a name and a path")
@@ -134,7 +137,8 @@ class ProjectConfig(Record):
         paths = [*self.sdk_libraries, *self.header_roots]
         paths += [prior for prior in self.symbol_priors if not is_remote(prior)]
         for build in self.builds:
-            paths += [binary.path for binary in build.binaries]
+            for binary in build.binaries:
+                paths.extend(p for p in (binary.path, binary.symbols_path, binary.splits_path) if p)
             paths += flag_paths(build.base_cflags)
             if build.pch:
                 paths += [build.pch.header, build.pch.pch_name]
@@ -182,6 +186,7 @@ class RelocSite(Record):
     weak_default: str | None = None
     has_vector_twin: bool = False
     is_local: bool = False
+    target_section: str | None = None
 
     def __post_init__(self) -> None:
         require(self.offset >= 0, "relocation offset is negative")

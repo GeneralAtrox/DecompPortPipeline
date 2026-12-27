@@ -13,7 +13,7 @@ from projects.bw1_mac_null import lint_bw1_mac_null
 
 _UNITS = ("Tower", "Fort", "Keep", "Gate", "Wall")
 _LIBRARY = "src/Lionhead/LHDLL/ver1.0/LHDLL.h"
-_WINDOWS = "src/Lionhead/LHLib/ver5.0/LHWin.h"
+_SHARED = "src/Lionhead/LHLib/ver5.0/LHWin.h"
 
 
 def _symbol(name: str, address: int) -> str:
@@ -129,11 +129,15 @@ def library(repo: Path) -> Table:
         return f"void {name}::Load()\n{{\n\tReady();\n\tLoaded();\n}}\n"
 
     _git(repo, "init", "-q")
-    _commit(repo, "start", {M119: _symbol("Load__5LHDLLFv", 0x01000000) + _symbol("Load__4RoomFv", 0x01000010) + _symbol("Load__5LHWinFv", 0x01000020)})
+    _commit(repo, "start", {M119: _symbol("Load__5LHDLLFv", 0x01000000) + _symbol("Load__4RoomFv", 0x01000010),
+        "config/BW1W120/symbols.txt": "_Only = .text:0x00401000; // type:function size:0x4\n",
+        "config/BW1W120/splits.txt": "Lionhead/LHLib/ver5.0/LHWin.cpp:\nBlack/Only.cpp:\n",
+        "config/BW1M119/LHCombined Release/symbols.txt": _symbol("Load__5LHWinFv", 0x01000020)})
     _commit(repo, "change", {
+        "src/Black/Only.h": "// BW1W120 00401000 BW1M119 inlined\nvoid Only();\n",
         _LIBRARY: f"class LHDLL\n{{\n{members(0x7AD000, '01000000')}}};\n", _LIBRARY.replace(".h", ".cpp"): body("LHDLL"),
         ROOM_H: f"class Room\n{{\n#ifdef TARGET_LHDLL\n{members(0x500000, '01000010')}#endif\n}};\n", ROOM_CPP: body("Room"),
-        _WINDOWS: f"class LHWin\n{{\n{members(0x600000, '01000020')}}};\n", _WINDOWS.replace(".h", ".cpp"): body("LHWin"),
+        _SHARED: f"class LHWin\n{{\n{members(0x600000, '01000020 (LHCombined Release)')}}};\n", _SHARED.replace(".h", ".cpp"): body("LHWin"),
     })
     _, output = _run(repo, "--no-callees", "--range", "start..change")
     errors = "\n".join(_lines(output, "ERROR"))
@@ -141,13 +145,14 @@ def library(repo: Path) -> Table:
         "`null` on an inline function of LHDLL": not lint_bw1_mac_null(null, _LIBRARY),
         "`null` on an inline function under TARGET_LHDLL": not lint_bw1_mac_null(f"#ifdef TARGET_LHDLL\n{null}#endif\n", ROOM_H),
         "`null` on a function of LHDLL that a Mac function calls": "inline-marked-null: LHDLL::Loaded()" not in errors,
+        "Windows TU with no Mac records": "inlined-on-excluded: Only()" not in errors,
+        "LHWin null called by its Mac body": "inline-marked-null: LHWin::Loaded()" not in errors,
         "the same under TARGET_LHDLL": "inline-marked-null: Room::Loaded()" not in errors,
     }
     return faults, {
         "`inlined` in LHDLL": bool(output) and "inlined-on-excluded: LHDLL::" not in errors,
         "`inlined` under TARGET_LHDLL": bool(output) and "inlined-on-excluded: Room::" not in errors,
-        "`inlined` in a file of Windows alone is still refused": "inlined-on-excluded: LHWin::Ready()" in errors,
-        "`null` in a file of Windows alone": bool(output) and "inline-marked-null: LHWin::" not in errors,
+        "LHWin inlined in LHCombined": bool(output) and "inlined-on-excluded: LHWin::Ready()" not in errors,
     }
 
 

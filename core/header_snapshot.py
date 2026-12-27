@@ -62,9 +62,6 @@ class PchSource:
             raise ValueError(f"no folder name: {self.compiler.build_id!r}, {self.profile!r}")
 
 
-# --- making one -------------------------------------------------------------------------------
-
-
 def snapshot_root(workspace: str | os.PathLike[str]) -> Path:
     return Path(workspace) / "state" / "snapshots"
 
@@ -290,9 +287,6 @@ def verify_snapshot_intact(folder: str | os.PathLike[str]) -> SnapshotCheck:
     return SnapshotCheck(tuple(problems))
 
 
-# --- compiling against one --------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class FrozenCompile:
     outcomes: Mapping[str, BuildOutcome]
@@ -345,12 +339,15 @@ def frozen(folder: Path, snapshot: Snapshot, job: Job, build: str | None = None)
     it takes, if the job itself is named after one of several programs of that build."""
     if any(flag.startswith(("/Yc", "/YX")) for flag in job.flags):
         raise SnapshotError(f"the flags of {job.build_id} would write a PCH")
-    entry = snapshot.entry(build or job.build_id, job.toolchain.stamp)
     job = redirect(job, snapshot.places(folder))
-    flags = tuple(f"/Fp{folder / entry.pch.path}" if f.startswith("/Fp") else f for f in job.flags)
-    companions = {Path(file.path).name.lower(): folder / file.path for file in entry.companions}
-    others = [path for path in job.support_files if path.name.lower() not in companions]
-    job = replace(job, flags=flags, support_files=(*others, *companions.values()))
+    stamp = snapshot.content_id
+    if any(f.startswith("/Yu") for f in job.flags):
+        entry = snapshot.entry(build or job.build_id, job.toolchain.stamp)
+        flags = tuple(f"/Fp{folder / entry.pch.path}" if f.startswith("/Fp") else f for f in job.flags)
+        companions = {Path(file.path).name.lower(): folder / file.path for file in entry.companions}
+        others = [path for path in job.support_files if path.name.lower() not in companions]
+        job = replace(job, flags=flags, support_files=(*others, *companions.values()))
+        stamp += " " + entry.pch.sha256
     try:
         reach = _reach(folder, snapshot, job)
         reach.refuse_flags()
@@ -360,7 +357,7 @@ def frozen(folder: Path, snapshot: Snapshot, job: Job, build: str | None = None)
     except EscapeError as error:
         raise SnapshotError(f"{job.build_id}: {error}") from error
     if isinstance(job, CompileJob):
-        job = replace(job, header_stamp=f"{snapshot.content_id} {entry.pch.sha256}")
+        job = replace(job, header_stamp=stamp)
     return job
 
 

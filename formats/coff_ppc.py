@@ -38,12 +38,23 @@ class LtcgObjectError(FormatError):
     until `link /LTCG` has generated it."""
 
 
+def is_ltcg(data: bytes) -> bool:
+    """Xenon ANON_OBJECT_HEADER, followed by at least the declared payload."""
+    return (
+        len(data) >= 32 and data[:4] == LTCG_MAGIC[:4]
+        and int.from_bytes(data[4:6], "little") >= 1 and data[6:8] == LTCG_MAGIC[6:8]
+        and 0 < int.from_bytes(data[28:32], "little") <= len(data) - 32
+    )
+
+
 def refuse_ltcg(data: bytes) -> None:
-    if data.startswith(LTCG_MAGIC):
+    if is_ltcg(data):
         raise LtcgObjectError(
             "a /GL object holds intermediate language, not PowerPC code: "
             "generate the code with `link /LTCG` and compare that"
         )
+    if data.startswith(LTCG_MAGIC[:4]) and data[4:6] != bytes(2):
+        raise FormatError("invalid anonymous COFF header or SizeOfData")
 
 
 def without_pairs(rows: Iterable[Row]) -> list[Row]:

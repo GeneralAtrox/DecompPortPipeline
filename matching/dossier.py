@@ -15,6 +15,8 @@ from arch import get_adapter
 from core.broker import BrokerAnalysis
 from matching.alignment import head_and_tail, size_of as _size
 from matching.delay_slots import DELAY_SLOT_STYLE, delay_slot_family, delay_slot_warning
+from formats.base import BinaryImage
+from matching.dossier_constants import Target, constant_lines, header_values
 from matching.dossier_inlines import (
     MAX_ACCESSORS,
     MAX_HINT_BYTES as MAX_HINT_BYTES,
@@ -82,6 +84,9 @@ class DossierInput:
     neighbors: Sequence[str] = ()  # matched functions near this one, see `golden_neighbors`
     hints: Sequence[str] = ()  # inline functions and macros of the headers, the likeliest first
     arch: str = ""  # empty where only the compiler is known
+    target_consts: Mapping[str, Target] = field(default_factory=dict)
+    header_consts: Mapping[str, float] = field(default_factory=dict)
+    image: BinaryImage | None = None
 
 
 @dataclass(frozen=True)
@@ -141,6 +146,9 @@ def _header(data: DossierInput) -> str:
 def _context_lines(data: DossierInput) -> list[str]:
     """The facts that are short come first, so that long call lists are what a cut takes."""
     lines = delay_slot_warning(delay_slot_family(data.compiler, data.arch), data.disassembly)
+    constants = constant_lines(data.disassembly, data.image, data.target_consts, data.header_consts)
+    if constants:
+        lines += ["Constant pool and bit patterns", *constants]
     lines += [f"starter: {text}" for text in data.notes]
     if data.vtable_slot:
         lines.append(f"vtable slot: {data.vtable_slot}")
@@ -353,7 +361,8 @@ def prepare_function(
         pretty_name(symbols[target]) if target in symbols else f"0x{target:08X}"
         for target in targets
     ]
-    fields = {"callees": callees, "arch": arch, **(facts or {})}
+    fields = {"callees": callees, "arch": arch, "image": getattr(symbols, "image", None),
+              "header_consts": header_values(header), **(facts or {})}
     packet = build_dossier(
         DossierInput(
             function_name=pretty_name(symbol_name),

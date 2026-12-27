@@ -7,6 +7,7 @@ loader would relocate still hold their offsets into the section they point at.
 """
 from __future__ import annotations
 
+import hashlib
 import struct
 from dataclasses import dataclass
 
@@ -353,3 +354,20 @@ def parse_pef(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryIma
         build_id=build_id,
         binary_id=binary_id,
     )
+
+
+def pef_member(data: bytes, sha1: str | None) -> bytes:
+    """Find an embedded PEF by its configured hash, never by module order or size alone."""
+    at = data.find(MAGIC, len(MAGIC))
+    while at >= 0:
+        candidate = data[at:]
+        try:
+            sections = read_pef(candidate).sections
+        except FormatError:
+            sections = ()
+        if sections:
+            end = max(s.container_offset + s.packed_size for s in sections)
+            if hashlib.sha1(candidate[:end]).hexdigest() == sha1:
+                return candidate[:end]
+        at = data.find(MAGIC, at + len(MAGIC))
+    raise FormatError(f"no embedded PEF with sha1 {sha1}")

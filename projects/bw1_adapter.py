@@ -11,13 +11,10 @@ from dataclasses import replace
 from functools import partial
 from pathlib import Path
 
-from compilers.catalogue import CATALOGUE
 from compilers.fingerprint import fingerprint_file, fingerprint_object
 from core.schema import (
     PROJECT_SCHEMA,
-    BinarySpec,
     BuildSpec,
-    PchSpec,
     ProjectConfig,
     matching_prefix,
 )
@@ -40,12 +37,13 @@ from projects.bw1_layout import (
     PRIMARY,
     THIRD_PARTY,
     WINDOWS_BUILDS,
-    config_binaries,
+    binary_specs,
     original_files,
     source_trees,
     split_units,
 )
 from projects.bw1_lint import LINT as _LINT
+from projects.bw1_ninja import Ninja
 from projects.bw1_relink import relink_checkout
 from projects.dtk_files import configured_units
 from projects.waves import WaveClaim, open_wave
@@ -53,7 +51,6 @@ from symbols.rtc_rtti_asserts import source_references
 
 LHDLL = "Lionhead/LHDLL/ver1.0/LHDLL.cpp"
 LHVERSION = "Lionhead/LHLog/ver4.0/LHVersion.cpp"
-_COMPILERS = dict(zip(WINDOWS_BUILDS, ("msvc6.4_sp4",) * 2 + ("msvc6.5_sp5",) * 3))
 # For checkouts without the split objects, from which the fingerprint tells it by itself.
 _LHDLL_GAP = (
     "built with Visual C++ 6.0 RTM or SP3 (msvc6.0_rtm_sp3), which is not in the registry; "
@@ -74,11 +71,6 @@ _STYLE = StyleCard((
 ))  # fmt: skip
 _RTTI_NAME = re.compile(rb"\.\?A[VU](\w+)@@\x00")
 _HEADER_FOLDER = "src/Black"
-# configure.py's `includes_project`, in its order; the build's own folder and the compiler's follow.
-_INCLUDES = (
-    "include", "orig/directx7.0/include", "src", "build/{build}/include",
-    "src/LHALL/Released/Headers", "src/Lionhead/LH3DLib/development", "build/compilers/{msvc}/include",
-)  # fmt: skip
 
 
 def retail_binaries(root: Path) -> dict[str, Path]:
@@ -95,42 +87,33 @@ class Bw1Adapter:
 
     def discover_project(self, workspace: Folder) -> ProjectConfig:
         root = workspace_path(workspace)
-        trees = source_trees(root)
-        builds = [self._windows_build(root, build, trees[build].game) for build in WINDOWS_BUILDS]
+        ninja = Ninja(root, source_trees(root))
+        builds = [self._windows_build(root, build, ninja) for build in WINDOWS_BUILDS]
         for build in MAC_BUILDS:
-            path, digest = config_binaries(root, build)[0]
-            binary = BinarySpec(Path(path).name, str(root / path), digest)
-            hint = str(root / "config" / build / "symbols.txt")
-            builds.append(BuildSpec(build, "reference", "pef", "ppc_32_be", (binary,), symbols_hint=hint))
+            if not (root / "config" / build / "config.yml").is_file():
+                continue
+            binaries = binary_specs(root, build)
+            builds.append(BuildSpec(build, "reference", "pef", "ppc_32_be", binaries,
+                                    symbols_hint=binaries[0].symbols_path))
         return ProjectConfig(
             PROJECT_SCHEMA, "bw1-decomp", self.adapter_id, PRIMARY, tuple(builds),
             header_roots=(str(root / "src"), str(root / "include")),
             ignored_unit_prefixes=THIRD_PARTY,
         )  # fmt: skip
 
-    def _windows_build(self, root: Path, build: str, sources: str) -> BuildSpec:
-        """configure.py's `cflags_gamecode`. `sources` is where the developers had the game's files:
-        its headers make the paths of their `__FILE__` from it."""
-        listed = expected_hashes(root, build).items()
-        binaries = tuple(
-            BinarySpec(Path(name).name, str(root / name), digest)
-            for name, digest in listed
-            if name.startswith("orig/")
-        )
-        version = WINDOWS_BUILDS.index(build)
-        msvc = CATALOGUE[_COMPILERS[build]].places[0]
-        flags = ["/nologo", "/W0", "/O2", "/Og", "/Ob1", "/MT", "/GR"]
-        for folder in _INCLUDES:
-            flags += ["/I", str(root / folder.format(build=build, msvc=msvc))]
-        flags += [f"/DBUILD_VERSION={version}", f"/DVERSION_{build}", "/DNDEBUG=1", "/Zi"]
-        flags += ["/D_GOLD", "/D_GOLD_", "/G6", *(["/Gy"] if build == "BW1W100" else [])]
-        flags.append('/DSOURCE_DIRECTORY="{}"'.format(f"{sources}\\".replace("\\", "\\\\")))
+    def _windows_build(self, root: Path, build: str, ninja: Ninja) -> BuildSpec:
+        binaries = binary_specs(root, build, expected_hashes(root, build))
+        default = ninja.for_unit(build)
+        overrides = {LHDLL: "msvc6.0_rtm_sp3"}
+        for recipes in ninja.edges.values():
+            for recipe in recipes.values():
+                own = ninja.for_unit(build, recipe.unit)
+                if own.compiler != default.compiler or own.executable != default.executable:
+                    overrides[own.unit] = own.compiler_id
         return BuildSpec(
-            build, "target", "pe", "x86_32", binaries, _COMPILERS[build],
-            {LHDLL: "msvc6.0_rtm_sp3"}, tuple(flags),
-            PchSpec(str(root / _HEADER_FOLDER / "BlackPCH.h"), "BlackPCH.pch"),
-            str(root / "config" / build / "symbols.txt"),
-        )  # fmt: skip
+            build, "target", "pe", "x86_32", binaries, default.compiler_id, overrides,
+            default.base_flags, default.pch, binaries[0].symbols_path,
+        )
 
     def list_units(
         self, workspace: Folder, *, include_third_party: bool = False

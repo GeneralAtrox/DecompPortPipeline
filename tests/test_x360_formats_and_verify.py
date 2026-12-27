@@ -101,7 +101,7 @@ def test_addresses_in_data_are_big_endian_and_the_build_stamp_is_left_out():
 
 def test_an_object_of_intermediate_language_is_refused_by_name(tmp_path):
     path = tmp_path / "unit.obj"
-    path.write_bytes(LTCG_MAGIC + bytes(64))
+    path.write_bytes(LTCG_MAGIC + bytes(20) + struct.pack("<I", 4) + bytes(4))
     from formats import load_object
 
     with pytest.raises(LtcgObjectError, match="link /LTCG"):
@@ -357,3 +357,22 @@ def test_a_source_that_the_lint_refuses_is_not_compiled(programs):
     with staged(program.compiler) as stage:
         verdict = check_source(stage, request)
         assert verdict.verdict == "LINT_REFUSED" and not list(stage.folder.glob("unit.*"))
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("size", [0, 5, 0xffffffff])
+def test_anonymous_coff_bounds(size):
+    from compilers.x360_drivers import Compiled
+    from formats.base import FormatError
+
+    def made(n):
+        return Compiled(LTCG_MAGIC + bytes(20) + struct.pack("<I", n) + bytes(4), "", ())
+
+    valid = made(4)
+    assert valid.is_ltcg and made(1).is_ltcg
+    assert dataclasses.replace(valid, data=valid.data[:4] + b"\x02\x00" + valid.data[6:]).is_ltcg
+    for bad in (made(size), dataclasses.replace(valid, data=valid.data[:31]),
+                dataclasses.replace(valid, data=valid.data[:6] + b"xx" + valid.data[8:])):
+        assert not bad.is_ltcg
+        with pytest.raises(FormatError, match="SizeOfData"):
+            bad.unit()

@@ -25,7 +25,7 @@ _CONFIG = re.compile(r"config/([^/]+)/(?:[^/]+/)?(?:symbols\.txt|splits\.txt|con
 _PATCH = "tools/pre_dtk_patch.py"
 _GENERATOR = re.compile(r"configure\.py|tools/(?:[^/]+/)*[^/]+\.py")  # configure.py, and whatever of tools/ it imports
 _CONFIGURED = ("configure.py", "tools", "config")
-DTK = "build/tools/dtk.exe"
+DTK = "build/tools/dtk.exe" if sys.platform == "win32" else "build/tools/dtk"
 _LIBRARIES = ("orig/libs", "orig/directx7.0")
 
 type Listed = dict[str | None, list[tuple[str, str]]]
@@ -65,6 +65,17 @@ def built_checkout(root: Path, build: str) -> Path | None:
 def first_with(root: Path, built: Path, name: str) -> Path:
     """That file or folder in the checkout with the originals, or else in the one that a worktree belongs to: many a
     worktree has an orig/ of its own but nothing in build/."""
+    if name == DTK:
+        native = "dtk.exe" if sys.platform == "win32" else "dtk"
+        alternate = "dtk" if native == "dtk.exe" else "dtk.exe"
+        if (built / "build/tools" / native).is_file():
+            return built / "build/tools" / native
+        other = main_checkout(root) if (root / ".git").exists() else root
+        for tool in (native, alternate):
+            for folder in (built, other):
+                if (candidate := folder / "build/tools" / tool).is_file():
+                    return candidate
+        return built / "build/tools" / native
     own = built / name
     return own if own.exists() or not (other := main_checkout(root) / name).exists() else other
 

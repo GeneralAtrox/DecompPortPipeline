@@ -277,6 +277,11 @@ def _plant_tool_paths(root: Path) -> list[bool]:
     return [_refused(attempt, ToolRefusedError) for attempt in attempts]
 
 
+def _constant_packet():
+    return build_dossier(DossierInput("scale", {}, target_consts={"pool": (4.0, 32)},
+                                      header_consts={"radius": 2.0, "far": 1.125})).markdown
+
+
 def run_broker_controls() -> dict[str, bool]:
     """Sound inputs, each with whether it was accepted: a guard that refuses all would pass."""
     with short_temp_dir(own_key("broker-controls")) as root:
@@ -290,6 +295,7 @@ def run_broker_controls() -> dict[str, bool]:
             "a vetted tool is accepted": vet_tool(root / "zword.exe", ZWORD_NAMES, (root,)).is_file(),
             "a healthy warm slot answers": "k_1(" in pool.decompile("k", 1, timeout=1),
             "a small dossier is whole": not small.truncated_sections and "int x;" in small.markdown,
+            "float32 bits and expression": "0x40800000" in _constant_packet() and "radius * radius" in _constant_packet(),
             **prepare_controls(),
         }
 
@@ -305,6 +311,7 @@ def run_broker_plants() -> dict:
             tool_roots=(tools,), sampler=lambda: 10.0,
         )  # fmt: skip
         outcomes = {
+            "spurious constant match": ["far" not in _constant_packet(), "0x40800001" not in _constant_packet()],
             "oversized dossier input": _plant_oversize(),
             "disassembly starved by other sections": _plant_starved_disassembly(),
             "shifted code of a linked target": _plant_shifted_target(),

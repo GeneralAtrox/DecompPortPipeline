@@ -453,7 +453,9 @@ D:\DecompilePipeline\
 ├── projects/
 │   ├── base.py                  # ProjectAdapter protocol, its records, and the registry of adapters
 │   ├── bw1_adapter.py           # 5-version Win32 + 4-version Mac PEF adapter for openblack/bw1-decomp
-│   ├── bw1_layout.py            # Its builds, units and symbols, read from the checkout
+│   ├── bw1_ninja.py             # Per-unit compiler commands, flags and PCH from BW1 Ninja edges
+│   ├── bw1_build_plants.py      # Per-unit, module and host-tool selection faults and controls
+│   ├── bw1_layout.py            # Each binary’s symbols_path and splits_path, including embedded PEF fragments
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
 │   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage, and Mode A's lint beside them
 │   ├── bw1_minmax_check.py      # Fails on the hand-written min/max that the project's own minmax-scan.py only lists; writes nothing
@@ -626,6 +628,9 @@ D:\DecompilePipeline\
     ├── conftest.py
     ├── test_apple_xbox_formats.py
     ├── test_broker_and_starter.py
+    ├── test_bw1_build.py
+    ├── test_dossier_constants.py
+    ├── test_reloc_initializers.py
     ├── test_bw1_mac_crosscheck.py
     ├── test_bw1_change_checks.py
     ├── test_bw1_split_check.py
@@ -804,7 +809,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 **Command:** `dp.py prepare --project <project.json> [--unit <unit or class>] [--wave <wave_id>] [--no-ghidra]` writes `.work/prepare/clusters.json` (always of the whole project), `index.json` (the functions of the last run) and `units/<unit>/<function>/{dossier.md, starter.cpp}`. Types come from the asked wave, else the wave of `headers.json`, else the live headers. Without Zword the drafts come from the disassembly. For a function without a class only its own declarations are taken from the headers, at most 64 lines and 16 KiB, and only a few functions ahead of the one that is being written are held in memory. `dp.py prepare --plant` runs the Phase 3 planted faults and those of the idiom index. Where Zword will run, the RAM brake is waited for (up to 60 s) before any program is read: a host that stays above it ends the command with exit code 4 within about a minute, and not after minutes of loading.
 
 **Command:** `dp.py verify --target <object or linked program> --compiled <object> --symbol <name>` compares one function; exit code 0 is a match, 1 a mismatch, 2 unusable input.
-- `--symbols <map | symbols.txt | symbols.json>` gives a linked target its names, addresses and sizes, so that `--va` and `--size` are not needed. `--project <project.json> --build <id>` takes the build's first program (unless `--target` is given) and its `symbols_hint`, else what `dp.py onboard` wrote last to `symbols.json`, which has no sizes. For a `symbols.json` of several programs `--build` is a build or a key such as `BW1W120/game.exe`.
+- `--symbols <map | symbols.txt | symbols.json>` gives a linked target its names, addresses and sizes, so that `--va` and `--size` are not needed. `--project <project.json> --build <id>` takes the build's first program (unless `--target` is given) and that binary's `symbols_path`, falling back to the primary program's `symbols_hint` for that program alone, else what `dp.py onboard` wrote last to `symbols.json`, which has no sizes. For a `symbols.json` of several programs `--build` is a build or a key such as `BW1W120/game.exe`.
 - A loop's end is `Infos+0x2ee0` in a compiled object and the next variable in a split one. The two are one address only if the list has exactly one address for each name, the sums are equal, and each offset is within 0 and the known size of its variable. Variables in different kinds of memory match only where one ends and the other starts. A name with several addresses, such as a `static` constant of a header, is refused with "ambiguous target symbol": an object does not say which is meant, but the linked program does.
 
 ### Stage 5 & 6: `< 50 ms` Fast Verifier & 4-Subtier Matching Loop (`dp.py wave`)

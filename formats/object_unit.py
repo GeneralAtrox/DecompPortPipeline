@@ -26,6 +26,8 @@ from formats.base import (
 
 # Compiler-made names that differ from one compile to the next: MSVC, GCC/Clang, MWCC.
 _ANONYMOUS = re.compile(r"\$|\.L|@\d")
+# Local initializer stubs in COFF may be renumbered or renamed after their linked VA.
+_INITIALIZER = re.compile(r"(?:_\$[ES](?:\d+|_[0-9a-fA-F]{8})|\$L\d+)(?:#\d+)?$")
 _MAX_DEPTH = 32
 
 
@@ -324,7 +326,8 @@ class ObjectUnit:
         is_static = symbol is not None and symbol.storage_class != "external"
         if section.bss:
             return RelocSite(offset, kind, "bss", name, addend, is_local=is_static)
-        if section.executable and not _is_anonymous(symbol):
+        local_label = self.arch == "x86_32" and is_static and _INITIALIZER.fullmatch(name)
+        if section.executable and not _is_anonymous(symbol) and not local_label:
             return RelocSite(offset, kind, "function", name, addend)
         target_kind = "code" if section.executable else "const" if section.readonly else "data"
         is_local = symbol is None or is_static
@@ -342,7 +345,8 @@ class ObjectUnit:
             content = get_adapter(self.arch).mask_relocs(content, nested)
         encoded = base64.b64encode(content).decode("ascii")
         return RelocSite(
-            offset, kind, target_kind, name, addend, encoded, nested, is_local=is_static
+            offset, kind, target_kind, name, addend, encoded, nested, is_local=is_static,
+            target_section=section.name if local_label else None,
         )
 
     def _covering(self, index: int, address: int) -> SymbolDef | None:
