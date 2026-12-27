@@ -25,6 +25,7 @@ from projects.bw1_includes import Includes
 from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS, config_binaries
 from projects.bw1_lint import lint_check
 from projects.bw1_minmax_check import scanned
+from projects.bw1_ninja import Ninja
 from projects.bw1_split_check import TIMEOUT_S as _SPLIT_TIMEOUT_S
 from projects.dtk_files import configured_units
 
@@ -187,6 +188,11 @@ def header_items(wave: LinkedWave) -> LinkedWave:
     for unit in configured_units(wave.root):
         if unit.is_source:
             states.setdefault(unit.name.casefold(), set()).add(unit.state)
+    # A checkout commonly generates edges for only one build, reused for the others.
+    forced = {}
+    for recipes in Ninja(wave.root, {}).edges.values():
+        for key, recipe in recipes.items():
+            forced.setdefault(key, set()).update(recipe.forced_includes)
     consumers = {}
 
     def keep(item):
@@ -200,7 +206,7 @@ def header_items(wave: LinkedWave) -> LinkedWave:
         if path in changed or states.get(key) != {"NonMatching"} or not (wave.root / path).is_file():
             return True
         if path not in consumers:
-            consumers[path] = not headers.isdisjoint(includes.below(path))
+            consumers[path] = not headers.isdisjoint(includes.below(path, forced.get(key, ())))
         if not consumers[path]:
             return False
         return not re.match(r"^\.(?:r?data)(?:\$\S+)? \?\?_R[0-4]", label)

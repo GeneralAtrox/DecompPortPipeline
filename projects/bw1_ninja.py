@@ -107,6 +107,19 @@ class Recipe:
         return PchSpec(str(self.root / "src" / Path(self.unit).parent / header), self.pch_path.name)
 
     @property
+    def forced_includes(self) -> tuple[str, ...]:
+        """Both /FIheader and /FI "header" after Ninja expansion and Windows quoting."""
+        flags = iter(self.flags)
+        names = []
+        for flag in flags:
+            if flag.startswith("/FI"):
+                name = flag[3:] or next(flags, "")
+                if not name:
+                    raise AdapterError(f"{self.unit}: /FI without a header")
+                names.append(name)
+        return tuple(names)
+
+    @property
     def base_flags(self) -> tuple[str, ...]:
         flags = (f for f in self.flags if not f.startswith(("/Yu", "/Fp", "/FI")))
         return change_folders(flags, lambda path: str(self.real(path)))

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from formats import FormatError, ObjectUnit, load_object
 from modes.lint_text import Finding
-from projects.bw1_data_lint import HeaderPlaces, addressed, internal, is_variable
+from projects.bw1_data_lint import HeaderPlaces, addressed, extern_declaration, internal, is_variable
 from projects.bw1_layout import WINDOWS_BUILDS
 from projects.bw1_mac_source import Source
 from projects.bw1_mac_symbols import MsvcName
@@ -14,7 +14,7 @@ from projects.bw1_mac_types import Mangled
 
 # MSVC RTTI descriptors and pooled string literals are not source variables.
 _GENERATED = re.compile(r"^_?\?\?_(?:R[0-4]|C@)")
-_LOCAL = re.compile(r"^\?(\w+)@\?\w+?\?\?(.+)")
+_LOCAL = re.compile(r"^\?(\w+)@\?(?:[0-9]|[A-P]+@)\?\?(.+)")
 _ANONYMOUS = re.compile(r"@\?A(?:0x)?[0-9a-fA-F]+@")
 _C_LOCAL = re.compile(r"^_?(\w+)\$\d+$")
 
@@ -24,11 +24,15 @@ def _identity(raw: str) -> tuple[str, bool, bool]:
     raw = re.sub(r"#\d+$", "", raw)
     if raw.startswith("_?"):
         raw = raw[1:]
+    # An encoded block number like ?AB@ can also look like an anonymous namespace.
+    local = _LOCAL.match(raw)
+    if local:
+        raw = "?" + local[2]
     anonymous = bool(_ANONYMOUS.search(raw))
     raw = _ANONYMOUS.sub("@", raw)
     try:
-        if local := _LOCAL.match(raw):
-            owner = MsvcName("?" + local[2])
+        if local:
+            owner = MsvcName(raw)
             return "::".join((*owner.scope, owner.name, local[1])), True, anonymous
         if local := _C_LOCAL.fullmatch(raw):
             return local[1], True, anonymous
@@ -53,6 +57,7 @@ def coff_findings(unit: ObjectUnit, source: Source, headers: HeaderPlaces) -> tu
         name, local, anonymous = _identity(symbol.name)
         private = local or anonymous or symbol.storage_class == "static"
         candidates = [d for d in source.declared.get(name.split("::")[-1], ()) if is_variable(d)
+                      and not extern_declaration(d)
                       and (d.qualified() == name or "::" not in name and private and internal(d))
                       and (not local or d.local) and (not anonymous or d.anonymous)]
         # VC6 also emits plain _Name for a static. Never borrow a global annotation for a hidden local.

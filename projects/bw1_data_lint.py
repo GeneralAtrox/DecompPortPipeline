@@ -68,8 +68,10 @@ def _class_of(d: Decl) -> str:
     return base_name(own[-1]) if own else ""
 
 
-def _extern_declaration(d: Decl) -> bool:
-    return bool(_EXTERN.search(d.head)) and not _STATIC.search(d.head) and "=" not in d.head
+def extern_declaration(d: Decl) -> bool:
+    """A forward declaration has neither an assignment nor a direct initializer after its name."""
+    return (bool(_EXTERN.search(d.head)) and not _STATIC.search(d.head)
+            and "=" not in d.head and not re.search(rf"\b{re.escape(d.name)}\s*\(", d.head))
 
 
 def addressed(source: Source, d: Decl) -> bool:
@@ -85,7 +87,7 @@ def unplaced(source: Source) -> Iterator[Decl]:
     for d in source.decls:
         if addressed(source, d) or d.template or d.in_class or not is_variable(d):
             continue  # what stands inside a class has its place there
-        if not _extern_declaration(d) and not is_folded(d):
+        if not extern_declaration(d) and not is_folded(d):
             yield d
 
 
@@ -158,7 +160,7 @@ class HeaderPlaces:
                 for d in source.decls:
                     if d.kind != "data" or internal(d) or not addressed(source, d):
                         continue
-                    if _extern_declaration(d) or d.in_class and _STATIC.search(d.head):
+                    if extern_declaration(d) or d.in_class and _STATIC.search(d.head):
                         found.add(d.qualified())
         return frozenset(found)
 

@@ -27,7 +27,7 @@ from projects.bw1_mac_null import lint_bw1_mac_null
 from projects.bw1_mac_source import Source
 from projects.bw1_mac_types import MacName, Mangled, cpp_type
 from projects.bw1_mac_usage import folded_number
-from projects.bw1_minmax_check import problems, scanner
+from projects.bw1_minmax_check import _extra, problems, scanner
 from projects.bw1_rank4_plants import ADDRESS, STEERS, object_bytes, rank4_tables
 from projects.waves import WaveClaim, open_wave
 from tests.bw1_mac_fixtures import PROGRAM, windows_program
@@ -222,6 +222,99 @@ def test_header_consumer_does_not_lose_text(work):
     assert expected["v"] == {item for item in items if "??_R" not in item or "Hall" in item}
     assert item_problems(expected, {"v": expected["v"] - {".text F of Black/Room"}})
     assert header_items(replace(wave, files={ROOM_CPP: ""})).items_before == wave.items_before
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("raw,owner,name", [
+    ("?k@?AB@??F@@YAXXZ@4HA", "F", "k"),
+    ("?k@?L@??F@@YAXXZ@4HA", "F", "k"),
+    ("?k@?BE@??F@@YAXXZ@4HA", "F", "k"),
+    ("_?forestSearchRadius@?BE@??EndPhysics@Tree@@UAEPAVObject@@PAVPhysicsObject@@_N@Z@4MA",
+     "Tree::EndPhysics", "forestSearchRadius"),
+])
+def test_r1_encoded_local_scope(raw, owner, name):
+    obj = parse_coff_object(object_bytes(raw, ".bss"))
+    decl = "static " + ("int " if name == "k" else "float ") + name + ";"
+    text = f"void {owner}() {{ {{\n{ADDRESS}{decl}\n}} }}"
+    assert not coff_findings(obj, Source("a.cpp", text), placed_in([]))
+    assert coff_findings(obj, Source("a.cpp", text.replace(owner, "Other")), placed_in([]))
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("header", ["BlackPCH.h", "Nested.h", "Other.h"])
+def test_r1_forced_header_retains_text(work, header):
+    repo = _Checkout(work)
+    _write(work, {
+        "src/Black/BlackPCH.h": '#include "Nested.h"\n',
+        "src/Black/Nested.h": "", "src/Black/Other.h": "",
+        "build.ninja": 'common = /FIBlackPCH.h\n'
+                       'build build/BW1W110/src/Black/Room.o: cl src/Black/Room.cpp\n'
+                       '  cflags = $common /FI "Other.h"\n'
+                       'build build/BW1W110/src/Black/helpdude.o: cl src/Black/helpdude.cpp\n'
+                       '  cflags = /O2\n',
+    })
+    items = {".text F of Black/Room", ".text G of Black/helpdude", ".data ??_R0?AVA@@@8 of Black/Room"}
+    claim = WaveClaim(repo.base, {"src/Black/" + header: "int n;"}, {}, {}, (), {}, {"BW1W120": frozenset(items)})
+    wave = open_wave(work, claim, ("BW1W120",), LintPolicy())
+    expected = header_items(wave).items_before
+    assert expected["BW1W120"] == {".text F of Black/Room"}
+    assert item_problems(expected, {"BW1W120": frozenset()})
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("use", [
+    "(Sq) = 3;", "((Sq)) += 1;", "++(Sq);", "(Sq)--;", "float* p = &(Sq);",
+    "float& r = Sq; r = 3;", "auto &r = ((Sq)); r = 3;", "float &r{Sq}; r = 3;",
+])
+def test_r1_writable_float_cannot_fold(use):
+    source = Source("a.cpp", "static float Sq = 2.0f; float F() { " + use + " return Sq; }")
+    assert not folded_number(source, source.decls[0])
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("forward", [True, False])
+def test_r1_extern_does_not_displace_definition(forward):
+    obj = parse_coff_object(object_bytes("_k", private=False))
+    decl, definition = "extern int k;\n", ADDRESS + "int k;\n"
+    text = decl + definition if forward else definition + decl
+    assert not coff_findings(obj, Source("a.cpp", text), placed_in([]))
+    assert not coff_findings(obj, Source("a.cpp", text + "extern __declspec(align(16)) int k;"), placed_in([]))
+    for extra in ("int k;", "extern int k = 3;", "extern int k(3);"):
+        assert coff_findings(obj, Source("a.cpp", text + extra), placed_in([]))
+    assert coff_findings(obj, Source("a.cpp", ADDRESS + decl + "int k;"), placed_in([]))
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("prefix", [
+    "struct X { X& operator=(int); }; void F(X x) {",
+    "class X { public: X& operator=(int); }; void F() { X x;",
+    "typedef volatile int V; void F(V x) {",
+    "typedef volatile int V; void F(V& x) {",
+    "void F(volatile int& x) {", "void F() {",
+    "void F(volatile int x) { { int x; }", "void F(X x) { { int x; }",
+    "void F() { extern int x;", "void F(int& x) {", "struct intint {}; void F(intint x) {",
+])
+def test_r1_observable_stores_are_not_dead(prefix):
+    stores = " x = 1; x = 2; }"
+    assert not any("dead-overwrite" in f.text for f in lint_source(prefix + stores).bans)
+
+
+@pytest.mark.plant
+def test_r1_plain_stores_are_dead():
+    stores = " x = 1; x = 2; }"
+    for plain in ("void F(unsigned long x) {", "void F() { int x;", "void F(int x) { { X x; }"):
+        assert any("dead-overwrite" in f.text for f in lint_source(plain + stores).bans)
+    assert any("dead-overwrite" in f.text for f in lint_source("void F(X* x, X* y) { x = y; x = 0; }").bans)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("cast", ["static_cast<uint32_t>", "reinterpret_cast<const T*>", "const_cast<T*>"])
+def test_r1_cpp_cast_clamps(cast):
+    bound = f"{cast} (it->second.Target)"
+    assert list(_extra(f"if (value > {bound}) value = it->second.Target;"))
+    assert list(_extra(f"{bound} < value ? it->second.Target : value"))
+    assert list(_extra(f"if (value > it->second.Target) value = {bound};"))
+    assert not list(_extra(f"if (value > {bound}) value = other;"))
 
 
 @pytest.mark.plant

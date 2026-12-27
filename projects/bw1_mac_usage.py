@@ -49,6 +49,13 @@ def folded_number(source, d):
         return False
     for at in source.uses(d):
         left, right = source.text[:at].rstrip(), source.text[at + len(d.name):].lstrip()
+        # Peel grouping around the lvalue, but keep function arguments as possible escapes.
+        while left.endswith("(") and right.startswith(")"):
+            if re.search(r"\w\s*\($", left) and not re.search(r"\breturn\s*\($", left):
+                return False
+            left, right = left[:-1].rstrip(), right[1:].lstrip()
+        if re.search(r"&\s*\w+\s*(?:=\s*\{?|\{)$", left):
+            return False  # a reference can write later under another name
         if left.endswith(("&", "++", "--", ",")) or re.match(r"\+\+|--|[-+*/%&|^]?=(?!=)", right):
             return False
         if re.search(r"\w\s*\($", left):

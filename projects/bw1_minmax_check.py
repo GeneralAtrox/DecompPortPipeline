@@ -65,13 +65,16 @@ def _load(root: Path) -> ModuleType | None:
 
 _ATOM = r"(?:[A-Za-z_]\w*(?:\s*(?:->|::|\.)\s*\w+|\[[^\];]+\])*|(?:-\s*)?\.?\d[\w.]*)"
 _CAST = r"(?:\(\s*(?:(?:unsigned|signed)\s+)?[\w:]+\s*\)\s*)?"
-_OPERAND = rf"{_CAST}{_ATOM}"
+_CPP_CAST = r"(?:static|reinterpret|const)_cast\s*<\s*[\w:][\w:\s*&]*>\s*\("
+_OPERAND = rf"(?:{_CPP_CAST}\s*{_ATOM}\s*\)|{_CAST}{_ATOM})"
 _IF = re.compile(rf"\bif\s*\(\s*({_OPERAND})\s*([<>]=?)\s*({_OPERAND})\s*\)\s*(\{{)?\s*"
                  rf"({_ATOM})\s*=\s*({_OPERAND})\s*;(?(4)\s*\}})")
 _SELECT = re.compile(rf"({_OPERAND})\s*([<>]=?)\s*({_OPERAND})\s*\?\s*({_OPERAND})\s*:\s*({_OPERAND})")
 
 
 def _plain(text):
+    if cast := re.match(_CPP_CAST, text):
+        text = text[cast.end():-1]
     return "".join(re.sub(r"^\([^)]+\)\s*", "", text).split())
 
 

@@ -327,7 +327,7 @@ def _steer_plants() -> PlantReport:
         *VOLATILE_STORAGE, "int f(){static volatile int g; return g;}",
         "static volatile unsigned int* s_hw;", "volatile unsigned int* s_hw(0);",
         "volatile int g = read();", "volatile int values[4];",
-        "void f(){ x = a; x = b; }", "void f(){if(c){use(x);}else use(x);}",
+        "void f(int x, int a, int b){ x = a; x = b; }", "void f(){if(c){use(x);}else use(x);}",
         "int f(){return c ? x : (x);}", "void f(){__assume(x);}",
     ):
         faults[source] = classify_steers(starter, source) != "ban" or not ban_findings(source)
@@ -342,7 +342,8 @@ def _steer_plants() -> PlantReport:
         faults[source] = classify_steers(starter, source) != "match_only" or not has_match_only_steer(starter, source)
         controls["no ban " + source] = not ban_findings(source)
     for source in (
-        "int f(int x){return x+1;}", "void f(){x=a; x=x+b;}", "void f(){x=a; x=call();}",
+        "int f(int x){return x+1;}", "void f(int x){x=a; x=x+b;}", "void f(int x){x=a; x=call();}",
+        "void f(){ x = a; x = b; }", "void f(X x){x=1; x=2;}",
         "int f(int x){int t=x; x++; return t;}", "void f(){if(c) use(1); else use(2);}",
         'void f(){if(c) use("a"); else use("b");}', "int f(int x){int t=x;return t+t;}",
     ):
