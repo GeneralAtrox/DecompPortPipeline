@@ -128,7 +128,8 @@ _NO_MARKS = str.maketrans(dict.fromkeys(_MARKS, " "))
 _ACCESS = re.compile(r"\s*(?:(?:public|private|protected)\s*:\s*)+")
 _TEMPLATE = re.compile(r"\s*template\s*<")
 _NO_DECLARATION = re.compile(r"(?:typedef|using|friend|return|static_assert|if|for|while|switch|else|do|case|delete)\b")
-_VIRTUAL = re.compile(r"virtual\b")
+SPECIFIER = r"(?:static|extern|const|volatile|virtual|inline|__inline|__forceinline|mutable|explicit|register|friend|constexpr|thread_local)\b"
+_VIRTUAL = re.compile(rf"(?:{SPECIFIER}\s+)*virtual\b")
 _EQUALS = re.compile(r"(?<![=!<>+\-*/&|^%])=(?!=)")
 _CONST = re.compile(r"\s*const\b")
 

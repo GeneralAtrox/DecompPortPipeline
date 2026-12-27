@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 
-from projects.bw1_mac_statement import BUILTIN, PP_ELSE, PP_END, PP_IF, blank, is_type, match_close, parse_decl
+from projects.bw1_mac_statement import BUILTIN, PP_ELSE, PP_END, PP_IF, SPECIFIER, blank, is_type, match_close, parse_decl
 
 _BLANK = rf"[\s{PP_IF}{PP_ELSE}{PP_END}]*"
 _CLOSE = {"(": ")", "[": "]", "{": "}"}
@@ -17,8 +17,9 @@ _NAME = re.compile(
     rf"(?:::\s*)?(?:(?!(?:{'|'.join(sorted(BUILTIN))})\b)(?<!\w)[A-Za-z_]\w*(?:<[^()=]*>)?\s*::\s*)*(?<!\w)[A-Za-z_]\w*\s*$")
 _CLASS_OF_POINTER = re.compile(r"(?:(?<!\w)[A-Za-z_]\w*(?:<[^()=]*>)?\s*::\s*)+$")
 _CALL = re.compile(
-    rf"{_BLANK}(?!(?:__declspec|__attribute__|decltype|alignas|operator|if|for|while|switch|return|else|do|catch|sizeof)\b)([A-Za-z_]\w*)\s*(?=\()")
-_GOES_ON = re.compile(rf"{_BLANK}(?=[A-Za-z_~*&]|::)")
+    rf"{_BLANK}(?:{SPECIFIER}{_BLANK})*"
+    r"(?!(?:__declspec|__attribute__|decltype|alignas|operator|if|for|while|switch|return|else|do|catch|sizeof|NEW)\b)([A-Za-z_]\w*)\s*(?=\()")
+_GOES_ON = re.compile(rf"{_BLANK}(?=[A-Za-z_~*&(]|::)")
 
 
 def _angle_close(text, at):
@@ -95,13 +96,33 @@ def declarators(head, parts, at=0):
     return [(lo, hi, head[:shared] + blank(head[shared:lo]) + head[lo:hi] + blank(head[hi:])) for lo, hi in bounds]
 
 
-# `Width()` behind `EXPORT(float)`. A name without a small letter is another macro.
+# `Width()` behind `EXPORT(float)`. Without specifiers an all-caps name looks like another macro.
 _FUNCTION_ALONE = re.compile(r"(?=\w*[a-z])[A-Za-z_][\w:]*\s*\((?:[^()]|\([^()]*\))*\)\s*(?:const\s*)?(?:=\s*0\s*)?$")
+_ARRAY_POINTER = re.compile(r"\s*\((\s*[*&][^()]*)\)(?=\s*\[)")
+
+
+def _parenthesized(argument, rest):
+    """A bare second group needs evidence of a type. MACRO(x)(y) alone is a chained call."""
+    typed = is_type(argument)
+    if typed is not None:  # float is a type, but __cdecl* Proc in LH_RETURN(__cdecl* Proc)(...) is already a declarator
+        return typed
+    close = match_close(rest, 0, "(", ")")
+    inner, after = rest[1:close], rest[close + 1:].lstrip()
+    return inner.lstrip().startswith(("*", "&")) or after.startswith(("[", "=", ",")) or ("*" in inner and after.startswith("("))
+
+
+def _array_pointers(rest, parts):
+    """For name lookup only, blank the parentheses of (*Rows)[4] in a macro rewrite.
+    Only touch the start of each declarator, leaving parameters, initializers and offsets intact."""
+    for at in (0, *(comma + 1 for comma in parts)):
+        if m := _ARRAY_POINTER.match(rest, at):
+            rest = rest[:m.start(1) - 1] + " " + m[1] + " " + rest[m.end():]
+    return rest
 
 
 def after_macros(head, scope):
     """(the statement without the macros without `;` before it, how many characters these are). `EXPORT(float) Width;`
-    spells its type with one: there the macro becomes an `int`."""
+    spells its type with one: keep a built-in type for the constant checks, otherwise use `int`."""
     at = 0
     while m := _CALL.match(head, at):
         close = match_close(head, m.end(), "(", ")") + 1
@@ -109,12 +130,21 @@ def after_macros(head, scope):
         if not start:
             break
         rest = head[start.end():]
+        argument = head[m.end() + 1:close - 1].strip()
+        if rest.startswith("(") and not _parenthesized(argument, rest):
+            break
         # A later declarator can look like a name with the first one as its type. Test the first alone.
         parts = commas(rest) if "," in rest else ()
         first = rest[:parts[0]] if parts else rest
-        if first.startswith(("*", "&")) or parse_decl(first, scope) is None and (not _CALL.match(first) or _FUNCTION_ALONE.match(first)):
-            if "\n" not in head[close:start.end()] and start.end() - at > 3 and parse_decl("int " + first, scope):
-                return "int".ljust(start.end() - at) + rest, at
+        prefix, width = head[at:m.start(1)], start.end() - m.start(1)
+        if first.startswith(("*", "&", "(")) or (
+                parse_decl(first, scope) is None and (prefix or not _CALL.match(first) or _FUNCTION_ALONE.match(first))):
+            word = argument if argument in BUILTIN else "int"
+            if "[" in rest and "(" in rest:
+                rest = _array_pointers(rest, parts)
+                first = rest[:parts[0]] if parts else rest
+            if "\n" not in head[close:start.end()] and width > len(word) and parse_decl(word + " " + first, scope):
+                return prefix + word.ljust(width) + rest, at
             break
         at = start.end()
     if at and parse_decl(head[at:], scope) is None:

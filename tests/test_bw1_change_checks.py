@@ -8,9 +8,13 @@ import subprocess
 import pytest
 
 import dp
+from projects.bw1_data_lint import is_folded, is_number, is_variable, lint_bw1_data, placed_in_headers
 from projects.bw1_gate_plants import run_bw1_gate_plants
 from projects.bw1_gates import MINMAX_CHECK, SPLIT_CHECK, run_tool, static_checks, wave_hooks
 from projects.bw1_layout import BW1_ROOT
+from projects.bw1_mac_missing import MissingChecks
+from projects.bw1_mac_null import is_inline_decl
+from projects.bw1_mac_source import Source
 from projects.bw1_ref_plants import crosscheck, run_bw1_ref_plants
 from projects.bw1_split_check import DTK, check_build
 from projects.bw1_split_input_plants import run_bw1_split_input_plants
@@ -27,6 +31,88 @@ DIE = "af0622b9be4eb2c2e76ea3f0cd9670ac122469ba"  # PR #2281
 def test_plant_suites(suite, least, controls):
     report = suite()
     assert (report.survived, report.refused_controls) == ((), ()) and report.planted >= least and report.controls >= controls
+
+
+@pytest.mark.parametrize("declarator", [
+    "(*Hook)(int a, int b) = 0", "(__cdecl* Hook)(int)", "(*Hook)[4] = 0", "(&Hook)[4] = Rows", "(Hook)", "(Hook) = 3.0f",
+])
+def test_parenthesized_declarator_after_type_macro(declarator):
+    text = f"EXPORT(float) {declarator};\n"
+    assert [f.text.partition(":")[0] for f in lint_bw1_data(text)] == ["Hook"]
+    placed = "// BW1W120 00500000 BW1M119 null\n" + text
+    (d,) = Source("Room.cpp", placed).decls
+    assert (d.kind, d.qualified(), d.params, d.comments) == ("data", "Hook", None, [1])
+    assert not lint_bw1_data(placed)
+
+
+@pytest.mark.parametrize("prefix, declarators", [
+    ("static", "A, B = 1.0f"), ("extern", "A, B"), ("extern const", "A, B"),
+    ("static volatile", "(*A)(int), (*B)[4]"), ("extern", "(*A)(int), (*B)(int)"),
+    ("mutable", "A, B"), ("register", "A, B"),
+])
+def test_type_macro_keeps_shared_specifiers_and_offsets(prefix, declarators):
+    source = Source("Room.cpp", f"{prefix} EXPORT(float) {declarators};")
+    assert [(d.kind, d.qualified(), d.params) for d in source.decls] == [("data", "A", None), ("data", "B", None)]
+    for d in source.decls:
+        assert d.head.startswith(prefix + " float ") and is_variable(d)
+        assert d.offset + d.head.index(d.name) == source.text.index(d.name)
+    expected = [] if "extern" in prefix else ["A", "B"]
+    assert [f.text.partition(":")[0] for f in lint_bw1_data(source.whole)] == expected
+
+
+def test_type_macro_preserves_folding_and_function_specifiers():
+    source = Source("Room.h", """static const EXPORT(float) Scale = 2.0f;
+static const EXPORT(int) Count = 2;
+class Room {
+    virtual EXPORT(float) VirtFn();
+    inline virtual EXPORT(float) F();
+    explicit EXPORT(float) ExplicitFn();
+    static EXPORT(int) StatMember;
+};
+inline EXPORT(float) InlFn() { return 0.0f; }
+__forceinline EXPORT(float) Forced() { return 0.0f; }
+""")
+    scale, count, virt, short, explicit, member, inline, forced = source.decls
+    assert scale.head.startswith("static const float ") and is_number(scale) and not is_folded(scale)
+    assert count.head.startswith("static const int ") and is_folded(count)
+    assert (virt.kind, virt.qualified(), virt.params, virt.virtual) == ("function", "Room::VirtFn", [], True)
+    assert (short.kind, short.qualified(), short.params, short.virtual) == ("function", "Room::F", [], True)
+    assert explicit.qualified() == "Room::ExplicitFn" and explicit.head.startswith("explicit ")
+    assert (member.kind, member.qualified(), member.params) == ("data", "Room::StatMember", None)
+    for d, name in ((inline, "InlFn"), (forced, "Forced")):
+        assert (d.kind, d.qualified(), d.params) == ("function", name, [])
+        assert is_inline_decl(d) and "inline" in d.head and d.body
+
+
+def test_type_macro_placed_by_extern_in_header(work):
+    header = "// BW1W120 00500000 BW1M119 null\nextern EXPORT(int) PlacedExt;\n"
+    cpp = "EXPORT(int) PlacedExt = 5;\n"
+    (work / "src").mkdir()
+    (work / "src/Room.h").write_text(header, encoding="utf-8")
+    (decl,) = Source("Room.h", header).decls
+    (definition,) = Source("Room.cpp", cpp).decls
+    assert decl.head.startswith("extern ") and decl.qualified() == definition.qualified() == "PlacedExt"
+    assert MissingChecks.is_placed(definition, [decl])
+    (finding,) = lint_bw1_data(cpp)
+    assert placed_in_headers(work)(finding)
+
+
+def test_chained_calls_and_real_function_pointer_are_not_type_macros():
+    text = """class Room {
+    MACRO(x)(y);
+    MACRO(x)(y)(z);
+    WRITE_SAFE(a)(b);
+    LH_ASSERT(x);
+    NEW(116) CameraModeNew3(this);
+    DECLARE_LH_LINKED_LIST(Room)
+    STDMETHOD(QueryInterface)(REFIID iid, void** object);
+    STDMETHOD(Init)(IDirectMusicGraph* graph);
+    STDMETHOD_(ULONG, AddRef)();
+    friend EXPORT(int) Befriended(int k);
+    LH_RETURN(__cdecl* ParseFileProc)(LHTransport* library_end, const char* filename);
+};"""
+    (d,) = Source("Room.h", text).decls
+    assert (d.kind, d.qualified(), d.params) == ("data", "Room::ParseFileProc", None)
 
 
 def test_the_split_check_is_a_gate(work, capsys):

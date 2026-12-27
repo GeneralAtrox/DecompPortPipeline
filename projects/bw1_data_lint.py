@@ -18,7 +18,7 @@ from projects.bw1_mac_types import base_name
 _RULE = "unannotated-data"
 _SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
 _COLON = re.compile(r"\b(BW1[WM]\w+):")
-_DECLARED = re.compile(r"^[ \t]*extern\b[^;{}(]*;", re.MULTILINE)
+_DECLARED = re.compile(r"^[ \t]*extern\b[^;{}]*;", re.MULTILINE)
 _WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|size_t|u?int\d+_t|enum|u?int|DWORD|WORD|BYTE)"
 # `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
 # has one, as `static const float` has: the code loads it from there.

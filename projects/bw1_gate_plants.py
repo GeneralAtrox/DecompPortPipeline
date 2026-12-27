@@ -174,6 +174,7 @@ BARE = {
     "int (g_table)[2] = { 1, 2 };", "int (::Count) = 0;", "unsigned long (g_long);", "uint32_t (g_word);",
     "Box<int> (g_box);", "static Foo (g_foo);", "struct Foo (g_foo) = { 0 };", "Foo (g_foo) = Foo::One;", "int (g_a), (g_b);",
     "void* (*g_paren_ptr) = 0;", "int (*(g_ptr)) = 0;", "int (*g_ptrs[2]) = { 0, 0 };", "int (Room::*g_offset) = 0;",
+    "static EXPORT(float) (*Rows)[4] = 0;",
     "void* (*(g_fn))(int) = 0;", "int ((*g_fn)(int)) = 0;", "int (*(g_fns[2]))(int) = { 0, 0 };", "int (*(*(g_fn))(int))(int) = 0;",
 )} | {f"pointer to a function with {word}": f"long ({word}* g_hook)(void*) = 0;\n" for word in (
     "__thiscall", "WINAPIV", "APIENTRY", "PASCAL", "CDECL", "STDMETHODCALLTYPE", "AILCALLBACK",
@@ -207,6 +208,7 @@ PLACED = {
     "aligned struct": "struct __declspec(align(16)) Aligned { int x; };\n",
     "aligned struct with a base": "struct __declspec(align(16)) __declspec(novtable) Aligned : public Pair { int x; };\n",
     "variable in parentheses, with its address": _ADDRESS + "static int (Count) = 5;\n",
+    "pointer to an array after a type macro, with its address": _ADDRESS + "static EXPORT(float) (*Rows)[4] = 0;\n",
     "extern in parentheses": "extern int (Count);\n",
     "const int in parentheses, which the compiler folds": "static const int (kCount) = 5;\n",
     "functions with their names in parentheses": "int (Get)(int k);\nint (Max)(int a, int b)\n{\n    return a;\n}\nvoid* (*(GetHook)(int id))(int);\n",

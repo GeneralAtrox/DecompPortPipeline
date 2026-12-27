@@ -32,6 +32,30 @@ SOME_CPP_MACRO(Room)
 // BW1W120 00500060 BW1M119 null
 static float PlacedAfterMacro = 1.0f;
 """
+_PARENTHESIZED = """EXPORT(float) (*SneakyHook)(int a, int b) = 0;
+EXPORT(float) (*SneakyRows)[4] = 0;
+EXPORT(float) (SneakyParen) = 3.0f;
+EXPORT(float) (SneakyBare);
+EXPORT(float) (*HookA)(int), (*HookB)(int) = 0;
+// BW1W120 00500064 BW1M119 null
+EXPORT(float) (*PlacedHook)(int) = 0;
+"""
+_SPECIFIERS = """static EXPORT(float) SneakyStatic = 1.0f;
+const EXPORT(float) SneakyConst = 2.0f;
+static const EXPORT(float) FoldedConst = 2.0f;
+static const EXPORT(int) FoldedInt = 2;
+static EXPORT(float) MultiA, MultiB = 1.0f;
+static EXPORT(float) (*StaticHook)(int) = 0;
+"""
+_CALLS = """MACRO(x)(y);
+WRITE_SAFE(a)(b);
+LH_ASSERT(a != b);
+NEW(116) CameraModeNew3(this);
+DECLARE_LH_LINKED_LIST(Room);
+STDMETHOD(QueryInterface)(REFIID iid, void** object);
+STDMETHOD(Init)(IDirectMusicGraph* graph);
+STDMETHOD_(ULONG, AddRef)();
+"""
 _ARMS = """#ifdef VERSION_BW1WCI
 class Foo : public CIBase {
 #else
@@ -59,10 +83,13 @@ _SOURCES = {  # what stands in a source, and the variables in it that need an ad
     "several declarators": (_SEVERAL, ("SneakySecond", "SneakyTable", "SneakyDepth", "SneakyPointer", "SneakyHook", "SneakyPair")),
     "a macro without `;`": (_MACROS, ("AfterCppMacro", "BesideCppMacro")),
     "a type macro": ("EXPORT(float) SneakyFirst, SneakySecond = 1.0f;\nEXPORT(int) Uno, Dos;\n", ("SneakyFirst", "SneakySecond", "Uno", "Dos")),
+    "a type macro before parentheses": (_PARENTHESIZED, ("SneakyHook", "SneakyRows", "SneakyParen", "SneakyBare", "HookA", "HookB")),
+    "specifiers and a type macro": (_SPECIFIERS, ("SneakyStatic", "SneakyConst", "FoldedConst", "MultiA", "MultiB", "StaticHook")),
+    "statement and COM macros": (_CALLS, ()),
     "a class with two heads": (_ARMS + "static float SneakyAfterIfdef = 1.0f;\n", ("SneakyAfterIfdef",)),
     "a function with two heads": (_BODIES + "static float SneakyAfterBody = 1.0f;\n", ("SneakyAfterBody",)),
 }
-_PLACED = ("Placed", "PlacedLast", "PlacedToo", "PlacedAfterMacro", "kFolded", "InFoo", "InTick")
+_PLACED = ("Placed", "PlacedLast", "PlacedToo", "PlacedAfterMacro", "PlacedHook", "PlacedExt", "FoldedInt", "kFolded", "InFoo", "InTick")
 _HEADER = """class Room
 {
 public:
@@ -72,10 +99,17 @@ public:
 	EXPORT(int) SneakyH1, SneakyH2;
 	EXPORT(float) *SneakyPtrFn();
 	EXPORT(int) &SneakyRefFn();
+	virtual EXPORT(float) VirtFn();
+	static EXPORT(int) StatMember;
 };
+extern EXPORT(int) ExtA, ExtB;
+extern EXPORT(float) (*ExtHookA)(int), (*ExtHookB)(int);
+// BW1W120 00500068 BW1M119 null
+extern EXPORT(int) PlacedExt;
+inline EXPORT(float) InlFn() { return 0.0f; }
 """ + _ARMS + "extern int SneakyExtern;\nextern int SneakyOne, SneakyTwo;\n"
 _IN_HEADER = ("Room::AfterMacroNoSemi()", "Room::AfterExport()", "SneakyExtern", "SneakyOne", "SneakyTwo",
-              "Room::SneakyPtrFn()", "Room::SneakyRefFn()")
+              "Room::SneakyPtrFn()", "Room::SneakyRefFn()", "Room::VirtFn()", "Room::StatMember", "ExtA", "ExtB", "ExtHookA", "ExtHookB")
 
 
 def declarations(repo: Path) -> Table:
@@ -83,12 +117,14 @@ def declarations(repo: Path) -> Table:
     _git(repo, "init", "-q")
     _commit(repo, "start", {M119: ".Known__Fv = .code0:0x01000000; // type:function size:0x4 scope:local\n", ROOM_H: "\n"})
     files = {f"src/Black/Case{n}.cpp": text for n, (text, _) in enumerate(_SOURCES.values())}
-    _commit(repo, "change", files | {ROOM_H: _HEADER})
+    _commit(repo, "change", files | {ROOM_H: _HEADER, ROOM_CPP: "EXPORT(int) PlacedExt = 5;\n"})
     code, output = _run(repo, "--no-callees", "--range", "start..change")
     said = {(m[1], m[2]) for line in _lines(output, "ERROR") if (m := re.match(r"  src/Black/(\S+?):\d+: missing-address: (.*?): no `", line))}
     faults, controls = {"unseen declarations: a change that passes": code != 1}, {}
     data = [d.qualified() for d in Source(ROOM_H, _HEADER).decls if d.kind == "data" and d.scope == ("Room",)]
-    faults["both members after a type macro"] = data != ["Room::SneakyH1", "Room::SneakyH2"]
+    faults["members after a type macro"] = data != ["Room::SneakyH1", "Room::SneakyH2", "Room::StatMember"]
+    faults["an inline function after a type macro"] = not any("missing-address: InlFn():" in line for line in _lines(output, "REVIEW"))
+    controls["statement and COM macros declare no variables or functions"] = not Source(ROOM_CPP, _CALLS).decls
     controls["ordinary members and function declarations need no data address"] = not lint_bw1_data(_HEADER, ROOM_CPP)
     for n, (how, (text, names)) in enumerate(_SOURCES.items()):
         linted = [found.text.partition(":")[0] for found in lint_bw1_data(text, f"Case{n}.cpp")]

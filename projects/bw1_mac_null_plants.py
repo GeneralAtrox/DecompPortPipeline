@@ -174,6 +174,8 @@ def _certain_faults() -> dict[str, bool]:
     return {
         "data marked inlined is a ban": "data_marked_inlined" not in _bans(
             {_CPP: "// BW1W120 00935910 BW1M119 inlined\nstatic const float RadiusScale = 1.0f;\n"}),
+        "inlined on a pointer after a type macro is a ban": "data_marked_inlined" not in _bans(
+            {_CPP: "// BW1W120 00935910 BW1M119 inlined\nstatic EXPORT(float) (*Hook)(int) = 0;\n"}),
         "inlined under VERSION_BW1W130 is a ban": "inlined_on_excluded" not in _bans(
             {_CPP: f"#ifdef VERSION_BW1W130\n{static}#endif\nvoid Run() {{ Unused(); }}\n"}),
         "inlined in a Windows-only file is a ban": "inlined_on_excluded" not in _bans({"src/Win32/Main.cpp": static}),
@@ -284,6 +286,9 @@ def run_bw1_mac_null_plants() -> PlantReport:
     controls: dict[str, bool] = {
         "standalone Mac hex address": not _single_rules(
             "// BW1W120 0083a140 BW1M119 0111ca90 (LHCombined Release)\nvoid Draw();\n", _HDR
+        ),
+        "a Mac address on a pointer after a type macro": not _single_rules(
+            "// BW1W120 00935910 BW1M119 0111ca90\nstatic EXPORT(float) (*Hook)(int) = 0;\n", _CPP
         ),
         "used inline helper marked BW1M119 inlined": not _wave_rules(
             {
