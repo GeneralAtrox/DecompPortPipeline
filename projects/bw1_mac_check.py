@@ -307,4 +307,5 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
             self.check_companion(path)
         self.report_calls()
         seen = {(path, line, kind) for path, line, kind, _ in self.errors + self.reviews}
-        self.untouched = [e for e in self.untouched if e[:3] not in seen]
+        # A moved definition and the unit's own header can both visit the same comment.
+        self.untouched = [e for e in dict.fromkeys(self.untouched) if e[:3] not in seen]

@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from functools import cache
+from functools import cache, cached_property
 
 from projects.bw1_mac_inlines import CALL, KEYWORDS, MACRO, InlineChecks, receivers
+from projects.bw1_mac_missing import signature
 from projects.bw1_mac_source import WORDS
+from projects.bw1_mac_tree import HEADER_KINDS, is_edited
 from projects.bw1_mac_types import MacName, base_name, class_of
 
 
@@ -23,6 +25,11 @@ _CRT = frozenset("stricmp strnicmp strdup strlwr strupr strrev strset strnset wc
 def crt_alias(name):
     bare = name.removeprefix("_")
     return (bare if name.startswith("_") else "_" + bare) if bare in _CRT else None
+
+
+def definition_text(source, d):
+    """The original definition, including literals and comments masked by the scanner."""
+    return source.whole[d.offset:d.offset + len(d.head) + len(d.body)]
 
 
 HARDWARE = {"sqrt", "sqrtf", "fabs", "fabsf"}
@@ -72,16 +79,38 @@ class CalleeChecks(InlineChecks):
         same = [o for o in options if o[1].params == d.params and o[1].const == d.const]
         return (same or (options if len(options) == 1 else [None]))[0]
 
+    @cached_property
+    def removed_definitions(self):
+        """Definitions lost by a .cpp file, excluding signatures still defined there."""
+        removed = defaultdict(list)
+        for path, (_, deleted) in self.touched.items():
+            if not deleted or not path.lower().endswith(".cpp"):
+                continue
+            current = {signature(d) for d in self.source(path).decls if d.kind == "function" and d.body is not None}
+            for d in self.before_source(path).decls:
+                if d.kind == "function" and d.body is not None and signature(d) not in current:
+                    removed[signature(d)].append(d)
+        return removed
+
+    def moved_definition(self, d):
+        """An added head can belong to a definition moved verbatim from another unit."""
+        if self.before is None or not d.path.lower().endswith(".cpp"):
+            return False
+        return any(old.path != d.path and definition_text(self.before_source(old.path), old) == definition_text(self.source(d.path), d)
+                   for old in self.removed_definitions.get(signature(d), ()))
+
     def check_definition(self, d, added, deleted, head_edited):
         if d.body is None:
             return
         found = self.find_declaration(d)
         if found and found[1].comments:
             source, decl = found
-            if head_edited and decl.start not in self.touched.get(source.path, ((), ()))[0]:
+            touched = self.touched.get(source.path, (set(), ()))[0]
+            if head_edited and not is_edited(touched, decl):
+                moved = source.path.endswith(HEADER_KINDS) and not any(n in touched for n in decl.comments) and self.moved_definition(d)
                 for line in decl.comments:
-                    if line not in self.touched.get(source.path, ((), ()))[0]:
-                        self.check_comment(source, line, decl, False, True)
+                    if line not in touched:
+                        self.check_comment(source, line, decl, False, not moved)
             self.check_body(d, added, deleted, decl.comments, source)
         elif d.comments:
             self.check_body(d, added, deleted, d.comments)
