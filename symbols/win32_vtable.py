@@ -86,6 +86,15 @@ class Win32Tables:
             end += 4
         return owner, end - va
 
+    def _readable(self, va: int, length: int) -> bool:
+        """Every slot must be backed by image bytes, including when the boundary is ambiguous."""
+        try:
+            section = self.memory.image.section_at(va, length)
+        except FormatError:
+            return False
+        available = section.va + len(section.data) - va
+        return 0 < length <= available and length % 4 == 0 and not section.bss
+
     def problem(self, va: int, name: str, length: int, sizes: Collection[tuple[str, int]]) -> str | None:
         if va not in self._tables:
             self._tables[va] = self._read(va)
@@ -94,6 +103,8 @@ class Win32Tables:
         tables = {one for one, _ in sizes if one.startswith("??_7")}
         if not (decorated or owner or tables or self.named.get(va, "").startswith("??_7")):
             return None
+        if not self._readable(va, length):
+            return f"unreadable vtable {name} at {va:#x} ({length} bytes)"
         if decorated and owner and not owner.matches(name):
             return f"wrong vtable owner for {name} at {va:#x} (offset {owner.offset})"
         if decorated and tables and name not in tables and self.named.get(va) != name:
@@ -101,8 +112,9 @@ class Win32Tables:
         known = {size for one, size in sizes if size > 0 and one == name}
         if not known:
             known = {size for one, size in sizes if size > 0 and one.startswith("??_7")}
-        if not known and boundary:
-            known.add(boundary)
+        # Ambiguous sizes cannot cancel a boundary established by the locator and slots.
+        if boundary is not None and length != boundary:
+            return f"vtable {name} has {length} bytes, RTTI shows {boundary}"
         if len(known) == 1 and (size := known.pop()) != length:
             return f"vtable {name} has {length} bytes, target has {size}"
         return None

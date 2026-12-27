@@ -1,4 +1,5 @@
 """A link-order blocker cannot excuse a different Win32 exception frame."""
+import struct
 from dataclasses import replace
 
 import pytest
@@ -6,9 +7,10 @@ import pytest
 from core.schema import SliceRecord
 from formats.coff_object import parse_coff_object
 from matching.fast_verify import verify_object_against_target, verify_slice
-from matching.win32_plants import EH_FAULTS, HANDLER, eh_linked, eh_object, eh_results, mode_b
+from matching.linked_target import LinkedTarget
+from matching.win32_plants import EH_FAULTS, EH_SIZES, HANDLER, eh_linked, eh_object, eh_results, mode_b
 from symbols.debug_fixtures import CODE_VA
-from tests.binary_fixtures import COFF_TEXT, Sec, Sym, coff_object
+from tests.binary_fixtures import COFF_COMDAT, COFF_TEXT, Sec, Sym, coff_object
 
 
 def linked(unit):
@@ -82,6 +84,49 @@ def test_missing_handler_evidence_is_not_proof_by_name():
     missing = replace(record, relocs=(stale,))
     assert not verify_slice(missing, missing).verified
     assert not verify_slice(record, missing).verified
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("section", [".text$x", ".text"])
+@pytest.mark.parametrize("selection", [1, 2, 3, 5, 6])
+def test_only_associative_coff_selection_supplies_an_owner(section, selection):
+    main = Sec(".text", b"\x68\0\0\0\0\xc3", COFF_TEXT | COFF_COMDAT, ((1, 1, 6),))
+    stub = Sec(section, b"\xc3", COFF_TEXT | COFF_COMDAT)
+    names = [Sym("_f", 1, 0, True), Sym(HANDLER, 2, 0, True, True), Sym(section, 2, local=True)]
+    raw = bytearray(coff_object([main, stub], names))
+    # Append the section definition's auxiliary record before the COFF string table.
+    table, count = struct.unpack_from("<II", raw, 8)
+    end = table + 18 * count
+    struct.pack_into("<I", raw, 12, count + 1)
+    raw[end - 1] = 1
+    raw[end:end] = struct.pack("<12xHB3x", 1, selection)
+    unit = parse_coff_object(bytes(raw), build_id="plant")
+    assert mode_b(unit, unit).accepted == (selection == 5)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("name", [HANDLER, "_ordinary"])
+def test_undefined_handler_needs_a_body_even_at_a_known_address(name):
+    main = Sec(".text", b"\x68\0\0\0\0\xc3", COFF_TEXT, ((1, 1, 6),))
+    unit = parse_coff_object(coff_object([main], [Sym("_f", 1, 0, True), Sym(name, 0)]))
+    assert unit.slice_symbol("_f").relocs[0].target_kind == "extern"
+    target = LinkedTarget(eh_linked().image, {name: CODE_VA + 0x25})
+    report = verify_object_against_target(target, unit, "_f", va=CODE_VA, size=6)
+    assert report.exact_bytes and report.verified == (name != HANDLER)
+    assert verify_object_against_target(unit, unit, "_f").verified == (name != HANDLER)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("fault", ["short handler", "short states"])
+@pytest.mark.parametrize("handler", [HANDLER, "_folded_stub"])
+def test_linked_eh_requires_the_complete_known_extent(fault, handler):
+    target = eh_linked(EH_SIZES)
+    full = eh_object(handler=handler)
+    assert verify_object_against_target(target, full, "_f", va=CODE_VA, size=6).verified
+    short = eh_object(fault, handler=handler)
+    report = verify_object_against_target(target, short, "_f", va=CODE_VA, size=6)
+    assert report.exact_bytes and not report.exact_relocs and report.match_ratio < 1
+    assert "target sizes" in report.reloc_mismatches[0]
 
 
 @pytest.mark.plant

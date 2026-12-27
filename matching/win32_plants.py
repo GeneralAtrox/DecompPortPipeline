@@ -16,7 +16,8 @@ HANDLER = "__ehhandler$_f"
 TABLE = "??_7Foo@@6B@"
 SECONDARY = "??_7Foo@@6BBase@@@"
 FIRST, SECOND = "_first", "_second"
-EH_FAULTS = ("predecessor", "cleanup", "handler", "association")
+EH_FAULTS = ("predecessor", "cleanup", "handler", "association", "replaceable code", "replaceable data")
+EH_SIZES = ((CODE_VA + 0x25, HANDLER, 10), (DATA_VA, "_states", 16))
 SLOT_FAULTS = {"short": (FIRST,), "swapped": (SECOND, FIRST), "duplicate": (FIRST, FIRST)}
 _PATHS = ("object", "linked", "Mode B")
 _PUSH = b"\x68\0\0\0\0\xc3"
@@ -37,21 +38,25 @@ def eh_object(fault="", *, shared=False, handler=HANDLER):
     data = struct.pack("<iIiI7I", -1, 0, -1 if fault == "predecessor" else 0, 0,
                        0x19930520, 2, 0, 0, 0, 0, 0)
     owner = None if shared else 1
+    data_owner = 4 if fault == "association" else owner
+    loose_code, loose_data = fault == "replaceable code", fault == "replaceable data"
     sections = (
         SectionView(1, ".text", 0, 6, 0, _PUSH, True, True, is_comdat=True),
         SectionView(2, ".text$x", 0, len(text), 0, text, True, True,
-                    is_comdat=not shared, associated_with=owner),
+                    is_comdat=not shared, associated_with=None if loose_code else owner,
+                    is_replaceable=loose_code),
         SectionView(3, ".xdata$x", 0, len(data), 0, data, readonly=True,
-                    is_comdat=not shared, associated_with=4 if fault == "association" else owner),
+                    is_comdat=not shared, associated_with=None if loose_data else data_owner,
+                    is_replaceable=loose_data),
         SectionView(4, ".text", 0, 6, 0, _PUSH, True, True, is_comdat=True),
     )
     symbols = (
         SymbolDef("_f", ".text", 1, 0, 0, 6, "external", True),
         SymbolDef("_g", ".text", 4, 0, 0, 6, "external", True),
-        SymbolDef(handler, ".text$x", 2, 5, 5, 10, "static", True),
+        SymbolDef(handler, ".text$x", 2, 5, 5, 5 if fault == "short handler" else 10, "static", True),
         SymbolDef("_cleanup", ".text$x", 2, 0, 0, 5, "static", True),
         SymbolDef("_info", ".xdata$x", 3, 16, 16, 28, "static"),
-        SymbolDef("_states", ".xdata$x", 3, 0, 0, 16, "static"),
+        SymbolDef("_states", ".xdata$x", 3, 0, 0, 8 if fault == "short states" else 16, "static"),
         *(SymbolDef(n, None, None, 0, 0, 0, "undefined") for n in ("_destroy", "_bad", "_runtime")),
     )
     sites = {
@@ -60,10 +65,14 @@ def eh_object(fault="", *, shared=False, handler=HANDLER):
             _pointer(6, "_info"), _jump(11, "_runtime")),
         3: (_pointer(12, "_cleanup"), _pointer(24, "_states")),
     }
+    if fault == "extern handler":
+        undefined = SymbolDef(handler, None, None, 0, 0, 0, "undefined")
+        sites = {1: (RelocSite(1, "IMAGE_REL_I386_DIR32", "extern", handler),)}
+        sections, symbols = sections[:1], (symbols[0], undefined)
     return ObjectUnit("coff", ARCH, "little", sections, symbols, sites, "plant")
 
 
-def eh_linked():
+def eh_linked(sizes=()):
     # Both callers push the same folded stub. Its cleanup jumps to a different external body.
     stub = CODE_VA + 0x25
     call = b"\x68" + struct.pack("<I", stub) + b"\xc3"
@@ -71,7 +80,7 @@ def eh_linked():
     code += b"\xb8" + struct.pack("<I", DATA_VA + 16) + b"\xe9" + struct.pack("<i", 0x50 - 0x2f)
     data = struct.pack("<iIiI7I", -1, 0, 0, CODE_VA + 0x20, 0x19930520, 2, DATA_VA, 0, 0, 0, 0)
     names = {HANDLER: stub, "_runtime": CODE_VA + 0x50, "_destroy": CODE_VA + 0x40}
-    return LinkedTarget(image(code.ljust(0x51, b"\xc3"), data), names)
+    return LinkedTarget(image(code.ljust(0x51, b"\xc3"), data), names, sizes=sizes)
 
 
 def mode_b(target, compiled, names=("_f",)):
@@ -128,6 +137,16 @@ def win32_faults():
     for fault in EH_FAULTS:
         for path, accepted in zip(_PATHS, eh_results(fault)):
             yield ARCH, f"EH {fault} ({path})", not accepted
+    for fault in ("extern handler", "short handler", "short states"):
+        target = eh_linked(() if fault == "extern handler" else EH_SIZES)
+        report = verify_object_against_target(target, eh_object(fault), "_f", va=CODE_VA, size=6)
+        yield ARCH, f"EH {fault} (linked)", not report.exact_relocs
+    for sizes in ((4,), (4, 12)):
+        report = table_result(table_target(sizes=sizes, rtti=True), table_object((FIRST,)))
+        yield ARCH, f"short vtable (RTTI with sizes {sizes})", not report.exact_relocs
+    for slots in ((FIRST, SECOND, FIRST), (SECOND, FIRST, FIRST)):
+        report = table_result(table_target(sizes=()), table_object(slots))
+        yield ARCH, f"unreadable vtable ({slots})", not report.exact_relocs
     for evidence, target in (("size", table_target()), ("RTTI", table_target(sizes=(), rtti=True))):
         for fault, slots in SLOT_FAULTS.items():
             report = table_result(target, table_object(slots))

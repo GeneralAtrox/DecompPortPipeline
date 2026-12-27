@@ -64,6 +64,27 @@ def test_no_unambiguous_size_keeps_existing_slot_comparison(sizes):
 
 
 @pytest.mark.plant
+@pytest.mark.parametrize("sizes", [(4,), (4, 12), (4, 8)])
+def test_short_symbol_size_cannot_hide_a_second_rtti_slot(sizes):
+    target = table_target(sizes=sizes, rtti=True)
+    report = table_result(target, table_object((FIRST,)))
+    assert report.exact_bytes and not report.exact_relocs and report.match_ratio < 1
+    # A single explicit size must agree too. Multiple sizes leave RTTI to settle the boundary.
+    assert table_result(target, table_object()).verified == (len(sizes) > 1)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("slots", [(FIRST, SECOND, FIRST), (SECOND, FIRST, FIRST)])
+@pytest.mark.parametrize("sizes", [(), (4, 12)])
+def test_unreadable_table_never_falls_back_to_the_name(slots, sizes):
+    target = table_target(sizes=sizes)
+    assert table_result(target, table_object()).verified
+    report = table_result(target, table_object(slots))
+    assert report.exact_bytes and not report.exact_relocs and report.match_ratio < 1
+    assert "unreadable vtable" in report.reloc_mismatches[0]
+
+
+@pytest.mark.plant
 def test_unrelated_pointer_array_and_damaged_locator_do_not_prove_a_boundary():
     target = table_target(rtti=True)
     text, rdata = target.image.sections

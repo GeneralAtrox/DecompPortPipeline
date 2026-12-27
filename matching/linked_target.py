@@ -22,6 +22,7 @@ from formats.base import (
     SectionView,
     address_site,
 )
+from formats.win32_eh import eh_extent_problem, exception_site
 from matching.address_proof import ABSOLUTE_KINDS
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.linked_addrs import (
@@ -259,10 +260,11 @@ class LinkedTarget:
         base = address - site.addend & self._wrap
         length = len(site.target_const_bytes or b"")
         section = self._section(base, length)
-        if self._tables and site.target_kind in ("const", "data"):
-            problem = self._tables.problem(
-                base, without_local_index(site.target_name), length, self._sizes_at.get(base, ())
-            )
+        if self._tables:
+            wanted, sizes = without_local_index(site.target_name), self._sizes_at.get(base, ())
+            problem = eh_extent_problem(wanted, length, sizes) if exception_site(site) else None
+            if not problem and site.target_kind in ("const", "data"):
+                problem = self._tables.problem(base, wanted, length, sizes)
             if problem:
                 return RelocSite(site.offset, site.kind, "invalid", problem)
         bank, held_by = _SMALL_DATA_BANKS.get(register), self._section_name(base, section)
