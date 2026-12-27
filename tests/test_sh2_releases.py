@@ -7,8 +7,8 @@ import pytest
 
 from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry
-from compilers.sh2_drivers import DEFAULT_ROOTS, find_compiler
-from tests.sh2_workspace import compiled
+from compilers.sh2_drivers import DEFAULT_ROOTS, Sh2Compiler, check_flags, find_compiler
+from tests.sh2_workspace import compiled, stage_of
 
 RELEASES = Path("C:/Tools/shc-releases")
 R26, SF3, R26_FLAT = "shc_5.0_r26", "External/sfIII-cps3-decomp/bin", "shc-v5.0r26/bin"
@@ -76,3 +76,32 @@ def test_every_release_on_this_machine_is_found_and_compiles(name):
     code = next(section for section in unit.sections if section.executable)
     targets = {site.target_name for site in unit.relocs_by_section[code.index]}
     assert {"table", "scale"} <= targets
+
+
+@pytest.mark.plant
+def test_dreamcast_flags_are_for_shc_only():
+    with pytest.raises(ValueError, match="requires SHC"):
+        Sh2Compiler("probe", "gnu_sh", ()).dreamcast_flags()
+    compiler = Sh2Compiler("probe", "shc", ())
+    flags = compiler.dreamcast_flags()
+    assert flags == (
+        "-cpu=sh4", "-endian=little", "-fpu=single", "-division=cpu", "-round=nearest",
+        "-pic=0", "-macsave=0", "-optimize=1", "-size", "-string=const", "-section=p=P,c=C,d=D,b=B",
+    )
+    assert compiler.dreamcast_flags(align16=True) == (*flags, "-align16")
+    check_flags(compiler.dreamcast_flags(align16=True))
+
+
+@pytest.mark.parametrize("name", ["shc_5.1_r04", "shc_5.1_r11"])
+def test_dreamcast_shc_replaces_the_target_for_only_one_compile(name):
+    stage = stage_of(name)
+    source = "int f(int x) { return x + 1; }\n"
+    for align in (False, True):
+        flags = stage.compiler.dreamcast_flags(align16=align)
+        made = stage.compile(source, fixed=flags)
+        assert made.command[1:-2] == flags
+        unit = made.unit()
+        assert (unit.arch, unit.endianness) == ("sh4_le", "little")
+    default = stage.compile(source)
+    assert default.command[1:-2] == ("-cpu=sh2", "-endian=big")
+    assert default.unit().arch == "sh2_be"

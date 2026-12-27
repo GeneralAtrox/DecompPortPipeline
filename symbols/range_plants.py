@@ -15,7 +15,7 @@ from formats.pe_coff import parse_pe
 from formats.xenon_pdata import parse_pdata
 from formats.xenon_pe import XenonImage
 from symbols.function_ranges import LostFunctionsError, function_ranges
-from symbols.function_starts import find_starts, fixed_registers
+from symbols.function_starts import find_starts, fixed_registers, flat_image
 from symbols.plant_report import PlantReport, judge_plants
 
 BASE, TEXT_VA, RDATA_VA, DATA_VA = 0x400000, 0x401000, 0x402000, 0x403000
@@ -155,6 +155,11 @@ def _accepted(parse, table: bytes) -> bool:
     return True
 
 
+def _sh4_offsets(*words: int, base: int = 0x8C010000) -> set[int]:
+    code = struct.pack(f"<{len(words)}H", *words)
+    return {va - base for va in find_starts(flat_image(code, base, "sh4", "plant"))}
+
+
 def run_range_plants() -> PlantReport:
     from core.onboard_symbols import _Unifier
 
@@ -169,7 +174,14 @@ def run_range_plants() -> PlantReport:
     plain, beside = program(name="plain", entry=None), program(extra=CODE_FLAGS)
     stub = DATA_VA + 0x1000
     labels = [va + LABEL for va in SIZES]
+    ret, nop, pr, r8 = 0x000B, 0x0009, 0x4F22, 0x2F86
     faults = {
+        "SH-4 mov.l pool saves": bool(_sh4_offsets(0xD001, ret, nop, 0, pr, r8, ret, nop)),
+        "SH-4 mov.w pool saves": bool(_sh4_offsets(0x9002, 0x9102, ret, nop, pr, r8, ret, nop)),
+        "SH-4 mova pool saves": bool(_sh4_offsets(0xC701, nop, ret, nop, pr, r8, ret, nop)),
+        "SH-4 bsr in pool": bool(_sh4_offsets(0xD001, nop, ret, nop, 0xB002, 0, nop, nop, pr, ret, nop)),
+        "SH-4 bsr in alignment fill": bool(_sh4_offsets(0xD001, ret, nop, 0xB003, 0, 0, nop, nop, pr, ret, nop)),
+        "SH-4 bra around inline pool": bool(_sh4_offsets(0xD001, 0xA003, nop, 0, pr, r8, pr, r8, ret, nop)),
         "Xenon SDA scan": any(value is not None for value in registers),
         "Xenon split or shortened record": dict(function_ranges(image, labels_in_pdata)) != expected,
         "Xenon false leaf or exception header": find_starts(image) != set(expected),
@@ -209,6 +221,11 @@ def run_range_plants() -> PlantReport:
         "functions lost, though a label lies in code": _is_silent(beside, SIZES, [stub]),
     }
     controls = {
+        "SH-4 after bra-shaped data": _sh4_offsets(0xD001, nop, ret, nop, 0xA000, r8, pr, r8, ret, nop) == {12},
+        "SH-4 after one word": _sh4_offsets(0x9002, nop, ret, nop, pr, pr, r8, ret, nop) == {10},
+        "SH-4 indirect leaf": _sh4_offsets(0xD001, nop, ret, nop, 12, 0x8C01, 0xE001, ret, nop) == {12},
+        "SH-4 bsr to leaf": _sh4_offsets(0xB006, nop, 0xD001, ret, nop, 0, 0, 0, 0xE001, ret, nop) == {16},
+        "SH-4 PC aligned by VA": _sh4_offsets(0xD001, ret, nop, pr, r8, pr, r8, ret, nop, base=0x8C010002) == {10},
         "Xenon leaves and exact records": dict(function_ranges(image, {})) == expected,
         "SDA pattern would match on GameCube": fixed_registers(replace(image, arch="ppc_32_be"))
         == {2: 0x80001000, 13: 0x80002000},

@@ -9,6 +9,8 @@ import struct
 from bisect import bisect_left
 from collections.abc import Iterator
 
+from arch.sh_code import CodeText
+from arch.sh_insns import NOP, branch_of, pool_load
 from formats.base import BinaryImage, FormatError, SectionView
 from formats.xenon_pe import XenonImage
 from symbols.code_xrefs import function_starts
@@ -16,7 +18,6 @@ from symbols.rtti import extract_rtti
 
 _PPC_BLR = 0x4E800020
 SH4_ARCHES = ("sh4_le", "sh4")  # the first is the name of the adapter
-_SH4_RTS, _SH4_NOP = 0x000B, 0x0009
 _X86_PADDING = (0xCC, 0x90)
 
 
@@ -87,73 +88,100 @@ def _sh4_saves(word: int) -> bool:
     return word & 0xFF0F == 0x2F06 or word in (0x4F22, 0x4F12)
 
 
-def _constants(code: list[int]) -> set[int]:
-    """Indexes of the words that the code around them loads, so they are not code themselves."""
-    found = set()
-    for index, word in enumerate(code):
-        if word >> 12 == 0xD:  # mov.l @(disp,pc),Rn
-            place = (index & ~1) + 2 + 2 * (word & 0xFF)
-            found |= {place, place + 1}
-        elif word >> 12 == 9:  # mov.w @(disp,pc),Rn
-            found.add(index + 2 + (word & 0xFF))
-    return found
+def _sh4_frame(word: int) -> bool:
+    return _sh4_saves(word) or word >> 8 == 0x7F  # add #imm,r15
 
 
-def _first_of(code: list[int], constants: set[int], index: int) -> int | None:
-    """The start of the function whose first saves are at `index`. A few instructions can come
-    before the saves; before those, another function ends."""
-    for first in range(index, max(2, index - 10), -1):
-        if first - 1 in constants or code[first - 2] == _SH4_RTS:
-            last = first
-            while last > 2 and (last - 1 in constants or code[last - 1] == 0):
-                last -= 1
-            for at in (last - 2, last - 3):
-                distance = code[at] & 0xFFF
-                if code[at] >> 12 == 0xA and at + 2 + distance - (distance >> 11 << 12) == first:
-                    return None  # the function branches around constants in its middle
-            while first < index and code[first] in (0, _SH4_NOP):
-                first += 1
-            return first
-    return None
+def _sh4_section(text: CodeText) -> set[int]:
+    """Walk forward from the section start, resuming after returns and pools for unnamed functions.
+
+    All PC-relative loads point forward. Mark their data before reaching it, so a constant cannot
+    invent a further load, branch, return or save. Check even backward references against the same
+    map. A bra over a pool resumes the current function after its delay slot and the data.
+    """
+    words, base = text.words, text.base
+    excluded = bytearray(len(words))
+    targets, entries, starts = set(), set(), set()
+    incoming = set()
+
+    def has_flow(at: int) -> bool:
+        address = base + 2 * at
+        return not excluded[at] and (
+            address in incoming or address in targets or branch_of(words[at], address) is not None
+        )
+
+    boundary = False
+    first = None
+    index = 0
+    while index < len(words):
+        pc, word = base + 2 * index, words[index]
+        if excluded[index]:
+            boundary = True
+            index += 1
+            continue
+        if boundary:
+            # At most one otherwise unused halfword aligns a longword. Its fill need not be zero.
+            if pc % 4 and index + 1 < len(words) and excluded[index + 1] and pc not in incoming:
+                excluded[index] = 1
+                index += 1
+                continue
+            if word in (0, NOP) and pc not in incoming:
+                index += 1
+                continue
+            first = index if pc not in incoming else None
+            boundary = False
+            entries.add(pc)
+
+        if load := pool_load(word, pc):
+            # mova forms an address without reading it. Reserve its aligned four-byte cell here.
+            place = (load.address - base) // 2
+            for at in range(place, min(len(words), place + (load.width or 4) // 2)):
+                excluded[at] = 1
+            if load.kind == "mov.l":
+                value = text.read(load.address, 4)
+                if value is not None and base <= value < text.end and not value % 2:
+                    targets.add(value)
+
+        if branch := branch_of(word, pc):
+            if branch.target is not None and base <= branch.target < text.end:
+                if branch.is_call:
+                    targets.add(branch.target)
+                elif branch.target > pc:
+                    incoming.add(branch.target)
+            if not branch.falls_through:
+                boundary = True
+            first = None
+            # Neither a function entry nor a PC-relative load or branch belongs in a delay slot.
+            if branch.delayed and index + 1 < len(words):
+                excluded[index + 1] = 1
+            index += 2 if branch.delayed else 1
+            if branch.kind == "bra" and branch.target is not None and pc + 4 < branch.target < text.end:
+                # A forward jump can span other blocks or even whole functions. Skip only a
+                # straight-line gap without another entrance. Leave pools out of this check too.
+                stop = (branch.target - base) // 2
+                if not any(map(has_flow, range(index, stop))):
+                    excluded[index:stop] = b"\x01" * (stop - index)
+                    index = stop
+            continue
+
+        if first is not None and index - first < 10 and _sh4_saves(word):
+            if index + 1 < len(words) and not excluded[index + 1] and _sh4_frame(words[index + 1]):
+                starts.add(base + 2 * first)
+            first = None
+        index += 1
+
+    for target in targets:
+        index = (target - base) // 2
+        if not excluded[index] and (index == 0 or target in entries or _sh4_frame(words[index])):
+            starts.add(target)
+    return starts
 
 
 def _sh4_starts(image: BinaryImage) -> set[int]:
-    """What looks like the start of a function, and is referred to or follows another one."""
     found = set()
     for section in image.sections:
-        if not section.executable:
-            continue
-        code, base = _words(section, "<H"), section.va
-        constants = _constants(code)
-
-        def is_start(va: int) -> bool:
-            index = (va - base) // 2
-            if va & 1 or not 3 <= index < len(code):
-                return va == base
-            word = code[index]
-            saves = _sh4_saves(word) or word >> 8 == 0x7F
-            before = code[index - 3 : index]
-            returned = before[-2] == _SH4_RTS  # with its delay slot, and perhaps padding
-            return saves or returned or before[0] == _SH4_RTS and before[-1] == _SH4_NOP
-
-        for index, word in enumerate(code):
-            if _sh4_saves(word) and 3 <= index < len(code) - 1:
-                after = _sh4_saves(code[index + 1]) or code[index + 1] >> 8 == 0x7F
-                if after and not _sh4_saves(code[index - 1]):
-                    first = _first_of(code, constants, index)
-                    if first is not None:
-                        found.add(base + 2 * first)
-            if word >> 12 == 0xD:  # mov.l @(disp,pc),Rn: the constant may be a function
-                place = (index & ~1) + 2 + 2 * (word & 0xFF)
-                if place + 1 < len(code):
-                    value = code[place] | code[place + 1] << 16
-                    if base <= value < base + section.size and is_start(value):
-                        found.add(value)
-            elif word >> 12 == 0xB:
-                offset = word & 0xFFF
-                place = index + 2 + offset - ((offset & 0x800) << 1)
-                if 0 <= place < len(code) and is_start(base + 2 * place):
-                    found.add(base + 2 * place)
+        if section.executable:
+            found.update(_sh4_section(CodeText(section.data, section.va, "<")))
     return found
 
 

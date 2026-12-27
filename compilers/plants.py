@@ -8,6 +8,7 @@ from compilers import mwcc
 from compilers.clues import Clue, CompilerFingerprint, combine
 from compilers.fingerprint import fingerprint_functions, fingerprint_image
 from compilers.msvc6 import RTM_SP3
+from compilers.sh2_drivers import FIXED_FLAGS, Sh2Compiler, check_flags
 from core.schema import RelocSite, SliceRecord
 from symbols.debug_fixtures import build_elf, image
 from symbols.plant_report import PlantReport, judge_plants
@@ -89,7 +90,18 @@ def run_compiler_plants() -> PlantReport:
     noise = image(bytes(range(256)) * 4, bytes(64))
     tie = combine([Clue("msvc7.0", "msvc", 0.9, "one"), Clue("icc5.0.1", "icc", 0.9, "other")])
     missing = _fingerprint([_variadic(6, merged=True)], available=False)
+    shc = Sh2Compiler("probe", "shc", ())
+    dreamcast = shc.dreamcast_flags()
+    check_flags(dreamcast)
+    try:
+        Sh2Compiler("probe", "gnu_sh", ()).dreamcast_flags()
+    except ValueError:
+        accepted_gnu = False
+    else:
+        accepted_gnu = True
     faults = {
+        "Dreamcast SHC flags for GNU C": accepted_gnu,
+        "SH-2 target in Dreamcast flags": bool(set(dreamcast) & {"-cpu=sh2", "-endian=big"}),
         "noise is given a compiler": _named(fingerprint_image(noise.sections[0].data, noise)),
         "two equal clues pick one": _named(tie),
         "a missing compiler is not capped": missing.mode_cap != "mode_b",
@@ -111,6 +123,9 @@ def run_compiler_plants() -> PlantReport:
         "another processor is named": _named(_fingerprint([_record(_NEW_FRAME, "sh4")])),
     }
     controls = {
+        "default SHC target": FIXED_FLAGS["shc"] == ("-cpu=sh2", "-endian=big"),
+        "Dreamcast SHC target and optional alignment": dreamcast[:2] == ("-cpu=sh4", "-endian=little")
+        and shc.dreamcast_flags(align16=True) == (*dreamcast, "-align16"),
         "merged arguments are RTM/SP3":
             _fingerprint([_variadic(6, merged=True)]).compiler_id == RTM_SP3,
         "a linked unit without names is RTM/SP3":

@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import re
+import struct
 import time
 from collections import defaultdict
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 
@@ -36,6 +38,41 @@ SKIES_DC = REPO / ".work/truth/skies_us_1ST_READ.BIN"
 
 SDK_LIMIT_S = 25.0
 MIN_PRECISION = 0.99
+
+
+@plant
+@pytest.mark.parametrize("arch", ["sh4", "sh4_le"])
+@pytest.mark.parametrize(
+    "words,expected",
+    [
+        # The two halves of a longword and adjacent short literals look like a frame.
+        ((0xD001, 11, 9, 0, 0x4F22, 0x2F86, 11, 9), set()),
+        ((0x9002, 0x9102, 11, 9, 0x4F22, 0x2F86, 11, 9), set()),
+        ((0xC701, 9, 11, 9, 0x4F22, 0x2F86, 11, 9), set()),
+        # Branches in alignment fill and in the high half of a literal aim at a lone save.
+        ((0xD001, 11, 9, 0xB003, 0, 0xB001, 9, 9, 0x4F22, 11, 9), set()),
+        # A real call and a real pointer both aim inside a pool.
+        ((0xB004, 9, 0xD001, 11, 9, 0, 0x4F22, 0x2F86, 11, 9), set()),
+        ((0xD001, 0xD102, 11, 9, 12, 0x8C01, 0x4F22, 0x2F86, 11, 9), set()),
+        # A load-shaped constant cannot hide the real prologue that follows.
+        ((0xD001, 9, 11, 9, 0xD000, 0x2F86, 0x4F22, 0x2F86, 11, 9), {12}),
+        ((0x9002, 9, 11, 9, 0x4F22, 0x4F22, 0x2F86, 11, 9), {10}),
+        # A local bra jumps over the pool. A backward bsr instead names a leaf after it.
+        ((0xD001, 0xA003, 9, 0, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9), set()),
+        ((0xD001, 9, 11, 9, 0, 0, 0xE001, 11, 9, 0xBFFB, 9), {12}),
+        # A dead load after bra cannot turn the next function into a pool.
+        ((0xA002, 9, 0xD001, 9, 11, 9, 0x4F22, 0x2F86, 11, 9), {12}),
+        # A forward bra can span a block reached by a later back edge, its pool and a real frame.
+        ((0xA00A, 9, 0xD001, 11, 9, 0, 0x4F22, 0x2F86, 0x4F22, 0x2F86, 11, 9, 0xAFF4, 9), {16}),
+        # jsr @r0 uses a pointer from the pool.
+        ((0xD002, 0x400B, 9, 11, 9, 0, 16, 0x8C01, 0xE001, 11, 9), {16}),
+    ],
+)
+def test_sh4_pool_exclusion_and_real_entries(arch, words, expected):
+    base = 0x8C010000
+    code = struct.pack(f"<{len(words)}H", *words)
+    image = replace(flat_image(code, base, arch, "synthetic"), arch=arch)
+    assert find_starts(image) == {base + offset for offset in expected}
 
 
 @plant

@@ -70,7 +70,20 @@ Authoritative ledger of external decompilation repositories, tools, and research
 
 ---
 
-### 1.6 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
+### 1.6 [consolesplayingconsoles/dc-decomp-kickoff](https://github.com/consolesplayingconsoles/dc-decomp-kickoff/tree/0460f009) (Dreamcast SH-4, Hitachi SHC 5.1)
+
+The audit of `0460f009` used methodology only. The repository carries a `CLEANROOM.md` and attribution and noncommercial license terms. No code, names or types may be copied or supplied as hints.
+
+| Finding | Pipeline decision | Status |
+| --- | --- | --- |
+| 1. Pool contents can decode as saves or branches. | `symbols/function_starts.py` excludes PC-relative cells and their alignment fill, then checks calls and pointers against the same map. | In Gate |
+| 2. Dreamcast SHC targets little-endian SH-4. | `compilers/sh2_drivers.py` accepts `fixed=compiler.dreamcast_flags()` with optional `align16=True`. The default remains big-endian SH-2. | In Gate |
+| 3. Upstream describes R9 as Release 08. | Static inspection identified installed R9 as Release 04 and R10.1 as Release 11. Both entries in `compilers/catalogue.py` already agree with the installations. | Unchanged |
+| 4. Relaxed SDK literal-pool matching, mixed ASM+C and behavioral equivalence can conceal byte differences. | None qualifies as proof of an exact compiled C match. | Rejected Anti-Pattern |
+
+---
+
+### 1.7 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
 - **`ridgeracerpsp`** (PSP Allegrex SCE GCC 3.3.3, 100% M1 byte-exact & 100% M2 symbolic, `docs/HANDBOOK.md`): Reference for graduated M1/M2 verification separation.
 - **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.
 - **`C:\Tools\zword`** (`zword` 0.2.3, Apache-2.0): Primary multi-arch static analysis & Mode C emulation backend (also exposed architecture-prefixed ABI parameter names `arm_r0`, `mips32_r4`, `ppc_r3` fixed in `t3/wave-failure-typed-starters` `049d7cf`).

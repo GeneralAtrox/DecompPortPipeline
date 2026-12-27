@@ -37,6 +37,10 @@ DEFAULT_ROOTS = (
 )  # fmt: skip
 FAMILIES = ("shc", "gnu_sh")
 FIXED_FLAGS = {"shc": ("-cpu=sh2", "-endian=big"), "gnu_sh": ("-m2", "-mb")}
+DREAMCAST_SHC_FLAGS = (
+    "-cpu=sh4", "-endian=little", "-fpu=single", "-division=cpu", "-round=nearest",
+    "-pic=0", "-macsave=0", "-optimize=1", "-size", "-string=const", "-section=p=P,c=C,d=D,b=B",
+)  # fmt: skip
 MAX_FOLDER = 32
 _TOOLS, _HEADERS, _SYSTEM, _SCRATCH = "b", "i", "h", "t"
 # From a folder that has the headers of a whole kit too, only what belongs to the compiler
@@ -59,6 +63,12 @@ class Sh2Compiler:
     files: tuple[Path, ...]  # the program to start first; a later file replaces one of its name
     stamp: str = ""
     headers: tuple[tuple[str, Path], ...] = ()  # its own, by the name in `#include <...>`
+
+    def dreamcast_flags(self, *, align16: bool = False) -> tuple[str, ...]:
+        """Pass as `fixed=compiler.dreamcast_flags()` to replace the default SH-2 target."""
+        if self.family != "shc":
+            raise ValueError("the Dreamcast SHC profile requires SHC")
+        return DREAMCAST_SHC_FLAGS + (("-align16",) if align16 else ())
 
 
 @dataclass(frozen=True)

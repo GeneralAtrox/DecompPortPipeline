@@ -241,7 +241,7 @@ D:\DecompilePipeline\
 │   ├── msvc_modern.py            # MSVC 7.0/7.1 -> VS2026, Xbox XDK, Xenon XDK, Intel C++ 5.0.1
 │   ├── mwcc.py                   # Metrowerks CodeWarrior (GC/Wii/NDS/PS2/Mac PEF) + pragma/pool probes
 │   ├── gnu_llvm.py               # PsyQ, IDO, EE-GCC, SNC, ARMCC/RVCT, GCC 2.95-15, Clang/Orbis/NX
-│   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 on C text, all of their files and own headers in one short folder
+│   ├── sh2_drivers.py           # SH-2 SHC and GNU C drivers and the opt-in Dreamcast SH-4 SHC profile
 │   ├── sh2_probe.py             # Stage A: who compiled each 64 KiB of an SH-2 image, from its prologues, pools, switches and padding
 │   ├── sh2_matrix.py            # Stage B: known functions compiled with every compiler and flag; `locked` only with five kinds exact
 │   ├── sh2_report.py            # `compiler_probe.json` and `COMPILER_PROBE.md`, written into the game's workspace
@@ -259,6 +259,7 @@ D:\DecompilePipeline\
 │   ├── rtc_rtti_asserts.py       # MSVC _RTC_framedesc locals, MSVC/Itanium/MWCC RTTI & vtables, __FILE__ macros
 │   ├── sdk_matcher.py            # Relocation-masked static .lib/.a matcher (neighbor & range guards)
 │   ├── cross_build.py            # Same-game patch & cross-OS aligner (strings -> RTTI/vtables -> consts -> call graph)
+│   ├── function_starts.py        # x86, PPC and Dreamcast SH-4 function starts, excluding SH-4 literal pools and their alignment fill
 │   ├── function_ranges.py        # Where each function of a program begins and ends, without its padding; an error if all known ones would be lost
 │   ├── range_plants.py           # Data that must not pass for code or constants, and known functions that must not get lost, for `dp.py onboard --plant`
 │   ├── symbol_library.py         # Catalogue of a PDB library: builds, their files and names, here or on another host
