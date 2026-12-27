@@ -43,6 +43,7 @@ class SectionView:
     is_strings: bool = False
     access_known: bool = True  # False where the format does not say if data is read-only
     is_replaceable: bool = False  # a COMDAT for which a linker may take another file's version
+    coff_selection: int | None = None  # selection byte from the COMDAT section definition, if present
 
     def read(self, offset: int, size: int) -> bytes:
         if offset < 0 or size < 0 or offset + size > self.size:

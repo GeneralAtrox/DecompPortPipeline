@@ -234,6 +234,7 @@ def _section_view(
         is_comdat=bool(raw.flags & _LNK_COMDAT),
         associated_with=comdat[1] if comdat and comdat[0] == _ASSOCIATIVE else None,
         is_replaceable=bool(comdat and comdat[0] in (_ANY, _SAME_SIZE, _LARGEST)),
+        coff_selection=comdat[0] if comdat else None,
     )
 
 
