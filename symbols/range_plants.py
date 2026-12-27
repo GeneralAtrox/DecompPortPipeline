@@ -192,6 +192,9 @@ def run_range_plants() -> PlantReport:
             _sh4_offsets(0x9002, ret, nop, 0, 0x1234, fill, pr, r8, ret, nop, 0xBFFA, nop) != {12}
             for fill in (0xA000, 0xB000, pr, nop)
         ),
+        "SH-4 backward call to aligned data": bool(_sh4_offsets(
+            0x9002, ret, nop, 0, 0x1234, 0x8C31, 0x0020, 0xBFFD, nop
+        )),
         "SH-4 mova table read in return slot": any(
             _sh4_offsets(0xC701, a, ret, b, 0x1234, 0x5678, pr, r8, pr, r8, ret, nop) != {16}
             for a, b in ((0x6106, 0x6002), (0x6102, 0x5001))

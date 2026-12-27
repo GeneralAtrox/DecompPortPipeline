@@ -77,6 +77,16 @@ MIN_PRECISION = 0.99
             ((0x9002, 11, 9, 0, 0x1234, fill, 0x4F22, 0x2F86, 11, 9, 0xBFFA, 9), {12})
             for fill in (0xA000, 0xB000, 0x4F22, 9)
         ],
+        # A backward bsr cannot turn an undecodable halfword into an aligned entry.
+        *[
+            ((0x9002, 11, 9, 0, 0x1234, fill, word, 0xBFFD, 9), expected)
+            for fill in (0x8C31, 0xA000, 9)
+            for word, expected in ((0x0020, set()), (0xFFFF, set()), (0xE001, {12}))
+        ],
+        # Treating the preceding mov.l as fill would expose its pool as a frame.
+        ((0x9002, 11, 9, 0, 0x1234, 0xD003, 0x0020, 0xBFFD, 9, 11, 9, 0, 0x4F22, 0x2F86, 11, 9), set()),
+        # A nearby frame cannot lend an invalid entry its prologue either.
+        ((0x9002, 11, 9, 0, 0x1234, 9, 0x0020, 0x4F22, 0x2F86, 11, 9, 0xBFF9, 9), set()),
         # A halfword aligns the known entry after a short literal. Its bits have no meaning.
         *[
             ((0xD001, 0x9103, 11, 9, 16, 0x8C01, 0x1234, fill, 0x4F22, 0x2F86, 11, 9), {16})

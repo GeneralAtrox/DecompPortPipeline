@@ -8,7 +8,9 @@ from __future__ import annotations
 import struct
 from bisect import bisect_left
 from collections.abc import Iterator
+from functools import cache
 
+from arch import get_adapter
 from arch.sh_code import CodeText
 from arch.sh_insns import NOP, branch_of, pool_load
 from arch.sh_values import written
@@ -93,6 +95,13 @@ def _sh4_frame(word: int) -> bool:
     return _sh4_saves(word) or word >> 8 == 0x7F  # add #imm,r15
 
 
+@cache
+def _sh4_instruction(word: int) -> bool:
+    """The SH-4 decoder returns a data directive for an invalid halfword."""
+    decoded = get_adapter("sh4_le").disasm(word.to_bytes(2, "little"))
+    return bool(decoded) and not decoded[0].mnemonic.startswith(".")
+
+
 def _sh4_section(text: CodeText) -> set[int]:
     """Rebuild both entrances and alignment from references still decoded as code."""
     reopened: set[int] = set()
@@ -168,7 +177,11 @@ def _sh4_scan(
             if pc not in incoming and pc not in reopened:
                 if pc % 4 and index + 1 < len(words):
                     aligns_entry = False
-                    if excluded[index - 1] == short and pc not in targets:
+                    # Neither an earlier nor a later reference can align an invalid opcode.
+                    if (
+                        excluded[index - 1] == short and pc not in targets
+                        and _sh4_instruction(words[index + 1])
+                    ):
                         aligns_entry = pc + 2 in targets or pc + 2 in incoming
                         if not aligns_entry:
                             possible_fill.add(pc)
@@ -181,9 +194,14 @@ def _sh4_scan(
                     skipped[index] = word == NOP
                     index += 1
                     continue
-            first = index if pc not in incoming and pc not in reopened else None
+            # Even after ordinary zero or nop padding, a call or nearby frame
+            # can only establish an entry at a decodable instruction.
             boundary = False
-            entries.add(pc)
+            first = None
+            if _sh4_instruction(word):
+                entries.add(pc)
+                if pc not in incoming and pc not in reopened:
+                    first = index
 
         if r0 is not None:
             r0 = follow_r0(word, r0)
