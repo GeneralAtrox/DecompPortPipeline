@@ -769,6 +769,7 @@ D:\DecompilePipeline\
     ├── test_gc_rank8_relocations.py
     ├── test_nintendo_rank11.py    # Synthetic ELF, splat IDs, ARM, Thumb, AArch64 and MIPS32 BE proofs
     ├── test_nintendo_rank11_r1.py # Thumb reachability, MIPS replay, linked ELF extents and ARM interworking
+    ├── test_nintendo_rank11_r2.py # AArch64 dynamic write extents and internal/absolute ARM function modes
     ├── test_ps_rank9.py           # Synthetic PPC64, x86-64, MIPS32 LE, PS-X EXE, ELF and SDK proof gates
     ├── test_ps_rank9_relocations.py # EIP-relative operands, MIPS link registers and incoming control flow
     ├── test_header_snapshot.py

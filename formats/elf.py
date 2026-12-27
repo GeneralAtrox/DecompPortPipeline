@@ -119,9 +119,10 @@ class _ElfReader:
         family, names = _MACHINES[number]
         suffix = "" if family == "x86" else "_le" if self.elf.little_endian else "_be"
         kinds = {value: name for name, value in names.items() if isinstance(value, int)}
-        if family == "sh":
-            return SH_ARCHES[self.endianness], kinds
-        return f"{family}_{self.elf.elfclass}{suffix}", kinds
+        if number == 183 and self.wide:  # pyelftools 0.33 labels 1031 and 1032 as 32-bit TLS.
+            kinds.update({1031: "R_AARCH64_TLSDESC", 1032: "R_AARCH64_IRELATIVE"})
+        arch = SH_ARCHES[self.endianness] if family == "sh" else f"{family}_{self.elf.elfclass}{suffix}"
+        return arch, kinds
 
     def _section_headers(self, data: bytes) -> list[SectionHeader]:
         if not self.header.e_shoff:

@@ -13,6 +13,11 @@ from core.schema import RelocSite
 CALL, JUMP = "R_AARCH64_CALL26", "R_AARCH64_JUMP26"
 COND, TEST = "R_AARCH64_CONDBR19", "R_AARCH64_TSTBR14"
 PAGE, ADD = "R_AARCH64_ADR_PREL_PG_HI21", "R_AARCH64_ADD_ABS_LO12_NC"
+DYNAMIC_WIDTHS = {
+    "R_AARCH64_GLOB_DAT": 8, "R_AARCH64_JUMP_SLOT": 8, "R_AARCH64_RELATIVE": 8,
+    "R_AARCH64_TLS_DTPMOD64": 8, "R_AARCH64_TLS_DTPREL64": 8, "R_AARCH64_TLS_TPREL64": 8,
+    "R_AARCH64_TLSDESC": 16, "R_AARCH64_IRELATIVE": 8,
+}
 _SCALE = {f"R_AARCH64_LDST{8 << n}_ABS_LO12_NC": n for n in range(5)}
 _MASKS = {
     CALL: 0x03FFFFFF, JUMP: 0x03FFFFFF, COND: 0x00FFFFE0, TEST: 0x0007FFE0,
@@ -124,6 +129,8 @@ class Arm64Adapter(ArchAdapter):
         ]
 
     def reloc_field(self, kind: str, offset: int) -> tuple[int, bytes]:
+        if kind in DYNAMIC_WIDTHS:
+            return offset, b"\xff" * DYNAMIC_WIDTHS[kind]
         if kind not in _MASKS:
             raise ArchError(f"{self.name}: unknown relocation kind {kind!r}")
         return offset, _MASKS[kind].to_bytes(8 if kind == "R_AARCH64_ABS64" else 4, "little")

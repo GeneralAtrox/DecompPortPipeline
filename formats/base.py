@@ -10,6 +10,7 @@ from typing import Iterable, Iterator, Literal, Sequence
 
 from arch import ArchAdapter, ArchError, get_adapter
 from arch.arm import ARM, BRANCHES, THUMB, ArmAdapter
+from arch.arm64 import DYNAMIC_WIDTHS
 from arch.ppc import instruction_offset_ok, relocation_width
 from core.schema import RelocSite, SliceRecord
 
@@ -17,7 +18,7 @@ Endianness = Literal["little", "big"]
 StorageClass = Literal[
     "external", "static", "label", "section", "undefined", "common", "absolute", "import"
 ]
-_LONGEST_FIELD = 8
+_LONGEST_FIELD = max(DYNAMIC_WIDTHS.values())
 # Sections that no program writes to, although some linkers and compilers (MWCC) mark them writable.
 READ_ONLY_NAMES = frozenset({".rodata", ".rdata", ".sdata2", ".sbss2"})
 WRITABLE_NAMES = frozenset({".data", ".sdata", ".bss", ".sbss"})
@@ -210,13 +211,24 @@ class BinaryImage:
         section = self.section_at(va, size)
         return section.read(va - section.va, size)
 
+    def defined_symbols(self) -> Iterator[SymbolDef]:
+        """ARM absolute functions also define a branch address and instruction set."""
+        for symbol in self.symbols:
+            if symbol.section_index is not None or (
+                self.arch in (ARM, THUMB) and symbol.is_function and symbol.storage_class == "absolute"
+            ):
+                yield symbol
+
     @cached_property
     def _arm_modes(self) -> dict[int, set[bool]]:
         modes = {}
-        for symbol in self.symbols:
-            if symbol.is_function and symbol.section_index is not None:
+        for symbol in self.defined_symbols():
+            if symbol.is_function:
                 modes.setdefault(symbol.va, set()).add(symbol.is_thumb)
         return modes
+
+    def arm_branch_to_function(self, kind: str, address: int) -> bool:
+        return self.arch in (ARM, THUMB) and kind in BRANCHES and address in self._arm_modes
 
     def code_arch(self, va: int) -> str:
         if self.arch == ARM and (va & 1 or True in self._arm_modes.get(va, ())):
@@ -230,7 +242,8 @@ class BinaryImage:
 
         `relocs` have offsets from `va` and win over the file's own records. PC-relative
         references that leave the slice and that neither covers are added with target_kind
-        `address`. Absolute addresses in a file without relocation records cannot be detected.
+        `address`. Internal ARM branches to known functions also retain their destination mode.
+        Absolute addresses in a file without relocation records cannot be detected.
         Targets carry no constant bytes: an image does not say where a constant ends.
         """
         arch = self.code_arch(va)
@@ -249,7 +262,9 @@ class BinaryImage:
             fields = adapter.pcrel_fields(code, va, sites, linked=True)
             for field in fields:
                 inside = va <= field.target < va + size
-                if not inside and taken.isdisjoint(field.byte_range):
+                if inside and not self.arm_branch_to_function(field.kind, field.target):
+                    continue
+                if taken.isdisjoint(field.byte_range):
                     sites.append(address_site(field.offset, field.kind, field.target))
             if isinstance(adapter, ArmAdapter) and self._arm_modes:
                 # Keep the ELF mode separately from the even address, including on JSON replay.
@@ -286,14 +301,14 @@ class BinaryImage:
         end = va
         for address, site in self.fixups[low:high]:
             if address >= va:
-                if self.format_name == "rel":
+                if self.format_name == "rel" or site.kind in DYNAMIC_WIDTHS:
                     if address < end:
                         raise FormatError(f"overlapping REL relocations at {address:#x}")
                     end = address + self._field_length(site)
                     if end > va + size:
                         raise FormatError(f"{va + size:#x} is inside the field relocated at {address:#x}")
                 found.append(dataclasses.replace(site, offset=address - va))
-            elif address + self._field_length(site) > va:
+            elif address + DYNAMIC_WIDTHS.get(site.kind, 8) > va and address + self._field_length(site) > va:
                 raise FormatError(f"{va:#x} is inside the field relocated at {address:#x}")
         return found
 

@@ -64,12 +64,11 @@ class LinkedTarget:
         self._outside = outside or (lambda code, sites, name: ())
         if unknown := self._sections.keys() - READ_ONLY_NAMES - WRITABLE_NAMES:
             raise FormatError(f"not known whether {sorted(unknown)} are read-only")
-        defined = [symbol for symbol in image.symbols if symbol.section_index is not None]
         # By place, as each file may have its own `@14`. A size of 0 tells nothing.
         self._sizes_at: dict[int, set[tuple[str, int]]] = defaultdict(set)
         self._wrap = (1 << (64 if "_64" in image.arch else 32)) - 1
         self._vas_of: dict[str, set[int]] = defaultdict(set)  # local names may come up repeatedly
-        for symbol in defined:
+        for symbol in image.defined_symbols():
             if is_named(symbol.name):
                 self._vas_of[symbol.name].add(symbol.va)
             if symbol.size:
@@ -256,8 +255,9 @@ class LinkedTarget:
             strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *PROOF_ARCHES)
             kind = "invalid" if strict else "address"
             return RelocSite(site.offset, site.kind, kind, _UNKNOWN)
-        at_end = site.target_kind == "self" and address == span.stop
-        if address in span or at_end:
+        local = site.target_kind == "self"
+        named_call = not local and self.image.arm_branch_to_function(site.kind, address)
+        if (address in span and not named_call) or (local and address == span.stop):
             return RelocSite(
                 site.offset, site.kind, "self", symbol_id, address - span.start,
                 has_vector_twin=self._has_vector_twin(symbol_id, span.start),

@@ -4,8 +4,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 
-from arch import ArchAdapter, mips
-from arch.arm import ARM, THUMB
+from arch import ArchAdapter, get_adapter, mips
+from arch.arm import ARM, BRANCHES, THUMB
 from arch.arm64 import Arm64Adapter
 from core.schema import RelocSite, SliceRecord
 from formats.base import bad_site_offsets
@@ -60,6 +60,27 @@ def linked_addresses(
     return found
 
 
+def _arm_relocs(target: SliceRecord, compiled: SliceRecord, known: KnownSymbols | None) -> list[RelocSite]:
+    """Local branches assembled without a relocation must still compare byte for byte.
+
+    Only omit a decoded site after rechecking its destination and mode, including on replay.
+    """
+    offsets = {s.offset for s in compiled.relocs}
+    local = set()
+    for site in target.relocs:
+        if site.offset in offsets or site.kind not in BRANCHES or site.target_thumb is None:
+            continue
+        if site.target_kind == "address" and site.symbol_va is None:
+            address = stated_address(site.target_name)
+            if address is not None and target.va <= address < target.va + target.size:
+                local.add(site.offset)
+    if not local:
+        return list(target.relocs)
+    proven = verified_sites(get_adapter(target.arch), target, target.raw_bytes, known)
+    return [s for s, checked_site in zip(target.relocs, proven)
+            if s.offset not in local or checked_site.target_kind == "invalid"]
+
+
 def direct_target(
     target: SliceRecord, compiled: SliceRecord, known: KnownSymbols | None
 ) -> SliceRecord:
@@ -73,9 +94,11 @@ def direct_target(
         if target.gp_base is not None:
             bases.add(target.gp_base)
         target = replace(target, gp_base=mips.gp_evidence(bases))
-    if compiled.linked or target.size != compiled.size or not compiled.relocs:
+    if compiled.linked or target.size != compiled.size:
         return target
-    rows = list(target.relocs)
+    rows = _arm_relocs(target, compiled, known) if target.arch in (ARM, THUMB) else list(target.relocs)
+    if not compiled.relocs:
+        return replace(target, relocs=tuple(rows)) if len(rows) != len(target.relocs) else target
     by_offset = {s.offset: i for i, s in enumerate(rows)}
     for site in compiled.relocs:
         if site.target_const_bytes is not None or site.target_kind not in (
@@ -91,6 +114,8 @@ def direct_target(
                 continue
             address = stated_address(found.target_name)
             bases = {p[0] for p in (known or {}).get(site.target_name, ())}
+            if site.target_kind == "self" and found.target_thumb is not None:
+                bases.add(target.va)
             if address is not None and bases == {address + found.addend - site.addend}:
                 rows[index] = replace(site, symbol_va=None, target_thumb=found.target_thumb)
     return replace(target, relocs=tuple(sorted(rows, key=lambda s: s.offset)))
