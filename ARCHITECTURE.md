@@ -51,7 +51,7 @@ D:\DecompilePipeline\
 ├── config.json                   # Default model, token, attempt, worker & RAM-brake settings
 ├── config.local.json             # Git-ignored local paths (zword, ghidra, llvm, compilers, short_tmp)
 ├── machines.local.json           # Distributed hosts (local, Laptop2, MAGNUS)
-├── dp.py                         # CLI entrypoint: onboard | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify | x360-probe | x360-verify | bw1-split | bw1-lint
+├── dp.py                         # CLI entrypoint: onboard | map-functions | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify | x360-probe | x360-verify | bw1-split | bw1-lint
 │
 ├── core/
 │   ├── codec.py                  # Strict JSON decoding (duplicate/unknown keys, BOM, exact types) into typed records
@@ -173,6 +173,8 @@ D:\DecompilePipeline\
 │   ├── process_share.py          # Long Python work in several processes, as many as the RAM brake leaves room for
 │   ├── onboard_headers.py        # Stage 3: freeze header roots & PCHs into the next wave when they change
 │   ├── prepare.py                # Stage 4 (`dp.py prepare`): clusters, starters and dossiers of a project
+│   ├── runtime_evidence.py       # Version 1 build-bound observer JSON and per-RVA dossier summaries
+│   ├── function_mapping.py       # Primary x86-32 PE mapping, prepare ordering and map-functions CLI
 │   ├── prepare_inputs.py         # Each build's named functions, cut out of its program
 │   ├── prepare_neighbors.py      # Matched functions of the same unit, and one of another, as examples for a dossier
 │   ├── idiom_index.py            # `state/idiom_index.json`: matches of all units by types and callees, pinned to their headers
@@ -291,6 +293,7 @@ D:\DecompilePipeline\
 │   ├── sdk_matcher.py            # Relocation-masked static .lib/.a matcher (neighbor & range guards)
 │   ├── cross_build.py            # Same-game patch & cross-OS aligner (strings -> RTTI/vtables -> consts -> call graph)
 │   ├── function_starts.py        # x86, PPC and Dreamcast SH-4 function starts, excluding SH-4 literal pools and their alignment fill
+│   ├── function_map.py           # Per-module call graph, shared resources, unlock ROI and complexity
 │   ├── function_ranges.py        # Where each function of a program begins and ends, without its padding; an error if all known ones would be lost
 │   ├── range_plants.py           # Data that must not pass for code or constants, and known functions that must not get lost, for `dp.py onboard --plant`
 │   ├── symbol_library.py         # Catalogue of a PDB library: builds, their files and names, here or on another host
@@ -782,6 +785,8 @@ D:\DecompilePipeline\
     ├── test_phase4_cli.py
     ├── test_phase5_hooks.py
     ├── test_prepare_cli.py
+    ├── test_function_map_and_runtime.py
+    ├── benchmark_function_map.py # Offline anonymized answer-key scoring, aggregate counts only
     ├── test_project_adapters.py
     ├── test_reference_proof_plants.py
     ├── test_sandbox_and_orch.py
@@ -908,6 +913,28 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 
 ### Stage 1: Resumable Onboarding & Per-TU Compiler Fingerprinting (`dp.py onboard --until ingest`)
 - Writes `.work/onboard/ingest.json`.
+- `dp.py map-functions --project project.json [--runtime-evidence capture.json]` writes
+  `.work/prepare/function_map.json` for the primary build's first x86-32 PE. The map uses
+  integer RVAs, directed caller/callee pairs, and shared-resource membership lists. Virtual
+  targets inferred from slot displacements and receiver tables are estimates. Ranking rewards
+  lifecycle methods, unmatched siblings and call bridges. Code size and reference density
+  cost priority, while observed hits and scene coverage add priority.
+- `prepare --runtime-evidence capture.json` uses the same ranking for packet order and breaks
+  wave scheduling ties after dependency counts. Only dossiers for the bound binary receive
+  observations. No capture is required for ordinary prepare, and neither command uses
+  observations for starter synthesis, compiler inputs, matching or verification.
+- Observer JSON requires `schema_version` equal to integer 1, the primary executable's
+  `exe_sha256` as 64 hex digits, and three arrays, which may be empty. The optional
+  `scenes` catalogue and per-record scene lists contain printable tags. RVAs and field
+  offsets are uint32 integers or `0x` hex strings. Sample values are finite numbers,
+  printable strings or null.
+  - `hot_functions` holds one `{rva, hits, scenes, callers}` per reported function.
+    Hits are unsigned 64-bit counts and callers are function RVAs.
+  - `call_samples` holds `{rva, this_vtable_rva, args, ret, scene}` records.
+    A null receiver is allowed. Arguments are a list of sample values.
+  - `heap_observations` holds one `{vtable_rva, size, fields}` per reported table.
+    Each field has a unique in-bounds `offset`, a `kind` tag, `sample_values` and
+    `changed_in_scenes` lists.
 - Extracts all `target` and `reference` binaries in `project.json`.
 - Runs `compilers/fingerprint.py` across every discovered function/TU:
   - Classifies exact compiler family + patch level (e.g., MSVC 6.0 RTM/SP3 variadic cdecl stack-pop merging vs SP4/SP5 `add esp, N`, MSVC 7.0 SEH cookies/prologues, ICC 5.0.1 scheduling idioms, MWCC 1.2.5 vs 2.4.7 epilogue helpers `_savegpr_*`/`__save_gpr`, PsyQ vs EE-GCC vs SNC).

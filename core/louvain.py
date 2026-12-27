@@ -93,7 +93,7 @@ def louvain_communities(graph: Graph) -> list[list[str]]:
         adjacency, loops, members = joined, joined_loops, merged
 
 
-def _fewest_first(needs: Mapping[str, set[str]], tiebreak: Mapping[str, int]) -> list[str]:
+def _fewest_first(needs: Mapping[str, set[str]], tiebreak: Mapping[str, tuple[int, int]]) -> list[str]:
     """Take the item that needs the fewest untaken ones, again and again. A cycle does not stop
     it: its member with the fewest open needs goes first."""
     open_count = {item: len(wanted) for item, wanted in needs.items()}
@@ -101,7 +101,7 @@ def _fewest_first(needs: Mapping[str, set[str]], tiebreak: Mapping[str, int]) ->
     for item, wanted in needs.items():
         for other in wanted:
             users[other].append(item)
-    heap = [(count, tiebreak.get(item, 0), item) for item, count in open_count.items()]
+    heap = [(count, tiebreak[item], item) for item, count in open_count.items()]
     heapq.heapify(heap)
     order: list[str] = []
     taken: set[str] = set()
@@ -114,11 +114,11 @@ def _fewest_first(needs: Mapping[str, set[str]], tiebreak: Mapping[str, int]) ->
         for user in users[item]:
             if user not in taken:
                 open_count[user] -= 1
-                heapq.heappush(heap, (open_count[user], tiebreak.get(user, 0), user))
+                heapq.heappush(heap, (open_count[user], tiebreak[user], user))
     return order
 
 
-def bottom_up_communities(graph: Graph) -> list[list[str]]:
+def bottom_up_communities(graph: Graph, ranks: Mapping[str, int] | None = None) -> list[list[str]]:
     """The communities, those that wait for the fewest others first, and inside each the leaves
     first, so that a function's matched callees are there before the function."""
     calls = {node: {c for c in graph[node] if c in graph and c != node} for node in graph}
@@ -130,13 +130,17 @@ def bottom_up_communities(graph: Graph) -> list[list[str]]:
     }
     done: set[str] = set()
     ordered = []
-    for label in _fewest_first(needs, {}):
+    # Prepare may break ties, but never changes the communities or the dependency counts.
+    priority = ranks or {}
+    last = max(priority.values(), default=-1) + 1
+    group_rank = {label: (0, min(priority.get(n, last) for n in group)) for label, group in groups.items()}
+    for label in _fewest_first(needs, group_rank):
         inside = set(groups[label])
-        outside = {node: len(calls[node] - inside - done) for node in inside}
+        outside = {node: (len(calls[node] - inside - done), priority.get(node, last)) for node in inside}
         ordered.append(_fewest_first({node: calls[node] & inside for node in inside}, outside))
         done |= inside
     return ordered
 
 
-def bottom_up_order(graph: Graph) -> list[str]:
-    return [node for group in bottom_up_communities(graph) for node in group]
+def bottom_up_order(graph: Graph, ranks: Mapping[str, int] | None = None) -> list[str]:
+    return [node for group in bottom_up_communities(graph, ranks) for node in group]

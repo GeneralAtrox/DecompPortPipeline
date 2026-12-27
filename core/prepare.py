@@ -21,6 +21,7 @@ from core.cleanroom import assert_clean_room_path
 from core.codec import require
 from core.config import load_config
 from core.filelock import FileLock, atomic_write_bytes, lock_path_for, write_json
+from core.function_mapping import Target, map_program, order_work
 from core.header_compile import flag_defines
 from core.idiom_index import IdiomIndex
 from core.onboard import Workspace, ingest, open_workspace
@@ -175,6 +176,7 @@ def prepare(
     wave_id: str | None = None,
     *,
     ghidra: bool = True,
+    runtime_evidence: str | Path | None = None,
     broker_factory: BrokerFactory = open_broker,
 ) -> dict[str, Any]:
     """Write the clusters and the packets; returns a summary of the run. To read the programs takes
@@ -191,7 +193,9 @@ def prepare(
     try:
         if broker is not None:
             broker.ram_brake.admit()
-        return _prepare(open_workspace(project_json), unit, wave_id, broker, ghidra)
+        workspace = open_workspace(project_json)
+        target = Target.bind(workspace, runtime_evidence) if runtime_evidence is not None else None
+        return _prepare(workspace, unit, wave_id, broker, ghidra, target)
     finally:
         if broker is not None:
             broker.close()
@@ -199,7 +203,7 @@ def prepare(
 
 def _prepare(
     workspace: Workspace, unit: str | None, wave_id: str | None, broker: AnalysisBroker | None,
-    ghidra: bool,
+    ghidra: bool, target: Target | None = None,
 ) -> dict[str, Any]:  # fmt: skip
     project = workspace.project
     folder = assert_clean_room_path(workspace.root / OUTPUT)
@@ -223,6 +227,8 @@ def _prepare(
     require(unit is None or bool(work), f"no named function belongs to unit {unit!r}")
     require(bool(every), "no build has a named function: onboard found no symbols")
     require(bool(work), "every named function belongs to a unit of ignored_unit_prefixes")
+    if target:
+        order_work(work, target, map_program(workspace, programs, target))
     clusters = cluster(programs, ingested, {f.name for _, f in work} if unit else None)
     if unit is None:
         write_clusters(folder / "clusters.json", clusters)
@@ -255,6 +261,8 @@ def _prepare(
             "types": types.of(function.name),  # read here: the tree is not for several threads
             "hints": (*types.hints(seen), *_rewrites(index, compiler, seen.features.tags)),
         }
+        if target and (summary := target.summary(function)):
+            facts["runtime_summary"] = summary
         return program, function, facts, vas, types.header_of(function.name)
 
     if broker is None:
@@ -276,6 +284,7 @@ def _prepare(
         "sdk_key": symbols.get("sdk_key", ""),
         "wave_id": used_wave,
         "unit": unit,
+        **({"ordering": "function-map/1"} if target else {}),
         "functions": rows,
     }
     with FileLock(lock_path_for(folder / "prepare")):
@@ -349,11 +358,13 @@ def _write_packets(folder: Path, packets: Iterable[tuple]) -> tuple[list[dict], 
 def run_prepare(
     project: str, unit: str | None, wave_id: str | None, as_json: bool, *, ghidra: bool = True,
     broker_factory: BrokerFactory = open_broker,
+    runtime_evidence: str | Path | None = None,
 ) -> int:  # fmt: skip
     """0 when the packets are written, 2 when the project cannot be used, 4 when the host stays
     above the RAM brake."""
     try:
-        summary = prepare(project, unit, wave_id, ghidra=ghidra, broker_factory=broker_factory)
+        summary = prepare(project, unit, wave_id, ghidra=ghidra, broker_factory=broker_factory,
+                          runtime_evidence=runtime_evidence)
     except RamBrakeTimeoutError as error:
         print(f"prepare: {error}", file=sys.stderr)
         return _EXIT_NO_VERDICT

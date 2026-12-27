@@ -87,6 +87,7 @@ class DossierInput:
     target_consts: Mapping[str, Target] = field(default_factory=dict)
     header_consts: Mapping[str, float] = field(default_factory=dict)
     image: BinaryImage | None = None
+    runtime_summary: str = ""
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,8 @@ def _header(data: DossierInput) -> str:
 def _context_lines(data: DossierInput) -> list[str]:
     """The facts that are short come first, so that long call lists are what a cut takes."""
     lines = delay_slot_warning(delay_slot_family(data.compiler, data.arch), data.disassembly)
+    if data.runtime_summary:
+        lines.append(f"Runtime (read-only): {data.runtime_summary}")
     constants = constant_lines(data.disassembly, data.image, data.target_consts, data.header_consts)
     if constants:
         lines += ["Constant pool and bit patterns", *constants]
