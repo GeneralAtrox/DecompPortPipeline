@@ -198,7 +198,18 @@ D:\DecompilePipeline\
 │   ├── failure_reason.py         # Why a function is still open: the last check's answer as one line of the ledger
 │   ├── orch_matched.py           # Matched sources on disk, and which of them still hold
 │   ├── orch_attempts.py          # What earlier waves tried on an open function: its best source, checked again before use, and what failed under the same headers
-│   └── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
+│   ├── orch.py                   # Louvain system queue, 1-deep prefetch, 85% RAM brake, rate-limit backoff
+│   ├── __init__.py               # Shared foundations: schemas, content stamps, file locks and the verdict memo.
+│   ├── louvain.py                # Louvain communities of a call graph, and a leaf-first order to match its functions in.
+│   ├── onboard.py                # `dp.py onboard`: stage 1 reads every binary of a project and names its compilers.
+│   ├── onboard_gates.py          # `dp.py onboard --plant`: every planted fault of Phase 2, in one table.
+│   ├── onboard_priors.py         # The donors that a project's `symbol_priors` name, for the cross-game stream.
+│   ├── onboard_symbols.py        # Stage 2 of onboarding: the five streams of names, unified in one `SymbolGraph`.
+│   ├── onboard_units.py          # Which functions of a linked program came from one source file, for the compiler verdicts.
+│   ├── orch_support.py           # Rate-limit backoff, the 1-deep prefetch and the wave ledger.
+│   ├── orch_types.py             # What the orchestrator is given, the hooks it calls and what it writes down.
+│   ├── sandbox_plants.py         # Faults that the worker sandbox must reject.
+│   └── wave_cli.py               # `dp.py permute` and `dp.py wave`. What they run is imported where it is used, so that `doctor`
 │
 ├── formats/
 │   ├── base.py                   # SectionView, SymbolDef, BinaryImage (slices by address)
@@ -222,7 +233,10 @@ D:\DecompilePipeline\
 │   ├── md_rom.py                # Mega Drive cartridges: vectors, header, checksum; refuses interleaved .smd dumps
 │   ├── nintendo.py               # GC/Wii .dol/.rel/.rso/.sel, Wii U .rpx, 3DS .axf/.cro, Switch .nro/.nso
 │   ├── apple.py                  # Classic PowerPC Mac PEF (loader/traceback symbols) & thin/fat Mach-O
-│   └── legacy.py                 # PS1 PsyQ .cpe/.exe, DOS MZ/LE/NE, Dreamcast/Saturn flat/ABS images
+│   ├── legacy.py                 # PS1 PsyQ .cpe/.exe, DOS MZ/LE/NE, Dreamcast/Saturn flat/ABS images
+│   ├── __init__.py               # Binary loaders. `load_object`, `load_archive` and `load_binary` recognise the format; the caller
+│   ├── apple_pef.py              # Classic PowerPC Mac PEF containers: sections, the loader section and an image view.
+│   └── apple_traceback.py        # PowerPC traceback tables: the name and extent a compiler records after each function.
 │
 ├── arch/
 │   ├── base.py                   # ArchAdapter protocol: disasm, mask_relocs, frame_info, normalize_insns
@@ -238,7 +252,9 @@ D:\DecompilePipeline\
 │   ├── m68k.py                  # `M68kAdapter` for `m68k_be`: relocation and PC-relative fields, frames, blocks, callees
 │   ├── m68k_decode.py           # Single MC68000 instructions, with what Capstone 5 gets wrong put right
 │   ├── m68k_flow.py             # Follows MC68000 code from several entries, through jump tables as well
-│   └── superh_m68k.py            # SH-2, SH-4 (mova/literal pools/FPSCR), 680x0, Cell SPU
+│   ├── superh_m68k.py            # SH-2, SH-4 (mova/literal pools/FPSCR), 680x0, Cell SPU
+│   ├── __init__.py               # Architecture adapters, looked up by the arch names used in project.json.
+│   └── x86_tables.py             # Inline x86 jump tables: where they end, so that decoding can go on behind them.
 │
 ├── compilers/
 │   ├── registry.py               # Toolchain resolver (native, wibo/wine, remote host, decomp.me fallback)
@@ -259,7 +275,13 @@ D:\DecompilePipeline\
 │   ├── x360_traits.py           # Compiler habits that show in code without a source: frames, register saves, nops, fused floats, tables
 │   ├── x360_matrix.py           # Every sensible set of flags against the habits of a game, and exactly against functions with known source
 │   ├── x360_probe.py            # `probe_report.json` and `COMPILER_PROBE.md`: compilers, unwind data, vector code, tables, missing compilers
-│   └── watcom_borland.py         # Watcom C/C++, Borland C++, Delphi
+│   ├── watcom_borland.py         # Watcom C/C++, Borland C++, Delphi
+│   ├── __init__.py               # Period compilers: where each one is, and which one produced a given object or program.
+│   ├── callees.py                # The names of the functions that a piece of 32-bit x86 code calls.
+│   ├── catalogue.py              # The period compilers that the pipeline knows by name.
+│   ├── clues.py                  # One observation about which compiler made some code, and how observations are combined.
+│   ├── plants.py                 # Faults for the compiler fingerprinter: it must not name a compiler it cannot know, and must not
+│   └── rich.py                   # Microsoft's build records: the Rich header of a program and `@comp.id` of an object file.
 │
 ├── symbols/
 │   ├── graph.py                  # SymbolGraph: multi-build merging, confidence scoring, provenance, 0-placeholder check
@@ -316,7 +338,38 @@ D:\DecompilePipeline\
 │   ├── cold_batch_plants.py      # Wrong answers about these, asked of this program
 │   ├── cold_reuse_shapes.py      # One more: a register that has an import first and another callee later, by a load, a copy, `xchg`, `xadd`, `cpuid`, or in part; functions whose address code takes
 │   ├── cold_reuse_plants.py      # Wrong answers about these, asked of this program
-│   └── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
+│   ├── cold_plants.py            # Programs, vtables, headers and claims to refuse, for `dp.py onboard --plant`; needs MSVC 6.5
+│   ├── __init__.py               # Symbol recovery: the five streams and the graph that ranks their claims.
+│   ├── build_twins.py            # Functions that share their code with another one of the same build.
+│   ├── build_votes.py            # Evidence that a function of one build is a certain function of another, as weighted votes.
+│   ├── code_xrefs.py             # Where code takes an address, and where functions begin, found without a disassembler.
+│   ├── cross_build_plants.py     # Misleading pairs of builds for the build aligner, with the pair it must not report.
+│   ├── cross_game_plants.py      # Donors that must not give any name, each just short of one gate, and good ones that must.
+│   ├── debug_fixtures.py         # Small synthetic debug files and programs, built in memory for the plants and tests.
+│   ├── debug_model.py            # Records that every debug reader returns. No dependency on the symbol graph.
+│   ├── debug_plants.py           # Planted faults for every debug reader and metadata scanner: each must be refused.
+│   ├── dwarf1_reader.py          # DWARF 1: the `.debug` and `.line` sections that MetroWerks wrote for PS2 and others.
+│   ├── dwarf_reader.py           # DWARF 2 to 4 through pyelftools, the ELF symbol table, and a fallback for DWARF 5.
+│   ├── facts_ppc.py              # Facts of 32-bit PowerPC functions: GameCube, Wii and Mac.
+│   ├── facts_sh4.py              # Facts of SH-4 functions, which keep their constants in tables between the code.
+│   ├── facts_x86.py              # Facts of 32-bit x86 functions.
+│   ├── function_facts.py         # What a function refers to, in terms that do not depend on the processor or the compiler.
+│   ├── library_plants.py         # Symbol libraries on another machine that must not be read, and sound ones that must.
+│   ├── map_reader.py             # Linker maps and symbol lists: MSVC, MWCC, SN Systems, `.smap`, `.BINMAP` and `symbols.txt`.
+│   ├── neutral_names.py          # `Class::Method` from Visual C++ and CodeWarrior names, so that two systems can be compared.
+│   ├── pdb_msf.py                # The multi-stream container of PDB files: MSF 7.00, and MSF 2.00 of MSVC 6 and earlier.
+│   ├── pdb_reader.py             # Program databases: MSF 7.00 (and XDB) and MSVC 6 `pdb2`. Symbol addresses are RVAs.
+│   ├── pdb_types.py              # CodeView type records of a PDB's TPI stream, in all three generations.
+│   ├── pef_pointers.py           # The pointers of a Mac program, as the Mac's loader would fill them in.
+│   ├── plant_report.py           # The result of giving a matcher faults that it has to refuse.
+│   ├── psyq_reader.py            # PsyQ PS1 `.sym` files (`MND`): labels, source lines, functions, locals and types.
+│   ├── rtti.py                   # C++ run-time type information and vtables read from a program: MSVC, Itanium and MWCC.
+│   ├── sdk_callees.py            # What the functions that a library function refers to look like in the program.
+│   ├── sdk_plants.py             # Lookalikes of library functions that `sdk_matcher` must refuse, on a program made for this.
+│   ├── sdk_signature.py          # The functions of static libraries, with every bit that a linker fills in left out.
+│   ├── stabs_mdebug.py           # STABS (ELF `.stab` and Mach-O symbol tables) and MIPS MDEBUG (ECOFF) symbol information.
+│   ├── table_alignment.py        # Line up the vtables that one class has in two builds of a game.
+│   └── unit_image.py             # An object file laid out as if linked, so the program scanners can read it.
 │
 ├── matching/
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
@@ -436,7 +489,28 @@ D:\DecompilePipeline\
 │   ├── rewrites_x86_fp.py        # Other spellings of float arithmetic that MSVC 6 compiles to other x87 code
 │   ├── permuter_plants.py        # Rewrites that change a number, lose a `const` or do not compile, to reject
 │   ├── permuter.py               # Batch compile_many AST permuter + r_self_this / r_store_via_ref steerer
-│   └── tiebreak_solver.py        # Multi-version constraint solver (MSVC6 64-decl window, COMDAT/.bss order)
+│   ├── tiebreak_solver.py        # Multi-version constraint solver (MSVC6 64-decl window, COMDAT/.bss order)
+│   ├── __init__.py               # Matching: the fast verifier and the multi-version runner built on it.
+│   ├── alignment.py              # Line up the instructions of two functions that do not match, and show where they differ.
+│   ├── bench_headers.py          # The headers and PCHs of bw1-decomp as the header modules take them. The checkout is only read.
+│   ├── cxx_source.py             # A small, tolerant reader of C and C++ text: tokens, one function's statements, and expressions.
+│   ├── cxx_types.py              # The types that a source text itself shows: members of its classes, globals, locals, parameters.
+│   ├── doctor_evidence.py        # What a failed comparison shows, taken apart so that the rules can ask about it.
+│   ├── doctor_fixtures.py        # Near misses that the Doctor and the permuter must close: `python -m matching.doctor_fixtures`.
+│   ├── doctor_rules_ppc.py       # How near misses of CodeWarrior for PowerPC look, and which rewrites answer them.
+│   ├── doctor_rules_x86.py       # How near misses of MSVC 6 and 7 look, and which rewrites answer them.
+│   ├── order_solver.py           # Orders that a compiler takes from the source: x87 operands, `.bss`, and CodeWarrior's pool.
+│   ├── permuter_batch.py         # Many variants of one function in one compiler run.
+│   ├── permuter_steerer.py       # Which variants to try, and in which order: every rewrite of a compiler's rules, the ones that a
+│   ├── phase4_plants.py          # Faults that the Doctor, the permuter and the tie-break solver must refuse.
+│   ├── plants.py                 # Planted faults: known wrong answers that the verifier must reject (`dp.py verify --plant`).
+│   ├── ppc_standin.py            # A stand-in for CodeWarrior's PowerPC compiler, for machines that do not have it.
+│   ├── reloc_compare.py          # Decide whether two relocations refer to the same thing.
+│   ├── rewrites_data.py          # Rewrites of how a function reads, keeps and stores values: operand and declaration order, stores,
+│   ├── rewrites_flow.py          # Rewrites of what a function decides: truth values, branches, the order of exits, minimum,
+│   ├── rewrites_ppc.py           # Rewrites for near misses of Metrowerks CodeWarrior for PowerPC.
+│   ├── symbol_names.py           # The function that a decorated symbol names, as the source writes it.
+│   └── variant_compile.py        # Compile variants of a source and compare each with the target.
 │
 ├── modes/
 │   ├── lint_text.py             # C++ without comments and strings, one arm of each `#if` at a time, cut into functions
@@ -471,7 +545,8 @@ D:\DecompilePipeline\
 │   ├── plants_scope.py          # Faults at file scope and in the data of a unit, to reject
 │   ├── plants_mode_c.py         # Candidates that behave otherwise, to reject
 │   ├── plants_mode_c_code.py    # Faults behind jump tables and in the memory that callees see, to reject
-│   └── mode_plants.py           # All of these in one table, for `dp.py audit --plant`
+│   ├── mode_plants.py           # All of these in one table, for `dp.py audit --plant`
+│   └── __init__.py               # The three ways in which a unit can be finished: linked bit for bit (A), exact in its object where
 │
 ├── projects/
 │   ├── base.py                  # ProjectAdapter protocol, its records, and the registry of adapters
@@ -650,12 +725,14 @@ D:\DecompilePipeline\
 │   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them
 │   ├── skies_relink.py          # Its retail DOL split by dtk and linked again by mwldeppc, in a temp folder
 │   ├── skies_behaviour.py       # Ground B's Mode C: retail functions against the same written anew
-│   └── debug_pair.py            # Ground B's `-O0 -g` build aligned with its `-O4,p` build, and starters from it
+│   ├── debug_pair.py            # Ground B's `-O0 -g` build aligned with its `-O4,p` build, and starters from it
+│   └── __init__.py               # What each project needs that the pipeline itself must not know.
 │
 ├── ui/
 │   ├── status.py                # One snapshot of a workspace: stages, ledger, header requests, RAM
 │   ├── monitor.py               # It as terminal text, JSON and one self-contained page
-│   └── server.py                # Read-only HTTP on 127.0.0.1 only
+│   ├── server.py                # Read-only HTTP on 127.0.0.1 only
+│   └── __init__.py               # The status monitor: a snapshot of a workspace, shown in a terminal or as a page on 127.0.0.1.
 │
 └── tests/
     ├── binary_fixtures.py
@@ -719,7 +796,9 @@ D:\DecompilePipeline\
     ├── test_worker_local.py
     ├── test_x360_formats_and_verify.py
     ├── test_x360_expanded.py
-    └── test_x360_names.py
+    ├── test_x360_names.py
+    ├── test_onboard_align.py
+    └── test_wave_frozen_pch.py
 ```
 
 ---
