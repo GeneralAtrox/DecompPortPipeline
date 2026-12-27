@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 
+from projects.bw1_mac_source import mac_of
 from projects.bw1_mac_symbols import Windows
 from projects.bw1_mac_types import (
     BUILTIN,
@@ -14,11 +15,15 @@ from projects.bw1_mac_types import (
     compare_type,
     cpp_type,
     same_scope,
+    scope_key,
     similar,
     split_scope,
     strip_top_const,
     template_args,
 )
+
+
+WINDOWS_OF = {"BW1M119": "BW1W120", "BW1MCI119": "BW1WCI"}
 
 
 class AbsentChecks:
@@ -94,13 +99,14 @@ class AbsentChecks:
 
     def lookup(self, version, scope, name, function, c_linkage=None):
         """Mac symbols of this very class and name. c_linkage: whether ours is `extern "C"`, as far as is known."""
+        if (by_scope := self.by_scope.get((version, name, function))) is None:
+            by_scope = self.by_scope[version, name, function] = {}  # a hundred classes ask for the same `__ct`
+            for s in self.mac(version).named(name, function):
+                if s.name.name == name or function and name == "__op" and s.name.name.startswith("__op"):
+                    by_scope.setdefault(scope_key(tuple(s.name.scope)) if s.name.scope else None, []).append(s)
         out = []
-        for s in self.mac(version).named(name, function):
+        for s in by_scope.get(scope_key(tuple(scope)) if scope else None, ()):
             mac = s.name
-            if function and mac.name != name and not (name == "__op" and mac.name.startswith("__op")):
-                continue
-            if not function and mac.name != name or bool(scope) != bool(mac.scope) or scope and not same_scope(scope, mac.scope):
-                continue
             if not scope and not c_linkage:
                 # A bare C name: MD5's Encode is not our Encode(char const*, char*, int), MoreFiles' DeleteDirectory not ours.
                 if mac.params is None and (s.module in FOREIGN_MODULES or function and f"_{name}" in self.windows(self.win_of[version]).raw):
@@ -135,14 +141,13 @@ class AbsentChecks:
                         near.append(s)
         return exact, near
 
-    def check_absent(self, source, line, d, version, word, edited):
+    def check_absent(self, source, line, d, slot, edited):
         """A `null` or `inlined` comment: Mac must have neither the declaration's name nor the Windows symbol's."""
-        m = source.comments[line]
-        address = m.group("waddr").lower()
+        win, address, version, word, _ = slot
         text = d.head if d else source.lines[line].strip() if line < len(source.lines) else ""
         what = str(d) if d else text
-        names = self.windows(m.group("win")).at(address) if m.group("win").startswith("BW1W") else []
-        self.win_of[version] = m.group("win") if m.group("win").startswith("BW1W") else "BW1W120"
+        names = self.windows(win).at(address) if win.startswith("BW1W") else []
+        self.win_of[version] = win if win.startswith("BW1W") and mac_of(win) == version else WINDOWS_OF[version]
         same = [w for w, _ in names if d and w.name == d.name and same_scope(d.scope, w.scope)]
         hits = []  # (level, symbols)
         if d and d.kind in ("function", "data") and d.name not in BUILTIN | {"?"}:
@@ -173,7 +178,7 @@ class AbsentChecks:
                 self.report("review", "moved", source.path, line,
                             f"{d} says `{version} {word}`; unclaimed on Mac: " + ", ".join(self.show(s) for s in near[:3]), edited)
         if not level:
-            self.check_null_vs_inlined(source, line, d, version, word, edited)
+            self.check_null_vs_inlined(source, line, d, slot, edited)
 
     def unowned(self, version, symbol, address):
         """Whether no comment gives the symbol, or only another one of the same Windows address."""

@@ -3,21 +3,57 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
+from functools import cache
 
+from projects.bw1_mac_inlines import CALL, KEYWORDS, MACRO, InlineChecks, receivers
 from projects.bw1_mac_source import WORDS
-from projects.bw1_mac_tree import ours, strip_line_comment
-from projects.bw1_mac_types import MacName, base_name
+from projects.bw1_mac_types import MacName, base_name, class_of
 
 
-CALL = re.compile(r"(?P<qual>(?:[A-Za-z_]\w*(?:<[^<>;(){}]*>)?\s*::\s*)*)(?P<name>~?[A-Za-z_]\w*)\s*(?:<[^<>;(){}=]*>)?\s*\(")
-KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "new", "delete", "static_cast", "dynamic_cast",
-            "reinterpret_cast", "const_cast", "operator", "defined", "offsetof", "else", "case", "throw", "min", "max", "typeid"}
 MAP_COORDS_COPY = {"WholeX", "WholeZ", "Altitude"}  # what CodeWarrior calls to copy a MapCoords
+_WORDS = re.compile(r"[A-Za-z_]\w*")
+_CONSTANT = re.compile(r"[A-Z][A-Z0-9_]+")
+_DECLARES = re.compile(r"(?:[\w>*&]\s+|[*&])$"), re.compile(r"[\w>*&]$")  # a declaration: `Foo name(...)`
+_USES = re.compile(r"\b(?:return|else|case|new|and|or|not)$|&&$|\*\s*$|&$")
+# What CodeWarrior makes instructions of: `fabs` is one, and `sqrt` is `frsqrte` and what makes it exact.
+HARDWARE = {"sqrt", "sqrtf", "fabs", "fabsf"}
 RUNTIME = re.compile(r"^(?:_(?:save|rest)(?:f|g)pr|__(?:nw|nwa|dl|dla|ptmf|dynamic_cast|register|destroy|construct|throw|cvt|div|mod|"
                      r"shl|shr|fix|end_catch|begin_catch|init|ptr_glue|dt|rethrow|unexpected|as|copy))")
 
 
-class CalleeChecks:
+def transitive(start, following):
+    """All that follows from the start, itself left out unless it follows from something else."""
+    found, more = set(), [start]
+    while more:
+        new = set(following(more.pop())) - found
+        found |= new
+        more += new
+    return found
+
+
+class Unknown:
+    """A function that ours calls and Mac's body does not, though Mac has one of that name somewhere."""
+
+    def __init__(self, d, label, symbols):
+        self.d, self.label, self.on_mac = d, label, {class_of(s.name.scope) for s in symbols}
+        self.calls = []  # (qualifier, offset in the body) of each call of it
+
+    def is_inlined(self, inlines):
+        """Whether every call of it may be one of those inline functions, given by their classes. Where the text does not
+        tell the class of a call, the function that Mac has somewhere has to be such an inline itself."""
+        def fits(call):
+            classes = receivers(self.d, *call)
+            return bool(classes & inlines) or not classes & self.on_mac and bool(self.on_mac & inlines)
+
+        return MACRO in inlines or bool(inlines) and all(map(fits, self.calls))
+
+    def is_other(self, inlines):
+        """Whether every call of it is surely of one of these inline functions, whose classes have no such one on Mac."""
+        found = [receivers(self.d, *call) for call in self.calls]
+        return all(classes and classes <= inlines - self.on_mac for classes in found)
+
+
+class CalleeChecks(InlineChecks):
     """The part of `Checker` that finds each edited body's Mac function and compares their calls."""
 
     def find_declaration(self, d):
@@ -52,11 +88,11 @@ class CalleeChecks:
             return
         source = source or own
         for line in comments:
-            version, word, module = self.slot(source.comments[line])
-            if word is None or word in WORDS:
+            slot = next((one for one in self.slots(source, line) if one.word and one.word not in WORDS), None)
+            if slot is None:
                 continue
-            mac = self.mac(version)
-            symbol = next((s for s in mac.by_address.get((module, int(word, 16)), ()) if s.function and s.size), None)
+            mac = self.mac(slot.version)
+            symbol = next((s for s in mac.by_address.get((slot.module, int(slot.word, 16)), ()) if s.function and s.size), None)
             if symbol:
                 self.compare_calls(d, mac, symbol)
             return
@@ -68,7 +104,7 @@ class CalleeChecks:
             return
         callees, indirect, unknown = result
         body = d.head[d.head.find("("):] + d.body
-        names = set(re.findall(r"[A-Za-z_]\w*", body))
+        names = set(_WORDS.findall(body))
         missing, minor = [], []
         mac_methods = set()
         for raw, count in callees.items():
@@ -90,38 +126,65 @@ class CalleeChecks:
                     minor.append(label)
                 else:
                     missing.append((name.name, label))
-        extra = []
-        seen = set()
+        extra = self.unknown_calls(d, mac, mac_methods)
+        self.bodies.append((d, symbol, names, missing, minor, extra, indirect, unknown, mac, mac_methods))
+
+    def unknown_calls(self, d, mac, known):
+        """{name: Unknown} of what a body calls that is not among the known names, though Mac has a function of that name."""
+        found, seen = {}, set()
         for m in CALL.finditer(d.body):
             name, qualified = m.group("name"), bool(m.group("qual"))
-            before = d.body[:m.start()].rstrip()
-            if (name in KEYWORDS or name in seen or name.startswith("~") or name in mac_methods or name.isupper()
-                    or re.fullmatch(r"[A-Z][A-Z0-9_]+", name)):
+            if name in found:
+                found[name].calls.append((m.group("qual"), m.start()))
+            if name in KEYWORDS or name in seen or name.startswith("~") or name in known or name.isupper() or _CONSTANT.fullmatch(name):
                 continue
             seen.add(name)
-            if re.search(r"(?:[\w>*&]\s+|[*&])$", d.body[:m.start()]) and re.search(r"[\w>*&]$", before) and not re.search(
-                    r"\b(?:return|else|case|new|and|or|not)$|&&$|\*\s*$|&$", before):
-                continue  # a declaration: `Foo name(...)`
+            if name in HARDWARE and m["qual"].strip(": ") in ("", "std") and not d.body[:m.start()].rstrip().endswith((".", "->")):
+                continue
+            start = d.body[max(0, m.start() - 200):m.start()]
+            before = start.rstrip()
+            if _DECLARES[0].search(start) and _DECLARES[1].search(before) and not _USES.search(before):
+                continue
             if not qualified and name in self.virtuals:
                 continue
             symbols = [s for s in mac.by_method.get(name.lower(), ()) if s.name.name == name]
             if symbols and (qualified or not any(s.name.template for s in symbols)):  # Get, Set...: receiver unknown
-                extra.append(f"{m.group('qual')}{name}")
-        self.bodies.append((d, symbol, names, missing, minor, extra, indirect, unknown))
+                found[name] = Unknown(d, f"{m.group('qual')}{name}", symbols)
+                found[name].calls.append((m.group("qual"), m.start()))
+        return found
 
     def report_calls(self):
         """Callee differences, once calls that sit inside an inline or macro our body does use are set aside."""
-        inside = self.inline_users({name for body in self.bodies for name, _ in body[3]})
-        for d, symbol, names, missing, minor, extra, indirect, unknown in self.bodies:
-            # An inline that Mac has out of line and yet does not call is no explanation, but a likely wrong call.
-            wrong = {name.split("::")[-1] for name in extra}
-            reached = lambda name: any(user in names - wrong or user in reach for user in inside.get(name, ()))
-            reach = set()
-            while True:
-                more = {name for name in inside if name not in reach and reached(name)}
-                if not more:
-                    break
-                reach |= more
+        self.inline_named = {}  # {name: the inline functions of ours}, for all that was looked for
+        self.sourced, self.inlined_lines, self.are_inline = {}, None, {}
+        self.calls_by_body, self.unknown_by_body = {}, {}  # {id: Decl} of the bodies in .cpp files that Mac has `inlined`
+        self.find_inlines([body[0] for body in self.bodies])
+        inside, inlines, helpers, wrapped = self.inline_users({name for body in self.bodies for name, _ in body[3]})
+        self.find_inlines([one for some in helpers.values() for one in some])
+        leading = cache(lambda name: transitive(name, lambda one: inside.get(one, ())))
+        explaining = cache(lambda name: transitive((None, name), lambda one: inlines.get(one[1], ())))
+        for d, symbol, names, missing, minor, extra, indirect, unknown, mac, known in self.bodies:
+            # A function that Mac has out of line and yet does not call is a likely wrong call and no explanation, unless
+            # it is an inline of ours that calls what Mac's body calls: then CodeWarrior put it into this one.
+            classes = defaultdict(set)
+            for owner, name in set().union(*(explaining(name) for name, _ in missing)):
+                classes[name].add(owner)
+            inlined = {name for name, one in extra.items()
+                       if one.is_inlined(classes[name]) or one.is_other({class_of(o.scope) for o in self.inline_named.get(name, ())})}
+            minor = minor + [extra[name].label for name in extra if name in inlined]
+            wrong = set(extra) - inlined
+            extra = [extra[name].label for name in extra if name in wrong]
+            known = known | {wrapped[name] for name in known if name in wrapped}
+            hidden, seen = {}, {id(d): {}}
+            for name, sites in self.calls_in(d).items():
+                if name in known or name in wrong:
+                    continue
+                if owners := sorted(classes.get(name, ())):
+                    hidden |= self.hidden_in(d, sites, [o for owner in owners for o in helpers[owner, name]], mac, known, seen)
+                else:  # one that explains nothing
+                    hidden |= self.hidden_in(d, sites, self.inline_named.get(name, ()), mac, known, seen, sure=True)
+            extra += [label for name, label in sorted(hidden.items()) if name not in wrong]
+            reach = {name for name, _ in missing if not leading(name).isdisjoint(names - wrong)}
             copies = [(name, label) for name, label in missing if name in MAP_COORDS_COPY]
             if {name for name, _ in copies} == MAP_COORDS_COPY:
                 missing = [entry for entry in missing if entry not in copies]
@@ -140,40 +203,3 @@ class CalleeChecks:
             entry = (d.path, d.start, "callees", text)
             if entry not in self.reviews:
                 (self.reviews if missing or extra else self.notes).append(entry)
-
-    def inline_users(self, wanted):
-        """{function: inline functions, macros and file statics of ours whose bodies call it}, three levels deep."""
-        inside, done = defaultdict(set), set()
-        for _ in range(3):
-            wanted = {w for w in wanted if w not in done}
-            if not wanted:
-                break
-            done |= wanted
-            pattern = r"\b(" + "|".join(sorted(wanted)) + r")\s*\("
-            hits = defaultdict(list)
-            for hit in self.tree.grep("-n", "-E", pattern, paths=("src/*.h", "include/*.h", *self.touched)):
-                path, line, text = hit.split(":", 2)
-                # A declaration is no call: keep lines that call something or sit in a macro.
-                if ours(path):
-                    hits[path].append((int(line), set(re.findall(pattern, strip_line_comment(text)))))
-            self.tree.load(hits)
-            wanted = set()
-            for path, lines in hits.items():
-                raw = self.tree.text(path).split("\n")
-                bodies = None
-                for line, names in lines:
-                    at = line
-                    while at > 1 and raw[at - 2].rstrip().endswith("\\"):
-                        at -= 1
-                    macro = re.match(r"\s*#\s*define\s+(\w+)", raw[at - 1])
-                    if macro:
-                        users = {macro.group(1)}
-                    else:
-                        if bodies is None:
-                            bodies = [d for d in self.source(path).decls if d.body]
-                        users = {base_name(d.scope[-1]) if d.name == "__ct" and d.scope else d.name
-                                 for d in bodies if d.start <= line <= d.end}
-                    for name in names:
-                        inside[name] |= users - {name}
-                    wanted |= {u for u in users if not u.startswith("__")}
-        return inside

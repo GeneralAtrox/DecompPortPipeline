@@ -175,6 +175,7 @@ BARE = {
     "int (g_table)[2] = { 1, 2 };", "int (::Count) = 0;", "unsigned long (g_long);", "uint32_t (g_word);",
     "Box<int> (g_box);", "static Foo (g_foo);", "struct Foo (g_foo) = { 0 };", "Foo (g_foo) = Foo::One;", "int (g_a), (g_b);",
     "void* (*g_paren_ptr) = 0;", "int (*(g_ptr)) = 0;", "int (*g_ptrs[2]) = { 0, 0 };", "int (Room::*g_offset) = 0;",
+    "static EXPORT(float) (*Rows)[4] = 0;",
     "void* (*(g_fn))(int) = 0;", "int ((*g_fn)(int)) = 0;", "int (*(g_fns[2]))(int) = { 0, 0 };", "int (*(*(g_fn))(int))(int) = 0;",
 )} | {f"pointer to a function with {word}": f"long ({word}* g_hook)(void*) = 0;\n" for word in (
     "__thiscall", "WINAPIV", "APIENTRY", "PASCAL", "CDECL", "STDMETHODCALLTYPE", "AILCALLBACK",
@@ -208,6 +209,7 @@ PLACED = {
     "aligned struct": "struct __declspec(align(16)) Aligned { int x; };\n",
     "aligned struct with a base": "struct __declspec(align(16)) __declspec(novtable) Aligned : public Pair { int x; };\n",
     "variable in parentheses, with its address": _ADDRESS + "static int (Count) = 5;\n",
+    "pointer to an array after a type macro, with its address": _ADDRESS + "static EXPORT(float) (*Rows)[4] = 0;\n",
     "extern in parentheses": "extern int (Count);\n",
     "const int in parentheses, which the compiler folds": "static const int (kCount) = 5;\n",
     "functions with their names in parentheses": "int (Get)(int k);\nint (Max)(int a, int b)\n{\n    return a;\n}\nvoid* (*(GetHook)(int id))(int);\n",
@@ -244,6 +246,7 @@ def variables(root: Path) -> Table:
 
     member = "#include \"Room.h\"\nint Room::Count;\n"
     _write(root, {"src/Black/Globals.h": _ADDRESS + "extern int Count;\nextern int Bare;\n"})
+    _write(root, {"src/Black/Other.h": "extern void F();\n" + _ADDRESS + "static int Local;\n"})
     placed = LintPolicy(extra_checks=(lint_bw1_data,), excuse=placed_in_headers(root))
     bare_header, placed_header = _ROOM.format(""), _ROOM.format("    " + _ADDRESS)
     members = {name: text for name, text in PLACED.items() if name.startswith("member: ")}
@@ -269,6 +272,9 @@ def variables(root: Path) -> Table:
             Source(_CPP, BARE["variable of a struct whose member has an address"]).decls[-1].comments),
         "no address, in the header neither": passes({_CPP: member, _HEADER: _ROOM.format("")}),
         "no address, and the header's extern has none": passes({_CPP: "int Bare;\n"}, policy=placed),
+        "static in a header beside an extern prototype": passes({_CPP: "static int Local = 1;\n"}, policy=placed),
+        "static in a header beside a global definition": passes({_CPP: "int Local = 1;\n"}, policy=placed),
+        "static definition beside a header extern": passes({_CPP: "static int Count = 1;\n"}, policy=placed),
         "address taken away": passes({_CPP: "int Count;\n"}, {_CPP: _ADDRESS + "int Count;\n"}),
         "variable added below old ones": passes({_CPP: "int Count;\nint Other;\n"}, {_CPP: "int Count;\n"}),
     }
@@ -277,6 +283,7 @@ def variables(root: Path) -> Table:
     controls |= {f"note for review: {name}": bool(lint_bw1_data(text, _CPP)) for name, text in members.items()}
     controls |= {
         "address in the wave's header": passes({_CPP: member, _HEADER: _ROOM.format("    " + _ADDRESS)}),
+        "static definition with its own address": passes({_CPP: _ADDRESS + "static int Count = 1;\n"}, policy=placed),
         "address at the header's extern": passes({_CPP: "int Count;\n"}, policy=placed),
         "old variable in a changed file": passes({_CPP: "int Count;\n" + _NONE}, {_CPP: "int Count;\n"}),
         "class with a base in a namespace": {name: [base for _, base in found] for name, found in typed.bases.items()} == {

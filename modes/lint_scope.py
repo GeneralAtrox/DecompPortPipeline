@@ -35,8 +35,7 @@ def file_scope(view: str) -> str:
         at = brace.end()
         if brace[0] == "{":
             out.append("{" if all(stack) else " ")
-            head = view[max(view.rfind(mark, 0, brace.start()) for mark in ";{}") + 1 : brace.start()]
-            stack.append(bool(_OPEN_SCOPE.search(head)))
+            stack.append(bool(_OPEN_SCOPE.search(text.rpartition(";")[2])))
         else:
             if stack:
                 stack.pop()

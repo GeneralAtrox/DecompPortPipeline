@@ -2,29 +2,79 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from projects.bw1_mac_types import FIXED, OPERATORS, TYPEDEFS, Mangled, base_name, cpp_type, split_args, strip_top_const
 
-PP_IF, PP_ELSE, PP_END = "\x01", "\x02", "\x03"  # what `bw1_mac_source.mask` leaves of #if, #else and #endif
+PP_IF, PP_ELSE, PP_END = "\x01", "\x02", "\x03"  # what `mask` leaves of #if, #else and #endif
 
 
-def match_close(text, at, open_, close):
-    depth, saved = 0, []
-    for m in re.compile(f"[{re.escape(open_ + close)}{PP_IF}{PP_ELSE}{PP_END}]").finditer(text, at):
+_LETTER = re.compile(r"[^\n]")
+_MASKED = re.compile(r"//[^\n]*|/\*.*?\*/|\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
+                     r"|(?m:^)[ \t]*#(?:\\\n|/\*.*?\*/|//[^\n]*|[^\n])*", re.S)
+_DIRECTIVE = re.compile(r"\s*#\s*(\w*)")
+
+
+def blank(text):
+    return _LETTER.sub(" ", text) if "\n" in text else " " * len(text)
+
+
+def _masked(m):
+    s = m[0]
+    if s[0] == "/":
+        return " " * len(s) if s[1] == "/" else blank(s)
+    if s[0] in "\"'":
+        return s[0] + blank(s[1:-1]) + s[-1] if len(s) > 1 else s
+    lead = len(s) - len(s.lstrip())
+    word = _DIRECTIVE.match(s)[1]
+    mark = PP_IF if word.startswith("if") else PP_ELSE if word in ("else", "elif") else PP_END if word == "endif" else " "
+    return blank(s[:lead]) + mark + blank(s[lead + 1:])
+
+
+def mask(text):
+    """Blank comments, literals and preprocessor lines, keeping offsets; #if/#else/#endif leave a marker."""
+    return _MASKED.sub(_masked, text)
+
+
+_MARKS = {PP_IF, PP_ELSE, PP_END}
+_BRACKETS = {pair: re.compile(f"[{re.escape(pair)}{PP_IF}{PP_ELSE}{PP_END}]") for pair in ("()", "[]", "{}", "<>")}
+_SIMPLE = {open_: re.compile(rf"\{open_}[^\{open_}\{close}{PP_IF}{PP_ELSE}{PP_END}]*\{close}") for open_, close in ("()", "[]", "{}", "<>")}
+
+
+def close_of(text, at, open_, close, depth=0):
+    """(offset of the bracket that closes the one at `at`, how many `#endif` before it belong to an `#if` before `at`,
+    [depth at each `#if` that is still open there]). Of a bracket that only one arm of an `#if` opens, the other arms are
+    another way to write the same: they are passed over."""
+    if not depth and (simple := _SIMPLE[open_].match(text, at)):
+        return simple.end() - 1, 0, []
+    saved, ends, others = [], 0, 0
+    for m in _BRACKETS[open_ + close].finditer(text, at):
         c = m.group()
-        if c == open_:
+        if others:
+            others += (c == PP_IF) - (c == PP_END)
+            ends += not others
+        elif c == open_:
             depth += 1
         elif c == close:
             depth -= 1
             if depth == 0:
-                return m.start()
+                return m.start(), ends, saved
         elif c == PP_IF:
             saved.append(depth)
-        elif c == PP_ELSE and saved:
-            depth = saved[-1]
-        elif c == PP_END and saved:
+        elif c == PP_ELSE:
+            if saved:
+                depth = saved[-1]
+            else:
+                others = 1
+        elif saved:
             saved.pop()
-    return len(text) - 1
+        else:
+            ends += 1
+    return len(text) - 1, ends, saved
+
+
+def match_close(text, at, open_, close):
+    return close_of(text, at, open_, close)[0]
 
 
 FUNCTION = re.compile(
@@ -63,10 +113,32 @@ _ONE_WORD = re.compile(
     r"(?:::\s*)?\w+(?:\s*::\s*\w+)*"
 )
 _BEFORE_PAREN = re.compile(r"\boperator\b|[<>(\[=]")
+_CONVENTION = re.compile("WINAPI|CALLBACK|APIENTRY|PASCAL|CDECL|STDMETHODCALLTYPE")  # one of these or `__` is what _NO_PART_OF_IT has to find
+_NAME_AT_END = re.compile(r"[A-Za-z_]\w*$")
+_SPACE = re.compile(r"\s+")
+_IN_ANGLES = re.compile(r"<[^<>]*>")
+_WORD_AT_END = re.compile(r"\w+$")
+_VALUE_AFTER = re.compile(r"\s*(?:\[|=(?!\s*(?:default|delete)\b))")
+_AFTER_DECLARATOR = re.compile(r"\s*(?:[=()\[:,]|$)")
+_CALLED_OR_ARRAY = re.compile(r"\s*[(\[]")
+_PAREN = re.compile(r"\s*\(")
+_ARRAYS_AT_END = re.compile(_ARRAYS + "$")
+_ARRAYS_OR_BITS = re.compile(_ARRAYS + r"(?::\s*\d+\s*)?$")
+_NO_MARKS = str.maketrans(dict.fromkeys(_MARKS, " "))
+_ACCESS = re.compile(r"\s*(?:(?:public|private|protected)\s*:\s*)+")
+_TEMPLATE = re.compile(r"\s*template\s*<")
+_NO_DECLARATION = re.compile(r"(?:typedef|using|friend|return|static_assert|if|for|while|switch|else|do|case|delete)\b")
+SPECIFIER = r"(?:static|extern|const|volatile|virtual|inline|__inline|__forceinline|mutable|explicit|register|friend|constexpr|thread_local)\b"
+_VIRTUAL = re.compile(rf"(?:{SPECIFIER}\s+)*virtual\b")
+_EQUALS = re.compile(r"(?<![=!<>+\-*/&|^%])=(?!=)")
+_CONST = re.compile(r"\s*const\b")
+
+
+_SPACED = re.compile(r"\s::|::\s")
 
 
 def join_scopes(text):
-    return QUALIFIER.sub(lambda m: m[1] + (m[2] if m[1] in BUILTIN else "") + "::", text)
+    return QUALIFIER.sub(lambda m: m[1] + (m[2] if m[1] in BUILTIN else "") + "::", text) if "::" in text and _SPACED.search(text) else text
 
 
 def inline_bodies(text, lo=0, hi=None):
@@ -92,7 +164,7 @@ def without_bodies(text):
 
 def _name_at_end(text):
     """(offset, parts) of the name that a declarator ends with: `Room<Pair<int> >::Count` is two parts."""
-    m = re.search(r"[A-Za-z_]\w*$", text)
+    m = _NAME_AT_END.search(text)
     if not m:
         return None
     at, parts = m.start(), [m[0]]
@@ -103,8 +175,8 @@ def _name_at_end(text):
             while open_ and (depth or open_ == end):
                 open_ -= 1
                 depth += (text[open_] == ">") - (text[open_] == "<")
-            args, end = re.sub(r"\s+", "", text[open_:end]), len(text[:open_].rstrip())
-        m = re.search(r"[A-Za-z_]\w*$", text[:end])
+            args, end = _SPACE.sub("", text[open_:end]), len(text[:open_].rstrip())
+        m = _NAME_AT_END.search(text[:end])
         if not m or m[0] in BUILTIN:
             break
         at = m.start()
@@ -133,13 +205,13 @@ def _is_word(name):
     return name in BUILTIN or name in TYPEDEFS
 
 
-def _is_type(before):
+def is_type(before):
     """Whether a declarator follows what stands before a `(`, and not the parameters of a function or a macro. None if
     only what comes after can tell."""
     plain, was = before.strip(), None
     while "<" in plain and plain != was:
-        was, plain = plain, re.sub(r"<[^<>]*>", " ", plain).strip()
-    last = re.search(r"\w+$", plain)
+        was, plain = plain, _IN_ANGLES.sub(" ", plain).strip()
+    last = _WORD_AT_END.search(plain)
     if plain.endswith(("*", "&", ",")) or last and _is_word(last[0]):
         return True
     word = _ONE_WORD.fullmatch(plain)
@@ -151,17 +223,17 @@ def _unwrapped(text):
     Those of `int (Count) = 5` say nothing, and of `int (*(Hook))(int)` the inner ones, but those of `int (*Rows)[4]` do."""
     given, first = text, _first_paren(text)
     at = first
-    while at and text[at] == "(" and text[:at].strip() and (is_type := _is_type(text[:at])) is not False:
+    while at and text[at] == "(" and text[:at].strip() and (typed := is_type(text[:at])) is not False:
         close = match_close(text, at, "(", ")")
         inner, after = text[at + 1:close], text[close + 1:]
-        points, is_value = _POINTS.match(inner), re.match(r"\s*(?:\[|=(?!\s*(?:default|delete)\b))", after)
-        if not re.match(r"\s*(?:[=()\[:,]|$)", after) or not (is_type or points or is_value):
+        points, is_value = _POINTS.match(inner), _VALUE_AFTER.match(after)
+        if not _AFTER_DECLARATOR.match(after) or not (typed or points or is_value):
             break
         start = points.end() if points else 0
         found = _DECLARED.match(inner, start)
         if not found or found["name"] and _is_word(found["name"]):
             break
-        is_needed = points and re.match(r"\s*[(\[]", after)
+        is_needed = points and _CALLED_OR_ARRAY.match(after)
         if not is_needed:
             text = f"{text[:at]} {inner} {after}"
         if not found["name"]:
@@ -178,60 +250,75 @@ def _pointer(text, open_):
     name of a function that returns such a pointer. None if the `(` at the offset opens no declarator."""
     close = match_close(text, open_, "(", ")")
     points = _CALLED.match(text, open_ + 1, close)
-    if not points or not re.match(r"\s*\(", text[close + 1:]):
+    if not points or not _PAREN.match(text, close + 1):
         return None
     if text.startswith("(", points.end()):
         return _pointer(text, points.end())
     if (m := FUNCTION.match(text, points.end(), close)) and "operator" not in m["name"]:
         return m.start()
-    name = _name_at_end(re.sub(_ARRAYS + "$", "", text[points.end():close]))
+    name = _name_at_end(_ARRAYS_AT_END.sub("", text[points.end():close]))
     return name[1] if name else ["?"]
+
+
+@lru_cache(maxsize=None)
+def _parameters(inside):
+    """(types, whether each is spelled int32_t or uint32_t) of a parameter list. The same few are read again and again."""
+    listed = split_args(inside)
+    try:
+        types = tuple(strip_top_const(cpp_type(p)) for p in listed)
+    except Mangled:
+        types = None
+    return types, tuple(bool(FIXED.search(p)) for p in listed)
 
 
 def parse_decl(head, scope):
     """(kind, scope, name, params, const, virtual, template, fixed) of a statement head, or None."""
-    text = re.sub(f"[{PP_IF}{PP_ELSE}{PP_END}]", " ", head)
-    text = re.sub(r"^\s*(?:(?:public|private|protected)\s*:\s*)+", "", text)
-    text = _NO_PART_OF_IT.sub(" ", text)
-    bodies = inline_bodies(text)
-    if bodies and not text[bodies[-1][1] + 1:].strip():
-        return None  # a type alone
+    text = head if _MARKS.isdisjoint(head) else head.translate(_NO_MARKS)
+    if m := _ACCESS.match(text):
+        text = text[m.end():]
+    if "__" in text or _CONVENTION.search(text):
+        text = _NO_PART_OF_IT.sub(" ", text)
+    if "{" in text:
+        bodies = inline_bodies(text)
+        if bodies and not text[bodies[-1][1] + 1:].strip():
+            return None  # a type alone
+        text = without_bodies(text)
     template = False
-    text = without_bodies(text)
-    m = re.match(r"\s*template\s*<", text)
+    m = _TEMPLATE.match(text)
     if m:
         template = True
         text = text[match_close(text, m.end() - 1, "<", ">") + 1:]
-    text = join_scopes(ENUM_CLASS.sub("enum", text)).strip()
-    if not text or re.match(r"(?:typedef|using|friend|return|static_assert|if|for|while|switch|else|do|case|delete)\b", text):
+    text = join_scopes(ENUM_CLASS.sub("enum", text) if "enum" in text else text).strip()
+    if not text or _NO_DECLARATION.match(text) or _TYPE_ALONE.match(text):
         return None
-    if _TYPE_ALONE.match(text):
-        return None
-    virtual = bool(re.match(r"virtual\b", text))
+    virtual = bool(_VIRTUAL.match(text))
     text, paren = _unwrapped(text)
     pointer = _pointer(text, paren) if paren and text[paren] == "(" and text[:paren].strip() else None
     if isinstance(pointer, list):
         return ("data", (*scope, *pointer[:-1]), pointer[-1], None, False, False, template, ())
-    m = FUNCTION.search(text, pointer) if pointer else next(
-        (m for m in FUNCTION.finditer(text) if paren is not None and m.end() > paren and m["name"].strip() not in BUILTIN), None)
-    equals = re.search(r"(?<![=!<>+\-*/&|^%])=(?!=)", text)
+    m = None
+    if pointer:
+        m = FUNCTION.search(text, pointer)
+    elif paren is not None:
+        m = next((m for m in FUNCTION.finditer(text) if m.end() > paren and m["name"].strip() not in BUILTIN), None)
+    equals = _EQUALS.search(text) if "=" in text else None
     if m and "operator" not in m.group("name") and equals and equals.start() < m.start():
         m = None
     if m:
         close = match_close(text, m.end() - 1, "(", ")")
-        inside = text[m.end():close]
-        name = re.sub(r"\s+", "", m.group("name")) if "operator" not in m.group("name") else m.group("name").strip()
+        name = _SPACE.sub("", m.group("name")) if "operator" not in m.group("name") else m.group("name").strip()
         parts, at = [], 0
-        depth = 0
-        for i, c in enumerate(name):
-            depth += (c == "<") - (c == ">") if "operator" not in name[:i + 1] else 0
-            if name.startswith("::", i) and depth == 0:
-                parts.append(name[at:i])
-                at = i + 2
+        if "::" in name:
+            depth = 0
+            for i, c in enumerate(name):
+                depth += (c == "<") - (c == ">") if "operator" not in name[:i + 1] else 0
+                if name.startswith("::", i) and depth == 0:
+                    parts.append(name[at:i])
+                    at = i + 2
         last = name[at:].strip()
         full = (*scope, *(p for p in parts if p))
         if last.startswith("operator"):
-            op = re.sub(r"\s+", "", last[len("operator"):])
+            op = _SPACE.sub("", last[len("operator"):])
             last = OPERATORS.get(op, "__op")
         elif last.startswith("~"):
             last = "__dt"
@@ -239,14 +326,10 @@ def parse_decl(head, scope):
             last = "__ct"
         elif not text[:m.start()].strip():
             return None  # a macro invocation
-        try:
-            params = [strip_top_const(cpp_type(p)) for p in split_args(inside)]
-        except Mangled:
-            params = None
-        fixed = tuple(bool(FIXED.search(p)) for p in split_args(inside))
-        const = bool(re.match(r"\s*const\b", text[close + 1:]))
-        return ("function", full, last, params, const, virtual, template, fixed)
-    text = re.sub(_ARRAYS + r"(?::\s*\d+\s*)?$", "", text[:equals.start()] if equals else text)
+        params, fixed = _parameters(text[m.end():close])
+        const = bool(_CONST.match(text, close + 1))
+        return ("function", full, last, None if params is None else list(params), const, virtual, template, fixed)
+    text = _ARRAYS_OR_BITS.sub("", text[:equals.start()] if equals else text)
     name = _name_at_end(text)
     if not name or not text[:name[0]].strip():
         return None

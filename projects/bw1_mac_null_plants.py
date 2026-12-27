@@ -174,6 +174,8 @@ def _certain_faults() -> dict[str, bool]:
     return {
         "data marked inlined is a ban": "data_marked_inlined" not in _bans(
             {_CPP: "// BW1W120 00935910 BW1M119 inlined\nstatic const float RadiusScale = 1.0f;\n"}),
+        "inlined on a pointer after a type macro is a ban": "data_marked_inlined" not in _bans(
+            {_CPP: "// BW1W120 00935910 BW1M119 inlined\nstatic EXPORT(float) (*Hook)(int) = 0;\n"}),
         "inlined under VERSION_BW1W130 is a ban": "inlined_on_excluded" not in _bans(
             {_CPP: f"#ifdef VERSION_BW1W130\n{static}#endif\nvoid Run() {{ Unused(); }}\n"}),
         "inlined in a Windows-only file is a ban": "inlined_on_excluded" not in _bans({"src/Win32/Main.cpp": static}),
@@ -285,6 +287,9 @@ def run_bw1_mac_null_plants() -> PlantReport:
         "standalone Mac hex address": not _single_rules(
             "// BW1W120 0083a140 BW1M119 0111ca90 (LHCombined Release)\nvoid Draw();\n", _HDR
         ),
+        "a Mac address on a pointer after a type macro": not _single_rules(
+            "// BW1W120 00935910 BW1M119 0111ca90\nstatic EXPORT(float) (*Hook)(int) = 0;\n", _CPP
+        ),
         "used inline helper marked BW1M119 inlined": not _wave_rules(
             {
                 _HDR: "class Point {\npublic:\n    float x;\n    // BW1W120 inlined BW1M119 inlined\n    inline float X() { return x; }\n};\n",
@@ -318,13 +323,13 @@ def run_bw1_mac_null_plants() -> PlantReport:
             "// BW1W120 00404960 BW1M119 null\nvoid CheckForCompleteNewTown();\n#endif\n",
             _HDR,
         ),
-        "null in Windows-only path Win32/DirectX/D3D/LHDLL": all(
+        "null in Windows-only path Win32/DirectX/D3D/LHWin": all(
             not _single_rules("// BW1W120 00401000 BW1M119 null\ninline void Init() {}\n", p)
             for p in (
                 "src/Win32/Main.cpp",
                 "src/DirectX/Audio.h",
                 "src/Black/D3DDevice.cpp",
-                "src/Lionhead/LHDLL/ver1.0/LHDLL.h",
+                "src/Lionhead/LHLib/ver5.0/LHWin.h",
             )
         ),
         "purecall virtual with BW1M119 purecall": not _single_rules(
