@@ -59,3 +59,15 @@ def test_commuted_object_offsets_are_banned(source):
 @pytest.mark.parametrize("source", OFFSET_CONTROLS)
 def test_ordinary_index_and_buffer_expressions_are_accepted(source):
     assert not lint_source(source).bans
+
+
+def test_member_types_and_aliases_stay_with_their_owners():
+    source = """typedef uintptr_t Addr;
+struct A { char* m_data; int read(); };
+struct B { B* m_data; int read(); };
+int A::read() { return 9[(char*)this->m_data]; }
+int B::read() { return 9[(char*)this->m_data]; }
+int buffer() { using Addr = char*; Addr buf = get(); return *(int*)(buf+4); }
+int address(Addr u) { return *(int*)(0x20+(4+u)); }
+"""
+    assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [5, 7]

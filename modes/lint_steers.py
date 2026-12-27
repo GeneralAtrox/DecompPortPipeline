@@ -128,49 +128,103 @@ def _body(fn: TypedFunction, scope: str, start_line: int) -> Iterator[_Steer]:
                 yield mark("identical-arms", node.op, " ".join(left))
 
 
+def _type_names(view: str) -> set[str]:
+    """A parameter can use a complex alias even when it cannot be expanded as a scalar cast."""
+    types = set(RAW)
+    types.update(name for name, _ in declared_in(view).typedefs)
+    types.update(re.findall(r"\b(?:struct|class|union|enum)\s+(\w+)", view))
+    types.update(re.findall(r"\busing\s+(\w+)\s*=", view))
+    for body in re.findall(r"\btypedef\b([^;{}]+);", view):
+        pointer = re.search(r"\(\s*(?:\w+\s*)?\*[\s*]*(?:(?:const|volatile)\s+)*(\w+)\s*\)", body)
+        array = re.match(r"[^()]*?\b(\w+)\s*\[", body)
+        if alias := pointer or array:
+            types.add(alias[1])
+    return types
+
+
 def _parameters(params: list[str], types: set[str]) -> bool:
-    """Recognize parameter declarations without mistaking g(0) or g(p) for a prototype."""
+    """An expression such as n*2, a[i] or fn() does not declare a parameter."""
     if not params or params[0] in BUILTIN or params == [".", ".", "."]:
         return True
-    if not params[0].isidentifier():
+    first = params[0]
+    if not first.isidentifier():
         return False
+    known = first in types or first.endswith("_t")
     if len(params) == 1:
-        return params[0] in types or params[0].endswith("_t")
-    return params[1].isidentifier() or params[1] in ("*", "&", "&&", "::", "[")
+        return known
+    if params[1].isidentifier() or params[1] == "::":
+        return True
+    if params[1] in ("*", "&", "&&"):
+        # Allow omitted names and external types such as Obj* p, but not n*2 or a*b.
+        return len(params) == 2 or (known or first[0].isupper()) and (
+            params[2].isidentifier() or params[2] in ("*", "&", "(", "[", ",", "=")
+        )
+    return known and params[1] in ("[", "(", ",", "=")
 
 
-def _volatile_storage(words: list[Word], begin: int, at: int, types: set[str]) -> bool:
-    """At file scope or with static, distinguish the object declarator from its function types."""
-    depth = 0
-    for pos in range(begin, at):
+def _declarators(words: list[Word], begin: int) -> Iterator[Range]:
+    """Commas in parameter lists, attributes, array bounds and initializers are nested."""
+    pos = begin
+    while pos < len(words):
         token = words[pos].text
-        if token in ("typedef", "using"):
-            return False
-        if token == "," and not depth:
+        if token in (";", "{", "}"):
+            break
+        if token in ("(", "["):
+            pos = closing(words, pos)
+        elif token == ",":
+            yield begin, pos
             begin = pos + 1
-        depth += (token in ("(", "[")) - (token in (")", "]"))
-    opening = begin
-    while opening < len(words) and words[opening].text not in ("(", ";", "=", "{", "}", "["):
-        opening += 1
-    head = [w.text for w in words[begin:opening]]
-    if "typedef" in head or "using" in head or ("<" in head and any(name.endswith("_cast") for name in head)):
+        pos += 1
+    yield begin, min(pos, len(words))
+
+
+def _pointer_name(words: list[Word], pos: int, end: int) -> bool:
+    """A possibly parenthesized pointer name with optional bounds, never fn()."""
+    while pos < end and words[pos].text in ("volatile", "const"):
+        pos += 1
+    depth = 0
+    while pos < end and words[pos].text == "(":
+        depth += 1
+        pos += 1
+    if pos >= end or not words[pos].text.isidentifier():
         return False
-    if opening >= len(words) or words[opening].text != "(":
+    pos += 1
+    while pos < end:
+        if words[pos].text == "[":
+            pos = closing(words, pos) + 1
+        elif depth and words[pos].text == ")":
+            depth -= 1
+            pos += 1
+        else:
+            return False
+    return not depth and pos == end
+
+
+def _storage_declarator(words: list[Word], begin: int, stop: int, at: int, types: set[str]) -> bool:
+    opening = begin
+    while opening < stop:
+        token = words[opening].text
+        if token == "(" and words[opening - 1].text in (
+            "alignas", "_Alignas", "__declspec", "_declspec", "__attribute__", "__attribute"
+        ):
+            opening = closing(words, opening) + 1
+        elif token == "[" and opening + 1 < stop and words[opening + 1].text == "[":
+            opening = closing(words, opening) + 1
+        elif token in ("(", "[", "="):
+            break
+        else:
+            opening += 1
+    head = [w.text for w in words[begin:opening]]
+    if "<" in head and any(name.endswith("_cast") for name in head):
+        return False
+    if opening >= stop or words[opening].text != "(":
         return at < opening
     end = closing(words, opening)
     inside = [w.text for w in words[opening + 1:end]]
-    called = end + 1 < len(words) and words[end + 1].text == "("
+    called = end + 1 < stop and words[end + 1].text == "("
     if at > opening:
-        # (* volatile fp)(...) names storage, including arrays and calling conventions.
-        # In fn(int (* volatile fp)()) the outer parentheses contain a parameter.
-        name = at + 1
-        while name < end and words[name].text in ("const", "volatile"):
-            name += 1
-        return (
-            called and name < end and words[name].text.isidentifier()
-            and (name + 1 == end or words[name + 1].text == "[")
-            and any(w.text == "*" for w in words[opening + 1:at])
-        )
+        return (called and at < end and any(w.text == "*" for w in words[opening + 1:at])
+                and _pointer_name(words, at + 1, end))
     if called:
         if "*" in inside:
             return False  # the volatile qualifies the pointed-to function's return type
@@ -182,8 +236,32 @@ def _volatile_storage(words: list[Word], begin: int, at: int, types: set[str]) -
         "{", "const", "volatile", "noexcept", "override", "final", "&", "&&", "throw"
     ):
         return False
-    # The return type itself can also name an unnamed parameter.
     return not _parameters(inside, types.union(head[:-1]))
+
+
+def _volatile_storage(words: list[Word], begin: int, at: int, types: set[str]) -> bool:
+    """Only a shared type specifier applies to subsequent comma-separated declarators."""
+    shared = True
+    pos = begin
+    while pos < at:
+        token = words[pos].text
+        if token in ("typedef", "using"):
+            return False
+        if token in ("(", "["):
+            pos = closing(words, pos)
+            if pos >= at:
+                shared = False
+        elif token in ("*", "&", "&&", "=", ","):
+            shared = False
+        pos += 1
+    for lo, hi in _declarators(words, begin):
+        if at >= hi:
+            continue
+        if _storage_declarator(words, lo, hi, at, types):
+            return True
+        if not shared:
+            break
+    return False
 
 
 def _scan(source: str) -> Iterator[_Steer]:
@@ -211,10 +289,7 @@ def _scan(source: str) -> Iterator[_Steer]:
                 pass
         words = words_of(view)
         outer = file_scope(view) if "volatile" in view else ""
-        types = set(RAW)
-        if outer:
-            types.update(name for name, _ in declared_in(view).typedefs)
-            types.update(re.findall(r"\b(?:struct|class|union|enum)\s+(\w+)", view))
+        types = _type_names(view) if outer else set()
         begin = 0
         for i, word in enumerate(words):
             if word.text in (";", "{", "}"):

@@ -5,10 +5,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from modes.lint_code import RAW
-from modes.lint_text import Word, closing, words_of
+from modes.lint_text import Word, closing, functions, words_of
 
 _TYPEDEF = re.compile(r"\btypedef\b([^;{}()\[\]]+);")
 _USING = re.compile(r"\busing\s+(\w+)\s*=\s*([^;{}()\[\]]+);")
@@ -44,6 +44,12 @@ class Facts:
     constants: frozenset[str] = frozenset()
     overlays: frozenset[str] = frozenset()
     macros: Mapping[str, Macro] = field(default_factory=dict)
+
+    def in_function(self, body: str) -> Facts:
+        """A local alias shadows a file alias only inside the function that declares it."""
+        if "typedef" not in body and "using" not in body:
+            return self
+        return replace(self, types={**self.types, **dict(_typedefs(body))})
 
     def plain(self, names: Iterable[str], stars: int) -> tuple[list[str], int]:
         """A type without the other names that were given to it."""
@@ -99,6 +105,22 @@ def _typedefs(code: str) -> Iterator[tuple[str, tuple[tuple[str, ...], int]]]:
         for other in others:
             more, stars = _declared(other)
             yield from ((name, (base, stars)) for name in more[:1])
+    for name, text in _USING.findall(code):
+        names, stars = _declared(text)
+        yield name, (tuple(names), stars)
+
+
+def _outside_functions(code: str) -> str:
+    """Keep names in headers, namespaces and class declarations available to the whole unit."""
+    if "typedef" not in code and "using" not in code:
+        return code
+    parts = []
+    start = 0
+    for fn in functions(code):
+        brace = code.find("{", fn.offset)
+        parts.append(code[start:brace])
+        start = brace + len(fn.body)
+    return "{}".join([*parts, code[start:]])
 
 
 def _structs(code: str) -> Iterator[tuple[tuple[str, ...], frozenset[str]]]:
@@ -128,10 +150,8 @@ def declared_in(code: str) -> Declared:
             values.append((name, body))
     enumerators = (re.match(r"\s*(\w+)", part) for body in _ENUM.findall(code) for part in body.split(","))
     named = ((name, _names_in(value)) for name, value in values)
-    # `using` stands behind the typedefs of its own text, and a later name counts.
-    using = ((name, _declared(text)) for name, text in _USING.findall(code))
     return Declared(
-        (*_typedefs(code), *((name, (tuple(names), stars)) for name, (names, stars) in using)), tuple(defines), macros,
+        tuple(_typedefs(_outside_functions(code))), tuple(defines), macros,
         frozenset(found[1] for found in enumerators if found),
         tuple((name, names) for name, names in named if names is not None),
         tuple(_structs(code)), frozenset(_BASE.findall(code)),
@@ -198,6 +218,43 @@ def constant_terms(terms: Iterable[list[str]], constants: frozenset[str], declar
         if is_fixed and not is_open:
             found.append(" ".join(term))
     return found
+
+
+def address_base(words: list[Word], constants: frozenset[str]) -> str | None:
+    """One bare name plus or minus constant terms, with grouping on either side.
+    Split only additive expressions. In particular, never descend into a call or subscript.
+    """
+    pending = [(0, len(words))]
+    base = None
+    fixed = False
+    while pending:
+        lo, hi = pending.pop()
+        start = at = lo
+        while at < hi:
+            token = words[at].text
+            if token == "(":
+                at = closing(words, at)
+            elif token in ("+", "-"):
+                if start < at:
+                    pending.append((start, at))
+                start = at + 1
+            at += 1
+        if start > lo:
+            pending.append((start, hi))
+        elif hi == lo:
+            return None
+        elif words[lo].text == "(" and closing(words, lo) == hi - 1:
+            pending.append((lo + 1, hi - 1))
+        elif hi == lo + 1 and words[lo].text.isidentifier() and words[lo].text not in constants:
+            if base:
+                return None
+            base = words[lo].text
+        elif all(_NUMBER.fullmatch(w.text) or w.text in constants or w.text in
+                 ("(", ")", "+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "~") for w in words[lo:hi]):
+            fixed = True
+        else:
+            return None
+    return base if fixed else None
 
 
 # --- words as a rule can read them --------------------------------------------------------------

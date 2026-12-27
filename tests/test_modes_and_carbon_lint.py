@@ -67,3 +67,12 @@ def test_volatile_without_global_or_static_storage_requires_verification(source)
 def test_volatile_storage_line_among_declarations():
     source = "typedef int (* volatile Callback)();\nint (* volatile fp)();\nint f() volatile;"
     assert [f.line for f in ban_findings(source)] == [2]
+
+
+def test_volatile_prototype_gains_storage_in_a_later_declarator():
+    before = "typedef int (*Callback)();\nvolatile int fn(Callback);"
+    after = before[:-1] + ", var;"
+    assert classify_steers(before) == "match_only"
+    assert not ban_findings(before)
+    assert classify_steers(before, after) == "ban"
+    assert [f.line for f in ban_findings(after)] == [2]

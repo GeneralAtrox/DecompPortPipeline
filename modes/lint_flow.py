@@ -5,7 +5,7 @@ import re
 from typing import Iterator, Mapping
 
 from modes.lint_code import RAW, is_integer, is_raw, known_type
-from modes.lint_facts import Facts, constant_terms, expanded, fixed_locals, with_plain_casts
+from modes.lint_facts import Facts, address_base, constant_terms, expanded, fixed_locals, with_plain_casts
 from modes.lint_text import Finding, Function, Word, closing, line_of
 
 _NAME = re.compile(r"[A-Za-z_]\w*")
@@ -33,7 +33,7 @@ class _Casts:
         self.words = expanded(self.words, facts, self._selves())
         self.selves = self._selves()
         for name in self.selves:
-            base, depth = known_type(function, [name], members) or ("", -1)
+            base, depth = self._type([name]) or ("", -1)
             if depth == 1 and is_raw(base) or depth == 0 and is_integer(base):
                 self.aliases.add(name)
 
@@ -49,15 +49,16 @@ class _Casts:
                 star = at - 2
                 while self.word(star) in ("const", "volatile"):
                     star -= 1
-                base = self.function.values.get(self.word(at - 1))
-                direct = base and is_integer(base) and self.word(star) == base.split()[-1]
-                is_start = word.text == "=" or self.word(star) == "*" or direct
-                if is_start and _NAME.fullmatch(self.word(at - 1)):
+                name = self.word(at - 1)
+                if not _NAME.fullmatch(name):
+                    continue
+                dst = self._type([name])
+                base = self.function.values.get(name)
+                direct = base and self.word(star) == base.split()[-1] and dst and not dst[1] and is_integer(dst[0])
+                if word.text == "=" or self.word(star) == "*" or direct:
                     chain, end = self._operand(at + 1)
                     if not chain or self.word(end) not in (";", ",", ")", "}"):
                         continue
-                    name = self.word(at - 1)
-                    dst = known_type(self.function, [name], self.members)
                     if self._is_self(chain) or dst and is_raw(dst[0]) and self._object(chain):
                         found.add(name)
             if len(found) == before:
@@ -103,15 +104,19 @@ class _Casts:
                 at += 2
         return chain, at
 
+    def _type(self, chain: list[str]) -> tuple[str, int] | None:
+        if kind := known_type(self.function, chain, self.members):
+            names, stars = self.facts.plain(kind[0].split(), kind[1])
+            return " ".join(names), stars
+        return None
+
     def _object(self, chain: list[str]) -> bool:
         if not chain or chain[-1] in ("[", "("):
             return False
-        kind = known_type(self.function, chain, self.members)
-        if kind is None and len(chain) == 1 and "::" in self.function.name and chain[0].startswith("m_"):
-            # Implicit member of a method. An explicit buffer type still takes precedence.
-            kind = known_type(self.function, ["this", chain[0]], self.members)
-            if kind is None:
-                return True
+        kind = self._type(chain)
+        if kind is None and chain[-1].startswith("m_"):
+            method = "::" in self.function.name or self.function.members is not None
+            return len(chain) == 1 and method or len(chain) == 2 and chain[0] == "this"
         return self._is_self(chain) or kind is not None and kind[1] == 1 and not is_raw(kind[0])
 
     def _expression(self, lo: int, hi: int) -> list[str]:
@@ -292,7 +297,7 @@ class _Casts:
             yield from self._address_in_a_number(at, inner, stars)
         if not chain:
             return
-        kind = known_type(self.function, chain, self.members) if chain[-1] not in ("[", "(") else None
+        kind = self._type(chain) if chain[-1] not in ("[", "(") else None
         is_self = self._is_self(chain)
         is_object = self._object(chain)
         shown = "->".join(name for name in chain if name not in ("[", "("))
@@ -312,31 +317,14 @@ class _Casts:
         """`*(int*)(p + 0x24)`, where `p` is an integer."""
         if not stars or self.word(inner) != "(":
             return
-        start, limit = inner + 1, closing(self.words, inner)
-        while self.word(start) == "(" and closing(self.words, start) == limit - 1:
-            start, limit = start + 1, limit - 1
-        while True:
-            stop = closing(self.words, start) + 1 if self.word(start) == "(" else start + 1
-            if self.word(stop) != "+" or self._offset([[w.text for w in self.words[start:stop]]]) != "number":
-                break
-            start = stop + 1
-        # Only a bare name, possibly wrapped. A nested cast has its own judgment.
-        pos = start
-        while self.word(pos) == "(":
-            pos += 1
-        name, end = self.word(pos), pos + 1
-        if not _NAME.fullmatch(name) or name in self.aliases:
+        name = address_base(self.words[inner + 1 : closing(self.words, inner)], self.facts.constants)
+        if not name or name in self.aliases:
             return
-        for _ in range(pos - start):
-            if self.word(end) != ")":
-                return
-            end += 1
-        kind = known_type(self.function, [name], self.members)
-        if self._offset(self._offset_terms(start, end)) == "number":
-            if kind and not kind[1] and is_integer(kind[0]):
-                yield self._finding(self.words[at], f"the number {name} is used as an address")
-            elif kind and kind[1] == 1 and not is_raw(kind[0]):
-                yield self._finding(self.words[at], f"a place after {name} is read as another type", "review")
+        kind = self._type([name])
+        if kind and not kind[1] and is_integer(kind[0]):
+            yield self._finding(self.words[at], f"the number {name} is used as an address")
+        elif kind and kind[1] == 1 and not is_raw(kind[0]):
+            yield self._finding(self.words[at], f"a place after {name} is read as another type", "review")
 
     def _finding(self, word: Word, text: str, severity: str = "ban") -> Finding:
         return Finding("offset-cast", line_of(self.view, word.start), text, severity)
@@ -349,7 +337,7 @@ def _value(text: str) -> int:
 def casts(
     view: str, function: Function, members: Mapping[str, str], facts: Facts = Facts()
 ) -> Iterator[Finding]:
-    return _Casts(view, function, members, facts).findings()
+    return _Casts(view, function, members, facts.in_function(function.body)).findings()
 
 
 def jumps(view: str, function: Function) -> Iterator[Finding]:

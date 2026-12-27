@@ -138,6 +138,7 @@ class Function:
     parameters: str
     body: str
     words: list[Word] = field(repr=False, compare=False)
+    members: dict[str, tuple[str, int]] | None = field(default=None, repr=False, compare=False)
 
     @cached_property
     def pointers(self) -> dict[str, tuple[str, int]]:
@@ -179,9 +180,58 @@ def _header(words: list[Word], lo: int, brace: int) -> tuple[int, int] | None:
     return None
 
 
+_RECORD = re.compile(r"\b(?:class|struct|union)\s+(\w+)\s*(?:final\s*)?(?::[^;{}]*)?\{")
+
+
+def _fields(words: list[Word], at: int, end: int) -> dict[str, tuple[str, int]]:
+    """Read direct data members. Skip parameter lists, initializers and nested bodies."""
+    fields = {}
+    base = ""
+    head: list[str] = []
+    while at < end:
+        text = words[at].text
+        if text in ("(", "{", "["):
+            at = closing(words, at)
+            if text == "{":
+                if "(" in head or not head:  # inline function or nested record
+                    head.clear()
+                    base = ""
+            else:
+                head.append(text)
+        elif text in (";", ":", ","):
+            decl = head[:head.index("=")] if "=" in head else head
+            if not {"(", "typedef", "using"}.intersection(decl):
+                names = [w for w in decl if w.isidentifier()]
+                if len(names) >= 2:
+                    base = " ".join(names[:-1])
+                if base and names:
+                    # An array already names storage, even when its elements are objects.
+                    fields[names[-1]] = (base + "[]", 0) if "[" in decl else (base, decl.count("*"))
+            head.clear()
+            if text != ",":
+                base = ""
+        elif not _NEEDLESS.fullmatch(text) and text not in ("mutable", "constexpr"):
+            head.append(text)
+        at += 1
+    return fields
+
+
+def _classes(view: str, words: list[Word]) -> dict[str, tuple[int, int, dict[str, tuple[str, int]]]]:
+    """Index member declarations by owner, including the extent of inline methods."""
+    found = {}
+    at = 0
+    for match in _RECORD.finditer(view):
+        while at < len(words) and words[at].start < match.end() - 1:
+            at += 1
+        if at < len(words) and words[at].text == "{" and (end := closing(words, at)) < len(words):
+            found[match[1]] = (match.end(), words[end].start, _fields(words, at + 1, end))
+    return found
+
+
 def functions(view: str) -> Iterator[Function]:
     """Every function that the text defines, also those inside a class."""
     words = words_of(view)
+    classes = _classes(view, words)
     start = at = 0
     while at < len(words):
         text = words[at].text
@@ -195,9 +245,13 @@ def functions(view: str) -> Iterator[Function]:
                 qualified = "".join(w.text for w in words[name - step : name]) + qualified
                 name -= step
             last = words[end].start if end < len(words) else len(view)
+            owner = qualified.rsplit("::", 2)[-2] if "::" in qualified else None
+            if owner is None:
+                owner = next((key for key in reversed(classes)
+                              if classes[key][0] <= words[name].start < classes[key][1]), None)
             yield Function(
                 qualified, words[name].start, view[words[opening].start : words[close].start + 1],
-                view[words[at].start : last + 1], words[at + 1 : end],
+                view[words[at].start : last + 1], words[at + 1 : end], classes[owner][2] if owner in classes else None,
             )  # fmt: skip
             at = end
         if text in (";", "{", "}") or text == ":" and words[at - 1].text in (
