@@ -81,8 +81,10 @@ def _rva(value, where: str) -> int:
     return _uint(value, where)
 
 
-def _text(value, where: str) -> str:
-    require(isinstance(value, str) and value.isprintable() and bool(value.strip()), f"{where}: invalid tag")
+def _text(value, where: str, limit: int = 128) -> str:
+    require(isinstance(value, str) and 0 < len(value) <= limit, f"{where}: expected 1 to {limit} characters")
+    require(value.isprintable() and bool(value.strip()), f"{where}: invalid text")
+    require(not any(token in value for token in ("/*", "*/", "//", "#")), f"{where}: forbidden token")
     return value
 
 
@@ -106,8 +108,8 @@ def _fields(rows, size: int, prefix: str) -> tuple[Field, ...]:
         offset = _rva(row["offset"], at + ".offset")
         require(offset < size and offset not in fields, f"{at}: invalid or duplicate field offset")
         fields[offset] = Field(
-            offset, _text(row["kind"], at + ".kind"),
-            tuple(_scalar(v, at) for v in _list(row["sample_values"], at + ".sample_values")),
+            offset, _text(row["kind"], at + ".kind", limit=64),
+            tuple(_scalar(v, at + ".sample_values") for v in _list(row["sample_values"], at + ".sample_values")),
             _tags(row["changed_in_scenes"], at + ".changed_in_scenes"),
         )
     return tuple(fields.values())
@@ -140,7 +142,7 @@ def load_runtime_evidence(path: str | Path, expected_sha256: str | None = None) 
         table = row["this_vtable_rva"]
         calls[_rva(row["rva"], at + ".rva")].append(CallSample(
             None if table is None else _rva(table, at + ".this_vtable_rva"),
-            tuple(_scalar(v, at) for v in _list(row["args"], at + ".args")),
+            tuple(_scalar(v, at + ".args") for v in _list(row["args"], at + ".args")),
             _scalar(row["ret"], at + ".ret"), _text(row["scene"], at + ".scene"),
         ))
     for i, row in enumerate(_list(data["heap_observations"], "heap_observations")):

@@ -919,15 +919,18 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
   targets inferred from slot displacements and receiver tables are estimates. Ranking rewards
   lifecycle methods, unmatched siblings and call bridges. Code size and reference density
   cost priority, while observed hits and scene coverage add priority.
-- `prepare --runtime-evidence capture.json` uses the same ranking for packet order and breaks
-  wave scheduling ties after dependency counts. Only dossiers for the bound binary receive
+- `prepare --runtime-evidence capture.json` uses the same ranking for packet order. Wave
+  scheduling puts each strongly connected component of callees before its external callers.
+  Rank breaks ties among ready components and within cycles. Only dossiers for the bound binary receive
   observations. No capture is required for ordinary prepare, and neither command uses
   observations for starter synthesis, compiler inputs, matching or verification.
 - Observer JSON requires `schema_version` equal to integer 1, the primary executable's
   `exe_sha256` as 64 hex digits, and three arrays, which may be empty. The optional
   `scenes` catalogue and per-record scene lists contain printable tags. RVAs and field
   offsets are uint32 integers or `0x` hex strings. Sample values are finite numbers,
-  printable strings or null.
+  printable strings or null. Scene names and string samples (including arguments and returns)
+  allow up to 128 characters. Field kinds allow up to 64. All must be nonblank and printable
+  and must exclude `/*`, `*/`, `//` and `#`.
   - `hot_functions` holds one `{rva, hits, scenes, callers}` per reported function.
     Hits are unsigned 64-bit counts and callers are function RVAs.
   - `call_samples` holds `{rva, this_vtable_rva, args, ret, scene}` records.

@@ -52,6 +52,8 @@ def loads_json(data: bytes) -> Any:
 def load_json_file(path: str | os.PathLike[str]) -> Any:
     try:
         return loads_json(Path(path).read_bytes())
+    except RecursionError as error:
+        raise SchemaError(f"{path}: JSON nesting too deep") from error
     except ValueError as error:
         raise SchemaError(f"{path}: {error}") from error
 

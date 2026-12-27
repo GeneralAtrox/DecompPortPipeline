@@ -14,6 +14,7 @@ from core import prepare
 from core.cleanroom import CleanRoomViolation
 from core.codec import SchemaError
 from core.function_mapping import Target, _node, _tables
+from core.louvain import bottom_up_order
 from core.orch import order_tasks
 from core.orch_types import FunctionTask
 from core.runtime_evidence import evidence_for_rva, load_runtime_evidence
@@ -87,6 +88,16 @@ def test_observations_are_read_only_and_indexed(work):
     (("heap_observations", 0, "fields", 0, "kind"), None),
     (("heap_observations", 0, "fields", 0, "sample_values"), [[]]),
     (("heap_observations", 0, "fields", 0, "changed_in_scenes"), [False]),
+    (("scenes",), ["X" * 1048576]),
+    (("hot_functions", 0, "scenes"), ["day//night"]),
+    (("call_samples", 0, "scene"), "X" * 129),
+    (("call_samples", 0, "args"), ["a/*b"]),
+    (("call_samples", 0, "ret"), "a*/b"),
+    (("heap_observations", 0, "fields", 0, "kind"), "k" * 65),
+    (("heap_observations", 0, "fields", 0, "kind"), "int#"),
+    (("heap_observations", 0, "fields", 0, "sample_values"), ["*/ #error MARKER /*"]),
+    (("heap_observations", 0, "fields", 0, "sample_values"), ["v" * 129]),
+    (("heap_observations", 0, "fields", 0, "changed_in_scenes"), ["#error"]),
 ])
 def test_invalid_observations(work, keys, value):
     data = cursor = observer()
@@ -103,6 +114,40 @@ def test_bad_json(work, bad):
     path.write_bytes(bad)
     with pytest.raises(SchemaError):
         load_runtime_evidence(path)
+
+
+@pytest.mark.parametrize("command", ["prepare", "map-functions"])
+def test_deep_json_is_bad_input_before_writing_packets(work, monkeypatch, capsys, command):
+    project = workspace(work)
+    monkeypatch.setattr(prepare, "ZWORD_DEFAULT", work / "absent.exe")
+    path = work / "observer.json"
+    path.write_bytes(b"[" * 4096)
+    assert dp.main([command, "--project", str(project), "--runtime-evidence", str(path)]) == 2
+    error = capsys.readouterr().err
+    assert path.name in error and "Traceback" not in error
+    assert not (project.parent / ".work/prepare").exists()
+    with pytest.raises(SchemaError):
+        load_runtime_evidence(path)
+
+
+@pytest.mark.parametrize("token", ["\r", "\n", "\x00", "\x1f", "\x7f", "/*", "*/", "//", "#"])
+def test_scene_and_sample_tokens(work, token):
+    for key in ("scene", "ret"):
+        data = observer()
+        data["call_samples"][0][key] = f"before{token}after"
+        with pytest.raises(SchemaError):
+            load_runtime_evidence(write(work, data))
+
+
+def test_observer_text_limits_are_inclusive(work):
+    data = observer()
+    data["scenes"] = ["s" * 128]
+    field = data["heap_observations"][0]["fields"][0]
+    field.update(kind="k" * 64, sample_values=["v" * 128])
+    evidence = load_runtime_evidence(write(work, data))
+    result = evidence.heap_observations[128].fields[0]
+    assert evidence.scenes == ("s" * 128,)
+    assert result.kind == "k" * 64 and result.sample_values == ("v" * 128,)
 
 
 def test_hash_required_duplicates_and_clean_room(work):
@@ -192,6 +237,29 @@ def test_ranks_break_only_scheduling_ties():
     a, z = FunctionTask("a"), FunctionTask("z")
     assert order_tasks([z, a]) == [a, z]
     assert order_tasks([caller, a, replace(z, prepare_rank=1)]) == [z, a, caller]
+
+
+def test_hot_caller_waits_for_whole_cycle(work):
+    nodes = [FunctionNode(1, "a", 16, calls=(2,)), FunctionNode(2, "b", 16, calls=(1,)),
+             FunctionNode(16, "d", 16, calls=(1,))]
+    evidence = load_runtime_evidence(write(work, observer()))
+    graph = FunctionMap(nodes, evidence=evidence, exe_sha256=DIGEST)
+    ranks = {row.rva: i for i, row in enumerate(graph.rank_functions())}
+    assert graph.nodes[16].hits == 1000000 and ranks[16] == 0
+    tasks = [FunctionTask(n.name, tuple(graph.nodes[c].name for c in n.calls), prepare_rank=ranks[n.rva])
+             for n in nodes]
+    assert [task.fn_id for task in order_tasks(tasks)] == ["a", "b", "d"]
+    calls = {"a": ["b"], "b": ["a"], "d": ["a"]}
+    assert bottom_up_order(calls) == ["a", "b", "d"]
+    assert bottom_up_order(calls, {"d": 0, "b": 1}) == ["b", "a", "d"]
+
+
+def test_opposing_community_edges_do_not_create_a_function_cycle():
+    calls = {"a1": ["a2", "a3", "b3"], "a2": ["a3"], "a3": [],
+             "b1": ["b2", "b3", "a3"], "b2": ["b3"], "b3": []}
+    for ranks in (None, {"a1": 0}, {"b1": 0}):
+        order = bottom_up_order(calls, ranks)
+        assert all(order.index(c) < order.index(n) for n in calls for c in calls[n])
 
 
 def test_prepare_and_standalone_map_keep_starters_and_other_builds_independent(work, monkeypatch):
