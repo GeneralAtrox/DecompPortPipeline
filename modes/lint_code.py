@@ -189,7 +189,8 @@ def known_type(function: Function, chain: list[str], members: Mapping[str, str])
             return "this", 1
         if found := function.pointers.get(chain[0]):
             return found
-        return (kind, 0) if (kind := function.values.get(chain[0])) else None
+        if kind := function.values.get(chain[0]):
+            return kind, 0
     if (kind := members.get(chain[-1])) is None:
         return None
     return kind.rstrip("*& "), kind.count("*")

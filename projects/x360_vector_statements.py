@@ -194,6 +194,44 @@ class Statements:
         own = self.partner.get(before, 0) - 1 if self.text(before) == ")" else -1
         return own if self.is_name(own) and self.texts[own] not in CONTROL | IN_EXPRESSION | BESIDE else -1
 
+    def member_scope(self, at: int) -> int:
+        """The enclosing bracket, skipping Microsoft's conditional declaration blocks."""
+        brace = self.outer[at]
+        while self.text(brace) == "{" and self.text(brace - 1) == ")":
+            if self.text(self.partner.get(brace - 1, 0) - 1) not in ONLY_IF:
+                break
+            brace = self.outer[brace]
+        return brace
+
+    def _scope_path(self, brace: int) -> tuple[str, ...]:
+        """The namespace and class names up to and including this brace."""
+        path = ()
+        while brace >= 0:
+            head = self.unlabelled(self.top(self.start(brace), brace))
+            head = self.without_arguments(self.without_directions(head), brace)
+            words = [self.texts[at] for at in head]
+            words = words[: words.index(":")] if ":" in words else words
+            key = next((i for i, word in enumerate(words) if word in CLASS or word == "namespace"), None)
+            if key is not None:
+                names = tuple(name for name in words[key + 1 :] if name != "::")
+                path = (names or ("",)) + path
+            brace = self.member_scope(brace)
+        return path
+
+    def constructor_bodies(self, own: int) -> list[int]:
+        """The class declaring this constructor, including an out-of-class definition's path."""
+        if own < 0:
+            return []
+        around = self.member_scope(own)
+        if self.text(own - 1) != "::":
+            return [around] if around >= 0 else []
+        head = self.unlabelled(self.top(self.start(own), own))
+        head = self.unspecified(self.without_arguments(self.without_directions(head), own))
+        path = tuple(self.texts[at] for at in head if self.texts[at] != "::")
+        if head and self.texts[head[0]] != "::":
+            path = self._scope_path(around) + path
+        return [brace for brace in self.bodies(self.text(own)) if self._scope_path(brace) == path]
+
     def bodies(self, name: str) -> list[int]:
         """The `{` of each class with this name."""
         found = []
@@ -202,7 +240,8 @@ class Statements:
                 continue
             while at < len(self.texts) and self.texts[at] not in ("{", ";", ")", "}"):
                 at = self.partner.get(at, at) + 1 if self.texts[at] in ("(", "[") else at + 1
-            found += [at] if self.text(at) == "{" and self.scope(at + 1) == DECLARATIONS else []
+            if self.text(at) == "{" and at in self.partner and self.scope(at) == self.scope(at + 1) == DECLARATIONS:
+                found.append(at)
         return found
 
     def _behind_member(self, at: int) -> int:

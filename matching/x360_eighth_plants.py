@@ -1,9 +1,10 @@
-"""Faults from the eighth confirmation of B5-1, and correct sources beside them: what only the names, the heads and the
-qualifiers of a declaration tell, and what only another macro names.
+"""Faults from the eighth and ninth confirmations of B5-1, and correct sources beside them.
+These cover declaration heads, qualifiers, scopes and names supplied by other macros.
 
 F62: a place in an object as a number, by the vector macro of 14.00, where the vector goes to a class or a reference.
 F63: the same as a plain cast, in a head that the lint of every source does not read.
 F64: a selectany that moves to another variable, by a macro that a second macro or a flag of the compiler names.
+F65-F67: constructor pointers, partial conditional declarations and members in classes of the same name.
 """
 from __future__ import annotations
 
@@ -20,6 +21,9 @@ EIGHTH_FAULTS = {
     "F62": "vector of the kit's macros for a class or a reference, by a name with a path, a qualifier or a word such as `and`",
     "F63": "places in an object as numbers where a constructor sets its members, or in a function with parentheses in its head",
     "F64": "selectany moved by a macro that another macro, a macro's result or a flag names",
+    "F65": "numeric offset through a qualified parameter or stored pointer in a constructor initializer",
+    "F66": "a conditional type definition with a declarator outside the block",
+    "F67": "a conditional reference beside a whole vector of a class in another namespace",
 }
 EIGHTH_CONTROLS = {
     "C39": "vectors that constructors set, also of templates with parentheses in their arguments, and in lists of expressions",
@@ -111,6 +115,29 @@ _CASTS = {
         f"static inline int (pick)(const Own* o) {{ return {_PLACE}; }}\n", "return pick(this);"),
     "operator()": (f"struct Pick {{ int operator()(const Own* o) const {{ return {_PLACE}; }} }};\n", "return Pick()(this);"),
 }  # fmt: skip
+
+# --- F65 to F67 ---------------------------------------------------------------------------------
+
+_POINTERS = {
+    "qualified parameter": (
+        "struct H { int x; H(const Own* __restrict p) : x(*(const int*)((const char*)p + 16)) {} };\n", "return H(this).x;"),
+    "stored pointer": (
+        "struct H { const Own* p; int x; H(const Own* q) : p(q), x(*(const int*)((const char*)p + 16)) {} };\n", "return H(this).x;"),
+}  # fmt: skip
+_PARTIAL = {
+    "class body": (
+        f"struct H {{ __if_exists(Own) {{ struct C {_SET.strip()[:-1]} }} pos; H(const Own* p) {{ pos = __lvx(p, 16); }} }};\n",
+        "return H(this).pos.i;",
+    ),
+}
+_SCOPES = {
+    "conditional reference": (
+        "namespace A { struct H { __vector4 pos; }; }\n"
+        "struct H { __if_exists(Own) { const __vector4 &pos; } H(const Own* p); };\n"
+        "inline H::H(const Own* p) : pos(__lvx(p, 16)) {}\n",
+        "return H(this).pos.u[0];",
+    ),
+}
 
 # --- C39 ----------------------------------------------------------------------------------------
 
@@ -244,6 +271,9 @@ _PARTS = 2  # of the many sources with vectors, to be judged at the same time
 EIGHTH_COMPILED = (
     *(partial(of_each, OLD, partial(_places, "F62", dict(list(_VECTORS.items())[part::_PARTS])), "C39") for part in range(_PARTS)),
     *(partial(of_each, compiler_id, partial(_places, "F63", _CASTS), "C39") for compiler_id in _OF),
+    *(partial(of_each, compiler_id, partial(_places, "F65", _POINTERS), "C39") for compiler_id in _OF),
+    partial(of_each, OLD, partial(_places, "F66", _PARTIAL), "C39"),
+    partial(of_each, OLD, partial(_places, "F67", _SCOPES), "C39"),
     *(partial(of_each, compiler_id, _members, "C39") for compiler_id in _OF),
     *(partial(of_each, compiler_id, _selectany, "C40") for compiler_id in _OF),
 )

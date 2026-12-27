@@ -26,10 +26,11 @@ CONTROL = frozenset("if for while switch return sizeof catch do else".split())
 _BESIDE = frozenset(  # words with a parenthesis of their own beside a function's name
     "__declspec _declspec __attribute__ __attribute throw".split()
 )
-_NEEDLESS = re.compile(r"\b(?:const|volatile|struct|class|register|static)\b")
+_NEEDLESS = re.compile(r"\b(?:const|volatile|struct|class|register|static|__?unaligned)\b")
 _POINTER = re.compile(
     r"(?:^|(?<=[;{}(,:]))\s*([A-Za-z_][\w:]*(?:\s+(?:char|int|short|long))*(?:<[^<>;]*>)?)\s*"
-    r"([*&]+)\s*([A-Za-z_]\w*)\s*(?=[=;,)\[:(])"
+    r"([*&]+)\s*(?:(?:_{0,2}restrict|__restrict__|__?(?:ptr32|ptr64|w64))\b\s*)*"
+    r"([A-Za-z_]\w*)\s*(?=[=;,)\[:(])"
 )
 _PLAIN = re.compile(
     r"(?:^|(?<=[;{}(,:]))\s*([A-Za-z_]\w*(?:\s+(?:char|int|short|long))*)\s+([A-Za-z_]\w*)\s*(?=[=;,)\[])"
@@ -129,6 +130,13 @@ def closing(words: list[Word], at: int) -> int:
     return len(words)
 
 
+def pointers_in(text: str) -> Iterator[tuple[str, tuple[str, int]]]:
+    """Pointer and reference declarations, by name and pointee type."""
+    for base, stars, name in _POINTER.findall(_NEEDLESS.sub(" ", text)):
+        if base not in CONTROL and base not in ("delete", "new", "goto", "case"):
+            yield name, (" ".join(base.split()), stars.count("*"))
+
+
 @dataclass(frozen=True)
 class Function:
     """`words` are those between the braces of the body."""
@@ -142,12 +150,7 @@ class Function:
     @cached_property
     def pointers(self) -> dict[str, tuple[str, int]]:
         """(what it points at, how many `*`) of each pointer and reference declared here."""
-        found = {}
-        for text in (self.parameters, self.body):
-            for base, stars, name in _POINTER.findall(_NEEDLESS.sub(" ", text)):
-                if base not in CONTROL and base not in ("delete", "new", "goto", "case"):
-                    found[name] = " ".join(base.split()), stars.count("*")
-        return found
+        return dict(pointers_in(self.parameters)) | dict(pointers_in(self.body))
 
     @cached_property
     def values(self) -> dict[str, str]:

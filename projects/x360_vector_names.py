@@ -75,7 +75,7 @@ class Names(Statements):
         behind it or began before it: `__if_exists(Own) { Conv } pos;` declares `pos`."""
         end = self.partner.get(self.partner.get(at + 1, at) + 1, 0) - 1
         is_begin = self.text(at - 1) in ("", ";", "{", "}", ":", ")", "else") and not self.is_behind_class(at)
-        return is_begin and self.text(end) in (";", "{", "}", ":")
+        return is_begin and self.text(end) in (";", "{", "}", ":") and not self.is_behind_class(end + 1)
 
     @cached_property
     def _others(self) -> frozenset[str]:
@@ -126,11 +126,9 @@ class Names(Statements):
     def is_vector_member(self, at: int) -> bool:
         """The same for the member at `at` that a constructor sets. Where its class declares it, only that counts:
         another class can have a function of that name."""
-        name, own, around = self.text(at), self.constructor(at), self.outer[at]
-        bodies = self.bodies(self.text(own))
-        bodies = [around] if around in bodies else bodies
-        said = {self._declares(one) for one in self._places[name] if self.outer[self.outermost(one)] in bodies} - {None}
-        return self.is_open and said == {True} if said else self.is_vector(name)
+        bodies = self.constructor_bodies(self.constructor(at))
+        said = {self._declares(one) for one in self._places[self.text(at)] if self.member_scope(self.outermost(one)) in bodies}
+        return self.is_open and said - {None} == {True}
 
     def is_member_of_kit(self, name: str) -> bool:
         return self.is_open and name == _KIT_MEMBER and all(self.text(at - 1) in (".", "->") for at in self._places[name])

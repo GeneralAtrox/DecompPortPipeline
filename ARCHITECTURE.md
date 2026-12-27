@@ -364,7 +364,7 @@ D:\DecompilePipeline\
 │   ├── x360_kit.py              # What the kit's headers give by themselves, without any macro of the project: their lines and their variables; and a source as the compiler reads it behind them
 │   ├── x360_pauses.py           # Whether each db16cyc of a source is in a function whose original has one; one that no code is made of is refused
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 64 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 40 correct inputs it must accept
+│   ├── x360_plants.py           # The 67 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 40 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
 │   ├── x360_confirm_plants.py  # Eleven more, from the third and fourth confirmation and after: neighbours passed beside floats, vectors and returned structures, places outside a variable, also 32 KiB away or outside every section, seven ways past the reader of the source
@@ -375,7 +375,7 @@ D:\DecompilePipeline\
 │   ├── x360_pause_plants.py    # Two more, from the same: a db16cyc in a function whose original has none, vector code where nobody names the function
 │   ├── x360_kit_plants.py       # Four more, from the second to the fourth confirmation of B5-1: definitions that a macro puts into the kit's headers, banned intrinsics that a macro of the kit puts together, casts with a number added, and anything else that the lint refuses
 │   ├── x360_header_plants.py    # Three more, from the fifth to the seventh confirmation of B5-1: casts like those of the kit's vector macros, code in the project's headers, selectany with parentheses around its name or behind a macro
-│   ├── x360_eighth_plants.py   # Three more, from the eighth confirmation of B5-1: vectors for a class or a reference that a path, a qualifier or a word such as `and` tells, casts where a constructor sets its members, selectany behind a macro that another macro or a flag names
+│   ├── x360_eighth_plants.py   # Six more from confirmations eight and nine of B5-1, covering vector destinations, numeric offsets in constructors, conditional declarations, class scopes and selectany behind macros
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── doctor.py                 # (arch, compiler) near-miss diff shape detector & deterministic rewriter

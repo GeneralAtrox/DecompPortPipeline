@@ -86,3 +86,58 @@ def test_only_plain_macros_set_up_the_kit():
     lines = plain_macros(text, SOURCE, {}).split("\n")
     assert [line for line in lines if line.startswith("#define")] == ["#define INITGUID ", "#define _WIN32_WINNT (0x0500)"]
     assert "#undef NOMINMAX" in lines
+
+
+@pytest.mark.parametrize("qualifier", ["__restrict", "restrict", "__unaligned", "__restrict__ volatile"])
+def test_qualified_object_pointer_in_initializer(qualifier):
+    head = f"H(const Own* {qualifier} p)"
+    assert rules("struct H { int x; " + head + " : x(*(const int*)((const char*)p + 16)) {} };") == {"offset-cast"}
+
+
+@pytest.mark.parametrize("pointer", ["p", "this->p"])
+@pytest.mark.parametrize("outside", [False, True])
+def test_initializer_reads_its_own_pointer_member(pointer, outside):
+    head = "H(const Own* q)"
+    init = f" : p(q), x(*(const int*)((const char*){pointer} + 16)) {{}}"
+    definition = head + "; }; inline H::" + head + init if outside else head + init + " };"
+    source = "namespace A { struct H { const char* p; }; } struct H { const Own* p; int x; " + definition
+    assert rules(source) == {"offset-cast"}
+    raw = source.replace("const char*", "const Other*").replace("const Own*", "const char*")
+    assert not rules(raw)
+
+
+def test_initializer_parameter_hides_pointer_member():
+    assert not rules("struct H { const Own* p; int x; H(const char* p) : x(*(const int*)((const char*)p + 16)) {} };")
+
+
+def vector_rules(source):
+    named, made = (
+        project_text(SOURCE, [Chunk(SOURCE, False, 1, source.replace("LOAD", load))], ())
+        for load in ("__lvx(p, 16)", "(*((__vector4*)((char*)(p) + (16))))")
+    )
+    return {finding.rule for finding in expanded_findings(with_vectors(made, named), SOURCE, "", {}, lambda _: ())}
+
+
+@pytest.mark.parametrize("kind", ["struct", "class", "union", "enum"])
+def test_conditional_type_body_still_needs_its_semicolon(kind):
+    body = "item" if kind == "enum" else "int i; void operator=(const __vector4& v) { i = v.u[0]; }"
+    start = "struct Own { __vector4 pos; }; void f(const Own* p) { __if_exists(Own) { "
+    definition = f"{kind} C {{ {body} }}"
+    assert vector_rules(start + definition + " } pos; pos = LOAD; }") == {"offset-cast"}
+    assert not vector_rules(start + definition + "; } __vector4 pos; pos = LOAD; }")
+
+
+@pytest.mark.parametrize("guard", ["__if_exists(Own)", "__if_not_exists(Missing)"])
+@pytest.mark.parametrize("scope", ["", "A::", "inside"])
+def test_constructor_uses_only_its_own_conditional_member(guard, scope):
+    owner = "struct H { " + guard + " { MEMBER pos; } H(const Own* p); }; "
+    other = "struct H { OTHER pos; }; "
+    init = "inline H::H(const Own* p) : pos(LOAD) {}"
+    if scope == "":
+        source = "namespace A { " + other + "} " + owner + init
+    elif scope == "inside":
+        source = other + "namespace A { " + owner + init + " }"
+    else:
+        source = other + "namespace A { " + owner + "} inline A::H::H(const Own* p) : pos(LOAD) {}"
+    assert vector_rules(source.replace("MEMBER", "const __vector4 &").replace("OTHER", "__vector4")) == {"offset-cast"}
+    assert not vector_rules(source.replace("MEMBER", "__vector4").replace("OTHER", "const __vector4 &"))
