@@ -1,0 +1,120 @@
+"""Single instructions of the PlayStation 2's R5900, as far as control flow, constants and masks need them.
+
+capstone has no R5900: it reads the 128-bit loads and stores and the multimedia instructions as
+something else. Everything here works on the 32-bit word itself.
+"""
+from __future__ import annotations
+
+from typing import Iterator, Literal, NamedTuple
+
+from arch.mips import _branch as is_branch, _low as low16, jump_target as jump_target
+
+Flow = Literal["", "branch", "goto", "call", "jump", "return", "computed", "stop"]
+RETURN = 0x03E00008
+SP, GP, RA = 29, 28, 31
+_SPECIAL = frozenset(range(0x40)) - {1, 5, 0x0E, 0x15, 0x1C, 0x1D, 0x1E, 0x1F, 0x35, 0x37, 0x39, 0x3D}
+_REGIMM = frozenset((*range(4), *range(8, 13), 14, *range(16, 20), 24, 25))
+_NO_OPCODE = frozenset((19, 29, 48, 50, 52, 53, 56, 58, 59, 60, 61))
+_FLOAT = frozenset((*range(8), 0x16, 0x18, 0x19, 0x1A, 0x1C, 0x1D, 0x1E, 0x1F, 0x24, 0x28, 0x29,
+                    0x30, 0x32, 0x34, 0x36))  # fmt: skip
+_COP0, _COP1, _COP2 = (0, 4, 8, 16), (0, 2, 4, 6, 8, 16, 20), (1, 2, 5, 6, 8, *range(16, 32))
+# Loads and stores that take a 16-bit offset, and those of them that write a general register.
+LOADS = frozenset((26, 27, 30, *range(32, 40), 55))
+MEMORY = LOADS | {31, *range(40, 48), 49, 51, 54, 57, 62, 63}
+_MMI = frozenset((0, 1, 4, 8, 9, 16, 17, 18, 19, 24, 25, 26, 27, 32, 33, 40, 41, 48, 49, 52, 54, 55, 60, 62, 63))
+_NO_SHIFT = frozenset((*range(0x20, 0x30), 4, 6, 7, 0x0A, 0x0B, 0x14, 0x16, 0x17))
+
+
+def is_valid(word: int) -> bool:
+    """Whether the processor has such an instruction, with zero in the bits that it does not use."""
+    op, rs, rt, last = word >> 26, word >> 21 & 31, word >> 16 & 31, word & 63
+    if op == 0:
+        if last not in _SPECIAL or last in _NO_SHIFT and word >> 6 & 31:
+            return False
+        return last != 8 or not word >> 6 & 0x7FFF
+    if op == 1:
+        return rt in _REGIMM
+    if op in (6, 7, 22, 23):
+        return rt == 0
+    if op == 15:
+        return rs == 0
+    if op == 16:
+        return rs in _COP0
+    if op == 17:
+        return rs in _COP1 and (rs != 16 or last in _FLOAT) and (rs != 20 or last == 0x20)
+    if op == 18:
+        return rs in _COP2
+    return last in _MMI if op == 28 else op not in _NO_OPCODE
+
+
+def flow(word: int) -> Flow:
+    """What comes after the delay slot. `goto` is a branch that is always taken."""
+    op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
+    if op == 0:
+        if word & 63 == 8:
+            return "return" if rs == RA else "computed"
+        return "call" if word & 63 == 9 else ""
+    if op in (2, 3):
+        return "jump" if op == 2 else "call"
+    if op == 1 and rt in (16, 17, 18, 19):
+        return "call"
+    if is_branch(word):
+        always = op in (4, 20) and rs == rt or op in (1, 6, 22) and rs == 0 and (op != 1 or rt in (1, 3))
+        return "goto" if always else "branch"
+    return "stop" if word == 0x42000018 else ""  # eret, which has no delay slot
+
+
+def branch_target(word: int, pc: int) -> int:
+    return (pc + 4 + 4 * low16(word)) & 0xFFFFFFFF
+
+
+def written(word: int) -> int | None:
+    """The general register that an instruction changes; None for none."""
+    op, last = word >> 26, word & 63
+    rd, rt = word >> 11 & 31, word >> 16 & 31
+    if op == 0:
+        found = None if last in (8, 12, 13, 15, 0x11, 0x13, 0x29) or 0x1A <= last <= 0x1B or 0x30 <= last < 0x38 else rd
+    elif op == 3 or op == 1 and rt in (16, 17, 18, 19):
+        found = RA
+    elif 8 <= op <= 15 or op in (24, 25) or op in LOADS:
+        found = rt
+    elif op in (16, 17, 18):
+        found = rt if word >> 21 & 31 in (0, 1, 2) else None
+    else:
+        found = rd if op == 28 else None
+    return found or None
+
+
+def takes_frame(word: int) -> bool:
+    """`addiu sp, sp, -n`, or `daddiu`."""
+    return word >> 16 in (0x27BD, 0x67BD) and bool(word & 0x8000)
+
+
+class Constant(NamedTuple):
+    """An address that a `lui` and a second instruction give, as offsets of the two and its value."""
+
+    high: int
+    low: int
+    value: int
+    is_access: bool  # the second one reads or writes there, rather than computing the address
+
+
+def constants(words: list[int], first: int = 0) -> Iterator[Constant]:
+    """Every pair, by following each `lui` until its register changes. A label may come between the
+    two, so this is what the code most probably means, not a proof."""
+    live: dict[int, tuple[int, int]] = {}
+    for at, word in enumerate(words, first):
+        op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
+        if rs in live and (op in (8, 9, 13, 24, 25) or op in MEMORY):
+            place, high = live[rs]
+            value = high | word & 0xFFFF if op == 13 else (high + low16(word)) & 0xFFFFFFFF
+            yield Constant(4 * place, 4 * at, value, op in MEMORY)
+        register, kept = written(word), None
+        if op == 0 and word & 63 in (0x21, 0x2D):  # an index added to the upper half
+            kept = live.get(rs) if rt not in live else live.get(rt) if rs not in live else None
+        if register in live:
+            del live[register]
+        if register and kept:
+            live[register] = kept
+        if op == 15 and rt:
+            live[rt] = at, (word & 0xFFFF) << 16

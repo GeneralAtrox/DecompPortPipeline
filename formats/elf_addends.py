@@ -74,6 +74,8 @@ def _mips(endian: str, data: bytes, relocs: Sequence[tuple[int, str, int]]) -> l
             addends[position] = _signed(word, 16) << 2
         elif kind in ("R_MIPS_32", "R_MIPS_REL32", "R_MIPS_GPREL32"):
             addends[position] = _signed(word, 32)
+        elif kind == "R_MIPS_DVP_27_S4":  # the address in a DMA tag, in units of 16 bytes
+            addends[position] = word & 0x7FFFFFF0
         elif kind not in ("R_MIPS_NONE", "R_MIPS_JALR"):
             raise FormatError(f"cannot read the addend of {kind} at {offset:#x}")
     for position, _, high in waiting:  # a GOT16 for a global symbol has no LO16

@@ -27,7 +27,7 @@ MAGIC, _ET_REL = b"\x7fELF", 1
 # e_machine: (arch prefix, relocation names), then a suffix for word size and byte order
 _MACHINES = {
     3: ("x86", enums.ENUM_RELOC_TYPE_i386),
-    8: ("mips", enums.ENUM_RELOC_TYPE_MIPS),
+    8: ("mips", {**enums.ENUM_RELOC_TYPE_MIPS, "R_MIPS_DVP_27_S4": 123}),
     20: ("ppc", enums.ENUM_RELOC_TYPE_PPC),
     21: ("ppc", enums.ENUM_RELOC_TYPE_PPC64),
     40: ("arm", enums.ENUM_RELOC_TYPE_ARM),
