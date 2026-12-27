@@ -38,10 +38,19 @@ class Placements:
     ios_pairs: Collection[int] = ()
 
 
-def read_placements(root: Path, build: str) -> Placements:
+def _module_of(root: Path, build: str, path: str) -> str:
+    """The DLL's folder below the build's config that lists the unit, or "" for the game itself."""
+    owner = path.removeprefix("src/") + ":"
+    for splits in sorted((root / "config" / build).glob("*/splits.txt")):
+        if owner in map(str.rstrip, splits.read_text(encoding="utf-8").splitlines()):
+            return splits.parent.name
+    return ""
+
+
+def read_placements(root: Path, build: str, module: str = "") -> Placements:
     """Only global writable objects can place another unit's copy. DTK need not mark the winner 'comdat'."""
     names, shared, wide, narrow = set(), set(), set(), set()
-    for row in symbol_rows(root / "config" / build / "symbols.txt"):
+    for row in symbol_rows(root / "config" / build / module / "symbols.txt"):
         name = row["name"]
         names.add(name)
         if row["type"] != "object" or row["section"].partition("$")[0] not in (".data", ".bss"):
@@ -189,7 +198,7 @@ def _checks(unit: ObjectUnit, source: Source, headers: HeaderPlaces, places: Pla
 
 
 def built_findings(root: Path, path: str, text: str, headers: HeaderPlaces, *, before: str | None = None,
-                   symbols: Callable[[Path, str], Placements] = read_placements) -> tuple[Finding, ...]:
+                   symbols: Callable[[Path, str, str], Placements] = read_placements) -> tuple[Finding, ...]:
     """Inspect available working-tree objects only. A revision must never borrow the checkout's build."""
     source = old = None
     unchanged = {}
@@ -207,8 +216,9 @@ def built_findings(root: Path, path: str, text: str, headers: HeaderPlaces, *, b
                     unchanged = {b + i: a + i for a, b, size in blocks for i in range(1, size + 1)}
             try:
                 unit = load_object(file, build)
-                config = root / "config" / build
-                places = symbols(root, build) if (config / "symbols.txt").is_file() else Placements()
+                module = _module_of(root, build, path)
+                config = root / "config" / build / module
+                places = symbols(root, build, module) if (config / "symbols.txt").is_file() else Placements()
                 ios = _placed_ios(unit, path, config / "splits.txt", places)
                 checks = list(_checks(unit, source, headers, places, ios))
                 # Match the same refusal on the same declarations, even if edits shifted their lines.

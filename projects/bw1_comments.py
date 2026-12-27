@@ -19,6 +19,7 @@ _REASON = (
     r"(?i:match\w*|codegen\w*|quirks?|forc\w+|dummy|regalloc|registers?|schedul\w+|compilers?|optimi\w+"
     r"|e[abcd]x|e[sd]i|e[bs]p|padding|unused|hack\w*|fake\w*|stack|spill\w*)"
 )
+_AFX = r"AFX_(?:DATA_INIT|DATA_MAP|DATA|MSG_MAP|MSG|VIRTUAL)"
 COMMENTS = (
     # // BW1W120 0083a140 BW1M119 0111ca90 (LHCombined Release)
     rf"//\s*{_BUILD}(?::?\s+{_PLACE}{_MAC_FRAGMENT}(?:\s+{_BUILD}:?\s+{_PLACE}{_MAC_FRAGMENT})*)?",
@@ -30,4 +31,13 @@ COMMENTS = (
     # Why a header is included: /* For LHFileLength, struct LHPoint */
     rf"/\*\s*For (?!.*\b{_REASON}\b)(?:0x[0-9a-fA-F]{{1,8}}|{_ITEM}(?:, {_ITEM})*)\s*\*/",
     r"/\*\s*BW1_DECOMP_[A-Z0-9_]+\s*\*/",
+    # What Visual C++ 6's AppWizard and ClassWizard write into an MFC dialog.
+    rf"//\{{\{{{_AFX}\(C\w+\)",
+    rf"//\}}\}}{_AFX}",
+    r"// NOTE: the ClassWizard will add (?:member initialization|DDX and DDV calls|message map macros"
+    r"|member functions|data members) here",
+    r"// \w+\.(?:cpp : implementation|h : header) file",
+    r"// C[A-Z]\w+ (?:dialog|message handlers)",
+    r"/{77}",
+    r"/\*=NULL\*/",
 )
