@@ -332,27 +332,27 @@ def parse_elf_image(
     if reader.header.e_type == "ET_REL":
         raise FormatError("an ELF object, not a linked file; use load_object")
     sections = reader.sections() or dict(_segments(reader, data))
-    tables = list(reader.tables(_SHT_SYMTAB)) or list(reader.tables(_SHT_DYNSYM))
-    symbols = {table: reader.symbols(table, sections) for table in tables[:1]}
+    tables = [*reader.tables(_SHT_SYMTAB), *reader.tables(_SHT_DYNSYM)]
+    arm = reader.header.e_machine == "EM_ARM"
+    relocations = list(reader.tables(_SHT_RELA, _SHT_REL))
+    needed = {reader.headers[i].link for i in relocations}
+    symbols = {i: reader.symbols(i, sections) for i in tables if arm or i == tables[0] or i in needed}
+    # Prefer .symtab for names, but even unnamed ARM functions in either table establish mode.
+    visible = (s for i, rows in symbols.items() for s in rows.values()
+               if (i == tables[0] and s.name) or (arm and s.is_function and
+                   (s.section_index is not None or s.storage_class == "absolute")))
     writes: dict[int, list[RelocSite]] = {}
-    for table in reader.tables(_SHT_RELA, _SHT_REL):
-        link = reader.headers[table].link
-        if link not in symbols:
-            linked = link < len(reader.headers) and reader.headers[link].type in (_SHT_SYMTAB, _SHT_DYNSYM)
-            symbols[link] = reader.symbols(link, sections) if linked else {}
-        _image_fixups(reader, table, sections, symbols[link], writes)
+    for table in relocations:
+        linked = symbols.get(reader.headers[table].link, {})
+        _image_fixups(reader, table, sections, linked, writes)
     reader.check_relocs(sections, writes)
     fixups = ((sections[i].va + s.offset, replace(s, offset=0)) for i in writes for s in writes[i])
     return BinaryImage(
-        format_name=format_name,
-        arch=reader.arch,
-        endianness=reader.endianness,
-        sections=tuple(sections.values()),
-        entry_point=reader.header.e_entry or None,
-        symbols=tuple(s for s in symbols[tables[0]].values() if s.name) if tables else (),
+        format_name=format_name, arch=reader.arch, endianness=reader.endianness,
+        sections=tuple(sections.values()), entry_point=reader.header.e_entry or None,
+        symbols=tuple(visible),
         fixups=tuple(sorted(fixups, key=lambda item: item[0])),
-        build_id=build_id,
-        binary_id=binary_id,
+        build_id=build_id, binary_id=binary_id,
     )
 
 

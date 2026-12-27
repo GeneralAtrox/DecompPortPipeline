@@ -1,4 +1,5 @@
 """Synthetic ELF64 dynamic writes and ELF32 ARM interworking evidence."""
+import struct
 from dataclasses import replace
 
 import pytest
@@ -91,3 +92,58 @@ def test_local_call_with_and_without_self_relocation():
     obj = record(ARM, le(0xEBFFFFFE) + raw[4:], [local])
     assert verify_slice(target, obj).verified
     assert not verify_slice(target, replace(obj, relocs=(replace(local, addend=4),))).verified
+
+
+def _split_symbols(text, syms, section, value):
+    """ELF32 with a named function in .dynsym and the caller in .symtab."""
+    rows = bytes(16) + struct.pack("<IIIBBH", 1, value, 0, 0x12, 0, section)
+    sections = [text, Sec(".dynsym", rows, 0), Sec(".dynstr", b"\0dest\0", 0)]
+    data = bytearray(elf_file(sections, syms, 40, 2))
+    dynsym = struct.unpack_from("<I", data, 32)[0] + 2 * 40
+    struct.pack_into("<I", data, dynsym + 4, 11)  # SHT_DYNSYM
+    struct.pack_into("<4I", data, dynsym + 24, 3, 1, 4, 16)  # link, info, alignment, entry size
+    struct.pack_into("<I", data, dynsym + 40 + 4, 3)  # SHT_STRTAB
+    return bytes(data)
+
+
+@pytest.mark.parametrize("source", ["unnamed-abs", "dyn-internal", "dyn-abs"])
+@pytest.mark.parametrize("arch,kind,word,unlinked", [
+    (ARM, AC, 0xEB000000, 0xEBFFFFFE), (THUMB, TC, 0xF802F000, 0xFFFEF7FF),
+], ids=["arm", "thumb"])
+@pytest.mark.parametrize("path", ["direct", "linked", "direct-json", "linked-json"])
+@pytest.mark.parametrize("case", [
+    pytest.param("wrong", marks=pytest.mark.plant),
+    pytest.param("conflict", marks=pytest.mark.plant), "valid",
+])
+def test_elf_mode_evidence(source, arch, kind, word, unlinked, path, case):
+    thumb = arch == THUMB
+    mode = thumb if case == "valid" else not thumb
+    internal = source == "dyn-internal"
+    section = 1 if internal else 0xFFF1
+    raw = le(word)
+    if internal:
+        raw += le(0xBF004770 if thumb else 0xE12FFF1E, 0x47704770 if mode else 0xE12FFF1E)
+    text = Sec(".text", raw, FLAGS, va=VA)
+    syms = [Sym("entry", 1, VA + thumb, True)]
+    if case == "conflict":
+        syms.append(Sym("alias", section, VA + 8 + thumb, True))
+    if source == "unnamed-abs":
+        syms.append(Sym("", section, VA + 8 + mode, True, True))
+        data = elf_file([text], syms, 40, 2)
+    else:
+        data = _split_symbols(text, syms, section, VA + 8 + mode)
+    image = parse_elf_image(data)
+    # Local BL needs no relocation. An absolute BL can prove its address without a name.
+    obj = (record(arch, raw, []) if internal else
+           record(arch, le(unlinked), [site(kind, name=f"0x{VA + 8:08X}")]))
+    if path.startswith("direct"):
+        target = image.slice_va(VA, len(raw), "entry")
+    else:
+        target = LinkedTarget(image).slice_for(obj, size=len(raw))
+    if path.endswith("-json"):
+        target = SliceRecord.from_json(target.to_json())
+    assert verify_slice(target, obj).verified == (case == "valid")
+    if case == "conflict":
+        assert target.relocs[0].target_name == "ambiguous ARM mode"
+    else:
+        assert target.relocs[0].target_thumb is mode
