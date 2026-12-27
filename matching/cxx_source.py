@@ -243,8 +243,10 @@ class FunctionSource(SourceText):
         found = []
         for start, end in self.split(base_end, hi, ","):
             stars = ""
-            while self.word(start) in ("*", "&", "const"):
-                stars += self.word(start).replace("const", "")
+            while self.word(start) in ("*", "&", "const", "volatile"):
+                qualifier = self.word(start)
+                if qualifier != "const":
+                    stars += " volatile" if qualifier == "volatile" else qualifier
                 start += 1
             if start >= end or self.toks[start].kind != "name":
                 return []
@@ -252,6 +254,13 @@ class FunctionSource(SourceText):
             while after < end and self.word(after) == "[":
                 stars += "[]"
                 after = self.close[after] + 1
+            if self.body_at < lo < self.end_at and after < end and self.word(after) == "(" and self.close[after] == end - 1:
+                # A direct initializer occupies the inside of the pair. Exclude calls like ns::f(x)
+                # and empty parameter lists, which always declare functions.
+                if self.word(start - 1) == "::" or after + 2 == end:
+                    return []
+                found.append((name, base + stars, (after + 1, end - 1)))
+                continue
             if after < end and self.word(after) not in ("=", ":"):
                 return []
             found.append((name, base + stars, (min(after + 1, end), end)))

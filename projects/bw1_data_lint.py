@@ -32,12 +32,20 @@ _LITERAL = re.compile(_VALUE, re.ASCII)
 _CALL = re.compile(r"\b(?!int\b|float\b|double\b|char\b|short\b|long\b)[A-Za-z_]\w*\s*\(")
 _ADDRESS = re.compile(r"(?:0[xX])?[0-9A-Fa-f]{8}")
 _NUMBER = re.compile(rf"(?=[^=]*\bconst\b)(?:(?:{_WORDS}|float|double)\s+)+\w+\s*=(?!=){_VALUE}", re.ASCII)
-# `static Point Centre(0.0f, 1.0f);`: a value stands where a function would have the type of a parameter.
-_CONSTRUCTED = re.compile(r"\w\s*\(\s*(?:[-\"'&]|\.?\d)")
+
+
+def _initializer(d: Decl) -> str | None:
+    """Arguments after k or (k), excluding parentheses in attributes and function pointers."""
+    name = re.escape(d.name)
+    match = re.search(rf"(?:\b{name}|\(\s*{name}(?:\s*\))+)\s*\(", d.head)
+    return d.head[match.end():].lstrip() if match else None
 
 
 def is_variable(d: Decl) -> bool:
-    return d.kind == "data" or d.kind == "function" and d.body is None and bool(_CONSTRUCTED.search(d.head))
+    if d.kind == "function" and d.body is None:
+        # A value stands where a function would have the type of a parameter, as in k((3)).
+        return bool(re.match(r"(?:\(\s*)*(?:[+\"'&-]|\.?\d)", _initializer(d) or ""))
+    return d.kind == "data"
 
 
 def is_folded(d: Decl) -> bool:
@@ -71,7 +79,7 @@ def _class_of(d: Decl) -> str:
 def extern_declaration(d: Decl) -> bool:
     """A forward declaration has neither an assignment nor a direct initializer after its name."""
     return (bool(_EXTERN.search(d.head)) and not _STATIC.search(d.head)
-            and "=" not in d.head and not re.search(rf"\b{re.escape(d.name)}\s*\(", d.head))
+            and "=" not in d.head and _initializer(d) is None)
 
 
 def addressed(source: Source, d: Decl) -> bool:

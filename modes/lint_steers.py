@@ -74,7 +74,8 @@ def _plain_target(fn: TypedFunction, name: str, at: int) -> bool:
             if local == name:
                 kind = "" if fn.word(lo) == "extern" else typ
     # Unknown types may overload assignment. A reference may alias observable storage.
-    return "volatile" not in kind.split() and bool(_SCALAR.fullmatch(kind) or kind.endswith("*"))
+    # A final star denotes ordinary pointer storage even when its pointee is volatile.
+    return kind.endswith("*") or bool(_SCALAR.fullmatch(kind))
 
 
 def _side_effect(fn: TypedFunction, lo: int, hi: int) -> bool:

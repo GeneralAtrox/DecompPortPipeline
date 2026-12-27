@@ -188,11 +188,7 @@ def header_items(wave: LinkedWave) -> LinkedWave:
     for unit in configured_units(wave.root):
         if unit.is_source:
             states.setdefault(unit.name.casefold(), set()).add(unit.state)
-    # A checkout commonly generates edges for only one build, reused for the others.
-    forced = {}
-    for recipes in Ninja(wave.root, {}).edges.values():
-        for key, recipe in recipes.items():
-            forced.setdefault(key, set()).update(recipe.forced_includes)
+    graph = Ninja(wave.root, {})
     consumers = {}
 
     def keep(item):
@@ -206,7 +202,7 @@ def header_items(wave: LinkedWave) -> LinkedWave:
         if path in changed or states.get(key) != {"NonMatching"} or not (wave.root / path).is_file():
             return True
         if path not in consumers:
-            consumers[path] = not headers.isdisjoint(includes.below(path, forced.get(key, ())))
+            consumers[path] = not headers.isdisjoint(includes.below(path, graph.forced_headers(key)))
         if not consumers[path]:
             return False
         return not re.match(r"^\.(?:r?data)(?:\$\S+)? \?\?_R[0-4]", label)

@@ -48,18 +48,24 @@ def folded_number(source, d):
     if not all(p in constants or re.fullmatch(r"(?:\d+\.?\d*|\.\d+)[fF]?", p) for p in parts):
         return False
     for at in source.uses(d):
-        left, right = source.text[:at].rstrip(), source.text[at + len(d.name):].lstrip()
+        left = source.text[:at].rstrip().removesuffix("::").rstrip()
+        right = source.text[at + len(d.name):].lstrip()
         # Peel grouping around the lvalue, but keep function arguments as possible escapes.
-        while left.endswith("(") and right.startswith(")"):
+        while left.endswith("("):
             if re.search(r"\w\s*\($", left) and not re.search(r"\breturn\s*\($", left):
-                return False
+                return False  # a reference argument may escape
+            if not right.startswith(")"):
+                break
             left, right = left[:-1].rstrip(), right[1:].lstrip()
+        if re.search(r"\breturn$", left) and (owner := source.enclosing(at)):
+            # Only the return type matters, not reference parameters or a method's trailing const.
+            result = owner.head.partition("(")[0]
+            if "&" in result and not re.search(r"\bconst\b", result):
+                return False
         if re.search(r"&\s*\w+\s*(?:=\s*\{?|\{)$", left):
             return False  # a reference can write later under another name
         if left.endswith(("&", "++", "--", ",")) or re.match(r"\+\+|--|[-+*/%&|^]?=(?!=)", right):
             return False
-        if re.search(r"\w\s*\($", left):
-            return False  # a reference argument may escape
     return not any(re.search(rf"\b{re.escape(d.name)}\b", body) for _, body in source.macros)
 
 

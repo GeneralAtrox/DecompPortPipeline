@@ -37,6 +37,18 @@ def test_an_authentic_file_is_not_refused(path):
     assert f"authentic {path.name}" not in run_lint_plants(AUTHENTIC).refused_controls
 
 
+@pytest.mark.plant
+@pytest.mark.parametrize("parameter,decl,dead", [
+    ("int x", "X x(0)", False), ("int x", "volatile int x(0)", False),
+    ("", "int x(0)", True), ("", "volatile int *x", True), ("", "int *volatile x", False),
+    ("int x", "int *volatile x", False), ("", "int *volatile *x", True),
+])
+def test_r2_direct_and_pointer_stores(parameter, decl, dead):
+    stores = "x = 0; x = 0;" if "*" in decl else "x = 1; x = 2;"
+    text = f"void F({parameter}) {{ {{ {decl}; {stores} }} }}"
+    assert any("dead-overwrite" in f.text for f in ban_findings(text)) is dead
+
+
 def test_codewarrior_pragmas_and_compilers_are_known():
     assert CODEWARRIOR <= SAFE_PRAGMAS
     places = [place for spec in CATALOGUE.values() for place in spec.places]

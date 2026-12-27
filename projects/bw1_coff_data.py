@@ -63,6 +63,11 @@ def coff_findings(unit: ObjectUnit, source: Source, headers: HeaderPlaces) -> tu
         # VC6 also emits plain _Name for a static. Never borrow a global annotation for a hidden local.
         if private:
             candidates = [d for d in candidates if internal(d)]
+        definitions = [d for d in candidates if not d.in_class]
+        if len(definitions) > 1:
+            found.append(Finding("unplaced-coff-data", definitions[1].start,
+                                 f"{unit.build_id} {symbol.section} {symbol.name}: multiple definitions"))
+            continue
         if candidates and all(addressed(source, d) for d in candidates):
             if placed := next((d for d in candidates if d not in used), None):
                 used.add(placed)

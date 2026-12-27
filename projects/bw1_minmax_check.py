@@ -30,7 +30,7 @@ from core.stamp import short_temp_dir
 from projects.base import AdapterError
 from projects.bw1_change import Change
 from projects.bw1_mac_null import line_guards
-from projects.bw1_mac_source import Source
+from projects.bw1_mac_source import Source, match_close
 from projects.bw1_mac_virtual import truth
 from projects.bw1_project_copy import git_bytes
 
@@ -64,18 +64,33 @@ def _load(root: Path) -> ModuleType | None:
 
 
 _ATOM = r"(?:[A-Za-z_]\w*(?:\s*(?:->|::|\.)\s*\w+|\[[^\];]+\])*|(?:-\s*)?\.?\d[\w.]*)"
-_CAST = r"(?:\(\s*(?:(?:unsigned|signed)\s+)?[\w:]+\s*\)\s*)?"
+_CAST = r"\(\s*(?:(?:unsigned|signed)\s+)?[\w:]+(?:\s*[*&])*\s*\)"
 _CPP_CAST = r"(?:static|reinterpret|const)_cast\s*<\s*[\w:][\w:\s*&]*>\s*\("
-_OPERAND = rf"(?:{_CPP_CAST}\s*{_ATOM}\s*\)|{_CAST}{_ATOM})"
+_OPERAND = rf"(?:(?:{_CPP_CAST}|{_CAST}|\()\s*)*{_ATOM}(?:\s*\))*"
 _IF = re.compile(rf"\bif\s*\(\s*({_OPERAND})\s*([<>]=?)\s*({_OPERAND})\s*\)\s*(\{{)?\s*"
                  rf"({_ATOM})\s*=\s*({_OPERAND})\s*;(?(4)\s*\}})")
-_SELECT = re.compile(rf"({_OPERAND})\s*([<>]=?)\s*({_OPERAND})\s*\?\s*({_OPERAND})\s*:\s*({_OPERAND})")
+_SELECT = re.compile(rf"({_OPERAND})\s*([<>]=?)\s*({_OPERAND})\s*\?\s*({_OPERAND})\s*:\s*({_OPERAND})"
+                     r"(?=\s*(?:[,;:)\]}]|$))")
 
 
 def _plain(text):
-    if cast := re.match(_CPP_CAST, text):
-        text = text[cast.end():-1]
-    return "".join(re.sub(r"^\([^)]+\)\s*", "", text).split())
+    """Peel only whole wrappers. A C cast ends before its operand, a named cast after it."""
+    text = text.strip()
+    while text:
+        if cast := re.match(_CPP_CAST, text):
+            start = cast.end() - 1
+        elif text.startswith("("):
+            start = 0
+        else:
+            break
+        # match_close returns the last index for an unmatched opener. Keep that index past the operand.
+        if text.endswith(")") and match_close(text + " ", start, "(", ")") == len(text) - 1:
+            text = text[start + 1:-1].strip()
+        elif not start and (cast := re.match(_CAST + r"(?=\s*[\w.(\-])", text)):
+            text = text[cast.end():].lstrip()
+        else:
+            break
+    return "".join(text.split())
 
 
 def _extra(code):
@@ -94,9 +109,17 @@ def _extra(code):
         prev = m.start(), m.end(), lhs, rhs, lower
         yield m.start(), m[0], f"clamp -> {'max' if lower else 'min'}({lhs}, {rhs})"
     for m in _SELECT.finditer(code):
-        a, b, left, right = map(_plain, (m[1], m[3], m[4], m[5]))
+        # The first and last tokens may include parentheses around the entire conditional or its caller.
+        start, end = m.span()
+        for _ in range(m[1].count("(") - m[1].count(")")):
+            start = code.index("(", start) + 1
+        for _ in range(m[5].count(")") - m[5].count("(")):
+            end = code.rindex(")", m.start(5), end)
+        if code[start] == "(" and (caller := re.search(r"(\w+|[)\]])\s*$", code[:start])) and caller[1] != "return":
+            continue  # f(y) is not a grouped y
+        a, b, left, right = map(_plain, (code[start:m.end(1)], m[3], m[4], code[m.start(5):end]))
         if a != b and {a, b} == {left, right}:
-            yield m.start(), m[0], "conditional min/max"
+            yield start, code[start:end], "conditional min/max"
 
 
 def _places(source: Source, candidates):

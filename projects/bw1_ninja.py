@@ -17,6 +17,7 @@ from projects.bw1_layout import WINDOWS_BUILDS, CompileTables, SourceTrees
 from projects.ninja_graph import edge_key, read_graph
 
 DEFAULT_UNIT = "Black/Alignment.cpp"
+_FALLBACK_PCH = ("/FIBlackPCH.h", "/YuBlackPCH.h")
 VERSIONS = dict(zip(WINDOWS_BUILDS, ("6.4", "6.4", "6.5", "6.5", "6.5")))
 _VAR = re.compile(r"\$(?:\{([\w.-]+)\}|([\w-]+))")
 _BUILD = re.compile(r"(?:^|/)(BW1W(?:\d+|CI))/", re.I)
@@ -61,6 +62,19 @@ def _argv(text: str) -> tuple[str, ...]:
     if quoted:
         raise AdapterError("unclosed quote in Ninja flags")
     return tuple(args)
+
+
+def _forced_includes(unit: str, flags: tuple[str, ...]) -> tuple[str, ...]:
+    """Both /FIheader and /FI "header" after Ninja expansion and Windows quoting."""
+    args = iter(flags)
+    names = []
+    for flag in args:
+        if flag.startswith("/FI"):
+            name = flag[3:] or next(args, "")
+            if not name:
+                raise AdapterError(f"{unit}: /FI without a header")
+            names.append(name)
+    return tuple(names)
 
 
 @dataclass(frozen=True)
@@ -108,16 +122,7 @@ class Recipe:
 
     @property
     def forced_includes(self) -> tuple[str, ...]:
-        """Both /FIheader and /FI "header" after Ninja expansion and Windows quoting."""
-        flags = iter(self.flags)
-        names = []
-        for flag in flags:
-            if flag.startswith("/FI"):
-                name = flag[3:] or next(flags, "")
-                if not name:
-                    raise AdapterError(f"{self.unit}: /FI without a header")
-                names.append(name)
-        return tuple(names)
+        return _forced_includes(self.unit, self.flags)
 
     @property
     def base_flags(self) -> tuple[str, ...]:
@@ -148,7 +153,7 @@ def _fallback(root: Path, build: str, unit: str, tree: SourceTrees) -> Recipe:
     flags += [f"/DBUILD_VERSION={WINDOWS_BUILDS.index(build)}", f"/DVERSION_{build}", "/DNDEBUG=1",
               "/Zi", "/D_GOLD", "/D_GOLD_", "/G6", *(["/Gy"] if build == "BW1W100" else [])]
     flags += ['/DSOURCE_DIRECTORY="{}"'.format((folder + "\\").replace("\\", "\\\\")),
-              "/FIBlackPCH.h", "/YuBlackPCH.h", rf"/Fpbuild\{build}\src\Black\BlackPCH.pch"]
+              *_FALLBACK_PCH, rf"/Fpbuild\{build}\src\Black\BlackPCH.pch"]
     return Recipe(root, unit, f"MSVC/{version}", "cl.exe", tuple(flags), ntpath.join(folder, Path(unit).name),
                   "|".join(mapping), "blackpch.pdb")
 
@@ -224,6 +229,16 @@ class Ninja:
                 return self._retarget(builder, old, build, recipe.unit)
         return recipe
 
+    def _uses_fallback(self, key: str) -> bool:
+        return not self.edges and key.startswith("black/")
+
+    def forced_headers(self, unit: str) -> set[str]:
+        """Union across generated builds, or the default game recipe without needing path maps."""
+        key = edge_key(unit).removeprefix("src/")
+        if self._uses_fallback(key):
+            return set(_forced_includes(unit, _FALLBACK_PCH))
+        return {name for recipes in self.edges.values() if key in recipes for name in recipes[key].forced_includes}
+
     def for_unit(self, build: str, unit: str = DEFAULT_UNIT) -> Recipe:
         key = edge_key(unit).removeprefix("src/")
         own = self.edges.get(build, {})
@@ -232,7 +247,7 @@ class Ninja:
         for old, recipes in self.edges.items():
             if key in recipes and old in self.trees and build in self.trees:
                 return self._retarget(recipes[key], old, build)
-        if not self.edges and key.startswith("black/"):
+        if self._uses_fallback(key):
             return _fallback(self.root, build, unit, self.trees[build])
         raise AdapterError(f"{build}/{unit}: no proven compile edge")
 

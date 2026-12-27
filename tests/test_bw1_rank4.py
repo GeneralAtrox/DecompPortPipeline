@@ -318,6 +318,58 @@ def test_r1_cpp_cast_clamps(cast):
 
 
 @pytest.mark.plant
+@pytest.mark.parametrize("header", ["BlackPCH.h", "LHTimer.inl"])
+def test_r2_fallback_forced_header(work, header):
+    repo = _Checkout(work)
+    _write(work, {"src/Black/BlackPCH.h": '#include "LHTimer.inl"\n', "src/Black/LHTimer.inl": ""})
+    items = {".text F of Black/Room", ".data ??_R0?AVA@@@8 of Black/Room", ".text G of zlib/inflate.c"}
+    claim = WaveClaim(repo.base, {"src/Black/" + header: "int n;"}, {}, {}, (), {}, {"BW1W120": frozenset(items)})
+    wave = open_wave(work, claim, ("BW1W120",), LintPolicy())
+    assert header_items(wave).items_before["BW1W120"] == {".text F of Black/Room"}
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("function,folds", [
+    ("void F() { ++::Sq; }", False), ("void F() { --(::Sq); }", False),
+    ("void F() { float& r = ::Sq; }", False), ("void F() { float* p = &::Sq; }", False),
+    ("void F() { (::Sq) += 3; }", False), ("float& F() { return Sq; }", False),
+    ("float& C::F() const { return ((::Sq)); }", False), ("float F() { return (Sq + 1); }", True),
+    ("const float& F() { return ::Sq; }", True), ("float F(float& out) { return Sq; }", True),
+])
+def test_r2_float_uses(function, folds):
+    source = Source("a.cpp", "static float Sq = 2.0f; " + function)
+    assert folded_number(source, source.decls[0]) is folds
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("extra", ["extern int (k)(3);", "extern int k((3));", "extern int ((k))(((3)));",
+                                   ADDRESS + "int k;", ADDRESS.replace("00512340", "00512344") + "int k;"])
+def test_r2_duplicate_definition(extra):
+    obj = parse_coff_object(object_bytes("_k", private=False))
+    text = ADDRESS + "int k;\n"
+    headers = placed_in([("a.h", ADDRESS + "extern int k;")])
+    for places in (placed_in([]), headers):
+        assert coff_findings(obj, Source("a.cpp", text + extra), places)
+        assert not coff_findings(obj, Source("a.cpp", text + "extern int (k);"), places)
+    if extra.startswith("extern"):
+        assert lint_bw1_data(extra)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("cast", ["static_cast<int>", "reinterpret_cast<int*>", "const_cast<int*>"])
+def test_r2_grouped_clamp(cast):
+    for bound in (f"{cast}((y))", f"({cast}(((int)(y))))"):
+        assert list(_extra(f"if (x > {bound}) x = y;"))
+        assert list(_extra(f"if (x > y) x = {bound};"))
+        assert list(_extra(f"x < {bound} ? x : y"))
+        assert list(_extra(f"return ({bound} < x ? y : x);"))
+        assert list(_extra(f"return (x < y ? x : {bound});"))
+        assert not list(_extra(f"if (x > {bound} + z) x = y;"))
+        assert not list(_extra(f"x < y ? x : {bound} + z"))
+        assert not list(_extra(f"f({bound}) < x ? y : x"))
+
+
+@pytest.mark.plant
 def test_real_block_static_is_emitted():
     path = "src/Black/InterfaceImmersion.cpp"
     file = BW1_ROOT / "build/BW1W120/src/Black/InterfaceImmersion.o"
