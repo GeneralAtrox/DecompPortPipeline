@@ -166,7 +166,7 @@ class Ninja:
             # The same file can be compiled into several libraries with different switches.
             logical = re.sub(r"^(?:src|obj)/", "", output[found.end():], flags=re.I)
             unit = source.removeprefix("src/") if builder else logical.rsplit(".", 1)[0] + Path(source).suffix
-            values = globals_ | edge.variables | {"in": source, "out": output}
+            values = globals_ | edge.variables | {"in": edge.inputs[0], "out": output}
             if "cflags" not in values:
                 continue
             version = _expand(values.get("compiler_version", "MSVC/" + VERSIONS[build]), values).replace("\\", "/")
@@ -185,7 +185,11 @@ class Ninja:
                 values["pdb"] = next((f[3:] for f in context if f.startswith("/Fd")), "unit.pdb")
             if any(f.startswith(("/Fo", "/Fd", "/Yc", "/YX", "@")) for f in flags):
                 raise AdapterError(f"{unit}: unexpected compiler output or response file")
-            shown = _expand(values.get("cl_src", source), values).strip('"')
+            shown = _expand(values.get("cl_src", edge.inputs[0]), values).strip('"')
+            if not ntpath.dirname(shown) and values.get("cl_up"):
+                # A direct cl_dir edge has include operands relative to its source directory.
+                base = root / Path(source).parent
+                flags = change_folders(flags, lambda path: ntpath.normpath(ntpath.join(str(base), path)))
             pdb = ntpath.basename(_expand(values.get("pdb", "unit.pdb"), values))
             recipe = Recipe(root, unit, version, exe, flags, shown, _expand(values.get("cl6_map", ""), values), pdb)
             if builder:
@@ -248,16 +252,21 @@ class Ninja:
         before, after = self.trees[old], self.trees[new]
         paths = {path.lower(): after.folders[key] for key, path in before.folders.items()
                  if path and after.folders.get(key)}
-        paths[before.released_headers.lower()] = after.released_headers
+        folder = Path(unit).parent.as_posix()
+        paths[before.headers_for(folder).lower()] = after.headers_for(folder)
         pattern = re.compile("|".join(map(re.escape, sorted(paths, key=len, reverse=True))), re.I)
+
+        versions = {original.compiler: wanted.compiler, original.msvc_headers: wanted.msvc_headers}
 
         def swap(text: str) -> str:
             text = pattern.sub(lambda m: paths[m[0].lower()], text.replace(old, new))
-            return re.sub(re.escape(original.compiler).replace("/", r"([\\/])") + r"(?=[\\/]|$)",
-                          lambda m: wanted.compiler.replace("/", m[1]), text, flags=re.I)
+            for source, dest in versions.items():
+                text = re.sub(re.escape(source).replace("/", r"([\\/])") + r"(?=[\\/]|$)",
+                              lambda m: dest.replace("/", m[1]), text, flags=re.I)
+            return text
 
         flags = []
-        relative = Path(unit).parent.as_posix() in after.relative
+        relative = folder in after.relative
         for flag in recipe.flags:
             if flag.startswith("/DBUILD_VERSION="):
                 flag = f"/DBUILD_VERSION={WINDOWS_BUILDS.index(new)}"

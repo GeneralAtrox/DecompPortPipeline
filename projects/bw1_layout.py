@@ -8,7 +8,7 @@ from __future__ import annotations
 import ast
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.schema import BinarySpec
@@ -70,6 +70,10 @@ class SourceTrees:
     folders: dict[str, str]  # folder below src -> original
     released_headers: str
     relative: frozenset[str] = frozenset()
+    module_headers: dict[str, str] = field(default_factory=dict)
+
+    def headers_for(self, folder: str) -> str:
+        return self.module_headers.get(folder, self.released_headers)
 
     @property
     def game(self) -> str:
@@ -89,6 +93,7 @@ def source_trees(root: Path) -> dict[str, SourceTrees]:
             {folder: found.sources[build] for folder, found in originals.items()},
             originals["Black"].headers[build],
             frozenset(folder for folder, found in originals.items() if build in found.relative),
+            {folder: found.headers[build] for folder, found in originals.items() if build in found.headers},
         )
         for build in WINDOWS_BUILDS
     }
@@ -97,6 +102,7 @@ def source_trees(root: Path) -> dict[str, SourceTrees]:
 @dataclass(frozen=True)
 class CompileSettings:
     compiler: str
+    msvc_headers: str
     pch: tuple[str, str, bool] | None  # header, producer source, forced
     embedded_debug: bool
     function_sections: bool
@@ -112,17 +118,8 @@ class CompileTables:
         self.makers = {n.name: n for n in body if isinstance(n, ast.FunctionDef)}
         self.gy, self.debug, self.conditional = {}, {}, set()
         for branch in body:
-            if not isinstance(branch, ast.If):
-                continue
-            for statement in branch.body:
-                match statement:
-                    case ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="append"),
-                                                 args=[ast.Constant(value="/Gy")])):
-                        self.gy[name] = branch.test
-                    case ast.Assign(targets=[ast.Name(id=name)], value=expr):
-                        self.conditional.add(name)
-                        if self._debug_override(name, expr):
-                            self.debug[name] = branch.test
+            if isinstance(branch, ast.If):
+                self._overrides(branch, simple=True)
         self.units = {}
         for lib in getattr(self.values.get("config.libs"), "elts", ()):
             if not isinstance(lib, ast.Dict):
@@ -137,6 +134,28 @@ class CompileTables:
                     name = "LHMultiplayer/" + name
                 key = name.casefold()
                 self.units[key] = (entries, call) if key not in self.units else None
+
+    def _overrides(self, branch: ast.If, *, simple: bool) -> None:
+        # Only the two known, single-condition rewrites can be replayed. An
+        # else or nested condition also depends on the enclosing branch.
+        simple = simple and not branch.orelse
+        for statement in (*branch.body, *branch.orelse):
+            match statement:
+                case ast.If():
+                    self._overrides(statement, simple=False)
+                case ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id=name), attr="append"),
+                                             args=[arg])):
+                    if simple and isinstance(arg, ast.Constant) and arg.value == "/Gy" and name not in self.gy:
+                        self.gy[name] = branch.test
+                    else:
+                        self.conditional.add(name)
+                case ast.Assign(targets=[ast.Name(id=name)], value=expr) if (
+                        simple and name not in self.debug and self._debug_override(name, expr)):
+                    self.debug[name] = branch.test
+                case ast.Assign(targets=targets):
+                    self.conditional.update(ast.unparse(t) for t in targets)
+                case ast.AugAssign(target=t) | ast.AnnAssign(target=t):
+                    self.conditional.add(ast.unparse(t))
 
     @staticmethod
     def _debug_override(name, expr):
@@ -153,6 +172,8 @@ class CompileTables:
         if depth > 12:
             raise ValueError("recursive flag table")
         if isinstance(node, ast.Name):
+            if node.id in self.conditional:
+                raise ValueError(f"unknown flag override for {node.id}")
             if node.id in self.gy:
                 return self._value(self.gy[node.id], build)
             node = self.values.get(node.id)
@@ -163,6 +184,11 @@ class CompileTables:
                        or (isinstance(item, ast.Starred) and self._has_gy(item.value, build, depth + 1))
                        for item in node.elts)
         return False
+
+    def _named(self, name, build, depth=0):
+        if name in self.conditional:
+            raise ValueError(f"conditional assignment to {name}")
+        return build if name == "config.version" else self._value(self.values[name], build, depth + 1)
 
     def _value(self, node, build, depth=0):
         """Only literal data, names and the version selectors used by the tables."""
@@ -176,10 +202,7 @@ class CompileTables:
             case ast.Constant(value=value):
                 return value
             case ast.Name() | ast.Attribute():
-                name = ast.unparse(node)
-                if name in self.conditional:
-                    raise ValueError(f"conditional assignment to {name}")
-                return build if name == "config.version" else read(self.values[name])
+                return self._named(ast.unparse(node), build, depth)
             case ast.JoinedStr(values=parts):
                 return "".join(read(p.value if isinstance(p, ast.FormattedValue) else p) for p in parts)
             case ast.Subscript(value=table, slice=key):
@@ -208,6 +231,8 @@ class CompileTables:
             raise AdapterError(f"{build}/{unit}: unproven configure.py recipe ({error})") from None
 
     def _settings(self, unit: str, build: str) -> CompileSettings:
+        if "config.libs" in self.conditional:
+            raise ValueError("conditional assignment to config.libs")
         lib, call = self.units[unit.casefold()]
         maker = call.func.id
         options = {k.arg: k.value for k in call.keywords}
@@ -238,11 +263,15 @@ class CompileTables:
                 and isinstance(header[1], str) and isinstance(header[2], bool))):
             raise ValueError("invalid compiler or PCH")
         table = ast.unparse(flags)
-        if (table in self.conditional or table == "cflags_lhlog") and table not in self.debug:
+        if table in self.conditional or (table == "cflags_lhlog" and table not in self.debug):
             raise ValueError(f"unknown flag override for {table}")
         embedded = table in self.debug and self._value(self.debug[table], build)
-        gy = self._has_gy(flags, build) or self._has_gy(options.get("extra_cflags"), build)
-        return CompileSettings(version, header, embedded, gy)
+        gy = any((self._has_gy(flags, build), self._has_gy(options.get("extra_cflags"), build)))
+        # ICC uses its own headers alongside those of the configured MSVC linker.
+        msvc = self._named("config.linker_version", build) if version.startswith("ICC/") else version
+        if not msvc.startswith("MSVC/"):
+            raise ValueError("unknown MSVC include version")
+        return CompileSettings(version, msvc, header, embedded, gy)
 
 
 def split_units(root: Path, build: str) -> list[str]:

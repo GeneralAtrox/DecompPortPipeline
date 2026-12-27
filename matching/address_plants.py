@@ -242,12 +242,34 @@ def initializer_slice(name: str, body: bytes, destination: str, addend: int = 0)
     return ObjectUnit("coff", X86, "little", sections, symbols, {1: (site,)}).slice_symbol("_f")
 
 
+def repeated_initializer(name: str, addend: int, body: bytes = b"\xc3") -> SliceRecord:
+    """A pointer to a pair of references to the same local function."""
+    code = bytes.fromhex("6800000000c3")
+    sections = (
+        SectionView(1, ".text", 0, len(code), 0, code, executable=True),
+        SectionView(2, ".rdata", 0, 8, 0, bytes(8), readonly=True),
+        SectionView(3, ".text", 0, len(body) + 1, 0, body + b"\xc3", executable=True),
+    )
+    symbols = (
+        SymbolDef("_f", ".text", 1, 0, 0, len(code), "external", True),
+        SymbolDef("_pair", ".rdata", 2, 0, 0, 8, "static"),
+        SymbolDef(name, ".text", 3, 0, 0, len(body), "static", True),
+        SymbolDef("_next", ".text", 3, len(body), len(body), 1, "external", True),
+    )
+    sites = {1: (RelocSite(1, DIR32, "extern", "_pair"),),
+             2: (RelocSite(0, DIR32, "extern", name), RelocSite(4, DIR32, "extern", name, addend))}
+    return ObjectUnit("coff", X86, "little", sections, symbols, sites).slice_symbol("_f")
+
+
 def address_faults() -> list[tuple[str, str, bool]]:
     """(architecture, name, whether it was rejected as another reference) of each fault."""
     found = []
     reports = [(case.arch, name, verified(case)) for name, case in FAULTS.items()]
     reports += [(PPC, name, _linked(bank)) for name, bank in BANK_FAULTS.items()]
     for family in ("_$E", "$L"):
+        for k in (-1, 1, 2):
+            pair = [repeated_initializer(family + n, k) for n in ("1", "2")]
+            reports.append((X86, f"{family} repeated with addend {k}", verify_slice(*pair)))
         for body, addend in (("c3", -1), ("c3", 1), ("eb00", 0), ("e800000000", 0),
                              ("e900000000", 0), ("0f8400000000", 0)):
             left = initializer_slice(family + "1", bytes.fromhex(body), "_good", addend)
@@ -267,4 +289,6 @@ def address_controls() -> dict[str, bool]:
     for family in ("_$E", "$L"):
         pair = [initializer_slice(family + n, b"\xeb\x00", "_good") for n in ("1", "2")]
         found[f"{family} same branch destination"] = verify_slice(*pair).verified
+        pair = [repeated_initializer(family + n, 0) for n in ("1", "2")]
+        found[f"{family} repeated initializer"] = verify_slice(*pair).verified
     return found | {"public variable in `.bss`": not is_static}

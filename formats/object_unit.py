@@ -136,6 +136,7 @@ class _Walk:
     end: int
     name: str
     seen: set[tuple[int, int]] = field(default_factory=set)
+    initializers: dict[str, RelocSite] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, eq=False)
@@ -339,6 +340,10 @@ class ObjectUnit:
         is_local = symbol is None or is_static
         if not is_local and (depth or not section.readonly):
             return RelocSite(offset, kind, target_kind, name, addend)
+        # Only a completed expansion can supply the body of a later reference.
+        # A back edge still hits seen while its initializer is being described.
+        if local_label and (prior := walk.initializers.get(name)):
+            return dataclasses.replace(prior, offset=offset, kind=kind, addend=addend)
         if (section.index, low) in walk.seen or depth >= _MAX_DEPTH:
             return RelocSite(offset, kind, "unexpanded", name, addend, is_local=is_static)
         walk.seen.add((section.index, low))
@@ -347,10 +352,13 @@ class ObjectUnit:
         if nested and has_adapter(self.arch):
             content = get_adapter(self.arch).mask_relocs(content, nested)
         encoded = base64.b64encode(content).decode("ascii")
-        return RelocSite(
+        site = RelocSite(
             offset, kind, target_kind, name, addend, encoded, nested, is_local=is_static,
             target_section=section.name if local_label else None,
         )
+        if local_label:
+            walk.initializers[name] = site
+        return site
 
     def _covering(self, index: int, address: int) -> SymbolDef | None:
         symbols = self._layout.get(index, [])

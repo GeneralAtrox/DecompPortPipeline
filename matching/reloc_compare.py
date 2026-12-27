@@ -209,6 +209,9 @@ class RelocComparer:
         c_name = without_local_index(compiled.target_name)
         t_address, c_address = stated_address(t_name), stated_address(c_name)
         left, right = _INIT.fullmatch(t_name), _INIT.fullmatch(c_name)
+        # A cycle, depth cutoff or older slice supplies no extent for this addend.
+        if (left or right) and "unexpanded" in kinds:
+            return "unproven: " + wrong
         numbered_code = "code" in kinds and (left or right)
         if (left or right) and (numbered_code or any(n.startswith(("_$S", "_$E")) for n in (t_name, c_name))):
             # The loader expands local bodies and slots. Numbering alone proves

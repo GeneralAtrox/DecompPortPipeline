@@ -1,14 +1,20 @@
 """Regression tests for BW1 generated inputs and Mac module evidence."""
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
+from core.header_opened import preprocessed
+from core.header_snapshot import create_snapshot
 from core.onboard import open_binary
 from core.schema import ProjectConfig
+from matching.multi_ver import run_compiler
 from projects.base import AdapterError
 from projects.bw1_adapter import Bw1Adapter
-from projects.bw1_build_plants import CONFIGURE, NINJA, TREES, build_tables
-from projects.bw1_layout import BW1_ROOT, MAC_BUILDS, source_trees
+from projects.bw1_build_plants import CONFIGURE, LAYOUT, NINJA, TREES, build_tables
+from projects.bw1_compile import UnitCompiler
+from projects.bw1_layout import BW1_ROOT, MAC_BUILDS, WINDOWS_BUILDS, source_trees
 from projects.bw1_ninja import Ninja
 from tests.test_bw1_mac_crosscheck import check, edit, small, totem, with_totem, write
 
@@ -110,3 +116,73 @@ def test_lhwin_live_caller_requires_review_for_null_but_permits_inlined(small, s
         assert ("unjustified-null: Atan2Positive" in done.stdout) == (word == "null"), done.stdout
         if word == "null":
             assert "functions with a Mac address call it" in done.stdout
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("branch", [
+    "else:", "elif other:", "else:\n    if nested:", "else:\n    if nested:\n        pass\n    else:",
+])
+@pytest.mark.parametrize("assignment", ['audio_version = "MSVC/7.0"', 'cflags_audio = ["/O1"]'])
+def test_conditional_recipe_refused(work, branch, assignment):
+    indent = "        " if "\n" in branch else "    "
+    text = CONFIGURE + f"if unknown:\n    pass\n{branch}\n{indent}{assignment}\n"
+    (work / "configure.py").write_text(text, encoding="utf-8")
+    (work / "build.ninja").write_text(NINJA, encoding="utf-8")
+    with pytest.raises(AdapterError, match="unproven"):
+        Ninja(work, TREES).for_unit("BW1W120", "LHAudio/File.cpp")
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("build, unit, operand", [
+    ("BW1W120", "Lionhead/Log.cpp", "Log.cpp"),
+    ("BW1W130", "Black/Other.cpp", r"src\Black\Other.cpp"),
+])
+def test_relative_operand_reaches_compiler_in_staging_folder(work, build, unit, operand):
+    (work / "configure.py").write_text(CONFIGURE + LAYOUT, encoding="utf-8")
+    ninja = NINJA.replace("cl6_map = src", f"cl6_map = {work / 'src'}")
+    (work / "build.ninja").write_text(ninja, encoding="utf-8")
+    roots = (work / "src", work / "include files")
+    for root in roots:
+        root.mkdir()
+        (root / "test.h").touch()
+    snapshot = create_snapshot(work, "wave", roots, ())
+    with patch("matching.bench_5ver.load_object"), UnitCompiler(work, snapshot) as compiler:
+        job = compiler.job_of(build, unit)
+    stage = work / "stage"
+    stage.mkdir()
+
+    def observe(command, *, cwd, **kwargs):
+        assert command.count(operand) == 1 and cwd == stage
+        assert (cwd / operand).read_bytes() == b"__FILE__"
+        assert str(snapshot / "headers/include files") in command
+        if "/c" in command:
+            assert command[command.index("/c") + 1] == operand
+            (cwd / "work.obj").touch()
+        return SimpleNamespace(returncode=0)
+
+    with patch("matching.multi_ver.SandboxExec.run", side_effect=observe):
+        assert preprocessed(job, b"__FILE__", stage) == (b"", "")
+        assert run_compiler(job, b"__FILE__", stage) == stage / "work.obj"
+
+
+@pytest.mark.plant
+def test_real_module_headers_and_icc_include_versions():
+    if not (BW1_ROOT / "build.ninja").is_file():
+        pytest.skip("BW1 checkout unavailable")
+    graph = Ninja(BW1_ROOT, source_trees(BW1_ROOT))
+    for build in WINDOWS_BUILDS:
+        log = graph.for_unit(build, "Lionhead/LHLog/ver4.0/LHVersion.cpp")
+        audio = graph.for_unit(build, "Lionhead/LHAudio/ver7.0/LHAudioBank.cpp")
+        icc = graph.for_unit(build, "Lionhead/LH3DLib/development/LH3DP3.cpp")
+        log_path = {"BW1W100": r"c:\dev\libs\lhall\released\headers",
+                    "BW1W120": r"C:\dev\Libs\LHALL\RELEASED\Headers",
+                    "BW1W130": r"C:\dev\Libs\LHALL\RELEASED\Headers"}.get(build, r"c:\DEV\LIBS\LHALL\RELEASED\HEADERS")
+        for recipe in (audio, graph.pch_builder(build, audio), log):
+            expected = log_path if recipe is log else r"C:\DEV\LIBS\LHALL\RELEASED\HEADERS"
+            assert expected in recipe.flags, (build, recipe.unit)
+            assert rf"src\LHALL\Released\Headers={expected}" in recipe.path_map
+        version = "6.4" if build in ("BW1W100", "BW1W110") else "6.5"
+        assert [f for f in icc.flags if "compilers/MSVC/" in f] == [f"build/compilers/MSVC/{version}/include"]
+        assert "build/compilers/ICC/5.0.1/include" in icc.flags
+        if build in ("BW1W120", "BW1W130"):
+            assert log.source == "LHVersion.cpp"

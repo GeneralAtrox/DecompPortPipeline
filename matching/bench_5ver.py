@@ -5,6 +5,7 @@ The host's load is measured beside it, and under a heavy one no verdict is given
 """
 from __future__ import annotations
 
+import ntpath
 import statistics
 import time
 from pathlib import Path
@@ -12,9 +13,11 @@ from typing import Sequence
 
 import psutil
 
+from core.header_escape import absolute_folders
 from core.stamp import hash_file
 from formats import load_object
 from matching.multi_ver import CompileJob, verify_builds
+from projects.base import AdapterError
 from projects.bw1_layout import BW1_ROOT as BW1, source_trees
 from projects.bw1_ninja import DEFAULT_UNIT, VERSIONS as BW1_BUILDS, Ninja, Recipe
 
@@ -34,9 +37,19 @@ def compile_job(build: str, recipe: Recipe, symbol: str = SYMBOL, *, prebuilt: b
     root = recipe.root
     target = load_object(root / "build" / build / "obj" / Path(DEFAULT_UNIT).with_suffix(".o"), build)
     pch = recipe.pch_path if prebuilt else None
+    flags, source_name, cwd = recipe.job_flags(), Path(recipe.unit).name, root
+    if not ntpath.isabs(recipe.source):
+        # Keep the operand literal for __FILE__. Both CL and its preprocessor
+        # run in the staging folder, so resolve the checkout's includes first.
+        source_name, cwd = recipe.source, None
+        parts = source_name.replace("\\", "/").split("/")
+        if (any(part in ("", ".", "..") for part in parts) or ":" in source_name
+                or source_name.startswith(("-", "@")) or not source_name.lower().endswith((".cpp", ".c", ".cxx"))):
+            raise AdapterError(f"{build}/{recipe.unit}: unsupported relative source {source_name!r}")
+        flags = tuple(source_name if f == "{src}" else f for f in absolute_folders(flags, root))
     return CompileJob(
-        recipe.toolchain, recipe.job_flags(), hash_file(pch) if pch else "", target.slice_symbol(symbol),
-        source_name=Path(recipe.unit).name, env={"CL6_MAP": recipe.path_map}, working_dir=root,
+        recipe.toolchain, flags, hash_file(pch) if pch else "", target.slice_symbol(symbol),
+        source_name=source_name, env={"CL6_MAP": recipe.path_map}, working_dir=cwd,
         support_files=(pch.parent / recipe.pdb,) if pch else (),
     )
 

@@ -2,8 +2,9 @@
 from pathlib import Path
 from unittest.mock import patch
 
+from matching.bench_5ver import compile_job
 from projects.base import AdapterError
-from projects.bw1_layout import SourceTrees, binary_specs
+from projects.bw1_layout import SourceTrees, binary_specs, source_trees
 from projects.bw1_ninja import Ninja
 from projects.bw1_split_inputs import DTK, first_with
 
@@ -25,7 +26,7 @@ build build\BW1W110\src\Black\Alignment.o: cl_label src\Black\Alignment.cpp
 build build\BW1W110\src\Black\Other.o: cl_label src\Black\Other.cpp
   compiler_version = ICC\5.0.1
   cl_exe = icl.exe
-  cflags = $base /Qvc6 /DOTHER=1
+  cflags = $base /Qvc6 /DOTHER=1 /I build/compilers/MSVC/6.4/include /I build/compilers/ICC/5.0.1/include
 build build\BW1W120\src\Black\Other.o: cl_label src\Black\Other.cpp
   compiler_version = MSVC\6.5
   cflags = /DVERSION_BW1W120 /G6
@@ -34,7 +35,9 @@ build build\BW1W110\src\Lionhead\File.obj: cl_label src\Lionhead\File.cpp
 build build\BW1W110\src\LHAudio\File.obj: cl_label src\Lionhead\File.cpp
   cflags = $base /GX /DTARGET_LHFILE
 build build\BW1W110\src\Lionhead\Log.o: cl_label src\Lionhead\Log.cpp
-  cflags = $base /Zi /FIL.h /YuL.h /Fpbuild\BW1W110\L.pch /I MSVC\6.4\include
+  cl_src = C:\Old\Lionhead\Log.cpp
+  cl6_map = src\LHALL\Released\Headers=C:\Headers
+  cflags = $base /I C:\Headers /Zi /FIL.h /YuL.h /Fpbuild\BW1W110\L.pch /I MSVC\6.4\include
 build build\BW1W110\src\Unknown.o: cl_label src\Unknown.cpp
   cflags = $base /Zi
 """
@@ -46,6 +49,8 @@ log_pch = PrecompiledHeader("L.h", "src/L.cpp") if log_version != "MSVC/7.0" els
 if log_version == "MSVC/7.0":
     cflags_lhlog = ["/Z7" if flag == "/Zi" else flag for flag in cflags_lhlog]
 config.libs = [
+    {"lib": "Intel", "compiler_version": "ICC/5.0.1", "cflags": cflags_icc,
+     "objects": [Object(Matching, "Black/Other.cpp")]},
     {"lib": "LHLog", "compiler_version": log_version, "cflags": cflags_lhlog,
      "objects": [Object(Matching, "Lionhead/Log.cpp", pch=log_pch)]},
     {"lib": "LHAudio", "compiler_version": audio_version, "cflags": cflags_audio,
@@ -53,6 +58,47 @@ config.libs = [
 ]
 """
 TREES = dict.fromkeys(("BW1W110", "BW1W120"), SourceTrees({"Black": r"C:\Old\Black"}, r"C:\Headers"))
+
+
+LAYOUT = r"""
+VERSIONS = ("BW1W100", "BW1W110", "BW1W120", "BW1W130", "BW1WCI")
+SOURCE_TREES = game = library = released_headers = paths = None
+class OriginalDirectory:
+    def __init__(self, folder, headers, relative=()):
+        self.sources = {v: folder for v in VERSIONS}
+        self.headers = {v: headers if v == "BW1W120" else r"C:\Headers" for v in VERSIONS}
+        self.relative = relative
+ORIGINAL_SOURCE_DIRECTORIES = {
+    "Black": OriginalDirectory(r"C:\Old\Black", r"C:\Game\Headers"),
+    "Lionhead": OriginalDirectory(r"C:\Old\Lionhead", r"C:\Log\Headers", ("BW1W120",)),
+}
+"""
+
+
+def recipe_faults(root: Path) -> dict[str, bool]:
+    config = root / "configure.py"
+    config.write_text(CONFIGURE + LAYOUT, encoding="utf-8")
+    ninja = Ninja(root, source_trees(root))
+    log = ninja.for_unit("BW1W120", "Lionhead/Log.cpp")
+    icc = ninja.for_unit("BW1W130", "Black/Other.cpp")
+    with patch("matching.bench_5ver.load_object"):
+        job = compile_job("BW1W120", log, prebuilt=False)
+    faults = {
+        "log took game headers": r"C:\Log\Headers" not in log.flags or not log.path_map.endswith(r"=C:\Log\Headers"),
+        "ICC kept old MSVC headers": "build/compilers/MSVC/6.5/include" not in icc.flags,
+        "log lost relative source": "Log.cpp" not in job.flags or job.working_dir is not None,
+    }
+    for branch, assignment in (("else:", 'audio_version = "MSVC/7.0"'),
+                               ("elif other:", 'cflags_audio = ["/O1"]')):
+        config.write_text(CONFIGURE + f"if unknown:\n    pass\n{branch}\n    {assignment}\n", encoding="utf-8")
+        try:
+            Ninja(root, TREES).for_unit("BW1W120", "LHAudio/File.cpp")
+        except AdapterError:
+            ignored = False
+        else:
+            ignored = True
+        faults[f"ignored {branch} override"] = ignored
+    return faults
 
 
 def build_tables(root: Path) -> tuple[dict[str, bool], dict[str, bool]]:
@@ -115,4 +161,4 @@ def build_tables(root: Path) -> tuple[dict[str, bool], dict[str, bool]]:
     (tools / "dtk").unlink()
     with patch("sys.platform", "darwin"):
         controls["alternate dtk"] = first_with(root, root, DTK) == tools / "dtk.exe"
-    return faults, controls
+    return faults | recipe_faults(root), controls

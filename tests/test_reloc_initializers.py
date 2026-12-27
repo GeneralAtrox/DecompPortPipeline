@@ -5,7 +5,7 @@ import pytest
 
 from formats import load_object
 from formats.coff_object import parse_coff_object
-from matching.address_plants import initializer_slice
+from matching.address_plants import initializer_slice, repeated_initializer
 from matching.fast_verify import verify_slice
 from matching.plants import _initializer
 from matching.reloc_compare import stated_address
@@ -78,3 +78,38 @@ def test_spellwater_thunk(build, original, made):
     site = compiled.relocs[-1]
     bad = replace(site, target_relocs=site.target_relocs[:-1])
     assert not verify_slice(target, replace(compiled, relocs=(*compiled.relocs[:-1], bad))).verified
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("family", ["$L", "_$E"])
+def test_repeated_initializer_bounds(family):
+    results = []
+    for k in (-1, 0, 1, 2):
+        a, b = (repeated_initializer(family + n, k) for n in ("1", "2"))
+        results.append((k, verify_slice(a, b).verified, verify_slice(a, a).verified))
+    assert results == [(k, k == 0, k == 0) for k in (-1, 0, 1, 2)]
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("family", ["$L", "_$E"])
+def test_repeated_initializer_proves_each_nested_destination(family):
+    a, b = (repeated_initializer(family + n, 1, b"\xeb\x00") for n in ("1", "2"))
+    assert verify_slice(a, b).verified
+    parent, = b.relocs
+    first, second = parent.target_relocs
+    assert first.target_relocs == second.target_relocs and second.target_relocs
+    wrong = replace(second.target_relocs[0], target_name="_other")
+    for bad in (replace(second, target_relocs=(wrong,)),
+                replace(second, target_kind="unexpanded", target_const_bytes_b64=None, target_relocs=())):
+        changed = replace(parent, target_relocs=(first, bad))
+        assert not verify_slice(a, replace(b, relocs=(changed,))).verified
+
+
+@pytest.mark.plant
+def test_initializer_cycle_terminates_without_proving_a_missing_extent():
+    caller = Sec(".text", b"\x68\0\0\0\0\xc3", COFF_TEXT, ((1, 1, 6),))
+    loop = Sec(".text", caller.data, COFF_TEXT, ((1, 1, 6),))
+    symbols = [Sym("_f", 1, 0, True), Sym("$L1", 2, 0, True, True)]
+    record = parse_coff_object(coff_object([caller, loop], symbols)).slice_symbol("_f")
+    assert record.relocs[0].target_relocs[0].target_kind == "unexpanded"
+    assert not verify_slice(record, record).verified
