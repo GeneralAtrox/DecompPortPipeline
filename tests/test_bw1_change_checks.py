@@ -61,6 +61,39 @@ def test_type_macro_keeps_shared_specifiers_and_offsets(prefix, declarators):
     assert [f.text.partition(":")[0] for f in lint_bw1_data(source.whole)] == expected
 
 
+@pytest.mark.parametrize("statement, name", [
+    ("static EXPORT(float) (*Ptr);", "Ptr"), ("static EXPORT(float) (*Table[4]);", "Table"),
+    ("EXPORT(float) (*Ptr);", "Ptr"), ("static EXPORT(Point) (*Ptr);", "Ptr"),
+])
+def test_uninitialized_pointer_after_type_macro(statement, name):
+    source = Source("Room.cpp", statement)
+    (d,) = source.decls
+    assert (d.kind, d.name, d.params) == ("data", name, None)
+    assert MissingChecks.bare_of(source, source.path) == [(d, "error")]
+    (finding,) = lint_bw1_data(statement)
+    assert (finding.rule, finding.text.partition(":")[0]) == ("unannotated-data", name)
+
+
+def test_imports_before_type_macros_need_no_address():
+    source = Source("Room.h", """extern __declspec(dllimport) EXPORT(int) Count;
+__declspec(dllimport) EXPORT(int) Read();
+__declspec(align(16)) __declspec( dllimport ) EXPORT(int) More();
+""")
+    assert [(d.kind, d.name) for d in source.decls] == [("data", "Count"), ("function", "Read"), ("function", "More")]
+    assert all("dllimport" in d.head and "align" not in d.head for d in source.decls)
+    assert not MissingChecks.bare_of(source, source.path)
+
+
+def test_decorator_before_ordinary_type_preserves_specifiers():
+    source = Source("Room.h", """extern const ALIGN(16) volatile int Cache[4];
+class Room { inline virtual DECOR(api) int Width(); };
+""")
+    cache, width = source.decls
+    assert " ".join(cache.head.split()) == "extern const volatile int Cache[4]"
+    assert cache.offset + cache.head.index("Cache") == source.text.index("Cache")
+    assert width.qualified() == "Room::Width" and width.virtual and is_inline_decl(width)
+
+
 def test_type_macro_preserves_folding_and_function_specifiers():
     source = Source("Room.h", """static const EXPORT(float) Scale = 2.0f;
 static const EXPORT(int) Count = 2;
@@ -141,6 +174,7 @@ def test_wrapped_type_macro_keeps_offsets_and_separates_calls():
     ("static int Count;", "int Count = 1;", False),
     ("extern int Count;", "static int Count = 1;", False),
     ("extern int Count;", "static DECOR(api) EXPORT(int) Count = 1;", False),
+    ("extern int Cache[4];", "#define ALIGN(n) __declspec(align(n))\nstatic ALIGN(16) int Cache[4];", False),
     ("extern int Count;", "int Count = 1;", True),
     ("extern EXPORT(float) const Count;", "float const Count = 1;", True),
 ])

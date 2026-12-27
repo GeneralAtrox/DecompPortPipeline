@@ -114,6 +114,9 @@ _SOURCES = {  # what stands in a source, and the variables in it that need an ad
     "a macro without `;`": (_MACROS, ("AfterCppMacro", "BesideCppMacro")),
     "a type macro": ("EXPORT(float) SneakyFirst, SneakySecond = 1.0f;\nEXPORT(int) Uno, Dos;\n", ("SneakyFirst", "SneakySecond", "Uno", "Dos")),
     "a type macro before parentheses": (_PARENTHESIZED, ("SneakyHook", "SneakyRows", "SneakyParen", "SneakyBare", "HookA", "HookB")),
+    "uninitialized pointers": ("static EXPORT(float) (*Ptr);\nstatic EXPORT(float) (*Table[4]);\n", ("Ptr", "Table")),
+    "a known type alone": ("EXPORT(float) (*Ptr);\n", ("Ptr",)),
+    "a decorator beside a header extern": ("#define ALIGN(n) __declspec(align(n))\nstatic ALIGN(16) int Cache[4];\n", ("Cache",)),
     "specifiers and a type macro": (_SPECIFIERS, ("SneakyStatic", "SneakyConst", "FoldedConst", "MultiA", "MultiB", "StaticHook")),
     "attributes, stacked macros and qualifiers": (_DECORATED, ("X", "Y", "Attr", "Aligned", "Standard", "Z")),
     "wrapped and nested pointers": (_NESTED, ("Wrapped", "Grid", "Inner", "Hook", "First", "SecondGrid")),
@@ -137,6 +140,8 @@ public:
 };
 extern EXPORT(int) ExtA, ExtB;
 extern EXPORT(float) (*ExtHookA)(int), (*ExtHookB)(int);
+extern __declspec(dllimport) EXPORT(int) Count;
+__declspec(dllimport) EXPORT(int) Read();
 // BW1W120 00500068 BW1M119 null
 extern EXPORT(int) PlacedExt;
 inline EXPORT(float) InlFn() { return 0.0f; }
@@ -148,13 +153,17 @@ _IN_HEADER = ("Room::AfterMacroNoSemi()", "Room::AfterExport()", "SneakyExtern",
 def declarations(repo: Path) -> Table:
     """What the scanner has to see behind a comma, a macro without a semicolon and an `#ifdef` with two heads."""
     _git(repo, "init", "-q")
-    _commit(repo, "start", {M119: ".Known__Fv = .code0:0x01000000; // type:function size:0x4 scope:local\n", ROOM_H: "\n"})
+    _commit(repo, "start", {M119: ".Known__Fv = .code0:0x01000000; // type:function size:0x4 scope:local\n", ROOM_H: "\n",
+                            "src/Black/Other.h": "// BW1W120 00500000 BW1M119 null\nextern int Cache[4];\n"})
     files = {f"src/Black/Case{n}.cpp": text for n, (text, _) in enumerate(_SOURCES.values())}
     _commit(repo, "change", files | {ROOM_H: _HEADER, ROOM_CPP: "EXPORT(int) PlacedExt = 5;\n"})
     code, output = _run(repo, "--no-callees", "--range", "start..change")
     said = {(m[1], m[2]) for line in _lines(output, "ERROR") if (m := re.match(r"  src/Black/(\S+?):\d+: missing-address: (.*?): no `", line))}
     faults, controls = {"unseen declarations: a change that passes": code != 1}, {}
-    data = [d.qualified() for d in Source(ROOM_H, _HEADER).decls if d.kind == "data" and d.scope == ("Room",)]
+    header = Source(ROOM_H, _HEADER).decls
+    data = [d.qualified() for d in header if d.kind == "data" and d.scope == ("Room",)]
+    faults["lost imports before type macros"] = {d.name for d in header if "dllimport" in d.head} != {"Count", "Read"}
+    controls["imported data and function need no address"] = not re.search(r"missing-address: (?:Count|Read)\b", output)
     faults["members after a type macro"] = data != ["Room::SneakyH1", "Room::SneakyH2", "Room::StatMember"]
     faults["an inline function after a type macro"] = not any("missing-address: InlFn():" in line for line in _lines(output, "REVIEW"))
     faults["chained dereference call taken for a variable"] = bool(Source(ROOM_CPP, "WRITE_SAFE(a)(*b);").decls)

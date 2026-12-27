@@ -120,8 +120,8 @@ def _array_pointers(rest, parts):
     return rest
 
 
-def _parenthesized(argument, rest):
-    """MACRO(x)(*y) can be a call. Require a continuation for a pointer, even if the argument looks like a type."""
+def _parenthesized(argument, rest, specified):
+    """A bare (*y) needs a known type or a declaration specifier to distinguish it from MACRO(x)(*y)."""
     typed = is_type(argument)
     if typed is False:  # LH_RETURN(__cdecl* Proc)(...) already has a declarator in the first group
         return False
@@ -134,16 +134,22 @@ def _parenthesized(argument, rest):
     if after.startswith(("[", "=")):
         return True
     if "*" in inner or "&" in inner:
-        return after.startswith("(")
+        return after.startswith("(") or not after and (typed is True or specified)
     return typed is True
+
+
+def _blank_range(head, start, end):
+    return head[:start] + blank(head[start:end]) + head[end:]
 
 
 def _macro(head, at):
     """Find a possible type macro past specifiers and balanced attributes. Leave the specifiers in place."""
     while attr := _ATTRIBUTE.match(head, at):
         opening = attr.end() - 1
-        end = match_close(head, opening, head[opening], _CLOSE[head[opening]]) + 1
-        head = head[:attr.start("attr")] + blank(head[attr.start("attr"):end]) + head[end:]
+        at = match_close(head, opening, head[opening], _CLOSE[head[opening]]) + 1
+        # The address check needs to know which declarations belong to another program.
+        if not (attr["attr"].startswith("__declspec") and head[opening + 1:at - 1].strip() == "dllimport"):
+            head = _blank_range(head, attr.start("attr"), at)
     if m := _CALL.match(head, at):
         close = match_close(head, m.end(), "(", ")") + 1
         if start := _GOES_ON.match(head, close):
@@ -162,7 +168,7 @@ def after_macros(head, scope):
         # A decorator can itself take arguments. Keep any storage class before it for the next macro.
         if _macro(text, start) and not _FUNCTION_ALONE.match(rest):
             if prefix.strip():
-                head = text[:m.start(1)] + blank(text[m.start(1):close]) + text[close:]
+                head = _blank_range(text, m.start(1), close)
             else:
                 at = start
             continue
@@ -170,7 +176,7 @@ def after_macros(head, scope):
         cv = _CV.match(rest)
         declarator = start + (cv.end() if cv else 0)
         bare = text[declarator:]
-        if bare.startswith("(") and not _parenthesized(argument, bare):
+        if bare.startswith("(") and not _parenthesized(argument, bare, bool(prefix.strip() or cv)):
             break
         parts = commas(bare) if "," in bare else ()
         if "[" in bare and "(" in bare:
@@ -185,6 +191,8 @@ def after_macros(head, scope):
                 tail = text[close:declarator] + bare
                 return prefix + argument.ljust(close - m.start(1)) + tail, at
             break
+        if prefix.strip():  # A decorator before an ordinary declaration, e.g. static ALIGN(16) int Cache[4].
+            return _blank_range(text, m.start(1), close)[at:], at
         at = start
     if at and parse_decl(head[at:], scope) is None:
         return head, 0
