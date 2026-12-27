@@ -7,13 +7,16 @@ for one instruction by name.
 from __future__ import annotations
 
 import re
-from typing import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from pathlib import PurePosixPath
 
 from arch.ppc_vmx128 import is_vector
-from modes.lint_text import Finding, blanked, joined, line_of
-from modes.mode_a_lint import LintPolicy, LintReport, lint_source
-from projects.x360_reach import TextTooLarge, vector_uses
-from projects.x360_text import UnreadableText, without_loose_joints
+from modes.lint_text import Finding, blanked, functions, joined, line_of, views
+from modes.mode_a_lint import ANY_COPY_TEXT, HEADERS, LintPolicy, LintReport, lint_source
+from projects.x360_hints import HINT, without_hints
+from projects.x360_preprocessed import BARRIER, Preprocessed
+from projects.x360_reach import TextTooLarge, uses_in, vector_uses
+from projects.x360_text import UnreadableText, with_headers, without_loose_joints
 
 DUPLICATE_TYPE, RAW_BYTES = "duplicate_header_type", "raw-bytes"
 FORCED, PLACEHOLDER, UNREADABLE = "forced-intrinsic", "placeholder-name", "unreadable-text"
@@ -22,7 +25,8 @@ _TYPE = re.compile(r"\b(?:struct|class|union|enum)\s+(?:__declspec\s*\([^;{]*?\)
 _TYPEDEF = re.compile(r"\btypedef\b[^;{}]*(?:\{[^{}]*\})?[^;{}]*?([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*;")
 _MEMORY = r"__(?:lv|stv)\w+|XM(?:Load|Store)\w+"
 _ARITHMETIC = r"__v(?!a_|ector|oid|olatile|irtual|alue)[a-z]\w*|XM(?:Vector|Matrix|Quaternion|Plane|Color)\w+"
-_BY_NUMBER = r"_?_?emit(?:__)?|_?_?asm(?:__)?"  # what every source must not have, here behind a macro
+# What every source must not have, here behind a macro. The third is what a macro of the kit can paste.
+_BY_NUMBER = r"__?emit(?:__)?|_?_?asm(?:__)?|__(?:e(?:mi?)?)?"
 _ARRAY = re.compile(r"\[[^\]]*\]\s*=\s*\{([^{}]*)\}")
 _HEX = re.compile(r"\b0[xX]([0-9a-fA-F]{8})[uUlL]*\b")
 _NAMES = re.compile(
@@ -30,6 +34,10 @@ _NAMES = re.compile(
 )
 _RETURN, _SAVE_LINK, _VIA_COUNTER = 0x4E800020, 0x7D8802A6, 0x4E800420
 _PUSH = 0x9421  # stwu r1, -n(r1)
+_FOR_NAMES = frozenset(
+    {"decompiler-name", "disassembler-name", "address-in-name", "offset-in-name", "unknown-name", "unnamed-field"}
+)
+_COUNTED = re.compile(r"arg\d+")  # what a macro calls the arguments of one template after the other
 
 
 def type_names(text: str) -> dict[str, int]:
@@ -49,7 +57,7 @@ def _duplicates(text: str, shared: Mapping[str, str]) -> Iterator[Finding]:
             yield Finding(DUPLICATE_TYPE, line, f"{name} is already in {known[name]}")
 
 
-def _hidden_code(text: str) -> Iterator[Finding]:
+def hidden_code(text: str) -> Iterator[Finding]:
     """An array of numbers that are instructions."""
     code = blanked(joined(text))
     for array in _ARRAY.finditer(code):
@@ -58,7 +66,7 @@ def _hidden_code(text: str) -> Iterator[Finding]:
             yield Finding(RAW_BYTES, line_of(code, array.start()), "the numbers are PowerPC instructions")
 
 
-def _placeholders(text: str) -> Iterator[Finding]:
+def placeholders(text: str) -> Iterator[Finding]:
     code = blanked(joined(text))
     for match in _NAMES.finditer(code):
         yield Finding(PLACEHOLDER, line_of(code, match.start()), match[0])
@@ -71,15 +79,19 @@ def _families(words: Sequence[int]) -> tuple[bool, bool]:
     return bool(moves), len(moves) < len(vectors)
 
 
+def _absent(words: Sequence[int]) -> list[str]:
+    """Patterns for the names of what an original with these instructions cannot have."""
+    has_moves, has_work = _families(words)
+    return [names for names, is_there in ((_MEMORY, has_moves), (_ARITHMETIC, has_work)) if not is_there]
+
+
 def _intrinsics(
     text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str, flags: Sequence[str]
 ) -> Iterator[Finding]:
     """Vector intrinsics that the original cannot have had. In a function of the source that has
     nothing to do with the one that is judged they are for review: that one may be a vector
     function. Of a header only what the judged one can get counts."""
-    has_moves, has_work = _families(words)
-    patterns = [names for names, is_there in ((_MEMORY, has_moves), (_ARITHMETIC, has_work)) if not is_there]
-    wanted = re.compile(rf"\b(?:{'|'.join([*patterns, _BY_NUMBER])})\b")
+    wanted = re.compile(rf"\b(?:{'|'.join([*_absent(words), _BY_NUMBER])})\b")
     try:
         for use in vector_uses(text, path, shared, name, wanted, flags):
             where = f"{use.name} in {use.header}" if use.header else use.name
@@ -87,6 +99,63 @@ def _intrinsics(
             yield Finding(FORCED, use.line, why, "ban" if use.is_reached else "review")
     except UnreadableText as error:
         yield Finding(UNREADABLE, error.line, str(error))
+    except (TextTooLarge, RecursionError) as error:
+        yield Finding(FORCED, 1, f"cannot tell which intrinsics it has: {error}")
+
+
+def header_bans(
+    code: str, name: str, beside: Iterable[str], is_written: Callable[[int, str], bool] = lambda line, word: True
+) -> Iterator[Finding]:
+    """What a header must not have: the same as a source, but for two things that a project's headers do
+    have. One is a selectany, which is judged by the names that it declares. The other is a name for what
+    nobody knows yet, in a declaration and not in the code of a function. It has to be written there, which
+    `is_written` tells of a word in a line: a macro must not put one together."""
+    path = name if PurePosixPath(name).suffix.lower() in HEADERS else f"{name}.h"
+    inside = None
+    for found in lint_source(code, path, beside=beside).bans:
+        if found.rule == "policy" and found.text == ANY_COPY_TEXT:
+            continue
+        if found.rule in _FOR_NAMES:
+            inside = _lines_of_functions(code) if inside is None else inside
+            if _COUNTED.fullmatch(found.text) or found.line not in inside and is_written(found.line, found.text):
+                continue
+        yield found
+
+
+def _lines_of_functions(text: str) -> set[int]:
+    lines: set[int] = set()
+    for view in views(blanked(joined(text))):
+        for function in functions(view):
+            last = function.words[-1].start if function.words else function.offset
+            lines.update(range(line_of(view, function.offset), line_of(view, last) + 1))
+    return lines
+
+
+def _in_headers(text: str, path: str, shared: Mapping[str, str]) -> Iterator[Finding]:
+    """What the headers must not have that the source includes. The others are no matter of it."""
+    others = {own: header for own, header in shared.items() if own != path}
+    try:
+        files = with_headers(text, path, others).files - {path}
+    except (UnreadableText, TextTooLarge):
+        return  # that is said where the intrinsics are looked for
+    for name in sorted(files):
+        for found in header_bans(others[name], name, [text, *(others[own] for own in files if own != name)]):
+            yield Finding(found.rule, found.line, f"{name}:{found.line}: {found.text}")
+
+
+def lint_preprocessed(read: Preprocessed, words: Sequence[int], name: str) -> Iterator[Finding]:
+    """What the function called `name` gets from macros, also from those of the kit, and the original
+    with these instructions does not have. What no function may have is for `projects.x360_expanded`."""
+    barriers = "|".join(sorted(f"{word:08x}" for word in set(words))) or "none"
+    wanted = re.compile(rf"\b(?:{'|'.join([*_absent(words), rf'{BARRIER}(?!{barriers})[0-9a-f]+'])})\b")
+    whole = read.with_loads or read.whole
+    if not wanted.search(whole.code):
+        return
+    try:
+        for use in uses_in(whole, read.path, name, wanted):
+            if use.is_reached:
+                where = f"{use.name} in {use.header}" if use.header else use.name
+                yield Finding(FORCED, use.line, f"a macro gives {where}: the original has no such instruction")
     except (TextTooLarge, RecursionError) as error:
         yield Finding(FORCED, 1, f"cannot tell which intrinsics it has: {error}")
 
@@ -100,17 +169,22 @@ def x360_policy(
     def check(text: str, path: str) -> Iterable[Finding]:
         others = {own: header for own, header in shared.items() if own != path}
         yield from _duplicates(text, others)
-        yield from _hidden_code(text)
-        yield from _placeholders(text)
+        yield from hidden_code(text)
+        yield from placeholders(text)
         yield from _intrinsics(text, path, others, words, name, flags)
+        yield from _in_headers(text, path, others)
 
     return LintPolicy(extra_checks=(check,))
 
 
 def lint_x360(
-    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str = "", flags: Sequence[str] = ()
-) -> LintReport:
-    """Judge one source for the function that it is to match."""
+    text: str, path: str, shared: Mapping[str, str], words: Sequence[int], name: str = "",
+    flags: Sequence[str] = (), may_pause: bool | None = None,
+) -> LintReport:  # fmt: skip
+    """Judge one source for the function that it is to match. `may_pause` is whether it can have a
+    `db16cyc`, for a caller that finds out by itself which function has it."""
+    if may_pause or may_pause is None and HINT in words:
+        text, shared = without_hints(text, path, shared, flags)
     text = without_loose_joints(text)
     shared = {own: without_loose_joints(header) for own, header in shared.items()}
     return lint_source(text, path, x360_policy(shared, words, name, flags), beside=shared.values())

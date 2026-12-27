@@ -27,10 +27,11 @@ CONTROL = frozenset("if for while switch return sizeof catch do else".split())
 _BESIDE = frozenset(  # words with a parenthesis of their own beside a function's name
     "__declspec _declspec __attribute__ __attribute throw".split()
 )
-_NEEDLESS = re.compile(r"\b(?:const|volatile|struct|class|register|static)\b")
+_NEEDLESS = re.compile(r"\b(?:const|volatile|struct|class|register|static|__?unaligned)\b")
 _POINTER = re.compile(
     r"(?:^|(?<=[;{}(,:]))\s*([A-Za-z_][\w:]*(?:\s+(?:char|int|short|long))*(?:<[^<>;]*>)?)\s*"
-    r"((?:[*&]\s*(?:(?:const|volatile)\b\s*)*)+)([A-Za-z_]\w*)\s*(?=[=;,)\[:({])"
+    r"((?:[*&]\s*(?:(?:const|volatile|_{0,2}restrict|__restrict__|__?(?:ptr32|ptr64|w64))\b\s*)*)+)"
+    r"([A-Za-z_]\w*)\s*(?=[=;,)\[:({])"
 )
 _PLAIN = re.compile(
     r"(?:^|(?<=[;{}(,:]))\s*((?:::)?[A-Za-z_][\w:]*(?:\s+(?:char|int|short|long))*)\s+([A-Za-z_]\w*)\s*(?=[=;,)\[({])"

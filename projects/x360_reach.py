@@ -12,10 +12,11 @@ from dataclasses import dataclass
 from modes.lint_text import Word, line_of, words_of
 from projects.x360_macros import TextTooLarge, definitions, flag_macros
 from projects.x360_pieces import Piece, pieces_of
-from projects.x360_text import readings, with_headers
+from projects.x360_text import Whole, readings, with_headers
 from projects.x360_used import OBJECT, POINTER, VALUE, Used
 
 _DECORATED = re.compile(r"\?\?(?:_[GE]|([01]))(?:\?\$)?(\w+)@|\?(?:\?\$)?(\w+)@")
+_OPERATOR = re.compile(r"\?\?(?:\$\?)?(?:[2-9A-Z]|_[0-6UV])")
 
 
 @dataclass(frozen=True)
@@ -27,9 +28,12 @@ class Use:
 
 
 def simple_name(name: str) -> str:
-    """`Get` of `?Get@Abode@@QAAHXZ`, `Abode` of its constructor and `~Abode` of its destructor."""
+    """`Get` of `?Get@Abode@@QAAHXZ`, `Abode` of its constructor and `~Abode` of its destructor.
+    Which operator one is does not count."""
     if found := _DECORATED.match(name):
         return found[3] or ("" if found[1] == "0" else "~") + found[2]
+    if _OPERATOR.match(name):
+        return "operator"
     return name.removeprefix("?").split("@")[0]
 
 
@@ -41,8 +45,12 @@ def vector_uses(
     whole = with_headers(text, path, {own: header for own, header in shared.items() if own != path})
     given = {text for macros in flag_macros(flags).values() for macro in macros if macro for text in macro.body}
     is_there = wanted.search(whole.code) or any(map(wanted.fullmatch, given))
-    if not is_there and "##" not in whole.code.replace("# ", "#"):
-        return
+    if is_there or "##" in whole.code.replace("# ", "#"):
+        yield from uses_in(whole, path, name, wanted, flags)
+
+
+def uses_in(whole: Whole, path: str, name: str, wanted: re.Pattern[str], flags: Sequence[str] = ()) -> Iterator[Use]:
+    """The same for a text that has its headers in it."""
     found: dict[tuple[str, int, str], bool] = {}
     for words in readings(whole, wanted, flags):
         places = [at for at, word in enumerate(words) if wanted.fullmatch(word.text)]
@@ -64,7 +72,7 @@ def vector_uses(
 
 def _defined(code: str, wanted: re.Pattern[str]) -> Iterator[tuple[str, int]]:
     """The intrinsics in the macros of a source, for one that nothing uses."""
-    for at, macro in definitions(code):
+    for at, _, macro in definitions(code):
         yield from ((text, line_of(code, at)) for text in macro.body if wanted.fullmatch(text))
 
 
@@ -190,4 +198,4 @@ class _Reach:
         return True
 
 
-__all__ = ["TextTooLarge", "Use", "simple_name", "vector_uses"]
+__all__ = ["TextTooLarge", "Use", "simple_name", "uses_in", "vector_uses"]

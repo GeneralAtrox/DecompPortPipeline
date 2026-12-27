@@ -53,11 +53,11 @@ def _macro(rest: str) -> Macro:
     return Macro(parameters, tuple(body))
 
 
-def definitions(code: str) -> Iterator[tuple[int, Macro]]:
-    """(offset, macro) of each `#define`."""
+def definitions(code: str) -> Iterator[tuple[int, str, Macro]]:
+    """(offset, name, macro) of each `#define`."""
     for found in _DIRECTIVE.finditer(code):
         if found[1] == "define" and found[2]:
-            yield found.start(), _macro(found[3])
+            yield found.start(), found[2], _macro(found[3])
 
 
 def flag_macros(flags: Iterable[str]) -> dict[str, list[Macro | None]]:

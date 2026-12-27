@@ -21,6 +21,7 @@ _BLANKS = str.maketrans("\v\f", "  ")  # to the compiler, also in a directive
 _NO_JOINT = re.compile(r"\\(?=[ \t\v\f]+\r?\n)")
 _TRIGRAPH = re.compile(r"\?(?:\\\r?\n)*\?(?:\\\r?\n)*[/=]")  # of a `\` or a `#`
 _DIRECTIVE = re.compile(r"[ \t]*(?:#|%:)")
+_LINE_MARK = re.compile(r"^[ \t]*#[ \t]*(?:line\b|\d)", re.M)
 _QUOTED = re.compile(r"[\"<]([^\">]+)[\">]")
 _CONDITION = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b", re.M)
 _OTHER_LETTER = re.compile(r"\\u([0-9A-Fa-f]{4})|([^\x00-\x7f])")
@@ -156,16 +157,19 @@ def unread_headers(text: str, path: str, headers: Mapping[str, str], compiled: I
 def _unreadable(content: str) -> tuple[int, str] | None:
     """(line, why) of the first character that MSVC skips, so that it hides a directive or a name: a
     zero byte anywhere, a carriage return alone around a `#`, a byte-order mark at the start. Or of a
-    trigraph that joins lines or starts a directive for 14.00, and is only text for 16.00. No source
-    needs any of them."""
+    trigraph that joins lines or starts a directive for 14.00, and is only text for 16.00. Or of a
+    directive that gives the lines behind it another file. No source needs any of them."""
 
     def why(text: str) -> str | None:
         data = text.encode("utf-8", "replace")
         return control_byte(data) or lone_return(data) or ("a byte-order mark: save it without" if "\ufeff" in text else None)
 
     if not why(content):
-        found = _TRIGRAPH.search(content)
-        return (line_of(content, found.start()), "a trigraph, which not every compiler replaces") if found else None
+        if found := _TRIGRAPH.search(content):
+            return line_of(content, found.start()), "a trigraph, which not every compiler replaces"
+        code = _read(content)[1]
+        found = _LINE_MARK.search(code)
+        return (line_of(code, found.start()), "a `#line`, which hides where the text is from") if found else None
     lines = content.replace("\r\n", "\n").split("\n")  # a carriage return that is left is alone
     return next((number, said) for number, line in enumerate(lines, 1) if (said := why(line)))
 
@@ -181,6 +185,11 @@ def _read(content: str) -> tuple[str, str]:
     text = _on_one_line(joined(without_loose_joints(content + "\n")).translate(_BLANKS))
     full = _OTHER_LETTER.sub(lambda m: f"_u{(m[1] or f'{ord(m[2]):04x}').lower()}_", text)
     return full, re.sub("%:|<%|%>", lambda m: _DIGRAPHS[m[0]], blanked(full))
+
+
+def code_of(content: str) -> str:
+    """The code of a file as the compiler reads it, with its directives."""
+    return _read(content)[1]
 
 
 def _on_one_line(text: str) -> str:

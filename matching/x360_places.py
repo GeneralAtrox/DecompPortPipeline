@@ -10,8 +10,8 @@ from collections.abc import Mapping, Sequence, Set
 from dataclasses import replace
 
 from formats.coff_ppc import DS_OPCODES, REL14, REL24
-from matching.x360_binding import ADDRESS, Binder
-from matching.x360_code import CompiledFunction, Target
+from matching.x360_binding import ADDRESS, ANCHOR, Binder
+from matching.x360_code import POOL, CompiledFunction, Target
 from matching.x360_escape import BOUNDS, ESCAPES, Routine, use_of
 from matching.x360_flow import signed, upper_halves
 from matching.x360_unit import CompiledCode
@@ -49,6 +49,18 @@ def bytes_read(word: int) -> int:
     return _VECTOR if opcode in _MAKES else _READS.get(opcode, 0)
 
 
+def is_moved(theirs: int, own: int) -> bool:
+    """Whether two instructions differ only in the displacement from a register: a variable can be
+    at another distance from the one that is next to it. The stack is not made of variables."""
+    opcode, base = own >> 26, own >> 16 & 31
+    field = 0xFFFC if opcode in DS_OPCODES else 0xFFFF
+    return opcode in _BASED - {_ADDIS} and base > 1 and theirs != own and not (theirs ^ own) & ~field
+
+
+def displacement(word: int) -> int:
+    return signed(word & (0xFFFC if word >> 26 in DS_OPCODES else 0xFFFF), 16)
+
+
 def _width(word: int) -> int:
     opcode = word >> 26
     if opcode in (46, 47):  # lmw, stmw
@@ -79,14 +91,18 @@ def _number(before: int, word: int) -> int:
 
 
 class Places:
-    """The variables that one compiled function reaches. `words` is the original code."""
+    """The variables that one compiled function reaches. `words` is the original code. `moved` are
+    the instructions with another displacement in the compiled code, and what it is there."""
 
     def __init__(
         self, code: CompiledCode, function: CompiledFunction, binder: Binder, words: Sequence[int],
         flow: tuple[Sequence[bool], Sequence[int], Mapping[int, Sequence[int]]],
+        moved: Mapping[int, int] = {},
     ) -> None:  # fmt: skip
         self._code, self._function, self._binder, self._words = code, function, binder, words
         self._is_code, self._entries, self._jumps = flow
+        self._moved = moved
+        self.judged: set[int] = set()  # which of `moved` were understood
 
     def lead(self, target: Target, address: int, index: int) -> None:
         """An instruction with the lower half of an address, which is the whole of what it uses."""
@@ -149,21 +165,78 @@ class Places:
                 if len(places) == 1:
                     (target, address), distance = places.pop(), steps[index][1]
                     found[index] = replace(target, offset=target.offset + distance), address + distance
+                    if index in self._moved:
+                        found[index] = self._anchored((target, address), index) or found[index]
+                    elif target.name.startswith(POOL):
+                        found[index] = self._pooled((target, address), distance, index, _VECTOR)
                     del made[index]
             if not found:
                 break
             bases = bases | found
         self.check_limits(bases, first | steps.keys() & bases.keys())
-        used = {index: base for index, base in uses.items() if index not in steps}
+        self._reach_moved(bases, {i: base for i, base in uses.items() if i not in steps and i in self._moved})
+        used = {index: base for index, base in uses.items() if index not in steps and index not in self._moved}
         # A pointer that a loop moves is where it was made at least once, so that place counts too.
         pairs = upper_halves(words, is_code, bases, used, self._entries, self._jumps, is_partial=True)
         for index, origins in pairs.items():
             word = words[index]
-            distance = signed(word & (0xFFFC if word >> 26 in DS_OPCODES else 0xFFFF), 16)
+            distance = displacement(word)
             for target, address in {bases[origin] for origin in origins}:
-                if not self._is_in(target, distance, _width(word)):
+                if target.name.startswith(POOL):
+                    self._pooled((target, address), distance, index, bytes_read(word))
+                elif not self._is_in(target, distance, _width(word)):
                     self._outside(target, distance, address, index)
         self._follow_indexed(bases, numbers)
+
+    def _at(self, target: Target, distance: int) -> Target | None:
+        """What the unit has at a distance from a target: the same variable, or another one."""
+        size = self._binder.size_of(target)
+        is_inside = size is not None and 0 <= target.offset + distance < size
+        if is_inside or not distance or target.kind != "data":
+            return replace(target, offset=target.offset + distance)
+        return self._binder.beside(target, distance)
+
+    def _pooled(self, place: Place, distance: int, index: int, used: int) -> Place:
+        """A constant at a distance from another one. The pool has no variables, so each place that is
+        reached is one of its own, whose contents count."""
+        target, address = place
+        if other := self._at(target, distance):
+            self._binder.lead(ADDRESS, other, address + distance, 4 * index, used)
+            return other, address + distance
+        self._outside(target, distance, address, index, used)
+        return replace(target, offset=target.offset + distance), address + distance
+
+    def _reach_moved(self, bases: Mapping[int, Place], used: Mapping[int, int]) -> None:
+        """Those that read or write at another distance. All of what a register can hold counts."""
+        for index, origins in (self._held(bases.keys(), used) if used else {}).items():
+            places = {bases[origin] for origin in origins}
+            found = self._anchored(places.pop(), index) if len(places) == 1 else None
+            if found and not self._is_in(found[0], 0, _width(self._words[index])):
+                self._outside(found[0], 0, found[1], index)
+
+    def _anchored(self, place: Place, index: int) -> Place | None:
+        """What an instruction reaches from the address of a variable where the original has another
+        distance. The project has to know where both are, and the original's distance has to be
+        exactly the one between them."""
+        target, address = place
+        own, there = self._moved[index], address + displacement(self._words[index])
+        self.judged.add(index)
+        other = self._at(target, own)
+        known, offset = self._binder.known, 4 * index
+        if other is None:
+            label = replace(target, offset=target.offset + own).label
+            self._binder.report(ANCHOR, offset, f"{label} is outside {target.name}, and the source has nothing there")
+            return None
+        for one, va in ((target, address), (other, there)):
+            if not known.proves(one, va):
+                self._binder.report(
+                    ANCHOR, offset,
+                    f"the original goes {there - address:+#x} from {target.label}, to {there:#x}, and the "
+                    f"project does not say that {one.label} is at {va:#x}",
+                )  # fmt: skip
+                return None
+        self._binder.lead(ADDRESS, other, there, offset, bytes_read(self._words[index]))
+        return other, there
 
     def _held(self, origins: Set[int], registers: Mapping[int, int], is_partial: bool = False) -> dict[int, frozenset[int]]:
         return upper_halves(self._words, self._is_code, origins, registers, self._entries, self._jumps, is_partial)
@@ -231,9 +304,13 @@ class Places:
                 if index not in counts:  # the first register is the number 0
                     distances = {0}
                 pairs = {(bases[origin], distance) for origin in origins for distance in distances}
+                pooled = {pair for pair in pairs if pair[0][0].name.startswith(POOL)}
+                for place, distance in sorted(pooled, key=lambda pair: (pair[0][1], pair[1])):
+                    self._pooled(place, distance, index, _VECTOR)
+                pairs -= pooled
                 wrong = [pair for pair in pairs if not self._touches(*pair, _indexed(word))]
                 # Of several addresses with several numbers not every pair has to be possible.
-                if len(wrong) == len(pairs) or min(len(origins), len(distances)) == 1:
+                if wrong and len(wrong) == len(pairs) or min(len(origins), len(distances)) == 1:
                     for (target, address), distance in sorted(wrong, key=lambda pair: (pair[0][1], pair[1])):
                         self._outside(target, distance, address, index, _VECTOR)
 

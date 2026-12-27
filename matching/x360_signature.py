@@ -38,11 +38,13 @@ class Signature:
         return known | frozenset(range(3 + first, 3 + PLACES))
 
 
-class _Unreadable(Exception):
+class Unreadable(Exception):
     pass
 
 
-class _Reader:
+class Reader:
+    """Reads a decorated name from the left. What it does not know raises Unreadable."""
+
     def __init__(self, text: str) -> None:
         self.text, self.at = text, 0
         self.types: list[str] = []  # that a digit can repeat
@@ -50,7 +52,7 @@ class _Reader:
     def take(self, count: int = 1) -> str:
         found = self.text[self.at : self.at + count]
         if len(found) != count:
-            raise _Unreadable
+            raise Unreadable
         self.at += count
         return found
 
@@ -66,14 +68,14 @@ class _Reader:
         elif self.accept("?A"):  # an unnamed namespace
             self.until_mark()
         elif self.text.startswith("?", self.at):  # something inside a function
-            raise _Unreadable
+            raise Unreadable
         elif not self.take().isdigit():
             self.until_mark()
 
     def until_mark(self) -> None:
         end = self.text.find("@", self.at)
         if end < 0:
-            raise _Unreadable
+            raise Unreadable
         self.at = end + 1
 
     def scopes(self) -> None:
@@ -81,14 +83,49 @@ class _Reader:
             self.fragment()
 
     def template(self) -> None:
-        self.until_mark()
+        """The name of a template and its arguments. No mark ends the code of an operator."""
+        if self.accept("?"):
+            if self.take() == "_":
+                self.take()
+        else:
+            self.until_mark()
+        self.template_arguments()
+
+    def template_arguments(self) -> None:
         outer, self.types = self.types, []
         while not self.accept("@"):
             if self.accept("$0"):
                 self.number()
+            elif self.accept("$1") or self.accept("$E"):
+                self.symbol()
             elif not self.accept("X"):
                 self.argument()
         self.types = outer
+
+    def symbol(self) -> None:
+        """The decorated name of a function or a variable, as an argument of a template."""
+        if not self.accept("?") or self.text.startswith("?", self.at):
+            raise Unreadable
+        self.fragment()
+        self.scopes()
+        if self.text[self.at : self.at + 1] in ("0", "1", "2", "3"):
+            self.take()
+            self.type()
+            self.take()
+        else:
+            self.function()
+
+    def function(self) -> Signature:
+        """What follows the name of a function."""
+        access, before = self.take(), []
+        if access in _MEMBER:
+            while self.take() in _MODIFIERS:
+                pass
+            before.append(WHOLE)
+        elif access not in _STATIC and access != "Y":
+            raise Unreadable
+        found = self.signature()
+        return Signature((*before, *found.arguments), found.returns)
 
     def number(self) -> None:
         self.accept("?")
@@ -106,7 +143,7 @@ class _Reader:
         code = self.take()
         if code.isdigit():
             if int(code) >= len(self.types):
-                raise _Unreadable
+                raise Unreadable
             return self.types[int(code)]
         if code == "X":
             return NOTHING
@@ -129,7 +166,7 @@ class _Reader:
             return WHOLE
         if code == "?" and self.take() in _QUALIFIERS:
             return self.type()
-        raise _Unreadable
+        raise Unreadable
 
     def pointee(self) -> None:
         while self.text[self.at : self.at + 1] in _MODIFIERS and self.text[self.at : self.at + 1]:
@@ -147,20 +184,20 @@ class _Reader:
                     self.number()
             self.type()
         else:
-            raise _Unreadable
+            raise Unreadable
 
     def signature(self) -> Signature:
         if self.take() not in _CONVENTIONS:
-            raise _Unreadable
+            raise Unreadable
         returns = NOTHING if self.accept("@") else self.type()
         arguments: list[str] = []
         if not self.accept("X"):
             while not self.accept("@"):
                 if self.accept("Z"):  # `...`
-                    raise _Unreadable
+                    raise Unreadable
                 arguments.append(self.argument())
         if not self.accept("Z"):
-            raise _Unreadable
+            raise Unreadable
         return Signature(tuple(arguments), returns)
 
 
@@ -169,7 +206,7 @@ def signature_of(name: str) -> Signature | None:
     """None for a name that does not tell it: that of a C function, or one that is not read here."""
     if not name.startswith("?"):
         return None
-    reader = _Reader(name)
+    reader = Reader(name)
     try:
         reader.take()
         if name.startswith("??") and not name.startswith("??$"):
@@ -179,16 +216,7 @@ def signature_of(name: str) -> Signature | None:
         else:
             reader.fragment()
         reader.scopes()
-        access, before = reader.take(), []
-        if access in _MEMBER:
-            while reader.take() in _MODIFIERS:
-                pass
-            before.append(WHOLE)
-        elif access not in _STATIC and access != "Y":
-            return None
-        found = reader.signature()
-    except (_Unreadable, ValueError):
+        found = reader.function()
+    except (Unreadable, ValueError):
         return None
-    if reader.at != len(name):
-        return None
-    return Signature((*before, *found.arguments), found.returns)
+    return found if reader.at == len(name) else None

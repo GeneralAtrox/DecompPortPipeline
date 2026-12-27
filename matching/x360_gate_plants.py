@@ -82,7 +82,8 @@ def _array_source(is_original: bool, text: str) -> str:
     foreign, own = "int g_foreign = 777;\n", "static int s_after = 99;\n"
     behind = foreign + own if is_original else own + "extern int g_foreign;\n"
     return f"{_HEAD}static int s_arr2[2] = {{ 10, 20 }};\n{behind}{text}int* after() {{ return &s_after; }}\n" + (
-        "int touch(int i) { s_arr2[i & 1] = i; return s_after++ + g_foreign; }\n")
+        "int touch(int i) { s_arr2[i & 1] = i; return i; }\nint next() { return s_after++; }\n"
+        "int foreign(int i) { g_foreign = i; return i; }\n")
 
 
 _LOOPS = {

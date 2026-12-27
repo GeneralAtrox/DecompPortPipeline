@@ -205,7 +205,8 @@ D:\DecompilePipeline\
 │   ├── coff_ppc.py              # Relocations of Xbox 360 COFF objects (machine 0x01F2): split addresses, branches, DS fields
 │   ├── xenon_pe.py              # Unpacked Xbox 360 programs and DLLs of the linker: sections, base relocations, and the names a project gives
 │   ├── xenon_pdata.py           # Unwind table of Xbox 360 programs, and the 236 entries of its register save routines
-│   ├── coff_debug.py            # What an object says for a debugger (/Z7): the source file of each function, and the variables that the source names
+│   ├── xenon_names.py           # Names in the symbol files of Xbox 360 programs that only say that nobody knows the real one: placeholders, with or without the address
+│   ├── coff_debug.py            # What an object says for a debugger (/Z7): the source file and the lines of each function, and the variables that the source names
 │   ├── elf.py                    # 32/64-bit LE/BE ELF, .o/.a, PS2 EE, PS3 PPU/SPU, PSP PRX, Linux, Android
 │   ├── elf_addends.py            # Addends that SHT_REL keeps in the relocated field (x86, MIPS, ARM)
 │   ├── elf_sh.py                # SuperH relocations in ELF: GNU as' hints for relaxation become marks, addends come out of the field
@@ -247,7 +248,8 @@ D:\DecompilePipeline\
 │   ├── sh2_matrix.py            # Stage B: known functions compiled with every compiler and flag; `locked` only with five kinds exact
 │   ├── sh2_report.py            # `compiler_probe.json` and `COMPILER_PROBE.md`, written into the game's workspace
 │   ├── x360_drivers.py          # Runs the Xbox 360's C++ compiler and linker in a short folder; `/GL` code comes from a DLL that is only read
-│   ├── x360_stand_ins.py        # An object that defines whatever a unit lacks, so that the linker can finish
+│   ├── x360_units.py            # Several objects of one Xbox 360 program read as one; static variables of one name vouch for none of them
+│   ├── x360_stand_ins.py        # An object that defines whatever a unit lacks, so that the linker can finish; what a unit lacks, and how far its calls reach
 │   ├── x360_statics.py          # Where the linker put the static variables of a unit, from its program database
 │   ├── x360_traits.py           # Compiler habits that show in code without a source: frames, register saves, nops, fused floats, tables
 │   ├── x360_matrix.py           # Every sensible set of flags against the habits of a game, and exactly against functions with known source
@@ -397,12 +399,26 @@ D:\DecompilePipeline\
 │   ├── x360_places.py           # Which variable each address reaches: outside its own bytes there has to be another one, and only a limit that is compared may lie there
 │   ├── x360_verify.py           # Byte-exact check of one Xbox 360 function: code, linked fields, tables, literals, unwind record
 │   ├── x360_source.py           # Judges a source file: how it is written, what else it defines, and the code it gives
+│   ├── x360_identity.py         # Whether the decorated name of a function is the one that the project has at its address
+│   ├── x360_names.py            # Scope, name and operator of a decorated name and of a name that a project wrote, to compare the two
+│   ├── x360_siblings.py         # The other functions and variables of the source: each has to match the original at its own address
+│   ├── x360_variables.py        # The variables of the source against the program's, also unused ones, and the functions that they lead to
+│   ├── x360_remade.py           # The source compiled without expansion, or without optimisation: what was expanded, and what is only named in dead code, across the units that are linked together
+│   ├── x360_kit.py              # What the kit's headers give by themselves, without any macro of the project: their lines and their variables; and a source as the compiler reads it behind them
+│   ├── x360_pauses.py           # Whether each db16cyc of a source is in a function whose original has one; one that no code is made of is refused
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 41 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 21 correct inputs it must accept
+│   ├── x360_plants.py           # The 67 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 40 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
 │   ├── x360_confirm_plants.py  # Eleven more, from the third and fourth confirmation and after: neighbours passed beside floats, vectors and returned structures, places outside a variable, also 32 KiB away or outside every section, seven ways past the reader of the source
 │   ├── x360_fifth_plants.py    # Two more, from the fifth confirmation: comments that end in a backslash with something behind it, vectors below a variable by an address in one register
+│   ├── x360_sixth_plants.py    # Four more, from batch B5-1: names of another function, wrong functions beside the judged one, variables and constants at a wrong distance
+│   ├── x360_unit_plants.py     # Three more, from batch B5-1: wrong units beside the judged one, emitted opcodes, flags; and the flag sets that the probe has to try
+│   ├── x360_seventh_plants.py  # Four more, from the first confirmation of B5-1: functions that only a variable leads to, names of another scope or operator, functions in code that is never made, unused variables
+│   ├── x360_pause_plants.py    # Two more, from the same: a db16cyc in a function whose original has none, vector code where nobody names the function
+│   ├── x360_kit_plants.py       # Four more, from the second to the fourth confirmation of B5-1: definitions that a macro puts into the kit's headers, banned intrinsics that a macro of the kit puts together, casts with a number added, and anything else that the lint refuses
+│   ├── x360_header_plants.py    # Three more, from the fifth to the seventh confirmation of B5-1: casts like those of the kit's vector macros, code in the project's headers, selectany with parentheses around its name or behind a macro
+│   ├── x360_eighth_plants.py   # Six more from confirmations eight and nine of B5-1, covering vector destinations, numeric offsets in constructors, conditional declarations, class scopes and selectany behind macros
 │   ├── x360_forged.py           # Xbox 360 objects and programs of a few words, put together by hand
 │   ├── dossier_inlines.py        # Headers' inline functions and macros, and matched neighbours, for a dossier
 │   ├── dossier_constants.py      # Header expressions matching float32 and float64 constants within four ULPs
@@ -604,13 +620,22 @@ D:\DecompilePipeline\
 │   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
 │   ├── sh2_cpu_plants.py       # `dp.py sh2-verify --plant`: manifests whose flags name a forbidden CPU or not that of the game
 │   ├── sh2_cli.py              # `dp.py sh2-probe` (`--image`, `--plant`) and `dp.py sh2-verify` (`--manifest`, `--plant`)
-│   ├── x360_lint.py             # What the source of an Xbox 360 function must not have; the headers and vector intrinsics of the kit are allowed
+│   ├── x360_lint.py             # What the source of an Xbox 360 function must not have, and the headers that it includes; the headers and vector intrinsics of the kit are allowed
+│   ├── x360_hints.py            # The one opcode that a source may emit: `__emit(0x7FFFFB78);`, where the original has a db16cyc
+│   ├── x360_preprocessed.py     # An Xbox 360 source as the compiler reads it: the project's own text with all macros replaced, and the lines of the kit that it changes
+│   ├── x360_expanded.py         # What no Xbox 360 source may have, looked for once all macros are replaced: selectany, names of a decompiler, types of a header, code in arrays, and in the project's headers and in what it puts into the kit's all that a source must not have
+│   ├── x360_bodies.py          # The functions of an Xbox 360 source with their whole heads, and the places in an object as numbers in them, also where a constructor sets its members
+│   ├── x360_openly.py           # What a file of the project says openly: the names of the definitions that any other may replace, also by the kit's words for them
+│   ├── x360_vectors.py          # Which casts are from the vector macros of 14.00: the compiler gives the text once more without these, and the rest has to be the same
+│   ├── x360_vector_values.py    # Whether such a load or store is of a whole vector: only where its value surely goes into one, and not to a reference or a class
+│   ├── x360_vector_names.py     # Which names of a project are plain vectors, types of them, or the kit's functions, and which may be anything else
+│   ├── x360_vector_statements.py # Brackets and statements for that: what is between declarations or in a function, the members that a constructor sets, where a function has its body
 │   ├── x360_text.py            # An Xbox 360 source with the project's headers in it, found as the compiler finds them, and each way that its macros can read
 │   ├── x360_macros.py           # The macros of an Xbox 360 source and its flags in the order in which they change, with one choice for each `#if`
 │   ├── x360_pieces.py          # C++ text cut into functions, types and variables, with what each one names
 │   ├── x360_used.py             # What a piece of C++ text uses: names, members, operators, and types with how far each is used
 │   ├── x360_reach.py           # Which vector intrinsics of a source or its headers one function can get
-│   ├── x360_cli.py              # `dp.py x360-probe` and `dp.py x360-verify` (`--plant`)
+│   ├── x360_cli.py              # `dp.py x360-probe` and `dp.py x360-verify` (`--plant`, `--extra-unit PATH`, `--sibling NAME=ADDRESS[:SIZE]`)
 │   ├── skies_holdout.py         # Proving Ground B: 50 GameCube functions, and the Dreamcast build beside them
 │   ├── skies_relink.py          # Its retail DOL split by dtk and linked again by mwldeppc, in a temp folder
 │   ├── skies_behaviour.py       # Ground B's Mode C: retail functions against the same written anew
@@ -675,7 +700,9 @@ D:\DecompilePipeline\
     ├── test_v11a_rank1.py
     ├── test_worker_adapter.py
     ├── test_worker_local.py
-    └── test_x360_formats_and_verify.py
+    ├── test_x360_formats_and_verify.py
+    ├── test_x360_expanded.py
+    └── test_x360_names.py
 ```
 
 ---

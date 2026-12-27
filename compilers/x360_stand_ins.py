@@ -7,10 +7,12 @@ the calls to them are compared by where in them they lead.
 """
 from __future__ import annotations
 
+import re
 import struct
 from typing import Iterable, Mapping
 
 from formats.coff_ppc import MACHINE
+from formats.object_unit import ObjectUnit
 from formats.xenon_pdata import MILLICODE, MILLICODE_NAMES, PdataEntry, encode_info
 
 _BLR = 0x4E800020
@@ -75,3 +77,26 @@ def stand_in_object(
                             len(own_relocs) // 10, 0, flags)  # fmt: skip
     top = struct.pack("<HHIIIHH", MACHINE, len(sections), 0, at + len(body), len(symbols) // 18, 0, 0)
     return top + head + body + symbols + bytes(strings)
+
+
+def missing_names(unit: ObjectUnit) -> tuple[set[str], set[str]]:
+    """(functions, variables) that a unit uses and does not define."""
+    called = {
+        site.target_name
+        for sites in unit.relocs_by_section.values()
+        for site in sites
+        if site.kind.endswith("REL24")
+    }
+    missing = {s.name for s in unit.symbols if s.storage_class in ("undefined", "common")}
+    missing -= {s.name for s in unit.symbols if s.section_index is not None}  # an object can have both
+    functions = {n for n in missing if n in called or re.search(r"@@[A-Z]*[QYAEIMUWS]*A[A-Z@]*Z$", n)}
+    return functions, (missing - functions) | {"_fltused"}
+
+
+def reach_of(unit: ObjectUnit) -> dict[str, int]:
+    """How far from each name the addresses go that the unit makes with it."""
+    found: dict[str, int] = {}
+    for sites in unit.relocs_by_section.values():
+        for site in sites:
+            found[site.target_name] = max(found.get(site.target_name, 0), abs(site.addend))
+    return found

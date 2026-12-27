@@ -23,17 +23,24 @@ from matching.x360_binding import (
 from matching.x360_confirm_plants import (
     CONFIRM_COMPILED, CONFIRM_CONTROLS, CONFIRM_FAULTS, CONFIRM_GROUPS, confirm_controls,
 )  # fmt: skip
+from matching.x360_eighth_plants import EIGHTH_COMPILED, EIGHTH_CONTROLS, EIGHTH_FAULTS
 from matching.x360_fifth_plants import FIFTH_CONTROLS, FIFTH_FAULTS, FIFTH_GROUPS, fifth_controls
 from matching.x360_gate_plants import (
     GATE_COMPILED, GATE_CONTROLS, GATE_FAULTS, GATE_GROUPS, gate_controls,
 )  # fmt: skip
+from matching.x360_header_plants import HEADER_COMPILED, HEADER_CONTROLS, HEADER_FAULTS
+from matching.x360_kit_plants import KIT_COMPILED, KIT_CONTROLS, KIT_FAULTS
+from matching.x360_pause_plants import PAUSE_COMPILED, PAUSE_CONTROLS, PAUSE_FAULTS
 from matching.x360_programs import CONTROLS as PROGRAMS, OLD, Program, build_programs
 from matching.x360_review_plants import (
     REVIEW_CONTROLS, REVIEW_FAULTS, REVIEW_GROUPS, forged_controls,
 )  # fmt: skip
+from matching.x360_seventh_plants import SEVENTH_COMPILED, SEVENTH_CONTROLS, SEVENTH_FAULTS
+from matching.x360_sixth_plants import SIXTH_COMPILED, SIXTH_CONTROLS, SIXTH_FAULTS
 from matching.x360_source import EXTRA_FUNCTION, check_source
 from matching.x360_code import CompiledFunction
 from matching.x360_unit import ObjectCode
+from matching.x360_unit_plants import UNIT_COMPILED, UNIT_CONTROLS, UNIT_FAULTS
 from matching.x360_verify import Verdict, verify_function
 from projects.x360_lint import DUPLICATE_TYPE, FORCED
 from symbols.plant_report import PlantReport, judge_plants
@@ -57,8 +64,19 @@ FAULTS = {
     **GATE_FAULTS,
     **CONFIRM_FAULTS,
     **FIFTH_FAULTS,
+    **SIXTH_FAULTS,
+    **UNIT_FAULTS,
+    **SEVENTH_FAULTS,
+    **PAUSE_FAULTS,
+    **KIT_FAULTS,
+    **HEADER_FAULTS,
+    **EIGHTH_FAULTS,
 }
-CONTROLS = {**PROGRAMS, **REVIEW_CONTROLS, **GATE_CONTROLS, **CONFIRM_CONTROLS, **FIFTH_CONTROLS}
+CONTROLS = {
+    **PROGRAMS, **REVIEW_CONTROLS, **GATE_CONTROLS, **CONFIRM_CONTROLS, **FIFTH_CONTROLS, **SIXTH_CONTROLS,
+    **UNIT_CONTROLS, **SEVENTH_CONTROLS, **PAUSE_CONTROLS, **KIT_CONTROLS, **HEADER_CONTROLS,
+    **EIGHTH_CONTROLS,
+}  # fmt: skip
 
 
 @dataclass(frozen=True)
@@ -311,7 +329,7 @@ def _sources(programs: Mapping[str, Program]) -> Iterator[tuple[str, str, frozen
 
 
 def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantResult:
-    """Compiles with 14.00.2110 and 16.00.11886, four runs at a time. Raises CompilerUnavailable where
+    """Compiles with 14.00.2110 and 16.00.11886, two runs at a time. Raises CompilerUnavailable where
     one of them is not installed: a gate that cannot run has not passed."""
     programs = programs or build_programs()
     own_groups = (_instructions, _addresses, _records, _sources)
@@ -331,7 +349,11 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
         return found
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        compiled = [pool.submit(own) for own in (*GATE_COMPILED.values(), *CONFIRM_COMPILED)]
+        apart = (
+            *GATE_COMPILED.values(), *CONFIRM_COMPILED, *SIXTH_COMPILED, *UNIT_COMPILED, *SEVENTH_COMPILED, *PAUSE_COMPILED,
+            *KIT_COMPILED, *HEADER_COMPILED, *EIGHTH_COMPILED,
+        )  # fmt: skip
+        compiled = [pool.submit(own) for own in apart]
         others = [pool.submit(own, programs) for own in (gate_controls, confirm_controls, fifth_controls)]
         parts = [pool.submit(lambda group=group: list(group(programs))) for group in groups]
         judged = [pool.submit(controls_of, is_old) for is_old in (True, False)]
