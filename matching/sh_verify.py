@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Collection, Mapping, NamedTuple
 
 from arch.sh import KINDS
-from arch.sh_insns import NOP, halfwords
+from arch.sh_insns import NOP, SH2_ONLY, halfwords
 from formats import BinaryImage, FormatError, ObjectUnit, SymbolDef
 from formats.sh_unit import SWITCH_WIDTHS, ShObjectUnit, holds_data
 from matching.delay_slots import sh_illegal_slots
@@ -18,6 +18,7 @@ from matching.sh_link import LinkedObject, LinkedSection, filled, link
 from matching.sh_pool import CodeMap, build_sh_code_map
 from matching.sh_storage import storage_errors
 
+CPU = "ERR_SH_FORBIDDEN_OPCODE"
 OPCODE = "ERR_SH_OPCODE_MISMATCH"
 POOL32 = "ERR_SH_POOL32_VALUE_MISMATCH"
 POOL16 = "ERR_SH_POOL16_VALUE_MISMATCH"
@@ -131,6 +132,7 @@ def verify_sh_tu(
     symbols: Mapping[str, int],
     *,
     standins: Collection[str] = (),
+    flags: Collection[str] = (),
 ) -> ShReport:
     """`symbols` has the game's address of every name that the file uses or defines."""
     names = tuple(function.name for function in tu.functions)
@@ -175,6 +177,12 @@ def verify_sh_tu(
         ShIssue(ILLEGAL_SLOT, address, f"{what} is in a delay slot")
         for address, what in sh_illegal_slots(compiled, code_map.word_at)
     ]
+    if "-m1" in flags or "-cpu=sh1" in flags:
+        for address in compiled:
+            word = code_map.word_at(address)
+            for name, (mask, value) in SH2_ONLY.items():
+                if word & mask == value:
+                    issues.append(ShIssue(CPU, address, f"{name} ({word:#06x}) requires SH-2"))
     issues += unmapped_code(linked, code_map, tu, standins)
     owners = {function.va: function.name for function in tu.functions}
     named = [_with_users(issue, code_map, owners) for issue in issues]

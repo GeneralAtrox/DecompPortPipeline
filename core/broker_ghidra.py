@@ -84,6 +84,7 @@ class HeadlessBackend:
         self.binary, self.headless = vet_binary(binary), headless
         self.start_timeout_s = start_timeout_s
         self._process: subprocess.Popen | None = None
+        self._folder: Path | None = None
         self._resources = ExitStack()
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._log: list[str] = []
@@ -93,12 +94,13 @@ class HeadlessBackend:
             self._start()
             self._reply(self.start_timeout_s)
         except BaseException:
+            self._process = self._folder = None
             self._resources.close()
-            self._process = None
             raise
 
     def _start(self) -> None:
         folder = self._resources.enter_context(short_temp_dir(f"ghidra-{self.binary}"))
+        self._folder = folder
         (folder / "scripts").mkdir()
         (folder / "project").mkdir()
         (folder / "scripts" / "DpServe.java").write_text(SERVER, encoding="utf-8")
@@ -164,6 +166,7 @@ class HeadlessBackend:
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     pass  # it is killed below
         finally:
+            self._folder = None
             self._resources.close()
 
 

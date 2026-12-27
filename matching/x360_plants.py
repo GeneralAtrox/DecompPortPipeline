@@ -40,6 +40,7 @@ from matching.x360_sixth_plants import SIXTH_COMPILED, SIXTH_CONTROLS, SIXTH_FAU
 from matching.x360_source import EXTRA_FUNCTION, check_source
 from matching.x360_code import CompiledFunction
 from matching.x360_unit import ObjectCode
+from matching.x360_switch_plants import switch_plants
 from matching.x360_unit_plants import UNIT_COMPILED, UNIT_CONTROLS, UNIT_FAULTS
 from matching.x360_verify import Verdict, verify_function
 from projects.x360_lint import DUPLICATE_TYPE, FORCED
@@ -71,11 +72,13 @@ FAULTS = {
     **KIT_FAULTS,
     **HEADER_FAULTS,
     **EIGHTH_FAULTS,
+    "F68": "unbounded or invalid Xenon switch table",
 }
 CONTROLS = {
     **PROGRAMS, **REVIEW_CONTROLS, **GATE_CONTROLS, **CONFIRM_CONTROLS, **FIFTH_CONTROLS, **SIXTH_CONTROLS,
     **UNIT_CONTROLS, **SEVENTH_CONTROLS, **PAUSE_CONTROLS, **KIT_CONTROLS, **HEADER_CONTROLS,
     **EIGHTH_CONTROLS,
+    "C41": "bounded byte, halfword and word tables on both branch edges",
 }  # fmt: skip
 
 
@@ -384,6 +387,9 @@ def run_x360_plants(programs: Mapping[str, Program] | None = None) -> X360PlantR
             verdicts_of |= other.result()
     for name, verdicts in sorted(verdicts_of.items()):
         controls[name] = next((told(v) for v in verdicts if not v.accepted), told(verdicts[0]))
+    switches, errors = switch_plants()
+    rows.extend(switches)
+    controls["C41"] = ", ".join(errors) if errors else "MATCH_EXACT"
     faults: dict[str, list[Outcome]] = {name: [] for name in FAULTS}
     for name, variant, wanted, found in rows:
         faults[name].append(Outcome(variant, frozenset(wanted), frozenset(found)))

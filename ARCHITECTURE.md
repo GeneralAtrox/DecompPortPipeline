@@ -181,6 +181,8 @@ D:\DecompilePipeline\
 │   ├── input_plants.py           # Builds whose known functions neither `prepare` nor `onboard` may leave out without a word
 │   ├── access_plants.py          # Constants and variables of a dump that marks all memory writable, judged as a wave judges them
 │   ├── prepare_gates.py          # `dp.py prepare --plant`
+│   ├── gate.py                   # dp.py gate selects synthetic plants, historical BW1 replay and starter compilation
+│   ├── starter_rate.py           # Compile Stage 4 drafts individually and require at least 95 percent
 │   ├── prepare_plants.py         # Waves, projects and full hosts that `prepare` must refuse before it opens a program
 │   ├── project_files.py          # Whether the files that a project names are there
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
@@ -245,7 +247,7 @@ D:\DecompilePipeline\
 │   ├── msvc_modern.py            # MSVC 7.0/7.1 -> VS2026, Xbox XDK, Xenon XDK, Intel C++ 5.0.1
 │   ├── mwcc.py                   # Metrowerks CodeWarrior (GC/Wii/NDS/PS2/Mac PEF) + pragma/pool probes
 │   ├── gnu_llvm.py               # PsyQ, IDO, EE-GCC, SNC, ARMCC/RVCT, GCC 2.95-15, Clang/Orbis/NX
-│   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 (and opt-in Dreamcast SH-4 SHC profile) in one short folder
+│   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 (and opt-in Dreamcast SH-4 SHC profile) with private outputs and content-keyed read-only installations
 │   ├── sh2_cpu_plants.py        # `dp.py sh2-probe --plant`: flags for another CPU, two CPUs at once, and small SH-1 and SH-2 games
 │   ├── sh2_probe.py             # Stage A: who compiled each 64 KiB of an SH-2 image, from its prologues, pools, switches and padding
 │   ├── sh2_matrix.py            # Stage B: known functions compiled with every compiler and flag; `locked` only with five kinds exact
@@ -393,6 +395,7 @@ D:\DecompilePipeline\
 │   ├── sh_closing_plants.py     # Nine more, from its fifth and sixth gates: variables that are not there or beside foreign ones, `0[p]`, `(q - q)[p]`, types in another branch, ends that undo no start or load a value
 │   ├── sh_outcomes.py           # What a checker made of a SuperH plant, and whether that is the refusal that was wanted
 │   ├── x360_code_map.py         # Which words of an Xbox 360 function are code, and which are tables of its `switch`es
+│   ├── x360_switch_plants.py     # Bounded byte, halfword and word switches on both edges of a comparison
 │   ├── x360_flow.py             # Which `lis` gives the upper half of each split address, along branches and through stack slots
 │   ├── x360_signature.py       # The argument registers and the return of a function, from its decorated C++ name
 │   ├── x360_escape.py          # Whether an address behind a variable is only where a loop stops, or the next variable: follows the register to compares, memory, calls and returns
@@ -410,7 +413,7 @@ D:\DecompilePipeline\
 │   ├── x360_kit.py              # What the kit's headers give by themselves, without any macro of the project: their lines and their variables; and a source as the compiler reads it behind them
 │   ├── x360_pauses.py           # Whether each db16cyc of a source is in a function whose original has one; one that no code is made of is refused
 │   ├── x360_programs.py         # Seven small programs and the originals that the period linker makes of them
-│   ├── x360_plants.py           # The 67 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 40 correct inputs it must accept
+│   ├── x360_plants.py           # The 68 kinds of fault that `dp.py x360-verify --plant` must refuse, and the 41 correct inputs it must accept
 │   ├── x360_review_plants.py    # Eight more kinds of fault, from a review: statics, names, hidden instructions, copied addresses, helpers
 │   ├── x360_gate_plants.py     # Six more, from the second confirmation: neighbouring statics, statics of one name, renamed intrinsics, headers, cut records
 │   ├── x360_confirm_plants.py  # Eleven more, from the third and fourth confirmation and after: neighbours passed beside floats, vectors and returned structures, places outside a variable, also 32 KiB away or outside every section, seven ways past the reader of the source
@@ -478,6 +481,7 @@ D:\DecompilePipeline\
 │   ├── bw1_layout.py            # Each binary’s symbols_path and splits_path, including embedded PEF fragments
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
 │   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage, and Mode A's lint beside them
+│   ├── bw1_replay.py             # Read committed BW1 changes through Git and check each against its first parent
 │   ├── bw1_minmax_check.py      # Fails on the hand-written min/max that the project's own minmax-scan.py only lists; writes nothing
 │   ├── bw1_data_lint.py         # Variables at file scope without an address comment
 │   ├── bw1_gate_plants.py       # Planted faults and controls for its gates and variables, for `dp.py audit --plant`
@@ -623,7 +627,7 @@ D:\DecompilePipeline\
 │   ├── m68k_words.py           # How its declarations are read, and the rules on single words: pointers into host memory, variables that outlive a call
 │   ├── m68k_manifest.py        # The kit's manifest against a routine's spec: lengths, budgets, overlaps
 │   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
-│   ├── sh2_cpu_plants.py       # `dp.py sh2-verify --plant`: manifests whose flags name a forbidden CPU or not that of the game
+│   ├── sh2_cpu_plants.py       # `dp.py sh2-verify --plant`: wrong CPU flags and SH-2-only instructions compiled for SH-1
 │   ├── sh2_cli.py              # `dp.py sh2-probe` (`--image`, `--plant`) and `dp.py sh2-verify` (`--manifest`, `--plant`)
 │   ├── x360_lint.py             # What the source of an Xbox 360 function must not have, and the headers that it includes; the headers and vector intrinsics of the kit are allowed
 │   ├── x360_hints.py            # The one opcode that a source may emit: `__emit(0x7FFFFB78);`, where the original has a db16cyc
@@ -684,6 +688,7 @@ D:\DecompilePipeline\
     ├── test_phase3_hidden_plants.py
     ├── test_phase3_recheck_plants.py
     ├── test_phase3_review_plants.py
+    ├── test_rank5c.py
     ├── test_phase4_cli.py
     ├── test_phase5_hooks.py
     ├── test_prepare_cli.py
@@ -843,6 +848,10 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
 The `prepare`, `wave`, `onboard` and `verify` commands accept either a project file or its directory. A missing `project.json` in a directory gives exit 2.
 
 `dp.py prepare --project <path> [--unit <unit or class>] [--wave <wave_id>] [--no-ghidra]` writes `.work/prepare/clusters.json` and `index.json` on full runs. Scoped runs write `units/<unit>.json` and leave the full index and clusters alone. Both write per-function dossiers, starters and available reference disassembly. The first usable reference with an exact or unambiguous neutral name supplies the listing and decompiler input. SDK filenames and content hashes govern reuse of `symbols.json`. Types come from the asked wave, else the wave of `headers.json`, else the live headers. Without Zword the drafts come from the disassembly. For a function without a class only its own declarations are taken from the headers, at most 64 lines and 16 KiB, and only a few functions ahead of the one that is being written are held in memory. `dp.py prepare --plant` runs the Phase 3 planted faults and those of the idiom index. Where Zword will run, the RAM brake is waited for (up to 60 s) before any program is read: a host that stays above it ends the command with exit code 4 within about a minute, and not after minutes of loading.
+
+`dp.py gate --starter-rate --starters <folder>` compiles each `starter.cpp` in a private directory using the host C++ compiler. The gate requires a nonempty sample and at least 95% successful object builds. It does not link or execute the objects. With no folder it synthesizes 20 small self-contained starters. The planted run checks 20, 19 and 18 successes out of 20.
+
+`dp.py gate --replay --repo <checkout>` runs BW1 Mode A lint on the latest three first-parent PR commits and their first parents. Use `--limit N` or repeat `--ref COMMIT` to select the sample. It reads Git objects, ignores working edits and never runs project scripts. A ban fails the gate. Missing revisions and empty checks give no verdict. `dp.py gate --plant` runs the synthetic replay, starter threshold and Xenon switch suites. Add `--replay` or `--starter-rate` to select one of the first two.
 
 **Command:** `dp.py verify --target <object or linked program> --compiled <object> --symbol <name>` compares one function; exit code 0 is a match, 1 a mismatch, 2 unusable input.
 - `--symbols <map | symbols.txt | symbols.json>` gives a linked target its names, addresses and sizes, so that `--va` and `--size` are not needed. `--project <project.json> --build <id>` takes the build's first program (unless `--target` is given) and that binary's `symbols_path`, falling back to the primary program's `symbols_hint` for that program alone, else what `dp.py onboard` wrote last to `symbols.json`, which has no sizes. For a `symbols.json` of several programs `--build` is a build or a key such as `BW1W120/game.exe`.

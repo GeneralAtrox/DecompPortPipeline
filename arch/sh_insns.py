@@ -7,6 +7,13 @@ from typing import Callable, Literal, NamedTuple
 NOP, RTS, RTE = 0x0009, 0x000B, 0x002B
 
 
+# What only the SH-2 has, by (mask, value)
+SH2_ONLY = {
+    "bt.s/bf.s": (0xFD00, 0x8D00), "braf/bsrf": (0xF0DF, 0x0003), "dmul.l": (0xF007, 0x3005),
+    "mac.l": (0xF00F, 0x000F), "dt": (0xF0FF, 0x4010), "mul.l": (0xF00F, 0x0007),
+}  # fmt: skip
+
+
 def sign_extend(value: int, bits: int) -> int:
     value &= (1 << bits) - 1
     return value - (1 << bits) if value >> (bits - 1) else value

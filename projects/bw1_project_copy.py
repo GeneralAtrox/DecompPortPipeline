@@ -40,7 +40,7 @@ def run(command: Sequence[str | Path], folder: Path, timeout_s: float | None = N
 
 def git_bytes(root: Path, *words: str, ok: tuple[int, ...] = (0,)) -> bytes:
     """What git prints, with the line endings of the commit."""
-    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0"}
+    env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_NO_LAZY_FETCH": "1"}
     command = ["git", "-c", "core.quotepath=off", "-c", "core.autocrlf=false", *words]
     done = SandboxExec.run(
         command, cwd=root, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S

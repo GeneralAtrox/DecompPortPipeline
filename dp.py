@@ -12,6 +12,7 @@ from typing import Callable, Iterator
 
 from core.audit import add_audit_command, run_audit
 from core.config import load_config
+from core.gate import add_gate_command, run_gate
 from core.run_scope import plant_run
 from core.serve import add_serve_command, run_serve
 from core.stamp import short_temp_dir
@@ -296,6 +297,7 @@ def main(argv: list[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("sizes", help="check the per-file line cap")
     commands.add_parser("doctor", help="check this machine can run the pipeline")
+    gate = add_gate_command(commands)
     verify = add_verify_command(commands)
     onboard = add_onboard_command(commands)
     prepare = add_prepare_command(commands)
@@ -316,6 +318,8 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_NOT_IMPLEMENTED
     if extra:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.command == "gate":
+        return run_gate(args, gate)
     if args.command == "onboard":
         return run_onboard(args, onboard)
     if args.command == "prepare":
