@@ -759,6 +759,7 @@ D:\DecompilePipeline\
     ├── test_dual_proving_ground.py
     ├── test_fast_verify_plants.py
     ├── test_formats_and_arch.py
+    ├── test_gc_rank8.py
     ├── test_header_snapshot.py
     ├── test_mode_a_gates.py
     ├── test_mode_b_object.py

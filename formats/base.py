@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Iterable, Iterator, Literal, Sequence
 
 from arch import ArchAdapter, get_adapter
+from arch.ppc import relocation_width
 from core.schema import RelocSite, SliceRecord
 
 Endianness = Literal["little", "big"]
@@ -163,6 +164,9 @@ class BinaryImage:
         for section in self.sections:
             if section.va <= va and va + size <= section.va + section.size:
                 return section
+            # A later DOL .bss envelope must never hide part of an initialized section.
+            if self.format_name == "dol" and va < section.va + section.size and section.va < va + size:
+                break
         raise FormatError(f"{va:#x}+{size:#x} is not inside one section of {self.binary_id}")
 
     def read_va(self, va: int, size: int) -> bytes:
@@ -210,14 +214,23 @@ class BinaryImage:
         low = bisect.bisect_left(self.fixups, va - _LONGEST_FIELD + 1, key=lambda item: item[0])
         high = bisect.bisect_left(self.fixups, va + size, key=lambda item: item[0])
         found = []
+        end = va
         for address, site in self.fixups[low:high]:
             if address >= va:
+                if self.format_name == "rel":
+                    if address < end:
+                        raise FormatError(f"overlapping REL relocations at {address:#x}")
+                    end = address + self._field_length(site)
+                    if end > va + size:
+                        raise FormatError(f"{va + size:#x} is inside the field relocated at {address:#x}")
                 found.append(dataclasses.replace(site, offset=address - va))
             elif address + self._field_length(site) > va:
                 raise FormatError(f"{va:#x} is inside the field relocated at {address:#x}")
         return found
 
     def _field_length(self, site: RelocSite) -> int:
+        if self.arch == "ppc_32_be":
+            return relocation_width(site.kind)
         return len(get_adapter(self.arch).reloc_field(site.kind, 0)[1])
 
 

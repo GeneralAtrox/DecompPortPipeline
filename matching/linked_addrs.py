@@ -6,13 +6,20 @@ split high/low relocation half joining (`@ha`/`@h` paired with `@l`).
 from __future__ import annotations
 
 import struct
+from collections.abc import Collection, Mapping
 
 from core.schema import RelocSite
 from formats import BinaryImage
 
+SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
 SMALL_DATA_REGISTERS = (2, 13)  # .sdata2 and .sdata
 HIGH_HALF = {"R_PPC_ADDR16_HA": 0x8000, "R_PPC_ADDR16_HI": 0}  # what is added before the shift
 _START_UP_BYTES = 32
+
+
+def small_data_register(code: bytes, offset: int) -> int:
+    """rA of the instruction word at `offset`."""
+    return code[(offset & ~3) + 1] & 31
 
 
 def signed16(value: int) -> int:
@@ -36,8 +43,10 @@ def _register_loads(image: BinaryImage, register: int) -> dict[int, int]:
     return found
 
 
-def small_data_bases(image: BinaryImage) -> dict[int, int]:
-    """The addresses that start-up code puts in r2 and r13, left out where that is not certain.
+def small_data_bases(
+    image: BinaryImage, symbols: Mapping[str, Collection[int]] | None = None
+) -> dict[int, int]:
+    """Resolve r2 and r13 from startup code and linker symbols, omitting conflicting bases.
 
     Start-up code loads the two together. Elsewhere r2 may be an ordinary register.
     """
@@ -48,28 +57,42 @@ def small_data_bases(image: BinaryImage) -> dict[int, int]:
         for at2, value2 in r2.items()
         if abs(at13 - at2) <= _START_UP_BYTES
     }
+    bases = {}
     if len(pairs) == 1:
-        return dict(zip(SMALL_DATA_REGISTERS, pairs.pop()))
-    return {13: value for value in set(r13.values())} if len(set(r13.values())) == 1 else {}
+        bases = dict(zip(SMALL_DATA_REGISTERS, pairs.pop()))
+    elif len(set(r13.values())) == 1:
+        bases[13] = next(iter(r13.values()))
+    for reg, name in ((2, "_SDA2_BASE_"), (13, "_SDA_BASE_")):
+        anchors = (symbols or {}).get(name)
+        if not anchors:
+            continue
+        anchor = next(iter(anchors))
+        if len(anchors) == 1 and 0 <= anchor <= 0xFFFFFFFF and bases.get(reg, anchor) == anchor:
+            bases[reg] = anchor
+        else:
+            bases.pop(reg, None)
+    return bases
 
 
-def join_halves(
-    highs: list[tuple[RelocSite, int]], lows: list[tuple[RelocSite, int]]
-) -> dict[int, int]:
-    """Addresses of one symbol that instructions load in two halves.
-
-    Each low half is joined to the closest high half before it. A high half is accepted only if
-    it fits the address found that way. Only 32-bit code does this.
-    """
-    found, bases = {}, set()
-    for site, low in lows:
-        before = [item for item in highs if item[0].offset < site.offset]
-        high_site, high = before[-1] if before else highs[0]
-        address = (high << 16) + (signed16(low) if HIGH_HALF[high_site.kind] else low) & 0xFFFFFFFF
-        found[site.offset] = address
-        bases.add(address - site.addend & 0xFFFFFFFF)
-    for site, high in highs:
-        for base in bases:
-            if (base + site.addend + HIGH_HALF[site.kind]) >> 16 & 0xFFFF == high:
-                found[site.offset] = base + site.addend & 0xFFFFFFFF
+def join_halves(halves: list[tuple[RelocSite, int]]) -> dict[int, int]:
+    """Join each low field to the last high written to its input register, in code order."""
+    found, highs = {}, {}
+    for site, word in sorted(halves, key=lambda item: item[0].offset):
+        rd, ra, immediate = word >> 21 & 31, word >> 16 & 31, word & 0xFFFF
+        if site.kind in HIGH_HALF:
+            highs[rd] = site, immediate
+            continue
+        # ori reads rS (where addi encodes rD). D-form rA=0 means a literal zero.
+        logical = word >> 26 == 24
+        register = rd if logical else ra
+        if (not logical and not ra) or register not in highs:
+            continue
+        high_site, high = highs[register]
+        if high_site.target_name != site.target_name:
+            continue
+        address = (high << 16) + (immediate if logical else signed16(immediate)) & 0xFFFFFFFF
+        upper = address - site.addend + high_site.addend & 0xFFFFFFFF
+        if (upper + HIGH_HALF[high_site.kind]) >> 16 & 0xFFFF == high:
+            found[high_site.offset] = upper
+            found[site.offset] = address
     return found

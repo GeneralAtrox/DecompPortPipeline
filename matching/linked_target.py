@@ -12,6 +12,7 @@ from collections import defaultdict
 from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 from arch import ArchError, get_adapter
+from arch.ppc import compatible_instruction
 from core.schema import RelocSite, SliceRecord
 from formats import BinaryImage, FormatError
 from formats.base import (
@@ -27,15 +28,16 @@ from matching.address_proof import ABSOLUTE_KINDS
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.linked_addrs import (
     HIGH_HALF as _HIGH,
+    SMALL_DATA_KIND,
     SMALL_DATA_REGISTERS,
     join_halves as _join_halves,
     signed16 as _signed16,
     small_data_bases as _small_data_bases,
+    small_data_register,
 )
 from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
 from symbols.win32_vtable import Win32Tables
 
-SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
 _LOW = "R_PPC_ADDR16_LO"
 _UNKNOWN = "unresolved"
 # The sections that a linker reaches through each register of small data.
@@ -43,11 +45,6 @@ _SMALL_DATA_BANKS = {2: frozenset({".sdata2", ".sbss2"}), 13: frozenset({".sdata
 # Offsets in the thread's block, which `fs` leads to. The C run-time defines the names, and no map
 # lists them.
 _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
-
-
-def small_data_register(code: bytes, offset: int) -> int:
-    """rA of the instruction word at `offset`."""
-    return code[(offset & ~3) + 1] & 31
 
 
 class LinkedTarget:
@@ -104,7 +101,7 @@ class LinkedTarget:
         if image.arch == "x86_32":
             for name, offset in _THREAD_BLOCK.items():
                 self._vas_of.setdefault(name, {offset})
-        self._bases = _small_data_bases(image) if image.arch == "ppc_32_be" else {}
+        self._bases = _small_data_bases(image, self._vas_of) if image.arch == "ppc_32_be" else {}
 
     def slice_for(
         self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None
@@ -137,15 +134,16 @@ class LinkedTarget:
         return sizes.pop() if len(sizes) == 1 else None
 
     def _recorded(self, va: int, size: int) -> dict[int, RelocSite]:
-        """The image's own relocations of a range, by where the field starts.
-
-        Only for a .rel: its fields hold nothing until the game loads the module. The fields of
-        other images are final.
-        """
+        """Only .rel modules have fields the loader has yet to write."""
         if self.image.format_name != "rel":
             return {}
-        found = self.image.fixups_in(va, size)
-        return {self._adapter.reloc_field(site.kind, site.offset)[0]: site for site in found}
+        found = {}
+        for site in self.image.fixups_in(va, size):
+            start, _ = self._adapter.reloc_field(site.kind, site.offset)
+            if start in found:
+                raise FormatError(f"duplicate REL relocation at {va + start:#x}")
+            found[start] = site
+        return found
 
     def _describe_all(
         self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str,
@@ -153,7 +151,7 @@ class LinkedTarget:
     ) -> list[RelocSite]:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
-        addresses = self._addresses(code, va, sites, recorded, data)
+        addresses, invalid = self._addresses(code, va, sites, recorded, data)
         found, outside = [], self._outside(code, sites, symbol_id if va == span.start else None)
         strays = self._strays(sites, addresses, outside) if self._inferred or outside else {}
         for site in sites:
@@ -161,6 +159,9 @@ class LinkedTarget:
             if start + len(mask) > len(code):
                 continue
             record, address = recorded.get(start), addresses.get(site.offset)
+            if site.offset in invalid:
+                found.append(RelocSite(site.offset, site.kind, "invalid", "incompatible instruction"))
+                continue
             if record and address is None:  # it refers to a module that is not at hand
                 found.append(record)
                 continue
@@ -206,18 +207,22 @@ class LinkedTarget:
     def _addresses(
         self, code: bytes, va: int, sites: Sequence[RelocSite], recorded: Mapping[int, RelocSite],
         data: bool = False,
-    ) -> dict[int, int]:
-        """The full address, addend included, that each relocated field of linked code holds."""
-        found, highs, lows = {}, defaultdict(list), defaultdict(list)
-        # A pointer in a Win32 state table or vftable can happen to decode as a branch.
-        absolute = data and self.image.arch == "x86_32" and all(s.kind in ABSOLUTE_KINDS for s in sites)
+    ) -> tuple[dict[int, int], set[int]]:
+        """Resolved addresses including addends, and offsets whose instructions contradict the sites."""
+        found, halves, invalid = {}, [], set()
+        # A pointer in a data table can happen to decode as a branch.
+        ppc = self.image.arch == "ppc_32_be"
+        absolute = data and (ppc or self.image.arch == "x86_32" and all(s.kind in ABSOLUTE_KINDS for s in sites))
         fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}
         for site in sites:
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
             if start + len(mask) > len(code):
                 continue
-            field = int.from_bytes(code[start:][: len(mask)], self.image.endianness)
+            field = int.from_bytes(code[start : start + len(mask)], self.image.endianness)
+            if ppc and not data and not compatible_instruction(site.kind, field):
+                invalid.add(site.offset)
+                continue
             if start in recorded:
                 address = stated_address(recorded[start].target_name)
                 if address is not None:
@@ -226,19 +231,17 @@ class LinkedTarget:
                 found[site.offset] = targets[start]
             elif self.image.format_name == "rel":
                 continue  # without a record the field is not an address
-            elif site.kind in _HIGH:
-                highs[site.target_name].append((site, field & 0xFFFF))
-            elif site.kind == _LOW:
-                lows[site.target_name].append((site, field & 0xFFFF))
+            elif site.kind in _HIGH or site.kind == _LOW:
+                halves.append((site, field))
             elif site.kind == SMALL_DATA_KIND:
                 base = self._bases.get(small_data_register(code, start))
                 if base is not None:
                     found[site.offset] = base + _signed16(field & 0xFFFF) & self._wrap
             elif site.kind in ABSOLUTE_KINDS:
                 found[site.offset] = field
-        for name in highs.keys() & lows.keys():
-            found |= _join_halves(highs[name], lows[name])
-        return found
+        if halves:
+            found |= _join_halves(halves)
+        return found, invalid
 
     def _describe(
         self,
@@ -251,7 +254,8 @@ class LinkedTarget:
     ) -> RelocSite:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:
-            return RelocSite(site.offset, site.kind, "address", _UNKNOWN)
+            kind = "invalid" if self.image.arch == "ppc_32_be" else "address"
+            return RelocSite(site.offset, site.kind, kind, _UNKNOWN)
         at_end = site.target_kind == "self" and address == span.stop
         if address in span or at_end:
             return RelocSite(

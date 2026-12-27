@@ -12,6 +12,13 @@ from arch.ppc_vmx128 import VECTOR_OPCODES, decode_other, decode_vector, stored_
 from core.schema import RelocSite
 
 _REL24, _REL14 = "R_PPC_REL24", "R_PPC_REL14"
+_BRANCH_FORMS = {
+    (18, False): (_REL24, "R_PPC_PLTREL24", "R_PPC_LOCAL24PC"),
+    (18, True): ("R_PPC_ADDR24",),
+    (16, False): (_REL14, "R_PPC_REL14_BRTAKEN", "R_PPC_REL14_BRNTAKEN"),
+    (16, True): ("R_PPC_ADDR14", "R_PPC_ADDR14_BRTAKEN", "R_PPC_ADDR14_BRNTAKEN"),
+}
+_BRANCH_KINDS = {kind for kinds in _BRANCH_FORMS.values() for kind in kinds}
 _COFF = "IMAGE_REL_PPC_"  # Xbox 360 objects
 
 # Bits written in the 32-bit instruction word that holds the relocated field. ELF gives the offset
@@ -54,6 +61,27 @@ _STACK_PROBE = "_RtlCheckStack12"  # touches the pages of a large Xbox 360 frame
 _PROLOGUE_WORDS = 64
 # "gekko" is GameCube, Wii and Wii U code; "xenon" is Xbox 360 code. Both are 32-bit programs.
 _VARIANTS = ("", "gekko", "xenon")
+
+
+def relocation_width(kind: str) -> int:
+    """Bytes at the relocation address, distinct from the containing instruction's mask."""
+    if kind in _DATA:
+        return len(_DATA[kind])
+    if kind in _IN_WORD:
+        return 2 if _IN_WORD[kind] == b"\0\0\xff\xff" and kind != "R_PPC_EMB_SDA21" else 4
+    raise ArchError(f"unknown PowerPC relocation kind {kind!r}")
+
+
+def compatible_instruction(kind: str, word: int) -> bool:
+    """Can this linked instruction encode the address named by the relocation?"""
+    opcode = word >> 26
+    if opcode in (16, 18) or kind in _BRANCH_KINDS:
+        return kind in _BRANCH_FORMS.get((opcode, bool(word & 2)), ())
+    if kind in ("R_PPC_ADDR16_HA", "R_PPC_ADDR16_HI"):
+        return opcode == 15  # addis (including lis)
+    if kind in ("R_PPC_ADDR16_LO", "R_PPC_EMB_SDA21"):
+        return opcode == 14 or 32 <= opcode <= 55 or (opcode == 24 and kind == "R_PPC_ADDR16_LO")
+    return True
 
 
 def _signed(value: int, bits: int) -> int:

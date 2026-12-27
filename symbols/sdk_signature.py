@@ -137,6 +137,8 @@ def _signature(
                 return "a relocated field is cut in two"
             for at, bit in enumerate(bits, start):
                 mask[at] &= ~bit & 0xFF
+            if site.kind == "R_PPC_EMB_SDA21":
+                mask[start + 1] &= 0xE0  # rA is selected by the linker, checked by fast_verify
             relocs.append(RelocSite(site.offset - offset, site.kind, site.target_kind,
                                     site.target_name, site.addend))  # fmt: skip
     pattern = int.from_bytes(mask, "big")

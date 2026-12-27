@@ -112,7 +112,31 @@ Upstream revision `2545980` is CC0. The `CLEANROOM.md` marker exists only in the
 
 ---
 
-### 1.9 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
+### 1.9 GameCube and Wii PowerPC (Rank 8)
+
+The revisions below identify the build metadata reviewed for this entry. Compiler versions are examples from the build configurations, which can select different CodeWarrior versions by unit. The seven marked checkouts have local `CLEANROOM.md` files outside the pinned revisions. All eight serve as methodology references only. Keep their source, symbol names and types out of the pipeline, synthetic tests and hints.
+
+| Pinned upstream revision | Platform and compiler | License at revision | Local marker |
+| --- | --- | --- | --- |
+| [doldecomp/melee](https://github.com/doldecomp/melee/tree/cf1955f4cc84b60289d83509cea5031749318946) | GameCube MWCC GC/1.2.5 | No top-level license found | Yes |
+| [zeldaret/tp](https://github.com/zeldaret/tp/tree/36575911f47b9f837de679def00659ee2a03f6f2) | GameCube and Wii MWCC GC/3.0a5, Wii/1.0 | CC0-1.0 | Yes |
+| [projectPiki/pikmin](https://github.com/projectPiki/pikmin/tree/9a2163626a269ae7c699fc195cf91a5ca791044d) | GameCube MWCC GC/1.1p1, GC/1.2.5 | CC0-1.0 | Yes |
+| [projectPiki/pikmin2](https://github.com/projectPiki/pikmin2/tree/33278d4d1bae66b2acad12e02b9dfb9e84350285) | GameCube MWCC GC/1.2.5n, GC/2.6 | CC0-1.0 | Yes |
+| [ACreTeam/ac-decomp](https://github.com/ACreTeam/ac-decomp/tree/986dce2514c2d4a2ba5fefb75360fa3e4f3a04c0) | GameCube MWCC GC/1.3.2, GC/2.6 | CC0-1.0 | Yes |
+| [Cenzo239/radiant-dawn-decomp](https://github.com/Cenzo239/radiant-dawn-decomp/tree/bff30ad7d254ca1e8fa1f77be2f58916e6ae4207) | Wii MWCC GC/3.0a5.2 | CC0-1.0 | Yes |
+| [doldecomp/dolsdk2004](https://github.com/doldecomp/dolsdk2004/tree/2328b4164b1a98422a2255d83ce9a5a7548990cc) | GameCube MWCC SDK archives | No top-level license found | No |
+| [zeroz41/pso-decomp](https://github.com/zeroz41/pso-decomp/tree/5a79d15c4b39dc4cc72658fcbd9f6d1de883f984) | GameCube MWCC GC/1.2.5, GC/2.7 | MIT | Yes |
+
+| Verification finding from synthetic fixtures | Pipeline decision | Status |
+| --- | --- | --- |
+| 1. The same offset can describe a branch, a split address or a pointer. | `arch/ppc.py` and `matching/linked_target.py` check instruction form and refuse duplicate REL writes before resolving references. | In Gate |
+| 2. Scheduling can interleave address loads. Startup instructions and linker anchors can disagree. | `matching/linked_addrs.py` pairs halves by register and symbol and requires a unique consistent base per small-data bank. | In Gate |
+| 3. REL import records, field widths and lifecycle offsets have separate bounds. DOL BSS can surround initialized data. | `formats/nintendo.py` validates the extents. `formats/base.py` checks actual field widths and refuses reads across initialized and zero-filled ranges. | In Gate |
+| 4. SDA21 rewrites the base register and displacement. | `symbols/sdk_signature.py` keeps mask `0xFFE00000` for discovery. `matching/fast_verify.py` and `matching/linked_target.py` still check the register and bank. `tests/test_gc_rank8.py` exercises all four rows. | In Gate |
+
+---
+
+### 1.10 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
 - **Saturn SH-1.** GNU `-m1` and Hitachi `-cpu=sh1` selection in `compilers/sh2_drivers.py` and `compilers/sh2_matrix.py` landed on `main` in `127f97e`.
 - **`ridgeracerpsp`** (PSP Allegrex SCE GCC 3.3.3, 100% M1 byte-exact & 100% M2 symbolic, `docs/HANDBOOK.md`): Reference for graduated M1/M2 verification separation.
 - **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.
