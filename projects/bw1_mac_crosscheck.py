@@ -75,6 +75,7 @@ from pathlib import Path
 if not __package__:  # run by its path: the folder above `projects` is what it is imported from
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.ram_brake import RamBrakeTimeoutError
 from projects.bw1_mac_check import Checker
 from projects.bw1_mac_symbols import MAC_BINARY
 from projects.bw1_mac_tree import Tree, changed_lines, changed_units, commit_of, git, merge_base, ours
@@ -92,6 +93,14 @@ def print_entries(title, entries, limit=None):
 
 
 def main(argv=None):
+    try:
+        return _run(argv)
+    except RamBrakeTimeoutError as exc:
+        print(f"mac-crosscheck: RETRYABLE resource limit: {exc}", file=sys.stderr)
+        return 75
+
+
+def _run(argv=None):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--repo", type=Path, help="checkout to check (default: the git toplevel of the cwd)")

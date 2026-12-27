@@ -64,3 +64,17 @@ def test_move_preserves_own_header_address_checks(tmp_path):
 def test_added_missing_slot_in_new_unit_still_fails(tmp_path):
     check = split(tmp_path, moved=BODY + "// BW1W120 00d00000\nint Count;\n")
     assert [e[:3] for e in check.errors] == [(OTHER, 2, "missing-slot")]
+
+
+def test_crosscheck_ram_brake_timeout_returns_retryable_exit(monkeypatch, capsys):
+    from core.ram_brake import RamBrakeTimeoutError
+    from projects import bw1_mac_crosscheck
+
+    def _boom(_argv=None):
+        raise RamBrakeTimeoutError("host RAM at 87% after 60s")
+
+    monkeypatch.setattr(bw1_mac_crosscheck, "_run", _boom)
+    assert bw1_mac_crosscheck.main(["--all"]) == 75
+    captured = capsys.readouterr()
+    assert "RETRYABLE resource limit" in captured.err
+    assert "87%" in captured.err
