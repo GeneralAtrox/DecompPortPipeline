@@ -330,6 +330,23 @@ def test_r1_invalid_operand(arch, raw, sites, code, dest):
     assert not verify_slice(unit, unit).verified
 
 
+@pytest.mark.plant
+@pytest.mark.parametrize("prefix", [
+    "66 67 8b 05", "66 67 89 05", "66 67 48 8b 05", "66 67 0f b6 05", "66 8b 05", "67 66 8b 05",
+])
+@pytest.mark.parametrize("kind", ["R_X86_64_PC16", "R_X86_64_PC32", "R_X86_64_32"])
+def test_ip_relative_disp32_with_operand_override(prefix, kind):
+    op = bytes.fromhex(prefix)
+    unit = record(X64, op + le(0), [site(kind, len(op))])
+    code = op + le(0x1000)
+    dest = 0x1000 if kind == "R_X86_64_32" else VA + len(code) + 0x1000
+    target = linked(unit, code, dest)
+    valid = kind == "R_X86_64_PC32"
+    assert (verify_slice(unit, unit).verified, verify_slice(target, unit).verified) == (valid, valid)
+    field, = get_adapter(X64).pcrel_fields(code, VA)
+    assert (field.offset, field.width, field.kind) == (len(op), 4, "PCREL32")
+
+
 def psx(pc=VA, start=VA, size=8, bss=VA + 16, length=4, sp=VA + 64, delta=8):
     data = bytearray(0x800)
     data[:8] = b"PS-X EXE"

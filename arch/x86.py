@@ -85,6 +85,7 @@ class X86Adapter(ArchAdapter):
                     continue
                 at = insn.address + start
                 if relative and at == relative.offset:
+                    width = relative.width
                     relative_fields.add(at)
                     kinds = {relative.kind, f"R_X86_64_PC{8 * width}"}
                     if width == 4:
@@ -250,7 +251,9 @@ class X86Adapter(ArchAdapter):
                            if op.type == x86_const.X86_OP_MEM and op.mem.base in _IP_BASES), None)
             if memory is None:
                 return None
-            start, width = encoding.disp_offset, encoding.disp_size
+            # RIP/EIP-relative memory always encodes disp32, even when 0x66 makes
+            # Capstone report the operand width as the displacement width.
+            start, width = encoding.disp_offset, 4
             target = insn.address + insn.size + memory.disp
             if memory.base == x86_const.X86_REG_EIP:
                 target &= 0xFFFFFFFF  # address-size override wraps before zero extension
