@@ -19,6 +19,7 @@ from core.broker_zword import ZWORD_NAMES, ToolRefusedError, vet_binary, vet_too
 from core.cleanroom import CleanRoomViolation
 from core.prepare_plants import prepare_controls, prepare_faults
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
+from core.run_scope import own_key
 from core.schema import RelocSite, SliceRecord
 from core.stamp import short_temp_dir
 from core.wave_check import describe
@@ -278,7 +279,7 @@ def _plant_tool_paths(root: Path) -> list[bool]:
 
 def run_broker_controls() -> dict[str, bool]:
     """Sound inputs, each with whether it was accepted: a guard that refuses all would pass."""
-    with short_temp_dir("broker-controls") as root:
+    with short_temp_dir(own_key("broker-controls")) as root:
         program = root / "good.exe"
         program.write_bytes(b"MZ" + bytes(62))
         (root / "zword.exe").write_bytes(b"never run")
@@ -295,7 +296,7 @@ def run_broker_controls() -> dict[str, bool]:
 
 def run_broker_plants() -> dict:
     """{"gates": [...], "planted", "rejected", "survived", "passed"}."""
-    with short_temp_dir("broker-plants") as root:
+    with short_temp_dir(own_key("broker-plants")) as root:
         tools = root / "tools"
         tools.mkdir()
         (tools / "zword.exe").write_bytes(b"never run")

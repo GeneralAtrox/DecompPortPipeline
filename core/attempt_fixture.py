@@ -78,10 +78,10 @@ def wave(
     folder: Path, script: Sequence[str] = (), ratios: Ratios = RATIOS, *,
     fn_id: str = "f", headers: str = "old", keys: str | None = None, policy: SourcePolicy | None = None,
     asks: bool = False, tampers: bool = False, detail: str = "differs at 0x10",
-    limits: SessionLimits = PATIENT, same_cfg: bool = False,
+    limits: SessionLimits = PATIENT, same_cfg: bool = False, **facts: object,
 ) -> Seen:  # fmt: skip
     """The worker writes one text of `script` a turn; in its last turn it may ask for a header, or
-    put a file into the sandbox."""
+    put a file into the sandbox. `facts` are further fields of its task."""
     seen = Seen()
 
     def check(task: FunctionTask, data: bytes) -> CheckResult:
@@ -118,7 +118,7 @@ def wave(
     )  # fmt: skip
     brake = RamBrake(sampler=lambda: 10.0)
     orchestrator = Orchestrator(hooks, folder, OrchSettings(limits), ram_brake=brake)
-    task = FunctionTask(fn_id, header_wave_id=headers, policy=policy or SourcePolicy())
+    task = FunctionTask(fn_id, header_wave_id=headers, policy=policy or SourcePolicy(), **facts)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")  # that a best source could not be kept
         seen.entry = orchestrator.run_wave([task]).entries[fn_id]

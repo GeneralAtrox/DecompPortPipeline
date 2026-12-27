@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Iterable, Iterator, Mapping, Sequence
 
 from core.filelock import PERMISSION_RETRY_S, FileLock, retry_permission_error
+from core.run_scope import TEMP_SCOPE
 from core.schema import SliceRecord
 from core.short_root import DEFAULT_SHORT_ROOT, check_short_root, new_child_temp
 
@@ -155,8 +156,10 @@ def verdict_key(
 
 
 def short_temp_path(key: str, root: str | os.PathLike[str] = DEFAULT_SHORT_ROOT) -> Path:
-    """The `dp-<8hex>` path for `key`, or ShortTempError if `root` is unsuitable for compilers."""
-    name = f"dp-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:8]}"
+    """The `dp-<8hex>` path for `key`, or ShortTempError if `root` is unsuitable for compilers. A run
+    with a scope of its own, see `core.run_scope`, has other paths than the rest of the host."""
+    scoped = f"{key}\0{scope}" if (scope := os.environ.get(TEMP_SCOPE)) else key
+    name = f"dp-{hashlib.sha256(scoped.encode('utf-8')).hexdigest()[:8]}"
     return check_short_root(root) / name
 
 

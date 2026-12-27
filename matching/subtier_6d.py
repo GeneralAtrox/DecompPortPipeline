@@ -9,7 +9,9 @@ import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
+from arch import ArchError
 from core.schema import ChangeEvidence, HeaderChangeRequest
+from formats import FormatError
 from matching.cxx_source import SourceError
 from matching.doctor import DEADLINE_S, run_doctor
 from matching.doctor_evidence import Evidence
@@ -20,6 +22,9 @@ from matching.symbol_names import find_function
 from matching.tiebreak_solver import BuildProbe, PaddingSite, solve_builds
 from matching.variant_compile import Backend, MatchGoal, VariantResult
 
+# What a source raises that does not compile, or that compiles to an object without the function or
+# with code that can't be compared. The check says which; here there is only nothing to work from.
+_NO_START = (CompileError, SourceError, FormatError, ArchError)
 _CLASS = re.compile(r"\b(?:struct|class)\s+(\w+)\s*(?::[^;{}()]*)?\{")
 
 
@@ -54,7 +59,7 @@ def doctor_round(source: str, build: BuildInput, *, arch: str, compiler: str) ->
             source, build.goal, None, arch=arch, compiler=compiler, judge=batch,
             first=batch.base_result, max_rounds=1,
         )  # fmt: skip
-    except (CompileError, SourceError):
+    except _NO_START:
         return None
     return Proposal(done.source, "doctor") if done.source != source else None
 
@@ -74,8 +79,8 @@ def proposals(
         done = permute_near_miss(
             source, first.goal, first.backend, arch=arch, compiler=compiler, deadline_s=deadline_s
         )
-    except (CompileError, SourceError):
-        return  # a source that does not compile gives no difference to work from
+    except _NO_START:
+        return
     yield Proposal(done.source, done.closed_by or done.stage)
     if not compiler.startswith("msvc"):  # the tie-breaks are those of its `c2.dll`
         return
@@ -84,7 +89,7 @@ def proposals(
         probes = [BuildProbe(b.build_id, 0, b.backend, b.goal, text) for b in builds]
         try:
             found = solve_builds(probes, _site(text, builds, unit))
-        except (CompileError, SourceError):
+        except _NO_START:
             continue
         if found.confirmed and found.padding:
             yield Proposal(text, "decl_count_window", found.padding, found.request)

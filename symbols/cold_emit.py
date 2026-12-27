@@ -12,6 +12,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
 from symbols.cold_layout import ColdField
 from symbols.cold_model import ColdClass, ColdProgram, classes_by
@@ -188,7 +189,7 @@ def emit_checks(classes: Sequence[ColdClass]) -> str:
 
 
 def compile_header(
-    compiler: Path, header: str, checks: str, folder: Path, timeout_s: float = 120.0
+    compiler: Path, header: str, checks: str, folder: Path, timeout_s: float | None = None
 ) -> tuple[int, list[str]]:
     """(number of errors, the first ones) of Visual C++ 6. It only compiles: nothing is linked or
     run. A compiler that fails without naming an error counts as one."""
@@ -199,7 +200,7 @@ def compile_header(
     environment = {"SystemRoot": "C:\\Windows", "PATH": str(compiler.parent)}
     result = SandboxExec.run(
         command, cwd=folder, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
-        timeout=timeout_s,
+        timeout=compiler_timeout(120.0) if timeout_s is None else timeout_s, check=False,
     )  # fmt: skip
     said = (result.stdout + result.stderr).decode("latin-1")
     errors = _ERROR.findall(said)

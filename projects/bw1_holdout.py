@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.codec import load_json_file
+from core.failure_reason import blocker_of
 from core.header_snapshot import assert_intact, discard_snapshot, frozen_state
 from core.orch import Orchestrator
 from core.orch_types import FunctionTask, Hooks, LedgerEntry, Prepared
@@ -316,7 +317,8 @@ def _result(
         ProvenFunction(
             name, one.stratum, entries[name].outcome, entries[name].match_ratio, one.size,
             ground.seconds.get(name, 0.0), ground.verify_ms.get(name, ()), entries[name].output_tokens,
-            one.expected, entries[name].reason or ground.details.get(name, ""),
+            one.expected,
+            blocker_of(entries[name].reason) or ground.details.get(name) or entries[name].reason,
         )
         for name, one in ground.drawn.items()
     )  # fmt: skip

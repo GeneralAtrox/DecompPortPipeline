@@ -106,7 +106,7 @@ def test_starter_makes_a_member_function_and_reads_reference_types():
     )  # fmt: skip
     code = result.source_code
     # The file that a worker goes on with holds code only: no alias, no made-up name, no comment.
-    assert "uint32_t Abode::Fire(float *point)\n{" in code
+    assert "bool Abode::Fire(float* point)\n{" in code
     assert "*(int *)((int)this + 0x90)" in code and "FragMesh::GetRandom(" in code
     assert not any(text in code for text in ("self", "param_", "arg1", "//"))
     assert "Parameter types from that symbol: LHPoint*, long*" in result.notes

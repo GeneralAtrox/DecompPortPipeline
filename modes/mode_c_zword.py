@@ -20,6 +20,7 @@ import capstone
 
 from core.broker_zword import ZWORD_DEFAULT, ZWORD_NAMES, vet_binary, vet_tool
 from core.cleanroom import assert_clean_room_path
+from core.run_scope import compiler_timeout
 from formats import FormatError, load_binary, load_object
 from modes.jump_tables import Read
 from modes.jump_tables_64 import disassembled, jumps_64
@@ -98,7 +99,7 @@ def visual_cpp(tool: Path, flags: Sequence[str] = ("/O2", "/GS-")) -> Compile:
         text.write_text(source, encoding="utf-8")
         command = [str(compiler), "/nologo", "/c", *flags, f"/Fo{found}", str(text)]
         try:
-            done = run_tool(command, 60, cwd=folder)
+            done = run_tool(command, compiler_timeout(60.0), cwd=folder)
         except subprocess.TimeoutExpired as error:
             raise CandidateError("the compiler gave no result") from error
         if done.returncode or not found.is_file():

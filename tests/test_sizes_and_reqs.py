@@ -12,7 +12,8 @@ import pytest
 
 import dp
 from core.exec_lint import dynamic_imports, execution_faults, shell_calls
-from core.stamp import short_temp_dir
+from core.run_scope import TEMP_SCOPE, own_key
+from core.stamp import short_temp_dir, short_temp_path
 
 
 def run_dp(*args: str) -> subprocess.CompletedProcess[str]:
@@ -85,6 +86,25 @@ def test_all_launches_and_temp_paths_are_safe():
         for path, tree in parsed_files().items()
     }
     assert not {path: lines for path, lines in found.items() if lines}
+
+
+@pytest.mark.plant
+def test_plant_same_test_in_another_run_gets_its_own_folder(request, work, monkeypatch):
+    key = request.node.nodeid
+    scoped = short_temp_path(key)
+    with short_temp_dir(key) as other_work:
+        assert other_work != work
+    monkeypatch.delenv(TEMP_SCOPE)
+    assert scoped != short_temp_path(key)
+    monkeypatch.setenv(TEMP_SCOPE, own_key("pytest"))
+    assert scoped == short_temp_path(key)
+    with monkeypatch.context() as other:
+        other.setattr("core.run_scope.__file__", "other/core/run_scope.py")
+        other.setenv(TEMP_SCOPE, own_key("pytest"))
+        assert scoped != short_temp_path(key)
+    monkeypatch.setattr("os.getpid", lambda: 1)
+    monkeypatch.setenv(TEMP_SCOPE, own_key("pytest"))
+    assert scoped != short_temp_path(key)
 
 
 @pytest.mark.plant

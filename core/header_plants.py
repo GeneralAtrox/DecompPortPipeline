@@ -36,6 +36,7 @@ from core.lean_select import select_lean_context
 from core.recheck_plants import CONTROLS as RECHECK_CONTROLS
 from core.recheck_plants import FAULTS as RECHECK_FAULTS
 from core.recheck_plants import RecheckProject
+from core.run_scope import own_key
 from core.schema import ChangeEvidence, HeaderChangeRequest
 from core.stamp import short_temp_dir
 from formats import load_object
@@ -179,7 +180,7 @@ def _edit_manifest(folder: Path) -> None:
 def run_header_plants(folder: Path | None = None) -> PlantReport:
     """`folder` is an empty one to work in; without it a short temp folder is used."""
     if folder is None:
-        with short_temp_dir("header plants") as temp:
+        with short_temp_dir(own_key("header plants")) as temp:
             return run_header_plants(temp)
     project = _Project(folder)
     marked = folder / "marked"

@@ -21,6 +21,7 @@ from core.cleanroom import (
     flag_paths,
     refuse_forbidden_names,
 )
+from core.run_scope import compiler_timeout
 from core.schema import SliceRecord
 from core.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
@@ -148,7 +149,7 @@ class CompilerBackend:
     env: Mapping[str, str] = field(default_factory=dict)
     working_dir: Path | None = None
     support_files: tuple[Path, ...] = ()
-    timeout_s: float = 30.0
+    timeout_s: float = field(default_factory=lambda: compiler_timeout(30.0))
     temp_root: str | Path = DEFAULT_SHORT_ROOT
     invocations: int = 0
     sealed_files: tuple[SealedText, ...] = ()

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from core.cleanroom import CleanRoomViolation
+from core.run_scope import compiler_timeout
 from symbols import debug_fixtures as fixtures
 from symbols.debug_readers import read_debug_file
 from symbols.rtc_rtti_asserts import (
@@ -247,7 +248,7 @@ def test_real_rtc_object(work, target):
         encoding="ascii",
     )
     command = [str(compilers[-1]), "/nologo", "/c", "/Od", "/RTC1", "/GS-", "/Foa.obj", "a.cpp"]
-    done = subprocess.run(command, cwd=work, capture_output=True, timeout=90, shell=False)
+    done = subprocess.run(command, cwd=work, capture_output=True, timeout=compiler_timeout(90.0), shell=False)
     assert done.returncode == 0, done.stdout
     from formats import load_object
 

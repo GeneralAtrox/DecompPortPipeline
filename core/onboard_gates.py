@@ -5,6 +5,7 @@ import json
 import sys
 
 from compilers.plants import run_compiler_plants
+from core.run_scope import plant_run
 from symbols.cold_plants import run_cold_plants
 from symbols.cross_build import run_cross_build_plants
 from symbols.cross_game import run_cross_game_plants
@@ -41,7 +42,8 @@ SUITES = {
 def run_gates(as_json: bool = False) -> int:
     """0 if every fault was rejected and every sound control accepted, else 1. A suite whose
     compiler is not on this machine is named, and not counted."""
-    found = {name: run() for name, run in SUITES.items()}
+    with plant_run():
+        found = {name: run() for name, run in SUITES.items()}
     if missing := [name for name, report in found.items() if report is None]:
         print(f"not run, no compiler here: {', '.join(missing)}", file=sys.stderr)
     reports = {name: report for name, report in found.items() if report is not None}

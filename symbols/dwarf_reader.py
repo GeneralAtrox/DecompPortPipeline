@@ -15,6 +15,7 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
+from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from symbols.debug_model import (
@@ -307,7 +308,7 @@ def _zword_functions(zword: str, path: Path, found: Collector) -> bool:
                 "--store", str(Path(temp) / "store"),
             ]  # fmt: skip
             done = SandboxExec.run(
-                command, capture_output=True, timeout=_TOOL_TIMEOUT
+                command, capture_output=True, timeout=compiler_timeout(_TOOL_TIMEOUT)
             )
             if done.returncode:
                 found.warn(f"zword failed: {_text(done.stdout or done.stderr)[-200:].strip()}")
@@ -327,7 +328,7 @@ def _zword_functions(zword: str, path: Path, found: Collector) -> bool:
 
 def _dwarfdump_functions(tool: str, path: Path, found: Collector) -> bool:
     done = SandboxExec.run(
-        [tool, "--debug-info", str(path)], capture_output=True, timeout=_TOOL_TIMEOUT
+        [tool, "--debug-info", str(path)], capture_output=True, timeout=compiler_timeout(_TOOL_TIMEOUT)
     )
     if done.returncode:
         found.warn(f"llvm-dwarfdump failed with exit {done.returncode}")

@@ -12,6 +12,7 @@ from typing import Callable, Iterator
 
 from core.audit import add_audit_command, run_audit
 from core.config import load_config
+from core.run_scope import plant_run
 from core.serve import add_serve_command, run_serve
 from core.stamp import short_temp_dir
 from core.wave_cli import add_permute_command, add_wave_command, run_permute, run_wave
@@ -337,7 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         return run_bw1(args)
     if args.command == "verify":
         if args.plant:
-            return run_plants(args.json)
+            with plant_run():
+                return run_plants(args.json)
         if args.bench_5ver:
             return run_bench(args.rounds, args.json)
         if not ((args.target or args.project) and args.compiled and args.symbol):

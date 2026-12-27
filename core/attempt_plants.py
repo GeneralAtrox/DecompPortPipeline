@@ -24,6 +24,7 @@ from core.attempt_fixture import (
 )
 from core.attempt_wave_plants import WAVE_GROUPS
 from core.orch_attempts import AttemptLedger
+from core.reason_plants import REASON_GROUPS
 from core.sandbox import ALREADY_TRIED, MAX_DETAIL
 from core.wave_fixture import run_wave, small_spec
 from core.worker_policy import SourcePolicy
@@ -223,5 +224,5 @@ def compiled_plants(folder: Path) -> tuple[Checks, Checks]:
 
 ATTEMPT_GROUPS: dict[str, Callable[[Path], tuple[Checks, Checks]]] = {
     "best disk": disk_plants, "best tamper": tamper_plants, "best stale": stale_plants,
-    "best resume": resume_plants, "best msvc": compiled_plants, **WAVE_GROUPS,
+    "best resume": resume_plants, "best msvc": compiled_plants, **WAVE_GROUPS, **REASON_GROUPS,
 }  # fmt: skip

@@ -13,6 +13,7 @@ from core.definition_plants import form_plants
 from core.escape_plants import definition_plants, include_plants
 from core.header_requests import list_requests
 from core.live_header_plants import live_header_plants, retry_plants
+from core.run_scope_plants import host_plants
 from core.sandbox import CheckResult, SessionLimits, WorkerTurn
 from core.sandbox_plants import run_session
 from core.verdict_memo import VerdictMemo, builds_of
@@ -214,7 +215,7 @@ GROUPS = {
     "source": source_plants, "seal": seal_plants, "object": object_plants,
     "ledger": ledger_plants, "stamps": stamp_plants, "shared": shared_plants, "gap": gap_plants, "padding": padding_plants, "limits": limit_plants,
     "control bytes": lambda _: control_plants(), "includes": include_plants, "defined": definition_plants, "forms": form_plants,
-    "headers": live_header_plants, "retry": retry_plants, "baseline": baseline_plants, **ATTEMPT_GROUPS,
+    "headers": live_header_plants, "retry": retry_plants, "baseline": baseline_plants, "host": host_plants, **ATTEMPT_GROUPS,
 }  # fmt: skip
 
 

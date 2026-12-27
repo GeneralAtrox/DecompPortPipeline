@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
+
+from core.run_scope import plant_run
 
 REPO = Path(__file__).resolve().parents[1]
 MIN_SPEEDUP = 6.0
@@ -67,7 +70,8 @@ def run_permute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
     try:
         _require_msvc()
         if args.plant:
-            return _show_plants("permute", _matching_plants(), args.json)
+            with plant_run():
+                return _show_plants("permute", _matching_plants(), args.json)
         if args.bench:
             return _bench(args.batch or [8], args.variants, args.json)
         return _fixtures(args.json)
@@ -84,9 +88,10 @@ def run_wave(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         if args.plant:
             _require_msvc()
-            rows = [
-                *_sandbox_plants(), *_wave_plants(), *_local_worker_plants(), *_matching_plants(),
-            ]  # fmt: skip
+            with plant_run():
+                rows = [
+                    *_sandbox_plants(), *_wave_plants(), *_local_worker_plants(), *_matching_plants(),
+                ]  # fmt: skip
             return _show_plants("wave", rows, args.json)
         return _wave(args)
     except (OSError, ValueError, RuntimeError) as error:
@@ -128,7 +133,8 @@ def _wave_plants() -> list[dict]:
     from core.ledger_plants import run_wave_plants
     from core.stamp import short_temp_dir
 
-    with short_temp_dir("wave plants") as folder:
+    # Twenty minutes in one folder: that of another checkout or run has to be another one.
+    with short_temp_dir(f"wave plants:{Path(__file__).resolve()}:{os.getpid()}") as folder:
         return _rows(run_wave_plants(folder))
 
 

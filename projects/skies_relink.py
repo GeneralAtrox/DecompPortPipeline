@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from core.run_scope import compiler_timeout
 from core.stamp import hash_file
 from formats import FormatError, ObjectUnit, load_object
 from matching.fast_verify import verify_object_against_target
@@ -119,7 +120,8 @@ class DolLink:
         self.hash_list = self.folder / "config" / self.build / "build.sha1"
         self.hash_list.parent.mkdir(parents=True)
         self.hash_list.write_text(f"{digest}  build/{self.build}/main.dol\n")
-        code, output = execute([DTK, "--no-color", "dol", "split", "config.yml", "build"], self.folder, _TIMEOUT_S)
+        command = [DTK, "--no-color", "dol", "split", "config.yml", "build"]
+        code, output = execute(command, self.folder, compiler_timeout(_TIMEOUT_S))
         if code:
             raise AdapterError(f"dtk dol split gave code {code}: {output[-300:]}")
         script = self.folder / "build/ldscript.lcf"
@@ -150,7 +152,7 @@ class DolLink:
             (str(self.linker), *flags, "-o", str(elf), "@objects.rsp"),
             (str(DTK), "elf2dol", str(elf), str(self.dol)),
         )
-        return LinkStep(self.build, commands, self.hash_list, hash_file(self.hash_list), _TIMEOUT_S)
+        return LinkStep(self.build, commands, self.hash_list, hash_file(self.hash_list), compiler_timeout(_TIMEOUT_S))
 
     def link_problem(self, sources: Sequence[str], instead: Mapping[str, Path] | None = None) -> str | None:
         """Link outside of the judge: None if it gives the original DOL."""

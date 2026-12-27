@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from core.failure_reason import clipped, tool_failure
 from core.louvain import bottom_up_order
 from core.orch_attempts import AttemptLedger
 from core.orch_loop import Match, match_function
@@ -77,11 +78,11 @@ class Orchestrator:
                     stopped = "rate_limit"
                     break
                 except TamperError as error:
-                    entry = LedgerEntry("TAMPER", reason=str(error))
+                    entry = LedgerEntry("TAMPER", reason=clipped(str(error)))
                 except RetryLater as error:  # its match stays in the ledger
-                    entry = LedgerEntry("RETRY", reason=f"an earlier match: {error}")
+                    entry = LedgerEntry("RETRY", reason=clipped(f"an earlier match: {error}"))
                 except Exception as error:  # a failing tool costs this function, not the wave
-                    entry = LedgerEntry("UNMATCHED", reason=f"{type(error).__name__}: {error}")
+                    entry = LedgerEntry("UNMATCHED", reason=tool_failure(error))
                 entries[task.fn_id] = entry
                 record_entry(self.workspace, task.fn_id, entry, "".join(refuted))
         order = tuple(task.fn_id for task in ordered)

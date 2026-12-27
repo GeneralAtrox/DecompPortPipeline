@@ -25,6 +25,7 @@ from compilers.registry import CompilerRegistry, load_registry
 from compilers.x360_stand_ins import SOURCE as _STAND_INS, stand_in_object
 from compilers.x360_statics import with_static_variables
 from core.cleanroom import assert_clean_room_path
+from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats.coff_object import parse_coff_object
@@ -206,8 +207,12 @@ class Stage:
 
     compiler: XenonCompiler
     folder: Path
-    timeout_s: float = 120.0
+    timeout_s: float | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def __post_init__(self) -> None:
+        if self.timeout_s is None:
+            self.timeout_s = compiler_timeout(120.0)
 
     def compile(
         self,
@@ -353,7 +358,7 @@ def _text(text: str | bytes) -> bytes:
 
 
 @contextmanager
-def staged(compiler: XenonCompiler, timeout_s: float = 120.0) -> Iterator[Stage]:
+def staged(compiler: XenonCompiler, timeout_s: float | None = None) -> Iterator[Stage]:
     """A folder of its own for `compiler`, which is deleted afterwards."""
     with short_temp_dir(f"x360-{compiler.compiler_id}-{os.getpid()}-{next(_counter)}") as folder:
         yield Stage(compiler, folder, timeout_s)

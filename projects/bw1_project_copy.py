@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path, PureWindowsPath
 
+from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
 from formats.archive import archive_members
 from projects.base import AdapterError
@@ -30,9 +31,9 @@ PATCHED = "predtk"  # the rule that makes the program that dtk reads, by a scrip
 _TIMEOUT_S = 120.0
 
 
-def run(command: Sequence[str | Path], folder: Path, timeout_s: float = _TIMEOUT_S) -> None:
+def run(command: Sequence[str | Path], folder: Path, timeout_s: float | None = None) -> None:
     """A tool of the project, which has to end well."""
-    code, text = execute(command, folder, timeout_s)
+    code, text = execute(command, folder, compiler_timeout(_TIMEOUT_S) if timeout_s is None else timeout_s)
     if code:
         raise AdapterError(f"{Path(command[0]).name} gave code {code}: {text[-400:]}")
 

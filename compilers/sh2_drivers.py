@@ -22,6 +22,7 @@ from typing import Iterator, Mapping, Sequence
 from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry, load_registry
 from core.cleanroom import assert_clean_room_path
+from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats import FormatError, ObjectUnit
@@ -151,8 +152,12 @@ class Stage:
 
     compiler: Sh2Compiler
     folder: Path
-    timeout_s: float = 60.0
+    timeout_s: float | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def __post_init__(self) -> None:
+        if self.timeout_s is None:
+            self.timeout_s = compiler_timeout(60.0)
 
     def compile(
         self,
@@ -238,7 +243,7 @@ class Stage:
 
 
 @contextmanager
-def staged(compiler: Sh2Compiler, timeout_s: float = 60.0) -> Iterator[Stage]:
+def staged(compiler: Sh2Compiler, timeout_s: float | None = None) -> Iterator[Stage]:
     """`compiler` in a folder of its own, which is deleted afterwards."""
     key = f"sh2-{compiler.compiler_id}-{os.getpid()}-{next(_counter)}"
     with short_temp_dir(key) as folder:

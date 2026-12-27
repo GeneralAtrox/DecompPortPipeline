@@ -6,18 +6,23 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 import pytest
 
 from compilers.registry import CompilerRegistry
+from core import prepare as prepare_module
 from core.cleanroom import MARKER
 from core.codec import SchemaError
 from core.header_mock import run_mock
 from core.header_snapshot import load_snapshot, snapshot_root, verify_snapshot_intact
 from core.onboard import ingest, open_workspace
 from core.onboard_headers import compile_flags, freeze_headers, header_roots, pch_header
+from core.prepare_types import MAX_TYPE_LINES, Types
 from matching.dossier import MAX_DOSSIER_BYTES
+from matching.starter import pretty_name
+from matching.starter_signature import prototype_of
 from tests.test_symbol_gates_plants import REFERENCE, TARGET, program, symbols_txt
 
 plant = pytest.mark.plant
@@ -224,6 +229,30 @@ def test_prepare_writes_clusters_and_packets(work):
     assert len(clusters) == len(every)  # a unit's run keeps the clusters of the whole project
 
 
+@plant
+def test_plant_headers_of_all_functions_at_once(work, monkeypatch):
+    """A function's header lines are made when its packet is near, not all of them ahead of the first."""
+    project, read, waiting = workspace(work), [], []
+
+    def header_of(self, symbol: str) -> tuple[str, ...]:
+        read.append(symbol)
+        return ()
+
+    def packet(*args) -> tuple:
+        waiting.append(len(read) - len(waiting))
+        return "# f\n", "// f\n", []
+
+    monkeypatch.setattr(prepare_module, "JOBS_AHEAD", 1, raising=False)
+    monkeypatch.setattr(Types, "header_of", header_of)
+    monkeypatch.setattr(prepare_module, "_packet", packet)
+    monkeypatch.setattr(prepare_module, "load_config", lambda _: SimpleNamespace(worker_limits={"compile": 1}))
+    summary = prepare_module.prepare(project, ghidra=False, broker_factory=lambda *_: None)
+    names = [row["name"] for row in json.loads((project.parent / ".work/prepare/index.json").read_bytes())["functions"]]
+    assert summary["functions"] == len(names) == len(read) == len(waiting) > 4
+    assert read == names  # each in its place
+    assert max(waiting) <= 2, waiting  # one that is worked on, and one that is made meanwhile
+
+
 @quiet_host
 @pytest.mark.parametrize("extra", [("--unit", "Nothing"), ("--wave", "wave-009"),
                                    ("--wave", "../..")])  # fmt: skip
@@ -253,3 +282,34 @@ def test_plant_header_root_that_may_not_be_read(work, roots):
     result = run("onboard", "--project", str(project), "--until", "headers")
     assert result.returncode == 2, result.stdout + result.stderr
     assert not (project.parent / "state").exists()
+
+
+def test_a_prototype_is_found_behind_the_lines_that_a_dossier_has_room_for(work):
+    many = "".join(f"    void Before{i}(int a);\n" for i in range(MAX_TYPE_LINES + 20))
+    text = f"class Town;\nclass Path\n{{\npublic:\n{many}    static bool Make(Town* town, int routes);\n}};\n"
+    (work / "Path.h").write_text(text, encoding="utf-8")
+    (work / "Free.h").write_text("class Town;\nbool IsNear(Town* town, float distance = 1.0f);\n", encoding="utf-8")
+    types = Types([work], {})
+    for symbol, wanted in (
+        ("?Make@Path@@SA_NPAVTown@@H@Z", "bool Path::Make(Town* town, int routes)"),
+        ("?IsNear@@YA_NPAVTown@@M@Z", "bool IsNear(Town* town, float distance)"),
+    ):
+        assert not any("Make" in line for line in types.of(symbol))
+        assert prototype_of(symbol, pretty_name(symbol), types.header_of(symbol)).head == wanted
+    assert types.header_of("?Make@Nowhere@@SA_NXZ") == () == types.header_of("?Nothing@@YAXXZ")
+    assert Types([], {}).header_of("?IsNear@@YA_NPAVTown@@M@Z") == ()
+
+
+def test_a_prototype_is_not_taken_from_a_comment_or_from_the_body_of_a_macro(work):
+    text = (
+        "/* int Go(int old); */\n#define DECLARE \\\n    int Go(int broken); \\\n    void* operator new(size_t broken);\n"
+        "// void* operator new(size_t older);\nint Go(int /* int Go(int no); */ now);\nvoid* operator new(size_t size);\n"
+    )
+    (work / "Go.h").write_text(text, encoding="utf-8")
+    (work / "Only.h").write_text("// int Gone(int a);\nint Goner(int a);\n", encoding="utf-8")
+    types = Types([work], {})
+    for symbol, wanted in (("?Go@@YAHH@Z", "int Go(int now)"), ("??2@YAPAXI@Z", "void* operator new(size_t size)")):
+        lines = types.header_of(symbol)
+        assert "broken" not in "".join(lines) and "old" not in "".join(lines), lines
+        assert prototype_of(symbol, pretty_name(symbol), lines).head == wanted
+    assert types.header_of("?Gone@@YAHH@Z") == ()

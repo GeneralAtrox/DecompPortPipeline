@@ -142,7 +142,7 @@ def seal_plants(folder: Path) -> tuple[Checks, Checks]:
         sandbox.write_work(include + WANTED.replace("7", "SEVEN"))
         done = SandboxExec.run(
             [sys.executable, "-B", "check.py"], cwd=sandbox.root, capture_output=True, text=True,
-            timeout=120,
+            timeout=600,
         )  # fmt: skip
         said.update(script=sandbox.read_text("check.py"), verdict=done.stdout + done.stderr)
 

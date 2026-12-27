@@ -11,6 +11,8 @@ import json
 import sys
 from pathlib import Path
 
+from core.run_scope import plant_run
+
 _BAD_INPUT = 2
 _SHOWN = 12
 
@@ -36,7 +38,10 @@ def run_m68k(args: argparse.Namespace, parsers: dict[str, argparse.ArgumentParse
     from matching.multi_ver import CompilerUnavailable
 
     try:
-        return _plants(args) if args.plant else _verify(args)
+        if args.plant:
+            with plant_run():
+                return _plants(args)
+        return _verify(args)
     except (OSError, ValueError, KeyError, CompilerUnavailable) as error:
         print(f"{args.command}: {error}", file=sys.stderr)
         return _BAD_INPUT

@@ -6,7 +6,10 @@ from core.header_plants import run_header_plants
 from core.idiom_plants import run_idiom_plants
 from core.input_plants import run_input_plants
 from core.onboard_gates import print_gates
+from core.run_scope import plant_run
 from matching.broker_plants import run_broker_controls, run_broker_plants
+from matching.starter_abi_plants import run_abi_plants
+from matching.starter_plants import run_starter_plants
 from symbols.plant_report import PlantReport
 
 
@@ -27,10 +30,13 @@ SUITES = {
     "headers, lean proof, canary": run_header_plants,
     "broker, dossier, RAM brake": _broker_report,
     "idiom index": run_idiom_plants,
+    "starter prototypes": run_starter_plants,
+    "starter conventions": run_abi_plants,
 }
 
 
 def run_gates(as_json: bool = False) -> int:
     """0 if every fault was rejected and every sound control accepted, else 1."""
-    reports = {name: run() for name, run in SUITES.items()}
+    with plant_run():
+        reports = {name: run() for name, run in SUITES.items()}
     return print_gates(reports, "prepare --plant", as_json)

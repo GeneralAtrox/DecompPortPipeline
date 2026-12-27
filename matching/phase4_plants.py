@@ -18,6 +18,7 @@ from core.header_mock import mock_compiler
 from core.header_requests import apply_batch_canary, enqueue_request
 from core.header_sources import HeaderSources
 from core.layout_plants import LayoutProject
+from core.run_scope import own_key
 from core.schema import ChangeEvidence, HeaderChangeRequest
 from core.stamp import short_temp_dir
 from formats import ObjectUnit
@@ -306,7 +307,7 @@ def _clean_room_plants(folder: Path) -> tuple[Checks, Checks]:
 def run_phase4_matching_plants(folder: Path | None = None) -> dict[str, PlantReport]:
     """The result of each group. `folder` is an empty one to work in; a short temp one if None."""
     if folder is None:
-        with short_temp_dir("phase 4 matching plants") as temp:
+        with short_temp_dir(own_key("phase 4 matching plants")) as temp:
             return run_phase4_matching_plants(temp)
     (folder / "headers").mkdir()
     (folder / "rooms").mkdir()

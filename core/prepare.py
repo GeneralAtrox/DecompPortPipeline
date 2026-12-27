@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import json
 import sys
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from arch import ArchError
 from core.broker import AnalysisBroker, BrokerAnalysis
@@ -24,13 +25,7 @@ from core.filelock import FileLock, atomic_write_bytes, lock_path_for, write_jso
 from core.header_compile import flag_defines
 from core.idiom_index import IdiomIndex
 from core.onboard import Workspace, ingest, open_workspace
-from core.prepare_inputs import (
-    Function,
-    Program,
-    current_symbols,
-    load_programs,
-    scope_of,
-)
+from core.prepare_inputs import Function, Program, current_symbols, load_programs, scope_of
 from core.prepare_neighbors import Neighbors, evidence, open_index
 from core.prepare_types import Types, frozen_wave, type_roots
 from core.project_files import require_files
@@ -46,6 +41,7 @@ from symbols.neutral_names import neutral_name
 REPO = Path(__file__).resolve().parents[1]
 INDEX_SCHEMA = "prepare-index/1"
 OUTPUT = Path(".work", "prepare")
+JOBS_AHEAD = 4  # for each worker
 _EXIT_BAD_INPUT, _EXIT_NO_VERDICT = 2, 4
 
 BrokerFactory = Callable[[Path, bool], "AnalysisBroker | None"]
@@ -146,20 +142,15 @@ class Reference:
 # --- packets -----------------------------------------------------------------------------------
 
 
-def _analyse(
-    broker: AnalysisBroker | None, function: Function, reference: Reference | None
-) -> BrokerAnalysis:
+def _analyse(broker: AnalysisBroker | None, function: Function, reference: Reference | None) -> BrokerAnalysis:
     ref = reference.find(function.name) if reference and reference.usable else None
     if broker is not None:
         try:
             return broker.analyze_function(
-                function.binary.path,
-                function.va,
-                symbol_name=function.name,
-                ref_binary=ref.binary.path if ref else None,
-                ref_va=ref.va if ref else None,
+                function.binary.path, function.va, symbol_name=function.name,
+                ref_binary=ref.binary.path if ref else None, ref_va=ref.va if ref else None,
                 ghidra_wait_s=60.0,
-            )
+            )  # fmt: skip
         except RamBrakeTimeoutError:
             raise
         except (FormatError, ZwordError, GhidraError, SlotTimeoutError) as error:
@@ -170,29 +161,19 @@ def _analyse(
 
 
 def _packet(
-    broker: AnalysisBroker | None,
-    program: Program,
-    function: Function,
-    reference: Reference | None,
-    facts: dict[str, object],
-    vas: dict[str, int],
-) -> tuple[str, str, tuple[str, ...]]:
+    broker: AnalysisBroker | None, program: Program, function: Function, reference: Reference | None,
+    facts: dict[str, object], vas: dict[str, int], header: tuple[str, ...],
+) -> tuple[str, str, tuple[str, ...]]:  # fmt: skip
     """The dossier, the starter and what the analysis could not do."""
     analysis = _analyse(broker, function, reference)
     ref = reference.find(function.name) if reference else None
     starter, dossier = prepare_function(
-        analysis,
-        function.name,
-        build_id=program.binary.build.id,
-        arch=function.record.arch,
-        code=function.record.raw_bytes,
-        symbols=program.names,
-        ref_build_id=ref.binary.build.id if ref else "",
-        ref_name=ref.name if ref else None,
+        analysis, function.name, build_id=program.binary.build.id, arch=function.record.arch,
+        code=function.record.raw_bytes, symbols=program.names,
+        ref_build_id=ref.binary.build.id if ref else "", ref_name=ref.name if ref else None,
         reference_symbols=reference.program.names if reference else None,
-        vas=vas,
-        facts=facts,
-    )
+        vas=vas, facts=facts, header=header,
+    )  # fmt: skip
     return dossier.markdown, starter.source_code, analysis.notes
 
 
@@ -280,8 +261,8 @@ def _prepare(
     )  # fmt: skip
     units = {name: pair[1].unit for name, pair in placed.items()}
     neighbors = Neighbors(workspace.root, units, index)
-    jobs = []
-    for program, function in work:
+
+    def job_of(program: Program, function: Function) -> tuple:
         compiler, mode_cap = _verdict(ingested, function)
         vas = {
             p.binary.build.id: p.functions[function.name].va
@@ -299,7 +280,7 @@ def _prepare(
             "types": types.of(function.name),  # read here: the tree is not for several threads
             "hints": (*types.hints(seen), *_rewrites(index, compiler, seen.features.tags)),
         }
-        jobs.append((program, function, facts, vas))
+        return program, function, facts, vas, types.header_of(function.name)
 
     if broker is None:
         warnings.append("Zword is not installed: drafts come from the disassembly")
@@ -307,10 +288,11 @@ def _prepare(
         _prewarm(broker, work, warnings)
     workers = load_config(REPO / "config.json").worker_limits.get("compile", 4)
     with ThreadPoolExecutor(workers) as pool:
-        packets = pool.map(
-            lambda job: _packet(broker, job[0], job[1], reference, job[2], job[3]), jobs
-        )
-        rows, notes = _write_packets(folder, jobs, packets)
+        packets = _in_order(
+            pool, lambda job: _packet(broker, job[0], job[1], reference, *job[2:]),
+            (job_of(*pair) for pair in work), JOBS_AHEAD * workers,
+        )  # fmt: skip
+        rows, notes = _write_packets(folder, packets)
 
     written = {
         "schema": INDEX_SCHEMA,
@@ -338,10 +320,26 @@ def _prepare(
     }
 
 
-def _write_packets(folder: Path, jobs: list, packets) -> tuple[list[dict], dict[str, int]]:
+def _in_order(
+    pool: ThreadPoolExecutor, work: Callable[[tuple], tuple], jobs: Iterable[tuple], ahead: int
+) -> Iterator[tuple[tuple, tuple]]:
+    """Each job with what `work` makes of it. A job has the text of whole headers, so no more than `ahead`
+    of them are there at once, and each is made in this thread: the headers' tree is not for several."""
+    waiting: deque[tuple[tuple, Future]] = deque()
+    for job in jobs:
+        waiting.append((job, pool.submit(work, job)))
+        if len(waiting) >= ahead:
+            first, future = waiting.popleft()
+            yield first, future.result()
+    while waiting:
+        first, future = waiting.popleft()
+        yield first, future.result()
+
+
+def _write_packets(folder: Path, packets: Iterable[tuple]) -> tuple[list[dict], dict[str, int]]:
     """Each packet as it comes, and how often each source was missing."""
     rows, notes = [], {}
-    for (program, function, facts, _), (markdown, starter, missing) in zip(jobs, packets):
+    for (program, function, facts, *_), (markdown, starter, missing) in packets:
         home = Path("units", slug(function.unit), slug(function.name))
         data = markdown.encode("utf-8")
         atomic_write_bytes(folder / home / "dossier.md", data)

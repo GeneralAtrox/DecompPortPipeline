@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pefile
 
+from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
 from formats import BinaryImage
 from matching.doctor_fixtures import MSVC_ROOT
@@ -204,7 +205,7 @@ def _run(command: Sequence[str | Path], folder: Path, result: Path) -> None:
             code = SandboxExec.run(
                 [str(part) for part in command], cwd=folder, env=environment,
                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                timeout=_TIMEOUT_S,
+                timeout=compiler_timeout(_TIMEOUT_S), check=False,
             ).returncode  # fmt: skip
     except (OSError, subprocess.TimeoutExpired) as error:
         raise ProbeFailed(f"{command[0]}: {error}") from error

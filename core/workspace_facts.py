@@ -18,6 +18,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, get_args
 
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
+from core.failure_reason import blocker_of
 from core.filelock import read_json
 from core.header_requests import QueuedRequest, list_requests, queue_path
 from core.onboard import INGEST_SCHEMA
@@ -180,7 +181,7 @@ class WorkspaceFacts:
                     blockers.append(str(verdict.get("compiler_gap_reason") or "").strip())
         if entry is not None and entry.outcome == "MODE_B_CAPPED":
             caps.append("mode_b")
-            blockers.append(entry.reason.strip())
+            blockers.append(blocker_of(entry.reason))
         if (record := self._proven_record(function, unit)) is not None:
             caps.append("mode_b")
             blockers.append(record.blocker)

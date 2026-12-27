@@ -21,6 +21,7 @@ from compilers.clues import covers
 from core.cleanroom import assert_clean_room_path
 from core.codec import require
 from core.config import load_config
+from core.failure_reason import NO_BUILD
 from core.filelock import read_json
 from core.header_compile import flag_defines
 from core.header_snapshot import assert_intact, snapshot_root
@@ -118,7 +119,7 @@ def wave_hooks(
     def check(task: FunctionTask, source: bytes) -> CheckResult:
         spec = specs[task.fn_id]
         if not spec.builds:
-            return CheckResult(0.0, detail="no build of it has a compiler on this machine")
+            return CheckResult(0.0, detail=NO_BUILD)
         found = check_builds(
             sealed[task.fn_id], source, snapshot=spec.snapshot, workers=workers,
             temp_root=temp_root,
