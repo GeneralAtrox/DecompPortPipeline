@@ -39,7 +39,7 @@ def target_of(image: BinaryImage, va: int, site: RelocSite) -> int | None:
         distance = int.from_bytes(image.read_va(at, 4), "little", signed=True)
         return (at + 4 + distance - site.addend) & 0xFFFFFFFFFFFFFFFF
     if site.kind == "R_MIPS_26":
-        word = int.from_bytes(image.read_va(at, 4), "little")
+        word = int.from_bytes(image.read_va(at, 4), order)
         if at % 4 or word >> 26 not in (2, 3):
             return None
         return (jump_target(word, at) - site.addend) & 0xFFFFFFFF

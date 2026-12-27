@@ -4,6 +4,7 @@ from __future__ import annotations
 import struct
 from typing import Sequence
 
+from arch.arm import thumb_distance
 from formats.base import FormatError
 
 _I386_WIDTHS = {
@@ -88,13 +89,15 @@ def _arm(endian: str, data: bytes, offset: int, kind: str) -> int:
     if kind in ("R_ARM_THM_JUMP11", "R_ARM_THM_JUMP8"):
         bits = 11 if kind.endswith("11") else 8
         return _signed(struct.unpack_from(f"{endian}H", data, offset)[0], bits) << 1
+    if kind == "R_ARM_THM_PC8":
+        imm = struct.unpack_from(f"{endian}H", data, offset)[0] & 255
+        return ((imm * 4 + 4) & 1023) - 4
     if kind.startswith("R_ARM_THM_"):
         first, second = struct.unpack_from(f"{endian}HH", data, offset)
         if kind in ("R_ARM_THM_CALL", "R_ARM_THM_PC22", "R_ARM_THM_JUMP24"):
-            sign = first >> 10 & 1
-            i1, i2 = (~((second >> bit & 1) ^ sign) & 1 for bit in (13, 11))
-            parts = sign << 23 | i1 << 22 | i2 << 21 | (first & 0x3FF) << 11 | second & 0x7FF
-            return _signed(parts, 24) << 1
+            return thumb_distance(first, second)
+        if kind == "R_ARM_THM_PC12":
+            return (second & 4095) * (1 if first & 128 else -1)
         if kind.startswith("R_ARM_THM_MOV"):
             parts = (first & 0xF) << 12 | (first >> 10 & 1) << 11
             return _signed(parts | (second >> 12 & 7) << 8 | second & 0xFF, 16)
@@ -105,7 +108,10 @@ def _arm(endian: str, data: bytes, offset: int, kind: str) -> int:
         if kind == "R_ARM_PREL31":
             return _signed(word, 31)
         if kind in ("R_ARM_CALL", "R_ARM_JUMP24", "R_ARM_PC24", "R_ARM_PLT32"):
-            return _signed(word, 24) << 2
+            h = word >> 23 & 2 if word >> 28 == 15 else 0
+            return (_signed(word, 24) << 2) + h
+        if kind == "R_ARM_LDR_PC_G0":
+            return (word & 4095) * (1 if word & 0x800000 else -1)
         if kind.startswith("R_ARM_MOV"):
             return _signed((word >> 16 & 0xF) << 12 | word & 0xFFF, 16)
     raise FormatError(f"cannot read the addend of {kind} at {offset:#x}")

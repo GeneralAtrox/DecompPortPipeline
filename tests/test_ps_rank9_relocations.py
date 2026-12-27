@@ -91,7 +91,7 @@ def test_jal_link_before_delay_slot(reg, valid):
 def test_gp_link_and_loop(words, at, valid):
     unit = replace(record(MIPS, le(*words), [site("R_MIPS_GPREL16", at)]), va=VA)
     direct = replace(unit, linked=True, gp_base=VA)
-    assert verify_slice(direct, unit).verified == valid
+    assert verify_slice(direct, unit, known_symbols={"dest": [(VA, 0)]}).verified == valid
     code = unit.raw_bytes[:at] + le(0x8F820020) + unit.raw_bytes[at + 4:]
     assert verify_slice(linked(unit, code, VA + 32, _gp=VA), unit).verified == valid
 

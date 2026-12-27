@@ -174,14 +174,43 @@ Local HEADs and license notices were checked on 2026-12-27. None of these seven 
 
 | Rank 10 decision | Status |
 | --- | --- |
-| 1. `formats/elf.py` and `formats/sysrof.py` preserve section alignment. `arch/sh.py` and `matching/sh_pool.py` check effective offsets and complete literal reads in fast and whole-file verification. | In Gate |
-| 2. `matching/fast_verify.py` and `matching/linked_target.py` validate instruction fields before masking. Linked SH REL32 values count from the relocation address. | In Gate |
-| 3. `compilers/sh2_probe.py` excludes pool cells. `matching/sh_function.py` denies exact scores for unavailable reads. | In Gate |
-| 4. `projects/sh2_cli.py` selects Dreamcast with `--arch sh4_le` or `--profile dreamcast`. `compilers/sh2_matrix.py` reports the fixed SHC flags and `projects/sh2_manifest.py` reuses them with `arch: sh4_le`. `tests/test_sega_rank10.py` covers all four decisions. | In Gate |
+| 1. `formats/elf.py` and `formats/sysrof.py` preserve section alignment. `arch/sh.py` and `matching/sh_pool.py` check effective offsets and complete literal reads in fast and whole-file verification. | Landed (`5b84be5`) |
+| 2. `matching/fast_verify.py` and `matching/linked_target.py` validate instruction fields before masking. Linked SH REL32 values count from the relocation address. | Landed (`5b84be5`) |
+| 3. `compilers/sh2_probe.py` excludes pool cells. `matching/sh_function.py` denies exact scores for unavailable reads. | Landed (`5b84be5`) |
+| 4. `projects/sh2_cli.py` selects Dreamcast with `--arch sh4_le` or `--profile dreamcast`. `compilers/sh2_matrix.py` reports the fixed SHC flags and `projects/sh2_manifest.py` reuses them with `arch: sh4_le`. `tests/test_sega_rank10.py` covers all four decisions. | Landed (`5b84be5`) |
 
 ---
 
-### 1.12 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
+### 1.12 Nintendo handhelds, N64 and Switch (Rank 11)
+
+Local Git HEADs and top-level license files were checked separately from local `CLEANROOM.md` markers. A dash means no top-level license file was found. Marked checkouts are test truth only. No code, names, types or build inputs from these repositories enter the adapters or fixtures.
+
+| Pinned revision | Platform / compiler context | License file | Marker |
+| --- | --- | --- | --- |
+| [zeldaret/oot](https://github.com/zeldaret/oot/tree/9c488d1fc73b1706eeabaf6cda76798161ca1ede) | N64 MIPS BE / IDO | — | No |
+| [zeldaret/mm](https://github.com/zeldaret/mm/tree/c632c7afa7c1501e44cff42e5f45f8ef14d40b69) | N64 MIPS BE / IDO | — | No |
+| [sholdee/conker-decomp](https://github.com/sholdee/conker-decomp/tree/20a059bd66cd80f77c58eba743a79821d236afb4) | N64 MIPS BE / splat | MIT | No |
+| [n64decomp/libreultra](https://github.com/n64decomp/libreultra/tree/1aca5c13ca041cef86f8dc194b727361dad9c09b) | N64 SDK / MIPS BE | — | No |
+| [sparklinghammer/nfsu2-gba](https://github.com/sparklinghammer/nfsu2-gba/tree/6beed279ea0eef4263545bf789be2e314fd0c0ee) | GBA ARM7TDMI / agbcc family | MIT for specified tools and wiki material only | Yes |
+| [zeldaret/tmc](https://github.com/zeldaret/tmc/tree/beaf1ade00984b666fd625ba0c76686eae75cc69) | GBA ARM7TDMI / agbcc | — | No |
+| [kh-recoded-decomp/kh-recoded-decomp](https://github.com/kh-recoded-decomp/kh-recoded-decomp/tree/ed8b4cfc7a904399acb49f4d56d281c184366450) | DS ARM9/ARM7 | MIT, separate CC0 notice | No |
+| [Megami-Decomps/smt4-decomp](https://github.com/Megami-Decomps/smt4-decomp/tree/87bfc2c8f2b0d5d1dc7bda325b7e7068cdf384be) | 3DS ARMv6K / ARMCC | — | Yes |
+| [7akeem0/albw-decomp-ai](https://github.com/7akeem0/albw-decomp-ai/tree/c84a86aa8c2d94f3b4efa05efa9bb2640c13823d) | 3DS ARMv6K | MIT | No |
+| [KevinBonnoron/xc2-decomp](https://github.com/KevinBonnoron/xc2-decomp/tree/fd164ef1f5c9559e9056053d9a5bdb36ab6df49a) | Switch AArch64 / Clang | CC0-1.0 | Yes |
+| [sbergeron42/ssbu-decomp](https://github.com/sbergeron42/ssbu-decomp/tree/d55c91c94d18ee476bd7ffb596cedc3259c5e9f0) | Switch AArch64 | — | No |
+| [zeldaret/botw](https://github.com/zeldaret/botw/tree/fa8169dd31c2d0878e64e7c32b6c865f71d56ac5) | Switch AArch64 | — | No |
+
+| Synthetic finding | Adoption | Status |
+| --- | --- | --- |
+| 1. A Thumb function tag shifts a byte slice. A relocation can overlap a second write. | `formats/elf.py`, `formats/base.py` and `formats/object_unit.py` preserve mode, name type 299 and validate field extents. | In Gate |
+| 2. Two splat paths can normalize to the same ID. | `projects/generic_splat.py` assigns IDs once for discovery and source membership. | In Gate |
+| 3. A mask can hide an incorrect branch, pool pointer, register or access width. | `arch/arm.py`, `arch/arm64.py`, `matching/field_proof.py`, `matching/linked_target.py` and `matching/fast_verify.py` check instruction form and linked destinations. | In Gate |
+| 4. N64 fields reverse the byte order of the Rank 9 subset. | `arch/mips.py` shares register, GP and delay-slot proofs across byte orders. `tests/test_nintendo_rank11.py` exercises all four findings. | In Gate |
+| 5. Container decoding and compiler selection are separate from instruction verification. | NSO/NRO decompression and the full compiler matrix remain outside Rank 11. | Deferred |
+
+---
+
+### 1.13 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
 - **Saturn SH-1.** GNU `-m1` and Hitachi `-cpu=sh1` selection in `compilers/sh2_drivers.py` and `compilers/sh2_matrix.py` landed on `main` in `127f97e`.
 - **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.
 - **`C:\Tools\zword`** (`zword` 0.2.3, Apache-2.0): Primary multi-arch static analysis & Mode C emulation backend (also exposed architecture-prefixed ABI parameter names `arm_r0`, `mips32_r4`, `ppc_r3` fixed in `t3/wave-failure-typed-starters` `049d7cf`).

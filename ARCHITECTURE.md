@@ -247,8 +247,9 @@ D:\DecompilePipeline\
 │   ├── x86.py                    # x86-16/32/64, x87 FPU stack tracking, cdecl/stdcall/thiscall/fastcall
 │   ├── ppc.py                    # Gekko/Broadway, Xenon VMX128, Cell PPU, Mac PPC PEF (TOC/r2/r13 SDA)
 │   ├── ppc_vmx128.py            # Vector instructions of the Xenon processor that capstone does not decode
-│   ├── mips.py                   # Shared MIPS32 LE subset of R3000A, R5900 and Allegrex (HI16/LO16, GP, delay slots)
-│   ├── arm.py                    # ARM7/9/v6K/v7 (ARM+Thumb interwork) & AArch64 (ADRP/ADD pairs)
+│   ├── mips.py                   # MIPS32 LE (PlayStation) and BE (N64), split addresses, GP and delay slots
+│   ├── arm.py                    # ARM and Thumb instruction boundaries, branch forms and PC-relative literal pools
+│   ├── arm64.py                  # AArch64 branches and register-tracked ADRP with ADD or scaled LDR/STR
 │   ├── sh.py                    # `ShAdapter` for `sh2_be` and `sh4_le`: relocation fields, frames of SHC and GNU C, padding
 │   ├── sh_insns.py              # Single SuperH instructions: branches and PC-relative loads
 │   ├── sh_code.py               # Follows SuperH code through its branches and the forms of switch dispatch that compilers make
@@ -381,7 +382,9 @@ D:\DecompilePipeline\
 │   ├── fast_verify.py            # <50 ms in-memory object slice + recursive relocation + frame comparator
 │   ├── mismatch.py               # Typed mismatch classes from complete instruction alignments
 │   ├── linked_target.py          # Linked-image target slice builder & relocation resolver for .dol/.rel/.exe/.xbe
+│   ├── nintendo_plants.py        # ARM, Thumb, AArch64 and MIPS32 BE operand faults for verify --plant
 │   ├── win32_plants.py           # Win32 handler, unwind state, cleanup and vtable faults for verify --plant
+│   ├── field_proof.py            # Validate relocation extents and recheck linked ARM and MIPS addresses before masking
 │   ├── linked_addrs.py           # Small-data base discovery (PPC r2/r13) & 32-bit high/low relocation half joiner
 │   ├── address_proof.py          # Whether two names are one address by a list of symbols: the end of a variable, or a place in it
 │   ├── verify_inputs.py          # What `dp.py verify` compares: files, `--symbols`, or the program and symbols of a `--project` build
@@ -769,6 +772,9 @@ D:\DecompilePipeline\
     ├── test_formats_and_arch.py
     ├── test_gc_rank8.py
     ├── test_gc_rank8_relocations.py
+    ├── test_nintendo_rank11.py    # Synthetic ELF, splat IDs, ARM, Thumb, AArch64 and MIPS32 BE proofs
+    ├── test_nintendo_rank11_r1.py # Thumb reachability, MIPS replay, linked ELF extents and ARM interworking
+    ├── test_nintendo_rank11_r2.py # AArch64 dynamic write extents and internal/absolute ARM function modes
     ├── test_ps_rank9.py           # Synthetic PPC64, x86-64, MIPS32 LE, PS-X EXE, ELF and SDK proof gates
     ├── test_ps_rank9_relocations.py # EIP-relative operands, MIPS link registers and incoming control flow
     ├── test_header_snapshot.py
@@ -878,7 +884,7 @@ Each entry of `symbol_priors` is one of these (a folder of a library must hold a
 Only the files that a donor needs are copied, to `.work/onboard/library/`, and checked against the catalogue's SHA-256. The clean-room check covers the folder and the resolved path of every file. A host that is not configured or does not answer is a warning.
 
 ### 4.2 `SliceRecord` & `FastVerifyResult`
-- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, section_alignment, executable, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint, gp_base?}`. Linked MIPS slices carry `gp_base` only when explicit GP evidence agrees.
+- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, section_alignment, executable, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs, symbol_va?, target_thumb?}], frame_bytes, saved_regs, compiler_fingerprint, gp_base?}`. ARM ELF functions retain Thumb mode as `thumb_32_le` at an even address. Linked ARM and MIPS sites can carry `symbol_va` to recheck their decoded destination after serialization. ARM branches retain the destination function’s ELF mode in `target_thumb` when known. Linked MIPS slices carry `gp_base` only when explicit GP evidence agrees.
 - `FastVerifyResult`: `{build_id, symbol_id, exact_bytes: bool, exact_relocs: bool, verified: bool, match_ratio: float, compiled_size: int, target_size: int, frame_delta: int, saved_reg_diff: [str], reloc_mismatches: [str], diff_shapes: [str], elapsed_ms: float}`
 
 ### 4.3 `HeaderChangeRequest`

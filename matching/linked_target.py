@@ -7,7 +7,7 @@ import dataclasses
 from collections import defaultdict
 from typing import Callable, Collection, Iterable, Mapping, Sequence
 
-from arch import ArchError, get_adapter, mips
+from arch import ArchError, get_adapter
 from arch.sh import ShAdapter
 from core.schema import RelocSite, SliceRecord
 from formats import BinaryImage, FormatError
@@ -16,9 +16,10 @@ from formats.base import (
 )
 from formats.win32_eh import eh_extent_problem, exception_site
 from matching.address_proof import ABSOLUTE_KINDS
+from matching.field_proof import PROOF_ARCHES, checked, linked_addresses
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
 from matching.linked_addrs import (
-    HIGH_HALF as _HIGH, SMALL_DATA_KIND, SMALL_DATA_REGISTERS, join_halves as _join_halves,
+    gp_evidence, HIGH_HALF as _HIGH, SMALL_DATA_KIND, SMALL_DATA_REGISTERS, join_halves as _join_halves,
     signed16 as _signed16, small_data_bases as _small_data_bases, small_data_register,
 )
 from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
@@ -62,12 +63,11 @@ class LinkedTarget:
         self._outside = outside or (lambda code, sites, name: ())
         if unknown := self._sections.keys() - READ_ONLY_NAMES - WRITABLE_NAMES:
             raise FormatError(f"not known whether {sorted(unknown)} are read-only")
-        defined = [symbol for symbol in image.symbols if symbol.section_index is not None]
         # By place, as each file may have its own `@14`. A size of 0 tells nothing.
         self._sizes_at: dict[int, set[tuple[str, int]]] = defaultdict(set)
         self._wrap = (1 << (64 if "_64" in image.arch else 32)) - 1
         self._vas_of: dict[str, set[int]] = defaultdict(set)  # local names may come up repeatedly
-        for symbol in defined:
+        for symbol in image.defined_symbols():
             if is_named(symbol.name):
                 self._vas_of[symbol.name].add(symbol.va)
             if symbol.size:
@@ -87,21 +87,15 @@ class LinkedTarget:
             for name, offset in _THREAD_BLOCK.items():
                 self._vas_of.setdefault(name, {offset})
         self._bases = _small_data_bases(image, self._vas_of) if image.arch == "ppc_32_be" else {}
-        self._gp = None
-        if image.arch in mips.PROFILES:
-            anchors = {s.va for s in image.symbols if s.name == "_gp"
-                       and (s.section_index is not None or s.storage_class == "absolute")}
-            anchors.update(self._vas_of.get("_gp", ()))
-            if gp_base is not None:
-                anchors.add(gp_base)
-            if initial := getattr(image, "gp0", 0):
-                anchors.add(initial)
-            self._gp = mips.gp_evidence(anchors)
+        self._gp = gp_evidence(image, self._vas_of, gp_base)
 
     def slice_for(self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None) -> SliceRecord:
         """Resolve the compiled sites in an independently sized target."""
         name = compiled.symbol_id
         va = self._address_of(name) if va is None else va
+        tagged = va
+        if va is not None and self.image.arch in ("arm_32_le", "thumb_32_le"):
+            va &= ~1
         size = self._size_at(name, va) if size is None else size
         if va is None or size is None or size <= 0:
             missing = "address" if va is None else "size"
@@ -115,8 +109,8 @@ class LinkedTarget:
             relocs = self._adapter.checked_sites(code, va, relocs, section.executable,
                                                  resolve=lambda key: self._address_of(key, strict=False))
         sites = self._describe_all(relocs, code, va, range(va, va + size), name,
-                                   data=data, candidate=(compiled.raw_bytes, compiled.va))
-        result = self.image.slice_va(va, size, name, sites)
+                                   data=data, candidate=(compiled.raw_bytes, compiled.va, tagged))
+        result = self.image.slice_va(tagged, size, name, sites)
         return dataclasses.replace(result, gp_base=self._gp) if self._gp is not None else result
 
     def _address_of(self, name: str, *, strict: bool = True) -> int | None:
@@ -147,7 +141,7 @@ class LinkedTarget:
 
     def _describe_all(
         self, sites: Sequence[RelocSite], code: bytes, va: int, span: range, symbol_id: str,
-        *, data: bool = False, in_eh: bool = False, candidate: tuple[bytes, int] = (b"", 0),
+        *, data: bool = False, in_eh: bool = False, candidate: tuple[bytes, int, int] = (b"", 0, 0),
     ) -> list[RelocSite]:
         """The target's counterparts of the compiled `sites` in `code`, which is at `va`."""
         recorded = self._recorded(va, len(code))
@@ -183,6 +177,8 @@ class LinkedTarget:
                 base, size = address - site.addend & self._wrap, len(made.target_const_bytes)
                 if not self._is_whole_table(base, size, span, others):
                     made = dataclasses.replace(made, target_const_bytes_b64=None, target_relocs=())
+            if self.image.arch in PROOF_ARCHES and address is not None:
+                made = dataclasses.replace(made, symbol_va=(address - made.addend) & self._wrap)
             found.append(made)
         return found
 
@@ -207,17 +203,18 @@ class LinkedTarget:
 
     def _addresses(
         self, code: bytes, va: int, sites: Sequence[RelocSite],
-        recorded: Mapping[int, RelocSite], data: bool, candidate: tuple[bytes, int],
+        recorded: Mapping[int, RelocSite], data: bool, candidate: tuple[bytes, int, int],
     ) -> tuple[dict[int, int], set[int]]:
         """Resolved addresses including addends, and offsets whose instructions contradict the sites."""
         found, halves, invalid = {}, [], set()
-        if sites and not data and not isinstance(self._adapter, ShAdapter):
-            for (raw, base), linked in (((code, va), True), (candidate, False)):
+        if sites and not isinstance(self._adapter, ShAdapter):
+            adapter = get_adapter(self.image.code_arch(candidate[2] if candidate[0] else va))
+            for (raw, base), linked in (((code, va), True), (candidate[:2], False)):
                 if raw:
-                    checked = self._adapter.checked_sites(raw, sites, linked=linked, base_va=base)
-                    invalid.update(s.offset for s in checked if s.target_kind == "invalid")
-            if self.image.arch in mips.PROFILES:
-                found.update(mips.linked_addresses(code, sites, self._gp, va))
+                    rows = checked(adapter, raw, sites, base, linked, data)
+                    invalid.update(s.offset for s in rows if s.target_kind == "invalid")
+            if adapter.name in PROOF_ARCHES:
+                return linked_addresses(adapter, code, sites, va, data, self._gp), invalid
         absolute = data and (self.image.arch != "x86_32" or all(s.kind in ABSOLUTE_KINDS for s in sites))
         fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}
@@ -260,10 +257,11 @@ class LinkedTarget:
     ) -> RelocSite:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:
-            strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *mips.PROFILES)
+            strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *PROOF_ARCHES)
             return RelocSite(site.offset, site.kind, "invalid" if strict else "address", _UNKNOWN)
-        at_end = site.target_kind == "self" and address == span.stop
-        if (address in span and site.target_kind != "literal") or at_end:
+        local = site.target_kind == "self"
+        named_call = not local and self.image.arm_branch_to_function(site.kind, address)
+        if (address in span and site.target_kind != "literal" and not named_call) or (local and address == span.stop):
             twin = self._has_vector_twin(symbol_id, span.start)
             return RelocSite(site.offset, site.kind, "self", symbol_id, address - span.start, has_vector_twin=twin)
         base = address - site.addend & self._wrap

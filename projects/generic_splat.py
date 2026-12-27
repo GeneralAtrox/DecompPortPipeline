@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 import sys
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -80,10 +80,11 @@ class SplatConfig:
     options: dict[str, Yaml]
     sha1: str | None
     segments: tuple[Segment, ...]
+    unique_id: str = ""
 
     @property
     def build_id(self) -> str:
-        return re.sub(r"\W+", "_", self.path.stem)
+        return self.unique_id or re.sub(r"\W+", "_", self.path.stem)
 
     @property
     def base(self) -> Path:
@@ -169,7 +170,21 @@ def splat_configs(root: Path) -> list[SplatConfig]:
             found.append(read_config(root, path))
     if not found:
         raise AdapterError(f"no splat file with segments in {root}")
-    return found
+    # Reserve the original stems first, including those that look like a nested path.
+    reserved = {c.build_id for c in found}
+    used, configs = set(), {}
+    for config in sorted(found, key=lambda c: c.path.parent != root):
+        name = config.build_id
+        if name in used:
+            path = config.path.relative_to(root).with_suffix("").as_posix()
+            name = stem = re.sub(r"\W+", "_", path)
+            suffix = 2
+            while name in used or name in reserved:
+                name = f"{stem}_{suffix}"
+                suffix += 1
+        used.add(name)
+        configs[config.path] = replace(config, unique_id=name)
+    return [configs[c.path] for c in found]
 
 
 def read_symbol_addrs(text: str) -> list[SplatSymbol]:
@@ -195,8 +210,6 @@ class SplatAdapter:
         builds: dict[str, BuildSpec] = {}
         for config in splat_configs(root):
             name = config.build_id
-            if name in builds:  # the same file name in two folders
-                name = re.sub(r"\W+", "_", config.path.relative_to(root).with_suffix("").as_posix())
             form, arch = PLATFORMS[config.platform]
             binary = BinarySpec(config.target.name, str(config.target), config.sha1)
             hints = config.symbol_files()

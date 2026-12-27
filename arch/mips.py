@@ -1,7 +1,8 @@
-"""Shared little-endian MIPS32 fields and instructions used by PS1, PS2 and PSP."""
+"""MIPS32 instruction proofs shared by PS1, PS2, PSP and big-endian N64."""
 from __future__ import annotations
 
 import struct
+from array import array
 from typing import Iterable, Iterator, Sequence
 
 import capstone
@@ -10,6 +11,7 @@ from arch.base import ArchAdapter, ArchError, DecoderPool, FrameInfo, InsnView, 
 from core.schema import RelocSite
 
 PROFILES = ("mips_32_le", "mips_r3000", "mips_r5900", "mips_allegrex")
+BIG = "mips_32_be"
 JUMP, BRANCH = "R_MIPS_26", "R_MIPS_PC16"
 HIGH, LOW, GP = "R_MIPS_HI16", "R_MIPS_LO16", "R_MIPS_GPREL16"
 _MASKS = {
@@ -189,10 +191,23 @@ def linked_addresses(
 
 
 class MipsAdapter(ArchAdapter):
-    name = PROFILES[0]
+    def __init__(self, big: bool = False):
+        self.name = BIG if big else PROFILES[0]
+        # N64 uses 64-bit GPRs (MIPS III) with 32-bit pointers and branch proofs.
+        mode = capstone.CS_MODE_MIPS64 | capstone.CS_MODE_BIG_ENDIAN if big else capstone.CS_MODE_MIPS32
+        self._decoders = DecoderPool(capstone.CS_ARCH_MIPS, mode)
 
-    def __init__(self):
-        self._decoders = DecoderPool(capstone.CS_ARCH_MIPS, capstone.CS_MODE_MIPS32)
+    def words_le(self, code: bytes) -> bytes:
+        """Normalize once at the boundary. All proofs use byte offsets in whole words."""
+        if self.name != BIG:
+            return code
+        end = len(code) & ~3
+        words = array("I", code[:end])
+        words.byteswap()
+        return words.tobytes() + code[end:]
+
+    def addresses(self, code, sites, gp, base_va):
+        return linked_addresses(self.words_le(code), sites, gp, base_va)
 
     def disasm(self, code: bytes, base_va: int = 0) -> list[InsnView]:
         result = [
@@ -207,11 +222,12 @@ class MipsAdapter(ArchAdapter):
     def reloc_field(self, kind: str, offset: int) -> tuple[int, bytes]:
         if kind not in _MASKS:
             raise ArchError(f"{self.name}: unknown relocation kind {kind!r}")
-        return offset, _MASKS[kind]
+        return offset, self.words_le(_MASKS[kind])
 
     def checked_sites(
         self, code: bytes, sites: Sequence[RelocSite], *, linked: bool, base_va: int = 0
     ) -> Sequence[RelocSite]:
+        code = self.words_le(code)
         pairs = split_addresses(code, sites, base_va=base_va, linked=linked)
         gp_end = len(code)
         if any(s.kind == GP for s in sites):
@@ -231,11 +247,11 @@ class MipsAdapter(ArchAdapter):
     def pcrel_fields(
         self, code: bytes, base_va: int, relocs: Sequence[RelocSite] = (), *, linked: bool = False
     ) -> list[PcRelField]:
-        return list(_direct_fields(code, base_va))
+        return list(_direct_fields(self.words_le(code), base_va))
 
     def analyze_frame(self, code: bytes, relocs: Sequence[RelocSite] = ()) -> FrameInfo:
         stack, saved, fp = 0, [], False
-        for _, word in _words(code[:128]):
+        for _, word in _words(self.words_le(code[:128])):
             if _transfer(word):
                 break
             if word >> 16 in (0x27BD, 0x67BD) and _low(word) < 0:

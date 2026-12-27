@@ -126,7 +126,7 @@ def _signatures(library: Library, unit: ObjectUnit) -> Iterator[Signature | str]
 def _signature(
     library: Library, unit: ObjectUnit, section: SectionView, offset: int, symbols: list[SymbolDef]
 ) -> Signature | str:
-    adapter = get_adapter(unit.arch)
+    adapter = get_adapter("thumb_32_le" if symbols[0].is_thumb else unit.arch)
     size = max(symbol.size for symbol in symbols)
     code = section.read(offset, size)
     relocs, mask = [], bytearray(b"\xff" * size)
@@ -141,7 +141,7 @@ def _signature(
                 mask[start + 1] &= 0xE0  # rA is selected by the linker, checked by fast_verify
             relocs.append(RelocSite(site.offset - offset, site.kind, site.target_kind,
                                     site.target_name, site.addend))  # fmt: skip
-    if adapter.name in ("mips_32_le", "ppc_64_be", "x86_64"):
+    if adapter.name in ("mips_32_le", "mips_32_be", "arm_32_le", "thumb_32_le", "arm_64_le", "ppc_64_be", "x86_64"):
         checked = adapter.checked_sites(code, relocs, linked=False, base_va=section.va + offset)
         if any(s.target_kind == "invalid" for s in checked):
             return "incompatible relocation instruction"
@@ -156,7 +156,7 @@ def _signature(
             section.is_replaceable or symbol.is_weak, fixed, jump,
         )  # fmt: skip
         library.defined.setdefault(symbol.name, []).append(definition)
-    if reason := _too_plain(unit.arch, code):
+    if reason := _too_plain(adapter.name, code):
         return reason
     if fixed < MIN_FIXED_BYTES:
         return f"fewer than {MIN_FIXED_BYTES} fixed bytes"
@@ -176,7 +176,7 @@ def _lone_jump(arch: str, code: bytes, relocs: list[RelocSite]) -> RelocSite | N
     if arch.startswith("x86"):
         is_jump = code[:1] == b"\xe9" and relocs[0].offset == 1 and not code[5:].strip(b"\xcc\x90")
     elif arch.startswith("mips"):
-        is_jump = (len(code) == 8 and code[3] >> 2 == 2 and code[4:] == bytes(4)
+        is_jump = (len(code) == 8 and code[0 if arch == "mips_32_be" else 3] >> 2 == 2 and code[4:] == bytes(4)
                    and relocs[0].offset == 0 and relocs[0].kind == "R_MIPS_26")
     else:
         is_jump = arch.startswith("ppc") and len(code) == 4 and code[0] >> 2 == 18 and not code[3] & 1

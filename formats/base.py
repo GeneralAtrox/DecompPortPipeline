@@ -5,10 +5,13 @@ import base64
 import bisect
 import dataclasses
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Iterable, Iterator, Literal, Sequence
 
-from arch import ArchAdapter, PcRelField, get_adapter
-from arch.ppc import relocation_width
+from arch import ArchAdapter, ArchError, PcRelField, get_adapter
+from arch.arm import ARM, BRANCHES, THUMB, ArmAdapter
+from arch.arm64 import DYNAMIC_WIDTHS
+from arch.ppc import instruction_offset_ok, relocation_width
 from arch.sh import ShAdapter, bounded_site
 from core.schema import RelocSite, SliceRecord
 
@@ -16,7 +19,7 @@ Endianness = Literal["little", "big"]
 StorageClass = Literal[
     "external", "static", "label", "section", "undefined", "common", "absolute", "import"
 ]
-_LONGEST_FIELD = 8
+_LONGEST_FIELD = max(DYNAMIC_WIDTHS.values())
 # Sections that no program writes to, although some linkers and compilers (MWCC) mark them writable.
 READ_ONLY_NAMES = frozenset({".rodata", ".rdata", ".sdata2", ".sbss2"})
 WRITABLE_NAMES = frozenset({".data", ".sdata", ".bss", ".sbss"})
@@ -68,6 +71,7 @@ class SymbolDef:
     weak_default: str | None = None  # what an undefined weak external falls back to
     alignment_nops: int = 0  # bytes at the end of a COMDAT function that are only padding
     dropped_padding: int = 0  # bytes behind any other function that are left out of `size`
+    is_thumb: bool = False
 
     def sized(self, size: int, alignment_nops: int, dropped_padding: int) -> SymbolDef:
         """A copy with these changed. `dataclasses.replace` takes three times as long, which
@@ -75,7 +79,7 @@ class SymbolDef:
         return SymbolDef(
             self.name, self.section, self.section_index, self.offset, self.va, size,
             self.storage_class, self.is_function, self.is_comdat, self.is_weak,
-            self.weak_default, alignment_nops, dropped_padding,
+            self.weak_default, alignment_nops, dropped_padding, self.is_thumb,
         )  # fmt: skip
 
 
@@ -126,6 +130,36 @@ def literal_site(
     return RelocSite(field.offset, field.kind, "literal", f".LC{offset:x}", 0, encoded, tuple(nested))
 
 
+def bad_site_offsets(
+    adapter: ArchAdapter, sites: Sequence[RelocSite], size: int, base: int = 0
+) -> set[int]:
+    """Check complete write extents, including collisions across relocation tables."""
+    bad, end, previous = set(), 0, 0
+    for site in sorted(sites, key=lambda s: s.offset):
+        at, kind = site.offset, site.kind
+        try:
+            width = (relocation_width(kind) if kind.startswith("R_PPC")
+                     else len(adapter.reloc_field(kind, at)[1]))
+        except ArchError:
+            # Preserve parsed metadata for relocations without a verification adapter.
+            width = {"R_ARM_ABS8": 1, "R_ARM_ABS16": 2, "R_AARCH64_ABS16": 2,
+                     "R_AARCH64_PREL16": 2, "R_AARCH64_PREL64": 8}.get(kind, 4)
+        alignment = 1
+        if kind.startswith("R_ARM_THM_"):
+            alignment = 2
+        elif kind.startswith(("R_ARM_", "R_AARCH64_", "R_MIPS_")):
+            alignment = min(width, 4)
+        if kind.startswith("R_PPC") and not instruction_offset_ok(kind, at):
+            bad.add(at)
+        if (base + at) % alignment or at + width > size:
+            bad.add(at)
+        if at < end:
+            bad.update((previous, at))
+        if at + width > end:
+            previous, end = at, at + width
+    return bad
+
+
 def make_slice(
     arch: str,
     section: SectionView,
@@ -144,7 +178,12 @@ def make_slice(
     stack, saved = 0, ()
     if section.executable:
         adapter = get_adapter(arch)
-        adapter.mask_relocs(code, relocs)  # raises for an unknown kind or a field cut in two
+        for site in relocs:
+            if site.target_kind == "invalid":
+                continue
+            start, mask = adapter.reloc_field(site.kind, site.offset)
+            if start + len(mask) > len(code):
+                raise ArchError(f"{site.kind} at {site.offset:#x} runs past the end of the code")
         frame = adapter.analyze_frame(code, relocs)
         stack, saved = frame.stack_size, frame.saved_regs
     return SliceRecord(
@@ -194,6 +233,30 @@ class BinaryImage:
         section = self.section_at(va, size)
         return section.read(va - section.va, size)
 
+    def defined_symbols(self) -> Iterator[SymbolDef]:
+        """ARM absolute functions also define a branch address and instruction set."""
+        for symbol in self.symbols:
+            if symbol.section_index is not None or (
+                self.arch in (ARM, THUMB) and symbol.is_function and symbol.storage_class == "absolute"
+            ):
+                yield symbol
+
+    @cached_property
+    def _arm_modes(self) -> dict[int, set[bool]]:
+        modes = {}
+        for symbol in self.defined_symbols():
+            if symbol.is_function:
+                modes.setdefault(symbol.va, set()).add(symbol.is_thumb)
+        return modes
+
+    def arm_branch_to_function(self, kind: str, address: int) -> bool:
+        return self.arch in (ARM, THUMB) and kind in BRANCHES and address in self._arm_modes
+
+    def code_arch(self, va: int) -> str:
+        if self.arch == ARM and (va & 1 or True in self._arm_modes.get(va, ())):
+            return THUMB
+        return self.arch
+
     def slice_va(
         self, va: int, size: int, symbol_id: str, relocs: Sequence[RelocSite] | None = None
     ) -> SliceRecord:
@@ -201,36 +264,55 @@ class BinaryImage:
 
         `relocs` have offsets from `va` and win over the file's own records. PC-relative
         references that leave the slice and that neither covers are added with target_kind
-        `address`. Absolute addresses in a file without relocation records cannot be detected.
+        `address`. Internal ARM branches to known functions also retain their destination mode.
+        Absolute addresses in a file without relocation records cannot be detected.
         Targets carry no constant bytes: an image does not say where a constant ends.
         """
+        arch = self.code_arch(va)
+        if arch == THUMB:
+            va &= ~1
         section = self.section_at(va, size)
         code = section.read(va - section.va, size)
         sites = list(relocs or ())
         fixups = self.fixups_in(va, size)
         if section.executable or sites or fixups:
-            adapter = get_adapter(self.arch)
+            adapter = get_adapter(arch)
             taken = covered_bytes(adapter, sites)
             sites += [site for site in fixups
                       if site.target_kind == "invalid" or taken.isdisjoint(covered_bytes(adapter, [site]))]
         if section.executable:
             taken = covered_bytes(adapter, sites)
-            for field in adapter.pcrel_fields(code, va, sites, linked=True):
-                # A compiled load may already have supplied the cell. Its image fixups
-                # still have to fit the cell, even when it is beyond the function.
+            fields = adapter.pcrel_fields(code, va, sites, linked=True)
+            for field in fields:
                 if self.fixups and isinstance(adapter, ShAdapter) and field.read_width:
                     nested = self.fixups_in(field.target, field.read_width)
                     if any(site.target_kind == "invalid" for site in nested):
                         sites.append(RelocSite(field.offset, field.kind, "invalid", "cut literal fixup"))
                         continue
-                if field.inside(va, size) or not taken.isdisjoint(field.byte_range):
+                inside = field.inside(va, size)
+                if (inside and not self.arm_branch_to_function(field.kind, field.target)) or not taken.isdisjoint(field.byte_range):
                     continue
                 if field.read_width:
                     sites.append(literal_site(field, section, field.target - section.va, adapter))
                 else:
                     sites.append(address_site(field.offset, field.kind, field.target))
+            if isinstance(adapter, ArmAdapter) and self._arm_modes:
+                # Keep the ELF mode separately from the even address, including on JSON replay.
+                branches = {f.offset: f.target for f in fields if f.kind in BRANCHES}
+                for i, site in enumerate(sites):
+                    if site.offset not in branches:
+                        continue
+                    address = branches[site.offset]
+                    modes = self._arm_modes.get(address, ())
+                    if not modes and site.addend and site.target_kind != "self":
+                        modes = self._arm_modes.get((address - site.addend) & 0xFFFFFFFF, ())
+                    if len(modes) == 1:
+                        tagged = dataclasses.replace(site, target_thumb=next(iter(modes)))
+                        sites[i] = adapter.check_mode(code, tagged)
+                    elif modes:
+                        sites[i] = dataclasses.replace(site, target_kind="invalid", target_name="ambiguous ARM mode")
         return make_slice(
-            self.arch,
+            arch,
             section,
             code,
             va,
@@ -252,14 +334,14 @@ class BinaryImage:
         end = va
         for address, site in self.fixups[low:high]:
             if address >= va:
-                if self.format_name == "rel":
+                if self.format_name == "rel" or site.kind in DYNAMIC_WIDTHS:
                     if address < end:
                         raise FormatError(f"overlapping REL relocations at {address:#x}")
                     end = address + self._field_length(site)
                     if end > va + size:
                         raise FormatError(f"{va + size:#x} is inside the field relocated at {address:#x}")
                 found.append(dataclasses.replace(site, offset=address - va))
-            elif address + self._field_length(site) > va:
+            elif address + DYNAMIC_WIDTHS.get(site.kind, 8) > va and address + self._field_length(site) > va:
                 raise FormatError(f"{va:#x} is inside the field relocated at {address:#x}")
         return found
 

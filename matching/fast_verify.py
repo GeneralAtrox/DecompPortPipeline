@@ -18,6 +18,7 @@ from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
 from matching.address_proof import KnownSymbols, object_resolver
 from matching.alignment import Alignment, Listing, MismatchClass, align, diff_lines
+from matching.field_proof import PROOF_ARCHES, direct_target, verified_sites
 from matching.linked_target import SMALL_DATA_KIND, SMALL_DATA_REGISTERS, LinkedTarget, small_data_register
 from matching.mismatch import semantic_excess
 from matching.reloc_compare import RelocComparer, stated_address
@@ -40,22 +41,20 @@ class _Side:
     """One function with its linker-written fields zeroed."""
 
     def __init__(
-        self, record: SliceRecord, adapter: ArchAdapter, *, is_code: bool, known: KnownSymbols | None = None
+        self, record: SliceRecord, adapter: ArchAdapter, *, known: KnownSymbols | None = None
     ) -> None:
         self.record, self.adapter, self.known = record, adapter, known
-        self.relocs = record.relocs
         self.code = record.raw_bytes
         if isinstance(adapter, ShAdapter):
             resolve = stated_address if record.linked else object_resolver(record, known)
-            self.relocs = adapter.checked_sites(self.code, record.va, self.relocs, is_code, resolve=resolve)
-        elif is_code and self.relocs:
-            self.relocs = adapter.checked_sites(
-                self.code, self.relocs, linked=record.linked, base_va=record.va)
+            self.relocs = adapter.checked_sites(self.code, record.va, record.relocs, record.executable, resolve=resolve)
+        else:
+            self.relocs = verified_sites(adapter, record, self.code, known)
         self.masked = self._without_fields(self.code)
 
     def _without_fields(self, code: bytes) -> bytes:
         sites = self.relocs
-        if self.adapter.name in ("ppc_64_be", "x86_64", "mips_32_le"):
+        if self.adapter.name in (*PROOF_ARCHES, "ppc_64_be", "x86_64"):
             sites = tuple(s for s in sites if s.target_kind != "invalid")
         masked = bytearray(self.adapter.mask_relocs(code, sites))
         for site in sites:
@@ -198,22 +197,22 @@ def verify_slice(
     sides: TargetSides | None = None, probe: Probe | None = None,
     known_symbols: KnownSymbols | None = None,
 ) -> VerifyReport:  # fmt: skip
-    """Compare two slices, ignoring only alignment nops when sizes differ.
-    Cache targets in `sides`. The moved-code `probe` affects only the listing."""
+    """Compare two slices, ignoring alignment nops when sizes differ; `known_symbols` proves stripped targets."""
     started = time.perf_counter()
     if target.size != compiled.size:
         target, compiled = _without_alignment(target), _without_alignment(compiled)
     same_arch = target.arch == compiled.arch or get_adapter(target.arch) is get_adapter(compiled.arch)
-    known = None if target.linked else known_symbols
-    if known and target.arch in ("sh2_be", "sh4_le"):
-        sides = None  # SuperH branch reachability depends on the map as well as the target.
+    if same_arch and target.linked and target.arch in PROOF_ARCHES:
+        target = direct_target(target, compiled, known_symbols)
+    if known_symbols and (target.linked or target.arch in ("sh2_be", "sh4_le")):
+        sides = None
     ours = sides.get(target) if sides is not None else None
     if ours is None:
-        ours = _Side(target, arch_adapter or get_adapter(target.arch), is_code=target.executable, known=known)
+        ours = _Side(target, arch_adapter or get_adapter(target.arch), known=known_symbols)
         if sides is not None:
             sides[target] = ours
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
-    theirs = _Side(compiled, adapter, is_code=compiled.executable, known=known)
+    theirs = _Side(compiled, adapter, known=None if target.linked and not compiled.linked else known_symbols)
     same_bytes = same_arch and ours.masked == theirs.masked
     found = _compare_references(ours, theirs)
     exact_bytes = same_bytes and not found.wrong_register
@@ -252,7 +251,7 @@ def _bare_listing(target: _Side, compiled: _Side) -> Listing:
             pair = int.from_bytes(kept), int.from_bytes(compiled.masked[part])
             patterns[insn.size].add(pair)
     record = dataclasses.replace(target.record, relocs=())
-    bare = _Side(record, target.adapter, is_code=record.executable)
+    bare = _Side(record, target.adapter)
     inner = {
         field.offset for field in bare.fields if 0 < field.target - bare.record.va < bare.record.size
     }
