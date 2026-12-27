@@ -15,7 +15,7 @@ from typing import Mapping
 from core.cleanroom import assert_clean_room_path
 from core.codec import load_json_file, require
 
-Scalar = int | float | str | None
+Scalar = bool | int | float | str | None
 
 
 @dataclass(frozen=True)
@@ -81,10 +81,21 @@ def _rva(value, where: str) -> int:
     return _uint(value, where)
 
 
-def _text(value, where: str, limit: int = 128) -> str:
+# These tokens are copied verbatim into maps and Markdown dossiers.
+_TAG = re.compile(r"[A-Za-z0-9_]+(?:([.:/@-]|::)[A-Za-z0-9_]+)*")
+_SAMPLE = re.compile(
+    r"0[xX][0-9a-fA-F]+|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    r"|[A-Za-z_][A-Za-z0-9_]*(?:(\.|::)[A-Za-z_][A-Za-z0-9_]*)*"
+)
+_PROMPT = re.compile(
+    r"(?:^|[^a-z0-9])(?:(?:system|assistant|user|developer|tool|instruction|prompt):"
+    r"|ignore[_.:/@-]+(?:all[_.:/@-]+)?(?:previous|prior|instructions))", re.IGNORECASE,
+)
+
+
+def _text(value, where: str, limit: int = 128, pattern: re.Pattern[str] = _TAG) -> str:
     require(isinstance(value, str) and 0 < len(value) <= limit, f"{where}: expected 1 to {limit} characters")
-    require(value.isprintable() and bool(value.strip()), f"{where}: invalid text")
-    require(not any(token in value for token in ("/*", "*/", "//", "#")), f"{where}: forbidden token")
+    require(bool(pattern.fullmatch(value)) and not _PROMPT.search(value), f"{where}: invalid observer token")
     return value
 
 
@@ -94,8 +105,8 @@ def _tags(values, where: str) -> tuple[str, ...]:
 
 def _scalar(value, where: str) -> Scalar:
     if isinstance(value, str):
-        return _text(value, where)
-    require(value is None or type(value) is int or type(value) is float and math.isfinite(value),
+        return _text(value, where, pattern=_SAMPLE)
+    require(value is None or type(value) in (bool, int) or type(value) is float and math.isfinite(value),
             f"{where}: expected a sample value")
     return value
 

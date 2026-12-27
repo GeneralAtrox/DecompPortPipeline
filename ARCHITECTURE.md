@@ -926,11 +926,13 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
   observations for starter synthesis, compiler inputs, matching or verification.
 - Observer JSON requires `schema_version` equal to integer 1, the primary executable's
   `exe_sha256` as 64 hex digits, and three arrays, which may be empty. The optional
-  `scenes` catalogue and per-record scene lists contain printable tags. RVAs and field
-  offsets are uint32 integers or `0x` hex strings. Sample values are finite numbers,
-  printable strings or null. Scene names and string samples (including arguments and returns)
-  allow up to 128 characters. Field kinds allow up to 64. All must be nonblank and printable
-  and must exclude `/*`, `*/`, `//` and `#`.
+  `scenes` catalogue and per-record scene lists contain ASCII tags. Tags and field kinds
+  consist of alphanumerics and underscores separated by single dots, slashes, colons,
+  double colons, at signs or hyphens. RVAs and field offsets are uint32 integers or
+  `0x` hex strings. Sample values (including arguments and returns) are finite numbers,
+  booleans, null or ASCII strings representing decimal numbers, hex values or identifiers
+  optionally qualified with `.` or `::`. Whitespace, markup and role prompts are forbidden.
+  Scene names and string samples allow 1–128 characters and field kinds allow 1–64.
   - `hot_functions` holds one `{rva, hits, scenes, callers}` per reported function.
     Hits are unsigned 64-bit counts and callers are function RVAs.
   - `call_samples` holds `{rva, this_vtable_rva, args, ret, scene}` records.
