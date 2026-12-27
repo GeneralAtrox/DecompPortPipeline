@@ -212,7 +212,7 @@ def test_a_function_that_loads_a_constant_is_no_end(code, is_end):
 # Compilers that take too long
 
 PARENT = """import subprocess, sys
-child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(120)"])
+child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(120)"], shell=False)
 print(child.pid, flush=True)
 child.wait()
 """

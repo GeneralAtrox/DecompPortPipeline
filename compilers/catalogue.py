@@ -99,6 +99,8 @@ _SPECS = (
     # usual build, and other builds of it follow under an id with the build number.
     ToolchainSpec("mwcc_2.3.3", "mwcc", "CodeWarrior GC 1.2.5n, else 1.2.5, build 163", _MWCC,
                   ("GC/1.2.5n", "GC/1.2.5"), "mwcc_233_163n"),
+    ToolchainSpec("mwcc_2.3.3_159p1", "mwcc", "CodeWarrior GC 1.1p1, build 159p1", _MWCC,
+                  ("GC/1.1p1",), "mwcc_233_159p1"),
     ToolchainSpec("mwcc_2.4.2", "mwcc", "CodeWarrior GC 1.3.2, build 81", _MWCC,
                   ("GC/1.3.2",), "mwcc_242_81"),
     ToolchainSpec("mwcc_2.4.7", "mwcc", "CodeWarrior GC 2.6, build 107, else another 2.4.7", _MWCC,
@@ -115,6 +117,10 @@ _SPECS = (
                   ("GC/2.7",), "mwcc_247_108"),
     ToolchainSpec("mwcc_4.1.0", "mwcc", "CodeWarrior GC 3.0a3, build 51213", _MWCC,
                   ("GC/3.0a3",), "mwcc_41_51213"),
+    ToolchainSpec("mwcc_4.1.0_60831", "mwcc", "CodeWarrior GC 3.0a5.2, build 60831", _MWCC,
+                  ("GC/3.0a5.2",), "mwcc_41_60831"),
+    ToolchainSpec("mwcc_4.3.0", "mwcc", "CodeWarrior Wii 1.0, build 145", _MWCC,
+                  ("Wii/1.0",), "mwcc_43_145"),
     # SuperH. `compilers.sh2_drivers` puts all the files of one into a single short folder.
     ToolchainSpec("shc_3.0", "shc", "Hitachi SHC 3.0", _SHC + _SHC_STAGES, ("shc-3.0",)),
     ToolchainSpec("shc_4.0", "shc", "Hitachi SHC 4.0", _SHC + _SHC_STAGES, ("shc-4.0",)),

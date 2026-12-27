@@ -8,6 +8,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 
 from projects.base import AdapterError, read_input
 
@@ -28,6 +29,7 @@ class ConfiguredUnit:
     state: str
     lib: str
     options: tuple[str, ...] = ()
+    compiler: str | None = None  # object override or its enclosing library's compiler
 
     @property
     def is_source(self) -> bool:
@@ -48,29 +50,122 @@ def parse_configure(root: Path) -> ast.Module:
         raise AdapterError(f"configure.py does not parse: {error}") from None
 
 
-def _objects(lib: str, node: ast.AST) -> Iterator[ConfiguredUnit]:
-    for call in ast.walk(node):
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
-            continue
-        maker, words = call.func.id, [a.value for a in call.args[1:] if isinstance(a, ast.Constant)]
-        if maker.endswith("Object") and words:
+def _label(node: ast.expr) -> str:
+    """Keep a computed name as source text without running configure.py."""
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ast.unparse(node)
+
+
+def _is_mapping(node: ast.AST) -> TypeGuard[ast.Dict | ast.Call | ast.BinOp]:
+    return (
+        isinstance(node, ast.Dict)
+        or isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "dict"
+        or isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr)
+    )
+
+
+def _pairs(node: ast.Dict | ast.Call | ast.BinOp) -> Iterator[tuple[ast.expr | str | None, ast.expr]]:
+    """A None key merges a whole mapping, in the same order as Python's dict construction."""
+    if isinstance(node, ast.Dict):
+        yield from zip(node.keys, node.values)
+    elif isinstance(node, ast.BinOp):
+        yield None, node.left
+        yield None, node.right
+    else:
+        if _is_mapping(node) and len(node.args) == 1:
+            yield None, node.args[0]
+        yield from ((kw.arg, kw.value) for kw in node.keywords)
+
+
+def _entries(node: ast.Dict | ast.Call | ast.BinOp) -> dict[str, ast.expr]:
+    """Expand static mappings without evaluating computed keys or values."""
+    entries = {}
+    for key, value in _pairs(node):
+        if key is None and _is_mapping(value):
+            entries.update(_entries(value))
+        elif isinstance(key, str):
+            entries[key] = value
+        elif isinstance(key, ast.Constant) and isinstance(key.value, str):
+            entries[key.value] = value
+    return entries
+
+
+def _compiler(options: dict[str, ast.expr], inherited: str | None = None) -> str | None:
+    for key in ("compiler_version", "mw_version"):
+        match options.get(key):
+            case None | ast.Constant(value=None):
+                continue
+            case ast.Attribute(value=ast.Name(id="config"), attr="linker_version"):
+                return None  # Explicitly select the project default, even inside a library.
+            case value:
+                return _label(value)
+    return inherited
+
+
+def _objects(lib: str, node: ast.expr, compiler: str | None) -> Iterator[ConfiguredUnit]:
+    """Follow only collection elements. Object arguments and helper calls cannot declare units."""
+    match node:
+        case ast.List() | ast.Tuple() | ast.Set():
+            children = node.elts
+        case ast.Starred():
+            children = [node.value]
+        case ast.BinOp(op=ast.Add()):
+            children = [node.left, node.right]
+        case ast.IfExp():
+            children = [node.body, node.orelse]
+        case ast.ListComp() | ast.GeneratorExp():
+            children = [node.elt]
+        case ast.Call(func=ast.Name(id="list" | "tuple")):
+            children = node.args
+        case ast.Call(func=ast.Name(id=maker)) as call if maker.endswith("Object"):
+            words = [a.value for a in call.args[1:] if isinstance(a, ast.Constant)]
+            if not words:
+                return
             name = "/".join(str(word).replace("\\", "/") for word in words)
-            options = tuple(f"{k.arg}={ast.unparse(k.value)}" for k in call.keywords)
-            yield ConfiguredUnit(name, maker, ast.unparse(call.args[0]), lib, options)
+            options = tuple(ast.unparse(k) for k in call.keywords)
+            selected = _compiler(_entries(call), compiler)
+            yield ConfiguredUnit(name, maker, ast.unparse(call.args[0]), lib, options, selected)
+            return
+        case _:
+            return
+    for child in children:
+        yield from _objects(lib, child, compiler)
+
+
+def configured_project(root: Path) -> tuple[str | None, list[ConfiguredUnit]]:
+    """The default compiler and units in configure.py. Library names need not be unique."""
+    linker = None
+    units = []
+    consumed = set()
+    for table in ast.walk(parse_configure(root)):
+        if table in consumed:
+            # A helper argument can hide a library-shaped mapping inside any expression.
+            consumed.update(ast.iter_child_nodes(table))
+            continue
+        if isinstance(table, ast.Assign) and isinstance(table.value, ast.Constant):
+            if any(isinstance(t, ast.Attribute) and t.attr == "linker_version" for t in table.targets):
+                linker = table.value.value if isinstance(table.value.value, str) else None
+        if not _is_mapping(table):
+            if isinstance(table, ast.Call):
+                consumed.update(kw.value for kw in table.keywords)
+                func = table.func
+                if not (
+                    isinstance(func, ast.Attribute) and func.attr in ("append", "extend", "insert")
+                    or isinstance(func, ast.Name) and func.id in ("list", "tuple")
+                ):
+                    consumed.update(table.args)
+            continue
+        consumed.update(value for key, value in _pairs(table) if key is None)
+        entries = _entries(table)
+        if "lib" in entries and "objects" in entries:
+            units += _objects(_label(entries["lib"]), entries["objects"], _compiler(entries))
+    if not units:
+        raise AdapterError("configure.py lists no units")
+    return linker, units
 
 
 def configured_units(root: Path) -> list[ConfiguredUnit]:
     """The units of configure.py's libraries, in its order."""
-    units = []
-    for table in ast.walk(parse_configure(root)):
-        if not isinstance(table, ast.Dict):
-            continue
-        entries = {k.value: v for k, v in zip(table.keys, table.values) if isinstance(k, ast.Constant)}
-        if "lib" in entries and "objects" in entries:
-            units += _objects(ast.literal_eval(entries["lib"]), entries["objects"])
-    if not units:
-        raise AdapterError("configure.py lists no units")
-    return units
+    return configured_project(root)[1]
 
 
 def units_of_splits(path: Path) -> list[str]:

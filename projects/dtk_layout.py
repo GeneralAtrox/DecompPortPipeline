@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import ast
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -14,7 +13,7 @@ from compilers.catalogue import CATALOGUE
 from core.codec import load_json_file
 from projects.base import AdapterError, AdapterUnit, read_input, read_sha1_list, sha1_of
 from symbols.graph import is_placeholder
-from projects.dtk_files import configured_units, hashed_objects, parse_configure, symbols_of, units_of_splits
+from projects.dtk_files import configured_project, hashed_objects, symbols_of, units_of_splits
 
 _PROJECTS = ("project.json", "decomp/project.json")
 _CONFIGS = ("dtk/config.yml", "*/dtk/config.yml", "*/*/dtk/config.yml", "*/*/*/dtk/config.yml")
@@ -61,22 +60,6 @@ def _below(root: Path, path: Path) -> str:
 # --- dtk's template ----------------------------------------------------------------------------
 
 
-def _library_compilers(root: Path) -> tuple[str | None, dict[str, str]]:
-    """(the linker's version, {library: its `mw_version`}) of configure.py."""
-    linker, libraries = None, {}
-    for node in ast.walk(parse_configure(root)):
-        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant):
-            if any(isinstance(t, ast.Attribute) and t.attr == "linker_version" for t in node.targets):
-                linker = str(node.value.value)
-        elif isinstance(node, ast.Dict):
-            entries = zip(node.keys, node.values)
-            words = {k.value: v.value for k, v in entries
-                     if isinstance(k, ast.Constant) and isinstance(v, ast.Constant)}  # fmt: skip
-            if "lib" in words and "mw_version" in words:
-                libraries[str(words["lib"])] = str(words["mw_version"])
-    return linker, libraries
-
-
 def _known(name: str) -> str:
     """An unknown compiler keeps the project's own name for it, which no registry can resolve."""
     return compiler_id(name) or name
@@ -86,17 +69,18 @@ def _template(root: Path) -> DtkLayout | None:
     configs = sorted(root.glob("config/*/config.yml"))
     if not configs or not (root / "configure.py").is_file():
         return None
-    linker, libraries = _library_compilers(root)
+    linker, configured = configured_project(root)
+    default = _known(linker) if linker is not None else None
     versions, builds = [], {}
     for config in configs:
         folder = config.parent
         binaries = tuple((root / path, digest) for path, digest in hashed_objects(config))
         symbols = tuple(sorted(folder.rglob("symbols.txt"), key=lambda p: len(p.parts)))
-        versions.append(DtkVersion(folder.name, binaries, symbols, _known(linker) if linker else None))
+        versions.append(DtkVersion(folder.name, binaries, symbols, default))
         for splits in folder.rglob("splits.txt"):
             for name in units_of_splits(splits):
                 builds.setdefault(name, []).append(folder.name)
-    listed = [unit for unit in configured_units(root) if unit.name.endswith(_SOURCES)]
+    listed = [unit for unit in configured if unit.name.endswith(_SOURCES)]
     units = tuple(
         AdapterUnit(
             unit.name, f"src/{unit.name}", unit.lib, unit.state == "Matching",
@@ -104,7 +88,14 @@ def _template(root: Path) -> DtkLayout | None:
         )
         for unit in listed
     )  # fmt: skip
-    compilers = {unit.name: _known(libraries[unit.lib]) for unit in listed if unit.lib in libraries}
+    # BuildSpec and mode caps both key overrides by source name across libraries.
+    selected: dict[str, str | None] = {}
+    for unit in listed:
+        compiler = _known(unit.compiler) if unit.compiler is not None else default
+        previous = selected.setdefault(unit.name, compiler)
+        if previous != compiler:
+            raise AdapterError(f"configure.py: conflicting compilers for {unit.name}: {previous!r} and {compiler!r}")
+    compilers = {name: value for name, value in selected.items() if value is not None and value != default}
     headers = tuple(path for name in ("include", "src") if (path := root / name).is_dir())
     return DtkLayout("template", root.name, root, tuple(versions), units, headers, compilers)
 

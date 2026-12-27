@@ -10,6 +10,7 @@ import io
 import re
 import struct
 from collections import Counter
+from collections.abc import Iterable
 
 from elftools.elf.elffile import ELFFile
 
@@ -30,6 +31,7 @@ _SMALL_DATA = frozenset({"R_PPC_EMB_SDA21", "R_PPC_EMB_SDA2REL", "R_PPC_SDAREL16
 RELEASES = {
     (2, 3, 3): "GC/1.0 to 1.2.5", (2, 4, 1): "GC/1.3", (2, 4, 2): "GC/1.3 to 1.3.2",
     (2, 4, 7): "GC/2.0 to 2.7", (4, 1, 0): "GC/3.0 and Wii/0x4201",
+    (4, 3, 0): "Wii/1.0",
 }  # fmt: skip
 
 
@@ -74,10 +76,19 @@ def epilogue_styles(code: bytes) -> Counter[str]:
 
 def code_clues(code: bytes, smallest: int = _MIN_FRAMES) -> list[Clue]:
     """The version that most of the code shows. `smallest` frames are needed for a verdict."""
+    return section_clues((code,), smallest)
+
+
+def section_clues(sections: Iterable[bytes], smallest: int = _MIN_FRAMES) -> list[Clue]:
+    """Keep instruction windows local, then apply the minimum count and share across all code."""
+    prologues, epilogues = Counter(), Counter()
+    for code in sections:
+        prologues.update(frame_styles(code))
+        epilogues.update(epilogue_styles(code))
     clues = []
     for what, styles, weight in (
-        ("prologues", frame_styles(code), 0.8),
-        ("epilogues", epilogue_styles(code), 0.6),
+        ("prologues", prologues, 0.8),
+        ("epilogues", epilogues, 0.6),
     ):
         total = sum(styles.values())
         if total < smallest:
@@ -97,12 +108,19 @@ def comment_clues(data: bytes) -> list[Clue]:
         return []
     section = ELFFile(io.BytesIO(data)).get_section_by_name(".comment")
     content = section.data() if section else b""
-    if not content.startswith(b"CodeWarrior") or len(content) < 15:
+    if content.startswith((b"CodeWarrior\n", b"CodeWarrior\0")) and len(content) >= 15:
+        major, minor, patch = content[12:15]
+        if not 1 <= major <= 9 or minor > 9 or patch > 9:
+            return []
+        weight = 0.99
+    elif match := re.fullmatch(rb"CodeWarrior ([1-9])\.([0-9])\.([0-9])\0*", content):
+        major, minor, patch = map(int, match.groups())
+        weight = 0.8  # A plain text label is weaker evidence than the binary header.
+    else:
         return []
-    major, minor, patch = content[12:15]
     release = RELEASES.get((major, minor, patch), "an unlisted release")
     text = f".comment says CodeWarrior {major}.{minor}.{patch} ({release})"
-    return [Clue(f"mwcc_{major}.{minor}.{patch}", "mwcc", 0.99, text)]
+    return [Clue(f"mwcc_{major}.{minor}.{patch}", "mwcc", weight, text)]
 
 
 def object_clues(unit: ObjectUnit) -> list[Clue]:
@@ -128,10 +146,10 @@ def object_clues(unit: ObjectUnit) -> list[Clue]:
 
 def image_clues(image: BinaryImage) -> list[Clue]:
     """A .dol, or a Mac program in a PEF container."""
-    code = b"".join(section.data for section in image.sections if section.executable)
+    sections = tuple(section.data for section in image.sections if section.executable)
     if image.format_name == "apple_pef":
-        return _mac_clues(code)
-    clues = code_clues(code)
+        return _mac_clues(sections)
+    clues = section_clues(sections)
     if clues and any(b"Metrowerks" in section.data for section in image.sections):
         best = max(clues, key=lambda clue: clue.weight)
         text = "holds a library that names Metrowerks"
@@ -139,21 +157,23 @@ def image_clues(image: BinaryImage) -> list[Clue]:
     return clues
 
 
-def _mac_clues(code: bytes) -> list[Clue]:
-    styles = frame_styles(code)
+def _mac_clues(sections: tuple[bytes, ...]) -> list[Clue]:
+    styles = Counter()
+    for code in sections:
+        styles.update(frame_styles(code))
     if styles["mac"] < _MIN_FRAMES or styles["mac"] < _MIN_SHARE * sum(styles.values()):
         return []
     count = styles["mac"]
     text = f"{count} prologues keep the link register at 8(r1), the Mac OS convention"
     clues = [Clue(MAC, "mac_mwcc", 0.6, text)]
-    loads = sum(word >> 26 == 32 and word >> 16 & 31 == 2 for word in _words(code))
+    loads = sum(word >> 26 == 32 and word >> 16 & 31 == 2 for code in sections for word in _words(code))
     if loads:
         clues.append(Clue(MAC, "mac_mwcc", 0.4, f"{loads} loads through the r2 table of contents"))
-    names = [table.name for table in traceback_functions(code) if table.name]
+    names = [table.name for code in sections for table in traceback_functions(code) if table.name]
     mangled = sum(bool(re.search(r"__(?:Q\d|\d+)\w+F", name)) for name in names)
     if mangled:
         text = f"{mangled} of {len(names)} traceback tables hold CodeWarrior C++ names"
         clues.append(Clue(MAC, "mac_mwcc", 0.8, text))
-    if b"Metrowerks" in code:
+    if any(b"Metrowerks" in code for code in sections):
         clues.append(Clue(MAC, "mac_mwcc", 0.7, "holds names from the Metrowerks C++ library"))
     return clues
