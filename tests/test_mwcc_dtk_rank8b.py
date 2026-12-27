@@ -193,6 +193,27 @@ def test_helper_unpack_is_not_a_library(tmp_path):
     assert [(u.module, u.name) for u in layout.units] == [("a", "x.c")]
 
 
+@pytest.mark.parametrize("call", [
+    "tools.helper(LIB)", "helper(options=LIB)", "tools.helper([LIB])",
+    "helper(options={'nested': [LIB]})", "tools.helper(**dict(options=LIB))",
+])
+def test_helper_arguments_are_not_libraries(tmp_path, call):
+    library = 'dict({"lib": "b", "objects": [Object(Matching, "x.c")]}, mw_version="GC/9.9")'
+    layout = _template(tmp_path, '[{"lib": "a", "objects": [Object(Matching, "x.c")]}]\n'
+                       + call.replace("LIB", library), linker="GC/1.3.2")
+    assert [(u.module, u.name, layout.compiler_of(u)) for u in layout.units] == [("a", "x.c", "mwcc_2.4.2")]
+
+
+@pytest.mark.parametrize("statement", [
+    "config.libs.append(LIB)", "config.libs.extend([dict(LIB)])", "config.libs.insert(0, LIB)",
+    "config.libs = list([LIB])", "config.libs = tuple([LIB])",
+])
+def test_library_container_calls(tmp_path, statement):
+    library = '{"lib": "a", "mw_version": "GC/1.3.2", "objects": [Object(Matching, "x.c")]}'
+    layout = _template(tmp_path, "[]\n" + statement.replace("LIB", library))
+    assert [(u.module, u.name, layout.compiler_of(u)) for u in layout.units] == [("a", "x.c", "mwcc_2.4.2")]
+
+
 @pytest.mark.parametrize("key", ["mw_version", "compiler_version"])
 def test_literal_compilers_are_not_defaults(tmp_path, key):
     layout = _template(tmp_path, """[

@@ -119,19 +119,24 @@ def configured_project(root: Path) -> tuple[str | None, list[ConfiguredUnit]]:
     units = []
     consumed = set()
     for table in ast.walk(parse_configure(root)):
+        if table in consumed:
+            # A helper argument can hide a library-shaped mapping inside any expression.
+            consumed.update(ast.iter_child_nodes(table))
+            continue
         if isinstance(table, ast.Assign) and isinstance(table.value, ast.Constant):
             if any(isinstance(t, ast.Attribute) and t.attr == "linker_version" for t in table.targets):
                 linker = table.value.value if isinstance(table.value.value, str) else None
         if not _is_mapping(table):
             if isinstance(table, ast.Call):
-                consumed.update(kw.value for kw in table.keywords if kw.arg is None)
-                if isinstance(table.func, ast.Name):
+                consumed.update(kw.value for kw in table.keywords)
+                func = table.func
+                if not (
+                    isinstance(func, ast.Attribute) and func.attr in ("append", "extend", "insert")
+                    or isinstance(func, ast.Name) and func.id in ("list", "tuple")
+                ):
                     consumed.update(table.args)
             continue
-        # Visit operands even when their parent was itself consumed by another mapping or helper.
         consumed.update(value for key, value in _pairs(table) if key is None)
-        if table in consumed:
-            continue
         entries = _entries(table)
         if "lib" in entries and "objects" in entries:
             units += _objects(_label(entries["lib"]), entries["objects"], _compiler(entries))
