@@ -234,6 +234,7 @@ class SliceRecord(Record):
     linked: bool = False
     alignment_nops: int = 0
     executable: bool = True  # older function records have no section flags
+    gp_base: int | None = None  # explicit linked MIPS global pointer, absent without proof
 
     def __post_init__(self) -> None:
         require(bool(_IDENTIFIER.fullmatch(self.arch)), f"bad arch {self.arch!r}")

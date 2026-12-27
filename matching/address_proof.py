@@ -28,7 +28,7 @@ KnownSymbols = Mapping[str, Collection[Place]]  # every place of each name
 ABSOLUTE_KINDS = frozenset(
     "IMAGE_REL_I386_DIR32 R_386_32 IMAGE_REL_AMD64_ADDR32 IMAGE_REL_AMD64_ADDR64 "
     "R_X86_64_64 R_X86_64_32 R_X86_64_32S R_PPC_ADDR32 R_PPC_UADDR32 R_PPC64_ADDR64 "
-    "R_SH_DIR32 R_SH_IMM32 SYSROF_DIR32".split()
+    "R_PPC64_ADDR32 R_MIPS_32 R_SH_DIR32 R_SH_IMM32 SYSROF_DIR32".split()
 )
 # Fields that hold an address, whole or in part. Not those that count from a section, a table of
 # offsets or a thread's block: equal addresses do not make these equal. Nor R_PPC_EMB_SDA21, for

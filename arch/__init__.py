@@ -9,6 +9,7 @@ from arch.base import (
     PcRelField as PcRelField,
 )
 from arch.m68k import M68kAdapter
+from arch.mips import MipsAdapter, PROFILES
 from arch.ppc import PpcAdapter
 from arch.sh import ShAdapter
 from arch.x86 import X86Adapter
@@ -25,8 +26,10 @@ _ADAPTERS: dict[str, ArchAdapter] = {
         ShAdapter("sh2_be"),
         ShAdapter("sh4_le"),
         M68kAdapter(),
+        MipsAdapter(),
     )
 }
+_ADAPTERS.update(dict.fromkeys(PROFILES, _ADAPTERS["mips_32_le"]))
 
 
 def has_adapter(name: str) -> bool:

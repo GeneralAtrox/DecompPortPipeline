@@ -68,6 +68,8 @@ def relocation_width(kind: str) -> int:
     if kind in _DATA:
         return len(_DATA[kind])
     if kind in _IN_WORD:
+        if kind.endswith("_DS"):
+            return 2
         return 2 if _IN_WORD[kind] == b"\0\0\xff\xff" and kind != "R_PPC_EMB_SDA21" else 4
     raise ArchError(f"unknown PowerPC relocation kind {kind!r}")
 
@@ -82,6 +84,19 @@ def instruction_offset_ok(kind: str, offset: int) -> bool:
 def compatible_instruction(kind: str, word: int, *, linked: bool = True) -> bool:
     """Can this instruction encode the address named by the relocation?"""
     opcode, ra = word >> 26, word >> 16 & 31
+    if kind.startswith("R_PPC64_"):
+        if kind in _DATA:
+            return False
+        if kind.startswith("R_PPC64_TOC16"):
+            if kind in ("R_PPC64_TOC16_HA", "R_PPC64_TOC16_HI"):
+                return opcode == 15 and ra == 2
+            if "_LO" not in kind and ra != 2:
+                return False
+            if not kind.endswith("_DS"):
+                return opcode == 14 or 32 <= opcode <= 55
+        if kind.endswith("_DS"):
+            return opcode == 58 and word & 3 != 3 or opcode == 62 and word & 3 < 2
+        kind = kind.replace("R_PPC64_", "R_PPC_")
     if kind == "R_PPC_ADDR32":
         return word == 0  # only a placeholder can surrender the entire instruction word
     if opcode in (16, 18) or kind in _BRANCH_KINDS:
@@ -98,16 +113,20 @@ def compatible_instruction(kind: str, word: int, *, linked: bool = True) -> bool
 
 
 def checked_instruction_sites(
-    code: bytes, sites: Sequence[RelocSite], *, linked: bool
+    code: bytes, sites: Sequence[RelocSite], *, linked: bool, wide: bool | None = None
 ) -> Iterator[RelocSite]:
     """Keep invalid fields visible to the comparator even when their masks erase the evidence."""
     for site in sites:
         start = site.offset & ~3
         word = int.from_bytes(code[start : start + 4], "big")
-        if not instruction_offset_ok(site.kind, site.offset):
+        if wide is not None and wide != site.kind.startswith("R_PPC64_"):
+            yield RelocSite(site.offset, site.kind, "invalid", "wrong PowerPC ABI")
+        elif start + 4 > len(code) or not instruction_offset_ok(site.kind, site.offset):
             yield RelocSite(site.offset, site.kind, "invalid", "misaligned instruction field")
         elif not compatible_instruction(site.kind, word, linked=linked):
             yield RelocSite(site.offset, site.kind, "invalid", f"{site.kind} on {word:#010x}")
+        elif site.kind.startswith("R_PPC64_TOC") and (linked or site.target_name == "unresolved"):
+            yield RelocSite(site.offset, site.kind, "invalid", "unresolved TOC base")
         else:
             yield site
 
@@ -151,6 +170,13 @@ class PpcAdapter(ArchAdapter):
             mode |= capstone.CS_MODE_PS
         mode |= capstone.CS_MODE_BIG_ENDIAN
         self._decoders = DecoderPool(capstone.CS_ARCH_PPC, mode)
+
+    def checked_sites(
+        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool, base_va: int = 0
+    ) -> Sequence[RelocSite]:
+        if self.name not in ("ppc_32_be", "ppc_64_be"):
+            return sites
+        return tuple(checked_instruction_sites(code, sites, linked=linked, wide=self._bits == 64))
 
     def disasm(self, code: bytes, base_va: int = 0) -> list[InsnView]:
         return [
@@ -197,13 +223,15 @@ class PpcAdapter(ArchAdapter):
         fields = []
         for offset, word in _words(code):
             opcode, absolute = word >> 26, word & 2
-            if opcode == 18 and not absolute:
+            if opcode == 18 and (not absolute or self._bits == 64):
                 kind, distance = _REL24, _signed(word & 0x03FFFFFC, 26)
-            elif opcode == 16 and not absolute:
+            elif opcode == 16 and (not absolute or self._bits == 64):
                 kind, distance = _REL14, _signed(word & 0xFFFC, 16)
             else:
                 continue
-            target = (base_va + offset + distance) & ((1 << self._bits) - 1)
+            if self._bits == 64:
+                kind = "R_PPC64_" + ("ADDR" if absolute else "REL") + kind[-2:]
+            target = ((0 if absolute else base_va + offset) + distance) & ((1 << self._bits) - 1)
             fields.append(PcRelField(offset, 4, kind, target, offset + 4))
         return fields
 

@@ -92,7 +92,7 @@ def fingerprint_object(
     if unit.arch == XENON:
         clues = msvc_modern.xenon_object_clues(unit) or _inherited(program)
         return _with_gap(combine(clues), is_available)
-    if unit.arch.startswith("ppc"):
+    if unit.arch == "ppc_32_be":
         clues = mwcc.comment_clues(data) or mwcc.object_clues(unit) or _inherited(program)
         return _with_gap(combine(clues), is_available)
     if not unit.arch.startswith("x86"):
@@ -127,7 +127,7 @@ def fingerprint_functions(
     if records and records[0].arch.startswith("x86"):
         literals = [site.target_name for record in records for site in record.relocs]
         clues = _x86_clues(code, records, literals, program, names)
-    elif records and records[0].arch.startswith("ppc") and records[0].arch != XENON:
+    elif records and records[0].arch == "ppc_32_be":
         clues = mwcc.code_clues(code, 1)
     return _with_gap(combine(clues or _inherited(program)), is_available)
 
@@ -148,7 +148,7 @@ def fingerprint_image(
         pe = xex_program(data) if is_xex(data) else data
         clues = msvc_modern.xenon_clues(pe) or clues
         linked = tuple(sorted(compilers_in(pe))) or None
-    elif not clues and image.arch.startswith("ppc"):
+    elif not clues and image.arch == "ppc_32_be":
         clues = mwcc.image_clues(image)
     elif not clues and image.arch.startswith("x86") and image.format_name == "pe":
         counts = compilers_in(data)

@@ -141,6 +141,10 @@ def _signature(
                 mask[start + 1] &= 0xE0  # rA is selected by the linker, checked by fast_verify
             relocs.append(RelocSite(site.offset - offset, site.kind, site.target_kind,
                                     site.target_name, site.addend))  # fmt: skip
+    if adapter.name in ("mips_32_le", "ppc_64_be", "x86_64"):
+        checked = adapter.checked_sites(code, relocs, linked=False, base_va=section.va + offset)
+        if any(s.target_kind == "invalid" for s in checked):
+            return "incompatible relocation instruction"
     pattern = int.from_bytes(mask, "big")
     content = int.from_bytes(code, "big") & pattern, pattern
     ignored = {at for run in _FILL.finditer(code) for at in range(*run.span())}
@@ -171,6 +175,9 @@ def _lone_jump(arch: str, code: bytes, relocs: list[RelocSite]) -> RelocSite | N
         return None
     if arch.startswith("x86"):
         is_jump = code[:1] == b"\xe9" and relocs[0].offset == 1 and not code[5:].strip(b"\xcc\x90")
+    elif arch.startswith("mips"):
+        is_jump = (len(code) == 8 and code[3] >> 2 == 2 and code[4:] == bytes(4)
+                   and relocs[0].offset == 0 and relocs[0].kind == "R_MIPS_26")
     else:
         is_jump = arch.startswith("ppc") and len(code) == 4 and code[0] >> 2 == 18 and not code[3] & 1
     return relocs[0] if is_jump else None

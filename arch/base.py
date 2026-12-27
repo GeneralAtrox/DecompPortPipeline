@@ -67,6 +67,12 @@ class DecoderPool:
 class ArchAdapter(ABC):
     name: str
 
+    def checked_sites(
+        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool, base_va: int = 0
+    ) -> Sequence[RelocSite]:
+        """Mark incompatible instruction fields before the verifier masks their bytes."""
+        return sites
+
     @abstractmethod
     def disasm(self, code: bytes, base_va: int = 0) -> list[InsnView]:
         """Every instruction; bytes that do not decode become data rows, never a silent stop."""

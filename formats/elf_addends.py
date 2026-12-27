@@ -57,9 +57,15 @@ def _mips(endian: str, data: bytes, relocs: Sequence[tuple[int, str, int]]) -> l
         elif kind in _MIPS_LOW16:
             addends[position] = low = _signed(word, 16)
             if kind == "R_MIPS_LO16":
+                paired = set()
                 for high_position, high_symbol, high in waiting:
                     if high_symbol == symbol:
                         addends[high_position] = _signed(high + low, 32)
+                        if relocs[high_position][1] == "R_MIPS_HI16":
+                            paired.add(addends[high_position])
+                # Both sites must name the same symbol-relative address when sliced.
+                if len(paired) == 1:
+                    addends[position] = paired.pop()
                 waiting = [entry for entry in waiting if entry[1] != symbol]
         elif kind == "R_MIPS_26":
             addends[position] = (word & 0x03FFFFFF) << 2
@@ -70,6 +76,8 @@ def _mips(endian: str, data: bytes, relocs: Sequence[tuple[int, str, int]]) -> l
         elif kind not in ("R_MIPS_NONE", "R_MIPS_JALR"):
             raise FormatError(f"cannot read the addend of {kind} at {offset:#x}")
     for position, _, high in waiting:  # a GOT16 for a global symbol has no LO16
+        if relocs[position][1] == "R_MIPS_HI16":
+            raise FormatError(f"orphan R_MIPS_HI16 at {relocs[position][0]:#x} without matching LO16")
         addends[position] = _signed(high, 32)
     return addends
 

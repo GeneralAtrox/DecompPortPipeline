@@ -42,6 +42,7 @@ _PAGE = 0x1000  # MSVC probes the stack from one page upwards
 _LOWEST_IMAGE_BASE = 0x400000  # so a constant this large is an address, not a frame size
 _JUMPS = frozenset({"ret", "repz ret", "bnd ret", "retf", "retfq", "jmp", "bnd jmp", "ljmp"})
 _NOP = 0x90
+_IP_BASES = (x86_const.X86_REG_RIP, x86_const.X86_REG_EIP)
 _BYTE_LOADS = (x86_const.X86_INS_MOV, x86_const.X86_INS_MOVZX)
 _READ_ONLY_INSNS = frozenset({"push", "cmp", "test"})
 
@@ -65,6 +66,43 @@ class X86Adapter(ArchAdapter):
         if kind not in _MASKS:
             raise ArchError(f"{self.name}: unknown relocation kind {kind!r}")
         return offset, _MASKS[kind]
+
+    def checked_sites(
+        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool, base_va: int = 0
+    ) -> Sequence[RelocSite]:
+        """ELF fields must occupy an entire encoded operand of the right addressing mode."""
+        if self._bits != 64 or not sites:
+            return sites
+        operands = {}
+        relative_fields = set()
+        for insn in self._decoders.get(detail=True).disasm(code, 0):
+            if not insn.id:
+                continue
+            enc = insn.encoding
+            relative = self._pcrel_field(insn, insn.address)
+            for start, width in ((enc.imm_offset, enc.imm_size), (enc.disp_offset, enc.disp_size)):
+                if not start or not width:
+                    continue
+                at = insn.address + start
+                if relative and at == relative.offset:
+                    width = relative.width
+                    relative_fields.add(at)
+                    kinds = {relative.kind, f"R_X86_64_PC{8 * width}"}
+                    if width == 4:
+                        kinds.add("R_X86_64_PLT32" if start == enc.imm_offset else "R_X86_64_GOTPCREL")
+                else:
+                    kinds = {f"R_X86_64_{8 * width}"}
+                    if width == 4:
+                        kinds.add("R_X86_64_32S")
+                operands[at] = kinds
+        return tuple(
+            site if site.kind in operands.get(site.offset, ()) or (
+                site.kind.startswith("IMAGE_REL_AMD64_") and
+                (site.offset not in relative_fields or site.kind.startswith("IMAGE_REL_AMD64_REL32"))
+            )
+            else RelocSite(site.offset, site.kind, "invalid", "incompatible x86-64 operand")
+            for site in sites
+        )
 
     def trailing_padding(
         self, code: bytes, relocated: Sequence[int] = (), *, nops_only: bool = False
@@ -176,7 +214,7 @@ class X86Adapter(ArchAdapter):
         if source.type != x86_const.X86_OP_MEM or source.size != 1:
             return None
         registers = [r for r in (source.mem.base, source.mem.index) if r]
-        if len(registers) != 1 or source.mem.scale != 1:
+        if len(registers) != 1 or registers[0] in _IP_BASES or source.mem.scale != 1:
             return None
         if reloc := relocs.get(offset + insn.encoding.disp_offset):
             return (reloc.addend, registers[0]) if reloc.target_kind == "self" else None
@@ -196,7 +234,7 @@ class X86Adapter(ArchAdapter):
         if insn.encoding.disp_size != 4:
             return None
         memory = [op.mem for op in insn.operands if op.type == x86_const.X86_OP_MEM]
-        if not memory or memory[0].base == x86_const.X86_REG_RIP:
+        if not memory or memory[0].base in _IP_BASES:
             return None
         if reloc := relocs.get(offset + insn.encoding.disp_offset):
             return (reloc.addend, memory[0].scale == 4) if reloc.target_kind == "self" else None
@@ -209,15 +247,16 @@ class X86Adapter(ArchAdapter):
         if insn.group(x86_const.X86_GRP_BRANCH_RELATIVE):
             start, width, target = encoding.imm_offset, encoding.imm_size, insn.operands[0].imm
         else:
-            rip = [
-                op.mem.disp
-                for op in insn.operands
-                if op.type == x86_const.X86_OP_MEM and op.mem.base == x86_const.X86_REG_RIP
-            ]
-            if not rip:
+            memory = next((op.mem for op in insn.operands
+                           if op.type == x86_const.X86_OP_MEM and op.mem.base in _IP_BASES), None)
+            if memory is None:
                 return None
-            start, width = encoding.disp_offset, encoding.disp_size
-            target = insn.address + insn.size + rip[0]
+            # RIP/EIP-relative memory always encodes disp32, even when 0x66 makes
+            # Capstone report the operand width as the displacement width.
+            start, width = encoding.disp_offset, 4
+            target = insn.address + insn.size + memory.disp
+            if memory.base == x86_const.X86_REG_EIP:
+                target &= 0xFFFFFFFF  # address-size override wraps before zero extension
         target &= (1 << self._bits) - 1
         return PcRelField(offset + start, width, f"PCREL{8 * width}", target, end)
 

@@ -28,6 +28,7 @@ from formats.md_rom import has_md_magic, is_smd, parse_md_rom
 from formats.nintendo import is_dol, is_rel, is_rpx, parse_dol, parse_rel, parse_rpx
 from formats.object_unit import ObjectUnit as ObjectUnit
 from formats.pe_coff import parse_coff_object, parse_lib, parse_pe
+from formats.psx_exe import MAGIC as PSX_MAGIC, parse_psx_exe
 from formats.sh_coff import is_sh_coff, parse_sh_coff_object
 from formats.sysrof import is_sysrof, parse_sysrof_object
 from formats.xbox_xbe_xex import (
@@ -74,6 +75,8 @@ def _archive_parser(data: bytes) -> Callable[..., list[ObjectUnit]]:
 
 
 def _binary_parser(data: bytes) -> Callable[..., BinaryImage]:
+    if data.startswith(PSX_MAGIC):
+        return parse_psx_exe
     for matches, parser in (
         (is_pef, parse_pef),
         (is_macho, parse_macho),
@@ -107,5 +110,5 @@ def load_archive(path: str | os.PathLike[str], build_id: str = "") -> list[Objec
 
 def load_binary(path: str | os.PathLike[str], build_id: str = "") -> BinaryImage:
     """One linked program or module: PE, ELF, .dol, .rel, .rpx, PEF, Mach-O, .xbe, .xex
-    or a Mega Drive cartridge."""
+    PS-X EXE or a Mega Drive cartridge."""
     return _parse(path, build_id, _binary_parser)
