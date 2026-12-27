@@ -54,12 +54,32 @@ def _label(node: ast.expr) -> str:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ast.unparse(node)
 
 
-def _compiler(options: dict[str, ast.expr]) -> str | None:
+def _entries(node: ast.Dict | ast.Call) -> dict[str, ast.expr]:
+    """Expand literal ** mappings in source order without evaluating computed keys or values."""
+    pairs = zip(node.keys, node.values) if isinstance(node, ast.Dict) else (
+        (kw.arg, kw.value) for kw in node.keywords
+    )
+    entries = {}
+    for key, value in pairs:
+        if key is None and isinstance(value, ast.Dict):
+            entries.update(_entries(value))
+        elif isinstance(key, str):
+            entries[key] = value
+        elif isinstance(key, ast.Constant) and isinstance(key.value, str):
+            entries[key.value] = value
+    return entries
+
+
+def _compiler(options: dict[str, ast.expr], inherited: str | None = None) -> str | None:
     for key in ("compiler_version", "mw_version"):
-        value = options.get(key)
-        if value is not None and not (isinstance(value, ast.Constant) and value.value is None):
-            return _label(value)
-    return None
+        match options.get(key):
+            case None | ast.Constant(value=None):
+                continue
+            case ast.Attribute(value=ast.Name(id="config"), attr="linker_version"):
+                return None  # Explicitly select the project default, even inside a library.
+            case value:
+                return _label(value)
+    return inherited
 
 
 def _objects(lib: str, node: ast.AST, compiler: str | None) -> Iterator[ConfiguredUnit]:
@@ -69,22 +89,29 @@ def _objects(lib: str, node: ast.AST, compiler: str | None) -> Iterator[Configur
         maker, words = call.func.id, [a.value for a in call.args[1:] if isinstance(a, ast.Constant)]
         if maker.endswith("Object") and words:
             name = "/".join(str(word).replace("\\", "/") for word in words)
-            options = tuple(f"{k.arg}={ast.unparse(k.value)}" for k in call.keywords)
-            override = _compiler({k.arg: k.value for k in call.keywords if k.arg})
-            yield ConfiguredUnit(name, maker, ast.unparse(call.args[0]), lib, options, override or compiler)
+            options = tuple(ast.unparse(k) for k in call.keywords)
+            selected = _compiler(_entries(call), compiler)
+            yield ConfiguredUnit(name, maker, ast.unparse(call.args[0]), lib, options, selected)
 
 
 def configured_project(root: Path) -> tuple[str | None, list[ConfiguredUnit]]:
     """The default compiler and units in configure.py. Library names need not be unique."""
     linker = None
     units = []
+    unpacked = set()
     for table in ast.walk(parse_configure(root)):
         if isinstance(table, ast.Assign) and isinstance(table.value, ast.Constant):
             if any(isinstance(t, ast.Attribute) and t.attr == "linker_version" for t in table.targets):
                 linker = table.value.value if isinstance(table.value.value, str) else None
+        if isinstance(table, ast.keyword) and table.arg is None:
+            unpacked.add(table.value)
         if not isinstance(table, ast.Dict):
             continue
-        entries = {k.value: v for k, v in zip(table.keys, table.values) if isinstance(k, ast.Constant)}
+        # ast.walk also visits each ** operand. It is part of its parent, not a second library.
+        unpacked.update(v for k, v in zip(table.keys, table.values) if k is None)
+        if table in unpacked:
+            continue
+        entries = _entries(table)
         if "lib" in entries and "objects" in entries:
             units += _objects(_label(entries["lib"]), entries["objects"], _compiler(entries))
     if not units:

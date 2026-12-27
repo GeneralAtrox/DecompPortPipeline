@@ -70,12 +70,13 @@ def _template(root: Path) -> DtkLayout | None:
     if not configs or not (root / "configure.py").is_file():
         return None
     linker, configured = configured_project(root)
+    default = _known(linker) if linker is not None else None
     versions, builds = [], {}
     for config in configs:
         folder = config.parent
         binaries = tuple((root / path, digest) for path, digest in hashed_objects(config))
         symbols = tuple(sorted(folder.rglob("symbols.txt"), key=lambda p: len(p.parts)))
-        versions.append(DtkVersion(folder.name, binaries, symbols, _known(linker) if linker else None))
+        versions.append(DtkVersion(folder.name, binaries, symbols, default))
         for splits in folder.rglob("splits.txt"):
             for name in units_of_splits(splits):
                 builds.setdefault(name, []).append(folder.name)
@@ -87,10 +88,14 @@ def _template(root: Path) -> DtkLayout | None:
         )
         for unit in listed
     )  # fmt: skip
-    compilers = {
-        unit.name: _known(unit.compiler) for unit in listed
-        if unit.compiler and unit.compiler != "config.linker_version"
-    }
+    # BuildSpec and mode caps both key overrides by source name across libraries.
+    selected: dict[str, str | None] = {}
+    for unit in listed:
+        compiler = _known(unit.compiler) if unit.compiler is not None else default
+        previous = selected.setdefault(unit.name, compiler)
+        if previous != compiler:
+            raise AdapterError(f"configure.py: conflicting compilers for {unit.name}: {previous!r} and {compiler!r}")
+    compilers = {name: value for name, value in selected.items() if value is not None and value != default}
     headers = tuple(path for name in ("include", "src") if (path := root / name).is_dir())
     return DtkLayout("template", root.name, root, tuple(versions), units, headers, compilers)
 

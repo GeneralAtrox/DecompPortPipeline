@@ -7,7 +7,9 @@ from compilers.clues import combine
 from compilers.fingerprint import fingerprint_functions, fingerprint_image
 from formats.base import BinaryImage, SectionView, make_slice
 from formats.nintendo import ARCH
+from projects.base import AdapterError
 from projects.dtk_layout import compiler_id, read_layout
+from projects.generic_dtk import DtkAdapter
 from symbols.debug_fixtures import build_elf
 
 
@@ -106,6 +108,65 @@ def test_computed_library_names_are_never_evaluated(tmp_path):
     ]""")
     assert [unit.module for unit in layout.units] == ["name()", "name()"]
     assert [layout.compiler_of(unit) for unit in layout.units] == ["mwcc_2.4.2", "mwcc_2.3.3"]
+
+
+def test_unpacked_object_compilers(tmp_path):
+    layout = _template(tmp_path, """[
+        {"lib": "a", "mw_version": "GC/1.3.2", "objects": [
+            Object(Matching, "x.c", **{"mw_version": "GC/9.9"}),
+            Object(Matching, "y.c", **{**{"compiler_version": "GC/1.2.5n"}}),
+        ]},
+    ]""")
+    assert [layout.compiler_of(unit) for unit in layout.units] == ["GC/9.9", "mwcc_2.3.3"]
+    assert layout.units[0].options == ("**{'mw_version': 'GC/9.9'}",)
+
+
+def test_unpacked_libraries(tmp_path):
+    layout = _template(tmp_path, """[
+        {"lib": other(), **{"objects": [Object(Matching, "lost.c")]}},
+        {**{**{"lib": "b", "mw_version": "GC/9.9", "objects": [Object(Matching, "b.c")]}},
+         "mw_version": "GC/1.3.2"},
+    ]""")
+    assert [(u.module, u.name, layout.compiler_of(u)) for u in layout.units] == [
+        ("other()", "lost.c", "mwcc_2.4.7"), ("b", "b.c", "mwcc_2.4.2"),
+    ]
+
+
+@pytest.mark.parametrize("key", ["mw_version", "compiler_version"])
+def test_literal_compilers_are_not_defaults(tmp_path, key):
+    layout = _template(tmp_path, """[
+        {"lib": "a", "mw_version": "GC/1.3.2", "objects": [
+            Object(Matching, "x.c", mw_version="config.linker_version"),
+            Object(Matching, "y.c", mw_version=""),
+            Object(Matching, "z.c", mw_version=config.linker_version),
+            Object(Matching, "inherit.c"),
+        ]},
+        {"lib": "b", "mw_version": "", "objects": [Object(Matching, "b.c")]},
+    ]""".replace("mw_version", key))
+    assert [layout.compiler_of(unit) for unit in layout.units] == [
+        "config.linker_version", "", "mwcc_2.4.7", "mwcc_2.4.2", "",
+    ]
+    build, = DtkAdapter().discover_project(tmp_path).builds
+    assert build.unit_compiler_overrides == {
+        "x.c": "config.linker_version", "y.c": "", "inherit.c": "mwcc_2.4.2", "b.c": "",
+    }
+
+
+@pytest.mark.parametrize("first", ['"GC/9.9"', "config.linker_version"])
+def test_conflicting_compilers_for_same_source(tmp_path, first):
+    with pytest.raises(AdapterError, match=r"conflicting compilers for x\.c"):
+        _template(tmp_path, """[
+            {"lib": "a", "mw_version": FIRST, "objects": [Object(Matching, "x.c")]},
+            {"lib": "b", "mw_version": "GC/1.3.2", "objects": [Object(Matching, "x.c")]},
+        ]""".replace("FIRST", first))
+
+
+def test_same_source_with_equivalent_compilers(tmp_path):
+    layout = _template(tmp_path, """[
+        {"lib": "a", "objects": [Object(Matching, "x.c")]},
+        {"lib": "b", "mw_version": "GC/2.6", "objects": [Object(Matching, "x.c")]},
+    ]""")
+    assert [layout.compiler_of(unit) for unit in layout.units] == ["mwcc_2.4.7"] * 2
 
 
 @pytest.mark.parametrize("folder,alias", [
