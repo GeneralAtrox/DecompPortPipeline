@@ -88,6 +88,7 @@ class OverrideChecks:
     def start_overrides(self):
         self.class_files = None  # {word: files with a class head that has it}
         self.before_sources = {}
+        self.inherited = set()
 
     def before_source(self, path):
         """The file as it was before the change, empty if it was not there."""
@@ -172,7 +173,7 @@ class OverrideChecks:
     def report_signature(self, level, path, line, d, version, why, name, edited):
         """A signature that Mac does not have: an error, or a review where d can't have another one."""
         text = f"{d}: {why}{';' if why[0] == '#' else ','} Mac has {name}"
-        if level == "error" and (found := self.overridden(d, version)):
+        if found := self.overridden(d, version):
             source, base = found
             level = "review"
             text += f"; inherited: it overrides `virtual {base}` ({source.path}:{base.start}) and has to have its signature, "
@@ -180,4 +181,5 @@ class OverrideChecks:
                 text += "which Mac has there too: check whether Mac's function here is an overload, with another address for the override"
             else:
                 text += "so only a change of the base's declaration, with all its overrides, can follow Mac"
+            self.inherited.add((path, line, "signature", text))
         self.report(level, "signature", path, line, text, edited)

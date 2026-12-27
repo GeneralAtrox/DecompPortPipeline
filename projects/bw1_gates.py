@@ -13,17 +13,21 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from core.sandbox_exec import SandboxExec
-from modes.mode_a_linked import LinterHook, lint_tool
+from modes.mode_a_lint import HEADERS
+from modes.mode_a_linked import LinterHook, LinkedWave, lint_tool
 from projects.base import AdapterError, GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
 from projects.bw1_cli import BASE
+from projects.bw1_includes import Includes
 from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS, config_binaries
 from projects.bw1_lint import lint_check
 from projects.bw1_minmax_check import scanned
+from projects.bw1_ninja import Ninja
 from projects.bw1_split_check import TIMEOUT_S as _SPLIT_TIMEOUT_S
+from projects.dtk_files import configured_units
 
 
 @dataclass(frozen=True)
@@ -53,7 +57,7 @@ CLANG_FORMAT = "clang-format.exe"
 _FORMATTED = frozenset({".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inl"})
 # What the project's CI formats: only its own tree, and in it not the vendored GameSpy sources.
 _OWN_TREE, _VENDORED = "src/", "src/GameSpy/src/GameSpy/"
-# A review item fails too. The comparison of callees only ever gives review items, on most clean changes.
+# Strict reviews exclude verified inherited signatures. The comparison of callees only ever gives review items, on most clean changes.
 _MAC_STRICT = ("--strict", "--no-callees")
 _TIMEOUT_S = 90.0
 _TIMEOUTS_S = {SPLIT_CHECK: _SPLIT_TIMEOUT_S}  # it runs dtk, but only for builds that are split from something else
@@ -69,6 +73,8 @@ def run_tool(root: Path, name: str, arguments: Sequence[str] = (), label: str = 
     if refused := WRITING.intersection(arguments):
         raise ValueError(f"{name} {', '.join(sorted(refused))} would write into the checkout")
     script = next((p for f in _TOOL_FOLDERS if (p := root / f / name).is_file()), BUNDLED.get(name))
+    if name == "mac-crosscheck.py" and "--strict" in arguments:
+        script = BUNDLED[name]  # the checkout's legacy script cannot distinguish inherited overrides
     if script is None:
         return GateCheck(label, None, "not in this checkout")
     return _checked(root, [sys.executable, "-B", str(script), *arguments], label, _TIMEOUTS_S.get(name, _TIMEOUT_S))
@@ -131,8 +137,8 @@ def static_checks(root: Path, changed: Sequence[str] = (), base: str | None = No
         ("mac-crosscheck.py", ("--repo", ".", "--base", base, *_MAC_STRICT), ""),
         (SPLIT_CHECK, ("--base", base), "dtk split"),
     ]
-    if sources := scanned(there):
-        calls.append((MINMAX_CHECK, ("--repo", ".", *sources), "minmax-scan"))
+    if sources := scanned(there) or ("configure.py" in there and ("configure.py",)):
+        calls.append((MINMAX_CHECK, ("--repo", ".", "--base", base, *sources), "minmax-scan"))
     for arguments in split_checks(root):
         label = " ".join(["split-gaps.py", *(word for word in arguments if word != "--check")])
         calls.append(("split-gaps.py", arguments, label))
@@ -150,7 +156,7 @@ def wave_hooks(base: str, paths: Sequence[str]) -> tuple[LinterHook, ...]:
         LinterHook("review-lint", ("tools/review-lint.py", base, *paths, "--fail"), required=True),
         LinterHook("mac-crosscheck", (
             "tools/mac-crosscheck.py", "--repo", ".", "--base", base, *_MAC_STRICT,
-        ), required=True, bundled=BUNDLED["mac-crosscheck.py"]),
+        ), required=True, bundled=BUNDLED["mac-crosscheck.py"], bundled_only=True),
         LinterHook("dtk-split", (
             f"tools/{SPLIT_CHECK}", "--repo", ".", "--base", base,
         ), required=True, timeout_s=_SPLIT_TIMEOUT_S, bundled=BUNDLED[SPLIT_CHECK]),
@@ -158,13 +164,51 @@ def wave_hooks(base: str, paths: Sequence[str]) -> tuple[LinterHook, ...]:
             f"tools/{LINT_CHECK}", "--repo", ".", "--base", base,
         ), required=True, bundled=BUNDLED[LINT_CHECK]),
     ]  # fmt: skip
-    if sources := scanned(paths):
+    if sources := scanned(paths) or ("configure.py" in paths and ("configure.py",)):
         hooks.append(LinterHook("minmax-scan", (
             f"tools/{MINMAX_CHECK}", "--repo", ".", "--base", base, *sources,
         ), required=True, bundled=BUNDLED[MINMAX_CHECK]))  # fmt: skip
     if files := formatted(paths):
         hooks.append(LinterHook("clang-format", (CLANG_FORMAT, "--dry-run", "--Werror", *files), required=True))
     return tuple(hooks)
+
+
+def header_items(wave: LinkedWave) -> LinkedWave:
+    """Limit object comparisons for untouched NonMatching units to consumers of edited headers.
+
+    The link and the per-function comparison still cover every matching unit. In consumers linked
+    from the split, rearranged RTTI COMDATs alone do not establish a code regression.
+    """
+    changed = {path.replace("\\", "/").casefold() for path in wave.files}
+    headers = {p for p in changed if PurePosixPath(p).suffix in HEADERS}
+    if not headers or not any(wave.items_before.values()):
+        return wave
+    includes = Includes(wave.root, tuple(wave.files))
+    states = {}
+    for unit in configured_units(wave.root):
+        if unit.is_source:
+            states.setdefault(unit.name.casefold(), set()).add(unit.state)
+    graph = Ninja(wave.root, {})
+    consumers = {}
+
+    def keep(item):
+        label, sep, unit = item.rpartition(" of ")
+        if not sep:
+            return True
+        key = unit.replace("\\", "/").casefold().removeprefix("src/")
+        if not key.endswith((".cpp", ".c")):
+            key += ".cpp"
+        path = "src/" + key
+        if path in changed or states.get(key) != {"NonMatching"} or not (wave.root / path).is_file():
+            return True
+        if path not in consumers:
+            consumers[path] = not headers.isdisjoint(includes.below(path, graph.forced_headers(key)))
+        if not consumers[path]:
+            return False
+        return not re.match(r"^\.(?:r?data)(?:\$\S+)? \?\?_R[0-4]", label)
+
+    before = {version: frozenset(filter(keep, items)) for version, items in wave.items_before.items()}
+    return replace(wave, items_before=before)
 
 
 def expected_hashes(root: Path, build: str) -> dict[str, str]:

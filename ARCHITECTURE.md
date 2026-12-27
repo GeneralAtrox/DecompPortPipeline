@@ -479,13 +479,15 @@ D:\DecompilePipeline\
 │   ├── bw1_ninja.py             # Per-unit compiler commands, flags and PCH from BW1 Ninja edges
 │   ├── bw1_build_plants.py      # Per-unit, module and host-tool selection faults and controls
 │   ├── bw1_layout.py            # Each binary’s symbols_path and splits_path, including embedded PEF fragments
+│   ├── bw1_coff_data.py         # Check writable COFF definitions against source and header addresses
+│   ├── bw1_rank4_plants.py      # Plants for BW1 object placement, score steers, clamps and Mac checks
 │   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
 │   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage, and Mode A's lint beside them
 │   ├── bw1_replay.py             # Read committed BW1 changes through Git and check each against its first parent
 │   ├── bw1_minmax_check.py      # Fails on the hand-written min/max that the project's own minmax-scan.py only lists; writes nothing
 │   ├── bw1_data_lint.py         # Variables at file scope without an address comment
 │   ├── bw1_gate_plants.py       # Planted faults and controls for its gates and variables, for `dp.py audit --plant`
-│   ├── bw1_mac_crosscheck.py    # Its Mac cross-check by command line, which `bw1_gates.py` runs where the checkout has none of its own
+│   ├── bw1_mac_crosscheck.py    # Its Mac cross-check by command line, required by the strict static and wave gates
 │   ├── bw1_mac_check.py         # Every address comment, declaration and body that a change touches, against the Mac symbols
 │   ├── bw1_mac_absent.py        # Whether a `null` or `inlined` is false: which Mac symbols could be the same item
 │   ├── bw1_mac_usage.py         # Whether such an item should say `null` or `inlined`: what calls it, in the Windows binary and in the sources
@@ -661,6 +663,7 @@ D:\DecompilePipeline\
     ├── conftest.py
     ├── test_apple_xbox_formats.py
     ├── test_broker_and_starter.py
+    ├── test_bw1_rank4.py
     ├── test_bw1_build.py
     ├── test_dossier_constants.py
     ├── test_reloc_initializers.py

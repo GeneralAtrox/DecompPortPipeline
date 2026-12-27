@@ -16,6 +16,15 @@ _CONSTANT = re.compile(r"[A-Z][A-Z0-9_]+")
 _DECLARES = re.compile(r"(?:[\w>*&]\s+|[*&])$"), re.compile(r"[\w>*&]$")  # a declaration: `Foo name(...)`
 _USES = re.compile(r"\b(?:return|else|case|new|and|or|not)$|&&$|\*\s*$|&$")
 # What CodeWarrior makes instructions of: `fabs` is one, and `sqrt` is `frsqrte` and what makes it exact.
+_CRT = frozenset("stricmp strnicmp strdup strlwr strupr strrev strset strnset wcsicmp wcsnicmp wcsdup wcslwr wcsupr "
+                 "memicmp itoa ltoa ultoa snprintf vsnprintf getcwd chdir mkdir rmdir unlink access fileno fdopen".split())
+
+
+def crt_alias(name):
+    bare = name.removeprefix("_")
+    return (bare if name.startswith("_") else "_" + bare) if bare in _CRT else None
+
+
 HARDWARE = {"sqrt", "sqrtf", "fabs", "fabsf"}
 RUNTIME = re.compile(r"^(?:_(?:save|rest)(?:f|g)pr|__(?:nw|nwa|dl|dla|ptmf|dynamic_cast|register|destroy|construct|throw|cvt|div|mod|"
                      r"shl|shr|fix|end_catch|begin_catch|init|ptr_glue|dt|rethrow|unexpected|as|copy))")
@@ -110,6 +119,10 @@ class CalleeChecks(InlineChecks):
         for raw, count in callees.items():
             name = MacName(raw)
             mac_methods.add(name.name)
+            if not name.scope and (alias := crt_alias(name.name)):
+                mac_methods.add(alias)
+                if alias in names:
+                    continue
             label = str(name) + (f" x{count}" if count > 1 else "")
             if name.name == "__ct":
                 cls = base_name(name.scope[-1]) if name.scope else ""

@@ -21,6 +21,7 @@ from modes.mode_a_linked import run_tool as run_hook
 from projects.bw1_gates import BUNDLED, run_tool, static_checks, wave_hooks
 from projects.bw1_layout import BW1_ROOT
 from projects.bw1_mac_symbols import MAC_BINARY, code_base
+from tests.test_bw1_rank4 import assert_pinned_changes
 from tests.bw1_mac_fixtures import (
     CERTAIN, CERTAIN_RIGHT, DECLARED, FALSE_LABELS, FALSIFIED, GUARD, LEGITIMATE, PLACEHOLDER, PROGRAM, SYMBOLS, TOTEM,
     TOTEM_SYMBOLS, UNCALLED, UNIT, only_neutral, totem, windows_program,
@@ -31,7 +32,7 @@ ORIGINAL = BW1_ROOT / ".work/tools/mac-crosscheck.py"
 FOLDERS = ["config/BW1M119", "config/BW1MCI119", "config/BW1W120", "config/BW1WCI", "src", "include", "tools"]
 CASES = "src/Black/MacCrosscheckCases.h"
 PINNED = "42bc45b53e3b4327706c7ec48a960ec6c4f99637"  # the tree whose faults the last test names
-NEW_KINDS = "missing-address|data-inlined|inlined-on-excluded|inlined-without-use|inline-marked-null|unjustified-null"
+NEW_KINDS = "invented-name|missing-version-guard|missing-address|data-inlined|inlined-on-excluded|inlined-without-use|inline-marked-null|unjustified-null"
 INHERITED = "; inherited: it overrides "
 NULL_DATA = r"^  Mac null  [^(]+  \("  # a line of the checklist without a parameter list
 WHOLE_TREE_S = 15.0
@@ -249,9 +250,6 @@ def test_it_runs_as_a_module_and_writes_nothing(small):
     assert done.returncode == 1 and "Not a bw1-decomp checkout" in done.stderr
 
 
-# --- the gates that run it ---------------------------------------------------------------------
-
-
 def hook_result(root: Path) -> tuple[int, str]:
     (hook,) = (one for one in wave_hooks("case-base", [CASES]) if one.name == "mac-crosscheck")
     command = _hook_command(root, hook)
@@ -274,10 +272,13 @@ def test_plant_gates_catch_a_fault_without_the_checkouts_own_script(small, kind)
 
 
 @pytest.mark.parametrize("folder", [".work/tools", "tools"])
-def test_gates_prefer_the_checkouts_own_script(small, folder):
+def test_only_non_strict_runs_prefer_the_checkouts_own_script(small, folder):
     write(small, f"{folder}/mac-crosscheck.py", "print('its own')\n")
     assert run_tool(small, "mac-crosscheck.py").detail == "its own"
-    assert hook_result(small) == (0, "its own" + os.linesep)
+    assert "PASS" in hook_result(small)[1]
+    write(small, CASES, FAULTS["missing-slot"])
+    assert hook_result(small)[0] == 1
+    assert run_tool(small, "mac-crosscheck.py", ["--base", "case-base", "--strict"]).passed is False
 
 
 @pytest.mark.plant
@@ -286,9 +287,6 @@ def test_plant_a_bundled_hook_from_elsewhere_is_refused(small):
     hook = next(one for one in wave_hooks("case-base", []) if one.name == "mac-crosscheck")
     for bundled in (None, small / "elsewhere/mac-crosscheck.py", SCRIPT.with_name("no-such-script.py")):
         assert _hook_command(small, replace(hook, bundled=bundled)) is None
-
-
-# --- `null` against `inlined` -------------------------------------------------------------------
 
 
 def edit(repo: Path, files: dict[str, str]) -> None:
@@ -319,7 +317,7 @@ def test_plant_a_function_that_nothing_calls(small, word, program, level, strict
     assert [one for one in ("ERROR", "REVIEW") if fault in listed(done.stdout, one)] == ([level] if level else []), done.stdout
     assert ("SKIPPED: Windows PE xref check of" in done.stdout) is not program
     assert ("Mac null  TotemStatue::HasNonNeutralPlayer()" in done.stdout) is (word == "null")
-    write(small, TOTEM, only_neutral(word))
+    write(small, TOTEM, "#ifndef VERSION_BW1W100\n" + only_neutral(word) + "#endif\n")
     runs = [check(small, "--no-callees", *flags)[0] for flags in ([], ["--strict"])]
     assert [done.returncode for done in runs] == [0, strict] and f" 0 error(s), {strict} review item(s)" in runs[0].stdout
 
@@ -388,9 +386,11 @@ def test_plant_the_real_tree_and_the_checkouts_own_script(work):
     old, new = (python(clone, script, *flags) for script in (ORIGINAL, SCRIPT))
     others = re.compile(rf": (?:{NEW_KINDS}): |{NULL_DATA}|^  #define  |^(?:ERROR|REVIEW|SKIPPED: Windows)|^mac-crosscheck: ")
     kept = [sorted(line.split(INHERITED)[0] for line in done.stdout.splitlines() if not others.search(line)) for done in (old, new)]
-    assert kept[0] == kept[1] and len(kept[0]) > 1000
+    assert_pinned_changes(*kept)
     signatures = [{one for one in listed(done.stdout, "ERROR") if one[0] == "signature"} for done in (old, new)]
-    assert len(signatures[0] - signatures[1]) == new.stdout.count(INHERITED) > 0, "only an override became a review"
+    inherited = {line.split(": signature:")[0] for line in new.stdout.splitlines() if INHERITED in line}
+    assert len(signatures[0] - signatures[1]) == 70 and new.stdout.count(INHERITED) == 250
+    assert all(f"  {p}:{n}" in inherited for _, p, n in signatures[0] - signatures[1])
     assert (old.returncode, old.stderr) == (new.returncode, new.stderr)
     errors = listed(new.stdout, "ERROR")
     assert ("data-inlined", "src/Black/PSysFireball.cpp", 34) in errors

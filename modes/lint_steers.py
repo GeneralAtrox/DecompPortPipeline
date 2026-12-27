@@ -20,7 +20,7 @@ from modes.lint_text import (
 )
 
 Tier = Literal["ban", "match_only", "content", "control"]
-_SCALAR = re.compile(r"(?:(?:unsigned|signed|short|long|int|char|float|double|bool|__int\d+)\s*)+\**$")
+_SCALAR = re.compile(r"(?:(?:unsigned|signed|short|long|int|char|float|double|bool|__int(?:8|16|32|64))\b\s*)+\**$")
 _MUTATE = ASSIGNMENTS | {"++", "--"}
 
 
@@ -54,6 +54,28 @@ def _simple_store(fn: TypedFunction, stmt: Stmt) -> str | None:
     if stmt.kind == "expr" and fn.word(stmt.lo + 1) == "=" and fn.toks[stmt.lo].kind == "name":
         return fn.word(stmt.lo)
     return None
+
+
+def _plain_target(fn: TypedFunction, name: str, at: int) -> bool:
+    """Resolve at the store. fn.locals also includes later declarations and closed blocks."""
+    ranges = fn.split(fn.params_at + 1, fn.close[fn.params_at], ",")
+    for stmt in fn.statements():
+        if not stmt.lo < at < stmt.hi:
+            continue
+        if stmt.cond and (parts := fn.split(*stmt.cond, ";")):
+            lo, hi = parts[0]
+            if stmt.kind == "for" or any(t.text == "=" for t in fn.toks[lo:hi]):
+                ranges.append((lo, hi))
+        if stmt.kind == "block":
+            ranges.extend((kid.lo, kid.hi - 1) for kid in stmt.kids if kid.kind == "decl" and kid.lo < at)
+    kind = ""
+    for lo, hi in ranges:
+        for local, typ, _ in fn._declarators(lo, hi):
+            if local == name:
+                kind = "" if fn.word(lo) == "extern" else typ
+    # Unknown types may overload assignment. A reference may alias observable storage.
+    # A final star denotes ordinary pointer storage even when its pointee is volatile.
+    return kind.endswith("*") or bool(_SCALAR.fullmatch(kind))
 
 
 def _side_effect(fn: TypedFunction, lo: int, hi: int) -> bool:
@@ -118,7 +140,7 @@ def _body(fn: TypedFunction, scope: str, start_line: int) -> Iterator[_Steer]:
                 continue
             if fn.uses(name, second.lo + 2, second.hi):
                 continue
-            if "volatile" in fn.locals.get(name, ""):
+            if not _plain_target(fn, name, first.lo):
                 continue
             if not any(_side_effect(fn, s.lo + 2, s.hi - 1) for s in (first, second)):
                 yield mark("dead-overwrite", first.lo, name)

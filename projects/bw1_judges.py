@@ -22,7 +22,10 @@ from modes.mode_a_linked import LinkedWave, LinkStep, Matched, hook_script
 from modes.mode_b_object import BlockerProvenance, ModeBVerdict, ObjectPair, judge_mode_b
 from projects.base import AdapterError
 from projects.bw1_adapter import LHDLL, LHVERSION, Bw1Adapter
+from projects.bw1_coff_data import coff_findings
 from projects.bw1_compile import RetailBuild
+from projects.bw1_data_lint import placed_in_headers
+from projects.bw1_mac_source import Source
 from projects.bw1_gates import WRITING
 from projects.bw1_layout import WINDOWS_BUILDS
 from projects.bw1_relink import LINKER, PROGRAM, BuildLink
@@ -110,6 +113,15 @@ class ModeAWave:
         """The adapter's own wave, but linked in the temp folder. Before it stood the same files
         without the bodies that it claims."""
         files = {path: texts[path] for path in dict.fromkeys(claim.path for claim in claims)}
+        headers = placed_in_headers(self.root)
+        for path, text in files.items():
+            unit = path.removeprefix("src/").removesuffix(".cpp")
+            source = Source(path, text)
+            for build in WINDOWS_BUILDS:
+                self._object(build, unit)
+                compiled = load_object(self.folder / "compiled" / build / f"{unit}.o", build)
+                if faults := coff_findings(compiled, source, headers):
+                    raise AdapterError(f"{path}: {faults[0].text}")
         steps = tuple(self._step(build, claims) for build in WINDOWS_BUILDS)
         wave = self.adapter.linked_wave(self.root, WaveClaim(
             self.base, files, claimed(claims, WINDOWS_BUILDS), objects_of(claims), steps, self.standing,

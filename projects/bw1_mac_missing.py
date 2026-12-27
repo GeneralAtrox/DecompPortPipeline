@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from functools import cache
 
-from projects.bw1_data_lint import is_folded, is_variable, unplaced
+from projects.bw1_data_lint import internal, is_folded, is_variable, unplaced
 from projects.bw1_mac_null import is_header, is_out_of_class, line_guards
 from projects.bw1_mac_source import use_word
 from projects.bw1_mac_tree import is_edited
@@ -162,7 +162,9 @@ class MissingChecks:
         """Whether two declarations of one name are of one item. A `static` of another file is not."""
         if d.name != other.name or d.scope != other.scope and plain(d.scope) != plain(other.scope):
             return False
-        return bool(d.scope) or source is other_source or not (_STATIC.search(d.head) or _STATIC.search(other.head))
+        if d.local or other.local or d.anonymous != other.anonymous:
+            return False
+        return internal(d) == internal(other) and (not internal(d) or source is other_source)
 
     @staticmethod
     def is_placed(d, others):

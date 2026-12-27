@@ -22,6 +22,7 @@ import sys
 import time
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path, PurePosixPath
 
 if not __package__:  # run by its path: the folder above `projects` is what it is imported from
@@ -34,8 +35,9 @@ from modes.mode_a_lint import SOURCES, LintPolicy, LintReport, UnitManifest, lin
 from projects.base import AdapterError, GateCheck
 from projects.bw1_change import Change
 from projects.bw1_cli import BASE, add_bw1_commands
+from projects.bw1_coff_data import built_findings
 from projects.bw1_comments import COMMENTS
-from projects.bw1_data_lint import check_wave_members, lint_bw1_data, placed_in, placed_in_headers
+from projects.bw1_data_lint import HeaderPlaces, check_wave_members, lint_bw1_data, placed_in, placed_in_headers
 from projects.bw1_layout import THIRD_PARTY
 from projects.bw1_mac_null import check_wave_mac_annotations, lint_bw1_mac_null
 from projects.bw1_project_copy import git_bytes
@@ -104,11 +106,16 @@ def _manifest(change: Change, folder: Path) -> UnitManifest:
 
 
 def _headers(change: Change) -> Iterator[tuple[str, str]]:
-    """An address may be in an unchanged, unrelated header. Only headers with extern declarations can excuse a ban."""
+    """An address may be in an unchanged, unrelated header. Check extern declarations and static members."""
     assert change.ref is not None
-    names = git_bytes(change.root, "grep", "-lz", "-F", "extern", change.ref, "--", ":(icase,glob)src/**/*.h", ok=(0, 1))
+    names = git_bytes(change.root, "grep", "-lz", "-E", "extern|static", change.ref, "--",
+                      *(f":(icase,glob){tree}/**/*.{ext}" for tree in _TREES for ext in ("h", "hh", "hpp", "hxx", "inl")), ok=(0, 1))
     paths = (name.removeprefix(f"{change.ref}:") for name in names.decode("utf-8", "replace").split("\0") if name)
     yield from change.after(paths).items()
+
+
+def checkout_policy(headers: HeaderPlaces) -> LintPolicy:
+    return replace(LINT, excuse=headers, extra_checks=(lint_bw1_mac_null, partial(lint_bw1_data, require_members=True)))
 
 
 def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
@@ -127,8 +134,14 @@ def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
     before = {path: text for path, text in change.before(files).items() if path.casefold() not in whole_folded}
     with short_temp_dir(f"dp-bw1-lint:{change.root}:{change.refs}:{time.time_ns()}") as folder:
         excuse = placed_in_headers(change.root) if change.ref is None else placed_in(_headers(change))
-        policy = replace(LINT, excuse=excuse)
-        return ChangeLint(change, change.newly_matching, lint_change(files, _manifest(change, folder), policy, before))
+        policy = checkout_policy(excuse)
+        reports = lint_change(files, _manifest(change, folder), policy, before)
+        if change.ref is None:
+            for path, text in files.items():
+                if PurePosixPath(path).suffix.lower() in {".c", ".cc", ".cpp", ".cxx"}:
+                    extra = built_findings(change.root, path, text, excuse)
+                    reports[path] = LintReport((*reports[path].findings, *extra))
+        return ChangeLint(change, change.newly_matching, reports)
 
 
 def lint_check(root: Path, base: str | None = None) -> GateCheck:

@@ -130,6 +130,7 @@ ADDED = {  # what the change adds, and the level of its fault
     "PR #2282: static table of a source": (ROOM_CPP, "Sizes", "ERROR"),
     "PR #2323: static variable of a source": (ROOM_CPP, "Depth", "ERROR"),
     "PR #2313: static const float of a source": (ROOM_CPP, "Step", "ERROR"),
+    "block-scope static": (ROOM_CPP, "Room::Placed::Local", "ERROR"),
     "variable with constructor arguments": (ROOM_CPP, "Centre", "ERROR"),
     "static whose namesake in another file has an address": (ROOM_CPP, "Namesake", "ERROR"),
     "method": (ROOM_H, "Room::Added()", "ERROR"),
@@ -160,7 +161,7 @@ SILENT = {
     "constant of a header": "HeaderStep",
     "static of a header": "HeaderCopy",
     "function of another program": "Imported(void)",
-    "local variable": "Local",
+
     "extern in a function": "Inner",
     "address with colons": "Room::WithColons()",
     "function of a library's header": "LibraryFunction()",

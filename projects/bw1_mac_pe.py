@@ -120,6 +120,9 @@ class Xrefs:
 
     def __init__(self, image: Image | None, address: int = 0, functions: list[tuple[int, int]] = ()):
         self.present = image is not None
+        index = bisect_right(functions, (address, address + 1)) - 1
+        self.ret_stub = bool(image and index >= 0 and functions[index] == (address, address + 1)
+                             and image.in_code(address) and image.read(address, 1) == b"\xc3")
 
         def owner(site: int) -> int | None:
             at = bisect_right(functions, (site, 1 << 32)) - 1

@@ -14,6 +14,7 @@ import re
 from projects.bw1_data_lint import is_number
 from projects.bw1_mac_null import (
     Corpus,
+    _eval_pp,
     is_guarded_for,
     is_header,
     is_inline_decl,
@@ -29,9 +30,43 @@ from projects.bw1_mac_types import ALIASES, base_name, plain
 
 SMALL = 100  # fewer Mac symbols than this are no real symbols.txt: a class missing there proves nothing
 _ADDRESS = re.compile(r"[0-9a-f]{8}")
-_PLACEHOLDER = re.compile(r"_?(?:fn|lbl|data)_")
 _MAC_CLASS = re.compile(r"__(?:Q\d)?(\d+)(?=[A-Za-z_])")
 _ABSENT_WORD = re.compile(r"BW1M(?:CI)?119:?\s+(?:null|inlined)")
+
+
+def folded_number(source, d):
+    """A file-local number or a float computed solely from such constants and never written or escaped."""
+    if d.local or d.name.startswith("lbl_") or re.search(r"\b(?:extern|volatile)\b", d.head):
+        return False
+    if is_number(d):
+        return True
+    if d.in_class or not re.fullmatch(r"\s*static\s+float\s+\w+\s*=[^;]+", d.head):
+        return False
+    value = d.head.partition("=")[2].strip()
+    constants = {o.name for o in source.decls if o.scope == d.scope and is_number(o) and not o.name.startswith("lbl_")}
+    parts = re.split(r"\s*[-+*/]\s*", value)
+    if not all(p in constants or re.fullmatch(r"(?:\d+\.?\d*|\.\d+)[fF]?", p) for p in parts):
+        return False
+    for at in source.uses(d):
+        left = source.text[:at].rstrip().removesuffix("::").rstrip()
+        right = source.text[at + len(d.name):].lstrip()
+        # Peel grouping around the lvalue, but keep function arguments as possible escapes.
+        while left.endswith("("):
+            if re.search(r"\w\s*\($", left) and not re.search(r"\breturn\s*\($", left):
+                return False  # a reference argument may escape
+            if not right.startswith(")"):
+                break
+            left, right = left[:-1].rstrip(), right[1:].lstrip()
+        if re.search(r"\breturn$", left) and (owner := source.enclosing(at)):
+            # Only the return type matters, not reference parameters or a method's trailing const.
+            result = owner.head.partition("(")[0]
+            if "&" in result and not re.search(r"\bconst\b", result):
+                return False
+        if re.search(r"&\s*\w+\s*(?:=\s*\{?|\{)$", left):
+            return False  # a reference can write later under another name
+        if left.endswith(("&", "++", "--", ",")) or re.match(r"\+\+|--|[-+*/%&|^]?=(?!=)", right):
+            return False
+    return not any(re.search(rf"\b{re.escape(d.name)}\b", body) for _, body in source.macros)
 
 
 class TreeCorpus(Corpus):
@@ -176,7 +211,7 @@ class NullInlinedChecks:
             known = self.windows(win).by_address.get(int(waddr, 16), ()) if win.startswith("BW1W") and _ADDRESS.fullmatch(waddr) else ()
             if word == "inlined" and (d or known and not any(code for _, code in known)):
                 report("error", "data-inlined", "data can't be inlined: a Mac address, or `null`")  # R1
-            elif word == "null" and d and not is_number(d) and not self.is_not_on_mac(source, line, d, version, waddr) and (user := self.corpus.live_user(d, version)):
+            elif word == "null" and d and not folded_number(source, d) and not self.is_not_on_mac(source, line, d, version, waddr) and (user := self.corpus.live_user(d, version)):
                 report("review", "unjustified-null", f"{user} has a Mac address and reads this data: check what {user} uses on Mac")  # R8
             return
         if d.kind != "function":
@@ -209,10 +244,21 @@ class NullInlinedChecks:
             report("review", "inlined-without-use", "nothing in the sources uses it: `null`, unless a function yet to be decompiled does")  # R4b
 
     def check_null(self, source, line, d, version, win, waddr, inline, edited, report):
+        refs = self.look_up(source, line, d, win, waddr, edited)
+        if win == "BW1W120" and _ADDRESS.fullmatch(waddr):
+            rows = self.windows(win).by_address.get(int(waddr, 16), ())
+            names = {raw for raw, code in rows if code}
+            placeholder = f"fn_{waddr}"
+            anonymous = names and all(re.match(rf"^_?[?]?{placeholder}(?:@|$)", n, re.I) for n in names)
+            if anonymous and refs and refs.ret_stub and not refs.used and not refs.is_dll_export and d.name.lower() != placeholder:
+                report("error", "invented-name", f"an unreferenced one-byte ret stub has only the name {placeholder}")
+            if (self.survived_opt_ref(win, waddr) is False
+                    and not any(_eval_pp(expr, 0) is False and _eval_pp(expr, 2) is True for expr in line_guards(source)[0][d.start])):
+                self.report("review", "missing-version-guard", source.path, line,
+                            f"{d} is present in BW1W120 and absent from BW1W100: check #ifndef VERSION_BW1W100", edited)
         if inline and (caller := self.corpus.live_caller(d, version)):
             report("error", "inline-marked-null", f"{caller} has a Mac address and calls it: `inlined`")  # R6a
             return
-        refs = self.look_up(source, line, d, win, waddr, edited)
         if inline:
             if refs and refs.rel_callers:
                 report("review", "inline-marked-null", f"{len(refs.rel_callers)} call(s) in {win} reach it: "  # R6b
@@ -310,8 +356,13 @@ class NullInlinedChecks:
         return bool(sites) and all(is_guarded_for(line_guards(s)[0][s.line_of(at)], version) for s, at in sites)
 
     def survived_opt_ref(self, win, waddr):
-        """Whether 1.00, the one build linked with /OPT:REF, has the function at a Windows address."""
+        """True if retained, False if absent, None without comparable code symbols."""
         if not win.startswith("BW1W") or not _ADDRESS.fullmatch(waddr):
-            return False
-        names = {raw for raw, _ in self.windows(win).by_address.get(int(waddr, 16), ()) if not _PLACEHOLDER.match(raw)}
-        return win == "BW1W100" or not names.isdisjoint(self.windows("BW1W100").raw)
+            return None
+        if win == "BW1W100":
+            return True
+        names = {raw for raw, code in self.windows(win).by_address.get(int(waddr, 16), ()) if code}
+        first = self.windows("BW1W100")
+        if not names or not first.functions.get(None) or int(waddr, 16) >= DLL_BASE:
+            return None
+        return not names.isdisjoint(first.raw)

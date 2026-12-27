@@ -31,7 +31,7 @@ from projects.base import (
     workspace_path,
 )
 from projects.bw1_data_lint import placed_in_headers
-from projects.bw1_gates import Relink, expected_hashes, game_binaries, link_gate, wave_hooks
+from projects.bw1_gates import Relink, expected_hashes, game_binaries, header_items, link_gate, wave_hooks
 from projects.bw1_layout import (
     MAC_BUILDS,
     PRIMARY,
@@ -173,7 +173,7 @@ class Bw1Adapter:
         if claim.base is None:
             raise AdapterError("a wave of this project starts from a commit")
         policy = replace(_LINT, excuse=placed_in_headers(root))
-        return open_wave(root, claim, WINDOWS_BUILDS, policy, wave_hooks, THIRD_PARTY)
+        return header_items(open_wave(root, claim, WINDOWS_BUILDS, policy, wave_hooks, THIRD_PARTY))
 
     def run_link_gate(
         self, workspace: Folder, *, changed: Sequence[str] = (),

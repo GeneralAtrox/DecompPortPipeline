@@ -10,7 +10,7 @@ from projects.bw1_layout import BW1_ROOT
 _DOLPHIN = Path("C:/Projects/Phangrade/External/dolsdk2004/src")
 _FILES = {
     "bw1_adapter": (
-        BW1_ROOT / "src/Black/InterfaceImmersion.cpp",
+        BW1_ROOT / "src/Black/InterfaceLeash.cpp",
         BW1_ROOT / "src/Lionhead/LH3DLib/development/LH3DAnimation.cpp",
     ),
     "generic_dtk": (_DOLPHIN / "gd/GDLight.c", _DOLPHIN / "card/CARDBlock.c"),

@@ -154,7 +154,7 @@ def test_plant_quirk_behind_an_annotation(comment):
 
 
 @pytest.mark.parametrize("path", [
-    "src/Black/InterfaceImmersion.cpp", "src/Lionhead/LH3DLib/development/LH3DAnimation.cpp",
+    "src/Black/InterfaceLeash.cpp", "src/Lionhead/LH3DLib/development/LH3DAnimation.cpp",
 ])  # fmt: skip
 def test_authentic_bw1_files_have_no_bans(path):
     needs(BW1_ROOT / path)

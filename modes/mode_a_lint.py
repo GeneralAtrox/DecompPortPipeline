@@ -21,6 +21,7 @@ from core.worker_policy import SourcePolicy, expanded_refusal
 from modes import lint_code
 from modes.lint_facts import AliasScopes, Declared, declared_in, facts_from
 from modes.lint_flow import casts, jumps
+from modes.lint_steers import ban_findings
 from modes.lint_scope import dummies
 from modes.lint_text import Finding, blanked, comments, functions, joined, line_of, views
 
@@ -153,6 +154,7 @@ def _judged(text: str, path: str, policy: LintPolicy, beside: Iterable[Declared]
     found += _policy_findings(whole, code, policy, is_header, bool(found))
     for match in re.finditer(rf"\b{PAD_NAME}\w*", code):
         found.append(Finding("dummy-declaration", line_of(code, match.start()), PAD_NAME))
+    found += ban_findings(text)
     found += lint_code.identifiers(code)
     found += lint_code.macros(whole)
     for view in views(code):

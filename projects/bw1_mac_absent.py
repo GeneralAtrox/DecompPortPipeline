@@ -52,6 +52,8 @@ class AbsentChecks:
         own = getattr(d, "tparams", ())
         used = own and set(re.findall(r"[A-Za-z_]\w*", cpp)) & set(own)
         mac = strip_top_const(mac.replace("[]", "*"))
+        if cpp.endswith("&") and mac.endswith("&") and cpp.endswith(" const&") != mac.endswith(" const&"):
+            return False
         if used:
             shape = re.compile(r"^(.*?)((?: const|[*&])*)$")
             (cpp_base, cpp_tail), (mac_base, mac_tail) = (shape.match(t).groups() for t in (cpp, mac))
@@ -210,6 +212,9 @@ class AbsentChecks:
         special = d.name.startswith("__")
         if not free or special or getattr(d, "tparams", ()) or d.template or any(s.name.template for s in free):
             return None, []
+        if free and all(any(a.endswith("&") and b.endswith("&") and a.endswith(" const&") != b.endswith(" const&")
+                            for a, b in zip(d.params or (), s.name.params or ())) for s in free):
+            return None, []  # a different reference overload, even if it is the only Mac symbol of this name
         if len({s.raw for s in found}) == 1 and not others:
             # The only one of its name on either side: the same function with a wrong signature.
             ours, mac = d.params or [], free[0].name.params or []

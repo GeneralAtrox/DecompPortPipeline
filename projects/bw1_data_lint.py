@@ -7,9 +7,9 @@ whose `extern` in a header has the address.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from functools import cache
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 
 from modes.lint_text import Finding, joined
@@ -28,23 +28,37 @@ _CONSTANT = re.compile(rf"(?=[^=]*\bconst\b)\s*(?:{_WORDS}\b[\s(]+)+\w+[\s)]*=(?
 # One number, whose value the text gives: nothing that takes a call or a variable to find it, and no array or pointer.
 _VALUE = (r"(?:0[xX][\da-fA-F]++[uUlL]*+|\.?\d[\w.]*+(?:(?<=[eE])[+-]\d++[fFlL]?)?|'[^']*'|[-+*/%~|&^<>()\s]"
           r"|\b(?:true|false|[A-Z][A-Z\d_]+|k[A-Z]\w*|unsigned|int|float|double|char|short|long)\b)++")
+_LITERAL = re.compile(_VALUE, re.ASCII)
+_CALL = re.compile(r"\b(?!int\b|float\b|double\b|char\b|short\b|long\b)[A-Za-z_]\w*\s*\(")
+_ADDRESS = re.compile(r"(?:0[xX])?[0-9A-Fa-f]{8}")
 _NUMBER = re.compile(rf"(?=[^=]*\bconst\b)(?:(?:{_WORDS}|float|double)\s+)+\w+\s*=(?!=){_VALUE}", re.ASCII)
-# `static Point Centre(0.0f, 1.0f);`: a value stands where a function would have the type of a parameter.
-_CONSTRUCTED = re.compile(r"\w\s*\(\s*(?:[-\"'&]|\.?\d)")
+
+
+def _initializer(d: Decl) -> str | None:
+    """Arguments after k or (k), excluding parentheses in attributes and function pointers."""
+    name = re.escape(d.name)
+    match = re.search(rf"(?:\b{name}|\(\s*{name}(?:\s*\))+)\s*\(", d.head)
+    return d.head[match.end():].lstrip() if match else None
 
 
 def is_variable(d: Decl) -> bool:
-    return d.kind == "data" or d.kind == "function" and d.body is None and bool(_CONSTRUCTED.search(d.head))
+    if d.kind == "function" and d.body is None:
+        # A value stands where a function would have the type of a parameter, as in k((3)).
+        return bool(re.match(r"(?:\(\s*)*(?:[+\"'&-]|\.?\d)", _initializer(d) or ""))
+    return d.kind == "data"
 
 
 def is_folded(d: Decl) -> bool:
     """Whether d is a constant that the compiler puts into the code, so that it has no place of its own."""
-    return d.kind == "data" and bool(_CONSTANT.match(d.head))
+    if d.kind != "data" or not (match := _CONSTANT.match(d.head)):
+        return False
+    value = d.head[match.end():].strip()
+    return bool(value and _LITERAL.fullmatch(value) and not _CALL.search(value))
 
 
 def is_number(d: Decl) -> bool:
     """Whether d is one number that no other file sees: Mac's compiler folds those of `float` too."""
-    return d.kind == "data" and bool(_NUMBER.fullmatch(d.head.strip()))
+    return d.kind == "data" and bool(_NUMBER.fullmatch(d.head.strip())) and not _CALL.search(d.head.partition("=")[2])
 
 
 def _read(path: str, text: str) -> Source:
@@ -62,16 +76,26 @@ def _class_of(d: Decl) -> str:
     return base_name(own[-1]) if own else ""
 
 
-def _extern_declaration(d: Decl) -> bool:
-    return bool(_EXTERN.search(d.head)) and not _STATIC.search(d.head) and "=" not in d.head
+def extern_declaration(d: Decl) -> bool:
+    """A forward declaration has neither an assignment nor a direct initializer after its name."""
+    return (bool(_EXTERN.search(d.head)) and not _STATIC.search(d.head)
+            and "=" not in d.head and _initializer(d) is None)
+
+
+def addressed(source: Source, d: Decl) -> bool:
+    return any(_ADDRESS.fullmatch(source.comments[line]["waddr"]) for line in d.comments)
+
+
+def internal(d: Decl) -> bool:
+    return d.anonymous or not d.in_class and bool(_STATIC.search(d.head))
 
 
 def unplaced(source: Source) -> Iterator[Decl]:
     """The variables that a source defines at file scope without an address comment above them."""
     for d in source.decls:
-        if d.comments or d.template or d.in_class or not is_variable(d):
+        if addressed(source, d) or d.template or d.in_class or not is_variable(d):
             continue  # what stands inside a class has its place there
-        if not _extern_declaration(d) and not is_folded(d):
+        if not extern_declaration(d) and not is_folded(d):
             yield d
 
 
@@ -80,57 +104,74 @@ class _DataFinding(Finding):
     external_name: str | None
 
 
-def lint_bw1_data(text: str, path: str = "work.cpp") -> tuple[Finding, ...]:
+def lint_bw1_data(text: str, path: str = "work.cpp", *, require_members: bool = False) -> tuple[Finding, ...]:
     if _suffix(path) not in _SOURCES:
         return ()
     found = []
     for d in unplaced(_read(path, text)):
-        if _class_of(d):
-            found.append(Finding(_RULE, d.start, f"{d.qualified()}: its header has to have its address", "review"))
+        if not require_members and _class_of(d) and not internal(d):
+            found.append(_DataFinding(_RULE, d.start, f"{d.qualified()}: its header has to have its address", "review",
+                                      external_name=d.qualified()))
         else:
-            external = None if _STATIC.search(d.head) else d.qualified()
+            external = None if internal(d) else d.qualified()
             found.append(_DataFinding(_RULE, d.start, f"{d.qualified()}: no `// BW1W...` address comment above it", external_name=external))
     return tuple(found)
 
 
 def check_wave_members(files: Mapping[str, str], added: Mapping[str, set[int]]) -> dict[str, tuple[Finding, ...]]:
     """A static member that a wave defines, where the wave's own header declares it without an address too."""
-    bare: dict[tuple[str, str], str] = {}
+    bare: dict[tuple[str, ...], str] = {}
     for path, text in files.items():
         if _suffix(path) not in _SOURCES:
             for d in _read(path, text).decls:
-                if d.kind == "data" and d.scope and _STATIC.search(d.head) and not d.comments:
-                    bare[base_name(d.scope[-1]), d.name] = path
+                if d.kind == "data" and d.in_class and _STATIC.search(d.head) and not d.comments:
+                    bare[(*map(base_name, d.scope), d.name)] = path
     found = {}
     for path, text in files.items():
         if bare and _suffix(path) in _SOURCES:
-            members = [(d, (_class_of(d), d.name)) for d in unplaced(_read(path, text)) if d.start in added.get(path, ())]
+            members = [(d, (*map(base_name, d.scope), d.name)) for d in unplaced(_read(path, text)) if d.start in added.get(path, ())]
             found[path] = tuple(
                 Finding(_RULE, d.start, f"{d.qualified()}: no address here, and none in {bare[member]}")
-                for d, member in members if member in bare
+                for d, member in members if member in bare and _class_of(d)
             )  # fmt: skip
     return found
 
 
-def placed_in_headers(root: Path) -> Callable[[Finding], bool]:
+def placed_in_headers(root: Path) -> HeaderPlaces:
+    return header_places((root / "src", root / "include"))
+
+
+def header_places(folders: Iterable[Path]) -> HeaderPlaces:
     """Whether a header of the project has the address of the variable that a finding speaks of."""
     return placed_in(
         (path.as_posix(), path.read_text(encoding="utf-8", errors="replace"))
-        for path in sorted((root / "src").rglob("*.h"))
+        for folder in folders for path in sorted(folder.rglob("*"))
+        if path.suffix.lower() in {".h", ".hh", ".hpp", ".hxx", ".inl"} and path.is_file()
     )
 
 
-def placed_in(headers: Iterable[tuple[str, str]]) -> Callable[[Finding], bool]:
-    """Read the headers only when a new variable needs an address."""
+class HeaderPlaces:
+    """Only external data and static class members share addresses across files."""
 
-    @cache
-    def placed() -> frozenset[str]:
+    def __init__(self, headers: Iterable[tuple[str, str]]):
+        self.headers = headers
+
+    def __call__(self, finding: Finding) -> bool:
+        return isinstance(finding, _DataFinding) and finding.external_name is not None and finding.external_name in self.names
+
+    @cached_property
+    def names(self) -> frozenset[str]:
         found = set()
-        for path, text in headers:
-            if "extern" in text:
-                for d in _read(path, text).decls:
-                    if d.kind == "data" and d.comments and _extern_declaration(d):
+        for path, text in self.headers:
+            if ("extern" in text or "static" in text) and ("BW1W" in text or "win1." in text):
+                source = _read(path, text)
+                for d in source.decls:
+                    if d.kind != "data" or internal(d) or not addressed(source, d):
+                        continue
+                    if extern_declaration(d) or d.in_class and _STATIC.search(d.head):
                         found.add(d.qualified())
         return frozenset(found)
 
-    return lambda finding: isinstance(finding, _DataFinding) and finding.external_name is not None and finding.external_name in placed()
+
+def placed_in(headers: Iterable[tuple[str, str]]) -> HeaderPlaces:
+    return HeaderPlaces(headers)

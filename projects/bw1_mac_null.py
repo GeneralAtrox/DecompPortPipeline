@@ -346,7 +346,9 @@ def _judge(source: Source, whole: str, corpus: Corpus, added: set[int] | None = 
             continue
         for build, value in mac.items():
             excluded = is_guarded_for(line_guards(source)[0][line], build)
-            if value == "null" and not excluded:
+            if d is None and value in ("null", "inlined"):
+                found.append(Finding("unparsed_annotation", line, f"{build} {value} has no readable declaration"))
+            elif value == "null" and not excluded:
                 found += _null(source, line, win, build, d, corpus)
             elif value == "inlined" and d and d.kind == "data":
                 found.append(Finding("data_marked_inlined", line, f"{build} inlined on {d}: data has an address or is `null`"))
