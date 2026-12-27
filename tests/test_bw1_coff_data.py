@@ -7,9 +7,10 @@ from formats.coff_object import parse_coff_object
 from projects.bw1_change import Change
 from projects.bw1_coff_data import built_findings, coff_findings
 from projects.bw1_data_lint import lint_bw1_data, placed_in
-from projects.bw1_layout import WINDOWS_BUILDS
+from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS
 from projects.bw1_lint import lint
 from projects.bw1_lint_plants import _Checkout, _DEPTHS, _FLIP, _ROOM, _write
+from projects.bw1_mac_null import _eval_pp
 from projects.bw1_mac_source import Source
 from projects.bw1_rank4_plants import ADDRESS, object_bytes
 
@@ -32,6 +33,8 @@ def _object(root, name, build=BUILD, suffix=".obj"):
 @pytest.mark.parametrize("name", [
     "$S0", "_$S123", "_$S_00D40E34", "$S_a1B2",
     "_?$S427@?CN@??Draw@PHandFX@@QAEXM@Z@4EA", "_?$S1@?1??F@@YAXXZ@4IA", "?$S0@?A@??F@@YAXXZ@4IA",
+    "_?$S1@?1??F@?A0x12345678@@YAXXZ@4KA", "_?$S1@?1??F@Inner@Outer@@QAEXXZ@4EA",
+    "_?$S1@?1??F@?$Box@H@@QAEXXZ@4IA", "_?$S1@?1???$F@H@@YAXH@Z@4IA",
 ])
 def test_compiler_guard(name):
     assert not coff_findings(_unit(name), Source(_ROOM, ""), placed_in([]))
@@ -42,9 +45,19 @@ def test_compiler_guard(name):
     "_$S", "_$S_", "_$S123a", "$S_ABCg", "_$S_00D40E34_more", "_$User", "p$S12",
     "_?$S1@@3HA", "_?$S1a@?1??F@@YAXXZ@4IA", "_?$S1@?Q@??F@@YAXXZ@4IA", "_?$S1@?CN@?F@@YAXXZ@4IA",
     "_?savedUVs@?CN@??Draw@PHandFX@@QAEXM@Z@4V?$GJVector@UUVCoord@@@@A",
+    "_?$S1@?1??", "_?$S1@?1??F@@YAXXZ@4HA", "_?$S1@?1??F@@YAXXZ@4VWidget@@A",
+    "_?$S1@?1??F@@@4EA", "_?$S1@?1??F@@3HA@4IA", "_?$S1@?1??F@@YAXXZ@4EAextra",
+    "_?$S1@?1??F@@YAXXZjunkZ@4EA", "_?$S1@?1??F@@YAX@4EA",
 ])
 def test_guard_lookalikes_are_storage(name):
     (one,) = coff_findings(_unit(name), Source(_ROOM, ""), placed_in([]))
+    assert one.severity == "ban" and name in one.text
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("name", ["_$S1", "_$S_00D40E34", "_?$S1@?1??F@@YAXXZ@4EA"])
+def test_external_guard_spelling_is_storage(name):
+    (one,) = coff_findings(_unit(name, private=False), Source(_ROOM, ""), placed_in([]))
     assert one.severity == "ban" and name in one.text
 
 
@@ -72,6 +85,32 @@ def test_header_top_level_const():
     """)])
     assert headers.internal_names == {"Angle", "Scale", "P", "Label", "Fixed", "Count", "N::Table"}
     assert not headers.names
+
+
+@pytest.mark.plant
+def test_inactive_header_cannot_excuse_macro_storage():
+    headers = placed_in(iter([("a.h", "#if defined(VERSION_BW1W100)\nstatic int X;\n#endif")]))
+    source = Source(_ROOM, '#include "a.h"\n#define DECL(name) static int name;\nDECL(X)')
+    assert not coff_findings(_unit("_X", "BW1W100"), source, headers, {"_X"})
+    (one,) = coff_findings(_unit("_X"), source, headers, {"_X"})
+    assert one.severity == "ban"
+    assert headers.internal_names == {"X"}
+    assert not coff_findings(_unit("_X", "BW1W100"), source, headers, {"_X"})
+
+
+@pytest.mark.plant
+def test_extern_const_header_redeclaration_is_external():
+    headers = placed_in([("a.h", "extern const int X;\nconst int X = 7;\nnamespace N { const int X = 7; }")])
+    assert headers.internal_names == {"N::X"}
+    (one,) = coff_findings(_unit("_X"), Source(_ROOM, '#include "a.h"\nDECL(X)'), headers, {"_X"})
+    assert one.severity == "ban"
+
+
+def test_versioned_extern_only_affects_matching_build_and_header():
+    headers = placed_in([("a.h", "#ifdef VERSION_BW1W100\nextern const int X;\n#endif\nconst int X = 7;"),
+                         ("b.h", "extern const int Y;"), ("c.h", "const int Y = 8;")])
+    assert headers.internal_for("BW1W100") == {"Y"}
+    assert headers.internal_for(BUILD) == {"X", "Y"}
 
 
 @pytest.mark.plant
@@ -172,6 +211,39 @@ def test_unknown_arm_does_not_donate_an_address():
     text = "#if OTHER\n" + ADDRESS + "#else\n" + RECORD + "#endif\n"
     (one,) = coff_findings(_unit("_Record"), Source(_ROOM, text), placed_in([]))
     assert one.line == 4 and one.severity == "ban"
+
+
+@pytest.mark.plant
+def test_unknown_version_cannot_donate_an_address():
+    text = "#define VERSION_BW1_ALT 1\n#ifndef VERSION_BW1_ALT\n// BW1W120 00512340\n#endif\nstatic int X=3;"
+    (one,) = coff_findings(_unit("_X"), Source(_ROOM, text), placed_in([]))
+    assert one.severity == "ban" and one.line == 5
+
+
+@pytest.mark.parametrize("build", [*WINDOWS_BUILDS, *MAC_BUILDS, "BW1_ALT", "BW1W999", "BW1M000", "BW1W120U", "BW1M119L"])
+def test_windows_version_macros(build):
+    expected = build == BUILD if build in WINDOWS_BUILDS + MAC_BUILDS else None
+    assert _eval_pp(f"defined(VERSION_{build})", WINDOWS_BUILDS.index(BUILD), windows=True) is expected
+
+
+def test_integer_suffixes_still_work_in_build_comparisons():
+    assert _eval_pp("BUILD_VERSION == 2UL", 2, windows=True) is True
+    assert _eval_pp("BUILD_VERSION == 0x02u", 2) is True
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("old, new", [
+    (ADDRESS + "static int Y,\n X;", ADDRESS + "static float Y,\n X;"),
+    ('#include "a.h"\nstatic int X = \\\n1;', '#include "a.h"\nstatic int X = \\\n2;'),
+    ("static int X = \\\n1 + \\\n2;", "static int X = \\\n1 + \\\n3;"),
+    ("static int X,\n Y;", "static int X,\n Z;"),
+])
+def test_baseline_covers_whole_physical_statement(work, old, new):
+    _object(work, "_X")
+    (same,) = built_findings(work, _ROOM, "\n" + old, placed_in([]), before=old)
+    assert same.severity == "review"
+    (changed,) = built_findings(work, _ROOM, new, placed_in([]), before=old)
+    assert changed.severity == "ban"
 
 
 @pytest.mark.plant

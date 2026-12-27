@@ -18,6 +18,7 @@ from functools import cache
 from pathlib import PurePosixPath
 
 from modes.lint_text import Finding, comments, joined, line_of
+from projects.bw1_layout import MAC_BUILDS, WINDOWS_BUILDS
 from projects.bw1_mac_data_use import is_data_use
 from projects.bw1_mac_pe import DLL_BASE
 from projects.bw1_mac_source import FUNCTION, Decl, Source, use_word
@@ -36,7 +37,8 @@ _PP = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b(.*)$")
 _INLINE_KW = re.compile(r"\b(?:inline|__inline|__forceinline)\b")
 _WIN_MACROS = frozenset("_WIN32 WIN32 _WIN64 WIN64 _WINDOWS WINDOWS __WIN32__ __WINDOWS__ _MSC_VER USE_WINDOWS_MESSAGEBOX __RADWIN__ __RADNT__".split())
 _MAC_MACROS = frozenset("__APPLE__ MACOS _MACOS TARGET_OS_MAC __MACOS__ __MWERKS__ __RADMAC__ __RADMACOSX__".split())
-_VERSION_INDEX = {"VERSION_BW1W100": 0, "VERSION_BW1W110": 1, "VERSION_BW1W120": 2, "VERSION_BW1W130": 3, "VERSION_BW1WCI": 4}
+_VERSION_INDEX = {f"VERSION_{build}": i for i, build in enumerate(WINDOWS_BUILDS)}
+_MAC_VERSIONS = frozenset(f"VERSION_{build}" for build in MAC_BUILDS)
 _AST_OPS = {ast.Eq: operator.eq, ast.NotEq: operator.ne, ast.Lt: operator.lt, ast.LtE: operator.le, ast.Gt: operator.gt, ast.GtE: operator.ge}
 _DEFINED = re.compile(r"\bdefined\s*\(\s*([A-Za-z_]\w*)\s*\)|\bdefined\s+([A-Za-z_]\w*)")
 
@@ -65,7 +67,8 @@ def is_windows_only_path(
 def _eval_pp(expr: str, version: int, *, windows: bool = False) -> bool | None:
     """Evaluate a guard for Mac lint or an actual Windows build. Unknown conditions stay open."""
     text = _DEFINED.sub(lambda m: m[1] or m[2], expr)
-    text = re.sub(r"!(?!=)", " not ", re.sub(r"(?<=\d)[uUlL]+\b", "", text).replace("&&", " and ").replace("||", " or ")).strip()
+    text = re.sub(r"\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b", r"\1", text)
+    text = re.sub(r"!(?!=)", " not ", text.replace("&&", " and ").replace("||", " or ")).strip()
     try:
         root = ast.parse(text, mode="eval").body
     except SyntaxError:
@@ -82,9 +85,11 @@ def _eval_pp(expr: str, version: int, *, windows: bool = False) -> bool | None:
         if windows and isinstance(node, ast.Constant) and isinstance(node.value, int):
             return bool(node.value)
         if isinstance(node, ast.Name):
+            if node.id in _VERSION_INDEX:
+                return version == _VERSION_INDEX[node.id]
             if windows:
-                return version == _VERSION_INDEX.get(node.id) if node.id.startswith("VERSION_BW1") else None
-            return False if node.id in _WIN_MACROS else (True if node.id in _MAC_MACROS else (version == _VERSION_INDEX[node.id] if node.id in _VERSION_INDEX else None))
+                return False if node.id in _MAC_VERSIONS else None
+            return False if node.id in _WIN_MACROS else (True if node.id in _MAC_MACROS else None)
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and (fn := _AST_OPS.get(type(node.ops[0]))):
             l, r = node.left, node.comparators[0]
             if isinstance(l, ast.Name) and l.id == "BUILD_VERSION" and isinstance(r, ast.Constant) and isinstance(r.value, int):

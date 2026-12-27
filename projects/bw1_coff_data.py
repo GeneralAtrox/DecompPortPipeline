@@ -5,24 +5,34 @@ import re
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import replace
 from difflib import SequenceMatcher
-from functools import cache
 from pathlib import Path
 
+from core.c_phases import replace_trigraphs
 from formats import FormatError, ObjectUnit, load_object
-from modes.lint_text import Finding, blanked, joined
-from projects.bw1_data_lint import HeaderPlaces, addressed, extern_declaration, internal, is_variable
+from modes.lint_text import Finding
+from projects.bw1_data_lint import HeaderPlaces, active_source, addressed, extern_declaration, internal, is_variable
 from projects.bw1_layout import WINDOWS_BUILDS, read_symbols
-from projects.bw1_mac_null import _PP, _eval_pp, guards_by_line
-from projects.bw1_mac_source import Source
+from projects.bw1_mac_source import Decl, Source
 from projects.bw1_mac_symbols import MsvcName
 from projects.bw1_mac_types import Mangled
+from projects.msvc_names import convention
 
 # RTTI, pooled strings and MSVC initialization guards (including label-objects' hex spelling).
 _BLOCK = r"@\?(?:[0-9]|[A-P]+@)\?\?"
-_GENERATED = re.compile(rf"^_?(?:\?\?_(?:R[0-4]|C@)|\$S(?:[0-9]+|_[0-9a-fA-F]+)\Z|\?\$S[0-9]+{_BLOCK})")
+_GENERATED = re.compile(r"^_?\?\?_(?:R[0-4]|C@)")
+_BARE_GUARD = re.compile(r"_?\$S(?:[0-9]+|_[0-9a-fA-F]+)")
+_LOCAL_GUARD = re.compile(rf"_?\?\$S[0-9]+{_BLOCK}(.+)@4(?:EA|IA|KA)")
 _LOCAL = re.compile(rf"^\?(\w+){_BLOCK}(.+)")
 _ANONYMOUS = re.compile(r"@\?A(?:0x)?[0-9a-fA-F]+@")
 _C_LOCAL = re.compile(r"^_?(\w+)\$\d+$")
+
+
+def _guard(raw: str) -> bool:
+    if _BARE_GUARD.fullmatch(raw):
+        return True
+    # The block consumes the owner's leading '?'. Read its entire function signature.
+    match = _LOCAL_GUARD.fullmatch(raw)
+    return match is not None and convention("?" + match[1]) is not None
 
 
 def _identity(raw: str) -> tuple[str, bool, bool]:
@@ -48,37 +58,12 @@ def _identity(raw: str) -> tuple[str, bool, bool]:
         return raw, False, anonymous
 
 
-def _active(source: Source, build: str) -> Source:
-    """Keep physical line numbers and address comments, including those before a version switch."""
-    if build not in WINDOWS_BUILDS or "#" not in source.whole:
-        return source
-    text = joined(source.whole)
-    code = blanked(text)
-    guards, _ = guards_by_line(code)
-    guards = guards[1:]  # zero-based, like lines below
-    version = WINDOWS_BUILDS.index(build)
-
-    @cache
-    def active(expr: str) -> bool | None:
-        return _eval_pp(expr, version, windows=True)
-
-    lines = text.split("\n")
-    switches: list[list[int]] = []
-    for i, line in enumerate(code.split("\n")):
-        if directive := _PP.match(line):
-            if directive[1].startswith("if"):
-                switches.append([i])
-            elif switches and directive[1] == "endif":
-                # Keep unresolved boundaries so a comment cannot cross into a different possible arm.
-                arms = switches.pop()
-                if all(active(guards[n + 1][-1]) is not None for n in arms):
-                    for n in (*arms, i):
-                        lines[n] = ""
-            elif switches:
-                switches[-1].append(i)
-        elif False in map(active, guards[i]):
-            lines[i] = ""
-    return source if lines == source.lines else Source(source.path, "\n".join(lines))
+def _span(source: Source, physical: list[str], decl: Decl) -> range:
+    """The shared statement through its semicolon, including lines folded by joined()."""
+    end = decl.end
+    while end < len(physical) and replace_trigraphs(physical[end - 1]).rstrip(" \t\r").endswith("\\"):
+        end += 1
+    return range(source.line_of(decl.offset), end + 1)
 
 
 def coff_findings(unit: ObjectUnit, source: Source, headers: HeaderPlaces,
@@ -88,17 +73,18 @@ def coff_findings(unit: ObjectUnit, source: Source, headers: HeaderPlaces,
 
 
 def _checks(unit: ObjectUnit, source: Source, headers: HeaderPlaces,
-            versioned_symbols: Collection[str] | None) -> Iterator[tuple[Finding, tuple[int, ...]]]:
+            versioned_symbols: Collection[str] | None) -> Iterator[tuple[Finding, tuple[tuple[int, str], ...]]]:
     """Pair a refusal with its declaration lines. An unlocated symbol has no baseline evidence."""
     if unit.format_name != "coff":
         raise FormatError("expected a BW1 COFF object")
-    source = _active(source, unit.build_id)
+    physical = source.lines
+    source = active_source(source, unit.build_id)
     used = set()
     for symbol in unit.symbols:
         section = (symbol.section or "").partition("$")[0]
         if section not in (".data", ".bss") or symbol.storage_class not in ("static", "external"):
             continue
-        if _GENERATED.match(symbol.name):
+        if _GENERATED.match(symbol.name) or (symbol.storage_class == "static" and _guard(symbol.name)):
             continue
         name, local, anonymous = _identity(symbol.name)
         private = local or anonymous or symbol.storage_class == "static"
@@ -108,17 +94,17 @@ def _checks(unit: ObjectUnit, source: Source, headers: HeaderPlaces,
                       and (not local or d.local) and (not anonymous or d.anonymous)]
         # VC6 also emits plain _Name for a static. Never borrow a global annotation for a hidden local.
         if private:
-            if (not candidates and not local and name in headers.internal_names
+            if (not candidates and not local and name in headers.internal_for(unit.build_id)
                     and (versioned_symbols is None or symbol.name in versioned_symbols)):
                 continue
             candidates = [d for d in candidates if internal(d)]
         definitions = [d for d in candidates if not d.in_class]
-        lines = tuple(n for d in candidates for n in range(d.start, d.head_end + 1))
+        lines = tuple((n, source.lines[n - 1]) for d in candidates for n in _span(source, physical, d))
         if len(definitions) > 1:
             yield Finding("unplaced-coff-data", definitions[1].start,
                           f"{unit.build_id} {symbol.section} {symbol.name}: multiple definitions"), lines
             continue
-        if candidates and all(addressed(source, d) for d in candidates):
+        if candidates and all(addressed(source, d, active_only=True) for d in candidates):
             if placed := next((d for d in candidates if d not in used), None):
                 used.add(placed)
                 continue
@@ -154,7 +140,7 @@ def built_findings(root: Path, path: str, text: str, headers: HeaderPlaces, *, b
                 if old and checks:
                     prior = {(one.text, lines) for one, lines in _checks(unit, old, headers, names) if lines}
                 for one, lines in checks:
-                    if (one.text, tuple(unchanged.get(n) for n in lines)) in prior:
+                    if (one.text, tuple((unchanged.get(n), line) for n, line in lines)) in prior:
                         one = replace(one, severity="review")
                     found.append(one)
             except (FormatError, OSError) as error:
