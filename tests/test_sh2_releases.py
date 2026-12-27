@@ -1,14 +1,27 @@
-"""The releases of SHC in `C:/Tools/shc-releases`: which files each has, and that each compiles."""
+"""SHC release layouts and CPU selection across SuperH compilers."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+import dp
+from compilers import sh2_cpu_plants as probe, sh2_matrix
 from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry
-from compilers.sh2_drivers import DEFAULT_ROOTS, find_compiler
-from tests.sh2_workspace import compiled
+from compilers.sh2_drivers import DEFAULT_ROOTS, Sh2Compiler, Stage, find_compiler, full_flags
+from compilers.sh2_matrix import AXES, Anchor, Axis, MatrixResult, Trial, Vector, run_matrix
+from formats.flat_image import FlatSpec, parse_flat_image
+from matching.multi_ver import CompileError
+from matching.sh_fixtures import TEXT_VA
+from matching.sh_function import FunctionMatch
+from matching.sh_link import link
+from matching.sh_verify import OPCODE, SIZE, ShIssue, ShReport
+from projects import sh2_cpu_plants as verify
+from projects.sh2_manifest import UnitResult
+from tests.sh2_workspace import compiled, compiler, same_folder
 
 RELEASES = Path("C:/Tools/shc-releases")
 R26, SF3, R26_FLAT = "shc_5.0_r26", "External/sfIII-cps3-decomp/bin", "shc-v5.0r26/bin"
@@ -76,3 +89,88 @@ def test_every_release_on_this_machine_is_found_and_compiles(name):
     code = next(section for section in unit.sections if section.executable)
     targets = {site.target_name for site in unit.relocs_by_section[code.index]}
     assert {"table", "scale"} <= targets
+
+
+ANCHOR = Anchor(probe.FUNCTION, TEXT_VA, "multiply", probe.SOURCE)
+FAILURE = "compiler failed before comparison"
+
+
+def test_default_shc_probe_finds_sh1(monkeypatch):
+    monkeypatch.setattr(sh2_matrix, "staged", same_folder)
+    unit = compiled(R26, probe.SOURCE, ["-cpu=sh1", "-optimize=1"]).unit()
+    symbols = {"_muli": 0x06050000}
+    linked = link(unit, {".text": TEXT_VA}, symbols)
+    assert not linked.errors
+    image = parse_flat_image(linked.sections[".text"].data, FlatSpec(TEXT_VA))
+    result = run_matrix(image, [ANCHOR], [compiler(R26)], symbols, workers=1)
+    assert result.best.exact == 1 and len(result.trials) <= 20
+    assert result.as_json()["winning_profile"]["base_flags"] == [
+        "-cpu=sh1", "-endian=big", "-optimize=1"
+    ]
+    assert any("-cpu=sh2" in t.flags and not t.exact for t in result.trials)
+
+
+@pytest.mark.parametrize("required", [(), ("-cpu=sh1",), ("-size", "-noinline")])
+def test_shc_shortcut_preserves_winner_and_open_flags(monkeypatch, required):
+    def attempt(stage, vector, flags, *args):
+        exact = set(required) <= set(flags)
+        return Trial(vector, flags, {ANCHOR.name: FunctionMatch(exact, float(exact), 1)})
+
+    monkeypatch.setattr(sh2_matrix, "staged", lambda _: nullcontext(Mock(spec=Stage)))
+    monkeypatch.setattr(sh2_matrix, "_try", attempt)
+    args = (parse_flat_image(bytes(8), FlatSpec(TEXT_VA)), [ANCHOR], [Sh2Compiler(R26, "shc", ())])
+    result = run_matrix(*args, workers=1)
+    exhaustive = run_matrix(*args, axes={"shc": AXES["shc"]}, workers=1)
+    assert result.as_json() == exhaustive.as_json()
+    assert result.best.exact == 1
+    if "-cpu=sh1" not in required:
+        assert "-cpu=sh2" in result.best.flags
+        assert any(row["axis"] == "cpu" for row in result.undistinguished)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("family, flag", [("gnu_sh", "-m1"), ("shc", "-cpu=sh1")])
+def test_no_default_when_only_cpu_is_refused(monkeypatch, family, flag):
+    stage = Mock(spec=Stage)
+    stage.compile.side_effect = [None, CompileError("unsupported CPU")]
+    monkeypatch.setattr(sh2_matrix, "staged", lambda _: nullcontext(stage))
+    axes = (Axis("optimize", AXES[family][0].options[:1]), Axis("cpu", ((flag,),)))
+    image = parse_flat_image(bytes(8), FlatSpec(TEXT_VA))
+    result = run_matrix(image, [ANCHOR], [Sh2Compiler("cc", family, ())], axes={family: axes}, workers=1)
+    assert stage.compile.call_count == 2 and result.refused_flags == {"cc": (flag,)}
+    assert not result.trials and result.as_json()["winning_profile"] is None
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("flag", ["-m", "-m=", "-m=1", "-msh1", "-m1e", "-mlittle", "-cpu=", "-cpu", "-cpu-sh1"])
+def test_malformed_cpu_selector_is_rejected_before_compiling(flag, tmp_path, capsys):
+    family, name = ("shc", R26) if flag.startswith("-c") else ("gnu_sh", "gnu_sh_2.6.3")
+    with pytest.raises(ValueError, match="is not for the Saturn"):
+        full_flags(family, [flag])
+    manifest = verify._write(tmp_path, bytes(8), name, [flag])
+    assert dp.main(["sh2-verify", "--manifest", str(manifest)]) == 2
+    assert repr(flag) in capsys.readouterr().err
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("count, text", [(0, FAILURE), (1, FAILURE), (0, "+0x0: mov | mul.l")])
+def test_probe_needs_instruction_evidence_for_every_trial(monkeypatch, count, text):
+    def probed(cpu):
+        other = "-m1" if cpu == "-m2" else "-m2"
+        matches = (FunctionMatch(False, 0.0, 1, ("+0x0: mov | mul.l",)),
+                   FunctionMatch(False, 0.0, count, (text,)))
+        trials = tuple(Trial(Vector("cc", (i,)), (other,), {ANCHOR.name: m}) for i, m in enumerate(matches))
+        return MatrixResult("blocked_missing_toolchain", "", (ANCHOR,), trials, {})
+
+    monkeypatch.setattr(probe, "_probed", probed)
+    assert [o.refused for o in probe._other_cpu()] == [False, False]
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("code, checked, error", [
+    (None, 0, FAILURE), (OPCODE, 0, ""), (OPCODE, 8, FAILURE), (SIZE, 8, ""),
+])
+def test_verify_needs_compared_bytes_and_opcode_evidence(monkeypatch, code, checked, error):
+    report = ShReport((ShIssue(code, TEXT_VA, "difference"),), (ANCHOR.name,), checked) if code else None
+    monkeypatch.setattr(verify, "_verified", lambda *_: UnitResult("a.c", report, error))
+    assert [o.refused for o in verify._other_cpu()] == [False, False, False]

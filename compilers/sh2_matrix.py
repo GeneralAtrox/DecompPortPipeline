@@ -9,13 +9,13 @@ from __future__ import annotations
 import itertools
 import re
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from typing import Literal, Mapping, NamedTuple, Sequence
 
 from arch import ArchError
-from compilers.sh2_drivers import FIXED_FLAGS, Sh2Compiler, Stage, staged
+from compilers.sh2_drivers import TARGETS, Sh2Compiler, Stage, full_flags, staged
 from formats import BinaryImage, FormatError
 from matching.multi_ver import CompileError, CompilerUnavailable
 from matching.sh_function import FunctionMatch, compare_function
@@ -32,7 +32,7 @@ _NAME = re.compile(r"[A-Za-z_]\w*")
 
 @dataclass(frozen=True)
 class Axis:
-    """Choices of which one applies. The first is the compiler's own default: no flag."""
+    """Choices of which one applies. The first is the default, and wins where none does better."""
 
     name: str
     options: tuple[Flags, ...]
@@ -40,6 +40,10 @@ class Axis:
 
 def _axis(name: str, *flags: str) -> Axis:
     return Axis(name, ((), *((flag,) for flag in flags)))
+
+
+def _cpu(family: str) -> Axis:
+    return Axis("cpu", tuple((flag,) for flag in TARGETS[family][0]))
 
 
 AXES: dict[str, tuple[Axis, ...]] = {
@@ -50,6 +54,7 @@ AXES: dict[str, tuple[Axis, ...]] = {
         _axis("loop", "-loop", "-noloop"),
         _axis("inline", "-inline", "-noinline"),
         _axis("pic", "-pic=1"),
+        _cpu("shc"),
     ),
     "gnu_sh": (
         Axis("optimize", (("-O2",), ("-O1",), ("-O0",), ("-Os",))),
@@ -58,6 +63,7 @@ AXES: dict[str, tuple[Axis, ...]] = {
         _axis("bsr", "-mbsr"),
         _axis("space", "-mspace"),
         _axis("strength_reduce", "-fstrength-reduce", "-fno-strength-reduce"),
+        _cpu("gnu_sh"),
     ),
 }
 
@@ -83,6 +89,13 @@ class Vector(NamedTuple):
     compiler_id: str
     choice: tuple[int, ...]
 
+    @property
+    def changes(self) -> int:
+        return sum(bool(i) for i in self.choice)
+
+    def neighbour(self, other: Vector) -> bool:
+        return sum(a != b for a, b in zip(self.choice, other.choice)) == 1
+
 
 @dataclass
 class Trial:
@@ -100,8 +113,7 @@ class Trial:
 
     def rank(self) -> tuple:
         """Best first; among equals the one with the fewest flags that are not the default."""
-        chosen = sum(1 for number in self.vector.choice if number)
-        return (-self.exact, -round(self.mean, 6), chosen, self.vector.compiler_id, self.vector.choice)
+        return (-self.exact, -round(self.mean, 6), self.vector.changes, self.vector)
 
 
 @dataclass(frozen=True)
@@ -143,7 +155,7 @@ class MatrixResult:
         family = "shc" if trial.vector.compiler_id.startswith("shc") else "gnu_sh"
         return {
             "compiler_id": trial.vector.compiler_id,
-            "base_flags": [*FIXED_FLAGS[family], *trial.flags],
+            "base_flags": list(full_flags(family, trial.flags)),
             "exact_anchors": trial.exact,
             "total_anchors": len(self.anchors),
             "mean_masked_byte_score": round(trial.mean, 6),
@@ -173,7 +185,8 @@ def _accepted_axes(stage: Stage, axes: Sequence[Axis]) -> tuple[tuple[Axis, ...]
                 refused += option
             else:
                 options.append(option)
-        if options:
+        # An empty CPU axis gives an empty product. Dropping it would select the driver default.
+        if options or axis.name == "cpu":
             kept.append(Axis(axis.name, tuple(options)))
     return tuple(kept), tuple(refused)
 
@@ -208,7 +221,8 @@ def run_matrix(
     missing: Mapping[str, str] | None = None,
     workers: int = _WORKERS,
 ) -> MatrixResult:
-    """Every compiler with every combination of its flags, on every anchor."""
+    """Try each compiler on every anchor. For default SHC probes, skip combinations that cannot
+    affect the winner, its open flags or the best profile of another compiler."""
     if len({anchor.name for anchor in anchors}) != len(anchors):
         raise ValueError("two anchors have the same name")
     own_axes: dict[str, tuple[Axis, ...]] = {}
@@ -227,16 +241,38 @@ def run_matrix(
             )
             for compiler in compilers
         }
-        jobs = []
-        for name, check in checks.items():
-            own_axes[name], refused[name] = check.result()
+
+        def submit(name: str, vectors: list[Vector]) -> list[Future[list[Trial]]]:
+            return [
+                pool.submit(_lane, stage, vectors[lane::lanes], own_axes[name], anchors,
+                            image, symbols or {}, headers or {})
+                for lane, stage in enumerate(stages[name]) if lane < len(vectors)
+            ]
+
+        jobs, deferred = {}, {}
+        for compiler in compilers:
+            name = compiler.compiler_id
+            own_axes[name], refused[name] = checks[name].result()
             choices = itertools.product(*(range(len(axis.options)) for axis in own_axes[name]))
             vectors = [Vector(name, choice) for choice in choices]
-            for lane, stage in enumerate(stages[name]):
-                jobs.append(pool.submit(_lane, stage, vectors[lane::lanes], own_axes[name], anchors,
-                                        image, symbols or {}, headers or {}))  # fmt: skip
-        for job in jobs:
-            trials += job.result()
+            if axes is AXES and compiler.family == "shc":
+                # First try the defaults and every single change, including SH-1.
+                deferred[name] = [v for v in vectors if v.changes > 1]
+                vectors = [v for v in vectors if v.changes <= 1]
+            jobs[name] = submit(name, vectors)
+        remaining = []
+        for name, batch in jobs.items():
+            tried = [trial for job in batch for trial in job.result()]
+            trials.extend(tried)
+            if later := deferred.get(name):
+                best = min(tried, key=Trial.rank)
+                if best.exact == len(anchors):
+                    # No choice with two changes can outrank this one. Its single-axis
+                    # neighbours still matter for _open_flags, including CPU ties.
+                    later = [v for v in later if v.neighbour(best.vector)]
+                remaining.extend(submit(name, later))
+        for job in remaining:
+            trials.extend(job.result())
     trials.sort(key=Trial.rank)
     status, reason = _judge(anchors, trials)
     return MatrixResult(

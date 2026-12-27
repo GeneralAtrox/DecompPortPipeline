@@ -9,7 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
-from compilers.sh2_drivers import find_compiler, staged
+from compilers.catalogue import CATALOGUE
+from compilers.sh2_drivers import FAMILIES, check_flags, find_compiler, staged
 from compilers.sh2_matrix import Anchor
 from core.cleanroom import assert_clean_room_path
 from formats import BinaryImage, FormatError, ObjectUnit, load_flat_image
@@ -216,6 +217,18 @@ def _unit(row: Any, sources: Mapping[str, bytes], src: str, symbol_sizes: Mappin
     return Unit(name, tu, compiled)
 
 
+def _compiler_flags(compiler: Mapping[str, Any]) -> tuple[str, ...]:
+    """The flags, if the compiler is known, checked as it will be when it runs."""
+    flags = _names(compiler.get("flags", []), "the compiler's flags")
+    spec = CATALOGUE.get(str(compiler.get("id")))
+    if spec and spec.family in FAMILIES:
+        try:
+            check_flags(flags, spec.family)
+        except ValueError as error:
+            raise ManifestError(f"the compiler's flags: {error}") from error
+    return flags
+
+
 def load_manifest(path: str | Path) -> Manifest:
     path = Path(path)
     root, row = path.parent, _object(read_document(path), _KEYS, path.name)
@@ -236,7 +249,7 @@ def load_manifest(path: str | Path) -> Manifest:
     pins = _object(row.get("pinned_headers", {}), {INTRINSICS_HEADER}, "pinned_headers")
     return Manifest(
         load_image(row, root), str(_need(compiler, "id", "the compiler")),
-        _names(compiler.get("flags", []), "the compiler's flags"),
+        _compiler_flags(compiler),
         symbols, headers, sources,
         {name: str(value) for name, value in pins.items()}, found,
     )  # fmt: skip

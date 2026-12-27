@@ -30,6 +30,7 @@ def add_sh2_commands(
     probe.add_argument("--anchors", help="JSON file with known functions, to try every compiler on")
     probe.add_argument("--workers", type=int, default=8, help="compiles at the same time")
     probe.add_argument("--out", help="folder for COMPILER_PROBE.md and compiler_probe.json")
+    probe.add_argument("--plant", action="store_true", help="check that a wrong CPU is rejected")
     probe.add_argument("--json", action="store_true", help="print the result as JSON")
     verify = commands.add_parser("sh2-verify", help="compare SuperH source files with their game")
     verify.add_argument("--manifest", help="the manifest.json of the game's workspace")
@@ -44,12 +45,15 @@ def run_sh2(args: argparse.Namespace, parsers: dict[str, argparse.ArgumentParser
         if bool(args.plant) == bool(args.manifest):
             parser.error("give either --manifest or --plant")
     else:
-        if not (args.image and args.base):
-            parser.error("give --image and --base")
+        if args.plant == bool(args.image and args.base) or args.plant and (args.image or args.base):
+            parser.error("give --image and --base, or --plant alone")
     from matching.multi_ver import CompilerUnavailable
 
     try:
         if args.command == "sh2-probe":
+            if args.plant:
+                with plant_run():
+                    return _probe_plants(args)
             return _probe(args)
         if args.plant:
             with plant_run():
@@ -90,13 +94,43 @@ def _probe(args: argparse.Namespace) -> int:
     return 0
 
 
-def _plants(args: argparse.Namespace) -> int:
-    from matching.sh_plants import run_sh_plants
+def _probe_plants(args: argparse.Namespace) -> int:
+    from compilers.sh2_cpu_plants import gnu_compiler, run_probe_plants
 
-    result = run_sh_plants()
+    result = run_probe_plants()
     if args.json:
-        print(json.dumps(result.as_json(), indent=2))
-        return 0 if result.passed else 1
+        print(json.dumps({**result.as_json(), "compiled": gnu_compiler() is not None}, indent=2))
+    else:
+        _show_plants("sh2-probe --plant", result)
+        _show_compiled(gnu_compiler())
+    return 0 if result.passed else 1
+
+
+def _plants(args: argparse.Namespace) -> int:
+    from compilers.sh2_cpu_plants import gnu_compiler
+    from matching.sh_plants import run_sh_plants
+    from projects.sh2_cpu_plants import run_manifest_plants
+
+    result, cpu = run_sh_plants(), run_manifest_plants()
+    passed = result.passed and cpu.passed
+    if args.json:
+        row = {**cpu.as_json(), "compiled": gnu_compiler() is not None}
+        print(json.dumps({**result.as_json(), "passed": passed, "cpu": row}, indent=2))
+    else:
+        _show_plants("sh2-verify --plant", result)
+        _show_plants("sh2-verify --plant, CPU of the manifest", cpu)
+        _show_compiled(gnu_compiler())
+    return 0 if passed else 1
+
+
+def _show_compiled(compiler) -> None:
+    if compiler:
+        print(f"compiled with {compiler.compiler_id}")
+    else:
+        print("SKIPPED the plants that compile: no GNU C for SuperH is on this machine")
+
+
+def _show_plants(title: str, result) -> None:
     for name, outcomes in result.faults.items():
         codes = sorted({code for outcome in outcomes for code in outcome.codes})
         state = "SURVIVED" if name in result.report.survived else "rejected"
@@ -110,11 +144,10 @@ def _plants(args: argparse.Namespace) -> int:
             print(f"  {error}")
     report = result.report
     print(
-        f"sh2-verify --plant {'ok' if result.passed else 'FAIL'}: "
+        f"{title} {'ok' if result.passed else 'FAIL'}: "
         f"{report.rejected}/{report.planted} faults rejected, "
         f"{len(report.refused_controls)}/{report.controls} controls refused"
     )
-    return 0 if result.passed else 1
 
 
 def _verify(args: argparse.Namespace) -> int:
