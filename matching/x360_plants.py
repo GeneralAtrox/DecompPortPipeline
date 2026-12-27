@@ -283,6 +283,21 @@ def _records(programs: Mapping[str, Program]) -> Iterator[tuple[str, str, frozen
     with staged(scalar.compiler) as stage:
         made = stage.compile(request.source, [*request.flags, "/GL"], request.headers)
     yield "F12", "/GL object", {"LtcgObjectError"}, _kinds(scalar, made.data)
+    for name, data in {
+        "short header": made.data[:31], "no payload": made.data[:32],
+        "zero SizeOfData": made.data[:28] + bytes(4) + made.data[32:],
+        "oversized SizeOfData": made.data[:28] + struct.pack("<I", 0xffffffff) + made.data[32:],
+    }.items():
+        malformed = dataclasses.replace(made, data=data)
+        refused = set()
+        try:
+            malformed.unit()
+        except LtcgObjectError:
+            pass
+        except FormatError:
+            if not malformed.is_ltcg:
+                refused.add("invalid header")
+        yield "F12", name, {"invalid header"}, refused
 
 
 def stale_base(dll: bytes) -> bytes:

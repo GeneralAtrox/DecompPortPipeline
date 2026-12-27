@@ -52,8 +52,9 @@ class HeaderCompiler:
     @classmethod
     def of(cls, job: CompileJob, runner: Callable[..., Path] = run_compiler) -> HeaderCompiler:
         """The compiler of a job, in which nothing but the source and its target differ."""
+        flags = tuple("{src}" if f == job.source_name else f for f in job.flags)
         return cls(
-            job.build_id, job.toolchain, job.flags, job.env, job.working_dir, job.support_files,
+            job.build_id, job.toolchain, flags, job.env, job.working_dir, job.support_files,
             timeout_s=job.timeout_s, runner=runner,
         )  # fmt: skip
 

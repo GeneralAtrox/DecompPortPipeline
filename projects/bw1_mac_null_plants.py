@@ -127,7 +127,7 @@ def _data_controls() -> dict[str, bool]:
         "caller is inlined": _data_user(use, caller="inlined"),
         "data under _WIN32": _data_user(use, before="#ifdef _WIN32\n", declared="const float Tolerance = 0.8f;\n#endif"),
         "use under _WIN32": _data_user("#ifdef _WIN32\n\tFind(Tolerance);\n#endif\n\treturn 0;"),
-        "Windows-only file": _data_user(use, path="src/Win32/Die.cpp"),
+        "Windows-only file": _data_user(use, path="src/Win32/Die.cpp", before="#ifdef _WIN32\n", declared="float Tolerance;\n#endif"),
         "data of a DLL": _data_user(use, comment="BW1WCI 10008c70 BW1MCI119 null"),
         "local variable": _data_user("\tfloat Tolerance = 1.0f;\n\treturn Tolerance;"),
         "second local of a statement": _data_user("\tfloat low = Find(1, 2), *Tolerance;\n\treturn *Tolerance;"),
@@ -178,7 +178,7 @@ def _certain_faults() -> dict[str, bool]:
             {_CPP: "// BW1W120 00935910 BW1M119 inlined\nstatic EXPORT(float) (*Hook)(int) = 0;\n"}),
         "inlined under VERSION_BW1W130 is a ban": "inlined_on_excluded" not in _bans(
             {_CPP: f"#ifdef VERSION_BW1W130\n{static}#endif\nvoid Run() {{ Unused(); }}\n"}),
-        "inlined in a Windows-only file is a ban": "inlined_on_excluded" not in _bans({"src/Win32/Main.cpp": static}),
+        "inlined in a Windows-only file is a ban": "inlined_on_excluded" not in _bans({"src/Win32/Main.cpp": "#ifdef _WIN32\n" + static + "#endif\n"}),
         "inlined on a pure virtual is a ban": "inlined_on_excluded" not in _bans(
             {_HDR: "class A {\n    // BW1W120 purecall BW1M119 inlined\n    virtual void F() = 0;\n};\n"}),
         "purecall on a body is a ban": "inline_marked_null" not in _bans(
@@ -323,15 +323,9 @@ def run_bw1_mac_null_plants() -> PlantReport:
             "// BW1W120 00404960 BW1M119 null\nvoid CheckForCompleteNewTown();\n#endif\n",
             _HDR,
         ),
-        "null in Windows-only path Win32/DirectX/D3D/LHWin": all(
-            not _single_rules("// BW1W120 00401000 BW1M119 null\ninline void Init() {}\n", p)
-            for p in (
-                "src/Win32/Main.cpp",
-                "src/DirectX/Audio.h",
-                "src/Black/D3DDevice.cpp",
-                "src/Lionhead/LHLib/ver5.0/LHWin.h",
-            )
-        ),
+        "LHWin filename alone cannot exclude a Mac inline": not _single_rules(
+            "// BW1W120 007db770 BW1M119 inlined\nfloat Atan2Positive(float x, float y);\n",
+            "src/Lionhead/LHLib/ver5.0/LHWin.h"),
         "purecall virtual with BW1M119 purecall": not _single_rules(
             "class Base {\n    // BW1W120 purecall BW1M119 purecall\n    virtual void Process() = 0;\n};\n", _HDR
         ),

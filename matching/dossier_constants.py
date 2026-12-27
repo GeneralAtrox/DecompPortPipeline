@@ -2,10 +2,13 @@
 from __future__ import annotations
 
 import math
+import re
 import struct
 from bisect import bisect_left
 from collections.abc import Iterable, Mapping
 from typing import Literal
+
+from formats.base import BinaryImage, FormatError
 
 Width = Literal[32, 64]
 Target = float | tuple[float, Width]
@@ -112,3 +115,56 @@ def explain_constants(
                 name = f"{label} " if label else ""
                 result.append(f"{name}{wanted!r} (float{storage}) ~ {expr} [float{precision}, {accuracy}]")
     return result
+
+
+_NUMBER = r"([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)[fFlL]?"
+_LITERAL = re.compile(
+    r"(?m)^\s*(?:#\s*define\s+|(?:(?:static|const|constexpr|inline)\s+)*(?:float|double)\s+)"
+    r"(\w+)\s*(?:=\s*)?\(?\s*" + _NUMBER + r"\s*\)?\s*;?\s*$"
+)
+_LOAD = re.compile(r"\b(fld|f(?:add|subr?|mul|divr?|comp?)|(?:mov|add|sub|mul|div|comi|ucomi)s[sd])\s+"
+                   r"(?:\w+,\s*)?(dword|qword) ptr \[(0x[0-9a-f]+)\]", re.I)
+_MASK = re.compile(r"\b(and|or|xor|test)\s+\w+,\s+(0x[0-9a-f]+)\b", re.I)
+
+
+def header_values(header: Iterable[str]) -> dict[str, float]:
+    text = re.sub(r"//[^\n]*|/\*.*?\*/", "", "\n".join(header), flags=re.S)
+    return {m[1]: float(m[2]) for m in _LITERAL.finditer(text)}
+
+
+def constant_lines(listing: Iterable[str], image: BinaryImage | None, targets: Mapping[str, Target],
+                   headers: Mapping[str, float]) -> list[str]:
+    """Show exact storage bits, including negative zero and nonfinite patterns.
+    Only absolute scalar reads of backed, read-only data supply float candidates.
+    """
+    values = dict(targets)
+    masks = {}
+    for line in listing:
+        insn = line.partition(";")[0]
+        if mask := _MASK.search(insn):
+            masks[mask[2]] = f"mask {mask[2]} ({mask[1]})"
+        load = _LOAD.search(insn)
+        if not image or not load or len(values) >= 32:
+            continue
+        address, width = int(load[3], 16), 32 if load[2].lower() == "dword" else 64
+        try:
+            section = image.section_at(address, width // 8)
+        except FormatError:
+            continue
+        at = address - section.va
+        if section.executable or not section.readonly or at + width // 8 > len(section.data):
+            continue
+        raw = section.data[at:at + width // 8]
+        bits = int.from_bytes(raw, image.endianness)
+        label = f"{load[3]} 0x{bits:0{width // 4}x}"
+        values[label] = (_FORMATS[width].unpack(bits.to_bytes(width // 8, "big"))[0], width)
+    lines = []
+    for label, target in values.items():
+        value, width = target if isinstance(target, tuple) else (target, 64)
+        rounded = _round(value, width)
+        bits = "0x" + _FORMATS[width].pack(rounded).hex()
+        title = label if label.startswith("0x") and " " in label else f"{label} {bits}"
+        lines.append(f"{title} float{width} {rounded!r}")
+    if headers and values:
+        lines.extend(explain_constants(values, headers))
+    return [*lines, *masks.values()]

@@ -180,10 +180,21 @@ def is_crash(code: int) -> bool:
     return code < 0 or 0xC0000000 <= code < 0xE0000000
 
 
+def stage_source(folder: Path, name: str, source: bytes) -> Path:
+    """Stage a source under its configured relative name for compilation or preprocessing."""
+    path = folder / name
+    if path.parent != folder:
+        if not path.resolve().is_relative_to(folder.resolve()):
+            raise CompileError(f"source outside staging folder: {name}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(source)
+    return path
+
+
 def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     """Compile inside `folder`, a short temp folder, and return the object's path."""
-    source_path, object_path = folder / job.source_name, folder / "work.obj"
-    source_path.write_bytes(source)
+    source_path = stage_source(folder, job.source_name, source)
+    object_path = folder / "work.obj"
     for path in job.support_files:
         shutil.copyfile(path, folder / path.name)
     sealed = getattr(job, "sealed_files", ())  # the compilers of headers have none

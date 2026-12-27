@@ -30,7 +30,7 @@ from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats.coff_object import parse_coff_object
-from formats.coff_ppc import LTCG_MAGIC
+from formats.coff_ppc import LTCG_MAGIC, is_bigobj, is_ltcg
 from formats.object_unit import ObjectUnit
 from formats.xenon_pdata import MILLICODE_NAMES
 from formats.xenon_pe import LOAD_BASE
@@ -85,7 +85,7 @@ class Compiled:
 
     @property
     def is_ltcg(self) -> bool:
-        return self.data.startswith(LTCG_MAGIC)
+        return is_ltcg(self.data)
 
     def unit(self, binary_id: str = "", build_id: str = "") -> ObjectUnit:
         """Raises LtcgObjectError for an object of /GL."""
@@ -246,7 +246,10 @@ class Stage:
             return self._link([compiled.data], [compiled])
 
     def _link(self, objects: Sequence[bytes], plain: Sequence[Compiled]) -> LinkedUnit:
-        flags = [*_LINK_FLAGS, *(["/LTCG"] if objects[0].startswith(LTCG_MAGIC) else [])]
+        for data in objects:
+            if data.startswith(LTCG_MAGIC[:4]) and not is_bigobj(data) and not is_ltcg(data):
+                raise CompileError("invalid anonymous COFF header or SizeOfData")
+        flags = [*_LINK_FLAGS, *(["/LTCG"] if any(is_ltcg(data) for data in objects) else [])]
         names = [f"{unit_name(at)}.obj" for at in range(len(objects))]
         for name, data in zip(names, objects):
             (self.folder / name).write_bytes(data)

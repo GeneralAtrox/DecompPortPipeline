@@ -21,6 +21,7 @@ from matching.multi_ver import (
     CompilerUnavailable,
     compiler_environment,
     is_crash,
+    stage_source,
 )
 
 _OPENED = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"', re.MULTILINE)
@@ -49,15 +50,16 @@ def refuse_opened(job, source: bytes, folder: Path, copies: Sequence[Path]) -> s
         names, error = _opened(job, source, temp)
         said = {text for name in _SAID.findall(source) for text in (marked_path(name), _decoded(name))}
         Reach.of(job, folder, copies, temp).refuse_opened(names, said)
-        if not error and str(temp / job.source_name).lower() not in map(str.lower, names):
+        opened = {(job.working_dir or temp) / name for name in names}
+        if not error and temp / job.source_name not in opened:
             raise EscapeError(f"the compiler of {job.build_id} does not tell what it reads")
     return error
 
 
 def preprocessed(job, source: bytes, temp: Path, option: str = "/E") -> tuple[bytes, str]:
     """What the job's compiler makes of the source before it compiles, and what stopped it."""
-    places = {"{src}": temp / job.source_name, "{obj}": temp / "work.obj", "{tmp}": temp}
-    places["{src}"].write_bytes(source)
+    path = stage_source(temp, job.source_name, source)
+    places = {"{src}": path, "{obj}": temp / "work.obj", "{tmp}": temp}
     command = [*job.toolchain.command, option]
     for flag, before in zip(job.flags, ("", *job.flags)):
         if not _COMPILES.fullmatch(flag) and before != "-o":

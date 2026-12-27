@@ -34,21 +34,17 @@ def test_mac_crosscheck_hook_is_required():
     assert hooks["mac-crosscheck"].required is True
 
 
-@pytest.mark.parametrize("path, expected", [
-    ("src/Win32/Main.cpp", True),
-    ("src/Black/Win32Window.h", True),
-    ("src/DirectX/Audio.cpp", True),
-    ("src/Black/D3DDevice.h", True),
-    ("src/Black/d3d9_wrap.cpp", True),
-    ("src/Lionhead/LHDLL/ver1.0/LHDLL.cpp", False),
-    ("src/Lionhead/LHLib/ver5.0/LHWin.h", True),
-    ("src/Black/Windmill.h", False),
-    ("src/Black/WinCondition.h", False),
-    ("src/jpeg/jdinput.c", False),
-    ("src/Black/Abode.h", False),
-])
-def test_windows_only_path_classification(path, expected):
-    assert is_windows_only_path(path) is expected
+@pytest.mark.parametrize("suffix", ["h", "cpp"])
+def test_windows_only_path_classification(suffix):
+    from projects.bw1_mac_source import Source
+
+    path = "src/Lionhead/LHLib/ver5.0/LHWin." + suffix
+    unit = {"lionhead/lhlib/ver5.0/lhwin"}
+    header = Source(path, "extern char LHKeyToAsciiTable[256];\n")
+    assert not is_windows_only_path(path, unit, set(), {"lhkeytoasciitable"}, [header])
+    assert not is_windows_only_path(path, unit, unit, set(), [header])
+    assert not is_windows_only_path(path, set(), set(), set(), [header])
+    assert is_windows_only_path("src/Only.h", {"only"}, set(), set(), [header])
 
 
 def test_bw1_adapter_lint_source_enforces_mac_null_rules():

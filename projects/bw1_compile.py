@@ -6,7 +6,7 @@ project may go on changing beside it.
 from __future__ import annotations
 
 import hashlib
-import re
+import ntpath
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -16,60 +16,55 @@ from pathlib import Path
 from typing import TypeVar
 
 from core.header_compile import HeaderCompiler
-from core.header_snapshot import PchSource, frozen, load_snapshot
+from core.header_escape import include_folders
+from core.header_snapshot import PchSource, create_snapshot, frozen, load_snapshot
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
 from core.unit_lines import aligned
 from core.worker_expansion import expansion_refusal
 from formats import FormatError, ObjectUnit, load_binary, load_object
-from matching.bench_headers import bw1_frozen_job, bw1_snapshot
+from matching.bench_5ver import compile_job
+from matching.bench_headers import mapped_job
 from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileError, CompileJob, run_compiler
 from projects.bw1_layout import (
     WINDOWS_BUILDS,
-    SourceTrees,
     read_symbols,
     source_trees,
 )
+from projects.bw1_ninja import Ninja, Recipe
 from projects.dtk_files import Symbol, symbol_vas_of
 
-_BENCH_BUILD = "BW1W120"  # whose spelling of the source folders `bw1_frozen_job` has
 _WORKERS = 10
 _FUNCTION_ALIGN = 16
 _NOP = b"\x90"
 _Key, _Answer = TypeVar("_Key"), TypeVar("_Answer")
 
 
-def _respelled(text: str, old: SourceTrees, new: SourceTrees) -> str:
-    """`text` with every original folder of one build in the spelling of another."""
-    pairs = [(old.released_headers, new.released_headers)]
-    pairs += [(path, new.folders[name]) for name, path in old.folders.items() if new.folders[name]]
-    spelled = {before.lower(): after for before, after in pairs}
-    longest = sorted(map(re.escape, spelled), key=len, reverse=True)
-    pattern = rf"(?<![\w\\])(?:{'|'.join(longest)})(?![\w])"
-    return re.sub(pattern, lambda match: spelled[match[0].lower()], text, flags=re.IGNORECASE)
-
-
-def build_job(build: str, trees: Mapping[str, SourceTrees]) -> CompileJob:
-    """The project's compile of a unit of the game, with `__FILE__` as that build has it."""
-    job, old, new = bw1_frozen_job(build), trees[_BENCH_BUILD], trees[build]
-    folder = new.game.replace("\\", "\\\\") + "\\\\"
-    flags = [
-        f'/DSOURCE_DIRECTORY="{folder}"' if flag.startswith("/DSOURCE_DIRECTORY=") else flag
-        for flag in (_respelled(flag, old, new) for flag in job.flags)
-    ]
-    env = {**job.env, "CL6_MAP": _respelled(job.env["CL6_MAP"], old, new)}
-    return replace(job, flags=tuple(flags), env=env)
+def _profile(recipe: Recipe) -> str:
+    key = f"{recipe.compiler}:{recipe.pch_path}"
+    return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
 def freeze_headers(workspace: Path, root: Path, wave_id: str) -> Path:
-    """A snapshot whose precompiled headers are made from the frozen headers themselves. Those of
-    the checkout's last build may be older than its headers."""
-    trees = source_trees(root)
-    sources = [
-        PchSource(HeaderCompiler.of(build_job(build, trees)), "gamecode") for build in WINDOWS_BUILDS
-    ]
-    return bw1_snapshot(workspace, wave_id, sources)
+    """Freeze the include roots and rebuild each distinct PCH from the frozen headers."""
+    graph = Ninja(root, source_trees(root))
+    project = (root / "src", root / "include")
+    folders, profiles = set(), {}
+    for build in WINDOWS_BUILDS:
+        units = graph.edges.get(build) or next(iter(graph.edges.values()), {})
+        recipes = [graph.for_unit(build, r.unit) for r in units.values()] or [graph.for_unit(build)]
+        for recipe in recipes:
+            folders.update(recipe.real(path) for path in include_folders(recipe.flags))
+            if recipe.pch:
+                profiles.setdefault((build, _profile(recipe)), graph.pch_builder(build, recipe))
+    system = sorted(p for p in folders if p.is_dir() and not any(p.is_relative_to(base) for base in project))
+    roots = (*project, *system)
+    sources = []
+    for (build, profile), recipe in profiles.items():
+        job = mapped_job(compile_job(build, recipe, prebuilt=False), roots)
+        sources.append(PchSource(HeaderCompiler.of(job), profile))
+    return create_snapshot(workspace, wave_id, roots, sources, system_roots=system)
 
 
 @dataclass(frozen=True)
@@ -96,14 +91,9 @@ class UnitCompiler:
 
     def __init__(self, root: Path, snapshot: Path, temp_root: str = DEFAULT_SHORT_ROOT) -> None:
         self.snapshot_folder = snapshot.absolute()
-        manifest = load_snapshot(self.snapshot_folder)
-        self._trees, self._temp_root = source_trees(root), temp_root
-        with ThreadPoolExecutor(len(WINDOWS_BUILDS)) as pool:
-            jobs = pool.map(
-                lambda build: frozen(self.snapshot_folder, manifest, build_job(build, self._trees)),
-                WINDOWS_BUILDS,
-            )
-            self.jobs = dict(zip(WINDOWS_BUILDS, jobs))
+        self._manifest = load_snapshot(self.snapshot_folder)
+        self._graph, self._temp_root = Ninja(root, source_trees(root)), temp_root
+        self._jobs: dict[tuple[str, str], Future[CompileJob]] = {}
         self._rounds: dict[tuple[str, str], Future[UnitRound]] = {}
         self._refused: dict[tuple[str, str, str, str], Future[dict[str, str]]] = {}
         self._lock = threading.Lock()
@@ -123,17 +113,28 @@ class UnitCompiler:
     @property
     def pch_writes(self) -> int:
         """Compiles whose flags would write a precompiled header."""
-        flags = [flag for job in self.jobs.values() for flag in job.flags]
-        return sum(flag.startswith(("/Yc", "/YX")) for flag in flags) * self.rounds
+        flags = [flag for future in self._jobs.values() for flag in future.result().flags]
+        return sum(flag.startswith(("/Yc", "/YX")) for flag in flags)
 
     def job_of(self, build: str, unit: str) -> CompileJob:
-        """The compile of one unit, which any temp folder can run. The compiler is told the path
-        that the original developers had, and `CL6_MAP` leads it from there to the source."""
-        job, name = self.jobs[build], Path(unit).name
-        original = rf"{self._trees[build].game}\{name}"
-        env = {**job.env, "CL6_MAP": f"{{src}}={original}|{job.env['CL6_MAP']}"}
-        flags = tuple(flag.replace("{src}", original) for flag in job.flags)
-        return replace(job, env=env, flags=flags, source_name=name)
+        """Use this edge's compiler, headers, and original source spelling."""
+        def make():
+            recipe = self._graph.for_unit(build, unit)
+            manifest = self._manifest
+            if recipe.pch:
+                manifest = replace(manifest, pch=tuple(
+                    entry for entry in manifest.pch if entry.compiler_profile == _profile(recipe)
+                ))
+            job = compile_job(build, recipe, prebuilt=False)
+            mapped = mapped_job(job, tuple(manifest.places(self.snapshot_folder)))
+            job = frozen(self.snapshot_folder, manifest, mapped)
+            if not ntpath.isabs(recipe.source) or not recipe.path_map:
+                return job
+            env = {**job.env, "CL6_MAP": f"{{src}}={recipe.source}|{job.env['CL6_MAP']}"}
+            flags = tuple(flag.replace("{src}", recipe.source) for flag in job.flags)
+            return replace(job, env=env, flags=flags)
+
+        return self._once(self._jobs, (build, unit), make)
 
     def _compile(self, build: str, unit: str, source: bytes) -> CompiledUnit:
         job = self.job_of(build, unit)

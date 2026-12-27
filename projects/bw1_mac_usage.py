@@ -20,6 +20,7 @@ from projects.bw1_mac_null import (
     is_pure_virtual_decl,
     is_windows_only_path,
     line_guards,
+    unit_stem,
 )
 from projects.bw1_mac_pe import DLL_BASE, DLLS, WindowsImages, Xrefs
 from projects.bw1_mac_source import IDENTIFIER, use_word
@@ -124,6 +125,7 @@ class NullInlinedChecks:
 
     def start_usage(self):
         self.corpus = TreeCorpus(self)
+        self.unit_evidence, self.exclusions = {}, {}
         self.images = WindowsImages(self.repo, self.main)
         self.live_windows = set()  # (Windows version, address) of every comment that also gives a Mac address
         self.finished = None  # the files that configure.py lists as Matching only
@@ -229,10 +231,34 @@ class NullInlinedChecks:
 
     # -- what the rules ask
 
-    @staticmethod
-    def is_excluded(source, line, version):
-        """Whether an `#if` or the kind of file keeps a line out of a Mac build."""
-        return is_guarded_for(line_guards(source)[0][line], version) or is_windows_only_path(source.path)
+    def evidence(self, version):
+        """Use the checked revision's main and module lists, including extern references."""
+        if version not in self.unit_evidence:
+            units, names = set(), set()
+            for path in self.tree.symbol_files(version):
+                splits = self.tree.text(path.removesuffix("symbols.txt") + "splits.txt")
+                units.update(unit_stem(unit) for unit in re.findall(r"(?im)^([^\s:][^:\n]*\.(?:cpp|c|h)):", splits))
+                if version.startswith("BW1M"):
+                    text = self.tree.text(path)
+                    for raw in re.findall(r"(?m)^\.?(\S+)\s*=", text):
+                        names.add(raw.split("__", 1)[0].casefold())
+                        for m in _MAC_CLASS.finditer(raw):
+                            names.add(raw[m.end():m.end() + int(m[1])].casefold())
+                    units.update(unit_stem(p) for p in re.findall(r"(?i)\b(?:src/)?[\w./\\-]+\.(?:cpp|c|h)\b", text))
+            self.unit_evidence[version] = units, names
+        return self.unit_evidence[version]
+
+    def is_excluded(self, source, line, version):
+        if is_guarded_for(line_guards(source)[0][line], version):
+            return True
+        win = self.win_of.get(version, "BW1W120")
+        key = (version, win, unit_stem(source.path))
+        if key not in self.exclusions:
+            windows, _ = self.evidence(win)
+            mac, names = self.evidence(version)
+            companions = [self.source(p) for p in self.tree.companions(source.path, CPP)]
+            self.exclusions[key] = is_windows_only_path(source.path, windows, mac, names, companions)
+        return self.exclusions[key]
 
     def is_not_on_mac(self, source, line, d, version, waddr):
         """Whether `null` is right without a look at the uses: not compiled there, of a DLL, or of a class unknown there."""

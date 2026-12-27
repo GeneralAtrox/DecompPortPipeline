@@ -22,7 +22,6 @@ from formats.object_unit import ObjectUnit, with_sizes, with_unique_names
 
 MACHINES = {0x014C: "x86_32", 0x8664: "x86_64", coff_ppc.MACHINE: coff_ppc.ARCH}
 
-_BIGOBJ_ID = bytes.fromhex("d1baa1c7baeea94baf20faf66aa4dcb8")
 _I386_KINDS = {
     1: "DIR16", 2: "REL16", 6: "DIR32", 7: "DIR32NB", 10: "SECTION", 11: "SECREL", 12: "TOKEN",
     20: "REL32",
@@ -75,9 +74,9 @@ def _read_header(data: bytes) -> _Header:
     coff_ppc.refuse_ltcg(data)
     big = data[:4] == b"\0\0\xff\xff"
     if big:
-        _, _, version, machine, _, class_id = struct.unpack_from("<HHHHI16s", data)
-        if version < 2 or class_id != _BIGOBJ_ID:
+        if not coff_ppc.is_bigobj(data):
             raise FormatError("not a machine-code object: import record or link-time code (/GL)")
+        machine = int.from_bytes(data[6:8], "little")
         sections, symbols, symbol_count = struct.unpack_from("<III", data, 44)
         section_table, layout = 56, "<8sIiHBB"
     else:

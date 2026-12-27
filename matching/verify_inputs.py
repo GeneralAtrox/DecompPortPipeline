@@ -236,7 +236,8 @@ def _chosen(
     if target is not None:
         same = Path(target).resolve()
         files = [(root / binary.path).resolve() for binary in build.binaries]
-        index = files.index(same) if same in files else index
+        if same in files and files[index] != same:
+            index = files.index(same)
     return build, index
 
 
@@ -261,8 +262,9 @@ def project_inputs(
         require(image is not None, f"{key}: not a linked program that can be read")
     if not symbols:
         return image, None
-    if listed is None and index == 0 and build.symbols_hint:  # it describes the first program
-        listed = str(root / build.symbols_hint)
+    hint = build.binaries[index].symbols_path or (build.symbols_hint if index == 0 else None)
+    if listed is None and hint:
+        listed = str(root / hint)
     if listed is None:
         onboarded = root / OUTPUT / "symbols.json"
         require(onboarded.is_file(), f"{key}: no symbols_hint and no symbols.json; run dp.py onboard")

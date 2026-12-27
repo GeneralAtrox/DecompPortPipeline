@@ -13,6 +13,10 @@ from formats.base import FormatError, SectionView, SymbolDef
 
 MACHINE, ARCH = 0x01F2, "ppc_xenon_be"
 LTCG_MAGIC = bytes.fromhex("0000ffff0100f201")  # what `cl /GL` writes instead of an object
+_BIGOBJ_IDS = (
+    bytes.fromhex("c7a1bad1eebaa94baf20faf66aa4dcb8"),  # D1BAA1C7-BAEE-4BA9-AF20-FAF66AA4DCB8, little endian
+    bytes.fromhex("d1baa1c7baeea94baf20faf66aa4dcb8"),  # alternate spelling accepted by the COFF reader
+)
 BUILD_STAMP = ".XBLD$W"  # the compiler's own version, which no code refers to
 
 _PREFIX = "IMAGE_REL_PPC_"
@@ -38,12 +42,30 @@ class LtcgObjectError(FormatError):
     until `link /LTCG` has generated it."""
 
 
+def is_bigobj(data: bytes) -> bool:
+    return (len(data) >= 56 and data.startswith(LTCG_MAGIC[:4])
+            and int.from_bytes(data[4:6], "little") >= 2 and data[12:28] in _BIGOBJ_IDS)
+
+
+def is_ltcg(data: bytes) -> bool:
+    """Xenon ANON_OBJECT_HEADER, followed by at least the declared payload."""
+    return (
+        len(data) >= 32 and data[:4] == LTCG_MAGIC[:4] and data[12:28] not in _BIGOBJ_IDS
+        and int.from_bytes(data[4:6], "little") >= 1 and data[6:8] == LTCG_MAGIC[6:8]
+        and 0 < int.from_bytes(data[28:32], "little") <= len(data) - 32
+    )
+
+
 def refuse_ltcg(data: bytes) -> None:
-    if data.startswith(LTCG_MAGIC):
+    if is_bigobj(data):
+        return
+    if is_ltcg(data):
         raise LtcgObjectError(
             "a /GL object holds intermediate language, not PowerPC code: "
             "generate the code with `link /LTCG` and compare that"
         )
+    if data.startswith(LTCG_MAGIC[:4]) and data[4:6] != bytes(2):
+        raise FormatError("invalid anonymous COFF header or SizeOfData")
 
 
 def without_pairs(rows: Iterable[Row]) -> list[Row]:

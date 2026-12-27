@@ -26,6 +26,8 @@ from formats.base import (
 
 # Compiler-made names that differ from one compile to the next: MSVC, GCC/Clang, MWCC.
 _ANONYMOUS = re.compile(r"\$|\.L|@\d")
+# Local initializer stubs in COFF may be renumbered or renamed after their linked VA.
+_INITIALIZER = re.compile(r"(?:_\$[ES](?:\d+|_[0-9a-fA-F]{8})|\$L\d+)(?:#\d+)?$")
 _MAX_DEPTH = 32
 
 
@@ -134,6 +136,7 @@ class _Walk:
     end: int
     name: str
     seen: set[tuple[int, int]] = field(default_factory=set)
+    initializers: dict[str, RelocSite] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, eq=False)
@@ -231,15 +234,28 @@ class ObjectUnit:
         return self.arch, self.format_name, section.name, section.va, code, padding, sites
 
     def _slice(self, symbol: SymbolDef, section: SectionView, size: int) -> SliceRecord:
-        start, end = symbol.offset, symbol.offset + size
+        start = symbol.offset
         code = section.read(start, size)
-        frame = (section.index, start, end, symbol.name)
+        sites = self._references(section, start, code, symbol.name)
+        return make_slice(
+            self.arch, section, code, section.va + start, symbol.name, sites, self.build_id,
+            self.binary_id, alignment_nops=symbol.alignment_nops,
+        )
+
+    def _references(self, section: SectionView, start: int, code: bytes, name: str,
+                    walk: _Walk | None = None, depth: int = 0) -> list[RelocSite]:
+        """A nested initializer has its own branch extent but keeps the enclosing slice's walk."""
+        end = start + len(code)
+
+        def context() -> _Walk:
+            return walk or _Walk(section.index, start, end, name)
+
         recorded = [
             dataclasses.replace(reloc, offset=reloc.offset - start)
             for reloc in self._relocs_in(section.index, start, end)
         ]
-        sites = [self._resolve(reloc, _Walk(*frame), 0) for reloc in recorded]
-        if section.executable:
+        sites = [self._resolve(reloc, context(), depth) for reloc in recorded]
+        if section.executable and (walk is None or self.arch == "x86_32"):
             adapter = get_adapter(self.arch)
             taken = covered_bytes(adapter, sites)
             at_offset = {reloc.offset: i for i, reloc in enumerate(recorded)}
@@ -251,25 +267,15 @@ class ObjectUnit:
                 if i is not None and trailing and self.format_name == "elf":
                     # ELF addends count back from the end of the instruction, past any immediate.
                     longer = dataclasses.replace(recorded[i], addend=recorded[i].addend + trailing)
-                    sites[i] = self._resolve(longer, _Walk(*frame), 0)
+                    sites[i] = self._resolve(longer, context(), depth)
                 inside = start <= target < end
                 if not inside and taken.isdisjoint(found.byte_range):
-                    sites.append(
-                        self._describe(
-                            found.offset, found.kind, section, target, None, _Walk(*frame), 0
-                        )
-                    )
-        return make_slice(
-            self.arch,
-            section,
-            code,
-            section.va + start,
-            symbol.name,
-            sites,
-            self.build_id,
-            self.binary_id,
-            alignment_nops=symbol.alignment_nops,
-        )
+                    if walk and not self._covering(section.index, target):
+                        sites.append(RelocSite(found.offset, found.kind, "outside", f"{target:#x}"))
+                    else:
+                        sites.append(self._describe(found.offset, found.kind, section, target, None,
+                                                    context(), depth))
+        return sites
 
     def resolve_const_bytes(self, reloc: RelocSite) -> bytes | None:
         """The bytes that a recorded relocation points at, or None if they are not constant.
@@ -314,6 +320,9 @@ class ObjectUnit:
         """Describe the target at `address` in `section`, which `symbol` names if it is known."""
         anchor = symbol.offset if symbol else address
         if section.index == walk.section and walk.start <= anchor < walk.end:
+            if (symbol and self.arch == "x86_32" and symbol.storage_class != "external"
+                    and _INITIALIZER.fullmatch(symbol.name) and not anchor <= address < anchor + symbol.size):
+                return RelocSite(offset, kind, "outside", symbol.name, address - anchor)
             return RelocSite(offset, kind, "self", walk.name, address - walk.start)
         if symbol is None:
             if not 0 <= address <= section.size:
@@ -324,26 +333,32 @@ class ObjectUnit:
         is_static = symbol is not None and symbol.storage_class != "external"
         if section.bss:
             return RelocSite(offset, kind, "bss", name, addend, is_local=is_static)
-        if section.executable and not _is_anonymous(symbol):
+        local_label = self.arch == "x86_32" and is_static and _INITIALIZER.fullmatch(name)
+        if section.executable and not _is_anonymous(symbol) and not local_label:
             return RelocSite(offset, kind, "function", name, addend)
         target_kind = "code" if section.executable else "const" if section.readonly else "data"
         is_local = symbol is None or is_static
         if not is_local and (depth or not section.readonly):
             return RelocSite(offset, kind, target_kind, name, addend)
+        # Only a completed expansion can supply the body of a later reference.
+        # A back edge still hits seen while its initializer is being described.
+        if local_label and (prior := walk.initializers.get(name)):
+            return dataclasses.replace(prior, offset=offset, kind=kind, addend=addend)
         if (section.index, low) in walk.seen or depth >= _MAX_DEPTH:
             return RelocSite(offset, kind, "unexpanded", name, addend, is_local=is_static)
         walk.seen.add((section.index, low))
-        nested = tuple(
-            self._resolve(dataclasses.replace(inner, offset=inner.offset - low), walk, depth + 1)
-            for inner in self._relocs_in(section.index, low, high)
-        )
         content = section.read(low, high - low)
+        nested = tuple(self._references(section, low, content, name, walk, depth + 1))
         if nested and has_adapter(self.arch):
             content = get_adapter(self.arch).mask_relocs(content, nested)
         encoded = base64.b64encode(content).decode("ascii")
-        return RelocSite(
-            offset, kind, target_kind, name, addend, encoded, nested, is_local=is_static
+        site = RelocSite(
+            offset, kind, target_kind, name, addend, encoded, nested, is_local=is_static,
+            target_section=section.name if local_label else None,
         )
+        if local_label:
+            walk.initializers[name] = site
+        return site
 
     def _covering(self, index: int, address: int) -> SymbolDef | None:
         symbols = self._layout.get(index, [])

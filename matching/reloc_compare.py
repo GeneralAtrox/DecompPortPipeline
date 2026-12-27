@@ -15,7 +15,7 @@ from typing import Callable, Iterable, Iterator
 
 from arch import ArchAdapter
 from core.schema import RelocSite, SliceRecord
-from formats.base import SCALAR_DELETE, VECTOR_DELETE
+from formats.base import SCALAR_DELETE, VECTOR_DELETE, covered_bytes
 from matching.address_proof import PROVEN, STORAGE, KnownSymbols, prove_by_address
 from matching.jump_tables import ENTRY, REFERENCES, dispatched_tables, is_code_table
 
@@ -24,10 +24,11 @@ _COMPILER_MADE = re.compile(r"\$|\.|@\d|_\$[ES]\d")
 _WRITABLE_LITERAL = re.compile(r"\$SG\d")  # MSVC keeps string literals in .data
 _NAMED_BY_CONTENT = re.compile(r"__real@|__xmm@|__vmx@|\?\?_C@")
 _STATES_ADDRESS = re.compile(
-    r"(?:0x|(?:lbl|fn|sub|FUN|DAT|jumptable|unk|loc|_\$E|(?:pad|gap)_\d\d)_)"
+    r"(?:0x|(?:lbl|fn|sub|FUN|DAT|jumptable|unk|loc|_\$[ES]|(?:pad|gap)_\d\d)_)"
     r"([0-9A-Fa-f]{8,16})(?:_\w+)?"
 )
 # What CodeWarrior calls a jump table, or how the loaders name an object that has no symbol.
+_INIT = re.compile(r"(_\$[ES]|\$L)(\d+|_[0-9a-fA-F]{8})")
 _UNNAMED = re.compile(r"@\d+|\.\w+\+0x[0-9a-f]+")
 _LOCAL_INDEX = re.compile(r"#\d+$")  # added by the loaders to local symbols that share a name
 
@@ -112,6 +113,20 @@ def label(site: RelocSite) -> str:
     return f"{site.target_name}{site.addend:+#x}" if site.addend else site.target_name
 
 
+def _proven_extent(site: RelocSite, adapter: ArchAdapter) -> bool:
+    body = site.target_const_bytes
+    if not body or not 0 <= site.addend < len(body):
+        return False
+    if site.target_kind == "code" and adapter.name == "x86_32":
+        # Older slices can lack the destination of an assembler-resolved branch.
+        # Only an internal displacement proves itself from the body alone.
+        covered = covered_bytes(adapter, site.target_relocs)
+        for field in adapter.pcrel_fields(body, 0, site.target_relocs):
+            if not 0 <= field.target < len(body) and not covered.issuperset(field.byte_range):
+                return False
+    return True
+
+
 class RelocComparer:
     """Compares the relocations of one pair of slices.
 
@@ -193,7 +208,28 @@ class RelocComparer:
         t_name = without_local_index(target.target_name)
         c_name = without_local_index(compiled.target_name)
         t_address, c_address = stated_address(t_name), stated_address(c_name)
-        if t_address is not None and c_address is not None:
+        left, right = _INIT.fullmatch(t_name), _INIT.fullmatch(c_name)
+        # A cycle, depth cutoff or older slice supplies no extent for this addend.
+        if (left or right) and "unexpanded" in kinds:
+            return "unproven: " + wrong
+        numbered_code = "code" in kinds and (left or right)
+        if (left or right) and (numbered_code or any(n.startswith(("_$S", "_$E")) for n in (t_name, c_name))):
+            # The loader expands local bodies and slots. Numbering alone proves
+            # nothing, and equal writable variables are not initializer slots.
+            if not (left and right and left[1] == right[1] and target.is_local and compiled.is_local
+                    and target.target_section == compiled.target_section
+                    and target.target_kind == compiled.target_kind and target.addend == compiled.addend
+                    and _proven_extent(target, self._target_adapter)
+                    and _proven_extent(compiled, self._compiled_adapter)
+                    and (t_address is None or c_address is None or t_address == c_address)):
+                return "unproven: " + wrong
+            slot = left[1] == "_$S"
+            if slot and (target.target_kind not in ("const", "data") or target.target_section != ".CRT$XCU" or not target.target_relocs):
+                return "unproven: " + wrong
+            if not slot and (target.target_kind != "code" or not (target.target_section or "").startswith(".text")):
+                return "unproven: " + wrong
+            proven = True
+        elif t_address is not None and c_address is not None:
             distance = t_address + target.addend - c_address - compiled.addend
             wide = max(t_address, c_address) > 0xFFFFFFFF
             if distance & (0xFFFFFFFFFFFFFFFF if wide else 0xFFFFFFFF):

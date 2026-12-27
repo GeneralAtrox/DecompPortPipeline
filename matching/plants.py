@@ -225,11 +225,32 @@ def embedded_table(wrong: bool) -> tuple[SliceRecord, SliceRecord]:
     return table("40 41 40 00", 0), table("00 00 00 00", int(wrong))
 
 
+def _initializer(name: str, **changes) -> SliceRecord:
+    nested = RelocSite(1, "IMAGE_REL_I386_REL32", "extern", "_atexit")
+    slot = name.startswith("_$S")
+    site = RelocSite(1, "IMAGE_REL_I386_DIR32", "data" if slot else "code", name,
+                     target_const_bytes_b64=_b64(bytes.fromhex("e800000000c3")), target_relocs=(nested,),
+                     is_local=True, target_section=".CRT$XCU" if slot else ".text")
+    return _record(_X86, bytes.fromhex("6800000000c3"), [dataclasses.replace(site, **changes)])
+
+
 def planted_faults() -> Iterator[Fault]:
     x86, ppc = x86_sample(), ppc_sample(register=2)
     yield Fault(4, _X86, "embedded .text switch", *embedded_table(True), _only_reference)
     yield from _bit_flips(x86_sample(), x86)
     yield from _bit_flips(ppc_sample(), ppc)
+
+    wrong = RelocSite(1, "IMAGE_REL_I386_REL32", "extern", "_wrong")
+    for issue, changes in {
+        "different section": dict(target_section=".text$other"), "offset": dict(addend=4),
+        "nonlocal": dict(is_local=False), "wrong family": dict(target_name="$L51"),
+        "wrong kind": dict(target_kind="data"), "wrong target": dict(target_relocs=(wrong,)),
+        "wrong code": dict(target_const_bytes_b64=_b64(bytes(6))),
+        "missing proof": dict(target_const_bytes_b64=None, target_relocs=()),
+        "different address": dict(target_name="_$E_0072E110"),
+    }.items():
+        yield Fault(2, _X86, "initializer " + issue, _initializer("_$E_0072E100"),
+                    _initializer("_$E52", **changes), _only_reference)
 
     named = x86_sample(table="_table")
     swaps = {
@@ -312,6 +333,10 @@ def correct_answers() -> dict[str, tuple[SliceRecord, SliceRecord]]:
     """Pairs that must pass, although made-up names, kinds and the linked register differ."""
     return {
         "embedded .text switch": embedded_table(False),
+        "local thunk": (_initializer("_$E50"), _initializer("_$E52")),
+        "relabelled thunk": (_initializer("_$E_0072E100"), _initializer("_$E52")),
+        "relabelled slot": (_initializer("_$S_00A4784C"), _initializer("_$S52")),
+        "local code": (_initializer("$L1"), _initializer("$L42")),
         "x86": (x86_sample(), x86_sample(table="$L7")),
         "x86 resolved call": (x86_sample(pcrel="PCREL32"), x86_sample()),
         "x86 weak destructor": (

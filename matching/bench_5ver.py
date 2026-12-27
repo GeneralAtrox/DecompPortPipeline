@@ -5,7 +5,7 @@ The host's load is measured beside it, and under a heavy one no verdict is given
 """
 from __future__ import annotations
 
-import re
+import ntpath
 import statistics
 import time
 from pathlib import Path
@@ -13,14 +13,14 @@ from typing import Sequence
 
 import psutil
 
+from core.header_escape import absolute_folders
 from core.stamp import hash_file
 from formats import load_object
-from matching.multi_ver import CompileJob, Toolchain, verify_builds
-from projects.bw1_layout import source_trees
+from matching.multi_ver import CompileJob, verify_builds
+from projects.base import AdapterError
+from projects.bw1_layout import BW1_ROOT as BW1, source_trees
+from projects.bw1_ninja import DEFAULT_UNIT, VERSIONS as BW1_BUILDS, Ninja, Recipe
 
-BW1 = Path("D:/bw1-decomp")
-BW1_BUILDS = dict(BW1W100="6.4", BW1W110="6.4", BW1W120="6.5", BW1W130="6.5", BW1WCI="6.5")
-SPELLED_AS = "BW1W120"  # the build whose original source folders the flags of `bw1_job` name
 SOURCE = "src/Black/Alignment.cpp"
 SYMBOL = "?Update@GAlignment@@QAEXAAVCreature@@@Z"
 
@@ -31,53 +31,32 @@ SATURATED_PCT = 60.0  # load from other programs above which the wall clock says
 _IDLE_SAMPLE_S = 0.5
 
 
-def original_path_map(ninja: str) -> str:
-    """The CL6_MAP of build.ninja, with the original folders as `SPELLED_AS` has them. configure.py
-    writes those of the build that it ran for last, and in another build's the flags' folders lead
-    nowhere: the compiler does not find BlackPCH.h."""
-    written = re.search(r"^cl6_map = (.*?)\n(?! )", ninja, re.DOTALL | re.MULTILINE)[1]
-    tree = source_trees(BW1)[SPELLED_AS]
-    originals = {BW1 / "src" / folder: path for folder, path in tree.folders.items()}
-    originals[BW1 / "src/LHALL/Released/Headers"] = tree.released_headers
-    entries = []
-    for entry in re.sub(r" ?\$\n\s*", " ", written).strip().split("|"):
-        real, _, shown = entry.partition("=")
-        entries.append(f"{real}={originals.get(Path(real), shown)}")
-    return "|".join(entries)
+def compile_job(build: str, recipe: Recipe, symbol: str = SYMBOL, *, prebuilt: bool = True) -> CompileJob:
+    """A unit's command with all outputs redirected. The benchmark slice supplies
+    the build identity for whole-unit compiles, which judge their own targets."""
+    root = recipe.root
+    target = load_object(root / "build" / build / "obj" / Path(DEFAULT_UNIT).with_suffix(".o"), build)
+    pch = recipe.pch_path if prebuilt else None
+    flags, source_name, cwd = recipe.job_flags(), Path(recipe.unit).name, root
+    if not ntpath.isabs(recipe.source):
+        # Keep the operand literal for __FILE__. Both CL and its preprocessor
+        # run in the staging folder, so resolve the checkout's includes first.
+        source_name, cwd = recipe.source, None
+        parts = source_name.replace("\\", "/").split("/")
+        if (any(part in ("", ".", "..") for part in parts) or ":" in source_name
+                or source_name.startswith(("-", "@")) or not source_name.lower().endswith((".cpp", ".c", ".cxx"))):
+            raise AdapterError(f"{build}/{recipe.unit}: unsupported relative source {source_name!r}")
+        flags = tuple(source_name if f == "{src}" else f for f in absolute_folders(flags, root))
+    return CompileJob(
+        recipe.toolchain, flags, hash_file(pch) if pch else "", target.slice_symbol(symbol),
+        source_name=source_name, env={"CL6_MAP": recipe.path_map}, working_dir=cwd,
+        support_files=(pch.parent / recipe.pdb,) if pch else (),
+    )
 
 
 def bw1_job(build: str, symbol: str = SYMBOL) -> CompileJob:
-    """The project's own command for Black/Alignment.cpp, with every output moved to the temp
-    folder. The compiler maps the original developers' paths to the checkout through CL6_MAP."""
-    version, compiler = list(BW1_BUILDS).index(build), BW1_BUILDS[build]
-    ninja = (BW1 / "build.ninja").read_text(encoding="utf-8")
-    home = BW1 / "build/compilers/MSVC" / compiler
-    folder = BW1 / "build" / build / "src/Black"
-    includes = [
-        r"C:\dev\MP\Black", r"C:\Black\include", r"C:\Black\orig\directx7.0\include",
-        r"C:\Black\src", rf"C:\Black\build\{build}\include",
-        r"C:\DEV\MP\LIBS\LHALL\RELEASED\HEADERS", r"C:\DEV\Libs\LIONHEAD\LH3DLIB\DEVELOPMENT",
-        rf"C:\Black\build\compilers\MSVC\{compiler}\include",
-    ]  # fmt: skip
-    flags = ["/nologo", "/W0", "/O2", "/Og", "/Ob1", "/MT", "/GR"]
-    flags += [word for path in includes for word in ("/I", path)]
-    flags += [f"/DBUILD_VERSION={version}", f"/DVERSION_{build}", "/DNDEBUG=1", "/Zi"]
-    flags += ["/D_GOLD", "/D_GOLD_", "/G6", *(["/Gy"] if version == 0 else [])]
-    # The compiler takes the PCH only with the defines and the kind of path it was made with.
-    flags += [r'/DSOURCE_DIRECTORY="C:\\dev\\MP\\Black\\"', "/FIBlackPCH.h", "/YuBlackPCH.h"]
-    flags += [rf"/Fpbuild\{build}\src\Black\BlackPCH.pch"]
-    flags += ["/c", "{src}", "/Fo{obj}", r"/Fd{tmp}\blackpch.pdb"]
-    target = load_object(BW1 / "build" / build / "obj/Black/Alignment.o", build)
-    return CompileJob(
-        Toolchain(tuple(home / name for name in ("cl.exe", "c1xx.dll", "c2.dll"))),
-        tuple(flags),
-        hash_file(folder / "BlackPCH.pch"),
-        target.slice_symbol(symbol),
-        source_name="Alignment.cpp",
-        env={"CL6_MAP": original_path_map(ninja)},
-        working_dir=BW1,
-        support_files=(folder / "blackpch.pdb",),
-    )
+    graph = Ninja(BW1, source_trees(BW1))
+    return compile_job(build, graph.for_unit(build), symbol)
 
 
 def _percentiles(values: Sequence[float]) -> dict[str, float]:

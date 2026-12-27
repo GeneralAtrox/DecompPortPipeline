@@ -22,7 +22,7 @@ from core.onboard_units import read_splits
 from core.orch_support import read_ledger
 from core.schema import SliceRecord
 from core.stamp import slug
-from formats.base import FormatError
+from formats.base import BinaryImage, FormatError
 from symbols.function_ranges import LostFunctionsError, function_ranges
 from symbols.neutral_names import neutral_name
 
@@ -37,6 +37,14 @@ class Function:
     source_file: str | None
     binary: Binary
     record: SliceRecord
+
+
+class ProgramNames(dict[int, str]):
+    """Symbol addresses with the backing image for reading referenced constants."""
+
+    def __init__(self, image: BinaryImage, names: dict[int, str]):
+        super().__init__(names)
+        self.image = image
 
 
 @dataclass
@@ -73,7 +81,7 @@ def matches_unit(name: str, unit: str, wanted: str) -> bool:
 def _units(workspace: Workspace, binary: Binary, entry: dict) -> dict[int, str]:
     """Map split ranges once, including functions with no debug unit."""
     by_va = {int(va, 16): row["unit"] for va, row in entry.get("functions", {}).items() if "unit" in row}
-    if binary.primary and (path := workspace.splits.get(binary.build.id)):
+    if path := workspace.splits.get(binary.key):
         order = sorted(int(row["symbol_id"], 16) for row in entry.get("names", ()))
         for low, high, unit in read_splits(path):
             for va in order[bisect_left(order, low):bisect_left(order, high)]:
@@ -151,7 +159,7 @@ def _program(
 ) -> Program:
     image = binary.image
     program = Program(binary)
-    program.names = {int(row["symbol_id"], 16): row["name"] for row in entry.get("names", ())}
+    program.names = ProgramNames(image, {int(row["symbol_id"], 16): row["name"] for row in entry.get("names", ())})
     sizes, units, data, unsized = _debug_functions(workspace, binary)
     ranges = dict(function_ranges(image, sizes, unsized))
     if unsized and not sizes and unsized.isdisjoint(ranges):
