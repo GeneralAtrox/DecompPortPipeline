@@ -334,3 +334,67 @@ def test_p0_4_pool_opcode_controls(arch, word, kind):
     assert verify_slice(obj, obj).verified
     target = LinkedTarget(image(arch, raw)).slice_for(obj, va=BASE, size=len(raw))
     assert verify_slice(target, obj).verified
+
+
+@pytest.mark.parametrize("arch", ARCHES)
+@pytest.mark.parametrize("linked", [False, True], ids=["direct", "linked"])
+class TestRank10R1:
+    def check(self, arch, linked, raw, target, sites, work, *, size=None, valid=False):
+        def candidate(data):
+            unit = make(arch, "elf", data, relocs=(fx.Reloc(8, "work"),))
+            symbols = tuple(replace(s, size=size or len(data)) if s.name == "f" else s for s in unit.symbols)
+            return replace(unit, symbols=symbols, relocs_by_section={1: sites}).slice_symbol("f")
+
+        obj = candidate(raw)
+        if linked:
+            found = LinkedTarget(image(arch, target), {"work": work}).slice_for(obj, va=BASE, size=obj.size)
+        else:
+            found = candidate(target)
+        report = verify_slice(found, obj)
+        assert report.verified == valid and (report.match_ratio == 1) == valid, report
+        if not valid:
+            assert not report.exact_relocs
+            if linked:
+                assert all(s.target_kind == "invalid" for s in found.relocs)
+
+    @pytest.mark.parametrize("case", ["same", "branch", "overlap"])
+    def test_r1_1(self, arch, linked, case):
+        prefix = code(arch, "d101 000b 0009 0009")
+        order = "big" if arch == "sh2_be" else "little"
+        site = RelocSite(8, "R_SH_DIR32", "extern", "work")
+        if case == "branch":
+            raw = code(arch, "b00e 0009 000b 0009 0009 0009")
+            branch = replace(site, offset=0, kind="R_SH_IND12W")
+            self.check(arch, linked, raw, raw, (branch, branch), BASE + 0x20)
+        elif case == "overlap":
+            data = (0x1020).to_bytes(2, order) * 3
+            self.check(arch, linked, prefix + bytes(6), prefix + data, (site, replace(site, offset=10)), 0x10201020)
+        else:
+            data = (0x18).to_bytes(4, order)
+            self.check(arch, linked, prefix + bytes(4), prefix + data,
+                       (site, replace(site, kind="R_SH_REL32")), BASE + 0x20)
+
+    @pytest.mark.parametrize("kind, left, right, work", [
+        ("R_SH_IND12W", "8ffe", "890a", 0x1020), ("R_SH_DIR8WPN", "89fe", "890a", 0x1020),
+        ("R_SH_DIR8WPL", "d1fe", "d10a", 0x1034),
+    ])
+    def test_r1_2(self, arch, linked, kind, left, right, work):
+        raw, target = (code(arch, "d101 000b 0009 0009 " + word + " 0009") for word in (left, right))
+        self.check(arch, linked, raw, target, (RelocSite(8, kind, "extern", "work"),), work, size=8)
+
+    @pytest.mark.parametrize("kind", ["R_SH_DIR32", "R_SH_REL32"])
+    def test_r1_3(self, arch, linked, kind):
+        raw, target = (code(arch, "b002 0009 000b 0009 " + word + " 000b 0009") for word in ("e000", "e001"))
+        delta = 0x10000 if arch == "sh2_be" else 1
+        work = delta + (BASE + 8 if kind == "R_SH_REL32" else 0)
+        site = make(arch, "elf", raw, relocs=(fx.Reloc(8, "work"),)).relocs_by_section[1][0]
+        self.check(arch, linked, raw, target, (replace(site, kind=kind),), work)
+
+    @pytest.mark.parametrize("kind", ["R_SH_DIR32", "R_SH_REL32"])
+    @pytest.mark.parametrize("size", [8, 12])
+    def test_pool_control(self, arch, linked, kind, size):
+        prefix = code(arch, "d101 000b 0009 0009")
+        value = BASE + 0x20 if kind == "R_SH_DIR32" else 0x18
+        data = value.to_bytes(4, "big" if arch == "sh2_be" else "little")
+        self.check(arch, linked, prefix + bytes(4), prefix + data,
+                   (RelocSite(8, kind, "extern", "work"),), BASE + 0x20, size=size, valid=True)

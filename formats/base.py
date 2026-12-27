@@ -9,6 +9,7 @@ from typing import Iterable, Iterator, Literal, Sequence
 
 from arch import ArchAdapter, PcRelField, get_adapter
 from arch.ppc import relocation_width
+from arch.sh import ShAdapter
 from core.schema import RelocSite, SliceRecord
 
 Endianness = Literal["little", "big"]
@@ -116,7 +117,10 @@ def literal_site(
     end = offset + field.read_width
     if offset < 0 or end > len(section.data) or end > section.size:
         return RelocSite(field.offset, field.kind, "invalid", "missing literal")
-    cell = adapter.mask_relocs(section.data[offset:end], nested)
+    cell = section.data[offset:end]
+    if isinstance(adapter, ShAdapter) and not adapter.valid_literal(cell, nested):
+        return RelocSite(field.offset, field.kind, "invalid", "invalid literal relocation")
+    cell = adapter.mask_relocs(cell, nested)
     encoded = base64.b64encode(cell).decode("ascii")
     return RelocSite(field.offset, field.kind, "literal", f".LC{offset:x}", 0, encoded, tuple(nested))
 

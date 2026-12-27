@@ -277,10 +277,9 @@ class _Ways:
         return None
 
 
-def follow(text: CodeText, *entries: int) -> Reach:
-    """The function at the first of `entries`, by every way that its branches and switches can go.
-    Where ways meet, only what holds on all of them does: code is read again if one that comes back
-    from further down changes that. Other entries are more places that something unknown jumps to."""
+def follow(text: CodeText, *entries: int, include_calls: bool = False) -> Reach:
+    """Follow branches and switches from each entry, revisiting joins when their inputs change.
+    Verification also protects in-slice callees, each with unknown incoming registers."""
     base, end, words, read = text.base, text.end, text.words, text.read
     reach, ways, tables = Reach(entries[0]), _Ways(), {}
     start = DispatchTracker(read, entries[0])
@@ -305,6 +304,8 @@ def follow(text: CodeText, *entries: int) -> Reach:
         if branch and branch.target is not None:
             if branch.kind == "bsr":
                 reach.calls.add(branch.target)
+                if include_calls and base <= branch.target < end:
+                    ways.add(branch.target, (pc, True), start.fresh(branch.target))
             elif base <= branch.target < end:
                 targets.append(branch.target)
             else:

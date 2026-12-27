@@ -152,7 +152,8 @@ class LinkedTarget:
                 continue
             record, address = recorded.get(start), addresses.get(site.offset)
             if site.offset in invalid or site.target_kind == "invalid":
-                found.append(RelocSite(site.offset, site.kind, "invalid", "incompatible instruction"))
+                found.append(site if site.target_kind == "invalid" else
+                             RelocSite(site.offset, site.kind, "invalid", "incompatible instruction"))
                 continue
             if record and address is None:  # it refers to a module that is not at hand
                 found.append(record)
@@ -208,6 +209,8 @@ class LinkedTarget:
         fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}
         for site in sites:
+            if site.target_kind == "invalid":
+                continue
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
             if start + len(mask) > len(code):
                 continue

@@ -1,6 +1,7 @@
 """The adapter for SuperH, SH-2 (big-endian) and SH-4 (little-endian)."""
 from __future__ import annotations
 
+from collections import Counter
 from typing import Literal, Sequence
 
 import capstone
@@ -115,6 +116,11 @@ class ShAdapter(ArchAdapter):
                 found += range(site.offset & ~1, site.offset + width, 2)
         return found
 
+    def valid_literal(self, cell: bytes, sites: Sequence[RelocSite]) -> bool:
+        """Pool cells hold data even when they live in an executable section."""
+        checked = self.checked_sites(cell, 0, sites, executable=False)
+        return all(site.target_kind != "invalid" for site in checked)
+
     def checked_sites(
         self, code: bytes, base: int, sites: Sequence[RelocSite], executable: bool,
     ) -> tuple[RelocSite, ...]:
@@ -122,16 +128,24 @@ class ShAdapter(ArchAdapter):
         if not sites:
             return ()
         text = CodeText(code, base, self.endian)
-        reach = follow(text, base) if executable and text.words else None
+        reach = follow(text, base, include_calls=True) if executable and text.words else None
         instructions = reach.code if reach else set()
         cells = {at for ref in (reach.refs if reach else ())
                  for at in range(ref.address, ref.address + ref.width, 2)}
+        # Count the whole field, even when the linker writes only a few bits of it.
+        spans = [range(s.offset, s.offset + len(self.reloc_field(s.kind, s.offset)[1])) for s in sites]
+        owners = Counter(at for span in spans for at in span)
         checked = []
-        for site in sites:
-            if site.kind not in KINDS:
-                raise ArchError(f"{self.name}: unknown relocation kind {site.kind!r}")
+        for site, span in zip(sites, spans):
             field, width, _ = KINDS[site.kind]
             offset, address = site.offset, base + site.offset
+            if any(owners[at] > 1 for at in span):
+                checked.append(RelocSite(offset, site.kind, "invalid", "overlapping relocations"))
+                continue
+            if site.target_relocs and (site.target_kind == "literal" or field == "pool"):
+                if not self.valid_literal(site.target_const_bytes, site.target_relocs):
+                    checked.append(RelocSite(offset, site.kind, "invalid", "invalid literal relocation"))
+                    continue
             if field in ("branch12", "branch8", "pool"):
                 valid = (executable and not address % 2 and address not in cells
                          and offset + 2 <= len(code) and compatible_field(site.kind, text.words[offset // 2]))
