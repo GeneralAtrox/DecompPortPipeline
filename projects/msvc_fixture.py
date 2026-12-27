@@ -10,6 +10,7 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
+from core.run_scope import compiler_timeout
 from matching.doctor_fixtures import MSVC_ROOT
 from projects.msvc_layout import split_command
 
@@ -113,7 +114,7 @@ def _run(*command: str, folder: Path) -> None:
     env["PATH"] = f"{TOOLS}{os.pathsep}{env.get('PATH', '')}"
     done = subprocess.run(
         command, cwd=folder, env=env, capture_output=True, stdin=subprocess.DEVNULL,
-        timeout=_TIMEOUT_S, check=False, shell=False,
+        timeout=compiler_timeout(_TIMEOUT_S), check=False, shell=False,
     )  # fmt: skip
     if done.returncode:
         raise RuntimeError(f"{command[0]}: {done.stdout.decode('mbcs', 'replace')[-400:]}")

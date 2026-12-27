@@ -18,6 +18,7 @@ from pathlib import Path
 from core.broker import AnalysisBroker
 from core.cleanroom import assert_clean_room_path
 from core.header_compile import HeaderCompiler
+from core.run_scope import compiler_timeout
 from core.stamp import short_temp_dir
 from formats import load_binary, load_object
 from formats.base import BinaryImage
@@ -130,7 +131,7 @@ def _link(sdk: Path, sources: Sequence[str], level: Sequence[str], folder: Path)
     names = [path.name for path in sorted(objects.values())]
     done = subprocess.run(
         [str(linker), *_LINK, "-m", _ENTRY, *names, "stubs.o", "-o", "pair.elf"], cwd=folder,
-        shell=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=_TIMEOUT_S,
+        shell=False, stdin=subprocess.DEVNULL, capture_output=True, timeout=compiler_timeout(_TIMEOUT_S),
     )  # fmt: skip
     if done.returncode:
         raise AdapterError(f"mwldeppc: {(done.stdout + done.stderr).decode('utf-8', 'replace')[-400:]}")

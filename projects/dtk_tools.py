@@ -11,6 +11,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from compilers.registry import CompilerRegistry, load_registry
+from core.run_scope import compiler_timeout
 from matching.linked_target import READ_ONLY_NAMES, WRITABLE_NAMES
 from matching.multi_ver import Toolchain
 from projects.base import AdapterError, GateCheck, read_input, read_sha1_list, sha1_of
@@ -37,7 +38,9 @@ def toolchain(compiler_id: str) -> Toolchain:
     return found.toolchain
 
 
-def _run(program: Path, *arguments: str, cwd: Path | None = None, timeout: float = _TIMEOUT_S) -> str:
+def _run(program: Path, *arguments: str, cwd: Path | None = None, timeout: float | None = None) -> str:
+    if timeout is None:
+        timeout = compiler_timeout(_TIMEOUT_S)
     if not program.is_file():
         raise AdapterError(f"{program} is not here")
     try:
@@ -104,7 +107,7 @@ def ninja_relink(root: Path) -> dict[str, bool]:
     ninja = shutil.which("ninja")
     if ninja is None or not (root / "build.ninja").is_file():
         raise AdapterError("ninja or build.ninja is missing; run the project's configure.py first")
-    _run(Path(ninja), cwd=root, timeout=_BUILD_TIMEOUT_S)
+    _run(Path(ninja), cwd=root, timeout=compiler_timeout(_BUILD_TIMEOUT_S))
     wanted: dict[str, str] = {}
     for path in sorted(root.glob("config/*/build.sha1")):
         wanted |= read_sha1_list(read_input(path))

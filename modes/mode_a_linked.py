@@ -18,6 +18,7 @@ from typing import Callable, Mapping, Sequence
 
 from core.broker_zword import TOOL_ROOTS, ToolRefusedError, vet_tool
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
+from core.run_scope import compiler_timeout
 from core.schema import FastVerifyResult
 from core.stamp import hash_file
 from modes.mode_a_lint import HEADERS, LintPolicy, LintReport, UnitManifest, lint_change
@@ -47,7 +48,7 @@ class LinkStep:
     commands: tuple[tuple[str, ...], ...]
     hash_list: Path
     hash_list_sha256: str
-    timeout_s: float = 600.0
+    timeout_s: float = field(default_factory=lambda: compiler_timeout(600.0))
 
 
 @dataclass(frozen=True)

@@ -16,21 +16,16 @@ from core.symbol_types import Type, symbol_signature
 from matching.starter_body import WRITTEN, draft_parameters, split_head
 from matching.starter_declarator import CALLING, NOT_OUTSIDE, Parameter, is_conversion, read_parameter
 from matching.starter_names import _PLAIN_NAMES, _QUALIFIERS, convention_in, name_for, spelled
-from matching.starter_places import NOTHING, THIS, Draft, Place, places
+from matching.starter_places import NOTHING, THIS, Draft, Place, argument_slots, places
 from matching.starter_signature import _ALLOCATING, Prototype, calling_of, is_operator, shape_of
 from symbols.neutral_names import neutral_name, split_name
 
 _PARAMETER_NAME = re.compile(r"\bparam_\d+\b")
-_PLACE_OF_THIS = r"\(\s*((?:%s)*)([A-Za-z_][\w: ]*?[\s*&]+)(%s)\s*(?:,\s*|(?=\)))"
+_PLACE_OF_THIS = r"\(\s*((?:%s)*\s*)([A-Za-z_][\w: ]*?[\s*&]+)(%s)\s*(?:,\s*|(?=\)))"
 # On the stack it is the first word, whatever registers a draft lists ahead of it.
 _THIS_ON_STACK = re.compile(_PLACE_OF_THIS % (r"[^(),]*\b(?:ecx|edx)\s*,\s*", r"[A-Za-z_]\w*"))
 _NO_FIRST_WORD = re.compile(r"ecx|edx|this|stack_(?!4$)\w+|param_(?!1$)\d+|arg(?!_?0$)\w+")
 _MACHINE_NAME = r"param_\d+|arg_?\d+|stack_[0-9a-f]+"
-_REGISTER = (
-    r"r(?:[0-9]|10)|arm_r[0-3]|(?:aarch64_|arm64_)?x[0-7]|sh[24]?_r[4-7]"
-    r"|a[0-7]|mips(?:32)?_r[4-7]|(?:mips64|r5900)_r(?:[4-9]|1[01])"
-    r"|(?:ppc(?:32|64)?|ppu)_r(?:[3-9]|10)|(?:x86_64_)?r(?:cx|dx|di|si|8|9)"
-)
 _TYPE_WORDS = _QUALIFIERS | _PLAIN_NAMES.keys() | frozenset(
     "union new delete default case switch this operator template register".split()
 )
@@ -106,10 +101,10 @@ def _split_signature(code: str) -> tuple[str, str]:
 
 
 def give_this(code: str, is_on_stack: bool = False, receiver: str = "") -> str:
-    """Make a member function of it: the first parameter becomes `this`. That is one in a register,
-    unless the function has it `is_on_stack`."""
+    """Turn the receiver into `this`, even if the draft lists unrelated registers before it."""
     head, body = _split_signature(code)
-    register = re.compile(_PLACE_OF_THIS % ("(?!)", re.escape(receiver) if receiver else "param_1|ecx"))
+    preceding = r"[^(),]*," if receiver else "(?!)"
+    register = re.compile(_PLACE_OF_THIS % (preceding, re.escape(receiver) if receiver else "param_1|ecx"))
     declared = (_THIS_ON_STACK if is_on_stack else register).search(head)
     if not declared or is_on_stack and _NO_FIRST_WORD.fullmatch(declared[3]):
         return code
@@ -202,10 +197,12 @@ def name_parameters(
     parameter each is: a register that only the draft takes for one has no name and no type of theirs."""
     head, _ = _split_signature(code)
     typed = {name: "int" for name, (at, _) in given.items() if at != THIS and _PARAMETER_NAME.fullmatch(name)}
-    machine = _MACHINE_NAME if arch == "x86_32" else f"{_MACHINE_NAME}|{_REGISTER}"
-    for part in _split_types(head.partition("(")[2].rpartition(")")[0]):
-        if found := re.search(rf"\b({machine})(?:\s*\[.*\])?$", part):
-            typed[found[1]] = part[: found.start()].strip()
+    parts = _split_types(head.partition("(")[2].rpartition(")")[0])
+    listed = [found for part in parts if (found := re.search(r"\b([A-Za-z_]\w*)(?:\s*\[.*\])?$", part))]
+    slots = argument_slots(arch, [*given, *(found[1] for found in listed)])
+    for found in listed:
+        if re.fullmatch(_MACHINE_NAME, found[1], re.IGNORECASE) or found[1].lower() in slots:
+            typed[found[1]] = found.string[: found.start()].strip()
     for old, new in local_names.items():
         code = re.sub(rf"\b{re.escape(old)}\b", new, code)
         typed.pop(old, None)

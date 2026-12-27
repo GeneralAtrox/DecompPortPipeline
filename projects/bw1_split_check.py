@@ -39,6 +39,7 @@ from pathlib import Path
 if not __package__:  # run by its path: the folder above `projects` is what it is imported from
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from core.run_scope import compiler_timeout
 from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from projects.bw1_cli import add_bw1_commands
@@ -247,12 +248,13 @@ def fill_sandbox(sandbox: Path, root: Path, build: str, ref: str | None) -> None
 def dtk_split(dtk: Path) -> Split:
     def split(sandbox: Path) -> str:
         env = {name: value for name, value in os.environ.items() if name != "RUST_LOG"}
+        timeout = compiler_timeout(_PASS_TIMEOUT_S)
         command = [str(dtk), "--no-color", "-L", "info", "coff", "split", "split.yml", "out"]
         try:
             done = subprocess.run(
-                command, cwd=sandbox, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=_PASS_TIMEOUT_S, shell=False)
+                command, cwd=sandbox, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, shell=False)
         except subprocess.TimeoutExpired:
-            raise AdapterError(f"dtk coff split: no answer after {_PASS_TIMEOUT_S:g} s") from None
+            raise AdapterError(f"dtk coff split: no answer after {timeout:g} s") from None
         text = (done.stdout + done.stderr).decode("utf-8", "replace")
         if done.returncode:
             raise AdapterError(f"dtk coff split: exit code {done.returncode}: {text.strip()[-400:]}")

@@ -15,6 +15,7 @@ from core.run_scope import own_key
 from core.stamp import short_temp_dir
 from matching.multi_ver import CompileError
 from matching.starter import pretty_name, synthesize_starter
+from matching.starter_draft import name_parameters
 from matching.starter_names import name_for
 from matching.starter_shape_plants import shape_plants
 from matching.starter_signature import prototype_of
@@ -166,7 +167,7 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
     def starter(arch: str, names: str, header: str = "", symbol: str = "Mix__3HutFii", kind: str = "int32_t") -> str:
         listed = ", ".join(f"{kind} {one}" for one in names.split())
         code = f"int sub_1000({listed}) {{ return g({', '.join(names.split())}); }}"
-        return synthesize_starter(symbol, 0x1000, zword_code=code, header=[header], arch=arch).source_code
+        return synthesize_starter(symbol, 0x1000, zword_code=code, header=[header] if header else [], arch=arch).source_code
 
     member = "struct Hut { int Mix(int a, int b); };"
     static = "struct Hut { static int Mix(int a, int b); };"
@@ -184,6 +185,12 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
         ("sh4_le", "sh_r4 sh_r5 sh_r6"), ("aarch64", "aarch64_x0 aarch64_x1 aarch64_x2"),
         ("arm64", "arm64_x0 arm64_x1 arm64_x2"), ("x86_64", "x86_64_rcx x86_64_rdx x86_64_r8"),
         ("x86_64", "x86_64_rdi x86_64_rsi x86_64_rdx"),
+        ("ARM", "ARM_R0 ARM_R1 ARM_R2"), ("PPC_32", "PPC_R3 PPC_R4 PPC_R5"),
+        ("MIPS32", "MIPS32_R4 MIPS32_R5 MIPS32_R6"), ("mipsel", "r4 r5 r6"),
+        ("mips", "mips_a0 mips_a1 mips_a2"), ("mips32", "mips32_a0 mips32_a1 mips32_a2"),
+        ("arm64_le", "w0 w1 w2"), ("aarch64", "aarch64_w0 aarch64_w1 aarch64_w2"),
+        ("amd64", "amd64_rcx amd64_rdx amd64_r8"), ("x64_win", "x64_rcx x64_rdx x64_r8"),
+        ("X86_64", "X86_64_RCX X86_64_RDX X86_64_R8"), ("x86_64_sysv", "rdi rsi rdx"),
         ("ppc_32", "param_1 param_2 param_3"), ("sh4_le", "this r5 r6"),
     ):
         label = f"{arch} ({names})"
@@ -199,10 +206,37 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
         controls[f"{label}: a static method keeps both arguments"] = "g(a, b)" in free
     wide = starter("x86_64", "rcx rdx r8", member, "?Mix@Hut@@QEAAHHH@Z", "int64_t")
     controls["a Win64 MSVC member keeps its pointer width"] = "g((int64_t)this, a, b)" in wide
-    for arch, names in (("arm", "r3"), ("sh4_le", "ppc_r4 ppc_r5"), ("ppc_32_be", "sh4_r4 sh4_r5")):
-        faults[f"{arch}: a later register is taken for this"] = "this" in starter(arch, names, member)
     for arch, names in (
-        ("ppc_32", "r3 r4 r5 r6 r7 r8 r9 r10 stack_8"),
+        ("arm", "ppc_r3 ppc_r4"), ("arm", "sh4_r4 x0"), ("arm", "arm_sp arm_r13"),
+        ("arm", "sp arm_r4"), ("arm", "r4 r11"), ("arm", "bogus_r0 sparc32_o0"),
+        ("ppc_32", "arm_r0 arm_r1"), ("ppc_32", "r1 r2"), ("ppc_32_be", "sh4_r4 sh4_r5"),
+        ("sh4_le", "ppc_r4 ppc_r5"), ("mips32", "mips32_r29 sp"), ("mipsel", "r8 a4"),
+        ("arm64", "arm_r0 x8"), ("amd64_win", "rdi rsi"),
+    ):
+        label = f"{arch} ({names})"
+        for kind, header in (("member", member), ("static", static)):
+            code = starter(arch, names, header)
+            faults[f"{label}: a non-argument reaches a {kind} parameter"] = "g(value, value2)" not in code
+        wanted = f"g({names.replace(' ', ', ')})"
+        controls[f"{label}: both names survive without a prototype"] = wanted in starter(arch, names)
+        draft = "int f(" + ", ".join(f"int {name}" for name in names.split()) + ") {}"
+        given = {name: (i, 0) for i, name in enumerate(names.split())}
+        faults[f"{label}: foreign names are overwritten"] = name_parameters(draft, ("a", "b"), (), {}, given, arch) != draft
+    for arch, names, wanted in (
+        ("arm", "arm_r0 arm_r2", "(int32_t)this, b"), ("arm", "arm_r2 arm_r0", "b, (int32_t)this"),
+        ("arm", "arm_sp arm_r0 arm_r1", "value, (int32_t)this, a"),
+        ("arm", "r3", "value"), ("ppc", "ppc_r1 r4 r5", "value, a, b"),
+        ("arm64", "x0 w2", "(int32_t)this, b"), ("mips32", "a2", "b"), ("sh2", "r6", "b"),
+        ("amd64", "rcx r8", "(int32_t)this, b"), ("x64", "rdi rdx", "(int32_t)this, b"),
+        ("x86_64_sysv", "rdx rcx", "b, value"), ("x86_64_win", "rdx rcx", "a, (int32_t)this"),
+    ):
+        faults[f"{arch} ({names}): misplaced argument"] = f"g({wanted})" not in starter(arch, names, member)
+    controls["a static argument keeps its slot"] = "g(b, a)" in starter("arm", "r1 r0", static)
+    controls["a later receiver without a prototype"] = "g(arm_sp, (int32_t)this, value)" in starter(
+        "arm", "arm_sp arm_r0 arm_r1"
+    )
+    for arch, names in (
+        ("ppc_32", "r3 r4 r5 r6 r7 r8 r9 r10 stack_8"), ("mips64", "a0 a1 a2 a3 r8 r9 r10 r11 stack_0"),
         ("sh4_le", "r4 r5 r6 r7 stack_0"), ("x86_64", "rcx rdx r8 r9 stack_28"),
     ):
         args = [f"a{i + 1}" for i in range(len(names.split()))]

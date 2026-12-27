@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from core.run_scope import compiler_timeout
 from core.schema import ProjectConfig
 from modes.mode_a_lint import lint_source
 from modes.mode_a_linked import judge_mode_a
@@ -203,7 +204,7 @@ def test_dtk_template_is_relinked_by_ninja_with_the_real_linker(work):
     (work / "build.ninja").write_text(NINJA.format(**programs))
     (work / "configure.py").write_text(CONFIGURE)
     subprocess.run(
-        [ninja], cwd=work, check=True, capture_output=True, timeout=60, shell=False
+        [ninja], cwd=work, check=True, capture_output=True, timeout=compiler_timeout(), shell=False
     )  # fmt: skip
     original = Path(shutil.copy(work / "build/TEST01/main.dol", work / "orig/TEST01"))
     digest = hashlib.sha1(original.read_bytes()).hexdigest()

@@ -74,7 +74,7 @@ def synthesize_starter(
         zword_code = None  # the disassembly says more
     display = pretty_name(symbol_name)
     class_name, _ = split_name(display)
-    arch = arch or ("x86_64" if _WIDE_MEMBER.search(symbol_name) else "x86_32")
+    arch = (arch or ("x86_64" if _WIDE_MEMBER.search(symbol_name) else "x86_32")).lower()
     used: list[str] = []
     parameters = codewarrior_parameters(reference_name or symbol_name)
     prototype = prototype_of(symbol_name, display, header or types)

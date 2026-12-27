@@ -4,7 +4,7 @@ A draft tells where a value comes from: Zword names the register or the stack sl
 Ghidra lists its `param_N` in the order of the calling convention that it guessed. The function's name
 tells how it is really called. On x86-32 both sides are laid out over `ecx`, `edx` and the words of the stack, and
 what stands in one place is one value. A register that is read though nothing is given in it is no
-parameter, and one that is never read leaves no gap. Without any such hint the order has to do.
+parameter. On register ABIs the register identifies its slot even when earlier ones are absent.
 """
 from __future__ import annotations
 
@@ -76,6 +76,7 @@ class Draft:
 
     @staticmethod
     def _by_name(name: str) -> int | None:
+        name = name.lower()
         if name in ("ecx", "edx"):
             return ECX if name == "ecx" else EDX
         found = _STACK.fullmatch(name)
@@ -158,28 +159,82 @@ def _in_registers(laid: Laid, items: list[int]) -> tuple[list[int], list[int]]:
     return registers, [item for item in items if item not in registers]
 
 
-def _receiver(arch: str, name: str) -> bool:
-    """The first integer argument register. In particular, r4 is first on SH and second on PowerPC."""
+def _slots(prefixes: str, *columns: Sequence[str]) -> dict[str, int]:
+    """Each column spells the same sequence of integer argument registers."""
+    return {
+        prefix + name: slot
+        for prefix in ("", *prefixes.split())
+        for column in columns
+        for slot, name in enumerate(column)
+    }
+
+
+def _regs(letter: str, start: int, count: int) -> list[str]:
+    return [f"{letter}{i}" for i in range(start, start + count)]
+
+
+_ARM = _slots("arm_", _regs("r", 0, 4))
+_ARM64 = _slots("aarch64_ arm64_", _regs("x", 0, 8), _regs("w", 0, 8))
+_PPC = _slots("ppc_ ppc32_ ppc64_ ppu_", _regs("r", 3, 8))
+_SH = _slots("sh_ sh2_ sh4_", _regs("r", 4, 4))
+_MIPS = _slots("mips_ mips32_ mips64_ r5900_", _regs("r", 4, 4), _regs("a", 0, 4))
+_MIPS64 = _slots("mips_ mips32_ mips64_ r5900_", _regs("r", 4, 8), _regs("a", 0, 8))
+_WIN64 = _slots("x86_64_ amd64_ x64_", "rcx rdx r8 r9".split())
+_SYSV = _slots("x86_64_ amd64_ x64_", "rdi rsi rdx rcx r8 r9".split())
+
+
+def argument_slots(arch: str, names: Sequence[str]) -> dict[str, int]:
+    """Choose one ABI for the whole draft. Only SysV uses rdi or rsi for arguments."""
+    arch = arch.lower()
     if arch.startswith(("ppc", "powerpc", "ppu", "cell_ppu", "xenon")):
-        return name in ("r3", "ppc_r3", "ppc32_r3", "ppc64_r3", "ppu_r3")
-    if arch.startswith("sh"):
-        return name in ("r4", "sh_r4", "sh2_r4", "sh4_r4")
+        return _PPC
+    if arch.startswith(("sh2", "sh4")) or arch == "sh":
+        return _SH
     if arch.startswith(("arm_64", "arm64", "aarch64")):
-        return name in ("x0", "aarch64_x0", "arm64_x0")
+        return _ARM64
     if arch.startswith("arm"):
-        return name in ("r0", "arm_r0")
-    if arch.startswith(("mips", "r5900")):
-        return name in ("a0", "mips_r4", "mips32_r4", "mips64_r4", "r5900_r4")
-    return arch == "x86_64" and name in ("rcx", "rdi", "x86_64_rcx", "x86_64_rdi")
+        return _ARM
+    if arch.startswith(("mips", "r5900", "n64")):
+        wide = arch.startswith(("mips64", "mips_64", "n64")) or "n64" in arch or "o64" in arch
+        return _MIPS64 if wide else _MIPS
+    if arch.startswith(("x86_64", "amd64", "x64")):
+        if any(tag in arch for tag in ("sysv", "linux", "darwin")):
+            return _SYSV
+        if any(tag in arch for tag in ("win", "msvc")):
+            return _WIN64
+        return _SYSV if any(_SYSV.get(name.lower()) in (0, 1) for name in names) else _WIN64
+    return {}
+
+
+def _register_places(names: Sequence[str], laid: Laid, slots: dict[str, int]) -> list[Place]:
+    """Missing registers leave holes. Stack arguments follow the entire register bank."""
+    items = [THIS] * laid.is_member + [at for at, one in enumerate(laid.parameters) if one.before != "..."]
+    spill = max(slots.values()) + 1
+    found = []
+    for name in names:
+        slot = slots.get(name.lower())
+        if name == "this":
+            slot = 0
+        elif match := _NUMBERED.fullmatch(name):
+            slot = int(match[1]) - 1
+        elif _STACK.fullmatch(name):
+            slot = spill
+            spill += 1
+        at = items[slot] if slot is not None and 0 <= slot < len(items) else NOTHING
+        found.append((at, 0))
+    return found
 
 
 def _in_order(draft: Draft, laid: Laid, arch: str, has_more: bool) -> list[Place]:
-    """Only the order tells: `this` comes first, if the draft has it."""
+    """Keep positional layout for drafts that only list numbered parameters."""
     names, found = draft.names or ["param_1"] * has_more, []
+    slots = argument_slots(arch, names)
+    if slots and any(name != "this" and not _NUMBERED.fullmatch(name) for name in names):
+        return _register_places(names, laid, slots)
     if laid.is_member and names:
         first = names[0]
         on_stack = arch == "x86_32" and _code_of(laid) in ("A", "G")
-        if first in ("this", "param_1") or _receiver(arch, first) or (on_stack and not _NUMBERED.fullmatch(first)):
+        if first in ("this", "param_1") or (on_stack and not _NUMBERED.fullmatch(first)):
             found.append((THIS, 0))
     items = [RESULT] * laid.gives_object
     items += [at for at, one in enumerate(laid.parameters) if one.before != "..."]
@@ -189,6 +244,7 @@ def _in_order(draft: Draft, laid: Laid, arch: str, has_more: bool) -> list[Place
 def places(draft: Draft, laid: Laid, unlisted: Sequence[str] = (), arch: str = "x86_32") -> list[Place]:
     """For each parameter of the draft, and then for each `param_N` that only its body has, which one of
     the function it is."""
+    arch = arch.lower()
     if arch != "x86_32" or draft.has_order:
         found = _in_order(draft, laid, arch, bool(unlisted))
         at_of = {name: draft.of_unlisted(name) for name in unlisted}
