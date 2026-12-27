@@ -4,10 +4,54 @@ from dataclasses import replace
 import pytest
 
 from formats import load_object
+from formats.coff_object import parse_coff_object
+from matching.address_plants import initializer_slice
 from matching.fast_verify import verify_slice
 from matching.plants import _initializer
 from matching.reloc_compare import stated_address
 from projects.bw1_layout import BW1_ROOT
+from tests.binary_fixtures import COFF_TEXT, Sec, Sym, coff_object
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("family", ["_$E", "$L"])
+@pytest.mark.parametrize("offset,valid", [(-1, False), (0, True), (1, False)])
+def test_initializer_same_addend_on_both_sides(family, offset, valid):
+    pair = [initializer_slice(family + i, b"\xc3", "_after", offset) for i in ("1", "2")]
+    assert verify_slice(*pair).verified == valid
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("family", ["_$E", "$L"])
+@pytest.mark.parametrize("branch", ["eb00", "7500", "e800000000", "e900000000", "0f8500000000"])
+def test_initializer_resolves_assembler_branch(family, branch):
+    body = bytes.fromhex(branch)
+
+    def read(number, target):
+        text = Sec(".text", b"\x68\0\0\0\0\xc3" + body + b"\xc3", COFF_TEXT, ((1, 1, 6),))
+        names = [Sym("_f", 1, 0, True), Sym(family + number, 1, 6, True, True),
+                 Sym(target, 1, 6 + len(body), True)]
+        return parse_coff_object(coff_object([text], names)).slice_symbol("_f")
+
+    good = read("1", "_good")
+    assert good.relocs[0].target_relocs[0].target_name == "_good"
+    assert verify_slice(good, read("2", "_good")).verified
+    assert not verify_slice(good, read("2", "_wrong")).verified
+
+
+@pytest.mark.plant
+def test_initializer_branch_beyond_section_cannot_be_proven():
+    pair = [initializer_slice("_$E" + n, b"\xeb\x10", "_after") for n in ("1", "2")]
+    assert not verify_slice(*pair).verified
+
+
+@pytest.mark.plant
+def test_missing_nested_branch_evidence_on_both_sides():
+    pair = [initializer_slice("$L" + n, b"\xeb\x00", "_after") for n in ("1", "2")]
+    stale = [replace(r, relocs=(replace(r.relocs[0], target_relocs=()),)) for r in pair]
+    assert not verify_slice(*stale).verified
+    internal = [initializer_slice("$L" + n, b"\xeb\x00\xc3", "_after", 2) for n in ("1", "2")]
+    assert verify_slice(*internal).verified
 
 
 @pytest.mark.plant

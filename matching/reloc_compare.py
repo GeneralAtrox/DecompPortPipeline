@@ -15,7 +15,7 @@ from typing import Callable, Iterable, Iterator
 
 from arch import ArchAdapter
 from core.schema import RelocSite, SliceRecord
-from formats.base import SCALAR_DELETE, VECTOR_DELETE
+from formats.base import SCALAR_DELETE, VECTOR_DELETE, covered_bytes
 from matching.address_proof import PROVEN, STORAGE, KnownSymbols, prove_by_address
 from matching.jump_tables import ENTRY, REFERENCES, dispatched_tables, is_code_table
 
@@ -113,6 +113,20 @@ def label(site: RelocSite) -> str:
     return f"{site.target_name}{site.addend:+#x}" if site.addend else site.target_name
 
 
+def _proven_extent(site: RelocSite, adapter: ArchAdapter) -> bool:
+    body = site.target_const_bytes
+    if not body or not 0 <= site.addend < len(body):
+        return False
+    if site.target_kind == "code" and adapter.name == "x86_32":
+        # Older slices can lack the destination of an assembler-resolved branch.
+        # Only an internal displacement proves itself from the body alone.
+        covered = covered_bytes(adapter, site.target_relocs)
+        for field in adapter.pcrel_fields(body, 0, site.target_relocs):
+            if not 0 <= field.target < len(body) and not covered.issuperset(field.byte_range):
+                return False
+    return True
+
+
 class RelocComparer:
     """Compares the relocations of one pair of slices.
 
@@ -202,7 +216,8 @@ class RelocComparer:
             if not (left and right and left[1] == right[1] and target.is_local and compiled.is_local
                     and target.target_section == compiled.target_section
                     and target.target_kind == compiled.target_kind and target.addend == compiled.addend
-                    and target.target_const_bytes and compiled.target_const_bytes
+                    and _proven_extent(target, self._target_adapter)
+                    and _proven_extent(compiled, self._compiled_adapter)
                     and (t_address is None or c_address is None or t_address == c_address)):
                 return "unproven: " + wrong
             slot = left[1] == "_$S"

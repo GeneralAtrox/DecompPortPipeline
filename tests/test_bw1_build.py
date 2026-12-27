@@ -5,9 +5,10 @@ import pytest
 
 from core.onboard import open_binary
 from core.schema import ProjectConfig
+from projects.base import AdapterError
 from projects.bw1_adapter import Bw1Adapter
-from projects.bw1_build_plants import NINJA, TREES, build_tables
-from projects.bw1_layout import BW1_ROOT, MAC_BUILDS
+from projects.bw1_build_plants import CONFIGURE, NINJA, TREES, build_tables
+from projects.bw1_layout import BW1_ROOT, MAC_BUILDS, source_trees
 from projects.bw1_ninja import Ninja
 from tests.test_bw1_mac_crosscheck import check, edit, small, totem, with_totem, write
 
@@ -28,6 +29,40 @@ def test_flags_come_from_each_edge(work):
     assert "/nologo" in recipe.flags and "/O1" in recipe.flags
     assert str(work / "include files") in recipe.base_flags
     assert graph.for_unit("BW1W120", "Black/Other.cpp").flags == ("/nologo", "/DVERSION_BW1W120", "/G6")
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("bad", ["", CONFIGURE.replace("audio_version =", "unrelated ="),
+                                  CONFIGURE.replace("log_pch =", "unknown =")])
+def test_unproven_retarget_refused(work, bad):
+    (work / "build.ninja").write_text(NINJA, encoding="utf-8")
+    (work / "configure.py").write_text(bad, encoding="utf-8")
+    graph = Ninja(work, TREES)
+    unit = "LHAudio/File.cpp" if "unrelated" in bad else "Lionhead/Log.cpp"
+    with pytest.raises(AdapterError, match="unproven"):
+        graph.for_unit("BW1W120", unit)
+    assert graph.for_unit("BW1W120", "Black/Other.cpp").compiler == "MSVC/6.5"
+
+
+def test_real_bw1_shared_source_and_module_settings():
+    if not (BW1_ROOT / "build.ninja").is_file():
+        pytest.skip("BW1 checkout unavailable")
+    graph = Ninja(BW1_ROOT, source_trees(BW1_ROOT))
+    game, audio = [graph.for_unit("BW1W110", prefix + "/LHFile/ver3.0/LHFile.cpp")
+                   for prefix in ("Lionhead", "LHAudio")]
+    assert game.source == audio.source and game.unit != audio.unit
+    assert {"/GR-", "/D_GOLD", "/DTARGET_LHFILE"} <= set(game.flags)
+    assert {"/GX", "/DTARGET_LHFILE"} <= set(audio.flags)
+    assert not {"/GR-", "/D_GOLD"} & set(audio.flags) and audio.pch is None
+    assert any("qmixer" in f for f in audio.flags)
+    for build in ("BW1W120", "BW1W130"):
+        log = graph.for_unit(build, "Lionhead/LHLog/ver4.0/LHVersion.cpp")
+        assert log.compiler == "MSVC/7.0" and "/Z7" in log.flags and "/Zi" not in log.flags
+        assert not any(f.startswith(("/FI", "/Yu", "/Fp")) for f in log.flags)
+        bank = graph.for_unit(build, "Lionhead/LHAudio/ver7.0/LHAudioBank.cpp")
+        assert bank.compiler == graph.pch_builder(build, bank).compiler == "MSVC/6.4"
+        assert bank.pch.pch_name == "LHAudioPCH.pch"
+        assert any(r"MSVC\6.4\include" in f for f in bank.flags)
 
 
 def test_real_bw1_all_module_lists_and_hashes():

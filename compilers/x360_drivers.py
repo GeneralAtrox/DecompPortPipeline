@@ -29,7 +29,7 @@ from core.run_scope import compiler_timeout
 from core.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats.coff_object import parse_coff_object
-from formats.coff_ppc import LTCG_MAGIC, is_ltcg
+from formats.coff_ppc import LTCG_MAGIC, is_bigobj, is_ltcg
 from formats.object_unit import ObjectUnit
 from formats.xenon_pdata import MILLICODE_NAMES
 from formats.xenon_pe import LOAD_BASE
@@ -256,7 +256,7 @@ class Stage:
         self, data: bytes, plain: Compiled, functions: set[str], variables: set[str]
     ) -> LinkedUnit:
         functions = functions | MILLICODE_NAMES
-        if data.startswith(LTCG_MAGIC[:4]) and not is_ltcg(data):
+        if data.startswith(LTCG_MAGIC[:4]) and not is_bigobj(data) and not is_ltcg(data):
             raise CompileError("invalid anonymous COFF header or SizeOfData")
         flags = [*_LINK_FLAGS, *(["/LTCG"] if is_ltcg(data) else [])]
         (self.folder / f"{_UNIT}.obj").write_bytes(data)

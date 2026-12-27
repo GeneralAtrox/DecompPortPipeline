@@ -159,6 +159,22 @@ def coff_unit(real=ONE, entry=0, callee="_callee", big=False) -> bytes:
     return coff_object(sections, symbols, big)
 
 
+@pytest.mark.plant
+def test_bigobj_class_id_before_anonymous_payload(work):
+    from formats.coff_ppc import is_ltcg
+
+    data = bytearray(coff_unit(big=True))
+    data[12:28] = bytes.fromhex("c7a1bad1eebaa94baf20faf66aa4dcb8")
+    assert load(work, data).slice_symbol("_f").arch == "x86_32"
+    data[6:8] = b"\xf2\x01"
+    data[28:32] = struct.pack("<I", 4)
+    assert not is_ltcg(bytes(data))
+    data[6:8] = b"\x4c\x01"
+    data[12] ^= 1
+    with pytest.raises(FormatError, match="anonymous COFF"):
+        load(work, data)
+
+
 @pytest.mark.parametrize("big", [False, True])
 def test_coff_slice_resolves_every_reference(work, big):
     unit = load(work, coff_unit(big=big))

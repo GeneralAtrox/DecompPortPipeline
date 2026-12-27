@@ -5,6 +5,7 @@ import ntpath
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from pathlib import Path
 
 from compilers.catalogue import CATALOGUE
@@ -12,7 +13,7 @@ from core.header_escape import change_folders, shown_folders
 from core.schema import PchSpec
 from matching.multi_ver import Toolchain
 from projects.base import AdapterError
-from projects.bw1_layout import WINDOWS_BUILDS, SourceTrees
+from projects.bw1_layout import WINDOWS_BUILDS, CompileTables, SourceTrees
 from projects.ninja_graph import edge_key, read_graph
 
 DEFAULT_UNIT = "Black/Alignment.cpp"
@@ -162,7 +163,9 @@ class Ninja:
             if not source.lower().endswith((".cpp", ".c", ".cxx")):
                 continue
             build = found[1].upper()
-            unit = source.removeprefix("src/")
+            # The same file can be compiled into several libraries with different switches.
+            logical = re.sub(r"^(?:src|obj)/", "", output[found.end():], flags=re.I)
+            unit = source.removeprefix("src/") if builder else logical.rsplit(".", 1)[0] + Path(source).suffix
             values = globals_ | edge.variables | {"in": source, "out": output}
             if "cflags" not in values:
                 continue
@@ -190,15 +193,18 @@ class Ninja:
             else:
                 self.edges.setdefault(build, {})[edge_key(unit)] = recipe
 
+    @cached_property
+    def _config(self) -> CompileTables:
+        return CompileTables(self.root)
+
     def pch_builder(self, build: str, recipe: Recipe) -> Recipe:
         """The PCH producer may have other defines and switches than its consumers."""
         path = next(f[3:] for f in recipe.flags if f.startswith("/Fp"))
+        if builder := self.builders.get((build, edge_key(path))):
+            return builder
         for (old, output), builder in self.builders.items():
             if edge_key(path) == output.replace(old.lower(), build.lower()):
-                if old == build:
-                    return builder
-                if build not in self.edges:
-                    return self._retarget(builder, old, build)
+                return self._retarget(builder, old, build, recipe.unit)
         return recipe
 
     def for_unit(self, build: str, unit: str = DEFAULT_UNIT) -> Recipe:
@@ -206,17 +212,39 @@ class Ninja:
         own = self.edges.get(build, {})
         if key in own:
             return own[key]
-        if own and unit == DEFAULT_UNIT:
-            return next(iter(own.values()))
-        if not own:
-            # configure.py writes one build at a time. Carry the unit's switches
-            # across, substituting only version-specific paths and defaults.
-            for old, recipes in self.edges.items():
-                if key in recipes and old in self.trees and build in self.trees:
-                    return self._retarget(recipes[key], old, build)
-        return _fallback(self.root, build, unit, self.trees[build])
+        for old, recipes in self.edges.items():
+            if key in recipes and old in self.trees and build in self.trees:
+                return self._retarget(recipes[key], old, build)
+        if not self.edges and key.startswith("black/"):
+            return _fallback(self.root, build, unit, self.trees[build])
+        raise AdapterError(f"{build}/{unit}: no proven compile edge")
 
-    def _retarget(self, recipe: Recipe, old: str, new: str) -> Recipe:
+    def _retarget(self, recipe: Recipe, old: str, new: str, consumer: str = "") -> Recipe:
+        unit = consumer or recipe.unit
+        original, wanted = (self._config.settings(unit, build) for build in (old, new))
+        header = next((f[3:] for f in recipe.flags if f.startswith("/Yu")), None)
+        if recipe.compiler != original.compiler or "/" not in original.compiler or "/" not in wanted.compiler:
+            raise AdapterError(f"{old}/{unit}: compiler disagrees with configure.py")
+        if consumer and (not wanted.pch or wanted.pch[0] != header
+                         or edge_key(wanted.pch[1]).removeprefix("src/") != edge_key(recipe.unit)):
+            raise AdapterError(f"{new}/{unit}: wrong PCH producer")
+        # The generated graph can predate a change to a unit's pch= option.
+        # Only add a PCH when the named producer is actually in that graph.
+        add_pch = []
+        pdb = recipe.pdb
+        if not consumer and wanted.pch:
+            name, source, forced = wanted.pch
+            producers = [r for (b, _), r in self.builders.items() if b == old
+                         and edge_key(r.unit) == edge_key(source).removeprefix("src/")
+                         and "/Yu" + name in r.flags and r.compiler == original.compiler]
+            if len(producers) != 1:
+                raise AdapterError(f"{new}/{unit}: no proven producer for {name}")
+            if forced:
+                add_pch.append("/FI" + name)
+            add_pch += ["/Yu" + name, next(f for f in producers[0].flags if f.startswith("/Fp"))]
+            pdb = producers[0].pdb
+        elif not consumer and header:
+            pdb = Path(unit).stem + ".o.pdb"
         before, after = self.trees[old], self.trees[new]
         paths = {path.lower(): after.folders[key] for key, path in before.folders.items()
                  if path and after.folders.get(key)}
@@ -225,21 +253,32 @@ class Ninja:
 
         def swap(text: str) -> str:
             text = pattern.sub(lambda m: paths[m[0].lower()], text.replace(old, new))
-            return re.sub(r"MSVC([\\/])" + re.escape(VERSIONS[old]) + r"(?=[\\/]|$)",
-                          lambda m: "MSVC" + m[1] + VERSIONS[new], text, flags=re.I)
+            return re.sub(re.escape(original.compiler).replace("/", r"([\\/])") + r"(?=[\\/]|$)",
+                          lambda m: wanted.compiler.replace("/", m[1]), text, flags=re.I)
 
         flags = []
+        relative = Path(unit).parent.as_posix() in after.relative
         for flag in recipe.flags:
             if flag.startswith("/DBUILD_VERSION="):
                 flag = f"/DBUILD_VERSION={WINDOWS_BUILDS.index(new)}"
             elif flag.startswith("/DSOURCE_DIRECTORY="):
-                flag = swap(flag.replace("\\\\", "\\")).replace("\\", "\\\\")
-            elif flag == "/Gy" and old == "BW1W100" and recipe.pch:
+                flag = '/DSOURCE_DIRECTORY=""' if relative else swap(flag.replace("\\\\", "\\")).replace("\\", "\\\\")
+            elif not consumer and (flag.startswith(("/Yu", "/Fp")) or (header and flag == "/FI" + header)):
                 continue
+            elif flag == "/Gy" and original.function_sections and not wanted.function_sections:
+                continue
+            elif flag == "/Zi" and wanted.embedded_debug:
+                flag = "/Z7"
+            elif flag == "/Z7" and original.embedded_debug and not wanted.embedded_debug:
+                flag = "/Zi"
             else:
                 flag = swap(flag)
             flags.append(flag)
-        if new == "BW1W100" and recipe.pch and "/Gy" not in flags:
+        flags.extend(map(swap, add_pch))
+        if wanted.function_sections and "/Gy" not in flags:
             flags.append("/Gy")
-        return Recipe(self.root, recipe.unit, swap(recipe.compiler), recipe.executable, tuple(flags),
-                      swap(recipe.source), swap(recipe.path_map), recipe.pdb)
+        if wanted.embedded_debug and "/Z7" not in flags:
+            raise AdapterError(f"{new}/{unit}: debug switch not proven")
+        source = ntpath.basename(recipe.source) if relative else swap(recipe.source)
+        return Recipe(self.root, recipe.unit, wanted.compiler, recipe.executable, tuple(flags),
+                      source, swap(recipe.path_map), pdb)
