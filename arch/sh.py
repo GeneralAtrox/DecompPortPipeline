@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from collections import Counter
-from typing import Literal, Sequence
+from dataclasses import replace
+from typing import Callable, Literal, Sequence
 
 import capstone
 
@@ -36,6 +37,31 @@ KINDS: dict[str, tuple[FieldClass, int, int]] = {
     for width, mask, kinds in rows
     for kind in kinds.split()
 }
+BRANCH_KINDS = {kind for kind, (field, _, _) in KINDS.items() if field in ("branch12", "branch8")}
+MAX_FIELD_WIDTH = max(width for _, width, _ in KINDS.values())
+
+
+def bounded_site(site: RelocSite, at: int, start: int, end: int) -> RelocSite | None:
+    """Rebase an intersecting field. Keep a cut field as evidence at its first visible byte."""
+    if site.kind not in KINDS:
+        raise ArchError(f"unknown SuperH relocation kind {site.kind!r}")
+    stop = at + KINDS[site.kind][1]
+    if stop <= start or at >= end:
+        return None
+    if at < start or stop > end:
+        return RelocSite(max(0, at - start), site.kind, "invalid", "relocation crosses boundary")
+    return replace(site, offset=at - start)
+
+
+def check_literal_boundaries(sites: Sequence[RelocSite], edges: set[int]) -> list[RelocSite]:
+    """An edge may coincide with either end of a field but never split it."""
+    checked = []
+    for site in sites:
+        start = site.offset
+        if not edges.isdisjoint(range(start + 1, start + KINDS[site.kind][1])):
+            site = RelocSite(start, site.kind, "invalid", "relocation crosses literal boundary")
+        checked.append(site)
+    return checked
 
 
 def compatible_field(kind: str, word: int) -> bool:
@@ -107,6 +133,10 @@ class ShAdapter(ArchAdapter):
         _, width, mask = KINDS[kind]
         return offset, mask.to_bytes(width, "big" if self.endian == ">" else "little")
 
+    def mask_relocs(self, code: bytes, relocs: Sequence[RelocSite]) -> bytes:
+        # A boundary error has no complete field in this slice and must never erase bytes.
+        return super().mask_relocs(code, [s for s in relocs if s.target_kind != "invalid"])
+
     def _data_offsets(self, relocs: Sequence[RelocSite]) -> list[int]:
         """Halfwords that hold a relocated constant, so that they are no instructions."""
         found = []
@@ -121,17 +151,47 @@ class ShAdapter(ArchAdapter):
         checked = self.checked_sites(cell, 0, sites, executable=False)
         return all(site.target_kind != "invalid" for site in checked)
 
+    def _branch_targets(
+        self, text: CodeText, sites: Sequence[RelocSite], resolve: Callable[[str], int | None] | None,
+    ) -> dict[int, tuple[int, ...]]:
+        """Object displacements are placeholders. In an image protect the encoded edge too."""
+        targets = {}
+        for site in sites:
+            pc = text.base + site.offset
+            if pc >= text.end or pc % 2 or site.kind not in BRANCH_KINDS or site.target_kind == "invalid":
+                continue
+            if site.target_kind == "self":
+                anchor = text.base
+            else:
+                anchor = resolve(site.target_name) if resolve else None
+            if anchor is None:
+                continue
+            dest = (anchor + site.addend) & 0xFFFFFFFF
+            if dest % 2 or not text.base <= dest < text.end:
+                continue
+            branch = branch_of(text.words[site.offset // 2], pc)
+            if branch and branch.target is not None:
+                targets[pc] = (dest, branch.target) if resolve and branch.target != dest else (dest,)
+        return targets
+
     def checked_sites(
         self, code: bytes, base: int, sites: Sequence[RelocSite], executable: bool,
+        *, resolve: Callable[[str], int | None] | None = None,
     ) -> tuple[RelocSite, ...]:
         """Never let a data mask declare the instructions it would erase to be data."""
         if not sites:
             return ()
         text = CodeText(code, base, self.endian)
-        reach = follow(text, base, include_calls=True) if executable and text.words else None
+        reach = None
+        if executable and text.words:
+            targets = self._branch_targets(text, sites, resolve)
+            reach = follow(text, base, include_calls=True, relocated=targets)
         instructions = reach.code if reach else set()
-        cells = {at for ref in (reach.refs if reach else ())
-                 for at in range(ref.address, ref.address + ref.width, 2)}
+        refs = [r for r in reach.refs if r.width] if reach else []
+        cells = {at for r in refs for at in range(r.address, r.address + r.width, 2)}
+        boundaries = {edge - base for r in refs for edge in (r.address, r.address + r.width)}
+        if boundaries:
+            sites = check_literal_boundaries(sites, boundaries)
         # Count the whole field, even when the linker writes only a few bits of it.
         spans = [range(s.offset, s.offset + len(self.reloc_field(s.kind, s.offset)[1])) for s in sites]
         owners = Counter(at for span in spans for at in span)
@@ -139,6 +199,9 @@ class ShAdapter(ArchAdapter):
         for site, span in zip(sites, spans):
             field, width, _ = KINDS[site.kind]
             offset, address = site.offset, base + site.offset
+            if site.target_kind == "invalid":
+                checked.append(site)
+                continue
             if any(owners[at] > 1 for at in span):
                 checked.append(RelocSite(offset, site.kind, "invalid", "overlapping relocations"))
                 continue

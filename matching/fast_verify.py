@@ -25,7 +25,7 @@ from matching.address_proof import KnownSymbols
 from matching.alignment import Alignment, Listing, MismatchClass, align, diff_lines
 from matching.linked_target import SMALL_DATA_KIND, SMALL_DATA_REGISTERS, LinkedTarget, small_data_register
 from matching.mismatch import semantic_excess
-from matching.reloc_compare import RelocComparer
+from matching.reloc_compare import RelocComparer, stated_address
 
 UNRESOLVED = "unresolved"  # `LinkedTarget`'s name for a field that gives no address
 MAX_NOTES = 8
@@ -53,14 +53,12 @@ class _Side:
         if is_code and record.arch == "ppc_32_be":
             self.relocs = tuple(checked_instruction_sites(self.code, self.relocs, linked=record.linked))
         if isinstance(adapter, ShAdapter):
-            self.relocs = adapter.checked_sites(self.code, record.va, self.relocs, is_code)
+            self.relocs = adapter.checked_sites(self.code, record.va, self.relocs, is_code,
+                                                resolve=stated_address if record.linked else None)
         self.masked = self._without_fields(self.code)
 
     def _without_fields(self, code: bytes) -> bytes:
-        sites = self.relocs
-        if isinstance(self.adapter, ShAdapter):
-            sites = [s for s in sites if s.target_kind != "invalid"]
-        masked = bytearray(self.adapter.mask_relocs(code, sites))
+        masked = bytearray(self.adapter.mask_relocs(code, self.relocs))
         for site in self.relocs:
             if site.kind == SMALL_DATA_KIND:  # rA is the linker's too; _register_problem checks it
                 masked[(site.offset & ~3) + 1] &= ~31 & 0xFF

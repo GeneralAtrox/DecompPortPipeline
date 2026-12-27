@@ -9,7 +9,7 @@ from typing import Iterable, Iterator, Literal, Sequence
 
 from arch import ArchAdapter, PcRelField, get_adapter
 from arch.ppc import relocation_width
-from arch.sh import ShAdapter
+from arch.sh import ShAdapter, bounded_site
 from core.schema import RelocSite, SliceRecord
 
 Endianness = Literal["little", "big"]
@@ -210,10 +210,18 @@ class BinaryImage:
         if section.executable or sites or fixups:
             adapter = get_adapter(self.arch)
             taken = covered_bytes(adapter, sites)
-            sites += [site for site in fixups if taken.isdisjoint(covered_bytes(adapter, [site]))]
+            sites += [site for site in fixups
+                      if site.target_kind == "invalid" or taken.isdisjoint(covered_bytes(adapter, [site]))]
         if section.executable:
             taken = covered_bytes(adapter, sites)
             for field in adapter.pcrel_fields(code, va, sites, linked=True):
+                # A compiled load may already have supplied the cell. Its image fixups
+                # still have to fit the cell, even when it is beyond the function.
+                if self.fixups and isinstance(adapter, ShAdapter) and field.read_width:
+                    nested = self.fixups_in(field.target, field.read_width)
+                    if any(site.target_kind == "invalid" for site in nested):
+                        sites.append(RelocSite(field.offset, field.kind, "invalid", "cut literal fixup"))
+                        continue
                 if field.inside(va, size) or not taken.isdisjoint(field.byte_range):
                     continue
                 if field.read_width:
@@ -236,6 +244,9 @@ class BinaryImage:
         """Recorded relocations of a range, with offsets from its start."""
         low = bisect.bisect_left(self.fixups, va - _LONGEST_FIELD + 1, key=lambda item: item[0])
         high = bisect.bisect_left(self.fixups, va + size, key=lambda item: item[0])
+        if self.arch in ("sh2_be", "sh4_le"):
+            return [item for address, site in self.fixups[low:high]
+                    if (item := bounded_site(site, address, va, va + size))]
         found = []
         end = va
         for address, site in self.fixups[low:high]:

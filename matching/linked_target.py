@@ -31,8 +31,7 @@ _LOW = "R_PPC_ADDR16_LO"
 _UNKNOWN = "unresolved"
 # The sections that a linker reaches through each register of small data.
 _SMALL_DATA_BANKS = {2: frozenset({".sdata2", ".sbss2"}), 13: frozenset({".sdata", ".sbss"})}
-# Offsets in the thread's block, which `fs` leads to. The C run-time defines the names, and no map
-# lists them.
+# Offsets in the thread's block, defined by the C run-time.
 _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
 
 
@@ -52,8 +51,7 @@ class LinkedTarget:
     """
 
     def __init__(
-        self,
-        image: BinaryImage,
+        self, image: BinaryImage,
         symbols: Mapping[str, int | Collection[int]] | None = None,
         sections: Mapping[str, tuple[int, int]] | None = None,
         inferred: Mapping[str, int] | None = None,
@@ -92,9 +90,7 @@ class LinkedTarget:
                 self._vas_of.setdefault(name, {offset})
         self._bases = _small_data_bases(image, self._vas_of) if image.arch == "ppc_32_be" else {}
 
-    def slice_for(
-        self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None
-    ) -> SliceRecord:
+    def slice_for(self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None) -> SliceRecord:
         """Resolve the compiled sites in an independently sized target."""
         name = compiled.symbol_id
         va = self._address_of(name) if va is None else va
@@ -108,14 +104,17 @@ class LinkedTarget:
         relocs = compiled.relocs
         if isinstance(self._adapter, ShAdapter):
             relocs = self._adapter.checked_sites(compiled.raw_bytes, compiled.va, relocs, compiled.executable)
-            relocs = self._adapter.checked_sites(code, va, relocs, section.executable)
+            relocs = self._adapter.checked_sites(code, va, relocs, section.executable,
+                                                 resolve=lambda key: self._address_of(key, strict=False))
         sites = self._describe_all(relocs, code, va, range(va, va + size), name,
                                    data=data, candidate=compiled.raw_bytes)
         return self.image.slice_va(va, size, name, sites)
 
-    def _address_of(self, name: str) -> int | None:
+    def _address_of(self, name: str, *, strict: bool = True) -> int | None:
         vas = self._vas_of.get(name, ())
         if len(vas) > 1:
+            if not strict:
+                return None
             raise FormatError(f"{name} is at {len(vas)} addresses; say which one is meant")
         return next(iter(vas), stated_address(name))
 
@@ -148,7 +147,7 @@ class LinkedTarget:
         strays = self._strays(sites, addresses, outside) if self._inferred or outside else {}
         for site in sites:
             start, mask = self._adapter.reloc_field(site.kind, site.offset)
-            if start + len(mask) > len(code):
+            if start >= len(code) or (start + len(mask) > len(code) and site.target_kind != "invalid"):
                 continue
             record, address = recorded.get(start), addresses.get(site.offset)
             if site.offset in invalid or site.target_kind == "invalid":
