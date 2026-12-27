@@ -11,9 +11,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal
 
-from matching.cxx_source import ASSIGNMENTS, Range, SourceError, Stmt
+from matching.cxx_source import ASSIGNMENTS, BUILTIN, Range, SourceError, Stmt
 from matching.cxx_types import TypedFunction
-from modes.lint_text import Finding, blanked, comments, functions, joined, line_of, views, words_of
+from modes.lint_text import Finding, Word, blanked, closing, comments, functions, joined, line_of, views, words_of
 
 Tier = Literal["ban", "match_only", "content", "control"]
 _SCALAR = re.compile(r"(?:(?:unsigned|signed|short|long|int|char|float|double|bool|__int\d+)\s*)+\**$")
@@ -125,6 +125,31 @@ def _body(fn: TypedFunction, scope: str, start_line: int) -> Iterator[_Steer]:
                 yield mark("identical-arms", node.op, " ".join(left))
 
 
+def _pointer_return(words: list[Word], begin: int, opening: int) -> bool:
+    """A pointer-returning definition or prototype, before the function's name."""
+    if opening >= len(words) or words[opening].text != "(" or not words[opening - 1].text.isidentifier():
+        return False
+    head = [w.text for w in words[begin:opening - 1]]
+    if "*" not in head or "=" in head or "," in head:
+        return False
+    end = closing(words, opening)
+    after = end + 1
+    while after < len(words) and words[after].text in ("const", "noexcept", "override", "final"):
+        after += 1
+    if after >= len(words):
+        return False
+    if words[after].text == "{":
+        return True
+    # A direct initializer such as s_hw(0) is still storage.
+    params = words[opening + 1:end]
+    return words[after].text == ";" and (
+        not params or params[0].text in BUILTIN
+        or len(params) > 1 and params[0].text.isidentifier() and (
+            params[1].text.isidentifier() or params[1].text in ("*", "&", "::")
+        )
+    )
+
+
 def _scan(source: str) -> Iterator[_Steer]:
     source = joined(source)
     for view in views(blanked(source)):
@@ -172,7 +197,8 @@ def _scan(source: str) -> Iterator[_Steer]:
                 name.endswith("_cast") for name in prefix
             )
             static = "static" in prefix or "static" in suffix
-            tier = "ban" if not cast and (not scope or static) else "match_only"
+            returns_pointer = not scope and _pointer_return(words, begin, i + 1 + len(suffix))
+            tier = "ban" if not cast and not returns_pointer and (not scope or static) else "match_only"
             yield _Steer(tier, "volatile", line, scope, " ".join(suffix))
 
 

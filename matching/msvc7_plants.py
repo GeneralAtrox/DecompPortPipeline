@@ -82,6 +82,9 @@ def modern_plants() -> PlantReport:
         "side effects in place": any("++" in e[2] and "+=" in e[2]
                                      for edits in reg_swap(_function("p[x++] = p[x++] + n;return x;")) for e in edits),
     }
+    for init in ("int k=0, y=0", "int* y=p", "int (y)=0"):
+        fn = _function("int* p=&x; int y=x; for(" + init + ";n>0;--n){++y;} return y+y;")
+        faults["barrier shadows " + init] = any(loop.local_ref_barrier(fn))
     large = replace(_REPORT, diff_lines=tuple(s.replace("0x80", "0x84") for s in _REPORT.diff_lines))
     local = "int f(int x) { int y=x; return y+y; }"
     search = Steerer("f", "x86_32", "msvc7.1")
@@ -102,6 +105,7 @@ def modern_plants() -> PlantReport:
         (loop.bit_test, "return (x & (1 << n)) != 0;", "(bool)((x >> n) & 1)"),
         (loop.bit_test, "return (bool)((x >> n) & 1);", "(x & (1 << n)) != 0"),
         (loop.local_ref_barrier, "int y=x; y+=n;return y;", "int& ref = y;"),
+        (loop.local_ref_barrier, "int y=x; for(int k=y;k<n;++k){y+=k;} return y;", "for(int k=ref;"),
         (reg_swap, "x = x + n;return x;", "x += n;"),
     ):
         fn = _function(body)

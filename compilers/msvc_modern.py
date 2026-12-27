@@ -149,7 +149,7 @@ def _entry_read(decoder: cs.Cs, code: bytes, start: int) -> bool:
             continue
         reads, writes = ins.regs_access()
         left, _, right = ins.op_str.partition(", ")
-        clear = left == right and ins.mnemonic in ("xor", "sub")
+        clear = left == right and ins.mnemonic in ("xor", "sub", "sbb")
         save = (ins.mnemonic == "mov" and re.search(r"\[e[bs]p\b", left)
                 and right in ("ebx", "esi", "edi"))
         if not clear and not save and any(_ENTRY.get(ins.reg_name(r)) in live for r in reads):

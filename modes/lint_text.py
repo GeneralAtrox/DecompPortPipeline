@@ -32,7 +32,7 @@ _POINTER = re.compile(
     r"((?:[*&]\s*(?:(?:const|volatile)\b\s*)*)+)([A-Za-z_]\w*)\s*(?=[=;,)\[:({])"
 )
 _PLAIN = re.compile(
-    r"(?:^|(?<=[;{}(,:]))\s*([A-Za-z_]\w*(?:\s+(?:char|int|short|long))*)\s+([A-Za-z_]\w*)\s*(?=[=;,)\[])"
+    r"(?:^|(?<=[;{}(,:]))\s*([A-Za-z_]\w*(?:\s+(?:char|int|short|long))*)\s+([A-Za-z_]\w*)\s*(?=[=;,)\[({])"
 )
 
 

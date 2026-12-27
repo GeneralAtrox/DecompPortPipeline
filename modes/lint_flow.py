@@ -33,8 +33,8 @@ class _Casts:
         self.words = expanded(self.words, facts, self._selves())
         self.selves = self._selves()
         for name in self.selves:
-            base, depth = function.pointers.get(name, ("", 0))
-            if depth == 1 and is_raw(base):
+            base, depth = known_type(function, [name], members) or ("", -1)
+            if depth == 1 and is_raw(base) or depth == 0 and is_integer(base):
                 self.aliases.add(name)
 
     def _selves(self) -> frozenset[str]:
@@ -49,7 +49,9 @@ class _Casts:
                 star = at - 2
                 while self.word(star) in ("const", "volatile"):
                     star -= 1
-                is_start = word.text == "=" or self.word(star) == "*"
+                base = self.function.values.get(self.word(at - 1))
+                direct = base and is_integer(base) and self.word(star) == base.split()[-1]
+                is_start = word.text == "=" or self.word(star) == "*" or direct
                 if is_start and _NAME.fullmatch(self.word(at - 1)):
                     chain, end = self._operand(at + 1)
                     if not chain or self.word(end) not in (";", ",", ")", "}"):
@@ -182,9 +184,9 @@ class _Casts:
         is_read = self.word(start - 1) == "*" and not re.match(r"[\w)\]]", self.word(start - 2))
         is_wrapped = False
         while self.word(end) == ")" and self.word(start - 1) == "(" and not is_read:
-            start, end, is_wrapped = start - 1, end + 1, True
-            if _NAME.fullmatch(self.word(start - 1)) and self.word(start - 1) != "return":
+            if _NAME.fullmatch(self.word(start - 2)) and self.word(start - 2) != "return":
                 break
+            start, end, is_wrapped = start - 1, end + 1, True
             is_read = self.word(start - 1) == "*" and not re.match(r"[\w)\]]", self.word(start - 2))
         return start, end, is_wrapped, is_read
 
@@ -223,18 +225,29 @@ class _Casts:
             yield from self._overlay(at)
         for at, word in enumerate(self.words):
             is_alias = word.text in self.aliases and self.word(at - 1) not in (".", "->")
-            if is_alias and self.word(at + 1) in ("+", "-", "[", "+=", "-="):
-                if self._terms(at + 2) == (True, False):  # `dst += 1` may be a loop that copies
-                    is_step = self.word(at + 1).endswith("=") and not self._is_far(word.text, at + 2)
-                    severity = "review" if is_step else "ban"
-                    text = f"{word.text} is an object as bytes, with a number added"
-                    yield self._finding(word, text, severity)
-                elif word.text in self.selves and (fixed := self._fixed(self._sum(at + 2))):
-                    yield self._finding(word, f"{word.text} is `this` as bytes, and {fixed[0]} is added")
+            if is_alias:
+                yield from self._alias_offset(at, word)
             if word.text == "this" and self.word(at + 1) == "-":
                 chain, _ = self._operand(at + 2)
                 if len(chain) > 1 and chain[-1] == "(":
                     yield self._finding(word, "this - a call")
+
+    def _alias_offset(self, at: int, word: Word) -> Iterator[Finding]:
+        """Treat a stored address like a cast, including reversed sums and wrapped aliases."""
+        _, end, _, read = self._around(at, at + 1)
+        op = self.word(end)
+        if op in ("[", "+=", "-=") and not read:
+            fixed = self._fixed(self._sum(end + 1))
+            number = self._terms(end + 1) == (True, False)
+        else:
+            fixed = self._fixed_offset(at, at + 1)
+            number = self._offset(at, at + 1) == "number"
+        if number:
+            step = op in ("+=", "-=") and word.text not in self.function.values
+            severity = "review" if step and not self._is_far(word.text, end + 1) else "ban"
+            yield self._finding(word, f"{word.text} is an object address with a number added", severity)
+        elif word.text in self.selves and fixed:
+            yield self._finding(word, f"{word.text} is `this` as bytes, and {fixed[0]} is added")
 
     def _is_far(self, name: str, at: int) -> bool:
         """Whether the number at `at` takes a pointer to `this` further than a loop's step."""
@@ -292,11 +305,24 @@ class _Casts:
 
     def _address_in_a_number(self, at: int, inner: int, stars: int) -> Iterator[Finding]:
         """`*(int*)(p + 0x24)`, where `p` is an integer."""
-        if not stars or self.word(inner) != "(" or not _NAME.fullmatch(self.word(inner + 1)):
+        if not stars or self.word(inner) != "(":
             return
-        name = self.word(inner + 1)
+        start = inner + 1
+        if _NUMBER.fullmatch(self.word(start)) and self.word(start + 1) == "+":
+            start += 2
+        # Only a bare name, possibly wrapped. A nested cast has its own judgment.
+        pos = start
+        while self.word(pos) == "(":
+            pos += 1
+        name, end = self.word(pos), pos + 1
+        if not _NAME.fullmatch(name) or name in self.aliases:
+            return
+        for _ in range(pos - start):
+            if self.word(end) != ")":
+                return
+            end += 1
         kind = known_type(self.function, [name], self.members)
-        if self.word(inner + 2) in ("+", "-") and self._terms(inner + 3) == (True, False):
+        if self._offset(start, end) == "number":
             if kind and not kind[1] and is_integer(kind[0]):
                 yield self._finding(self.words[at], f"the number {name} is used as an address")
             elif kind and kind[1] == 1 and not is_raw(kind[0]):

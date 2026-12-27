@@ -177,6 +177,8 @@ def run_compiler_plants() -> PlantReport:
     odd = _calls("8b08", "8b0b", "8b0e", "8b0f")
     normal = _calls("8b01", "8b02", "5356578bf18b06", "33c08b08", "8bd98b03")
     faults["saves, clears and fastcall imply /GL"] = bool(ltcg_probe(image(normal, odd)))
+    faults["carry mask implies /GL"] = ltcg_probe(_calls("39d119c0")) != 0.0  # cmp ecx, edx; sbb eax, eax
+    controls["sbb reads distinct registers"] = ltcg_probe(_calls("39d119d8")) == 1.0
     faults["x64 ABI implies /GL"] = bool(ltcg_probe(image(odd, b"", "x86_64")))
     controls["XBE custom register arguments"] = ltcg_probe(_xbe(odd)) == 1.0
     controls["mixed PE entry registers"] = ltcg_probe(image(_calls("8b0b", "8b02"), b"")) == 0.5

@@ -116,6 +116,26 @@ def _steer_plants() -> PlantReport:
         )
         offsets = [f.severity for f in lint_source(source).findings if f.rule == "offset-cast"]
         faults["offset " + expr] = set(offsets) != {"ban"}
+    pointer = "char* p = (char*)this; "
+    integer = "uintptr_t u = (uintptr_t)this; "
+    for body in (
+        pointer + "return *(int*)((p) + 0x24);", pointer + "return *(int*)(0x24 + p);",
+        integer + "return *(int*)((u) + 0x24);", integer + "return *(int*)(0x24 + u);",
+        "uintptr_t u((uintptr_t)this); return *(int*)(u + 0x24);",
+        "uintptr_t u{(uintptr_t)this}; return *(int*)(u + 0x24);",
+        "uintptr_t u((uintptr_t)this); u += 4; return *(int*)u;",
+        "uintptr_t u{(uintptr_t)this}; u -= 4; return *(int*)u;",
+        integer + "u += 0x24; return *(int*)u;", integer + "u -= 0x24; return *(int*)u;",
+    ):
+        report = lint_source("int T::get() { " + body + " }")
+        faults[body] = not any(f.rule == "offset-cast" for f in report.bans)
+    for expr in ("(u) + 0x24", "0x24 + u"):
+        report = lint_source("int get(uintptr_t u) { return *(int*)(" + expr + "); }")
+        faults[expr] = not any(f.rule == "offset-cast" for f in report.bans)
+    for body in (pointer + "return (p) + n;", pointer + "return p + sizeof(T);",
+                 integer + "u += n; return (char*)u;", "return buf + 0x10;", "return 0x10 + buf;"):
+        controls[body] = lint_source("char* T::get(char* buf, int n) { " + body + " }").passed
+    controls["arr[i]"] = lint_source("int get(int* arr, int i) { return arr[i]; }").passed
     for expr in ("(char*)(buf + 0) + 3", "(char*)(this ? buf : buf) + 3",
                  "(char*)this + n", "(char*)this + sizeof(T)", "buf + 0x24"):
         source = "char* T::get(char* const buf, int n) { return " + expr + "; }"
@@ -124,12 +144,17 @@ def _steer_plants() -> PlantReport:
     starter = "int f(int x) { return x; }"
     for source in (
         "volatile int g;", "int f(){static volatile int g; return g;}",
+        "static volatile unsigned int* s_hw;", "volatile unsigned int* s_hw(0);",
+        "volatile int g = read();", "volatile int values[4];",
         "void f(){ x = a; x = b; }", "void f(){if(c){use(x);}else use(x);}",
         "int f(){return c ? x : (x);}", "void f(){__assume(x);}",
     ):
         faults[source] = classify_steers(starter, source) != "ban" or not ban_findings(source)
     for source in (
         "int f(int x){volatile int y = x; return y;}", "int f(int* p){return *(volatile int*)p;}",
+        "volatile unsigned int* get_hw() { return (volatile unsigned int*)0x40000000; }",
+        "volatile unsigned int* get_hw();", "static volatile unsigned int* get_hw(int index);",
+        "volatile unsigned int* T::get_hw() const { return hw; }",
         "int f(int x){int& r = x; return r;}", "int f(int x){int t = x; return t;}",
     ):
         faults[source] = classify_steers(starter, source) != "match_only" or not has_match_only_steer(starter, source)

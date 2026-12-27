@@ -78,18 +78,39 @@ def bit_test(fn: TypedFunction) -> Iterator[Edits]:
             yield [fn.edit(node.lo, node.hi, template.format(fn.span(*value), amount))]
 
 
+def _for_names(fn: TypedFunction) -> set[str]:
+    """Names a for-init can hide, including declarators the simple reader cannot type."""
+    names = set()
+    for stmt in fn.statements():
+        if stmt.kind != "for":
+            continue
+        parts = fn.split(*stmt.cond, ";")
+        if not parts:
+            continue
+        lo, hi = parts[0]
+        if declared := fn._declarators(lo, hi):
+            names.update(name for name, *_ in declared)
+        elif lo + 1 < hi and fn.toks[lo].kind == "name" and fn.word(lo + 1) != "=":
+            # e.g. int (y)=0. Leave an ambiguous declarator alone.
+            for start, end in fn.split(lo, hi, ","):
+                lhs, *_ = fn.split(start, end, "=") or [(start, end)]
+                names.update(fn.word(i) for i in range(*lhs) if fn.toks[i].kind == "name")
+    return names
+
+
 def local_ref_barrier(fn: TypedFunction) -> Iterator[Edits]:
     """Bind one multi-use scalar local. Do not cross a label or rewrite a shadowed name."""
     statements = list(fn.statements())
     if any(stmt.kind == "label" or fn.word(stmt.lo) == "goto" for stmt in statements):
         return
+    for_names = _for_names(fn)
     for block in fn.blocks():
         for stmt in block.kids:
             decl = fn.declared(stmt)
             if len(decl) != 1:
                 continue
             name, kind, _ = decl[0]
-            if set(kind.split()) - (_INTEGER | {"float", "double"}):
+            if name in for_names or set(kind.split()) - (_INTEGER | {"float", "double"}):
                 continue
             if any(fn.word(i) in ("const", "volatile", "static", "register", "extern")
                    for i in range(stmt.lo, stmt.hi)):
