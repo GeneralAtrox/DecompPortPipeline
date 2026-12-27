@@ -28,12 +28,16 @@ class SplitPass:
 
     @property
     def is_clean(self) -> bool:
-        return self.complete and not (self.wrote or self.discovered or self.changed)
+        """Whether it left the config alone. What it only discovered does not count: the next pass reads the same bytes,
+        so it finds the same, and ninja does not split again."""
+        return self.complete and not (self.wrote or self.changed)
 
     def __str__(self) -> str:
         said = [f"{count} functions discovered in {module}" for module, count in self.discovered]
         said += [f"`Writing updated {name}`" for name in self.wrote]
         said += [f"changed {name}" for name in self.changed]
+        if said and self.is_clean:
+            said.append("nothing written")
         if not self.complete:
             said.append("the output is not that of a complete split")
         return "; ".join(said) or "nothing discovered, nothing written"
@@ -84,8 +88,7 @@ def is_inherited(passes: Sequence[SplitPass], base: Sequence[SplitPass]) -> bool
             continue
         if n >= len(base):
             return False
-        counts = dict(base[n].discovered)
-        if not set(one.wrote) <= set(base[n].wrote) or any(count > counts.get(module, 0) for module, count in one.discovered):
+        if not set(one.wrote) <= set(base[n].wrote):
             return False
         if not all(name in base[n].edits and edits.is_part_of(base[n].edits[name]) for name, edits in one.edits.items()):
             return False

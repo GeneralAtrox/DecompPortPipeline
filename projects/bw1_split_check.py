@@ -3,9 +3,10 @@
 
 dtk writes what its analysis finds back into symbols.txt and splits.txt, and ninja splits again after every such
 write. A size that leaves stale bytes behind a function (`CreateSaveGameFiles` with 0x2B of its 0x30) makes dtk take
-them for code again and again: no pass ends clean, and CI runs into its time limit. So a second pass has to find
-nothing and write nothing. The first may write: it only tidies what was edited by hand. A third one after a bad second
-tells symbols that settle late from those that never do; both fail.
+them for code again and again: no pass ends clean, and CI runs into its time limit. So a second pass has to write
+nothing and change nothing. The first may: it only tidies what was edited by hand. Functions that a later pass discovers
+without writing them are named and do not fail: the config is as it was, so nothing splits again. A third pass after a
+bad second tells symbols that settle late from those that never do; both fail.
 
 With --base, a fault that the split of the merge base has too, change for change, is not the change's: it is named, and
 does not fail. (BW1W130 at fad588713 only settles in its third pass.) A change that works on some units may then not edit

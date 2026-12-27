@@ -90,14 +90,15 @@ _LATE = {"s.txt": "A2\nB\nC\nD\n"}  # what the second pass of the merge base mak
 
 
 def excuses(change: dict[str, str], base: dict[str, str] = _LATE, before: dict[str, str] | None = None, wrote: bool = True,
-            base_before: dict[str, str] | None = None) -> bool:
-    """Whether the base's second pass excuses the change's. Both name the files that the pass changed, and what to."""
-    def passes(files: dict[str, str], own: dict[str, str]) -> list:
+            base_before: dict[str, str] | None = None, found: int = 0) -> bool:
+    """Whether the base's second pass excuses the change's. Both name the files that the pass changed, and what to.
+    `found` are the functions that only the change's discovers."""
+    def passes(files: dict[str, str], own: dict[str, str], found: int = 0) -> list:
         old = {name: text.encode() for name, text in ({"s.txt": _LIST, "splits.txt": _SPLITS} | own).items()}
         new = old | {name: text.encode() for name, text in files.items()}
-        return [read_pass(output(), old, old), read_pass(output(wrote=wrote), old, new)]
+        return [read_pass(output(), old, old), read_pass(output(found, wrote), old, new)]
 
-    return is_inherited(passes(change, before or {}), passes(base, base_before or {}))
+    return is_inherited(passes(change, before or {}, found), passes(base, base_before or {}))
 
 
 def _kind(before: bytes, after: bytes) -> str:
@@ -167,10 +168,12 @@ def inheritance() -> tuple[dict[str, bool], dict[str, bool]]:
         "the base's edit twice": excuses({"s.txt": "A2\nB\nC\nA2\nB\n"}, before={"s.txt": "A\nB\nC\nA\nB\n"}),
         "the base's new lines in another order": excuses({"s.txt": "A\nY\nX\nB\nC\nD\n"}, {"s.txt": "A\nX\nY\nB\nC\nD\n"}),
         "a new empty file": excuses({**_LATE, "new.txt": ""}),
+        "functions discovered and a line of its own beside the base's edit": excuses({"s.txt": "A2\nX\nB\nC\nD\n"}, found=2),
         "the order that the base changes too": excuses({"s.txt": "A2\nC\nB\nD\n"}, {"s.txt": "A2\nC\nB\nD\n"}),
     }
     controls = {
         "the base's own edit": excuses(_LATE),
+        "the base's own edit, and functions discovered that nothing writes": excuses(_LATE, found=2),
         "the base's own edit beside a line of the change": excuses({"s.txt": "A2\nX\nB\nC\nD\n"}, before={"s.txt": "A\nX\nB\nC\nD\n"}),
         "one of the base's two new lines": excuses({"s.txt": "A\nY\nB\nC\nD\n"}, {"s.txt": "A\nX\nY\nB\nC\nD\n"}),
         "two edits of the base with a line of the change between": excuses(
@@ -305,8 +308,9 @@ def _checked(repo: Path, commits: dict[str, str]) -> tuple[dict[str, bool], dict
 def run_bw1_split_plants() -> PlantReport:
     done = output()
     faults = {
-        "functions discovered in the second pass": tells(output(14, True), output(2)),
-        "one function discovered in a DLL": tells(done, output(1, module="LHAudio")),
+        "functions discovered and written in the second pass": tells(output(14, True), output(2, True)),
+        "functions discovered in the second pass, and changed bytes that dtk keeps quiet about": tells(done, output(2), STALE, STALE + _STALE),
+        "functions discovered in a second pass that broke off": tells(done, output(2).replace("Splitting completed", "Splitting")),
         "`Writing updated` in the second pass": tells(done, output(wrote=True)),
         "coloured output": tells(done, output(wrote=True).replace("Writing", "\x1b[32mWriting\x1b[0m").replace("0 functions", "\x1b[1m3\x1b[0m functions")),
         "changed bytes that dtk keeps quiet about": tells(done, done, STALE, STALE + _STALE),
@@ -320,6 +324,8 @@ def run_bw1_split_plants() -> PlantReport:
     controls = {
         "nothing discovered, nothing written": tells(done, done),
         "the first pass tidies up": tells(output(14, True), done),
+        "functions discovered in the second pass, nothing written": tells(output(14, True), output(2)),
+        "one function discovered in a DLL, nothing written": tells(done, output(1, module="LHAudio")),
         "the library objects of the program and of a DLL": lib_objects(_GENERATED) == {
             None: [("lib/a.obj", "build/lib/a.obj")], "LHLog": [("lib/b.obj", "build/lib/b.obj")]},
         "only symbols and splits stay relative": moved.count("/checkout/") == 4 and f"\nsymbols: {SYMBOLS}\n" in moved,
