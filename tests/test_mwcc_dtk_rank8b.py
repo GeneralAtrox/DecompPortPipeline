@@ -1,0 +1,117 @@
+"""Synthetic PowerPC objects, linked images and DTK templates for Rank 8b."""
+import pytest
+
+from compilers import mwcc
+from compilers.catalogue import CATALOGUE
+from compilers.clues import combine
+from compilers.fingerprint import fingerprint_functions, fingerprint_image
+from formats.base import BinaryImage, SectionView, make_slice
+from formats.nintendo import ARCH
+from projects.dtk_layout import compiler_id, read_layout
+from symbols.debug_fixtures import build_elf
+
+
+def _comment(comment):
+    return combine(mwcc.comment_clues(build_elf({".comment": comment})))
+
+
+@pytest.mark.parametrize("marker", [b"\0", b"\n"])
+def test_binary_comment(marker):
+    found = _comment(b"CodeWarrior" + marker + b"\x02\x04\x07\x01\x01")
+    assert (found.compiler_id, found.confidence) == ("mwcc_2.4.7", 0.99)
+
+
+def test_ascii_comment():
+    found = _comment(b"CodeWarrior 2.4.7")
+    assert found.compiler_id == "mwcc_2.4.7"
+    assert found.confidence < 0.99
+
+
+@pytest.mark.parametrize("suffix", [
+    b"!\x02\x04\x07", b"\0\x02\x04", b"\0\x00\x04\x07", b"\n\xff\x04\x07",
+    b"\0\x02\xff\x07", b"\0\x02\x04\xff", b"\x002.4.7", b" 2.4.7junk",
+])
+def test_invalid_comment(suffix):
+    assert _comment(b"CodeWarrior" + suffix).compiler_id == "unknown"
+
+
+_PROLOGUE = bytes.fromhex("9421fff0 7c0802a6 90010014")
+_EPILOGUE = bytes.fromhex("7c0803a6 38210010 4e800020")
+_MAC = bytes.fromhex("7c0802a6 90010008 9421ffc0")
+
+
+def _image(parts, kind):
+    sections = tuple(
+        SectionView(i, f".text{i}", 0x80004000 + i * 256, len(code), 0, code, executable=True)
+        for i, code in enumerate(parts)
+    )
+    return fingerprint_image(b"", BinaryImage(kind, ARCH, "big", sections))
+
+
+@pytest.mark.parametrize("kind,frame,expected", [
+    ("dol", _PROLOGUE, mwcc.NEW), ("dol", _EPILOGUE, mwcc.NEW), ("apple_pef", _MAC, mwcc.MAC),
+])
+def test_section_boundaries(kind, frame, expected):
+    halves = (frame[:8], frame[8:]) * 3
+    assert all(not mwcc.frame_styles(part) and not mwcc.epilogue_styles(part) for part in halves)
+    assert _image(halves, kind).compiler_id == "unknown"
+    assert _image([frame] * 2, kind).compiler_id == "unknown"
+    assert _image([frame] * 3, kind).compiler_id == expected
+
+
+def test_share_uses_all_sections():
+    old = bytes.fromhex("7c0802a6 90010004 9421fff0")
+    assert _image([_PROLOGUE * 3, old], "dol").compiler_id == "unknown"
+    assert _image([_PROLOGUE * 4, old], "dol").compiler_id == mwcc.NEW
+
+
+def test_function_records_do_not_share_instructions():
+    records = []
+    for i, code in enumerate((_PROLOGUE[:8], _PROLOGUE[8:])):
+        section = SectionView(i, f".text{i}", 0x80004000 + i * 256, len(code), 0, code, executable=True)
+        records.append(make_slice(ARCH, section, code, section.va, f"f{i}", (), "test", "main"))
+    assert fingerprint_functions(records).compiler_id == "unknown"
+
+
+def _template(root, libraries):
+    folder = root / "config/TEST"
+    folder.mkdir(parents=True)
+    (folder / "config.yml").write_text("object: main.dol\nhash: " + "0" * 40 + "\n")
+    (root / "configure.py").write_text('config.linker_version = "GC/2.6"\nconfig.libs = ' + libraries)
+    return read_layout(root)
+
+
+@pytest.mark.parametrize("key", ["mw_version", "compiler_version"])
+def test_compiler_precedence(tmp_path, key):
+    layout = _template(tmp_path, """[
+        {"lib": "one", "mw_version": "GC/1.3.2", "objects": [
+            Object(Matching, "first.c", mw_version="GC/1.2.5n", extra_cflags=["-O4"]),
+            Object(Matching, "second.c"),
+            Object(Matching, "unknown.c", mw_version="GC/9.9"),
+            Object(Matching, "default.c", mw_version=config.linker_version),
+        ]},
+        {"lib": "two", "objects": [Object(NonMatching, "third.cpp")]},
+    ]""".replace("mw_version", key))
+    assert {unit.name: layout.compiler_of(unit) for unit in layout.units} == {
+        "first.c": "mwcc_2.3.3", "second.c": "mwcc_2.4.2",
+        "unknown.c": "GC/9.9", "default.c": "mwcc_2.4.7", "third.cpp": "mwcc_2.4.7",
+    }
+    assert layout.units[0].options == (f"{key}='GC/1.2.5n'", "extra_cflags=['-O4']")
+
+
+def test_computed_library_names_are_never_evaluated(tmp_path):
+    layout = _template(tmp_path, """[
+        {"lib": name(), "mw_version": "GC/1.3.2", "objects": [Object(Matching, "a.c")]},
+        {"lib": name(), "mw_version": "GC/1.2.5n", "objects": [Object(Matching, "b.c")]},
+    ]""")
+    assert [unit.module for unit in layout.units] == ["name()", "name()"]
+    assert [layout.compiler_of(unit) for unit in layout.units] == ["mwcc_2.4.2", "mwcc_2.3.3"]
+
+
+@pytest.mark.parametrize("folder,alias", [
+    ("GC/1.1p1", "mwcc_233_159p1"), ("GC/3.0a5.2", "mwcc_41_60831"), ("Wii/1.0", "mwcc_43_145"),
+])
+def test_catalogue_builds(folder, alias):
+    name = compiler_id(folder)
+    assert name and name == compiler_id(alias)
+    assert CATALOGUE[name].places[0] == folder

@@ -123,12 +123,12 @@ def fingerprint_functions(
     """
     records = list(records)
     clues: list[Clue] = []
-    code = b"".join(record.raw_bytes for record in records)
     if records and records[0].arch.startswith("x86"):
+        code = b"".join(record.raw_bytes for record in records)
         literals = [site.target_name for record in records for site in record.relocs]
         clues = _x86_clues(code, records, literals, program, names)
     elif records and records[0].arch.startswith("ppc") and records[0].arch != XENON:
-        clues = mwcc.code_clues(code, 1)
+        clues = mwcc.section_clues((record.raw_bytes for record in records), 1)
     return _with_gap(combine(clues or _inherited(program)), is_available)
 
 

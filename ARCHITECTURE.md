@@ -756,6 +756,7 @@ D:\DecompilePipeline\
     ├── test_bw1_mac_null.py
     ├── test_cleanroom_plants.py
     ├── test_compilers_and_polish.py
+    ├── test_mwcc_dtk_rank8b.py     # MWCC comment headers, section boundaries and DTK compiler precedence
     ├── test_debug_and_rtc.py
     ├── test_doctor_permuter.py
     ├── test_dual_proving_ground.py

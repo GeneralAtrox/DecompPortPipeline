@@ -28,6 +28,7 @@ class ConfiguredUnit:
     state: str
     lib: str
     options: tuple[str, ...] = ()
+    compiler: str | None = None  # object override or its enclosing library's compiler
 
     @property
     def is_source(self) -> bool:
@@ -48,7 +49,20 @@ def parse_configure(root: Path) -> ast.Module:
         raise AdapterError(f"configure.py does not parse: {error}") from None
 
 
-def _objects(lib: str, node: ast.AST) -> Iterator[ConfiguredUnit]:
+def _label(node: ast.expr) -> str:
+    """Keep a computed name as source text without running configure.py."""
+    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else ast.unparse(node)
+
+
+def _compiler(options: dict[str, ast.expr]) -> str | None:
+    for key in ("compiler_version", "mw_version"):
+        value = options.get(key)
+        if value is not None and not (isinstance(value, ast.Constant) and value.value is None):
+            return _label(value)
+    return None
+
+
+def _objects(lib: str, node: ast.AST, compiler: str | None) -> Iterator[ConfiguredUnit]:
     for call in ast.walk(node):
         if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
             continue
@@ -56,21 +70,31 @@ def _objects(lib: str, node: ast.AST) -> Iterator[ConfiguredUnit]:
         if maker.endswith("Object") and words:
             name = "/".join(str(word).replace("\\", "/") for word in words)
             options = tuple(f"{k.arg}={ast.unparse(k.value)}" for k in call.keywords)
-            yield ConfiguredUnit(name, maker, ast.unparse(call.args[0]), lib, options)
+            override = _compiler({k.arg: k.value for k in call.keywords if k.arg})
+            yield ConfiguredUnit(name, maker, ast.unparse(call.args[0]), lib, options, override or compiler)
 
 
-def configured_units(root: Path) -> list[ConfiguredUnit]:
-    """The units of configure.py's libraries, in its order."""
+def configured_project(root: Path) -> tuple[str | None, list[ConfiguredUnit]]:
+    """The default compiler and units in configure.py. Library names need not be unique."""
+    linker = None
     units = []
     for table in ast.walk(parse_configure(root)):
+        if isinstance(table, ast.Assign) and isinstance(table.value, ast.Constant):
+            if any(isinstance(t, ast.Attribute) and t.attr == "linker_version" for t in table.targets):
+                linker = table.value.value if isinstance(table.value.value, str) else None
         if not isinstance(table, ast.Dict):
             continue
         entries = {k.value: v for k, v in zip(table.keys, table.values) if isinstance(k, ast.Constant)}
         if "lib" in entries and "objects" in entries:
-            units += _objects(ast.literal_eval(entries["lib"]), entries["objects"])
+            units += _objects(_label(entries["lib"]), entries["objects"], _compiler(entries))
     if not units:
         raise AdapterError("configure.py lists no units")
-    return units
+    return linker, units
+
+
+def configured_units(root: Path) -> list[ConfiguredUnit]:
+    """The units of configure.py's libraries, in its order."""
+    return configured_project(root)[1]
 
 
 def units_of_splits(path: Path) -> list[str]:
