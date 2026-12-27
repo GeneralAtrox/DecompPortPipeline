@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from formats import load_object
+from modes.lint_facts import Facts
 from modes.matched_items import matched_items
 from modes.mode_a_lint import lint_source
 from modes.mode_plants import OFFSET_CONTROLS, OFFSET_FAULTS
@@ -71,3 +72,26 @@ int buffer() { using Addr = char*; Addr buf = get(); return *(int*)(buf+4); }
 int address(Addr u) { return *(int*)(0x20+(4+u)); }
 """
     assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [5, 7]
+
+
+def test_same_named_records_keep_their_own_fields_inside_and_outside_namespaces():
+    source = """namespace A { struct T { T* m_obj; int f(); }; }
+namespace B { struct T { [[maybe_unused]] char* (m_obj); int f(); }; }
+namespace A { int T::f(){ return 9[(char*)m_obj]; } }
+int B::T::f(){ return 9[(char*)this->m_obj]; }
+"""
+    assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [3]
+
+
+def test_aliases_bind_at_declaration_and_cycles_terminate():
+    source = """using Addr = ::std::uintptr_t;
+int f(Addr u) {
+    using Addr = char*;
+    Addr buf = get();
+    { using Addr = uintptr_t; Addr v = get(); consume(*(int*)(4+v)); }
+    consume(*(int*)(4+buf));
+    return *(int*)((2)*4+static_cast<uintptr_t>(u));
+}"""
+    assert [f.line for f in lint_source(source).bans if f.rule == "offset-cast"] == [5, 7]
+    cycle = Facts({"A": (("B",), 1), "B": (("A",), 0)})
+    assert cycle.plain(["A"], 0) == (["A"], 1)

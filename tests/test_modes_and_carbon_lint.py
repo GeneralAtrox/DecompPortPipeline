@@ -76,3 +76,26 @@ def test_volatile_prototype_gains_storage_in_a_later_declarator():
     assert not ban_findings(before)
     assert classify_steers(before, after) == "ban"
     assert [f.line for f in ban_findings(after)] == [2]
+
+
+def test_volatile_alias_applies_to_storage_only_in_its_scope():
+    source = """using V = volatile int;
+typedef V Register;
+Register read();
+void f(){ using V = int; static V local; }
+void g(){ static Register saved; }
+V global;
+"""
+    assert classify_steers(source) == "ban"
+    assert [f.line for f in ban_findings(source)] == [5, 6]
+
+
+def test_prototypes_and_initializers_share_only_visible_names():
+    source = """struct Regs {};
+typedef int (*A)(int, int), (*B)(int, int);
+volatile int read(Regs), run(B);
+int N, b;
+void f(){ using N = int; }
+volatile int g(N*b);
+"""
+    assert [f.line for f in ban_findings(source)] == [6]

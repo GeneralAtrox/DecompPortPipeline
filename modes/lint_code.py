@@ -6,7 +6,7 @@ import re
 from typing import Iterable, Iterator, Mapping
 
 from modes.lint_scope import free_inlines
-from modes.lint_text import Finding, Function, blanked, closing, line_of, words_of
+from modes.lint_text import Finding, Function, blanked, closing, line_of, record_fields, words_of
 
 ASM = re.compile(r"\b(?:asm|_asm|__asm|__asm__)\b")
 _RAW_BYTES = re.compile(
@@ -202,6 +202,10 @@ def known_type(function: Function, chain: list[str], members: Mapping[str, str])
     if len(chain) == 1 or len(chain) == 2 and chain[0] == "this":
         if function.members and chain[-1] in function.members:
             return function.members[chain[-1]]
+    elif len(chain) == 2:
+        owner = function.pointers.get(chain[0], ("", 0))[0] or function.values.get(chain[0])
+        if owner and (fields := record_fields(function.records, function.scope, owner)) and chain[-1] in fields:
+            return fields[chain[-1]]
     if (kind := members.get(chain[-1])) is None:
         return None
     return kind.rstrip("*& "), kind.count("*")

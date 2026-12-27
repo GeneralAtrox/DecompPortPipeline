@@ -32,7 +32,7 @@ _POINTER = re.compile(
     r"((?:[*&]\s*(?:(?:const|volatile)\b\s*)*)+)([A-Za-z_]\w*)\s*(?=[=;,)\[:({])"
 )
 _PLAIN = re.compile(
-    r"(?:^|(?<=[;{}(,:]))\s*([A-Za-z_]\w*(?:\s+(?:char|int|short|long))*)\s+([A-Za-z_]\w*)\s*(?=[=;,)\[({])"
+    r"(?:^|(?<=[;{}(,:]))\s*((?:::)?[A-Za-z_][\w:]*(?:\s+(?:char|int|short|long))*)\s+([A-Za-z_]\w*)\s*(?=[=;,)\[({])"
 )
 
 
@@ -129,6 +129,24 @@ def closing(words: list[Word], at: int) -> int:
     return len(words)
 
 
+Fields = dict[str, tuple[str, int]]
+
+
+def record_fields(records: dict[str, Fields], scope: str, name: str) -> Fields | None:
+    """Prefer a lexical owner. A short name alone must identify a unique record."""
+    while scope:
+        if (key := scope + "::" + name) in records:
+            return records[key]
+        scope = scope.rpartition("::")[0]
+    if name in records:
+        return records[name]
+    if "::" not in name:
+        matches = [fields for key, fields in records.items() if key.endswith("::" + name)]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
 @dataclass(frozen=True)
 class Function:
     """`words` are those between the braces of the body."""
@@ -138,27 +156,33 @@ class Function:
     parameters: str
     body: str
     words: list[Word] = field(repr=False, compare=False)
-    members: dict[str, tuple[str, int]] | None = field(default=None, repr=False, compare=False)
+    members: Fields | None = field(default=None, repr=False, compare=False)
+    records: dict[str, Fields] = field(default_factory=dict, repr=False, compare=False)
+    scope: str = ""
+    body_start: int = 0
 
     @cached_property
-    def pointers(self) -> dict[str, tuple[str, int]]:
-        """(what it points at, how many `*`) of each pointer and reference declared here."""
+    def declarations(self) -> dict[str, tuple[str, int, int]]:
+        """Type, pointer depth (-1 for a value) and declaration offset for alias lookup."""
         found = {}
-        for text in (self.parameters, self.body):
-            for base, stars, name in _POINTER.findall(_NEEDLESS.sub(" ", text)):
-                if base not in CONTROL and base not in ("delete", "new", "goto", "case"):
-                    found[name] = " ".join(base.split()), stars.count("*")
+        for text, offset in ((self.parameters, None), (self.body, self.body_start)):
+            clean = _NEEDLESS.sub(lambda m: " " * len(m[0]), text)
+            for pattern in (_POINTER, _PLAIN):
+                for match in pattern.finditer(clean):
+                    base, *stars, name = match.groups()
+                    if base not in CONTROL and base not in ("delete", "new", "goto", "case"):
+                        depth = stars[0].count("*") if stars else -1
+                        at = self.offset if offset is None else offset + match.start()
+                        found[name] = " ".join(base.split()), depth, at
         return found
+
+    @cached_property
+    def pointers(self) -> Fields:
+        return {name: (base, depth) for name, (base, depth, _) in self.declarations.items() if depth >= 0}
 
     @cached_property
     def values(self) -> dict[str, str]:
-        """The type of each variable and parameter that is no pointer."""
-        found = {}
-        for text in (self.parameters, self.body):
-            for base, name in _PLAIN.findall(_NEEDLESS.sub(" ", text)):
-                if base not in CONTROL and base not in ("delete", "new", "goto", "case"):
-                    found[name] = " ".join(base.split())
-        return found
+        return {name: base for name, (base, depth, _) in self.declarations.items() if depth < 0}
 
 
 def _header(words: list[Word], lo: int, brace: int) -> tuple[int, int] | None:
@@ -180,7 +204,11 @@ def _header(words: list[Word], lo: int, brace: int) -> tuple[int, int] | None:
     return None
 
 
-_RECORD = re.compile(r"\b(?:class|struct|union)\s+(\w+)\s*(?:final\s*)?(?::[^;{}]*)?\{")
+_SCOPE = re.compile(
+    r"\b(?:class|struct|union)\s+(\w+)\s*(?:final\s*)?(?::[^;{}]*)?\{"
+    r"|\bnamespace\s+(\w+(?:\s*::\s*\w+)*)\s*\{"
+)
+_ATTRIBUTES = _BESIDE | {"alignas", "_Alignas"}
 
 
 def _fields(words: list[Word], at: int, end: int) -> dict[str, tuple[str, int]]:
@@ -191,13 +219,26 @@ def _fields(words: list[Word], at: int, end: int) -> dict[str, tuple[str, int]]:
     while at < end:
         text = words[at].text
         if text in ("(", "{", "["):
+            begin = at
             at = closing(words, at)
-            if text == "{":
+            if text == "[" and begin + 1 < end and words[begin + 1].text == "[":
+                pass
+            elif text == "(" and head and head[-1] in _ATTRIBUTES:
+                head.pop()
+            elif text == "(" and (not head or head[-1] in ("*", "&") or len(head) == 1):
+                inner = [w.text for w in words[begin + 1:at] if w.text not in ("(", ")")]
+                if inner and inner[-1].isidentifier() and all(t in ("*", "&") for t in inner[:-1]):
+                    head.extend(inner)
+                else:
+                    head.append("(")
+            elif text == "{":
                 if "(" in head or not head:  # inline function or nested record
                     head.clear()
                     base = ""
             else:
                 head.append(text)
+        elif text == "::" and head == ["std"]:
+            head.clear()
         elif text in (";", ":", ","):
             decl = head[:head.index("=")] if "=" in head else head
             if not {"(", "typedef", "using"}.intersection(decl):
@@ -216,22 +257,30 @@ def _fields(words: list[Word], at: int, end: int) -> dict[str, tuple[str, int]]:
     return fields
 
 
-def _classes(view: str, words: list[Word]) -> dict[str, tuple[int, int, dict[str, tuple[str, int]]]]:
-    """Index member declarations by owner, including the extent of inline methods."""
-    found = {}
+def _classes(view: str, words: list[Word]) -> tuple[dict[str, Fields], dict[int, str]]:
+    """Map named opening braces to their qualified scopes and records to their fields."""
+    records, scopes, stack = {}, {}, []
     at = 0
-    for match in _RECORD.finditer(view):
+    for match in _SCOPE.finditer(view):
         while at < len(words) and words[at].start < match.end() - 1:
             at += 1
-        if at < len(words) and words[at].text == "{" and (end := closing(words, at)) < len(words):
-            found[match[1]] = (match.end(), words[end].start, _fields(words, at + 1, end))
-    return found
+        if at >= len(words) or words[at].text != "{" or (end := closing(words, at)) >= len(words):
+            continue
+        while stack and stack[-1][0] < at:
+            stack.pop()
+        name = match[1] or "".join(match[2].split())
+        scopes[at] = (stack[-1][1] + "::" if stack else "") + name
+        stack.append((end, scopes[at]))
+        if match[1]:
+            records[scopes[at]] = _fields(words, at + 1, end)
+    return records, scopes
 
 
 def functions(view: str) -> Iterator[Function]:
     """Every function that the text defines, also those inside a class."""
     words = words_of(view)
-    classes = _classes(view, words)
+    records, scopes = _classes(view, words)
+    stack = [""]
     start = at = 0
     while at < len(words):
         text = words[at].text
@@ -245,15 +294,19 @@ def functions(view: str) -> Iterator[Function]:
                 qualified = "".join(w.text for w in words[name - step : name]) + qualified
                 name -= step
             last = words[end].start if end < len(words) else len(view)
-            owner = qualified.rsplit("::", 2)[-2] if "::" in qualified else None
-            if owner is None:
-                owner = next((key for key in reversed(classes)
-                              if classes[key][0] <= words[name].start < classes[key][1]), None)
+            owner = qualified.rpartition("::")[0]
+            scope = stack[-1]
+            members = record_fields(records, scope, owner) if owner else records.get(scope)
             yield Function(
                 qualified, words[name].start, view[words[opening].start : words[close].start + 1],
-                view[words[at].start : last + 1], words[at + 1 : end], classes[owner][2] if owner in classes else None,
+                view[words[at].start : last + 1], words[at + 1 : end], members, records,
+                "::".join(filter(None, (scope, owner))), words[at].start,
             )  # fmt: skip
             at = end
+        elif text == "{":
+            stack.append(scopes.get(at, stack[-1]))
+        elif text == "}" and len(stack) > 1:
+            stack.pop()
         if text in (";", "{", "}") or text == ":" and words[at - 1].text in (
             "public", "private", "protected"
         ):  # fmt: skip

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
 
-from modes.lint_text import Finding, Function, line_of
+from modes.lint_text import Finding, Function, Word, closing, line_of
 
 _BRACE = re.compile(r"[{}]")
 _OPEN_SCOPE = re.compile(r"\bnamespace\b[^()=]*$|\bextern\s*(?:\"[^\"]*\")?\s*$")
@@ -43,6 +44,74 @@ def file_scope(view: str) -> str:
             out.append("}" if all(stack) else " ")
     rest = view[at:]
     return "".join(out) + (rest if all(stack) else re.sub(r"[^\n]", " ", rest))
+
+
+def declarators(words: list[Word], begin: int) -> Iterator[tuple[int, int]]:
+    """Commas in parameter lists, attributes, array bounds and initializers are nested."""
+    pos = begin
+    while pos < len(words):
+        token = words[pos].text
+        if token in (";", "{", "}"):
+            break
+        if token in ("(", "["):
+            pos = closing(words, pos)
+        elif token == ",":
+            yield begin, pos
+            begin = pos + 1
+        pos += 1
+    yield begin, min(pos, len(words))
+
+
+@dataclass
+class FileNames:
+    """Names introduced by completed file-scope declarations, in source order."""
+
+    types: set[str]
+    values: set[str] = field(default_factory=set)
+    volatile: set[str] = field(default_factory=set)
+
+    def nested(self) -> FileNames:
+        return FileNames(self.types.copy(), self.values.copy(), self.volatile.copy())
+
+    def declare(self, words: list[Word], begin: int, end: int) -> None:
+        if begin >= end:
+            return
+        first = words[begin].text
+        if first == "using":
+            if begin + 2 < end and words[begin + 2].text == "=":
+                self._alias(words[begin + 1].text, [w.text for w in words[begin + 3:end]])
+            return
+        if first in ("struct", "class", "enum", "union") and end == begin + 2:
+            return  # a forward declaration introduces no variable
+        base = []
+        for lo, hi in declarators(words, begin):
+            part = [w.text for w in words[lo:hi]]
+            stop = next((i for i, t in enumerate(part) if t in ("(", "[", "=")), len(part))
+            # A callback's name, including an array of callbacks, is inside (*name ...).
+            if part[stop:stop + 1] == ["("] and "*" in part[stop + 1:stop + 3]:
+                pos = part.index("*", stop) + 1
+                while pos < len(part) and part[pos] in ("*", "const", "volatile", "("):
+                    pos += 1
+            else:
+                pos = stop - 1
+            if not 0 <= pos < len(part) or not part[pos].isidentifier() or lo == begin and pos == 0:
+                continue
+            name, prefix = part[pos], part[:pos]
+            if first == "typedef":
+                if lo == begin:
+                    split = next((i for i, t in enumerate(prefix) if t in ("*", "&", "(")), pos)
+                    base, prefix = prefix[:split], prefix[split:]
+                self._alias(name, base + prefix)
+            else:
+                self.values.add(name)
+
+    def _alias(self, name: str, specifiers: list[str]) -> None:
+        self.types.add(name)
+        self.values.discard(name)
+        if "volatile" in specifiers or self.volatile.intersection(specifiers):
+            self.volatile.add(name)
+        else:
+            self.volatile.discard(name)
 
 
 def _prototypes(outer: str) -> Iterator[tuple[str, list[str]]]:

@@ -106,6 +106,15 @@ Authentic = Sequence[tuple[Path, LintPolicy]]
 
 
 OFFSET_FAULTS = (
+    "namespace A { struct T { T* m_obj; int f(); }; } namespace B { struct T { char* m_obj; }; } int A::T::f(){ return 9[(char*)m_obj]; }",
+    "using Addr = uintptr_t; int f(Addr u) { { using Addr = char*; } return *(int*)(0x24+u); }",
+    "using Addr = std::uintptr_t; int f(Addr u){ return *(int*)(0x24+u); }",
+    "using A=uintptr_t; using B=A; using C=B; using D=C; using E=D; using F=E; using G=F; int f(G u){ return *(int*)(4+u); }",
+    "int f(uintptr_t u){ return *(int*)((uintptr_t)u+4); }",
+    "struct T { uintptr_t m_addr; int f(){ return *(int*)(0x24+this->m_addr); } };",
+    "int f(uintptr_t u){ return *(int*)(4+static_cast<uintptr_t>(u)); }",
+    "struct T { uintptr_t addr; }; int f(T* obj){ return *(int*)(obj->addr+4); }",
+    "struct T { uintptr_t addr; }; int f(T obj){ return *(int*)(4+obj.addr); }",
     "int T::get() { char* p = (char*)this; return 0x24[p]; }",
     "int T::get() { char* p = (char*)this; return *(int*)&0x24[p]; }",
     "int T::get() { int* p = (int*)this; return 9[p]; }",
@@ -144,6 +153,11 @@ OFFSET_FAULTS = (
     "using Addr = uintptr_t; int f(Addr u) { return *(int*)((2*8)+(4+(u-(2+3)))); }",
 )
 OFFSET_CONTROLS = (
+    "struct T { alignas(16) char m_buf[16]; int f(){ return 9[(char*)m_buf]; } };",
+    "struct T { char* (m_buf); int f(){ return 9[(char*)m_buf]; } };",
+    "struct T { __declspec(align(16)) [[maybe_unused]] char m_buf[16]; int f(){ return 9[(char*)m_buf]; } };",
+    "namespace A { struct T { char* m_obj; int f(); }; } namespace B { struct T { T* m_obj; }; } int A::T::f(){ return 9[(char*)m_obj]; }",
+    "struct T { char* addr; }; int f(T* obj){ return *(int*)(obj->addr+4); }",
     "int get(int* arr) { return 0[arr]; }",
     "int T::get(char* m_buf) { return 9[(char*)m_buf]; }",
     "int T::get(int* n) { char* p = (char*)this; return *(int*)(n[3] + p); }",
@@ -169,6 +183,13 @@ OFFSET_CONTROLS = (
     "int f(uintptr_t u) { return *(int*)(u + sizeof(T)); }",
 )
 VOLATILE_STORAGE = (
+    "int f_t(); volatile int g(f_t());",
+    "volatile int g(int(42));",
+    "int N, b; volatile int g(N*b);",
+    "int a_t[4]; volatile int g(a_t[0]);",
+    "int cb; void f(){ typedef int (*cb)(); } volatile int g(cb);",
+    "typedef volatile int V; V g;",
+    "using V = volatile int; void f(){ static V g; }",
     "int (* volatile fp)();", "static int (* volatile fp)();", "int (* volatile fp)() = 0;",
     "int* (* volatile fp)(int);", "static int (* volatile fp)(int) = 0;",
     "T* volatile g;", "T* volatile g = 0;", "T* volatile g(0);",
@@ -199,6 +220,11 @@ VOLATILE_STORAGE = (
     "volatile int g(a[0]+1);",
 )
 VOLATILE_NONSTORAGE = (
+    "typedef int (*A)(), (*B)(); volatile int f(B);",
+    "typedef int A[4], B[8]; volatile int f(B);",
+    "typedef int (*Cb[4])(); volatile int f(Cb);",
+    "using V = volatile int; V f(int);",
+    "typedef volatile int V; void f(){ V local; }",
     "struct T { int f() volatile; };", "struct T { int f() const volatile; };", "int f() volatile;",
     "struct T { volatile unsigned int* f() volatile; };", "volatile unsigned int* T::f() volatile { return 0; }",
     "volatile Regs& get_hw() { return *hw; }", "volatile int fn() { return 0; }",

@@ -14,8 +14,7 @@ from typing import Literal
 from matching.cxx_source import ASSIGNMENTS, BUILTIN, Range, SourceError, Stmt
 from matching.cxx_types import TypedFunction
 from modes.lint_code import RAW
-from modes.lint_facts import declared_in
-from modes.lint_scope import file_scope
+from modes.lint_scope import FileNames, declarators, file_scope
 from modes.lint_text import Finding, Word, blanked, closing, comments, functions, joined, line_of, views, words_of
 
 Tier = Literal["ban", "match_only", "content", "control"]
@@ -128,54 +127,28 @@ def _body(fn: TypedFunction, scope: str, start_line: int) -> Iterator[_Steer]:
                 yield mark("identical-arms", node.op, " ".join(left))
 
 
-def _type_names(view: str) -> set[str]:
-    """A parameter can use a complex alias even when it cannot be expanded as a scalar cast."""
-    types = set(RAW)
-    types.update(name for name, _ in declared_in(view).typedefs)
-    types.update(re.findall(r"\b(?:struct|class|union|enum)\s+(\w+)", view))
-    types.update(re.findall(r"\busing\s+(\w+)\s*=", view))
-    for body in re.findall(r"\btypedef\b([^;{}]+);", view):
-        pointer = re.search(r"\(\s*(?:\w+\s*)?\*[\s*]*(?:(?:const|volatile)\s+)*(\w+)\s*\)", body)
-        array = re.match(r"[^()]*?\b(\w+)\s*\[", body)
-        if alias := pointer or array:
-            types.add(alias[1])
-    return types
-
-
-def _parameters(params: list[str], types: set[str]) -> bool:
-    """An expression such as n*2, a[i] or fn() does not declare a parameter."""
-    if not params or params[0] in BUILTIN or params == [".", ".", "."]:
+def _parameters(params: list[str], names: FileNames, head: list[str]) -> bool:
+    """A prior value declaration outweighs spelling conventions such as N or a_t."""
+    if not params or params == [".", ".", "."]:
         return True
     first = params[0]
-    if not first.isidentifier():
+    if not first.isidentifier() or first in names.values:
         return False
-    known = first in types or first.endswith("_t")
+    known = first in BUILTIN or first in names.types or first in head or first.endswith("_t")
     if len(params) == 1:
         return known
+    if params[1] == "(":
+        # T (*cb)(...) is a callback parameter. fn() and int(42) are initializers.
+        return "*" in params[2:4] and any(a == ")" and b == "(" for a, b in zip(params, params[1:]))
+    if params[1] == "[":
+        return first in BUILTIN or first in names.types
     if params[1].isidentifier() or params[1] == "::":
         return True
     if params[1] in ("*", "&", "&&"):
-        # Allow omitted names and external types such as Obj* p, but not n*2 or a*b.
         return len(params) == 2 or (known or first[0].isupper()) and (
             params[2].isidentifier() or params[2] in ("*", "&", "(", "[", ",", "=")
         )
-    return known and params[1] in ("[", "(", ",", "=")
-
-
-def _declarators(words: list[Word], begin: int) -> Iterator[Range]:
-    """Commas in parameter lists, attributes, array bounds and initializers are nested."""
-    pos = begin
-    while pos < len(words):
-        token = words[pos].text
-        if token in (";", "{", "}"):
-            break
-        if token in ("(", "["):
-            pos = closing(words, pos)
-        elif token == ",":
-            yield begin, pos
-            begin = pos + 1
-        pos += 1
-    yield begin, min(pos, len(words))
+    return known and params[1] in (",", "=")
 
 
 def _pointer_name(words: list[Word], pos: int, end: int) -> bool:
@@ -200,7 +173,7 @@ def _pointer_name(words: list[Word], pos: int, end: int) -> bool:
     return not depth and pos == end
 
 
-def _storage_declarator(words: list[Word], begin: int, stop: int, at: int, types: set[str]) -> bool:
+def _storage_declarator(words: list[Word], begin: int, stop: int, at: int, names: FileNames) -> bool:
     opening = begin
     while opening < stop:
         token = words[opening].text
@@ -236,10 +209,10 @@ def _storage_declarator(words: list[Word], begin: int, stop: int, at: int, types
         "{", "const", "volatile", "noexcept", "override", "final", "&", "&&", "throw"
     ):
         return False
-    return not _parameters(inside, types.union(head[:-1]))
+    return not _parameters(inside, names, head[:-1])
 
 
-def _volatile_storage(words: list[Word], begin: int, at: int, types: set[str]) -> bool:
+def _volatile_storage(words: list[Word], begin: int, at: int, names: FileNames) -> bool:
     """Only a shared type specifier applies to subsequent comma-separated declarators."""
     shared = True
     pos = begin
@@ -254,10 +227,10 @@ def _volatile_storage(words: list[Word], begin: int, at: int, types: set[str]) -
         elif token in ("*", "&", "&&", "=", ","):
             shared = False
         pos += 1
-    for lo, hi in _declarators(words, begin):
+    for lo, hi in declarators(words, begin):
         if at >= hi:
             continue
-        if _storage_declarator(words, lo, hi, at, types):
+        if _storage_declarator(words, lo, hi, at, names):
             return True
         if not shared:
             break
@@ -289,12 +262,23 @@ def _scan(source: str) -> Iterator[_Steer]:
                 pass
         words = words_of(view)
         outer = file_scope(view) if "volatile" in view else ""
-        types = _type_names(view) if outer else set()
+        names = FileNames(set(RAW))
+        parents = []
         begin = 0
         for i, word in enumerate(words):
+            if outer:
+                if word.text in ("struct", "class", "enum", "union") and i + 1 < len(words):
+                    names.types.add(words[i + 1].text)
+                elif word.text == "{":
+                    parents.append(names)
+                    names = names.nested()
+                elif word.text == "}" and parents:
+                    names = parents.pop()
+                elif word.text == ";" and (outer[word.start] == ";" or words[begin].text in ("using", "typedef")):
+                    names.declare(words, begin, i)
             if word.text in (";", "{", "}"):
                 begin = i + 1
-            if word.text not in ("volatile", "__assume"):
+            if word.text not in ("volatile", "__assume") and word.text not in names.volatile:
                 continue
             line = line_of(view, word.start)
             scope = next((name for lo, _, hi, name in spans if lo <= word.start < hi), "")
@@ -310,7 +294,7 @@ def _scan(source: str) -> Iterator[_Steer]:
                     break
                 suffix.append(w.text)
             static = "static" in prefix or "static" in suffix
-            storage = (static or not outer[word.start].isspace()) and _volatile_storage(words, begin, i, types)
+            storage = (static or not outer[word.start].isspace()) and _volatile_storage(words, begin, i, names)
             tier: Tier = "ban" if storage else "match_only"
             yield _Steer(tier, "volatile", line, scope, " ".join(suffix))
 

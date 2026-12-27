@@ -5,7 +5,7 @@ import re
 from typing import Iterator, Mapping
 
 from modes.lint_code import RAW, is_integer, is_raw, known_type
-from modes.lint_facts import Facts, address_base, constant_terms, expanded, fixed_locals, with_plain_casts
+from modes.lint_facts import AliasScopes, address_base, constant_terms, expanded, fixed_locals, with_plain_casts
 from modes.lint_text import Finding, Function, Word, closing, line_of
 
 _NAME = re.compile(r"[A-Za-z_]\w*")
@@ -24,7 +24,9 @@ _STEP = 16  # what a loop over an object's bytes may add at a time
 class _Casts:
     """Every cast to a byte, a number or a pointer to one, and what is added to it."""
 
-    def __init__(self, view: str, function: Function, members: Mapping[str, str], facts: Facts) -> None:
+    def __init__(self, view: str, function: Function, members: Mapping[str, str], scopes: AliasScopes) -> None:
+        self.scopes = scopes
+        facts = scopes.at(function.offset)
         self.view, self.function, self.members, self.facts = view, function, members, facts
         self.aliases: set[str] = set()
         self.constants = facts.constants | fixed_locals(function.body, facts)
@@ -76,7 +78,7 @@ class _Casts:
         names = [text for text in inside if text not in ("*", "&", "::", "const", "volatile")]
         if not names or not all(map(_NAME.fullmatch, names)) or "this" in names:
             return None
-        names, stars = self.facts.plain(names, inside.count("*"))
+        names, stars = self.scopes.at(self.words[at].start).plain(names, inside.count("*"))
         follows = self.word(end + 1)
         if not stars and not all(name in RAW for name in names) or not re.match(r"[\w(&*]", follows):
             return None
@@ -106,7 +108,10 @@ class _Casts:
 
     def _type(self, chain: list[str]) -> tuple[str, int] | None:
         if kind := known_type(self.function, chain, self.members):
-            names, stars = self.facts.plain(kind[0].split(), kind[1])
+            facts = self.facts
+            if len(chain) == 1 and (decl := self.function.declarations.get(chain[0])):
+                facts = self.scopes.at(decl[2])
+            names, stars = facts.plain(kind[0].split(), kind[1])
             return " ".join(names), stars
         return None
 
@@ -282,7 +287,7 @@ class _Casts:
         end = closing(self.words, at)
         inside = [word.text for word in self.words[at + 1 : end]]
         names = [text for text in inside if _NAME.fullmatch(text) and text not in ("const", "volatile", "struct")]
-        names, stars = self.facts.plain(names, inside.count("*"))
+        names, stars = self.scopes.at(self.words[at].start).plain(names, inside.count("*"))
         if len(names) != 1 or names[0] not in self.facts.overlays or not (stars or "&" in inside):
             return
         inner = end + 1
@@ -317,10 +322,12 @@ class _Casts:
         """`*(int*)(p + 0x24)`, where `p` is an integer."""
         if not stars or self.word(inner) != "(":
             return
-        name = address_base(self.words[inner + 1 : closing(self.words, inner)], self.facts.constants)
-        if not name or name in self.aliases:
+        facts = self.scopes.at(self.words[at].start)
+        chain = address_base(self.words[inner + 1 : closing(self.words, inner)], facts)
+        if not chain or len(chain) == 1 and chain[0] in self.aliases:
             return
-        kind = self._type([name])
+        name = ".".join(chain)
+        kind = self._type(chain)
         if kind and not kind[1] and is_integer(kind[0]):
             yield self._finding(self.words[at], f"the number {name} is used as an address")
         elif kind and kind[1] == 1 and not is_raw(kind[0]):
@@ -335,9 +342,9 @@ def _value(text: str) -> int:
 
 
 def casts(
-    view: str, function: Function, members: Mapping[str, str], facts: Facts = Facts()
+    view: str, function: Function, members: Mapping[str, str], scopes: AliasScopes
 ) -> Iterator[Finding]:
-    return _Casts(view, function, members, facts.in_function(function.body)).findings()
+    return _Casts(view, function, members, scopes).findings()
 
 
 def jumps(view: str, function: Function) -> Iterator[Finding]:
