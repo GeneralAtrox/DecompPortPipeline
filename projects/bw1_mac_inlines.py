@@ -109,6 +109,8 @@ def resolve_component(component, graph, seen):
                 base, groups = graph[key]
                 found = base.copy()
                 for group in reversed(groups):
+                    if key in group:
+                        continue
                     found |= min((calls[o] if o in calls else seen[o] for o in group), key=len)
                 if remaining <= 0:
                     found |= calls[key]

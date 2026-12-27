@@ -143,3 +143,19 @@ def test_oscillating_overloads_retain_direct_calls():
     for name, direct in zip("ABC", "XYZ"):
         assert direct in check.hidden(name)
     assert len(check.seen) == 6
+
+
+def test_recursive_self_call_does_not_inherit_other_overload():
+    # A viable recursive self-call contributes no additional hidden names beyond
+    # the function's own direct calls, regardless of overload declaration order.
+    float_first = Checks("""
+        void Pick(float f) { X(); }
+        void Pick(int i) { Z(); if (i > 0) Pick(i - 1); }
+    """)
+    assert set(float_first.hidden("Pick", 1)) == {"Z"}
+
+    int_first_multi = Checks("""
+        void Pick(int i) { Z(); Y(); if (i > 0) Pick(i - 1); }
+        void Pick(float f) { X(); }
+    """)
+    assert set(int_first_multi.hidden("Pick", 0)) == {"Z", "Y"}
