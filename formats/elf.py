@@ -44,7 +44,8 @@ _MACHINES = {
     62: ("x86", enums.ENUM_RELOC_TYPE_x64),
     183: ("arm", enums.ENUM_RELOC_TYPE_AARCH64),
 }
-_X86_PCREL_WIDTHS = {
+_PCREL_BIAS = {
+    "R_MIPS_PC16": 4,  # branches count from the address of the delay slot
     "R_386_PC32": 4, "R_386_PLT32": 4, "R_386_PC16": 2, "R_386_PC8": 1,
     "R_X86_64_PC32": 4, "R_X86_64_PLT32": 4, "R_X86_64_GOTPCREL": 4, "R_X86_64_GOTPCRELX": 4,
     "R_X86_64_REX_GOTPCRELX": 4, "R_X86_64_PC16": 2, "R_X86_64_PC8": 1,
@@ -245,10 +246,10 @@ class _ElfReader:
     def in_section(self, rows: list[Row], section: SectionView) -> list[tuple[int, str, int, int]]:
         """Rows with offsets from the start of the section they change, and with their addends.
 
-        An addend becomes a distance from the symbol: x86 records PC-relative fields in code
-        relative to the end of the field.
+        Normalize PC-relative addends to distances from the symbol.
         """
-        rows = [(va - section.va, *rest) for va, *rest in rows]
+        if self.header.e_type in ("ET_EXEC", "ET_DYN"):
+            rows = [(va - section.va, *rest) for va, *rest in rows]
         if self.arch in SH_ARCHES.values():
             return sh_rows(rows, section.data, self.endian, self.header.e_type == "ET_REL")
         if rows and rows[0][3] is None:
@@ -256,7 +257,7 @@ class _ElfReader:
             addends = implicit_addends(self.arch, self.endian, section.data, places)
             rows = [(*place, addend) for place, addend in zip(places, addends)]
         if section.executable:
-            rows = [(*row[:3], row[3] + _X86_PCREL_WIDTHS.get(row[1], 0)) for row in rows]
+            rows = [(*row[:3], row[3] + _PCREL_BIAS.get(row[1], 0)) for row in rows]
         return rows
 
 

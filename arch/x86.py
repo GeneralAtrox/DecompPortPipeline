@@ -66,6 +66,37 @@ class X86Adapter(ArchAdapter):
             raise ArchError(f"{self.name}: unknown relocation kind {kind!r}")
         return offset, _MASKS[kind]
 
+    def checked_sites(
+        self, code: bytes, sites: Sequence[RelocSite], *, linked: bool
+    ) -> Sequence[RelocSite]:
+        """ELF fields must occupy an entire encoded operand of the right addressing mode."""
+        if self._bits != 64 or not sites:
+            return sites
+        operands = {}
+        for insn in self._decoders.get(detail=True).disasm(code, 0):
+            if not insn.id:
+                continue
+            enc = insn.encoding
+            relative = self._pcrel_field(insn, insn.address)
+            for start, width in ((enc.imm_offset, enc.imm_size), (enc.disp_offset, enc.disp_size)):
+                if not start or not width:
+                    continue
+                at = insn.address + start
+                if relative and at == relative.offset:
+                    kinds = {relative.kind, f"R_X86_64_PC{8 * width}"}
+                    if width == 4 and start == enc.imm_offset:
+                        kinds.add("R_X86_64_PLT32")
+                else:
+                    kinds = {f"R_X86_64_{8 * width}"}
+                    if width == 4:
+                        kinds.add("R_X86_64_32S")
+                operands[at] = kinds
+        return tuple(
+            site if site.kind.startswith("IMAGE_REL_AMD64_") or site.kind in operands.get(site.offset, ())
+            else RelocSite(site.offset, site.kind, "invalid", "incompatible x86-64 operand")
+            for site in sites
+        )
+
     def trailing_padding(
         self, code: bytes, relocated: Sequence[int] = (), *, nops_only: bool = False
     ) -> int:

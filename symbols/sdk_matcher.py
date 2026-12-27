@@ -12,6 +12,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Iterator, Sequence
 
+from arch.mips import PROFILES as MIPS_LE
 from core.schema import ProvenanceRecord
 from formats.base import BinaryImage
 from symbols.plant_report import PlantReport
@@ -86,6 +87,8 @@ def run_sdk_plants() -> PlantReport:
 
 
 def _same_isa(library: str, image: str) -> bool:
+    if library in MIPS_LE and image in MIPS_LE:
+        return True
     return library.startswith("ppc_") and image.startswith("ppc_") and "64" not in library + image
 
 
@@ -103,7 +106,7 @@ def _candidates(
             unique[signature.content].append(signature)
     found, disputed, check = [], [], CalleeCheck(image, libraries)
     code = [section for section in image.sections if section.executable]
-    aligned = 4 if image.arch.startswith("ppc") else 1
+    aligned = 4 if image.arch.startswith("ppc") or image.arch in MIPS_LE else 1
     for group in unique.values():
         places = []
         for section in code:

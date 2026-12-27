@@ -232,9 +232,10 @@ D:\DecompilePipeline\
 │   ├── sh_coff.py               # SuperH COFF objects of older GNU tools (magic 0x0500), with relocations of 16, 12 or 10 bytes
 │   ├── flat_image.py            # A console's memory without a header: base address, byte order and gaps come from the caller
 │   ├── md_rom.py                # Mega Drive cartridges: vectors, header, checksum; refuses interleaved .smd dumps
+│   ├── psx_exe.py               # PS-X EXE load range, BSS, entry point and initial GP and stack registers
 │   ├── nintendo.py               # GC/Wii .dol/.rel/.rso/.sel, Wii U .rpx, 3DS .axf/.cro, Switch .nro/.nso
 │   ├── apple.py                  # Classic PowerPC Mac PEF (loader/traceback symbols) & thin/fat Mach-O
-│   ├── legacy.py                 # PS1 PsyQ .cpe/.exe, DOS MZ/LE/NE, Dreamcast/Saturn flat/ABS images
+│   ├── legacy.py                 # PS1 PsyQ .cpe, DOS MZ/LE/NE, Dreamcast/Saturn flat/ABS images
 │   ├── __init__.py               # Binary loaders. `load_object`, `load_archive` and `load_binary` recognise the format; the caller
 │   ├── apple_pef.py              # Classic PowerPC Mac PEF containers: sections, the loader section and an image view.
 │   └── apple_traceback.py        # PowerPC traceback tables: the name and extent a compiler records after each function.
@@ -244,7 +245,7 @@ D:\DecompilePipeline\
 │   ├── x86.py                    # x86-16/32/64, x87 FPU stack tracking, cdecl/stdcall/thiscall/fastcall
 │   ├── ppc.py                    # Gekko/Broadway, Xenon VMX128, Cell PPU, Mac PPC PEF (TOC/r2/r13 SDA)
 │   ├── ppc_vmx128.py            # Vector instructions of the Xenon processor that capstone does not decode
-│   ├── mips.py                   # VR4300, R3000A, R5900 EE MMI/VU0, Allegrex (HI16/LO16/GP/delay slots)
+│   ├── mips.py                   # Shared MIPS32 LE subset of R3000A, R5900 and Allegrex (HI16/LO16, GP, delay slots)
 │   ├── arm.py                    # ARM7/9/v6K/v7 (ARM+Thumb interwork) & AArch64 (ADRP/ADD pairs)
 │   ├── sh.py                    # `ShAdapter` for `sh2_be` and `sh4_le`: relocation fields, frames of SHC and GNU C, padding
 │   ├── sh_insns.py              # Single SuperH instructions: branches and PC-relative loads
@@ -763,6 +764,7 @@ D:\DecompilePipeline\
     ├── test_formats_and_arch.py
     ├── test_gc_rank8.py
     ├── test_gc_rank8_relocations.py
+    ├── test_ps_rank9.py           # Synthetic PPC64, x86-64, MIPS32 LE, PS-X EXE, ELF and SDK proof gates
     ├── test_header_snapshot.py
     ├── test_mode_a_gates.py
     ├── test_mode_b_object.py
@@ -865,7 +867,7 @@ Each entry of `symbol_priors` is one of these (a folder of a library must hold a
 Only the files that a donor needs are copied, to `.work/onboard/library/`, and checked against the catalogue's SHA-256. The clean-room check covers the folder and the resolved path of every file. A host that is not configured or does not answer is a warning.
 
 ### 4.2 `SliceRecord` & `FastVerifyResult`
-- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, executable, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint}`
+- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, executable, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint, gp_base?}`. Linked MIPS slices carry `gp_base` only when explicit GP evidence agrees.
 - `FastVerifyResult`: `{build_id, symbol_id, exact_bytes: bool, exact_relocs: bool, verified: bool, match_ratio: float, compiled_size: int, target_size: int, frame_delta: int, saved_reg_diff: [str], reloc_mismatches: [str], diff_shapes: [str], elapsed_ms: float}`
 
 ### 4.3 `HeaderChangeRequest`

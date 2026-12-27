@@ -1,8 +1,4 @@
-"""Targets that exist only in a linked file, such as a .dol without relocations or symbols.
-
-The compiled slice says which fields the linker wrote. Reading those fields in the linked code gives
-the address each one refers to, and reading the image there gives the constant behind it.
-"""
+"""Resolve the fields a compiled slice names against the bytes of a linked image."""
 from __future__ import annotations
 
 import base64
@@ -11,17 +7,11 @@ import dataclasses
 from collections import defaultdict
 from typing import Callable, Collection, Iterable, Mapping, Sequence
 
-from arch import ArchError, get_adapter
-from arch.ppc import compatible_instruction, instruction_offset_ok
+from arch import ArchError, get_adapter, mips
 from core.schema import RelocSite, SliceRecord
 from formats import BinaryImage, FormatError
 from formats.base import (
-    READ_ONLY_NAMES,
-    SCALAR_DELETE,
-    VECTOR_DELETE,
-    WRITABLE_NAMES,
-    SectionView,
-    address_site,
+    READ_ONLY_NAMES, SCALAR_DELETE, VECTOR_DELETE, WRITABLE_NAMES, SectionView, address_site,
 )
 from formats.win32_eh import eh_extent_problem, exception_site
 from matching.address_proof import ABSOLUTE_KINDS
@@ -65,6 +55,7 @@ class LinkedTarget:
         inferred: Mapping[str, int] | None = None,
         outside: Callable[[bytes, Sequence[RelocSite], str | None], Collection[int]] | None = None,
         sizes: Iterable[tuple[int, str, int]] = (),
+        *, gp_base: int | None = None,
     ) -> None:
         self.image = image
         self._adapter = get_adapter(image.arch)
@@ -97,6 +88,16 @@ class LinkedTarget:
             for name, offset in _THREAD_BLOCK.items():
                 self._vas_of.setdefault(name, {offset})
         self._bases = _small_data_bases(image, self._vas_of) if image.arch == "ppc_32_be" else {}
+        self._gp = None
+        if image.arch in mips.PROFILES:
+            anchors = {s.va for s in image.symbols if s.name == "_gp"
+                       and (s.section_index is not None or s.storage_class == "absolute")}
+            anchors.update(self._vas_of.get("_gp", ()))
+            if gp_base is not None:
+                anchors.add(gp_base)
+            if initial := getattr(image, "gp0", 0):
+                anchors.add(initial)
+            self._gp = mips.gp_evidence(anchors)
 
     def slice_for(
         self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None
@@ -114,10 +115,11 @@ class LinkedTarget:
             raise FormatError(f"the {missing} of {name} in {self.image.binary_id} is not known")
         section = self.image.section_at(va, size)
         code = section.read(va - section.va, size)
-        data = self.image.arch == "ppc_32_be" and not section.executable and not compiled.executable
+        data = not section.executable and not compiled.executable
         sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name,
                                    data=data, candidate=compiled.raw_bytes)
-        return self.image.slice_va(va, size, name, sites)
+        result = self.image.slice_va(va, size, name, sites)
+        return dataclasses.replace(result, gp_base=self._gp) if self._gp is not None else result
 
     def _address_of(self, name: str) -> int | None:
         vas = self._vas_of.get(name, ())
@@ -208,9 +210,14 @@ class LinkedTarget:
     ) -> tuple[dict[int, int], set[int]]:
         """Resolved addresses including addends, and offsets whose instructions contradict the sites."""
         found, halves, invalid = {}, [], set()
-        # A pointer in a data table can happen to decode as a branch.
-        ppc = self.image.arch == "ppc_32_be"
-        absolute = data and (ppc or self.image.arch == "x86_32" and all(s.kind in ABSOLUTE_KINDS for s in sites))
+        if sites and not data:
+            for raw, linked in ((code, True), (candidate, False)):
+                if raw:
+                    checked = self._adapter.checked_sites(raw, sites, linked=linked)
+                    invalid.update(s.offset for s in checked if s.target_kind == "invalid")
+            if self.image.arch in mips.PROFILES:
+                found.update(mips.linked_addresses(code, sites, self._gp))
+        absolute = data and (self.image.arch != "x86_32" or all(s.kind in ABSOLUTE_KINDS for s in sites))
         fields = [] if absolute else self._adapter.pcrel_fields(code, va, sites, linked=True)
         targets = {field.offset: field.target for field in fields}
         for site in sites:
@@ -219,14 +226,7 @@ class LinkedTarget:
                 continue
             field = int.from_bytes(code[start : start + len(mask)], self.image.endianness)
             record = recorded.get(start)
-            if record and record.offset != site.offset:
-                invalid.add(site.offset)
-                continue
-            if ppc and not data and (
-                not instruction_offset_ok(site.kind, site.offset)
-                or not compatible_instruction(site.kind, field)
-                or site.kind == "R_PPC_ADDR32" and any(candidate[start:start + 4])
-            ):
+            if site.offset in invalid or record and record.offset != site.offset:
                 invalid.add(site.offset)
                 continue
             if record:
@@ -255,7 +255,8 @@ class LinkedTarget:
     ) -> RelocSite:
         """The target's counterpart of a compiled site, whose field refers to `address`."""
         if address is None:
-            kind = "invalid" if self.image.arch == "ppc_32_be" else "address"
+            strict = self.image.arch in ("ppc_32_be", "ppc_64_be", "x86_64", *mips.PROFILES)
+            kind = "invalid" if strict else "address"
             return RelocSite(site.offset, site.kind, kind, _UNKNOWN)
         at_end = site.target_kind == "self" and address == span.stop
         if address in span or at_end:

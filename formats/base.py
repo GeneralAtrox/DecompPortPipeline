@@ -230,7 +230,7 @@ class BinaryImage:
         return found
 
     def _field_length(self, site: RelocSite) -> int:
-        if self.arch == "ppc_32_be":
+        if self.arch in ("ppc_32_be", "ppc_64_be"):
             return relocation_width(site.kind)
         return len(get_adapter(self.arch).reloc_field(site.kind, 0)[1])
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable
 
+from arch.mips import jump_target
 from core.schema import RelocSite
 from formats.base import BinaryImage
 from symbols.sdk_signature import MIN_FIXED_BYTES, Definition, Library, Signature
@@ -33,8 +34,19 @@ def target_of(image: BinaryImage, va: int, site: RelocSite) -> int | None:
         implied = 4 if site.kind.startswith("IMAGE") else 0  # ELF puts the -4 in the addend
         distance = int.from_bytes(image.read_va(at, 4), order, signed=True)
         return at + distance + implied - site.addend
-    if site.kind == "R_PPC_REL24":
+    if site.kind in ("R_X86_64_PC32", "R_X86_64_PLT32"):
+        # ELF code addends have already been normalized to the end of the field.
+        distance = int.from_bytes(image.read_va(at, 4), "little", signed=True)
+        return (at + 4 + distance - site.addend) & 0xFFFFFFFFFFFFFFFF
+    if site.kind == "R_MIPS_26":
+        word = int.from_bytes(image.read_va(at, 4), "little")
+        if at % 4 or word >> 26 not in (2, 3):
+            return None
+        return (jump_target(word, at) - site.addend) & 0xFFFFFFFF
+    if site.kind in ("R_PPC_REL24", "R_PPC64_REL24"):
         word = int.from_bytes(image.read_va(at & ~3, 4), "big")
+        if site.kind == "R_PPC64_REL24" and (at % 4 or word >> 26 != 18 or word & 2):
+            return None
         distance = (word & 0x03FFFFFC) - (0x04000000 if word & 0x02000000 else 0)
         return (at & ~3) + distance - site.addend
     return None

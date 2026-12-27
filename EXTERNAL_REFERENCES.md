@@ -136,9 +136,30 @@ The revisions below identify the build metadata reviewed for this entry. Compile
 
 ---
 
-### 1.10 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
+### 1.10 PlayStation (Rank 9)
+
+All six checkouts are methodology references only. The marker column records local `CLEANROOM.md` presence separately from the pinned commits. Keep source, names and types out of the pipeline, tests, prompts and hints even where no marker is present. The verification cases below use synthetic bytes.
+
+| Pinned upstream revision | Platform and toolchain | License at revision | Local marker | Method |
+| --- | --- | --- | --- | --- |
+| [celophi/lom-decomp](https://github.com/celophi/lom-decomp/tree/5db075bb490639163c55f023ebf69ae2f68c56c9) | PS1 R3000A, multiple compiler profiles | MIT | Yes | Separate compiler selection by unit from whole-image equality. |
+| [celophi/so3-decomp](https://github.com/celophi/so3-decomp/tree/9bab1bcc8bcc73ad01600cca320df6d902b0a993) | PS2 EE CodeWarrior 3.0 b38 | MIT | Yes | Check object relocations and the final linked layout independently. |
+| [OpenThievius/sly1-decomp](https://github.com/OpenThievius/sly1-decomp/tree/ba65811f65e5bbf8e70cec5fbec7ec554d6fc459) | PS2 R5900 SN Systems GCC 2.95.3 | CC0-1.0 | No | Preserve delay slots when slicing split objects. |
+| [jeff-strutb/ridgeracerpsp](https://github.com/jeff-strutb/ridgeracerpsp/tree/74f73b9ca86b5a5ab4de75a9e0faaf4daaa37615) | PSP Allegrex SCE GCC 3.3.3 | No top-level license found | No | Keep M1 byte equality separate from M2 symbolic proof. |
+| [amritadyne/White-Knight-Chronicles-2-JP-Byte-Match](https://github.com/amritadyne/White-Knight-Chronicles-2-JP-Byte-Match/tree/b76977aa6e7953e3fe7bc5e788300782d09d2070) | PS3 Cell PPU Sony GCC 4.1.1 | MIT | Yes | Preserve PPC64 branch form and TOC field placement. |
+| [nathanialf/tlg](https://github.com/nathanialf/tlg/tree/6bfe4cf53fa9642b9b361f95659617aea95684f0) | PS4 Orbis x86-64 Clang 3.3/3.7.1 | MIT | Yes | Distinguish relative displacements from absolute operands. |
+
+| Synthetic verification finding | Pipeline decision | Status |
+| --- | --- | --- |
+| 1. A mask can hide a contradictory instruction or field offset. | `arch/ppc.py`, `arch/x86.py`, `matching/fast_verify.py`, `matching/linked_target.py` and `matching/reloc_compare.py` check operands and exact write locations. | In Gate |
+| 2. An isolated high half or a guessed GP cannot prove a MIPS address. | `arch/mips.py` and `formats/elf_addends.py` check pairing, signed carry and explicit GP evidence. `formats/psx_exe.py` bounds the load image and exposes initial GP. | In Gate |
+| 3. An ELF section address can be nonzero in a relocatable object. | `formats/elf.py` preserves section-relative offsets for ET_REL. | In Gate |
+| 4. Shared frame patterns and masked calls can obscure platform differences. | `compilers/fingerprint.py` limits GameCube heuristics to PPC32. `symbols/sdk_signature.py` and `symbols/sdk_callees.py` retain instruction bits and decode linked destinations. See `tests/test_ps_rank9.py`. | In Gate |
+
+---
+
+### 1.11 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
 - **Saturn SH-1.** GNU `-m1` and Hitachi `-cpu=sh1` selection in `compilers/sh2_drivers.py` and `compilers/sh2_matrix.py` landed on `main` in `127f97e`.
-- **`ridgeracerpsp`** (PSP Allegrex SCE GCC 3.3.3, 100% M1 byte-exact & 100% M2 symbolic, `docs/HANDBOOK.md`): Reference for graduated M1/M2 verification separation.
 - **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.
 - **`C:\Tools\zword`** (`zword` 0.2.3, Apache-2.0): Primary multi-arch static analysis & Mode C emulation backend (also exposed architecture-prefixed ABI parameter names `arm_r0`, `mips32_r4`, `ppc_r3` fixed in `t3/wave-failure-typed-starters` `049d7cf`).
 

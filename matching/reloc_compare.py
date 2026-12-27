@@ -173,7 +173,7 @@ class RelocComparer:
                 start = adapter.reloc_field(site.kind, site.offset)[0]
                 # Movement maps instruction starts. Keep the actual PPC byte within that word.
                 at = place(start)
-                if adapter.name == "ppc_32_be":
+                if adapter.name in ("ppc_32_be", "ppc_64_be"):
                     at += site.offset - start
                 rows[at][side].append(site)
         for _, (ours, theirs) in sorted(rows.items()):
@@ -193,6 +193,10 @@ class RelocComparer:
         wrong = f"refers to {label(compiled)}, target has {label(target)}"
         if "invalid" in kinds:
             return f"unproven: {wrong}"
+        if target.kind == "R_MIPS_GPREL16":
+            linked = [record for record in self._functions or () if record.linked]
+            if not linked or any(r.gp_base is None or not 0 <= r.gp_base < 1 << 32 for r in linked):
+                return "unproven MIPS global pointer"
         if _is_defaulted_destructor(target, compiled):
             if target.target_kind == "self":  # the slot of a vtable that leads to the function
                 return None if target.addend == compiled.addend else wrong

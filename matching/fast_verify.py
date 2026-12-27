@@ -1,8 +1,4 @@
-"""Compare one compiled function with its target, in memory.
-
-An exact match is decided on masked bytes and relocations alone. Only a mismatch is disassembled,
-to align the two functions and say what differs.
-"""
+"""Verify field compatibility, masked bytes and references before aligning mismatches."""
 from __future__ import annotations
 
 import base64
@@ -16,7 +12,6 @@ from typing import Any
 
 from arch import ArchAdapter, get_adapter
 from arch.base import FrameInfo, PcRelField
-from arch.ppc import checked_instruction_sites
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
@@ -49,13 +44,16 @@ class _Side:
         self.record, self.adapter, self.known = record, adapter, known
         self.relocs = record.relocs
         self.code = record.raw_bytes
-        if is_code and record.arch == "ppc_32_be":
-            self.relocs = tuple(checked_instruction_sites(self.code, self.relocs, linked=record.linked))
+        if is_code and self.relocs:
+            self.relocs = adapter.checked_sites(self.code, self.relocs, linked=record.linked)
         self.masked = self._without_fields(self.code)
 
     def _without_fields(self, code: bytes) -> bytes:
-        masked = bytearray(self.adapter.mask_relocs(code, self.relocs))
-        for site in self.relocs:
+        sites = self.relocs
+        if self.adapter.name in ("ppc_64_be", "x86_64", "mips_32_le"):
+            sites = tuple(s for s in sites if s.target_kind != "invalid")
+        masked = bytearray(self.adapter.mask_relocs(code, sites))
+        for site in sites:
             if site.kind == SMALL_DATA_KIND:  # rA is the linker's too; _register_problem checks it
                 masked[(site.offset & ~3) + 1] &= ~31 & 0xFF
         return bytes(masked)
@@ -70,6 +68,8 @@ class _Side:
 
     @cached_property
     def fields(self) -> list[PcRelField]:
+        if not self.record.executable:
+            return []
         va, linked = self.record.va, self.record.linked
         return self.adapter.pcrel_fields(self.code, va, self.relocs, linked=linked)
 
@@ -154,7 +154,6 @@ def _compare_references(
 
     for offset, distance in compiled.references_without_reloc():
         found.add(f"branch to {distance:+#x} has no relocation", None, offset)
-    # Where the masked code and the relocated fields agree, the target has the same answer.
     if target.masked != compiled.masked or found.messages:
         for offset, distance in target.references_without_reloc():
             found.add(f"target's branch to {distance:+#x} has no relocation", offset, None)
@@ -202,7 +201,7 @@ def verify_slice(
     started = time.perf_counter()
     if target.size != compiled.size:
         target, compiled = _without_alignment(target), _without_alignment(compiled)
-    same_arch = target.arch == compiled.arch
+    same_arch = target.arch == compiled.arch or get_adapter(target.arch) is get_adapter(compiled.arch)
     ours = sides.get(target) if sides is not None else None
     if ours is None:
         ours = _Side(target, arch_adapter or get_adapter(target.arch), is_code=target.executable)
