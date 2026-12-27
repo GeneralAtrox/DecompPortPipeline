@@ -54,7 +54,10 @@ _REFUSED_FLAG = re.compile(
 )
 # Whatever chooses a CPU or a byte order. SHC takes short names and capitals too: `-CP=SH4`. GCC 2.6.3
 # takes `-m3` without a word and makes code for the SH-1.
-_TARGET_FLAG = re.compile(r"-m(?:\d.*|[bl])|-(?:cp|en)\w*(?:=.*)?", re.IGNORECASE)
+# Include empty and malformed selectors while leaving options like -mbsr and -mspace alone.
+_TARGET_FLAG = re.compile(
+    r"-m(?:[^a-z].*|(?:sh|cpu|arch|big|little).*|[bl](?:[^a-z].*)?)?|-(?:cp|en).*", re.IGNORECASE
+)
 _HEADER_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,30}")
 _counter = itertools.count()
 

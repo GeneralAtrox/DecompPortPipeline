@@ -8,24 +8,29 @@ from __future__ import annotations
 
 import functools
 import itertools
+import re
 from typing import Callable, Sequence
+from unittest.mock import Mock
 
 from compilers.catalogue import CATALOGUE
 from compilers.sh2_drivers import (
     TARGETS,
     Sh2Compiler,
+    Stage,
     compile_once,
     find_compiler,
     full_flags,
     sh2_compiler_ids,
     sh2_registry,
 )
-from compilers.sh2_matrix import AXES, Anchor, MatrixResult, Trial, Vector, run_matrix
+from compilers.sh2_matrix import AXES, Anchor, Axis, MatrixResult, Trial, Vector, _accepted_axes, run_matrix
 from compilers.sh2_probe import probe_image
 from compilers.sh2_report import probe_document, report_text
 from formats import BinaryImage, FlatSpec
 from formats.flat_image import parse_flat_image
+from matching.multi_ver import CompileError
 from matching.sh_fixtures import TEXT_VA
+from matching.sh_function import FunctionMatch
 from matching.sh_link import link
 from matching.sh_outcomes import Outcome
 from matching.sh_plants import ShPlantResult, run_plants
@@ -37,11 +42,11 @@ _NOT_SATURN, _TWO_WAYS = "is not for the Saturn", "contradict each other"
 _WRONG = {
     "gnu_sh": (
         "-ml", "-m3", "-m3e", "-m4", "-m4-single", "-m4-single-only", "-m4-nofpu", "-m2e", "-m2a",
-        "-cpu=sh1", "-cpu=sh4", "-endian=little",
+        "-cpu=sh1", "-cpu=sh4", "-endian=little", "-m", "-m=", "-m=1", "-msh1", "-m1=",
     ),
     "shc": (
         "-cpu=sh2e", "-cpu=sh2a", "-cpu=sh3", "-cpu=sh4", "-endian=little", "-cp=sh4", "-CPU=SH4",
-        "-en=little", "-endian=l", "-m1", "-m4", "-ml",
+        "-en=little", "-endian=l", "-m1", "-m4", "-ml", "-cpu=", "-cpu", "-cpu-sh1",
     ),
 }  # fmt: skip
 
@@ -118,13 +123,46 @@ def _default_errors() -> list[str]:
     return [f"{key}: {made[key]}, not {text}" for key, text in wanted.items() if made[key] != text]
 
 
+def _cpu_errors(family: str, axes: Sequence[Axis]) -> tuple[str, ...]:
+    options = [axis.options for axis in axes if axis.name == "cpu"]
+    if options == [tuple((cpu,) for cpu in TARGETS[family][0])]:
+        return ()
+    return (f"{family}: expected both CPUs, SH-2 first",)
+
+
+def _missing_cpu() -> list[Outcome]:
+    return [
+        Outcome(f"{family} without CPU choices", _cpu_errors(family, [a for a in axes if a.name != "cpu"]))
+        for family, axes in AXES.items()
+    ]
+
+
 def _tie_errors() -> list[str]:
     """Where both CPUs give the same code, the SH-2 is named."""
-    at = [axis.name for axis in AXES["gnu_sh"]].index("cpu")
-    choices = [tuple(number if i == at else 0 for i in range(at + 1)) for number in (1, 0)]
-    trials = [Trial(Vector("gnu_sh_2.6.3", c), AXES["gnu_sh"][at].options[c[at]]) for c in choices]
-    best = min(trials, key=Trial.rank)
-    return [] if best.flags == (SH2,) else [f"{best.flags} is preferred"]
+    errors = []
+    for family, axes in AXES.items():
+        if wrong := _cpu_errors(family, axes):
+            errors.extend(wrong)
+            continue
+        cpus = next(axis.options for axis in axes if axis.name == "cpu")
+        trials = [Trial(Vector(family, (i,)), flags) for i, flags in enumerate(cpus)]
+        if min(reversed(trials), key=Trial.rank).flags != cpus[0]:
+            errors.append(f"{family}: SH-1 is preferred")
+    return errors
+
+
+def _refused_cpu() -> list[Outcome]:
+    """A compiler refuses the only requested CPU but accepts the optimization level."""
+    found = []
+    for family, (cpus, _) in TARGETS.items():
+        stage = Mock(spec=Stage)
+        stage.compile.side_effect = [None, CompileError("unsupported CPU")]
+        optimize = Axis("optimize", AXES[family][0].options[:1])
+        kept, refused = _accepted_axes(stage, (optimize, Axis("cpu", ((cpus[1],),))))
+        choices = itertools.product(*(axis.options for axis in kept))
+        missing = ("no fallback to the driver default",) if list(choices) or refused != (cpus[1],) else ()
+        found.append(Outcome(f"{family} refuses {cpus[1]}", refused, missing))
+    return found
 
 
 # With a compiler
@@ -172,20 +210,43 @@ def _found_errors(cpu: str) -> list[str]:
     return found
 
 
+def _instruction_difference(match: FunctionMatch) -> bool:
+    # compare_function describes the first differing instruction as "+offset: compiled | game".
+    return bool(not match.exact and match.instructions > 0 and match.differences
+                and re.fullmatch(r"\+0x[0-9a-f]+: .+ \| .+", match.differences[0]))
+
+
+def _failed_comparison() -> list[Outcome]:
+    failure = "compiler failed before comparison"
+    found = []
+    for count, text in ((0, failure), (1, failure), (0, "+0x0: mov | mul.l")):
+        match = FunctionMatch(False, 0.0, count, (text,))
+        codes = () if _instruction_difference(match) else ("no comparison",)
+        found.append(Outcome(f"{count} instructions: {text}", codes))
+    return found
+
+
 def _other_cpu() -> list[Outcome]:
-    """A probe that has only the wrong CPU must not find the game."""
+    """Every wrong-CPU trial must actually compare instructions and find a difference."""
     found = []
     for cpu, other in ((SH1, SH2), (SH2, SH1)):
         trials = [trial for trial in _probed(cpu).trials if other in trial.flags]
-        differences = {text for trial in trials for text in trial.matches[FUNCTION].differences}
-        exact = [" ".join(trial.flags) for trial in trials if trial.exact]
-        missing = [f"a difference with {flags}" for flags in exact] or ([] if trials else ["any trial"])
-        found.append(Outcome(f"{cpu} game with {other}", tuple(sorted(differences)[:1]), tuple(missing)))
+        differences, missing = [], [] if trials else ["any trial"]
+        for trial in trials:
+            match = trial.matches[FUNCTION]
+            if _instruction_difference(match):
+                differences.append(match.differences[0])
+            else:
+                missing.append(f"instruction mismatch with {' '.join(trial.flags)}: {match.differences}")
+        found.append(Outcome(f"{cpu} game with {other}", tuple(differences[:1]), tuple(missing)))
     return found
 
 
 FAULTS = {
     "flag_for_another_cpu_or_byte_order": _wrong_target,
+    "missing_cpu_axis": _missing_cpu,
+    "only_requested_cpu_refused": _refused_cpu,
+    "probe_failure_as_instruction_difference": _failed_comparison,
     "two_cpus_at_once": _two_cpus,
     "default_cpu_before_the_chosen_one": _default_in_front,
 }

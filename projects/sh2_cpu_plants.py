@@ -1,9 +1,10 @@
 """Manifests with the wrong CPU for their game, which `dp.py sh2-verify --plant` must refuse, and
-right ones for the SH-1 and the SH-2. All but the first need a GNU C for SuperH."""
+right ones for the SH-1 and the SH-2. Only compiled cases need a GNU C for SuperH."""
 from __future__ import annotations
 
 import functools
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Sequence
 
@@ -21,11 +22,12 @@ from core.stamp import short_temp_dir
 from matching.sh_fixtures import TEXT_VA
 from matching.sh_outcomes import Outcome
 from matching.sh_plants import ShPlantResult, run_plants
-from projects.sh2_manifest import load_manifest, verify_manifest
+from matching.sh_verify import OPCODE, SIZE, ShIssue, ShReport
+from projects.sh2_manifest import UnitResult, load_manifest, verify_manifest
 
 _FORBIDDEN = {
-    "gnu_sh_2.6.3": (["-ml"], ["-m3"], ["-m4"], ["-cpu=sh4"], [SH1, SH2], [SH2, SH1, "-O2"]),
-    "shc_5.0_r26": (["-endian=little"], ["-cpu=sh4"], ["-cp=sh4"], ["-cpu=sh1", "-cpu=sh2"]),
+    "gnu_sh_2.6.3": (["-m"], ["-m="], ["-ml"], ["-m3"], ["-m4"], ["-cpu=sh4"], [SH1, SH2], [SH2, SH1, "-O2"]),
+    "shc_5.0_r26": (["-cpu="], ["-endian=little"], ["-cpu=sh4"], ["-cp=sh4"], ["-cpu=sh1", "-cpu=sh2"]),
 }
 
 
@@ -58,36 +60,58 @@ def _forbidden() -> list[Outcome]:
     return found
 
 
-def _verified(cpu: str, flags: Sequence[str]) -> tuple[str, tuple[str, ...]]:
-    """The status of a game for `cpu` whose manifest has `flags`, and the errors."""
+def _verified(cpu: str, flags: Sequence[str]) -> UnitResult:
+    """Keep the comparison report distinct from compiler and lint errors."""
     with short_temp_dir("sh2-cpu-plant") as folder:
         code = small_game(cpu).sections[0].data
         path = _write(folder, code, gnu_compiler().compiler_id, flags)
         findings, (result,) = verify_manifest(load_manifest(path))
-    issues = result.report.issues if result.report else ()
-    errors = [*map(str, (*findings, *result.findings)), *([result.error] if result.error else [])]
-    return result.status, (*sorted({issue.code for issue in issues}), *errors)
+    return replace(result, findings=(*findings, *result.findings))
+
+
+def _opcode_mismatch(result: UnitResult) -> bool:
+    report = result.report
+    return (not result.error and not result.findings and result.status == "MISMATCH"
+            and report is not None and report.checked_bytes > 0 and OPCODE in report.codes)
+
+
+def _failed_comparison() -> list[Outcome]:
+    failure = "compiler failed before comparison"
+    opcode = ShReport((ShIssue(OPCODE, TEXT_VA, "different instruction"),), (FUNCTION,))
+    size = ShReport((ShIssue(SIZE, TEXT_VA, "different size"),), (FUNCTION,), 8)
+    cases = {
+        "compiler error": UnitResult("a.c", error=failure),
+        "error with stale report": UnitResult("a.c", replace(opcode, checked_bytes=8), error=failure),
+        "zero bytes": UnitResult("a.c", opcode),
+        "size only": UnitResult("a.c", size),
+    }
+    return [Outcome(name, () if _opcode_mismatch(result) else ("no opcode proof",))
+            for name, result in cases.items()]
 
 
 def _other_cpu() -> list[Outcome]:
     found = []
     for cpu, flags in ((SH1, [SH2, "-O2"]), (SH1, ["-O2"]), (SH2, [SH1, "-O2"])):
-        status, errors = _verified(cpu, flags)
-        missing = () if status == "MISMATCH" else (f"MISMATCH, not {status}",)
-        found.append(Outcome(f"{cpu} game with {' '.join(flags)}", errors, missing))
+        result = _verified(cpu, flags)
+        codes = tuple(sorted(result.report.codes)) if result.report else ()
+        missing = () if _opcode_mismatch(result) else (f"opcode mismatch after compilation: {result}",)
+        found.append(Outcome(f"{cpu} game with {' '.join(flags)}", codes, missing))
     return found
 
 
 def _match_errors(cpu: str, *cases: Sequence[str]) -> list[str]:
     found = []
     for flags in cases:
-        status, errors = _verified(cpu, flags)
-        if status != "MATCH" or errors:
-            found.append(f"{' '.join(flags)}: {status} {'; '.join(errors)}")
+        result = _verified(cpu, flags)
+        if result.status != "MATCH":
+            found.append(f"{' '.join(flags)}: {result}")
     return found
 
 
-FAULTS = {"manifest_with_forbidden_flags": _forbidden}
+FAULTS = {
+    "manifest_with_forbidden_flags": _forbidden,
+    "verify_failure_as_opcode_mismatch": _failed_comparison,
+}
 COMPILED_FAULTS = {"manifest_for_the_other_cpu": _other_cpu}
 COMPILED_CONTROLS = {
     "manifest_for_the_sh1": lambda: _match_errors(SH1, [SH1, "-O2"], [SH1, "-mb", "-O2"]),
