@@ -17,6 +17,7 @@ from typing import Any
 from arch import ArchAdapter, get_adapter
 from arch.base import FrameInfo, PcRelField
 from arch.ppc import checked_instruction_sites
+from arch.sh import ShAdapter, placement_errors
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from formats import BinaryImage, ObjectUnit
 from formats.base import covered_bytes, places_referred_to
@@ -51,10 +52,15 @@ class _Side:
         self.code = record.raw_bytes
         if is_code and record.arch == "ppc_32_be":
             self.relocs = tuple(checked_instruction_sites(self.code, self.relocs, linked=record.linked))
+        if isinstance(adapter, ShAdapter):
+            self.relocs = adapter.checked_sites(self.code, record.va, self.relocs, is_code)
         self.masked = self._without_fields(self.code)
 
     def _without_fields(self, code: bytes) -> bytes:
-        masked = bytearray(self.adapter.mask_relocs(code, self.relocs))
+        sites = self.relocs
+        if isinstance(self.adapter, ShAdapter):
+            sites = [s for s in sites if s.target_kind != "invalid"]
+        masked = bytearray(self.adapter.mask_relocs(code, sites))
         for site in self.relocs:
             if site.kind == SMALL_DATA_KIND:  # rA is the linker's too; _register_problem checks it
                 masked[(site.offset & ~3) + 1] &= ~31 & 0xFF
@@ -84,7 +90,7 @@ class _Side:
     def references_without_reloc(self) -> list[tuple[int, int]]:
         """(offset, distance from the start) of branches that leave the function unrecorded."""
         va, size = self.record.va, len(self.code)
-        leaving = [field for field in self.fields if not va <= field.target < va + size]
+        leaving = [field for field in self.fields if not field.inside(va, size)]
         if not leaving:
             return []
         covered = covered_bytes(self.adapter, self.relocs)
@@ -154,7 +160,9 @@ def _compare_references(
 
     for offset, distance in compiled.references_without_reloc():
         found.add(f"branch to {distance:+#x} has no relocation", None, offset)
-    # Where the masked code and the relocated fields agree, the target has the same answer.
+    if isinstance(compiled.adapter, ShAdapter) and compiled.record.arch == target.record.arch:
+        for at, reason in placement_errors(target.record, target.fields, compiled.record, compiled.fields):
+            found.add(reason, at, at)
     if target.masked != compiled.masked or found.messages:
         for offset, distance in target.references_without_reloc():
             found.add(f"target's branch to {distance:+#x} has no relocation", offset, None)
@@ -191,14 +199,8 @@ def verify_slice(
     sides: TargetSides | None = None, probe: Probe | None = None,
     known_symbols: KnownSymbols | None = None,
 ) -> VerifyReport:  # fmt: skip
-    """Compare two function slices. `verified` means every byte and every reference is the same.
-
-    MSVC 6 fills each COMDAT up with `nop`s, and a target split from a linked file may lack them.
-    So they are left out where the sizes differ; anything else at the end, `int3` too, is compared.
-    Give the same `sides` with every candidate for a target, so that it is decoded only once.
-    `probe` names what moved code of a linked target refers to. It is for the listing alone.
-    `known_symbols` give the linked addresses of an object's names; a linked target has its own.
-    """
+    """Compare two slices, ignoring only alignment nops when sizes differ.
+    Cache targets in `sides`. The moved-code `probe` affects only the listing."""
     started = time.perf_counter()
     if target.size != compiled.size:
         target, compiled = _without_alignment(target), _without_alignment(compiled)
@@ -376,11 +378,7 @@ def verify_object_against_target(
     sides: TargetSides | None = None,
     known_symbols: KnownSymbols | None = None,
 ) -> VerifyReport:
-    """Slice `symbol` from both files and compare. The time includes the slicing.
-
-    A linked target may need `va` and `size`. Prepare a LinkedTarget when checking many functions
-    of one image.
-    """
+    """Slice `symbol` from both files and compare. The time includes the slicing."""
     started = time.perf_counter()
     probe = None
     ours = compiled.slice_symbol(symbol)

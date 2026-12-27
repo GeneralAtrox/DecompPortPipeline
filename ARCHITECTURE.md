@@ -266,7 +266,7 @@ D:\DecompilePipeline\
 │   ├── gnu_llvm.py               # PsyQ, IDO, EE-GCC, SNC, ARMCC/RVCT, GCC 2.95-15, Clang/Orbis/NX
 │   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 (and opt-in Dreamcast SH-4 SHC profile) with private outputs and content-keyed read-only installations
 │   ├── sh2_cpu_plants.py        # `dp.py sh2-probe --plant`: flags for another CPU, two CPUs at once, and small SH-1 and SH-2 games
-│   ├── sh2_probe.py             # Stage A: who compiled each 64 KiB of an SH-2 image, from its prologues, pools, switches and padding
+│   ├── sh2_probe.py             # Stage A identifies compiler families in 64 KiB bands of SuperH code, excluding literal cells
 │   ├── sh2_matrix.py            # Stage B: known functions compiled with every compiler and flag; `locked` only with five kinds exact
 │   ├── sh2_report.py            # `compiler_probe.json` and `COMPILER_PROBE.md`, written into the game's workspace
 │   ├── x360_drivers.py          # Runs the Xbox 360's C++ compiler and linker in a short folder; `/GL` code comes from a DLL that is only read
@@ -700,7 +700,7 @@ D:\DecompilePipeline\
 │   ├── sh2_foreign.py          # Which names a C file uses or declares that are not its own and in no shared header
 │   ├── sh2_compiler_names.py   # Headers, types and runtime helpers that SHC and GNU C bring along
 │   ├── sh2_lint.py             # Each type once, names of other files only in headers, no assembler but one pinned header, no unlisted function
-│   ├── sh2_manifest.py         # The `manifest.json` of an SH-2 workspace: image, compiler, addresses and sizes; compiles and checks each file
+│   ├── sh2_manifest.py         # SuperH manifest, image addresses and sizes, Saturn flags or the fixed Dreamcast SHC profile
 │   ├── m68k_lint.py            # What the C of a Mega Drive routine must not hold: host pointers, ROM dumps, foreign calls, missing observers
 │   ├── m68k_macros.py          # That C with every macro replaced by what it stands for, and macros that may not be
 │   ├── m68k_tables.py          # How many bytes of data its lists of values hold
@@ -708,7 +708,7 @@ D:\DecompilePipeline\
 │   ├── m68k_manifest.py        # The kit's manifest against a routine's spec: lengths, budgets, overlaps
 │   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
 │   ├── sh2_cpu_plants.py       # `dp.py sh2-verify --plant`: wrong CPU flags and SH-2-only instructions compiled for SH-1
-│   ├── sh2_cli.py              # `dp.py sh2-probe` (`--image`, `--plant`) and `dp.py sh2-verify` (`--manifest`, `--plant`)
+│   ├── sh2_cli.py              # `dp.py sh2-probe` (`--image`, `--arch`, `--profile`, `--plant`) and `dp.py sh2-verify` (`--manifest`, `--plant`)
 │   ├── x360_lint.py             # What the source of an Xbox 360 function must not have, and the headers that it includes; the headers and vector intrinsics of the kit are allowed
 │   ├── x360_hints.py            # The one opcode that a source may emit: `__emit(0x7FFFFB78);`, where the original has a db16cyc
 │   ├── x360_preprocessed.py     # An Xbox 360 source as the compiler reads it: the project's own text with all macros replaced, and the lines of the kit that it changes
@@ -786,6 +786,7 @@ D:\DecompilePipeline\
     ├── test_reference_proof_plants.py
     ├── test_sandbox_and_orch.py
     ├── test_schema.py
+    ├── test_sega_rank10.py       # SuperH placement, pool ownership, relocation kinds and compiler probes
     ├── sh2_workspace.py
     ├── test_sh2_closing.py
     ├── test_sh2_formats_and_verify.py
@@ -865,7 +866,7 @@ Each entry of `symbol_priors` is one of these (a folder of a library must hold a
 Only the files that a donor needs are copied, to `.work/onboard/library/`, and checked against the catalogue's SHA-256. The clean-room check covers the folder and the resolved path of every file. A host that is not configured or does not answer is a warning.
 
 ### 4.2 `SliceRecord` & `FastVerifyResult`
-- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, executable, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint}`
+- `SliceRecord`: `{build_id, binary_id, arch, symbol_id, va, size, section, section_alignment, executable, raw_bytes_b64, relocs: [{offset, kind, target_kind, target_name, addend, target_const_bytes_b64, target_relocs}], frame_bytes, saved_regs, compiler_fingerprint}`
 - `FastVerifyResult`: `{build_id, symbol_id, exact_bytes: bool, exact_relocs: bool, verified: bool, match_ratio: float, compiled_size: int, target_size: int, frame_delta: int, saved_reg_diff: [str], reloc_mismatches: [str], diff_shapes: [str], elapsed_ms: float}`
 
 ### 4.3 `HeaderChangeRequest`

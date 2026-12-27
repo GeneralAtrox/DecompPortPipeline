@@ -15,7 +15,7 @@ from formats import BinaryImage, FormatError, ObjectUnit, SymbolDef
 from formats.sh_unit import SWITCH_WIDTHS, ShObjectUnit, holds_data
 from matching.delay_slots import sh_illegal_slots
 from matching.sh_link import LinkedObject, LinkedSection, filled, link
-from matching.sh_pool import CodeMap, build_sh_code_map
+from matching.sh_pool import CodeMap, build_sh_code_map, literal_errors
 from matching.sh_storage import storage_errors
 
 CPU = "ERR_SH_FORBIDDEN_OPCODE"
@@ -153,11 +153,11 @@ def verify_sh_tu(
     issues += _layout(linked, tu, symbols)
     code_map, wrong = _mapped(linked, text, tu)
     issues += wrong
+    for at, width, reason in literal_errors(code_map, linked):
+        issues.append(ShIssue({0: LAYOUT, 2: POOL16, 4: POOL32}[width], at, reason))
     if text.section.size != tu.va_end - tu.va_start:
         size = tu.va_end - tu.va_start
-        issues.append(
-            ShIssue(SIZE, tu.va_start, f"the code has {text.section.size:#x} bytes, not {size:#x}")
-        )
+        issues.append(ShIssue(SIZE, tu.va_start, f"the code has {text.section.size:#x} bytes, not {size:#x}"))
     checked = 0
     try:
         size = min(text.section.size, tu.va_end - tu.va_start)
@@ -189,7 +189,7 @@ def verify_sh_tu(
     return ShReport(
         tuple(sorted(set(named), key=lambda issue: (issue.va, issue.code))), names, checked,
         code_map.counts(), tuple(standins),
-        tuple(f"{address:#x}: {note}" for address, note in code_map.issues),
+        tuple(f"{a:#x}: {n}" for a, n in code_map.issues if code_map.base <= a < code_map.end),
     )  # fmt: skip
 
 
@@ -208,9 +208,7 @@ def unmapped_in(unit: ObjectUnit, tu: ShTu) -> list[ShIssue]:
     return unmapped_code(linked, _mapped(linked, linked.sections[code[0].name], tu)[0], tu)
 
 
-def _mapped(
-    linked: LinkedObject, text: LinkedSection, tu: ShTu
-) -> tuple[CodeMap, list[ShIssue]]:
+def _mapped(linked: LinkedObject, text: LinkedSection, tu: ShTu) -> tuple[CodeMap, list[ShIssue]]:
     entries, wrong = _entries(linked, text, tu)
     marked, padding = _marked(linked.unit, text)
     return (
@@ -236,6 +234,8 @@ def _layout(linked: LinkedObject, tu: ShTu, symbols: Mapping[str, int]) -> list[
             found.append(ShIssue(LAYOUT, second.va, text))
     for place in placed:
         section, wanted = place.section, tu.size_of(place.section.name)
+        if section.alignment and place.va % section.alignment:
+            found.append(ShIssue(LAYOUT, place.va, f"{section.name} requires alignment {section.alignment}"))
         if section.executable or section.bss or section.size == wanted:
             continue
         text = f"{section.name} has {section.size:#x} bytes, "

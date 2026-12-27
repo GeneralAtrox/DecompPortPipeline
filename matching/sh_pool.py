@@ -11,8 +11,10 @@ from dataclasses import dataclass
 from typing import Iterable, Literal, Mapping, Sequence
 
 from arch.sh_code import CodeText, Reach, follow
-from arch.sh_insns import NOP, pool_load
+from arch.sh_insns import NOP, pool_load, shifted_reference
+from formats.sh_unit import owns_literal
 from matching.sh_frames import LONGEST_PADDING, is_unused_end
+from matching.sh_link import LinkedObject
 
 Kind = Literal[
     "CODE", "POOL16", "POOL32", "JUMPTABLE8", "JUMPTABLE16", "JUMPTABLE32", "PAD", "UNKNOWN"
@@ -145,6 +147,22 @@ def build_sh_code_map(
         tuple(kinds.get(base + 2 * index, "UNKNOWN") for index in range(len(words))),
         dict(sorted(reaches.items())), tuple(sorted(issues.items())),
     )  # fmt: skip
+
+
+def literal_errors(code: CodeMap, linked: LinkedObject) -> list[tuple[int, int, str]]:
+    """Each load must retain its section offset and read bytes the TU actually compares.
+    A separately placed initialized section may own a cell beyond the end of the code.
+    """
+    errors = []
+    for ref in {ref for reach in code.reaches.values() for ref in reach.refs}:
+        if shifted_reference(code.word_at(ref.insn), ref.insn - code.base, ref.insn):
+            errors.append((ref.insn, 0, "placement changes PC-relative offset"))
+        if not ref.width:
+            continue
+        if not any(owns_literal(linked.unit, p.section, ref.address - p.va, ref.width)
+                   for p in linked.sections.values()):
+            errors.append((ref.insn, ref.width, f"no complete {ref.width}-byte literal at {ref.address:#x}"))
+    return errors
 
 
 def _table_kind(width: int) -> Kind:

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import functools
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterable, Literal, Mapping, NamedTuple, TypeVar
 
+from arch import get_adapter
 from arch.sh import KINDS
-from formats.base import FormatError
+from core.schema import RelocSite, SliceRecord
+from formats.base import FormatError, SectionView, SymbolDef
 from formats.object_unit import ObjectUnit
 
 MarkKind = Literal["code", "data", "switch8", "switch16", "switch32"]
@@ -38,6 +40,27 @@ class ShObjectUnit(ObjectUnit):
 
     marks: Mapping[int, tuple[Mark, ...]] = field(default_factory=dict)
     holes: Mapping[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+
+    def _slice(self, symbol: SymbolDef, section: SectionView, size: int) -> SliceRecord:
+        record = super()._slice(symbol, section, size)
+        if not section.executable or section.index not in self.holes:
+            return record
+        adapter = get_adapter(self.arch)
+        missing = []
+        for f in adapter.pcrel_fields(record.raw_bytes, symbol.offset, record.relocs):
+            if f.read_width and not owns_literal(self, section, f.target, f.read_width):
+                missing.append(RelocSite(f.offset, f.kind, "invalid", "unowned literal"))
+        sites = sorted((*record.relocs, *missing), key=lambda site: site.offset)
+        return replace(record, relocs=tuple(sites)) if missing else record
+
+
+def owns_literal(unit: ObjectUnit, section: SectionView, offset: int, width: int) -> bool:
+    """Alignment fill and zero extension never prove an initialized pool cell."""
+    end = offset + width
+    if section.bss or offset < 0 or end > min(section.size, len(section.data)):
+        return False
+    holes = unit.holes.get(section.index, ()) if isinstance(unit, ShObjectUnit) else ()
+    return not any(first < end and offset < stop for first, stop in holes)
 
 
 T = TypeVar("T")

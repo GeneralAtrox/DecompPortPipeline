@@ -136,7 +136,30 @@ The revisions below identify the build metadata reviewed for this entry. Compile
 
 ---
 
-### 1.10 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
+### 1.10 Sega and SuperH (Rank 10)
+
+Local HEADs and license notices were checked on 2026-12-27. None of these seven checkouts had a root `CLEANROOM.md`. The review used documentation and metadata only. All fixtures are synthetic. No external code, names or types entered the pipeline.
+
+| Local source at the audited commit | Platform and toolchain | License scope |
+| --- | --- | --- |
+| [reshaped/sonic-adventure](https://github.com/reshaped/sonic-adventure/tree/81db8bd9112d789a2758aee0f661edf8aea74f65) | Dreamcast SH-4, Hitachi SHC | MIT covers listed tooling, engine, tests and build files only, subject to file notices |
+| [reshaped/sonic-adventure-2](https://github.com/reshaped/sonic-adventure-2/tree/b57ac30a9abad37e342f0eaa5d2b89b5cb2d83c0) | Dreamcast SH-4, Hitachi SHC | Same limited MIT scope as specified in its README |
+| [reshaped/jet-set-radio](https://github.com/reshaped/jet-set-radio/tree/fed6789237bde7be45fdf471760ac552bcdef5f0) | Dreamcast SH-4, CodeWarrior and SHC | MIT only for the README list, with separate vendored notices |
+| [gibletto/cvs2-naomi-dc](https://github.com/gibletto/cvs2-naomi-dc/tree/2e30196a6561019ea10f6d69dbec191f8d0be81b) | NAOMI and Dreamcast SH-4, SHC 5.1 | AGPL-3.0 with exclusions in `NOTICE.md` |
+| [blythos/atolm](https://github.com/blythos/atolm/tree/3c79a0b67a37ae84bcc25d089399a066799728d0) | Saturn SH-2, SHC 5.0 R31 reference | No repository license found |
+| [gibletto/sfIII-cps3-decomp](https://github.com/gibletto/sfIII-cps3-decomp/tree/f9b0553a44bd15bf82b71290f29e3aebf3e33edd) | CPS3 SH-2, SHC 5.0 | AGPL-3.0 with exclusions in `NOTICE.md` |
+| [mooki000/toejam-earl-decomp](https://github.com/mooki000/toejam-earl-decomp/tree/57fc83fc54781af8e992bbc3b32afe788c1dbd01) | Genesis 68000 and Z80, MCC68K 3.3K | No repository license found. Outside the SuperH implementation |
+
+| Rank 10 decision | Status |
+| --- | --- |
+| 1. `formats/elf.py` and `formats/sysrof.py` preserve section alignment. `arch/sh.py` and `matching/sh_pool.py` check effective offsets and complete literal reads in fast and whole-file verification. | In Gate |
+| 2. `matching/fast_verify.py` and `matching/linked_target.py` validate instruction fields before masking. Linked SH REL32 values count from the relocation address. | In Gate |
+| 3. `compilers/sh2_probe.py` excludes pool cells. `matching/sh_function.py` denies exact scores for unavailable reads. | In Gate |
+| 4. `projects/sh2_cli.py` selects Dreamcast with `--arch sh4_le` or `--profile dreamcast`. `compilers/sh2_matrix.py` reports the fixed SHC flags and `projects/sh2_manifest.py` reuses them with `arch: sh4_le`. `tests/test_sega_rank10.py` covers all four decisions. | In Gate |
+
+---
+
+### 1.11 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
 - **Saturn SH-1.** GNU `-m1` and Hitachi `-cpu=sh1` selection in `compilers/sh2_drivers.py` and `compilers/sh2_matrix.py` landed on `main` in `127f97e`.
 - **`ridgeracerpsp`** (PSP Allegrex SCE GCC 3.3.3, 100% M1 byte-exact & 100% M2 symbolic, `docs/HANDBOOK.md`): Reference for graduated M1/M2 verification separation.
 - **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.

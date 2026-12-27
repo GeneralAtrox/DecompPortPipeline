@@ -13,16 +13,10 @@ from typing import Callable, Collection, Iterable, Mapping, Sequence
 
 from arch import ArchError, get_adapter
 from arch.ppc import compatible_instruction, instruction_offset_ok
+from arch.sh import ShAdapter
 from core.schema import RelocSite, SliceRecord
 from formats import BinaryImage, FormatError
-from formats.base import (
-    READ_ONLY_NAMES,
-    SCALAR_DELETE,
-    VECTOR_DELETE,
-    WRITABLE_NAMES,
-    SectionView,
-    address_site,
-)
+from formats.base import READ_ONLY_NAMES, SCALAR_DELETE, VECTOR_DELETE, WRITABLE_NAMES, SectionView, address_site
 from formats.win32_eh import eh_extent_problem, exception_site
 from matching.address_proof import ABSOLUTE_KINDS
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
@@ -101,11 +95,7 @@ class LinkedTarget:
     def slice_for(
         self, compiled: SliceRecord, *, va: int | None = None, size: int | None = None
     ) -> SliceRecord:
-        """The target of `compiled`, with the fields that the compiled relocations name resolved.
-
-        The size is never taken from the compiled function: one that lacks the target's last
-        instructions would then look complete.
-        """
+        """Resolve the compiled sites in an independently sized target."""
         name = compiled.symbol_id
         va = self._address_of(name) if va is None else va
         size = self._size_at(name, va) if size is None else size
@@ -115,7 +105,11 @@ class LinkedTarget:
         section = self.image.section_at(va, size)
         code = section.read(va - section.va, size)
         data = self.image.arch == "ppc_32_be" and not section.executable and not compiled.executable
-        sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name,
+        relocs = compiled.relocs
+        if isinstance(self._adapter, ShAdapter):
+            relocs = self._adapter.checked_sites(compiled.raw_bytes, compiled.va, relocs, compiled.executable)
+            relocs = self._adapter.checked_sites(code, va, relocs, section.executable)
+        sites = self._describe_all(relocs, code, va, range(va, va + size), name,
                                    data=data, candidate=compiled.raw_bytes)
         return self.image.slice_va(va, size, name, sites)
 
@@ -157,7 +151,7 @@ class LinkedTarget:
             if start + len(mask) > len(code):
                 continue
             record, address = recorded.get(start), addresses.get(site.offset)
-            if site.offset in invalid:
+            if site.offset in invalid or site.target_kind == "invalid":
                 found.append(RelocSite(site.offset, site.kind, "invalid", "incompatible instruction"))
                 continue
             if record and address is None:  # it refers to a module that is not at hand
@@ -243,6 +237,8 @@ class LinkedTarget:
                 base = self._bases.get(small_data_register(code, start))
                 if base is not None:
                     found[site.offset] = base + _signed16(field & 0xFFFF) & self._wrap
+            elif site.kind in ("R_SH_REL32", "SYSROF_REL32"):
+                found[site.offset] = (va + start + field) & self._wrap
             elif site.kind in ABSOLUTE_KINDS:
                 found[site.offset] = field
         if halves:
@@ -258,7 +254,7 @@ class LinkedTarget:
             kind = "invalid" if self.image.arch == "ppc_32_be" else "address"
             return RelocSite(site.offset, site.kind, kind, _UNKNOWN)
         at_end = site.target_kind == "self" and address == span.stop
-        if address in span or at_end:
+        if (address in span and site.target_kind != "literal") or at_end:
             return RelocSite(
                 site.offset, site.kind, "self", symbol_id, address - span.start,
                 has_vector_twin=self._has_vector_twin(symbol_id, span.start),
@@ -291,6 +287,8 @@ class LinkedTarget:
             return plain
         if not has_copies and self._is_elsewhere(site.target_name, base):
             return plain  # equal content there proves nothing
+        if site.target_kind == "literal" and base + length > section.va + len(section.data):
+            return RelocSite(site.offset, site.kind, "invalid", "incomplete literal")
         content = section.read(base - section.va, length)
         try:
             nested = self._describe_all(site.target_relocs, content, base, span, symbol_id,

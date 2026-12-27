@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import struct
-from typing import Callable, Literal, NamedTuple
+from typing import Callable, Literal, NamedTuple, Sequence
 
 NOP, RTS, RTE = 0x0009, 0x000B, 0x002B
 
@@ -70,6 +70,12 @@ def pool_load(word: int, pc: int) -> PoolLoad | None:
     if word >> 8 == 0xC7:
         return PoolLoad("mova", 0, (pc + 4 & ~3) + 4 * distance, 0)
     return None
+
+
+def shifted_reference(word: int, pc: int, placed_pc: int) -> bool:
+    """Does an unchanged displacement still address the same section offset?"""
+    before, after = pool_load(word, pc), pool_load(word, placed_pc)
+    return bool(before and after and before.address - pc != after.address - placed_pc)
 
 
 def halfwords(code: bytes, endian: str) -> tuple[int, ...]:

@@ -23,6 +23,8 @@ def add_sh2_commands(
 ) -> dict[str, argparse.ArgumentParser]:
     probe = commands.add_parser("sh2-probe", help="find the compiler of a SuperH console game")
     probe.add_argument("--image", help="the program as it is in memory, without any header")
+    probe.add_argument("--arch", choices=("sh2_be", "sh4_le"), help="default sh2_be, use sh4_le for Dreamcast")
+    probe.add_argument("--profile", choices=("saturn", "dreamcast"), help="select the matching CPU and byte order")
     probe.add_argument("--base", metavar="ADDRESS", help="its address in hexadecimal")
     probe.add_argument("--gaps", default="", metavar="A-B,...", help="ranges that are only filled")
     probe.add_argument("--functions", help="a list with the address of a function on each line")
@@ -75,7 +77,11 @@ def _probe(args: argparse.Namespace) -> int:
 
     if args.workers < 1:
         raise ValueError("--workers must be 1 or more")
-    image = load_flat_image(args.image, address(args.base, "--base"), parse_ranges(args.gaps))
+    profile_arch = "sh4_le" if args.profile == "dreamcast" else "sh2_be"
+    if args.profile and args.arch and args.arch != profile_arch:
+        raise ValueError("--arch and --profile select different targets")
+    image = load_flat_image(args.image, address(args.base, "--base"), parse_ranges(args.gaps),
+                            arch=args.arch or profile_arch)
     functions = read_addresses(args.functions) if args.functions else ()
     look = probe_image(image, functions, read_addresses(args.library) if args.library else ())
     matrix = None

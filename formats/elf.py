@@ -159,6 +159,7 @@ class _ElfReader:
                 index=index,
                 name=name,
                 va=header.va,
+                alignment=header.align,
                 size=header.size if bss else len(content),
                 file_offset=header.offset,
                 data=content,

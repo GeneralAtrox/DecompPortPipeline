@@ -7,7 +7,7 @@ import dataclasses
 from dataclasses import dataclass
 from typing import Iterable, Iterator, Literal, Sequence
 
-from arch import ArchAdapter, get_adapter
+from arch import ArchAdapter, PcRelField, get_adapter
 from arch.ppc import relocation_width
 from core.schema import RelocSite, SliceRecord
 
@@ -43,6 +43,7 @@ class SectionView:
     is_strings: bool = False
     access_known: bool = True  # False where the format does not say if data is read-only
     is_replaceable: bool = False  # a COMDAT for which a linker may take another file's version
+    alignment: int = 1  # ELF also allows zero for no constraint
 
     def read(self, offset: int, size: int) -> bytes:
         if offset < 0 or size < 0 or offset + size > self.size:
@@ -107,6 +108,19 @@ def covered_bytes(adapter: ArchAdapter, relocs: Iterable[RelocSite]) -> set[int]
     return covered
 
 
+def literal_site(
+    field: PcRelField, section: SectionView, offset: int, adapter: ArchAdapter,
+    nested: Sequence[RelocSite] = (),
+) -> RelocSite:
+    """A whole PC-relative cell, even when only part lies in the function."""
+    end = offset + field.read_width
+    if offset < 0 or end > len(section.data) or end > section.size:
+        return RelocSite(field.offset, field.kind, "invalid", "missing literal")
+    cell = adapter.mask_relocs(section.data[offset:end], nested)
+    encoded = base64.b64encode(cell).decode("ascii")
+    return RelocSite(field.offset, field.kind, "literal", f".LC{offset:x}", 0, encoded, tuple(nested))
+
+
 def make_slice(
     arch: str,
     section: SectionView,
@@ -143,6 +157,7 @@ def make_slice(
         saved_regs=saved,
         linked=linked,
         alignment_nops=alignment_nops,
+        section_alignment=section.alignment if not linked and arch in ("sh2_be", "sh4_le") else 1,
     )
 
 
@@ -195,8 +210,11 @@ class BinaryImage:
         if section.executable:
             taken = covered_bytes(adapter, sites)
             for field in adapter.pcrel_fields(code, va, sites, linked=True):
-                inside = va <= field.target < va + size
-                if not inside and taken.isdisjoint(field.byte_range):
+                if field.inside(va, size) or not taken.isdisjoint(field.byte_range):
+                    continue
+                if field.read_width:
+                    sites.append(literal_site(field, section, field.target - section.va, adapter))
+                else:
                     sites.append(address_site(field.offset, field.kind, field.target))
         return make_slice(
             self.arch,

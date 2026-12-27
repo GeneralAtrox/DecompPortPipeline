@@ -20,6 +20,7 @@ from formats.base import (
     SectionView,
     SymbolDef,
     covered_bytes,
+    literal_site,
     make_slice,
     places_referred_to,
 )
@@ -152,7 +153,8 @@ class ObjectUnit:
     - `self`: inside the slice; the addend is the offset from its start
     - `function`, `bss`, `data`, `const`: by name; local data and constants also carry their bytes
     - `code`: a local fragment or exception handler, with its bytes
-    - `invalid`: an exception contribution with no valid owner or extent
+    - `literal`: a PC-relative read extending outside the slice, with the entire cell
+    - `invalid`: no valid owner or extent
     - `extern`, `absolute`: not defined in this object
     - `unexpanded`: already expanded for the same relocation, or nested too deeply; no bytes
     - `outside`: a decoded branch to no section; the name is the distance from the slice's start
@@ -234,7 +236,7 @@ class ObjectUnit:
         recorded = self.relocs_by_section.get(section.index, ())
         sites = tuple(self._resolve(reloc, _Walk(*frame), 0) for reloc in recorded)
         code, padding = section.read(0, section.size), symbol.alignment_nops
-        return self.arch, self.format_name, section.name, section.va, code, padding, sites
+        return self.arch, self.format_name, section.name, section.va, section.alignment, code, padding, sites
 
     def _slice(self, symbol: SymbolDef, section: SectionView, size: int) -> SliceRecord:
         start = symbol.offset
@@ -271,9 +273,12 @@ class ObjectUnit:
                     # ELF addends count back from the end of the instruction, past any immediate.
                     longer = dataclasses.replace(recorded[i], addend=recorded[i].addend + trailing)
                     sites[i] = self._resolve(longer, context(), depth)
-                inside = start <= target < end
-                if not inside and taken.isdisjoint(found.byte_range):
-                    if walk and not self._covering(section.index, target):
+                if not found.inside(start, len(code)) and taken.isdisjoint(found.byte_range):
+                    if found.read_width:
+                        cell = section.data[target : target + found.read_width]
+                        nested = self._references(section, target, cell, name, context(), depth + 1)
+                        sites.append(literal_site(found, section, target, adapter, nested))
+                    elif walk and not self._covering(section.index, target):
                         sites.append(RelocSite(found.offset, found.kind, "outside", f"{target:#x}"))
                     else:
                         sites.append(self._describe(found.offset, found.kind, section, target, None,
