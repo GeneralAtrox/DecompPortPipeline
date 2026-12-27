@@ -114,7 +114,7 @@ class LinkedTarget:
             raise FormatError(f"the {missing} of {name} in {self.image.binary_id} is not known")
         section = self.image.section_at(va, size)
         code = section.read(va - section.va, size)
-        data = self.image.arch == "ppc_32_be" and not section.executable
+        data = self.image.arch == "ppc_32_be" and not section.executable and not compiled.executable
         sites = self._describe_all(compiled.relocs, code, va, range(va, va + size), name,
                                    data=data, candidate=compiled.raw_bytes)
         return self.image.slice_va(va, size, name, sites)

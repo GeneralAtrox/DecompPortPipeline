@@ -72,3 +72,16 @@ def test_r2_3_direct_rel_requires_the_right_opcode(number, kind, offset, good, b
     candidate = 0x80600000 if kind == SDA else good
     assert direct(good, candidate, number, kind, offset).verified
     assert not direct(bad, bad, number, kind, offset).verified
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("word", [0x38630004, 0x5463003E, 0x48000009])
+def test_r3_executable_candidate_against_data_target_rejects_addr32(word):
+    buf = bytearray(rel_file(words(0), [(0, 1, 2, 0)]))
+    buf[0x30] = 0
+    buf[0x48:0x4C] = words(0x100)
+    target = parse_rel(bytes(buf)).slice_va(0x100, 4, "f")
+    cand = compiled(words(word), target.relocs)
+    assert not target.executable and cand.executable
+    assert not verify_slice(target, cand).verified
+    assert verify_slice(target, compiled(words(0), target.relocs)).verified

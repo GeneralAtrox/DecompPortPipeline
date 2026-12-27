@@ -210,7 +210,7 @@ def verify_slice(
             sides[target] = ours
     adapter = arch_adapter if arch_adapter and same_arch else get_adapter(compiled.arch)
     known = None if target.linked else known_symbols
-    theirs = _Side(compiled, adapter, is_code=target.executable, known=known)
+    theirs = _Side(compiled, adapter, is_code=compiled.executable, known=known)
     same_bytes = same_arch and ours.masked == theirs.masked
     found = _compare_references(ours, theirs)
     exact_bytes = same_bytes and not found.wrong_register
