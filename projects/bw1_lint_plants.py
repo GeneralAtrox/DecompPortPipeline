@@ -198,7 +198,7 @@ def _gates(repo: _Checkout) -> Table:
     controls["static check over a clean change"] = static({_HALL: _DEPTHS + _BODY + "\n"}) is True
     mac = 'import sys\nsys.exit(sys.argv[sys.argv.index("--base") + 1] != "lint-base")\n'
     review = 'import sys\nsys.exit(sys.argv[1:] != ["lint-base", "--fail"])\n'
-    tools = {"tools/mac-crosscheck.py": mac, "tools/review-lint.py": review}
+    tools = {"tools/mac-crosscheck.py": mac, "tools/review-lint.py": review, "config/BW1M119/symbols.txt": ""}
     with repo.changed({_HALL: _DEPTHS + _INLINE + _BODY, **tools}, True) as ref:
         _git(repo.root, "reset", "-q", "--hard", ref)
         _git(repo.root, "tag", "lint-base")

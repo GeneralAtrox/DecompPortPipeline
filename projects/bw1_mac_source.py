@@ -83,7 +83,7 @@ class Decl:
     other declarators of its statement."""
 
     __slots__ = ("path", "within", "start", "head_end", "end", "scope", "name", "params", "const", "kind", "body", "init", "head",
-                 "comments", "virtual", "template", "fixed", "tparams", "c_linkage", "offset", "in_class")
+                 "comments", "virtual", "template", "fixed", "tparams", "c_linkage", "offset", "in_class", "anonymous", "local")
 
     def qualified(self):
         return "::".join((*self.scope, self.name))
@@ -115,14 +115,10 @@ def word_offsets(text, word):
 
 
 BASE = re.compile(r"(?:\b(?:public|private|protected|virtual)\b\s*)*((?:::\s*)?[A-Za-z_][\w:]*)")
-
-
 IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
 _NO_WORD = {code: " " for code in range(128) if not (chr(code).isalnum() or chr(code) == "_")}
 _OPERATOR = re.compile(r"\boperator\b")
 DEFINE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+\w+(?:\([^)]*\))?((?:\\\n|[^\n])*)", re.M)
-
-
 _TEMPLATE = re.compile(r"\btemplate\s*<")
 
 
@@ -143,12 +139,14 @@ class Level(tuple):
 
     start = None
     tparams = frozenset()
-    c_linkage = in_class = False
+    c_linkage = in_class = anonymous = False
+    local = None
     scope = ()
 
     @classmethod
     def of(cls, stack):
         level = cls()
+        level.anonymous = any(one.anonymous for one in stack)
         level.scope = tuple(part for one in stack for part in one)
         level.tparams = frozenset().union(*(one.tparams for one in stack))
         level.c_linkage, level.in_class = any(one.c_linkage for one in stack), any(one.in_class for one in stack)
@@ -192,8 +190,6 @@ class Source:
     def line_of(self, offset):
         return bisect.bisect_right(self.starts, offset)
 
-    # -- where a name is used
-
     @cached_property
     def macros(self):
         """[(offset, body)] of each #define, which `text` blanks."""
@@ -216,8 +212,8 @@ class Source:
         return sorted((d.offset + len(d.head), d.offset + len(d.head) + len(d.body), d) for d in self.decls if d.body)
 
     def enclosing(self, offset):
-        """The function whose body or initialiser list holds an offset, or None."""
-        at = bisect.bisect_right(self.bodies, offset, key=lambda body: body[2].offset) - 1
+        """The function whose body holds an offset, or None."""
+        at = bisect.bisect_right(self.bodies, offset, key=lambda body: body[0]) - 1
         return self.bodies[at][2] if at >= 0 and offset < self.bodies[at][1] else None
 
     def uses(self, d):
@@ -313,9 +309,18 @@ class Source:
         d.path, d.start, d.head_end, d.end = self.path, self.line_of(at), self.line_of(head_end), self.line_of(end)
         d.kind, d.scope, d.name, d.params, d.const, d.virtual, d.template, d.fixed = parsed
         d.within, d.in_class, d.c_linkage = level.scope, level.in_class, c_linkage
+        d.anonymous, d.local = level.anonymous, level.local
         d.head, d.body, d.comments, d.offset = head, body, sorted(comments), offset
         d.tparams = level.tparams | template_params(head)
         self.decls.append(d)
+        if body and "static" in body:
+            local = Level()
+            local.local, local.scope, local.anonymous = d, (*d.scope, d.name), d.anonymous
+            for match in re.finditer(r"\bstatic\b[^;{}=]*(?:=[^;]*|\{[^;]*\}\s*)?;", body):
+                pos = head_end + match.start()
+                start = max(self.text.rfind(mark, head_end, pos) for mark in ";{}") + 1
+                stop = head_end + match.end() - 1
+                self.add(start, stop, stop, None, local)
 
     def scan(self):
         self.comment_list = sorted(self.comments)
@@ -376,7 +381,8 @@ class Source:
                 elif _NAMESPACE.search(clean) or _C_BLOCK.search(clean):
                     name = _NAMESPACE_NAME.search(clean)
                     one = Level((name.group(1),) if name else ())
-                    one.c_linkage = not name
+                    one.c_linkage = bool(_C_BLOCK.search(clean))
+                    one.anonymous = not (name or one.c_linkage)
                 else:
                     close = close_at(i, "{}")
                     at = close + 1

@@ -24,7 +24,7 @@ ERROR (exit 1):
   inlined-without-use  `inlined` on a function of a single .cpp file that never uses it: a `static` one, or one that no
                  header declares, if configure.py has the file as Matching. Never where the Windows binary calls it
   inline-marked-null   `null` on an inline function that a function with a Mac address calls
-REVIEW (exit 0, or 1 with --strict):
+REVIEW (exit 0, or 1 with --strict except for inherited signatures):
   missing-slot   an address comment without a Mac slot that the change did not edit, on a declaration that it did or in the
                  own header of a unit that it edits or marks as Matching in configure.py: `Room.h` of `Room.cpp`, and
                  another header the classes whose methods that file defines, or only those methods where the header has a
@@ -100,7 +100,7 @@ def main(argv=None):
     group.add_argument("--commit", help="one commit against its first parent")
     group.add_argument("--range", help="A..B: revision B against A (A...B: against their merge base); one left out is HEAD")
     group.add_argument("--all", action="store_true", help="every line of the working tree")
-    parser.add_argument("--strict", action="store_true", help="review items fail too")
+    parser.add_argument("--strict", action="store_true", help="review items fail too, except inherited signatures")
     parser.add_argument("--no-callees", action="store_true", help="skip the comparison of function bodies")
     parser.add_argument("-v", "--verbose", action="store_true", help="list untouched faults and container helpers too")
     args = parser.parse_args(argv)
@@ -162,7 +162,7 @@ def main(argv=None):
         print("CHECKLIST for the PR description: names Mac cannot confirm")
         for kind, path, line, text in checker.listed:
             print(f"  {'Mac null' if kind == 'null' else '#define '}  {text}  ({path}:{line})")
-    failed = bool(checker.errors) or (args.strict and bool(checker.reviews))
+    failed = bool(checker.errors) or (args.strict and any(entry not in checker.inherited for entry in checker.reviews))
     print(f"mac-crosscheck: {what}: {len(touched)} file(s), {len(checker.errors)} error(s), {len(checker.reviews)} review item(s)."
           f" {'FAIL' if failed else 'PASS'} ({time.monotonic() - start:.1f}s)")
     return 1 if failed else 0

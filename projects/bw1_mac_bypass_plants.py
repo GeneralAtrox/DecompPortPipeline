@@ -123,9 +123,9 @@ _SOURCES = {  # what stands in a source, and the variables in it that need an ad
     "compound type arguments": (_COMPOUND, ("Ptr", "Wide", "Text", "PairValue")),
     "statement and COM macros": (_CALLS, ()),
     "a class with two heads": (_ARMS + "static float SneakyAfterIfdef = 1.0f;\n", ("SneakyAfterIfdef",)),
-    "a function with two heads": (_BODIES + "static float SneakyAfterBody = 1.0f;\n", ("SneakyAfterBody",)),
+    "a function with two heads": (_BODIES + "static float SneakyAfterBody = 1.0f;\n", ("Tick::InTick", "SneakyAfterBody")),
 }
-_PLACED = ("Placed", "PlacedLast", "PlacedToo", "PlacedAfterMacro", "PlacedHook", "PlacedExt", "FoldedInt", "kFolded", "InFoo", "InTick")
+_PLACED = ("Placed", "PlacedLast", "PlacedToo", "PlacedAfterMacro", "PlacedHook", "PlacedExt", "FoldedInt", "kFolded", "InFoo")
 _HEADER = """class Room
 {
 public:
@@ -171,7 +171,7 @@ def declarations(repo: Path) -> Table:
     controls["statement and COM macros declare no variables or functions"] = not Source(ROOM_CPP, _CALLS).decls
     controls["ordinary members and function declarations need no data address"] = not lint_bw1_data(_HEADER, ROOM_CPP)
     for n, (how, (text, names)) in enumerate(_SOURCES.items()):
-        linted = [found.text.partition(":")[0] for found in lint_bw1_data(text, f"Case{n}.cpp")]
+        linted = [found.text.partition(": ")[0] for found in lint_bw1_data(text, f"Case{n}.cpp")]
         for name in names:
             faults[f"behind {how}: {name}"] = (f"Case{n}.cpp", name) not in said
             faults[f"behind {how}, by `lint_bw1_data`: {name}"] = linted.count(name) != 1

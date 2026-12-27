@@ -317,7 +317,7 @@ def _steer_plants() -> PlantReport:
                  integer + "u += n; return (char*)u;", "return buf + 0x10;", "return 0x10 + buf;"):
         controls[body] = lint_source("char* T::get(char* buf, int n) { " + body + " }").passed
     controls["arr[i]"] = lint_source("int get(int* arr, int i) { return arr[i]; }").passed
-    for expr in ("(char*)(buf + 0) + 3", "(char*)(this ? buf : buf) + 3",
+    for expr in ("(char*)(buf + 0) + 3", "(char*)(this ? buf : buf + 1) + 3",
                  "(char*)this + n", "(char*)this + sizeof(T)", "buf + 0x24"):
         source = "char* T::get(char* const buf, int n) { return " + expr + "; }"
         controls[expr] = lint_source(source).passed

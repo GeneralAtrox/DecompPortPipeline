@@ -62,13 +62,14 @@ class LinterHook:
     """A check of the project's own. `command` starts with a script of its `HOOK_FOLDERS`, or with
     `clang-format.exe`. One that is not `required` may be missing, which the verdict then says.
     `bundled` is the pipeline's own copy of the script, by its whole path below `BUNDLED_FOLDER`. It
-    runs where none of the project's `HOOK_FOLDERS` holds a script of that name."""
+    runs in preference to the project's versions if bundled_only, otherwise as a fallback."""
 
     name: str
     command: tuple[str, ...]
     required: bool = False
     timeout_s: float = 300.0
     bundled: Path | None = None
+    bundled_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -226,6 +227,9 @@ def _link(wave: LinkedWave, step: LinkStep, run: Runner) -> list[str]:
 
 def hook_script(root: Path, hook: LinterHook) -> Path | None:
     """The script that the hook runs: the project's own, else the pipeline's copy, else None."""
+    if hook.bundled_only:
+        script = hook.bundled.resolve() if hook.bundled else None
+        return script if script and script.is_relative_to(BUNDLED_FOLDER) and script.is_file() else None
     folders = [(root / name).resolve() for name in HOOK_FOLDERS]
     scripts = [((root / hook.command[0]).resolve(), folders)]
     if hook.bundled is not None:

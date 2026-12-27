@@ -227,9 +227,14 @@ def split_args(text):
     return [a.strip() for a in out if a.strip() and a.strip() != "void"]
 
 
+LITERAL = re.compile(r"""(?:[+-]?\s*(?:\d|\.\d)|(?:u8|[LuU])?["'])""")
+
+
 def cpp_type(param):
     """Canonical type of a C++ parameter, spelled the way Demangler.type spells it."""
     param = re.sub(r"\[[^\]]*\]", "[]", param.split("=", 1)[0]).strip()
+    if LITERAL.match(param):
+        raise Mangled(param)
     if "(" in param:
         return FNPTR
     if param == "...":

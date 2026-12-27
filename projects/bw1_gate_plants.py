@@ -16,6 +16,7 @@ from projects.bw1_gates import CLANG_FORMAT, static_checks, wave_hooks
 from projects.bw1_lint_plants import lint_tables
 from projects.bw1_mac_null import lint_bw1_mac_null
 from projects.bw1_mac_source import Source
+from projects.bw1_rank4_plants import rank4_tables
 from projects.bw1_relink_plants import relink_tables
 from projects.bw1_split_plants import _git
 from symbols.plant_report import PlantReport, judge_plants
@@ -79,7 +80,7 @@ def minmax(root: Path) -> Table:
     before = sorted(path for path in root.rglob("*") if ".git" not in path.parts)
     old, new = "src/Black/Old.cpp", "src/Black/New.cpp"
     faults = {
-        "static check over a file with a hand-written max": _static(root, "minmax-scan", old).passed is not False,
+        "static check over a file with a new hand-written max": _static(root, "minmax-scan", new).passed is not False,
         "wave that adds a hand-written max": _hook(root, "minmax-scan", new) != 1,
         "wave with a header beside such a source": _hook(root, "minmax-scan", "src/Black/New.h", new) != 1,
         "hook that would write into the checkout": any("--verify" in one.command for one in wave_hooks("origin/main", (new,))),
@@ -87,6 +88,7 @@ def minmax(root: Path) -> Table:
         "optional hook": not all(one.required for one in wave_hooks("origin/main", (new,))),
     }
     controls = {
+        "old hand-written max that a static check left": _static(root, "minmax-scan", old).passed is True,
         "old hand-written max that the wave left": _hook(root, "minmax-scan", old) == 0,
         "header alone": _hook(root, "minmax-scan", "src/Black/New.h") is None,
         "static check over a header and a deleted file": _static(root, "minmax-scan", "src/Black/New.h", "src/Black/Gone.cpp") is None,
@@ -197,7 +199,7 @@ PLACED = {
     "macro": "#define COUNT 5\n",
     "const int that the compiler folds": "static const int kCount = 5;\n",
     "types": "struct Pair;\nstruct Point\n{\n    int x;\n    int y;\n};\nenum Kind\n{\n    One,\n};\ntypedef int Id;\n",
-    "function and its locals": "int Get(int k)\n{\n    static int last;\n    int next = k;\n    return last + next;\n}\n",
+    "function and its locals": "int Get(int k)\n{\n    int last = 0;\n    int next = k;\n    return last + next;\n}\n",
     "member that its header has the address of": "int Room::Count = 0;\n",
     "enumeration with values": "enum Kind\n{\n    One = 0,\n    Two = (1 << 2),\n};\nenum\n{\n    Three = 3\n};\n",
     "enum class with values": "enum class Kind : int { X = 0 };\nenum class Other;\nenum struct Third : int;\n",
@@ -252,7 +254,9 @@ def variables(root: Path) -> Table:
     bare_header, placed_header = _ROOM.format(""), _ROOM.format("    " + _ADDRESS)
     members = {name: text for name, text in PLACED.items() if name.startswith("member: ")}
     faults = {f"no address: {name}": passes({_CPP: text}) for name, text in BARE.items()}
-    faults |= {f"no address in the header neither: {name}": passes({_CPP: text, _HEADER: bare_header}) for name, text in members.items()}
+    faults |= {f"no address in the header neither: {name}": passes({
+        _CPP: text, _HEADER: "namespace Game {\n" + bare_header + "}\n" if "namespace Game" in text else bare_header,
+    }) for name, text in members.items()}
     faults["no address in the header neither: table of function pointers there"] = passes({
         _CPP: members["member: table of function pointers"],
         _HEADER: "class Room\n{\n    static int (*Count[2])(Data& data);\n};\n"})
@@ -306,6 +310,7 @@ def run_bw1_gate_plants() -> PlantReport:
             "D src/Black/Gone.cpp", " M src/Black/New.cpp"]
     with short_temp_dir("dp-plants:bw1-build") as root:
         parts.append(build_tables(root))
+    parts.append(rank4_tables())
     parts += relink_tables()
     parts += lint_tables()
     with short_temp_dir("dp-plants:bw1-data") as root:

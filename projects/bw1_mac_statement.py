@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from functools import lru_cache
 
-from projects.bw1_mac_types import FIXED, OPERATORS, TYPEDEFS, Mangled, base_name, cpp_type, split_args, strip_top_const
+from projects.bw1_mac_types import FIXED, LITERAL, OPERATORS, TYPEDEFS, Mangled, base_name, cpp_type, split_args, strip_top_const
 
 PP_IF, PP_ELSE, PP_END = "\x01", "\x02", "\x03"  # what `mask` leaves of #if, #else and #endif
 
@@ -310,8 +310,8 @@ def parse_decl(head, scope):
         parts, at = [], 0
         if "::" in name:
             depth = 0
-            for i, c in enumerate(name):
-                depth += (c == "<") - (c == ">") if "operator" not in name[:i + 1] else 0
+            for i, c in enumerate(name.partition("operator")[0]):
+                depth += (c == "<") - (c == ">")
                 if name.startswith("::", i) and depth == 0:
                     parts.append(name[at:i])
                     at = i + 2
@@ -327,6 +327,8 @@ def parse_decl(head, scope):
         elif not text[:m.start()].strip():
             return None  # a macro invocation
         params, fixed = _parameters(text[m.end():close])
+        if params is None and any(LITERAL.match(p) for p in split_args(text[m.end():close])):
+            return ("data", full, last, None, False, False, template, ())
         const = bool(_CONST.match(text, close + 1))
         return ("function", full, last, None if params is None else list(params), const, virtual, template, fixed)
     text = _ARRAYS_OR_BITS.sub("", text[:equals.start()] if equals else text)

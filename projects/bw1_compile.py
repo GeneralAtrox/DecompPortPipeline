@@ -27,6 +27,9 @@ from matching.bench_5ver import compile_job
 from matching.bench_headers import mapped_job
 from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileError, CompileJob, run_compiler
+from projects.bw1_coff_data import coff_findings
+from projects.bw1_data_lint import header_places
+from projects.bw1_mac_source import Source
 from projects.bw1_layout import (
     WINDOWS_BUILDS,
     read_symbols,
@@ -92,6 +95,7 @@ class UnitCompiler:
     def __init__(self, root: Path, snapshot: Path, temp_root: str = DEFAULT_SHORT_ROOT) -> None:
         self.snapshot_folder = snapshot.absolute()
         self._manifest = load_snapshot(self.snapshot_folder)
+        self._headers = header_places(self._manifest.project_folders(self.snapshot_folder))
         self._graph, self._temp_root = Ninja(root, source_trees(root)), temp_root
         self._jobs: dict[tuple[str, str], Future[CompileJob]] = {}
         self._rounds: dict[tuple[str, str], Future[UnitRound]] = {}
@@ -153,6 +157,10 @@ class UnitCompiler:
         started = time.perf_counter()
         futures = {b: self._pool.submit(self._compile, b, unit, source) for b in WINDOWS_BUILDS}
         builds = {build: future.result() for build, future in futures.items()}
+        parsed = Source(unit, source.decode("utf-8", "replace"))
+        for build, made in builds.items():
+            if made.unit is not None and (faults := coff_findings(made.unit, parsed, self._headers)):
+                builds[build] = replace(made, unit=None, error=" | ".join(f.text for f in faults))
         return UnitRound(builds, time.perf_counter() - started)
 
     def _once(
