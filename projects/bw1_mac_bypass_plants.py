@@ -9,9 +9,10 @@ import re
 from pathlib import Path
 
 from core.stamp import short_temp_dir
-from projects.bw1_data_lint import lint_bw1_data
+from projects.bw1_data_lint import is_number, lint_bw1_data
 from projects.bw1_mac_change_plants import M119, MCI, OTHER, ROOM_CPP, ROOM_H, SLOTS, WCI, Table, _commit, _git, _lines, _run
 from projects.bw1_mac_null import lint_bw1_mac_null
+from projects.bw1_mac_source import Source
 from projects.bw1_mac_tree import Tree
 
 _SEVERAL = """// BW1W120 00500020 BW1M119 null
@@ -57,13 +58,24 @@ static void Tick() {
 _SOURCES = {  # what stands in a source, and the variables in it that need an address
     "several declarators": (_SEVERAL, ("SneakySecond", "SneakyTable", "SneakyDepth", "SneakyPointer", "SneakyHook", "SneakyPair")),
     "a macro without `;`": (_MACROS, ("AfterCppMacro", "BesideCppMacro")),
+    "a type macro": ("EXPORT(float) SneakyFirst, SneakySecond = 1.0f;\nEXPORT(int) Uno, Dos;\n", ("SneakyFirst", "SneakySecond", "Uno", "Dos")),
     "a class with two heads": (_ARMS + "static float SneakyAfterIfdef = 1.0f;\n", ("SneakyAfterIfdef",)),
     "a function with two heads": (_BODIES + "static float SneakyAfterBody = 1.0f;\n", ("SneakyAfterBody",)),
 }
 _PLACED = ("Placed", "PlacedLast", "PlacedToo", "PlacedAfterMacro", "kFolded", "InFoo", "InTick")
-_HEADER = "class Room\n{\npublic:\n\tDECLARE_LH_LINKED_LIST(Room)\n\tvoid AfterMacroNoSemi();\n\tEXPORT(float) AfterExport();\n};\n" + _ARMS + (
-    "extern int SneakyExtern;\nextern int SneakyOne, SneakyTwo;\n")
-_IN_HEADER = ("Room::AfterMacroNoSemi()", "Room::AfterExport()", "SneakyExtern", "SneakyOne", "SneakyTwo")
+_HEADER = """class Room
+{
+public:
+	DECLARE_LH_LINKED_LIST(Room)
+	void AfterMacroNoSemi();
+	EXPORT(float) AfterExport();
+	EXPORT(int) SneakyH1, SneakyH2;
+	EXPORT(float) *SneakyPtrFn();
+	EXPORT(int) &SneakyRefFn();
+};
+""" + _ARMS + "extern int SneakyExtern;\nextern int SneakyOne, SneakyTwo;\n"
+_IN_HEADER = ("Room::AfterMacroNoSemi()", "Room::AfterExport()", "SneakyExtern", "SneakyOne", "SneakyTwo",
+              "Room::SneakyPtrFn()", "Room::SneakyRefFn()")
 
 
 def declarations(repo: Path) -> Table:
@@ -75,6 +87,9 @@ def declarations(repo: Path) -> Table:
     code, output = _run(repo, "--no-callees", "--range", "start..change")
     said = {(m[1], m[2]) for line in _lines(output, "ERROR") if (m := re.match(r"  src/Black/(\S+?):\d+: missing-address: (.*?): no `", line))}
     faults, controls = {"unseen declarations: a change that passes": code != 1}, {}
+    data = [d.qualified() for d in Source(ROOM_H, _HEADER).decls if d.kind == "data" and d.scope == ("Room",)]
+    faults["both members after a type macro"] = data != ["Room::SneakyH1", "Room::SneakyH2"]
+    controls["ordinary members and function declarations need no data address"] = not lint_bw1_data(_HEADER, ROOM_CPP)
     for n, (how, (text, names)) in enumerate(_SOURCES.items()):
         linted = [found.text.partition(":")[0] for found in lint_bw1_data(text, f"Case{n}.cpp")]
         for name in names:
@@ -175,10 +190,12 @@ def searches(repo: Path) -> Table:
 _NUMBERS = {
     "SoundMaxDistance": "static const float {} = 1200.0f;", "SoundScale": "static const float {} = -2.5e-3f, Second = 1.0f;",
     "Steps": "static const int {} = (1 << 4) - 1;",
+    "Mask": "static const uint32_t {} = 0x10u;", "HighMask": "static const uint32_t {} = 0xFF00UL;",
 }
 _KEPT = {
     "array": "static const float {}[2] = {{1.0f, 2.0f}};", "no constant": "static float {} = 1.0f;", "value of a call": "static const float {} = Measure();",
     "array beside a number": "static const float {}[2] = {{0}}, Scale = 1.0f;", "pointer": "static const float* {} = 0;", "class": "static const Point {} = 1.0f;",
+    "hex plus a call": "static const uint32_t {} = 0x10u + Measure();",
 }
 
 
@@ -193,11 +210,12 @@ def folded(repo: Path) -> Table:
     _commit(repo, "change", {ROOM_CPP: declared + user})
     _, output = _run(repo, "--no-callees", "--range", "start..change")
     linted = "\n".join(found.text for found in lint_bw1_mac_null(declared + user, ROOM_CPP))
+    numbers = {d.name for d in Source(ROOM_CPP, declared).decls if is_number(d)}
     faults, controls = {}, {}
     for name, _ in lines:
         checked, by_file = f": unjustified-null: {name} says" in output, f"null on data {name}, but Sum()" in linted
         if name in _NUMBERS:
-            controls[f"`null` on a number that Mac folds: {name}"] = bool(output) and not checked
+            controls[f"`null` on a number that Mac folds: {name}"] = name in numbers and bool(output) and not checked
         else:
             faults[f"`null` on data that is read, {kept[name]}"] = not checked
             faults[f"the same by its file alone, {kept[name]}"] = not by_file

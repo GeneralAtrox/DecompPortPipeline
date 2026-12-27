@@ -12,14 +12,14 @@ from types import SimpleNamespace
 
 from projects.bw1_mac_null import is_header, is_inline_decl
 from projects.bw1_mac_source import match_close
-from projects.bw1_mac_tree import ours, strip_line_comment
+from projects.bw1_mac_tree import HEADER_KINDS, ours, strip_line_comment
 from projects.bw1_mac_types import class_of, plain, split_args
 
 CALL = re.compile(r"(?P<qual>(?:[A-Za-z_]\w*(?:<[^<>;(){}]*>)?\s*::\s*)*)(?P<name>~?[A-Za-z_]\w*)\s*(?:<[^<>;(){}=]*>)?\s*\(")
 NAMED = re.compile(r"\b(\w+)\s*\(")
 KEYWORDS = {"if", "for", "while", "switch", "return", "sizeof", "catch", "new", "delete", "static_cast", "dynamic_cast",
             "reinterpret_cast", "const_cast", "operator", "defined", "offsetof", "else", "case", "throw", "min", "max", "typeid"}
-_ROUNDS = 5  # how deep an inline function may stand in others
+_HEADERS = tuple(f"{root}/*{kind}" for root in ("src", "include") for kind in HEADER_KINDS)
 
 
 # `inline float SquareRoot(float x) { return (float)sqrt(x); }`: another inline function that spells `sqrt` calls it too.
@@ -76,7 +76,7 @@ class InlineChecks:
     def says_inlined(self, d):
         """Whether the address comments of a declaration give it no Mac address, but `inlined`."""
         words = {slot.word for n in d.comments for slot in self.slots(self.source(d.path), n)}
-        return words == {"inlined"}
+        return "inlined" in words
 
     def is_inline(self, d):
         """Whether Mac has the body of d in those that call it."""
@@ -106,7 +106,7 @@ class InlineChecks:
 
     def find_inlines(self, bodies):
         """Fill `inline_named` with each inline function of ours that these bodies call, and with those that they call."""
-        for _ in range(_ROUNDS):
+        while True:
             names = {m["name"] for one in bodies for m in CALL.finditer(one.body)} - KEYWORDS - self.inline_named.keys()
             if not names:
                 return
@@ -125,7 +125,7 @@ class InlineChecks:
     def below_inlined(self):
         """{(path, line)} of the lines right below an address comment with `inlined` in a header."""
         if self.inlined_lines is None:
-            hits = self.tree.grep("-n", "-E", r"BW1M(CI)?119:?[[:space:]]+inlined", paths=("src/*.h", "include/*.h"))
+            hits = self.tree.grep("-n", "-E", r"BW1M(CI)?119:?[[:space:]]+inlined", paths=_HEADERS)
             found = (hit.split(":", 2)[:2] for hit in hits)
             self.inlined_lines = {(path, int(line) + below) for path, line in found for below in (1, 2, 3)}
         return self.inlined_lines
@@ -136,12 +136,9 @@ class InlineChecks:
             self.calls_by_body[id(d)] = calls_of(d)
         return self.calls_by_body[id(d)]
 
-    def hidden_calls(self, one, mac, known, seen):
-        """{name: "Name in Inline"} of what an inline function calls out of line, itself or through another one, although
-        Mac's body does not: it can't be what stands in that body. `seen` is {id of an inline function: this of it}."""
-        if id(one) in seen:
-            return seen[id(one)]
-        found = seen[id(one)] = {}  # one that calls itself hides no more by that
+    def branches(self, one, mac, known):
+        """The out-of-line calls of one body and the alternative inline definitions at each of its other call sites."""
+        found, groups = {}, []
         if (id(one), mac.version) not in self.unknown_by_body:
             self.unknown_by_body[id(one), mac.version] = self.unknown_calls(one, mac, ())
         unknown = self.unknown_by_body[id(one), mac.version]
@@ -149,22 +146,59 @@ class InlineChecks:
             if name in known:
                 continue
             if inner := [o for o in self.inline_named.get(name, ()) if o is not one]:
-                found |= self.hidden_in(one, sites, inner, mac, known, seen)
+                groups.extend(self.choices(one, sites, inner))
             elif name in unknown and self.inline_named.get(name) == []:
                 found[name] = f"{unknown[name].label} in our inline {one.qualified()}"
-        return found
+        return found, groups
+
+    def hidden_calls(self, one, mac, known, seen):
+        """Calls reachable through inline bodies but absent from Mac. Visit children before their caller without
+        using the Python call stack. A back edge contributes nothing on this path. Its descendants lack the
+        ancestor's other calls, so only cache a result after all ancestors it depends on have been included."""
+        pending, active, results = [one], {}, []
+        while pending:
+            step = pending.pop()
+            if isinstance(step, tuple):
+                key, found, groups = step
+                for group in reversed(groups):
+                    found |= min(results[-len(group):], key=len)
+                    del results[-len(group):]
+                if active.pop(key):
+                    seen[key] = found
+                results.append(found)
+                continue
+            key = id(step)
+            if key in seen:
+                results.append(seen[key])
+            elif key in active:
+                for child in reversed(active):
+                    if child == key:
+                        break
+                    active[child] = False
+                results.append({})
+            else:
+                active[key] = True
+                found, groups = self.branches(step, mac, known)
+                pending.append((key, found, groups))
+                pending.extend(o for group in reversed(groups) for o in reversed(group))
+        return results[0]
+
+    @staticmethod
+    def choices(d, sites, inlines, sure=False):
+        """Candidate definitions at each call, preferring a matching receiver."""
+        for site in sites:
+            classes = receivers(d, *site)
+            possible = [o for o in inlines if may_be(d, site, o)]
+            fitting = [o for o in possible if class_of(o.scope) in classes]
+            if possible and (not sure or len(classes) == 1 and fitting):
+                yield fitting or possible
 
     def hidden_in(self, d, sites, inlines, mac, known, seen, sure=False):
         """The same of the calls in d's body that may be of one of these inline functions. Where the text does not tell
         which one, each is good enough that hides nothing; or, with `sure`, none is looked at."""
         found = {}
-        for site in sites:
-            classes = receivers(d, *site)
-            possible = [o for o in inlines if may_be(d, site, o)]
-            fitting = [o for o in possible if class_of(o.scope) in classes]
-            if not possible or sure and (len(classes) != 1 or not fitting):
-                continue
-            found |= min((self.hidden_calls(o, mac, known, seen) for o in fitting or possible), key=len)
+        for group in self.choices(d, sites, inlines, sure):
+            found |= min((self.hidden_calls(o, mac, known, seen) for o in group), key=len)
         return found
 
     def lines_calling(self, wanted, is_wanted=None):
@@ -178,7 +212,7 @@ class InlineChecks:
                         hits[path].append((number, names))
             return hits
         pattern = r"\b(" + "|".join(sorted(wanted)) + r")\s*\("
-        paths = ("src/*.h", "include/*.h", *(p for p in self.touched if not p.endswith(".h")))
+        paths = (*_HEADERS, *(p for p in self.touched if not p.endswith(HEADER_KINDS)))
         for hit in self.tree.grep("-n", "-E", pattern, paths=paths):
             path, line, text = hit.split(":", 2)
             text = strip_line_comment(text)
@@ -192,15 +226,12 @@ class InlineChecks:
         return hits
 
     def inline_users(self, wanted):
-        """{function: inline functions, macros and file statics of ours whose bodies call it}, three levels deep, and
+        """{function: inline functions, macros and file statics of ours whose bodies call it}, and
         {function: (class, name) of those that are sure to be inline}, {(class, name): their Decls, or a macro's body},
         {inline function: the one that it does nothing but call}."""
         inside, inlines, done = defaultdict(set), defaultdict(set), set()
         helpers, wrapped = defaultdict(list), {}
-        for _ in range(3):
-            wanted = {w for w in wanted if w not in done}
-            if not wanted:
-                break
+        while wanted := wanted - done:
             done |= wanted
             hits = self.lines_calling(wanted)
             self.tree.load(hits)

@@ -80,6 +80,43 @@ def own_headers(repo: Path) -> Table:
     return faults, controls
 
 
+def companion_paths(repo: Path) -> Table:
+    """The header spelling belongs to Git, even where Windows accepts the spelling of the source too."""
+    _git(repo, "init", "-q")
+    folder = "src/Black/"
+    files = {
+        "AudioTag.h": _header("AudioTag", 0) + "// BW1W120 00600100 BW1M119 0100ffff\nvoid Outside();\n",
+        "audiotag.cpp": "void AudioTag::Defend() {}\n",
+        "HelpDude.h": "// BW1W120 00600110 BW1M119 0100ffff\nvoid Help();\n",
+        "helpdude.cpp": "\n",
+        "ForeignInfo.h": "class ForeignInfo {\n// BW1W120 00600120 BW1M119 0100ffff\nstatic int Table[4];\n};\n",
+        "Football.h": _header("Football", 32),
+        "FootBall.cpp": "void Football::Defend() {}\n",
+    }
+    _commit(repo, "start", {M119: _symbol("Known__Fv", 0x01000000)} | {folder + p: text for p, text in files.items()})
+    _commit(repo, "change", {
+        folder + "audiotag.cpp": "void AudioTag::Defend() { Height = 1; }\n",
+        folder + "helpdude.cpp": "void Help() {}\n",
+        folder + "Tables.cpp": "int ForeignInfo::Table[4] = {1};\n",
+        folder + "Other.cpp": "void Football::Absent() {}\n",
+    })
+    _write(repo, {folder + "spare.cpp": "void Spare() {}\n", folder + "Spare.hpp": "// BW1W120 00600130 BW1M119 0100ffff\nvoid Spare();\n"})
+    faults, controls = {}, {}
+    for flags in (("--range", "start..change"), ("--commit", "change"), ("--base", "start")):
+        mode = flags[0]
+        _, output = _run(repo, "--no-callees", *flags)
+        errors = _lines(output, "ERROR")
+        expected = {"AudioTag.h": "Outside", "HelpDude.h": "Help", "ForeignInfo.h": "ForeignInfo::Table"}
+        if mode == "--base":
+            expected["Spare.hpp"] = "Spare"
+        for path, name in expected.items():
+            faults[f"{mode} companion {path}"] = not any(folder + path in line and f"bad-address: {name}" in line for line in errors)
+        controls[f"{mode} canonical spelling once"] = sum("bad-address: AudioTag::Defend" in line for line in errors) == 1
+        controls[f"{mode} no duplicate untracked companion"] = not any("spare.hpp" in line for line in errors)
+        controls[f"{mode} other unit owns Football::Defend"] = bool(output) and not any("Football::Defend" in line for line in errors)
+    return faults, controls
+
+
 def library(repo: Path) -> Table:
     """LHDLL's sixteen methods are in Mac's symbols.txt, and TARGET_LHDLL is the library being built, not Windows."""
     null = "// BW1W120 00401000 BW1M119 null\ninline void Init() {}\n"
@@ -116,7 +153,7 @@ def library(repo: Path) -> Table:
 
 def unit_tables() -> list[Table]:
     parts = []
-    for table in (own_headers, library):
+    for table in (own_headers, companion_paths, library):
         with short_temp_dir(f"dp-plants:bw1-{table.__name__.replace('_', '-')}") as repo:
             parts.append(table(repo))
     return parts

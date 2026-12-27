@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 
 CPP = (".h", ".hpp", ".inl", ".cpp", ".c")
 HEADER_KINDS = CPP[:3]
@@ -105,6 +106,21 @@ class Tree:
         self.load([path])
         return self.cache[path]
 
+    @cached_property
+    def source_paths(self):
+        """The spelling Git uses for each source, including untracked files in a working-tree check."""
+        roots = ("--", "src", "include")
+        if self.rev is None:
+            paths = git(self.repo, "ls-files", "-z", *roots).split("\0")
+            paths += git(self.repo, "ls-files", "-z", "--others", "--exclude-standard", *roots).split("\0")
+        else:
+            paths = git(self.repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", self.rev, *roots).split("\0")
+        return {path.casefold(): path for path in paths if ours(path)}
+
+    def companions(self, path, kinds):
+        stem = path.rsplit(".", 1)[0].casefold()
+        return [found for kind in kinds if (found := self.source_paths.get(stem + kind))]
+
     def symbol_files(self, version):
         """The symbols.txt files of a version that are there: the program's own first, then those of its modules."""
         base = f"config/{version}"
@@ -165,9 +181,9 @@ def changed_units(touched, before, tree):
 
 def own_headers(units, tree):
     """The headers with the names of these .cpp files: `Room.h` of `Room.cpp`, edited or not."""
-    paths = [re.sub(r"\.\w+$", kind, path) for path in sorted(units) for kind in HEADER_KINDS]
+    paths = [p for path in sorted(units) for p in tree.companions(path, HEADER_KINDS)]
     tree.load(paths)
-    return {path for path in paths if ours(path) and tree.text(path)}
+    return {path for path in paths if tree.text(path)}
 
 
 def is_edited(added, d):

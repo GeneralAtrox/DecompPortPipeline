@@ -9,7 +9,7 @@ import re
 from pathlib import Path
 
 from core.stamp import short_temp_dir
-from projects.bw1_mac_change_plants import M119, MATH, ROOM_CPP, ROOM_H, Table, _commit, _git, _lines, _mac_program, _run
+from projects.bw1_mac_change_plants import M119, MATH, MCI, ROOM_CPP, ROOM_H, Table, _commit, _git, _lines, _mac_program, _run
 from projects.bw1_mac_symbols import MAC_BINARY
 
 _ROOT = ("SquareRoot__Ff",)
@@ -19,6 +19,18 @@ _CALLS = {  # method of Room -> (what our body does, what Mac's calls, the hidde
     "WrongDeep": ("p.WrongDeep();", _ROOT, "OtherOutOfLine in our inline Point::WrongBody"),
     "WrongSource": ("p.Dirty();", _ROOT, "OtherOutOfLine in our inline Point::Dirty"),
     "WrongSourceAlone": ("p.DirtyAlone();", (), "OtherOutOfLine in our inline Point::DirtyAlone"),
+    "WrongCycle": ("p.CycA(1); p.CycB();", (), "CycleLeak in our inline Point::CycA"),
+    "CleanCycle": ("p.CycB();", ("CycleLeak__Fv",), None),
+    "Overload": ("p.CycA(1);", (), None),
+    "WrongInl": ("Inl::ViaInl();", (), "OtherOutOfLine in our inline Inl::ViaInl"),
+    "WrongHpp": ("Hpp::ViaHpp();", (), "OtherOutOfLine in our inline Hpp::ViaHpp"),
+    "RightInl": ("Inl::ViaInl();", ("OtherOutOfLine__Fv",), None),
+    "RightHpp": ("Hpp::ViaHpp();", ("OtherOutOfLine__Fv",), None),
+    "FromHeader": ("Side::ViaSource();", (), "OtherOutOfLine in our inline Side::ViaSource"),
+    "Multi": ("p.MultiSlot();", (), "OtherOutOfLine in our inline Point::MultiSlot"),
+    "RightMulti": ("p.MultiSlot();", ("OtherOutOfLine__Fv",), None),
+    "RightDepth": ("p.Step8_1();", ("Leak8__Fv",), None),
+    **{f"Depth{n}": (f"p.Step{n}_1();", (), f"Leak{n} in our inline Point::Step{n}_{n}") for n in (5, 6, 8)},
     "Norm": ("p.GetNorme();", _ROOT, None),
     "Deep": ("p.GetDeep();", _ROOT, None),
     "OnMacToo": ("p.WrongBody();", (*_ROOT, "OtherOutOfLine__Fv"), None),
@@ -40,6 +52,9 @@ public:
 	float WrongBody() const { OtherOutOfLine(); return SquareRoot(1.0f); }
 	float WrongAlone() const { return OtherOutOfLine(); }
 	float WrongDeep() const { return WrongBody(); }
+	void CycA(int k = 0) { CycB(); CycleLeak(); }
+	void CycA(float k) {}
+	void CycB() { CycA(); }
 	virtual void Draw() { OtherOutOfLine(); }
 	void Extra(int k) { OtherOutOfLine(); }
 	// BW1W120 00600000 BW1M119 inlined
@@ -52,9 +67,15 @@ public:
 	int GetBank();
 	// BW1W120 00600040 BW1M119 ON_MAC
 	void OnMac();
+	// BW1W120 00600050 BW1M119 inlined BW1WCI null BW1MCI119 null
+	void MultiSlot();
+STEPS
 };
 """
+_STEPS = "".join(f"\tvoid Step{n}_{i}() {{ {f'Step{n}_{i + 1}' if i < n else f'Leak{n}'}(); }}\n"
+                 for n in (5, 6, 8) for i in range(1, n + 1))
 _POINT_CPP = "".join(f"{head}\n{{\n{body}}}\n" for head, body in {
+    "void Point::MultiSlot()": "\tOtherOutOfLine();\n",
     "void Point::Clear()": "\tSquareRoot(2.0f);\n", "void Point::Dirty()": "\tOtherOutOfLine();\n\tSquareRoot(2.0f);\n",
     "void Point::DirtyAlone()": "\tOtherOutOfLine();\n", "int Point::GetBank()": "\treturn Bank;\n", "void Point::OnMac()": "\tSquareRoot(2.0f);\n",
 }.items())
@@ -62,6 +83,7 @@ _POINT_CPP = "".join(f"{head}\n{{\n{body}}}\n" for head, body in {
 
 def hidden(repo: Path) -> Table:
     calls = {"SquareRoot__Ff": (), "OtherOutOfLine__Fv": (), "sqrt__Fi": (), "sqrtf__Ff": (), "fabs__Fd": (), "OnMac__5PointFv": _ROOT, "GetBank__5OtherFv": ()}
+    calls |= {"CycleLeak__Fv": (), **{f"Leak{n}__Fv": () for n in (5, 6, 8)}}
     calls |= {f"{name}__4RoomFv": mac for name, (_, mac, _) in _CALLS.items()} | {"OutOfLine__4RoomFv": _ROOT}
     program, symbols = _mac_program(calls)
     where = {name: f"{0x01000000 + 0x20 * n:08x}" for n, name in enumerate(calls)}
@@ -69,13 +91,17 @@ def hidden(repo: Path) -> Table:
     members = "".join(f"\t// BW1W120 {0x500000 + 0x10 * n:08x} BW1M119 {where[f'{name}__4RoomFv']}\n\tvoid {name}();\n" for n, name in enumerate(ours))
     _git(repo, "init", "-q")
     _commit(repo, "start", {
-        M119: symbols, MATH: _POINT.replace("ON_MAC", where["OnMac__5PointFv"]), "src/Black/Point.cpp": _POINT_CPP,
+        M119: symbols, MCI: symbols, MATH: _POINT.replace("ON_MAC", where["OnMac__5PointFv"]).replace("STEPS", _STEPS),
+        "src/Black/Point.cpp": _POINT_CPP, "src/Black/More.inl": "struct Inl {\nstatic void ViaInl() { OtherOutOfLine(); }\n};\n",
+        "include/More.hpp": "struct Hpp {\nstatic void ViaHpp() { OtherOutOfLine(); }\n};\n",
+        "src/Black/Side.hpp": "struct Side {\n// BW1W120 00600060 BW1M119 inlined\nstatic void ViaSource();\n};\n",
+        "src/Black/Side.cpp": "void Side::ViaSource() { OtherOutOfLine(); }\n",
         ROOM_H: f"class Room\n{{\n{members}}};\n", ROOM_CPP: "\n"})
     _commit(repo, "change", {ROOM_CPP: "".join(f"void Room::{name}()\n{{\n\tPoint p;\n\t{body}\n}}\n" for name, body in ours.items())})
     (repo / MAC_BINARY["BW1M119"]).parent.mkdir(parents=True)
     (repo / MAC_BINARY["BW1M119"]).write_bytes(program)
     faults, controls = {}, {}
-    for how, flags in {"in a change": ("--range", "start..change"), "in the whole tree": ("--all",)}.items():
+    for how, flags in {"in a change": ("--range", "start..change"), "on disk": ("--base", "start"), "in the whole tree": ("--all",)}.items():
         _, output = _run(repo, *flags)
         found = {m[1]: m[2] for m in re.finditer(r": callees: Room::(\w+)\(\).*\n((?:        .*\n)*)", output)}
         for name, (body, _, label) in _CALLS.items():

@@ -84,7 +84,7 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
             if path in found or not path.endswith(HEADER_KINDS):
                 continue
             source, lines, spans = self.source(path), set(), {}
-            is_shared = any(self.tree.text(re.sub(r"\.\w+$", kind, path)) for kind in (".cpp", ".c"))
+            is_shared = any(self.tree.text(p) for p in self.tree.companions(path, (".cpp", ".c")))
             for d in source.decls:
                 if d.in_class and (name := base_name(d.scope[0])) in classes and (not is_shared or (plain(d.scope), d.name) in defined):
                     first, last = min((d.start, *d.comments)), d.head_end
@@ -261,7 +261,7 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
     def defined_classes(self, paths):
         """The outermost scopes of what these .cpp files define."""
         return {base_name(d.scope[0]) for path in paths for d in self.source(path).decls
-                if d.body and d.scope and not path.endswith(HEADER_KINDS)}
+                if (d.body or d.kind == "data") and d.scope and not path.endswith(HEADER_KINDS)}
 
     def prepare(self):
         with ThreadPoolExecutor() as pool:

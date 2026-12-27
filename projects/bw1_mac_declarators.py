@@ -18,7 +18,7 @@ _NAME = re.compile(
 _CLASS_OF_POINTER = re.compile(r"(?:(?<!\w)[A-Za-z_]\w*(?:<[^()=]*>)?\s*::\s*)+$")
 _CALL = re.compile(
     rf"{_BLANK}(?!(?:__declspec|__attribute__|decltype|alignas|operator|if|for|while|switch|return|else|do|catch|sizeof)\b)([A-Za-z_]\w*)\s*(?=\()")
-_GOES_ON = re.compile(rf"{_BLANK}(?=[A-Za-z_~]|::)")
+_GOES_ON = re.compile(rf"{_BLANK}(?=[A-Za-z_~*&]|::)")
 
 
 def _angle_close(text, at):
@@ -109,8 +109,11 @@ def after_macros(head, scope):
         if not start:
             break
         rest = head[start.end():]
-        if parse_decl(rest, scope) is None and (not _CALL.match(rest) or _FUNCTION_ALONE.match(rest)):
-            if "\n" not in head[close:start.end()] and start.end() - at > 3 and parse_decl("int " + rest, scope):
+        # A later declarator can look like a name with the first one as its type. Test the first alone.
+        parts = commas(rest) if "," in rest else ()
+        first = rest[:parts[0]] if parts else rest
+        if first.startswith(("*", "&")) or parse_decl(first, scope) is None and (not _CALL.match(first) or _FUNCTION_ALONE.match(first)):
+            if "\n" not in head[close:start.end()] and start.end() - at > 3 and parse_decl("int " + first, scope):
                 return "int".ljust(start.end() - at) + rest, at
             break
         at = start.end()
