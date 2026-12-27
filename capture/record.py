@@ -37,13 +37,14 @@ class _Storer(threading.Thread):
                     self.error = error
 
 
-def _look(target: Target, finder: ChangeFinder, started: float) -> _Look:
+def _look(target: Target, finder: ChangeFinder, started: float, graphics: bool) -> _Look:
     with target.clone() as clone:
-        changes = finder.look(clone.writable(), clone.read_into)
+        changes = finder.look(clone.writable(graphics), clone.read_into)
         return _Look(clone.taken_at - started, clone.seconds * 1000, changes)
 
 
-def record(target: Target, recorder: Recorder, every: float, seconds: float, max_bytes: int) -> str:
+def record(target: Target, recorder: Recorder, every: float, seconds: float, max_bytes: int,
+           graphics: bool = False) -> str:  # fmt: skip
     """Snapshots until the time or the space is used up or the program ends; returns a summary."""
     started = due = time.perf_counter()
     storer = _Storer(recorder)
@@ -60,7 +61,7 @@ def record(target: Target, recorder: Recorder, every: float, seconds: float, max
                 skipped += 1
             else:
                 try:
-                    look = _look(target, finder, started)
+                    look = _look(target, finder, started, graphics)
                 except CaptureError:
                     if target.is_running() or not pauses:
                         raise

@@ -16,6 +16,8 @@ def add_capture_commands(commands: argparse._SubParsersAction) -> dict[str, argp
     record.add_argument("--every-ms", type=float, default=250, help="time between snapshots (%(default)s)")
     record.add_argument("--seconds", type=float, default=60, help="when to stop (%(default)s)")
     record.add_argument("--max-mb", type=int, default=2048, help="stop at this size on disk (%(default)s)")
+    record.add_argument("--graphics", action="store_true",
+                        help="also the memory shared with the graphics card, which is slow to read")  # fmt: skip
     show = commands.add_parser("capture-show", help="compare the snapshots of a recording")
     show.add_argument("what", choices=("info", "changes", "counters", "objects"))
     show.add_argument("recording", type=Path)
@@ -50,9 +52,11 @@ def _record(args: argparse.Namespace) -> int:
     with Target(args.exe) as target:
         module = target.main_module()
         facts = {"exe": module.path, "exe_sha256": target.sha256, "base": module.base,
-                 "size": module.size, "pid": target.pid, "every_ms": args.every_ms}  # fmt: skip
+                 "size": module.size, "pid": target.pid, "every_ms": args.every_ms,
+                 "graphics": args.graphics}  # fmt: skip
         with Recorder(args.out, facts) as recorder:
-            print(record(target, recorder, args.every_ms / 1000, args.seconds, args.max_mb << 20))
+            print(record(target, recorder, args.every_ms / 1000, args.seconds, args.max_mb << 20,
+                         args.graphics))  # fmt: skip
     return 0
 
 

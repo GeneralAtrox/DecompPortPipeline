@@ -19,6 +19,7 @@ _CREATE_PROCESS, _QUERY = 0x80, 0x400
 _ACCESS = win.VM_READ | win.QUERY_LIMITED | _QUERY | _CREATE_PROCESS
 _VA_CLONE, _QUERY_VA_CLONE = 1, 1
 _WRITABLE = 0x04 | 0x08 | 0x40 | 0x80
+_WRITE_COMBINED = 0x400
 _GONE_SECONDS = 10.0
 # Another program, such as a launcher, can hold an ended clone open. It is empty by then.
 _ENDED_GONE_SECONDS = 1.0
@@ -100,11 +101,14 @@ class Clone(Memory):
     def __exit__(self, *_) -> None:
         self.close()
 
-    def writable(self) -> list[tuple[int, int]]:
+    def writable(self, graphics: bool = False) -> list[tuple[int, int]]:
         """(base, size) of the program's own data, heaps and stacks. Files and sections mapped into it
-        are left out: a clone shares those with the live program, so they are not from its moment."""
+        are left out: a clone shares those with the live program, so they are not from its moment.
+        Write-combined memory, which graphics drivers fill for the graphics card, is very slow to read:
+        it is left out unless `graphics`."""
         return [(r.base, r.size) for r in self.regions()
-                if r.kind in (win.IMAGE, win.PRIVATE) and r.protect & _WRITABLE]  # fmt: skip
+                if r.kind in (win.IMAGE, win.PRIVATE) and r.protect & _WRITABLE
+                and (graphics or not r.protect & _WRITE_COMBINED)]  # fmt: skip
 
     def close(self) -> None:
         """Returns once the clone is gone. After a failure, closing again goes on from where it stopped."""
