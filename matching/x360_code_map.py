@@ -10,6 +10,7 @@ import struct
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
 
+from arch.ppc_vmx128 import VECTOR_OPCODES, decode_vector
 from matching.x360_flow import signed, written_registers
 
 Reader = Callable[[int, int], bytes]  # (address, size); raises ValueError where nothing is
@@ -87,13 +88,11 @@ class _Registers:
         """Take account of one instruction. Memory is only followed for what a second load of the
         same local variable gives."""
         opcode, rd, ra, rb = word >> 26, word >> 21 & 31, word >> 16 & 31, word >> 11 & 31
-        if opcode in (10, 11) or opcode == 31 and word >> 1 & 0x3FF in (0, 32):
-            self.limits.pop(word >> 23 & 7, None)
-        elif opcode in (13, 28, 29) or opcode in (20, 21, 23, 30, 31) and word & 1:
-            self.limits.pop(0, None)  # recording arithmetic replaces CR0
-        elif opcode in (16, 18, 19) and word & 1:
+        if opcode in (16, 18, 19) and word & 1:
             self.limits.clear()
             self.ctr = None
+        elif self.limits:
+            self._invalidate_comparisons(word)
         made: tuple[int, _Value] | None = None
         immediate = signed(word & 0xFFFF, 16)
         if opcode == 15 or opcode == 14 and ra:  # lis, addi; `li` makes no address
@@ -103,7 +102,7 @@ class _Registers:
                 made = rd, ("const", base[1] + value & 0xFFFFFFFF)
         elif opcode == 10 and not word >> 21 & 1:  # cmplwi
             self.limits[word >> 23 & 7] = self.get(ra), word & 0xFFFF
-        elif opcode in (16, 19):
+        elif opcode == 16 or opcode == 19 and word >> 1 & 0x3FF in (16, 528):
             self._branch(word, taken)
         elif opcode == 32:  # lwz
             made = rd, ("memory", self.get(ra), immediate, self._epoch)
@@ -123,6 +122,29 @@ class _Registers:
             self.forget(register)
         if made:
             self.gpr[made[0]] = made[1]
+
+    def _invalidate_comparisons(self, word: int) -> None:
+        """A branch can only use a comparison still present in its CR field."""
+        opcode, xo, field = word >> 26, word >> 1 & 0x3FF, word >> 23 & 7
+        if opcode == 31 and xo == 144:  # mtcrf, mtocrf: the high mask bit selects CR0
+            for dest in range(8):
+                if word & (0x80000 >> dest):
+                    self.limits.pop(dest, None)
+        elif (
+            opcode in (10, 11)  # cmpli, cmpi
+            or opcode == 31 and xo in (0, 32, 512)  # cmp, cmpl, mcrxr
+            or opcode == 63 and xo in (0, 32, 64)  # fcmpu, fcmpo, mcrfs
+            or opcode == 19 and xo in (0, 33, 129, 193, 225, 257, 289, 417, 449)  # mcrf, CR logical
+        ):
+            self.limits.pop(field, None)  # BF or the field containing BT
+        elif opcode in (13, 28, 29) or opcode in (20, 21, 23, 30, 31) and word & 1:
+            self.limits.pop(0, None)  # integer record forms, including stwcx. and stdcx.
+        elif opcode in (59, 63) and word & 1:
+            self.limits.pop(1, None)  # floating-point record forms
+        elif opcode in VECTOR_OPCODES:
+            vector = decode_vector(word)
+            if vector and vector[0].endswith("."):  # recording AltiVec and VMX128 compares
+                self.limits.pop(6, None)
 
     def _extended(self, word: int, rd: int, ra: int, rb: int) -> tuple[int, _Value] | None:
         extended = word >> 1 & 0x3FF
@@ -162,9 +184,6 @@ class _Registers:
 
     def _branch(self, word: int, taken: bool) -> None:
         """Only the edge leading to the dispatch proves an upper bound."""
-        if word >> 26 == 19 and word >> 1 & 0x3FF not in (16, 528):
-            self.limits.clear()  # a logical operation on condition bits
-            return
         options, field, bit = word >> 21 & 0x1C, word >> 18 & 7, word >> 16 & 3
         if field not in self.limits or word & 1:
             return
@@ -184,7 +203,7 @@ def _dispatch_path(words: tuple[int, ...], at: int, seen: bytearray, branches: d
         incoming = branches.get(at, ())
         previous = words[at - 1]
         opcode = previous >> 26
-        stops = opcode == 18 and not previous & 3 or (
+        stops = opcode == 18 and not previous & 1 or (
             opcode == 19 and previous >> 21 & 0x14 == 0x14
             and not previous & 1 and previous >> 1 & 0x3FF in (16, 528)
         )
@@ -267,21 +286,21 @@ def map_code(read: Reader, start: int, size: int) -> CodeMap:
             word = words[index]
             marks[index] = CODE
             opcode, always = word >> 26, word >> 21 & 0x14 == 0x14
-            if opcode == 18 and not word & 3:
-                target = index + signed(word & 0x03FFFFFC, 26) // 4
-                branches.setdefault(target, []).append(index)
-                index = target
-                continue
-            if opcode == 16 and not word & 3:
-                target = index + signed(word & 0xFFFC, 16) // 4
-                branches.setdefault(target, []).append(index)
-                work.append(target)
+            if opcode in (16, 18):
+                offset = signed(word & 0xFFFC, 16) if opcode == 16 else signed(word & 0x03FFFFFC, 26)
+                target = ((offset & 0xFFFFFFFF) - start) // 4 if word & 2 else index + offset // 4
+                if 0 <= target < len(words):
+                    branches.setdefault(target, []).append(index)
+                    work.append(target)
+                if opcode == 18 and not word & 1:
+                    break
             elif opcode == 19 and always and not word & 1:
                 if word >> 1 & 0x3FF == 528:
                     jumps.append(index)
                 if word >> 1 & 0x3FF in (16, 528):
                     break
             index += 1
+    _revalidate_tables(found, read, branches)
     _mark_padding(found)
     return found
 
@@ -292,11 +311,37 @@ def _follow_jump(found: CodeMap, read: Reader, index: int, branches: dict[int, l
         (found.unresolved if table else found.tail_jumps).append(found.start + 4 * index)
         return []
     found.tables.append(table)
+    _mark_table(found, table, TABLE)
+    targets = [(target - found.start) // 4 for target in dict.fromkeys(table.targets)]
+    for target in targets:
+        # Count this edge at joins, but never trace a guard backwards through another bctr.
+        branches.setdefault(target, []).append(-1)
+    return targets
+
+
+def _revalidate_tables(found: CodeMap, read: Reader, branches: dict[int, list[int]]) -> None:
+    """A case discovered later can enter a dispatch after its guard, even at bctr itself."""
+    valid = []
+    for table in found.tables:
+        index = (table.jump_va - found.start) // 4
+        if _table(read, found.start, found.words, index, found.marks, branches) == table:
+            valid.append(table)
+        else:
+            found.unresolved.append(table.jump_va)
+    if len(valid) != len(found.tables):
+        # Rebuild ownership so a rejected table cannot erase a shared valid range.
+        for table in found.tables:
+            _mark_table(found, table, UNREACHED)
+        found.tables = valid
+        for table in valid:
+            _mark_table(found, table, TABLE)
+
+
+def _mark_table(found: CodeMap, table: JumpTable, mark: int) -> None:
     first = table.table_va - found.start
     if 0 <= first < 4 * len(found.words):
         for at in range(first // 4, min((first + table.size + 3) // 4, len(found.words))):
-            found.marks[at] = TABLE
-    return [(target - found.start) // 4 for target in dict.fromkeys(table.targets)]
+            found.marks[at] = mark
 
 
 def _mark_padding(found: CodeMap) -> None:

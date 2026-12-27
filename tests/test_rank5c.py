@@ -40,10 +40,20 @@ def test_switch_bound_uses_the_edge_that_reaches_bctr(branch, width):
 @pytest.mark.plant
 @pytest.mark.parametrize("fault", FAULTS)
 @pytest.mark.parametrize("width", WIDTHS)
-def test_reject_unsafe_table_even_if_the_first_two_cases_are_plausible(fault, width):
-    for branch in BRANCHES:
-        found = switch(width, branch, fault)
-        assert found.unresolved and not found.tables and TABLE not in found.marks
+@pytest.mark.parametrize("branch", BRANCHES)
+def test_reject_unsafe_table_even_if_the_first_two_cases_are_plausible(fault, width, branch):
+    found = switch(width, branch, fault)
+    assert found.unresolved == [BASE + 4 * found.words.index(0x4E800420)]
+    assert not found.tables and TABLE not in found.marks and not found.tail_jumps
+
+
+@pytest.mark.parametrize("variant", ["case repeats guard", "write other field", "nonrecording vector"])
+@pytest.mark.parametrize("width", WIDTHS)
+@pytest.mark.parametrize("branch", BRANCHES)
+def test_guard_still_proves_the_bound(variant, width, branch):
+    found = switch(width, branch, variant)
+    table, = found.tables
+    assert table.is_bounded and table.targets == CASES and not found.unresolved
 
 
 @pytest.mark.plant

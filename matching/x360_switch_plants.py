@@ -12,6 +12,29 @@ WIDTHS = {1: "lbzx", 2: "lhzx", 4: "lwzx"}
 _NOP, _BLR = 0x60000000, 0x4E800020
 
 
+# Field used by the guard and the instruction inserted before the branch.
+CR_WRITES = {
+    "mtcrf 0x80,r4": (0, 0x7C880120), "mtocrf 0x01,r4": (7, 0x7C901120),
+    "mtcrf 0x24,r4": (5, 0x7C824120), "mcrf": (0, 0x4C040000),
+    "mcrxr": (0, 0x7C000400), "mcrfs": (0, 0xFC000080),
+    "cmp": (0, 0x7C042800), "cmpl": (0, 0x7C042840),
+    "cmpi": (0, 0x2C040002), "cmpli": (0, 0x28040002),
+    "stwcx.": (0, 0x7C04292D), "stdcx.": (0, 0x7C0429AD),
+    "add.": (0, 0x7CC42A15), "andi.": (0, 0x70860001),
+    "fcmpu": (0, 0xFC042800), "fcmpo": (0, 0xFC042840),
+    "fadd.": (1, 0xFC04282B), "fadds.": (1, 0xEC04282B),
+    "vcmpequb.": (6, 0x10000406), "vcmpeqfp128.": (6, 0x18000040),
+    **{f"CR logical XO {xo}": (0, 0x4C042800 | xo << 1)
+       for xo in (33, 129, 193, 225, 257, 289, 417, 449)},
+}
+
+
+_PRESERVED = {"write other field": (0, 0x7C901120), "nonrecording vector": (6, 0x18000000)}
+_CASE_EDGES = {
+    "case bypasses guard": "b", "case calls dispatch": "bl", "case branches to bctr": "bne",
+}
+
+
 def switch(width: int, branch: str, fault: str = "") -> CodeMap:
     compare = 0x28030000 | (2 if branch in ("ble", "bgt") else 3)
     guard = BRANCHES[branch]
@@ -23,10 +46,18 @@ def switch(width: int, branch: str, fault: str = "") -> CodeMap:
         guard ^= 8 << 21
     if fault == "excessive count":
         compare |= 0xFFFF
-    words = [compare, guard]
+    words = [compare]
+    if fault in CR_WRITES or fault in _PRESERVED:
+        field, write = CR_WRITES[fault] if fault in CR_WRITES else _PRESERVED[fault]
+        words[0] |= field << 23
+        guard |= field << 18
+        words.append(write)
     if branch in ("ble", "blt"):
         # The default arm destroys r3. Its branch, too, must be skipped.
-        words += [0x38600000, 0x48000050]
+        words += [guard, 0x38600000, 0x4800005C - 4 * (len(words) + 2)]
+    else:
+        words.append(guard - 4 * (len(words) - 1))
+    dispatch = 4 * len(words)
     words += [0x3D608201, 0x396B0040]  # r11 = BASE + 0x40
     if fault == "index overwritten":
         words.append(0x38600000)
@@ -37,6 +68,8 @@ def switch(width: int, branch: str, fault: str = "") -> CodeMap:
     else:
         words += [0x5460103A, 0x7C0B002E]  # slwi r0,r3,2; lwzx
     targets = list(CASES)
+    if fault == "case targets dispatch":
+        targets[2] = BASE + dispatch
     if fault == "outside":
         targets[2] = BASE + 0x60
     if fault == "misaligned":
@@ -53,11 +86,22 @@ def switch(width: int, branch: str, fault: str = "") -> CodeMap:
     data = struct.pack(f">{len(words)}I", *words).ljust(0x40, b"\0")
     data += b"".join(target.to_bytes(width, "big") for target in targets)
     data = data.ljust(0x50, b"\0") + struct.pack(">4I", *([_BLR] * 4))
+    if fault in _CASE_EDGES or fault == "case repeats guard":
+        # Case 0 jumps to +0x60, sets r3 out of range and loops back.
+        data = data[:0x50] + struct.pack(">I", 0x48000010) + data[0x54:]
+        edge = _CASE_EDGES.get(fault)
+        if edge == "bne":
+            jump = 0x40820000 | ((4 * (len(words) - 1) - 0x64) & 0xFFFC)
+        else:
+            target = dispatch if edge else 0
+            jump = 0x48000000 | ((target - 0x64) & 0x03FFFFFC) | int(edge == "bl")
+        data += struct.pack(">III", 0x38600003, jump, _BLR)
     return map_code(lambda va, n: data[va - BASE : va - BASE + n], BASE, len(data))
 
 
 FAULTS = ("no compare", "different CR", "wrong edge", "excessive count", "index overwritten",
-          "outside", "misaligned", "inside table")
+          "outside", "misaligned", "inside table", "case targets dispatch",
+          *_CASE_EDGES, *CR_WRITES)
 
 
 def switch_plants():
