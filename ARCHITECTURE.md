@@ -188,7 +188,7 @@ D:\DecompilePipeline\
 │   ├── prepare_plants.py         # Waves, projects and full hosts that `prepare` must refuse before it opens a program
 │   ├── project_files.py          # Whether the files that a project names are there
 │   ├── workspace_facts.py       # What a workspace says about itself, for the audit and the monitor
-│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1_mac_null_plants.py`, `projects/bw1_ref_plants.py`, `projects/bw1_split_plants.py`, `projects/bw1_split_input_plants.py`, `projects/bw1_gate_plants.py` and `projects/msvc_plants.py`
+│   ├── audit.py                 # `dp.py audit`: whether a workspace's claims are still backed; `--plant` also runs `modes/mode_plants.py`, `projects/bw1/mac_null_plants.py`, `projects/bw1/ref_plants.py`, `projects/bw1/split_plants.py`, `projects/bw1/split_input_plants.py`, `projects/bw1/gate_plants.py` and `projects/msvc_plants.py`
 │   ├── audit_checks.py          # The checks of the audit
 │   ├── audit_fixture.py         # One small, sound workspace for those plants and the tests
 │   ├── audit_plants.py          # Tampered workspaces to reject
@@ -559,65 +559,68 @@ D:\DecompilePipeline\
 │   └── __init__.py               # The three ways in which a unit can be finished: linked bit for bit (A), exact in its object where
 │
 ├── projects/
+│   ├── bw1/                     # All of the below is for openblack/bw1-decomp alone
+│   │   ├── adapter.py               # 5-version Win32 + 4-version Mac PEF adapter for openblack/bw1-decomp
+│   │   ├── ninja.py                 # Per-unit compiler commands, flags and PCH from BW1 Ninja edges
+│   │   ├── build_plants.py          # Per-unit, module and host-tool selection faults and controls
+│   │   ├── layout.py                # Each binary’s symbols_path and splits_path, including embedded PEF fragments
+│   │   ├── coff_data.py             # Check writable COFF definitions against source and header addresses
+│   │   ├── rank4_plants.py          # Plants for BW1 object placement, score steers, clamps and Mac checks
+│   │   ├── compile.py               # Whole units of it for all five builds against one frozen snapshot
+│   │   ├── gates.py                 # Its own hashes, lint tools and split coverage, and Mode A's lint beside them
+│   │   ├── replay.py                # Read committed BW1 changes through Git and check each against its first parent
+│   │   ├── minmax_check.py          # Fails on the hand-written min/max that the project's own minmax-scan.py only lists; writes nothing
+│   │   ├── data_lint.py             # Variables at file scope without an address comment
+│   │   ├── gate_plants.py           # Planted faults and controls for its gates and variables, for `dp.py audit --plant`
+│   │   ├── mac_crosscheck.py        # Its Mac cross-check by command line, required by the strict static and wave gates
+│   │   ├── mac_check.py             # Every address comment, declaration and body that a change touches, against the Mac symbols
+│   │   ├── mac_absent.py            # Whether a `null` or `inlined` is false: which Mac symbols could be the same item
+│   │   ├── mac_usage.py             # Whether such an item should say `null` or `inlined`: what calls it, in the Windows binary and in the sources
+│   │   ├── mac_pe.py                # What refers to an address of the Windows programs and DLLs, read as data
+│   │   ├── mac_callees.py           # What the Mac body of a function calls against what ours names
+│   │   ├── mac_inlines.py           # Which functions of ours are inline on Mac, those of a .cpp file that a header has as `inlined` too, and what they call
+│   │   ├── mac_missing.py           # Declarations that a change adds without an address comment, where no other declaration of them has one
+│   │   ├── mac_source.py            # Declarations, bodies and address comments of one C++ file, without a compiler
+│   │   ├── mac_statement.py         # What one statement of such a file declares: names, pointers to functions, types defined with a variable
+│   │   ├── mac_declarators.py       # Each variable of `int a = 1, b[2];` by itself, and the macros without `;` before a declaration
+│   │   ├── mac_symbols.py           # What the Windows and Mac symbols.txt name at each address
+│   │   ├── mac_types.py             # CodeWarrior's mangled names, C++ types, and whether two of them agree
+│   │   ├── mac_pef.py               # The Mac executable's PEF containers as data: code and imports
+│   │   ├── mac_tree.py              # Files of a checkout on disk or at a revision, and the lines a change edits
+│   │   ├── mac_virtual.py           # Whether a wrong signature is inherited: the virtual of a base class that a declaration overrides
+│   │   ├── ref_plants.py            # Planted faults and positive controls for the cross-check of a revision and of overrides, for `dp.py audit --plant`
+│   │   ├── split_check.py           # `dp.py bw1-split`: whether a second `dtk coff split` leaves a build's config alone, in a temp folder, and whether a change keeps to its units
+│   │   ├── split_inputs.py          # What dtk splits a build from, and for which builds a change of config/, configure.py or its tools made that another
+│   │   ├── split_input_plants.py    # Planted faults and controls for it, for `dp.py audit --plant`
+│   │   ├── split_pass.py            # What one pass of dtk did to a build's config, and what the passes say together
+│   │   ├── split_scope.py           # Whether a change that works on some units edits the symbols of others
+│   │   ├── split_cache.py           # The passes over a commit, kept outside of every checkout by commit, build, dtk and inputs
+│   │   ├── split_run_plants.py      # Planted faults and controls for the scope, for worktrees without build/ and for the kept passes; `split_input_plants.py` runs them
+│   │   ├── split_edits.py           # The line edits of a split pass, and whether another pass made them too
+│   │   ├── split_plants.py          # Planted faults and positive controls for it, for `dp.py audit --plant`
+│   │   ├── cli.py                   # `dp.py bw1-split` (`--repo`, `--base`, `--build`, `--ref`) and `dp.py bw1-lint` (`--repo`, `--base`, `--ref`, files)
+│   │   ├── change.py                # Its files before and after a change, and the units that the change newly calls matching
+│   │   ├── lint.py                  # `dp.py bw1-lint`: Mode A's lint, with this project's policy, over what a change touches; units that newly match as a whole
+│   │   ├── lint_plants.py           # Planted faults and controls for it and for its places in the gates; `gate_plants.py` runs them
+│   │   ├── comments.py              # The comments that it writes itself, by their whole form
+│   │   ├── mac_null.py              # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `mac_usage.py`
+│   │   ├── mac_data_use.py          # Whether a name in a function body is a use of a global or class `static`, for `mac_null.py`
+│   │   ├── mac_null_plants.py       # Planted faults and positive controls for `mac_null.py`, wired into `dp.py audit --plant`
+│   │   ├── mac_change_plants.py     # Planted faults and controls for the Mac check: missing addresses, inlined calls, second slots, long command lines; `ref_plants.py` runs them
+│   │   ├── mac_unit_plants.py       # The same for a unit's own header that the change leaves alone, and for LHDLL, which Mac has too
+│   │   ├── mac_bypass_plants.py     # The same for declarations that a scanner overlooks, comments taken away, unreadable slots, searches in no file and folded numbers
+│   │   ├── mac_inline_plants.py     # The same for the calls that an inline function hides, and for the headers of a unit that have another name
+│   │   ├── project_copy.py          # Its project files at a commit or as they stand, configured in a temp folder; the shared libraries made again
+│   │   ├── link_inputs.py           # Which of its builds are older than their sources, headers or split, the objects in its libraries included
+│   │   ├── includes.py              # Which files a source reads through `#include`, from the texts alone, for `link_inputs.py`
+│   │   ├── relink_plants.py         # Planted faults and controls for stale objects, a wave's object in a library, and the copy of the project
+│   │   ├── relink.py                # Its five Windows builds linked again in a temp folder, against 25 SHA-1s
+│   │   ├── judges.py                # Ground A before the real Mode A and Mode B judges
+│   │   ├── holdout.py               # Proving Ground A: 50 functions in five builds
+│   │   └── __init__.py              # What the folder is for
+│   ├── bw1_mac_crosscheck.py    # The old path of `bw1/mac_crosscheck.py`, for scripts that still start it from here
 │   ├── base.py                  # ProjectAdapter protocol, its records, and the registry of adapters
-│   ├── bw1_adapter.py           # 5-version Win32 + 4-version Mac PEF adapter for openblack/bw1-decomp
-│   ├── bw1_ninja.py             # Per-unit compiler commands, flags and PCH from BW1 Ninja edges
-│   ├── bw1_build_plants.py      # Per-unit, module and host-tool selection faults and controls
-│   ├── bw1_layout.py            # Each binary’s symbols_path and splits_path, including embedded PEF fragments
-│   ├── bw1_coff_data.py         # Check writable COFF definitions against source and header addresses
-│   ├── bw1_rank4_plants.py      # Plants for BW1 object placement, score steers, clamps and Mac checks
-│   ├── bw1_compile.py           # Whole units of it for all five builds against one frozen snapshot
-│   ├── bw1_gates.py             # Its own hashes, lint tools and split coverage, and Mode A's lint beside them
-│   ├── bw1_replay.py             # Read committed BW1 changes through Git and check each against its first parent
-│   ├── bw1_minmax_check.py      # Fails on the hand-written min/max that the project's own minmax-scan.py only lists; writes nothing
-│   ├── bw1_data_lint.py         # Variables at file scope without an address comment
-│   ├── bw1_gate_plants.py       # Planted faults and controls for its gates and variables, for `dp.py audit --plant`
-│   ├── bw1_mac_crosscheck.py    # Its Mac cross-check by command line, required by the strict static and wave gates
-│   ├── bw1_mac_check.py         # Every address comment, declaration and body that a change touches, against the Mac symbols
-│   ├── bw1_mac_absent.py        # Whether a `null` or `inlined` is false: which Mac symbols could be the same item
-│   ├── bw1_mac_usage.py         # Whether such an item should say `null` or `inlined`: what calls it, in the Windows binary and in the sources
-│   ├── bw1_mac_pe.py            # What refers to an address of the Windows programs and DLLs, read as data
-│   ├── bw1_mac_callees.py       # What the Mac body of a function calls against what ours names
-│   ├── bw1_mac_inlines.py       # Which functions of ours are inline on Mac, those of a .cpp file that a header has as `inlined` too, and what they call
-│   ├── bw1_mac_missing.py       # Declarations that a change adds without an address comment, where no other declaration of them has one
-│   ├── bw1_mac_source.py        # Declarations, bodies and address comments of one C++ file, without a compiler
-│   ├── bw1_mac_statement.py     # What one statement of such a file declares: names, pointers to functions, types defined with a variable
-│   ├── bw1_mac_declarators.py   # Each variable of `int a = 1, b[2];` by itself, and the macros without `;` before a declaration
-│   ├── bw1_mac_symbols.py       # What the Windows and Mac symbols.txt name at each address
-│   ├── bw1_mac_types.py         # CodeWarrior's mangled names, C++ types, and whether two of them agree
-│   ├── bw1_mac_pef.py           # The Mac executable's PEF containers as data: code and imports
-│   ├── bw1_mac_tree.py          # Files of a checkout on disk or at a revision, and the lines a change edits
-│   ├── bw1_mac_virtual.py       # Whether a wrong signature is inherited: the virtual of a base class that a declaration overrides
-│   ├── bw1_ref_plants.py        # Planted faults and positive controls for the cross-check of a revision and of overrides, for `dp.py audit --plant`
-│   ├── bw1_split_check.py       # `dp.py bw1-split`: whether a second `dtk coff split` leaves a build's config alone, in a temp folder, and whether a change keeps to its units
-│   ├── bw1_split_inputs.py      # What dtk splits a build from, and for which builds a change of config/, configure.py or its tools made that another
-│   ├── bw1_split_input_plants.py # Planted faults and controls for it, for `dp.py audit --plant`
-│   ├── bw1_split_pass.py        # What one pass of dtk did to a build's config, and what the passes say together
-│   ├── bw1_split_scope.py       # Whether a change that works on some units edits the symbols of others
-│   ├── bw1_split_cache.py       # The passes over a commit, kept outside of every checkout by commit, build, dtk and inputs
-│   ├── bw1_split_run_plants.py  # Planted faults and controls for the scope, for worktrees without build/ and for the kept passes; `bw1_split_input_plants.py` runs them
-│   ├── bw1_split_edits.py       # The line edits of a split pass, and whether another pass made them too
-│   ├── bw1_split_plants.py      # Planted faults and positive controls for it, for `dp.py audit --plant`
-│   ├── bw1_cli.py               # `dp.py bw1-split` (`--repo`, `--base`, `--build`, `--ref`) and `dp.py bw1-lint` (`--repo`, `--base`, `--ref`, files)
-│   ├── bw1_change.py            # Its files before and after a change, and the units that the change newly calls matching
-│   ├── bw1_lint.py              # `dp.py bw1-lint`: Mode A's lint, with this project's policy, over what a change touches; units that newly match as a whole
-│   ├── bw1_lint_plants.py       # Planted faults and controls for it and for its places in the gates; `bw1_gate_plants.py` runs them
-│   ├── bw1_comments.py          # The comments that it writes itself, by their whole form
-│   ├── bw1_mac_null.py          # The part of `null`-vs-`inlined` that the changed files show without the checkout, and the rules shared with `bw1_mac_usage.py`
-│   ├── bw1_mac_data_use.py      # Whether a name in a function body is a use of a global or class `static`, for `bw1_mac_null.py`
-│   ├── bw1_mac_null_plants.py   # Planted faults and positive controls for `bw1_mac_null.py`, wired into `dp.py audit --plant`
-│   ├── bw1_mac_change_plants.py # Planted faults and controls for the Mac check: missing addresses, inlined calls, second slots, long command lines; `bw1_ref_plants.py` runs them
-│   ├── bw1_mac_unit_plants.py   # The same for a unit's own header that the change leaves alone, and for LHDLL, which Mac has too
-│   ├── bw1_mac_bypass_plants.py # The same for declarations that a scanner overlooks, comments taken away, unreadable slots, searches in no file and folded numbers
-│   ├── bw1_mac_inline_plants.py # The same for the calls that an inline function hides, and for the headers of a unit that have another name
-│   ├── bw1_project_copy.py      # Its project files at a commit or as they stand, configured in a temp folder; the shared libraries made again
-│   ├── bw1_link_inputs.py       # Which of its builds are older than their sources, headers or split, the objects in its libraries included
-│   ├── bw1_includes.py          # Which files a source reads through `#include`, from the texts alone, for `bw1_link_inputs.py`
-│   ├── bw1_relink_plants.py     # Planted faults and controls for stale objects, a wave's object in a library, and the copy of the project
-│   ├── bw1_relink.py            # Its five Windows builds linked again in a temp folder, against 25 SHA-1s
-│   ├── bw1_judges.py            # Ground A before the real Mode A and Mode B judges
 │   ├── ninja_graph.py           # The build edges of a `build.ninja`
-│   ├── bw1_holdout.py           # Proving Ground A: 50 functions in five builds
 │   ├── generic_dtk.py           # decomp-toolkit + objdiff + ninja adapter (GameCube/Wii)
 │   ├── dtk_layout.py            # The three shapes of dtk projects, read into one
 │   ├── dtk_files.py             # configure.py, symbols.txt, splits.txt & config.yml, read and never run

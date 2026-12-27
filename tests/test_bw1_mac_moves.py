@@ -3,9 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from projects.bw1_mac_change_plants import M119, OTHER, ROOM_CPP, ROOM_H, _commit, _git
-from projects.bw1_mac_check import Checker
-from projects.bw1_mac_tree import Tree, changed_lines, changed_units
+from projects.bw1.mac_change_plants import M119, OTHER, ROOM_CPP, ROOM_H, _commit, _git
+from projects.bw1.mac_check import Checker
+from projects.bw1.mac_tree import Tree, changed_lines, changed_units
 
 SYMBOL = ".Enter__4RoomFRi = .code0:0x01000000; // type:function size:0x4 scope:local\n"
 HEADER = """class Room {
@@ -68,13 +68,13 @@ def test_added_missing_slot_in_new_unit_still_fails(tmp_path):
 
 def test_crosscheck_ram_brake_timeout_returns_retryable_exit(monkeypatch, capsys):
     from core.ram_brake import RamBrakeTimeoutError
-    from projects import bw1_mac_crosscheck
+    from projects.bw1 import mac_crosscheck
 
     def _boom(_argv=None):
         raise RamBrakeTimeoutError("host RAM at 87% after 60s")
 
-    monkeypatch.setattr(bw1_mac_crosscheck, "_run", _boom)
-    assert bw1_mac_crosscheck.main(["--all"]) == 75
+    monkeypatch.setattr(mac_crosscheck, "_run", _boom)
+    assert mac_crosscheck.main(["--all"]) == 75
     captured = capsys.readouterr()
     assert "RETRYABLE resource limit" in captured.err
     assert "87%" in captured.err

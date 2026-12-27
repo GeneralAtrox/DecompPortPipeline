@@ -7,15 +7,15 @@ import pytest
 
 from modes.mode_a_lint import UnitManifest, lint_change, lint_source
 from projects.base import get_adapter
-from projects.bw1_gates import wave_hooks
-from projects.bw1_layout import BW1_ROOT
-from projects.bw1_mac_null import (
+from projects.bw1.gates import wave_hooks
+from projects.bw1.layout import BW1_ROOT
+from projects.bw1.mac_null import (
     check_wave_mac_annotations,
     is_windows_only_path,
     lint_bw1_mac_null,
 )
-from projects.bw1_mac_null_plants import run_bw1_mac_null_plants
-from projects.bw1_mac_pe import Image, WindowsImages, Xrefs
+from projects.bw1.mac_null_plants import run_bw1_mac_null_plants
+from projects.bw1.mac_pe import Image, WindowsImages, Xrefs
 from tests.bw1_mac_fixtures import PROGRAM, windows_program
 
 
@@ -36,7 +36,7 @@ def test_mac_crosscheck_hook_is_required():
 
 @pytest.mark.parametrize("suffix", ["h", "cpp"])
 def test_windows_only_path_classification(suffix):
-    from projects.bw1_mac_source import Source
+    from projects.bw1.mac_source import Source
 
     path = "src/Lionhead/LHLib/ver5.0/LHWin." + suffix
     unit = {"lionhead/lhlib/ver5.0/lhwin"}

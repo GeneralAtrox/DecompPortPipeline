@@ -12,7 +12,7 @@ from modes.mode_plants import OFFSET_CONTROLS, OFFSET_FAULTS
 from modes.plants_scope import run_item_plants, run_scope_plants
 from projects.authentic import authentic_sources
 from projects.base import get_adapter
-from projects.bw1_layout import BW1_ROOT, WINDOWS_BUILDS
+from projects.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
 
 _RULES = {"foreign-inline", "dummy-declaration", "unannotated-data"}
 

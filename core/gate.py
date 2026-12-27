@@ -28,7 +28,7 @@ def run_gate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     from core.starter_rate import starter_gate
     from matching.multi_ver import CompilerUnavailable
     from projects.base import AdapterError
-    from projects.bw1_replay import live_replay, replay_plants
+    from projects.bw1.replay import live_replay, replay_plants
 
     if not (args.plant or args.replay or args.starter_rate):
         parser.error("give --plant, --replay or --starter-rate")

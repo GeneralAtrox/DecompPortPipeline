@@ -139,11 +139,11 @@ def _run_plants(as_json: bool, sandbox: bool) -> int:
     from core.onboard_gates import print_gates
     from modes.mode_plants import run_mode_plants, suites
     from projects.authentic import authentic_sources
-    from projects.bw1_gate_plants import run_bw1_gate_plants
-    from projects.bw1_mac_null_plants import run_bw1_mac_null_plants
-    from projects.bw1_ref_plants import run_bw1_ref_plants
-    from projects.bw1_split_input_plants import run_bw1_split_input_plants
-    from projects.bw1_split_plants import run_bw1_split_plants
+    from projects.bw1.gate_plants import run_bw1_gate_plants
+    from projects.bw1.mac_null_plants import run_bw1_mac_null_plants
+    from projects.bw1.ref_plants import run_bw1_ref_plants
+    from projects.bw1.split_input_plants import run_bw1_split_input_plants
+    from projects.bw1.split_plants import run_bw1_split_plants
     from projects.msvc_plants import run_msvc_plants
 
     reports = {"execution AST": lint_report(), "four parallel workers": contention_report()}

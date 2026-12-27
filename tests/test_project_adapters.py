@@ -17,9 +17,9 @@ from core.schema import ProjectConfig
 from modes.mode_a_lint import lint_source
 from modes.mode_a_linked import judge_mode_a
 from projects.base import ADAPTERS, MODE_B, AdapterError, LinkGateResult, ProjectAdapter, get_adapter
-from projects.bw1_adapter import LHDLL, LHVERSION
-from projects.bw1_gates import Relinked, run_tool
-from projects.bw1_layout import BW1_ROOT, WINDOWS_BUILDS
+from projects.bw1.adapter import LHDLL, LHVERSION
+from projects.bw1.gates import Relinked, run_tool
+from projects.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
 from projects.dtk_tools import DTK, ninja_relink, toolchain
 from projects.skies_holdout import SDK_ROOT, SKIES_ROOT
 from projects.splat_yaml import parse_yaml

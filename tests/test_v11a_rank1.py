@@ -36,10 +36,10 @@ from matching import rewrites_data, rewrites_flow
 from matching.cxx_types import TypedFunction
 from matching.doctor_fixtures import PPC, X86, goal_of, has_msvc, msvc
 from matching.permuter import permute_near_miss
-from projects.bw1_adapter import Bw1Adapter, retail_binaries
-from projects.bw1_compile import UnitCompiler, freeze_headers, retail_builds
-from projects.bw1_holdout import Drawn, GroundA
-from projects.bw1_layout import BW1_ROOT, PRIMARY, WINDOWS_BUILDS
+from projects.bw1.adapter import Bw1Adapter, retail_binaries
+from projects.bw1.compile import UnitCompiler, freeze_headers, retail_builds
+from projects.bw1.holdout import Drawn, GroundA
+from projects.bw1.layout import BW1_ROOT, PRIMARY, WINDOWS_BUILDS
 from projects.holdout import stubbed
 from projects.worker_adapter import TARGET_LISTING
 from symbols.plant_report import judge_plants

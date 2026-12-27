@@ -11,11 +11,11 @@ from core.onboard import open_binary
 from core.schema import ProjectConfig
 from matching.multi_ver import run_compiler
 from projects.base import AdapterError
-from projects.bw1_adapter import Bw1Adapter
-from projects.bw1_build_plants import CONFIGURE, LAYOUT, NINJA, TREES, build_tables
-from projects.bw1_compile import UnitCompiler
-from projects.bw1_layout import BW1_ROOT, MAC_BUILDS, WINDOWS_BUILDS, source_trees
-from projects.bw1_ninja import Ninja
+from projects.bw1.adapter import Bw1Adapter
+from projects.bw1.build_plants import CONFIGURE, LAYOUT, NINJA, TREES, build_tables
+from projects.bw1.compile import UnitCompiler
+from projects.bw1.layout import BW1_ROOT, MAC_BUILDS, WINDOWS_BUILDS, source_trees
+from projects.bw1.ninja import Ninja
 from tests.test_bw1_mac_crosscheck import check, edit, small, totem, with_totem, write
 
 

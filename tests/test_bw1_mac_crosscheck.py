@@ -18,9 +18,9 @@ import pytest
 
 from modes.mode_a_linked import _hook_command
 from modes.mode_a_linked import run_tool as run_hook
-from projects.bw1_gates import BUNDLED, run_tool, static_checks, wave_hooks
-from projects.bw1_layout import BW1_ROOT
-from projects.bw1_mac_symbols import MAC_BINARY, code_base
+from projects.bw1.gates import BUNDLED, run_tool, static_checks, wave_hooks
+from projects.bw1.layout import BW1_ROOT
+from projects.bw1.mac_symbols import MAC_BINARY, code_base
 from tests.test_bw1_rank4 import assert_pinned_changes
 from tests.bw1_mac_fixtures import (
     CERTAIN, CERTAIN_RIGHT, DECLARED, FALSE_LABELS, FALSIFIED, GUARD, LEGITIMATE, PLACEHOLDER, PROGRAM, SYMBOLS, TOTEM,
@@ -243,7 +243,7 @@ def test_it_runs_as_a_module_and_writes_nothing(small):
     assert code_base(small) == 0x02000000 and code_base(small / "src") == 0x01000000
     git(small, "add", ".")
     git(small, "commit", "-q", "-m", "tool")
-    done = python(SCRIPT.parents[1], "-m", "projects.bw1_mac_crosscheck", "--repo", small, "--all")
+    done = python(SCRIPT.parents[2], "-m", "projects.bw1.mac_crosscheck", "--repo", small, "--all")
     assert done.returncode == 0 and "whole tree: 7 file(s), 0 error(s)" in done.stdout, done.stdout + done.stderr
     assert git(small, "status", "--porcelain", "--ignored") == "" and not list(small.rglob("__pycache__"))
     done = python(small, SCRIPT, "--repo", small / "src")

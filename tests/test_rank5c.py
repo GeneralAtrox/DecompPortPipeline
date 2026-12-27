@@ -21,7 +21,7 @@ from matching.sh_standin import verify_with_standins
 from matching.sh_verify import CPU, verify_sh_tu
 from matching.x360_code_map import CODE, TABLE
 from matching.x360_switch_plants import BASE, BRANCHES, CASES, FAULTS, HELPERS, WIDTHS, switch
-from projects.bw1_replay import _history, replay
+from projects.bw1.replay import _history, replay
 from projects.sh2_cpu_plants import instruction
 from projects.sh2_manifest import Manifest, Unit, _judge, read_workspace
 

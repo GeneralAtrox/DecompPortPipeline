@@ -23,7 +23,8 @@ from matching.multi_ver import CompileJob
 from matching.variant_compile import CompilerBackend
 from modes import mode_c_zword
 from modes.mode_a_linked import LinkStep
-from projects import bw1_relink, bw1_split_check, debug_pair, dtk_tools, msvc_fixture, skies_relink
+from projects import debug_pair, dtk_tools, msvc_fixture, skies_relink
+from projects.bw1 import relink as bw1_relink, split_check as bw1_split_check
 from symbols import cold_emit, cold_fixtures, dwarf_reader
 from symbols.plant_report import PlantReport
 

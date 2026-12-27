@@ -9,7 +9,7 @@ from matching.address_plants import initializer_slice, repeated_initializer
 from matching.fast_verify import verify_slice
 from matching.plants import _initializer
 from matching.reloc_compare import stated_address
-from projects.bw1_layout import BW1_ROOT
+from projects.bw1.layout import BW1_ROOT
 from tests.binary_fixtures import COFF_TEXT, Sec, Sym, coff_object
 
 

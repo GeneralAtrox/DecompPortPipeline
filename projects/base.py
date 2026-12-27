@@ -183,7 +183,7 @@ def get_adapter(name: str) -> ProjectAdapter:
     here, and only if it is asked for."""
     match name:
         case "bw1_adapter":
-            from projects.bw1_adapter import Bw1Adapter
+            from projects.bw1.adapter import Bw1Adapter
 
             return Bw1Adapter()
         case "generic_dtk":

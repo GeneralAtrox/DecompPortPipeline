@@ -104,7 +104,7 @@
 
 ### Deliverables
 - `modes/{mode_a_linked,mode_b_object,mode_c_oracle}.py`
-- `projects/{bw1_adapter,generic_dtk,generic_splat}.py`
+- `projects/{bw1/adapter,generic_dtk,generic_splat}.py`
 - `ui/` (lightweight status/wave monitor) & `tests/test_dual_proving_ground.py`
 
 ### Reviewer Acceptance Gate (Final v1 Sign-Off)

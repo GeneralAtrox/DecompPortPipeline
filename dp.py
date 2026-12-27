@@ -18,7 +18,7 @@ from core.run_scope import plant_run
 from core.serve import add_serve_command, run_serve
 from core.stamp import short_temp_dir
 from core.wave_cli import add_permute_command, add_wave_command, run_permute, run_wave
-from projects.bw1_cli import add_bw1_commands, run_bw1
+from projects.bw1.cli import add_bw1_commands, run_bw1
 from projects.m68k_cli import add_m68k_commands, run_m68k
 from projects.sh2_cli import add_sh2_commands, run_sh2
 from projects.x360_cli import add_x360_commands, run_x360

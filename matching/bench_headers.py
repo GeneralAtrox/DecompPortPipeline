@@ -11,8 +11,8 @@ from core.header_compile import HeaderCompiler
 from core.header_escape import shown_folders
 from core.header_snapshot import PchSource, create_snapshot
 from matching.bench_5ver import BW1, BW1_BUILDS, compile_job
-from projects.bw1_layout import source_trees
-from projects.bw1_ninja import Ninja
+from projects.bw1.layout import source_trees
+from projects.bw1.ninja import Ninja
 from matching.multi_ver import CompileJob
 
 BW1_HEADER_ROOTS = (BW1 / "src", BW1 / "include")

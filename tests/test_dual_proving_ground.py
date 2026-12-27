@@ -12,9 +12,9 @@ import pytest
 from core.cleanroom import FORBIDDEN_REPOS, MARKER, CleanRoomViolation, assert_clean_room_path
 from core.stamp import short_temp_dir
 from matching.multi_ver import run_compiler
-from projects.bw1_adapter import LHDLL, LHVERSION
-from projects.bw1_holdout import run_ground_a
-from projects.bw1_layout import BW1_ROOT, WINDOWS_BUILDS
+from projects.bw1.adapter import LHDLL, LHVERSION
+from projects.bw1.holdout import run_ground_a
+from projects.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
 from projects.debug_pair import align_pair, build_pair, draft_starters, facts_of, right_pairs
 from projects.dtk_tools import objdiff_percent
 from projects.holdout import AGNOSTIC, is_proof, name_uses, scan_pipeline
