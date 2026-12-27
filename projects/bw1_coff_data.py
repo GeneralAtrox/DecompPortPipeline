@@ -26,7 +26,7 @@ _LOCAL_GUARD = re.compile(rf"_?\?\$S[0-9]+{_BLOCK}(.+)@4(?:EA|IA|KA)")
 _LOCAL = re.compile(rf"^\?(\w+){_BLOCK}(.+)")
 _ANONYMOUS = re.compile(r"@\?A(?:0x)?[0-9a-fA-F]+@")
 _C_LOCAL = re.compile(r"^_?(\w+)\$\d+$")
-_SHARED_SELECTIONS = {2, 4, 6}  # IMAGE_COMDAT_SELECT_ANY, EXACT_MATCH, LARGEST
+_IMAGE_COMDAT_SELECT_ANY = 2
 _IOS = {"__Wios_init", "__Ios_init"}
 _BSS = re.compile(r"\s+\.bss\s+start:0x([\da-fA-F]+)\s+end:0x([\da-fA-F]+)\b")
 
@@ -51,6 +51,8 @@ def read_placements(root: Path, build: str) -> Placements:
             continue
         attrs = row["attributes"].split()
         if "scope:local" in attrs:
+            if int(row["size"] or "0", 16) != 1:
+                continue
             if name == "__Wios_init":
                 wide.add(va)
             elif name == "__Ios_init" or name == "data_0x" + row["va"].lower():
@@ -74,6 +76,10 @@ def _placed_ios(unit: ObjectUnit, path: str, splits: Path, places: Placements) -
     wide, narrow = pair["__Wios_init"], pair["__Ios_init"]
     if wide.section_index != narrow.section_index or wide.offset + 1 != narrow.offset:
         return False
+    # COFF infers sizes up to the next symbol, including padding. DTK supplies the byte widths.
+    section = next((s for s in unit.sections if s.index == wide.section_index), None)
+    if section is None or not section.bss or not 0 <= wide.offset < narrow.offset < section.size:
+        return False
     owner = path.removeprefix("src/") + ":"
     inside = False
     for line in splits.read_text(encoding="utf-8").splitlines():
@@ -81,7 +87,7 @@ def _placed_ios(unit: ObjectUnit, path: str, splits: Path, places: Placements) -
             inside = line.rstrip() == owner
         elif inside and (match := _BSS.match(line)):
             start, end = int(match[1], 16), int(match[2], 16)
-            return start + narrow.offset < end and start + wide.offset in places.ios_pairs
+            return start + narrow.offset + 1 <= end and start + wide.offset in places.ios_pairs
     return False
 
 
@@ -138,7 +144,7 @@ def _checks(unit: ObjectUnit, source: Source, headers: HeaderPlaces, places: Pla
         raise FormatError("expected a BW1 COFF object")
     physical = source.lines
     source = active_source(source, unit.build_id)
-    shared = {s.index for s in unit.sections if s.is_comdat and s.coff_selection in _SHARED_SELECTIONS}
+    shared = {s.index for s in unit.sections if s.is_comdat and s.coff_selection == _IMAGE_COMDAT_SELECT_ANY}
     ios = ios and re.search(r"(?m)^[ \t]*#[ \t]*include[ \t]*<iostream>", blanked(source.whole)) is not None
     used = set()
     for symbol in unit.symbols:

@@ -25,7 +25,7 @@ _LOCALS = ("__Wios_init = .data:0x00C00014; // type:object size:0x1 scope:local\
            "data_0x00c00015 = .data:0x00C00015; // type:object size:0x1 scope:local\n")
 
 
-def _coff(names=(), *, selection=2, flag=True, storage=2, section=".bss", ios=False):
+def _coff(names=(), *, selection=2, flag=True, storage=2, section=".bss", ios=False, bss_size=32):
     """Each external has its own section definition and auxiliary record. The two statics share ordinary BSS."""
     sections, data, symbols, strings = (bytearray() for _ in range(4))
     count = len(names) + int(ios)
@@ -36,7 +36,7 @@ def _coff(names=(), *, selection=2, flag=True, storage=2, section=".bss", ios=Fa
         strings.extend(name.encode() + b"\0")
 
     if ios:
-        sections.extend(struct.pack("<8s8I", b".bss", 0, 0, 32, 0, 0, 0, 0, 0xc0000080))
+        sections.extend(struct.pack("<8s8I", b".bss", 0, 0, bss_size, 0, 0, 0, 0, 0xc0000080))
         define("__Wios_init", 20, 1, 3)
         define("__Ios_init", 21, 1, 3)
     for index, name in enumerate(names, 1 + int(ios)):
@@ -76,9 +76,8 @@ def test_two_builds_share_seventeen_comdats_but_own_their_ios_pair(work):
 
 
 @pytest.mark.parametrize("section", [".data", ".bss", ".data$x"])
-@pytest.mark.parametrize("selection", [2, 4, 6])
-def test_only_exactly_placed_external_comdats_are_shared(section, selection):
-    unit = parse_coff_object(_coff((_TEMPLATE, _PSAVE), section=section, selection=selection))
+def test_only_exactly_placed_external_comdats_are_shared(section):
+    unit = parse_coff_object(_coff((_TEMPLATE, _PSAVE), section=section, selection=2))
     source = Source(_ROOM, _SOURCE)
     assert not coff_findings(unit, source, placed_in([]), {_TEMPLATE, _PSAVE})
     for names in (None, set(), {_TEMPLATE + "x", _PSAVE[1:]}):
@@ -87,8 +86,16 @@ def test_only_exactly_placed_external_comdats_are_shared(section, selection):
 
 
 @pytest.mark.plant
+@pytest.mark.parametrize("section", [".data", ".bss", ".data$x"])
+@pytest.mark.parametrize("selection", [None, 0, 1, 3, 4, 5, 6, 7])
+def test_non_any_comdats_cannot_borrow_a_name(section, selection):
+    unit = parse_coff_object(_coff((_TEMPLATE, _PSAVE), section=section, selection=selection))
+    found = coff_findings(unit, Source(_ROOM, _SOURCE), placed_in([]), {_TEMPLATE, _PSAVE})
+    assert len(found) == 2 and all(f.severity == "ban" for f in found)
+
+
+@pytest.mark.plant
 @pytest.mark.parametrize("kwargs", [
-    {"selection": None}, {"selection": 0}, {"selection": 1}, {"selection": 5}, {"selection": 7},
     {"flag": False}, {"storage": 3}, {"flag": False, "storage": 3, "section": ".data"},
 ])
 def test_unshareable_storage_cannot_borrow_a_name(kwargs):
@@ -123,6 +130,27 @@ def test_one_placed_specialization_does_not_place_another(work):
     _build(work, _coff((_TEMPLATE, other)), _globals([_TEMPLATE]).replace("scope:global", "comdat"))
     (one,) = built_findings(work, _ROOM, _SOURCE, placed_in([]))
     assert one.severity == "ban" and other in one.text
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("rows", [
+    pytest.param(_LOCALS.replace("size:0x1", "size:0x10"), id="oversized"),
+    pytest.param(_LOCALS.replace("size:0x1", "size:0x0", 1), id="wide-zero"),
+    pytest.param(_LOCALS.replace("00C00015; // type:object size:0x1", "00C00015; // type:object"), id="narrow-missing"),
+])
+def test_ios_pair_requires_one_byte_records(work, rows):
+    _build(work, _coff(ios=True), rows)
+    found = built_findings(work, _ROOM, _SOURCE, placed_in([]))
+    assert len(found) == 2 and all(f.severity == "ban" for f in found)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("bss_size, split_end, bans", [(21, 32, 2), (32, 21, 2), (22, 22, 0)])
+def test_ios_pair_must_fit_both_bss_ranges(work, bss_size, split_end, bans):
+    split = _SPLIT.replace("00C00020", f"00C000{split_end:02X}")
+    _build(work, _coff(ios=True, bss_size=bss_size), _LOCALS, split=split)
+    found = built_findings(work, _ROOM, _SOURCE, placed_in([]))
+    assert len(found) == bans and all(f.severity == "ban" for f in found)
 
 
 @pytest.mark.plant
