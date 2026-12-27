@@ -14,13 +14,14 @@ from pathlib import Path, PurePosixPath
 
 from modes.lint_text import Finding, joined
 from projects.bw1_mac_source import Decl, Source
-from projects.bw1_mac_types import base_name
+from projects.bw1_mac_types import Mangled, base_name, cpp_type
 
 _RULE = "unannotated-data"
 _SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
 _COLON = re.compile(r"\b(BW1[WM]\w+):")
 _EXTERN = re.compile(r"\bextern\b")
 _STATIC = re.compile(r"\bstatic\b")
+_DECLARATOR = re.compile(r"\b(\w+)\s*(?=[=({\[]|\Z)")
 _WORDS = r"(?:static|const|unsigned|signed|int|short|long|char|bool|bool32_t|size_t|u?int\d+_t|enum|u?int|DWORD|WORD|BYTE)"
 # `static const int kCount = 5;` is folded into the code that uses it and has no place of its own. One of another type
 # has one, as `static const float` has: the code loads it from there.
@@ -88,6 +89,23 @@ def addressed(source: Source, d: Decl) -> bool:
 
 def internal(d: Decl) -> bool:
     return d.anonymous or not d.in_class and bool(_STATIC.search(d.head))
+
+
+def _header_const(d: Decl) -> bool:
+    """Only the object's own const gives it internal linkage, never a pointee's or initializer's."""
+    if d.c_linkage or d.template or d.scope != d.within or "const" not in d.head:
+        return False
+    name = _DECLARATOR.search(d.head)
+    if not name or name[1] != d.name:
+        return False
+    # Stop before the name so direct initializers and array bounds aren't parsed as parameter types.
+    prefix = d.head[:name.start()]
+    if _EXTERN.search(prefix) or re.search(r"\b(?:inline|volatile)\b", prefix):
+        return False
+    try:
+        return cpp_type(prefix).endswith(" const")
+    except Mangled:
+        return False
 
 
 def unplaced(source: Source) -> Iterator[Decl]:
@@ -164,10 +182,10 @@ class HeaderPlaces:
         """Read the header iterator once. Internal definitions need no shared address."""
         shared, private = set(), set()
         for path, text in self.headers:
-            if "static" in text or "extern" in text and ("BW1W" in text or "win1." in text):
+            if "static" in text or "const" in text or "extern" in text and ("BW1W" in text or "win1." in text):
                 source = _read(path, text)
                 for d in source.decls:
-                    if not d.local and not d.in_class and _STATIC.search(d.head) and is_variable(d):
+                    if not d.local and not d.in_class and is_variable(d) and (_STATIC.search(d.head) or _header_const(d)):
                         private.add(d.qualified())
                     elif d.kind == "data" and not internal(d) and addressed(source, d):
                         if extern_declaration(d) or d.in_class and _STATIC.search(d.head):

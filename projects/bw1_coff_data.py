@@ -18,8 +18,9 @@ from projects.bw1_mac_symbols import MsvcName
 from projects.bw1_mac_types import Mangled
 
 # RTTI, pooled strings and MSVC initialization guards (including label-objects' hex spelling).
-_GENERATED = re.compile(r"^_?(?:\?\?_(?:R[0-4]|C@)|\$S(?:[0-9]+|_[0-9a-fA-F]+)\Z)")
-_LOCAL = re.compile(r"^\?(\w+)@\?(?:[0-9]|[A-P]+@)\?\?(.+)")
+_BLOCK = r"@\?(?:[0-9]|[A-P]+@)\?\?"
+_GENERATED = re.compile(rf"^_?(?:\?\?_(?:R[0-4]|C@)|\$S(?:[0-9]+|_[0-9a-fA-F]+)\Z|\?\$S[0-9]+{_BLOCK})")
+_LOCAL = re.compile(rf"^\?(\w+){_BLOCK}(.+)")
 _ANONYMOUS = re.compile(r"@\?A(?:0x)?[0-9a-fA-F]+@")
 _C_LOCAL = re.compile(r"^_?(\w+)\$\d+$")
 

@@ -6,7 +6,7 @@ import pytest
 from formats.coff_object import parse_coff_object
 from projects.bw1_change import Change
 from projects.bw1_coff_data import built_findings, coff_findings
-from projects.bw1_data_lint import placed_in
+from projects.bw1_data_lint import lint_bw1_data, placed_in
 from projects.bw1_layout import WINDOWS_BUILDS
 from projects.bw1_lint import lint
 from projects.bw1_lint_plants import _Checkout, _DEPTHS, _FLIP, _ROOM, _write
@@ -29,13 +29,20 @@ def _object(root, name, build=BUILD, suffix=".obj"):
     return path
 
 
-@pytest.mark.parametrize("name", ["$S0", "_$S123", "_$S_00D40E34", "$S_a1B2"])
+@pytest.mark.parametrize("name", [
+    "$S0", "_$S123", "_$S_00D40E34", "$S_a1B2",
+    "_?$S427@?CN@??Draw@PHandFX@@QAEXM@Z@4EA", "_?$S1@?1??F@@YAXXZ@4IA", "?$S0@?A@??F@@YAXXZ@4IA",
+])
 def test_compiler_guard(name):
     assert not coff_findings(_unit(name), Source(_ROOM, ""), placed_in([]))
 
 
 @pytest.mark.plant
-@pytest.mark.parametrize("name", ["_$S", "_$S_", "_$S123a", "$S_ABCg", "_$S_00D40E34_more", "_$User", "p$S12"])
+@pytest.mark.parametrize("name", [
+    "_$S", "_$S_", "_$S123a", "$S_ABCg", "_$S_00D40E34_more", "_$User", "p$S12",
+    "_?$S1@@3HA", "_?$S1a@?1??F@@YAXXZ@4IA", "_?$S1@?Q@??F@@YAXXZ@4IA", "_?$S1@?CN@?F@@YAXXZ@4IA",
+    "_?savedUVs@?CN@??Draw@PHandFX@@QAEXM@Z@4V?$GJVector@UUVCoord@@@@A",
+])
 def test_guard_lookalikes_are_storage(name):
     (one,) = coff_findings(_unit(name), Source(_ROOM, ""), placed_in([]))
     assert one.severity == "ban" and name in one.text
@@ -52,6 +59,48 @@ def test_one_pass_header_index(shared_first):
         assert headers.names == {"Shared"}
     assert headers.internal_names == {"White", "Scale", "N::Size"}
     assert headers.names == {"Shared"}
+
+
+def test_header_top_level_const():
+    headers = placed_in([("points.h", """
+        const float Angle = (Base * 3) / 4;
+        float const Scale = 0.5f;
+        const LHPoint P(1.0f, 2.0f);
+        const char* const Label = "label";
+        const int *ptr, *const Fixed = &value, Count = 1;
+        namespace N { const int Table[] = { 1, 2 }; }
+    """)])
+    assert headers.internal_names == {"Angle", "Scale", "P", "Label", "Fixed", "Count", "N::Table"}
+    assert not headers.names
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("decl", [
+    "extern const float Angle;", "extern const float Angle = 1;", "const char* Angle = nullptr;",
+    "const int* Angle;", "int const& Angle = value;", "const int *const *Angle = nullptr;",
+    "const int (*Angle)(int);", "int (*Angle)(const int);", "Box<const int> Angle;",
+    "float Angle = static_cast<const float>(value);", "const float Angle();",
+    "struct C { const int Angle; };", "const int C::Angle = 1;", "const volatile int Angle = 1;",
+    'extern "C" { const float Angle = 1; }', "inline const float Angle = 1;",
+])
+def test_header_const_lookalikes_are_not_private(decl):
+    headers = placed_in([("points.h", decl)])
+    assert not headers.internal_names
+    assert coff_findings(_unit("_Angle"), Source(_ROOM, ""), headers, {"_Angle"})
+
+
+@pytest.mark.plant
+def test_const_header_cannot_excuse_source_or_unlisted_storage():
+    decl = "const float Angle = 0.5f;"
+    headers = placed_in([("points.h", decl)])
+    source = Source(_ROOM, '#include "points.h"\n')
+    obj = _unit("_Angle")
+    assert not coff_findings(obj, source, headers, {"_Angle"})
+    assert coff_findings(obj, source, headers, {"Angle"})
+    assert coff_findings(_unit("_Angle", private=False), source, headers, {"_Angle"})
+    assert coff_findings(obj, Source(_ROOM, decl), headers, {"_Angle"})
+    (one,) = lint_bw1_data(decl)
+    assert one.severity == "ban" and not headers(one)
 
 
 @pytest.mark.plant
