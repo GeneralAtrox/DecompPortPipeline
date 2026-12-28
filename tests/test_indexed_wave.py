@@ -22,6 +22,41 @@ def test_indexed_plants():
     assert dp.main(["map-functions", "--plant"]) == 0
 
 
+def test_command_limits_and_handoff():
+    from core.indexed_plants import command_session
+
+    read = "import json,sys; data=json.load(sys.stdin); assert 'work.cpp' in data['prompt']; "
+    answer = "print(json.dumps(dict(source='int f(){return 3;}',tokens=7)))"
+    stalled = command_session(read + answer)
+    assert stalled.outcome == "STALL_CUTOFF" and stalled.attempts == 2 and stalled.output_tokens == 14
+    assert stalled.handoff == "subtier_6d"
+    capped = command_session(read + "assert data['max_tokens']==7; " + answer, cap=7)
+    assert capped.outcome == "TOKEN_CAP" and capped.attempts == 1
+    slow = command_session("import time; time.sleep(10)", timeout=.15)
+    assert slow.outcome == "STALL_CUTOFF" and slow.attempts == 2 and slow.output_tokens == 0
+
+
+@pytest.mark.parametrize("script", [
+    "open('check.py','w').close()",
+    "open('lean_context.h','w').close(); raise SystemExit(1)",
+    "print('{\"source\":\"ok\", \"tokens\":1, \"check.py\":\"no\"}')",
+    "print('{\"source\":\"#include <../x.h>\", \"tokens\":10}')",
+])
+def test_command_tamper(script):
+    from core.indexed_plants import command_session
+
+    result = command_session(script)
+    assert result.outcome == "TAMPER" and result.handoff is None and not result.accepted
+    assert result.best_source == b"int f(){return 0;}" and not result.tried
+
+
+def test_command_rejects_oversize_before_json_or_check():
+    from core.indexed_plants import command_session
+
+    result = command_session("print('a'*200000)")
+    assert result.outcome == "TOKEN_CAP" and result.attempts == 1 and not result.tried
+
+
 @pytest.mark.parametrize("ee", [True, False])
 def test_indexed_round_trip(work, ee, monkeypatch):
     compiler = "mwps2_3.0b52_030722" if ee else "msvc7.1"

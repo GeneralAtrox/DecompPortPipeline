@@ -14,6 +14,22 @@ from core.schema import BuildSpec
 from formats.ps2 import overlays_in, parse_program
 
 
+def starter_symbols(program, programs):
+    """Exactly the scope visible to wave_project. Sibling overlays can overlap."""
+    from matching.starter_indexed import IndexedNames
+
+    binary = program.binary
+    if binary.indexed is None:
+        return program.names
+    visible = {}
+    if binary.part and not binary.primary:
+        for other in programs:
+            if other.binary.build == binary.build and other.binary.primary:
+                visible.update(other.binary.indexed)
+    visible.update(binary.indexed)
+    return IndexedNames(program.names, visible, binary.image)
+
+
 def rows(path, fields):
     with path.open(encoding="utf-8-sig", newline="") as stream:
         table = csv.DictReader(stream, delimiter="\t")
@@ -84,7 +100,7 @@ def ee_rows(files, program):
         prior = row["stage"] != "open"
         require(bool(row["source"]) == prior, f"inconsistent worklist at {va:#x}")
         if bounds[part.name, va, size] == "sure":
-            found[va] = dict(name=f"EeBody_{part.number}_{va:08X}", size=size,
+            found[va] = dict(name=f"EeBody_{part.number}_{va:08X}", size=size, part_number=part.number,
                              unit=part.name, prior=prior, hint=f"EE part {part.name}, overlay {part.number}")
     return result
 

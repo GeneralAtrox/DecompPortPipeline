@@ -15,6 +15,7 @@ from formats import FormatError
 from matching.cxx_source import SourceError
 from matching.doctor import DEADLINE_S, run_doctor
 from matching.doctor_evidence import Evidence
+from matching.doctor_rules_mips import is_ee
 from matching.multi_ver import CompileError
 from matching.permuter import permute_near_miss
 from matching.permuter_batch import DEFAULT_BATCH, BatchCompiler
@@ -55,6 +56,7 @@ class Proposal:
 def doctor_round(source: str, build: BuildInput, *, arch: str, compiler: str) -> Proposal | None:
     """One round of the doctor's rewrites: what a near miss gets before a model is asked."""
     is_msvc = compiler.startswith("msvc")
+    before = build.backend.invocations
     try:
         batch = BatchCompiler(build.backend, build.goal, source, DEFAULT_BATCH, is_msvc)
         done = run_doctor(
@@ -63,7 +65,11 @@ def doctor_round(source: str, build: BuildInput, *, arch: str, compiler: str) ->
         )  # fmt: skip
     except _NO_START:
         return None
-    return Proposal(done.source, "doctor") if done.source != source else None
+    if done.source != source:
+        reason = done.closed_by if is_ee(arch, compiler) and done.closed_by else "doctor"
+        return Proposal(done.source, reason, variants=done.tried,
+                        invocations=build.backend.invocations - before)
+    return None
 
 
 def proposals(
@@ -83,7 +89,8 @@ def proposals(
         )
     except _NO_START:
         return
-    yield Proposal(done.source, done.closed_by or done.stage, variants=done.tried, invocations=done.invocations)
+    yield Proposal(done.source, done.closed_by or done.stage,
+                   variants=getattr(done, "tried", 0), invocations=getattr(done, "invocations", 0))
     if not compiler.startswith("msvc6"):  # only VC6 counts parsed declarations modulo 64
         return
     close = {one.source: None for one in (done.start, done.result) if one and _is_tied(one)}
