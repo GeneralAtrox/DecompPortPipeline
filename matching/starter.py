@@ -14,6 +14,7 @@ from typing import Mapping, Sequence
 from core.broker_zword import is_placeholder_pseudocode
 from matching.code_aside import masked, restored
 from matching.starter_body import with_prototype
+from matching.starter_indexed import IndexedNames
 from matching.starter_draft import declared_names, drafted_prototype, give_this, name_parameters, parameter_places
 from matching.starter_names import (
     MAX_LISTED, calls_named, codewarrior_parameters, name_for, name_places, pretty_name,
@@ -69,6 +70,7 @@ def synthesize_starter(
     be cut to a dossier's size: `header` is then the text that the prototype is looked for in. How a
     function is called on `arch` tells which of a draft's parameters is which; empty is 32-bit x86."""
     start = time.perf_counter()
+    indexed = symbols if isinstance(symbols, IndexedNames) else None
     symbols = dict(symbols or {})
     if zword_code and is_placeholder_pseudocode(zword_code):
         zword_code = None  # the disassembly says more
@@ -124,6 +126,9 @@ def synthesize_starter(
         used.append("symbols")
 
     notes = [f"Unverified draft from {base}: {display} ({build_id or 'target'} @ 0x{va:08X})."]
+    if indexed is not None and base != "disassembly" and prototype is None:
+        code = indexed.typed(va, code)
+        notes.append("Indexed signatures, return types and inferred layouts are hypotheses.")
     if prototype is not None:
         notes.append(f"Its prototype is that of {prototype.origin}.")
     if reference_code or reference_name:

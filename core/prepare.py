@@ -24,6 +24,7 @@ from core.filelock import FileLock, atomic_write_bytes, lock_path_for, write_jso
 from core.function_mapping import Target, ranked_batch
 from core.header_compile import flag_defines
 from core.idiom_index import IdiomIndex
+from core.indexed_inputs import starter_symbols
 from core.onboard import Workspace, ingest, open_workspace
 from core.prepare_inputs import (
     Function, Program, Reference, current_symbols, load_programs, matches_unit, unit_manifest,
@@ -114,7 +115,7 @@ def _analyse(broker: AnalysisBroker | None, function: Function, ref: Function | 
             return broker.analyze_function(
                 function.binary.path, function.va, symbol_name=function.name,
                 ref_binary=ref.binary.path if ref else None, ref_va=ref.va if ref else None,
-                ghidra_wait_s=60.0,
+                ghidra_wait_s=60.0, **({"warm_only": False} if function.binary.indexed else {}),
             )  # fmt: skip
         except RamBrakeTimeoutError:
             raise
@@ -127,7 +128,7 @@ def _analyse(broker: AnalysisBroker | None, function: Function, ref: Function | 
 
 def _packet(
     broker: AnalysisBroker | None, program: Program, function: Function, reference: Reference | None,
-    facts: dict[str, object], vas: dict[str, int], header: tuple[str, ...],
+    facts: dict[str, object], vas: dict[str, int], header: tuple[str, ...], names=None,
 ) -> tuple[str, str, tuple[str, ...], str]:  # fmt: skip
     """The dossier, the starter and what the analysis could not do."""
     ref = reference.find(function.name) if reference else None
@@ -142,7 +143,7 @@ def _packet(
         facts = dict(facts, style=[*notes, *style_card(facts["compiler"], facts["types"], function.record.arch)])
     starter, dossier = prepare_function(
         analysis, function.name, build_id=program.binary.build.id, arch=function.record.arch,
-        code=function.record.raw_bytes, symbols=program.names,
+        code=function.record.raw_bytes, symbols=names if names is not None else program.names,
         ref_build_id=ref.binary.build.id if ref else "", ref_name=ref.name if ref else None,
         reference_symbols=owner.names if ref else None,
         vas=vas, facts=facts, header=header,
@@ -244,6 +245,7 @@ def _prepare(
     )  # fmt: skip
     units = {name: pair[1].unit for name, pair in placed.items()}
     neighbors = Neighbors(workspace.root, units, index)
+    visible = {p.binary.key: starter_symbols(p, programs) for p in programs}
 
     def job_of(program: Program, function: Function) -> tuple:
         compiler, mode_cap = _verdict(ingested, function)
@@ -267,7 +269,7 @@ def _prepare(
             facts["hints"] = (program.binary.indexed[function.va]["hint"], *facts["hints"])
         if target and (summary := target.summary(function)):
             facts["runtime_summary"] = summary
-        return program, function, facts, vas, types.header_of(function.name)
+        return program, function, facts, vas, types.header_of(function.name), visible[program.binary.key]
 
     if broker is None:
         warnings.append("Zword is not installed: drafts come from the disassembly")

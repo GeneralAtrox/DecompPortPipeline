@@ -1,0 +1,174 @@
+"""VC71 member drafts from checked starts, Mac signature hints and local call instructions."""
+from __future__ import annotations
+
+import re
+from collections import defaultdict
+
+from core.header_members import KEYWORDS
+from core.header_parse import split_commas
+from matching.starter_names import name_for, pretty_name
+from matching.starter_signature import prototype_of
+
+_METHOD = re.compile(r"([A-Za-z_]\w*)::([A-Za-z_]\w*)\(([^()]*)\)( const)?")
+_TYPE = re.compile(r"(?:const )?(?:(?:unsigned|signed) )?([A-Za-z_]\w*)(?: const)?([*&]*)")
+_LOAD = re.compile(r"\*\((u?int(?:8|16|32)_t|int|float) \*\)\(\(int\)this \+ (0x\w+|\d+)\)")
+_SLOT = re.compile(r"\(\*\*\(code \*\*\)\(\*(\w+) \+ (0x[\da-f]+|\d+)\)\)\(([^()]*)\)")
+_LEA = re.compile(r"ecx, \[\w+ \+ (0x[\da-f]+|\d+)\]")
+
+
+def _signature(row):
+    match = _METHOD.fullmatch(row["signature"])
+    if not match:
+        return None
+    owner, method, args, cv = match.groups()
+    types = [a.strip() for a in split_commas(args) if a.strip() != "void"]
+    if any(not _TYPE.fullmatch(t) for t in types) or owner in KEYWORDS or method in KEYWORDS:
+        return None
+    return owner, method, types, cv or ""
+
+
+def _declare(types, forward):
+    for t in types:
+        match = _TYPE.fullmatch(t)
+        if match and match[1] not in KEYWORDS and match[2] and not re.fullmatch(r"u?int\d+_t", match[1]):
+            forward.add(match[1])
+
+
+def _parameters(params, types, owner, body):
+    # A fastcall draft can omit unused stack slots. Its first ECX parameter
+    # is the receiver, independent of how many arguments the Mac method has.
+    mapping, listed, used = {}, [], set(KEYWORDS) | {owner}
+    if params:
+        mapping[params[0].name] = "this"
+    for i, kind in enumerate(types):
+        stem = name_for(kind)
+        name = "other" if kind == owner + "*" else stem
+        while name in used:
+            name += "2"
+        used.add(name)
+        listed.append(kind + " " + name)
+        if i + 1 < len(params):
+            mapping[params[i + 1].name] = name
+    return ", ".join(listed), re.sub(r"\b\w+\b", lambda m: mapping.get(m[0], m[0]), body)
+
+
+def _layout(fields):
+    end, lines = 0, []
+    for n, (at, (size, decl)) in enumerate(sorted(fields.items())):
+        if at > end:
+            lines.append(f"unsigned char reserved{n}[{at-end}];")
+        lines.append(decl + ";")
+        end = at + size
+    return " ".join(lines)
+
+
+def _offsets(body, fields, tables):
+    def member(at, kind, size):
+        name = "member" + str(len(fields) + 1)
+        return fields.setdefault(at, (size, f"{kind} {name}"))[1].split()[-1]
+
+    def load(m):
+        width = re.search(r"\d+", m[1])
+        return member(int(m[2], 0), m[1], int(width[0]) // 8 if width else 4)
+
+    # A second load through an indexed word makes the first a pointer.
+    nested = r"\*\((float|int) \*\)\((this\[(0x[\da-f]+|\d+)\]) \+ (0x[\da-f]+|\d+)\)"
+    for n, (kind, base, index, offset) in enumerate(re.findall(nested, body)):
+        record = f"Component{n+1}"
+        table = _layout({int(offset, 0): (4, kind + " value")})
+        tables.append(f"struct {record} {{ {table} }};")
+        name = member(int(index, 0)*4, record+"*", 4)
+        body = body.replace(f"*({kind} *)({base} + {offset})", name+"->value").replace(base, name)
+    body = _LOAD.sub(load, body)
+    return re.sub(r"\bthis\[(0x[\da-f]+|\d+)\]", lambda m: member(int(m[1], 0)*4, "int", 4), body)
+
+
+def _virtual(body, result):
+    # __thiscall cannot be spelled in VC71. A single __fastcall argument
+    # passes the receiver in ECX for virtual slots with no stack arguments.
+    slots = {}
+
+    def dispatch(m):
+        obj, offset, arguments = m.groups()
+        index = int(offset, 0)
+        if arguments:
+            return m[0]
+        name = slots.setdefault(index, f"invoke{len(slots)+1}")
+        table = "methods" if obj == "this" else f"((Dispatch*){obj})->methods"
+        return f"{table}->{name}({obj})"
+
+    body = _SLOT.sub(dispatch, body)
+    if not slots:
+        return body, []
+    kind = "float" if result == "float" else "unsigned int"
+    table = _layout({at: (4, f"{kind} (__fastcall *{name})(const void*)") for at, name in slots.items()})
+    declarations = [f"struct Methods {{ {table} }};"]
+    if "((Dispatch*)" in body:
+        declarations.append("struct Dispatch { Methods *methods; };")
+    return body, declarations
+
+
+def _direct(body, calls, instructions, methods, fields, forward, result, owner):
+    for i, ins in enumerate(instructions):
+        if ins.mnemonic not in ("call", "jmp") or not ins.op_str.startswith("0x"):
+            continue
+        row = calls.get(int(ins.op_str, 16))
+        if not row or not (sig := _signature(row)):
+            continue
+        target, method, types, cv = sig
+        symbol = row["name"]
+        proto = prototype_of(symbol, pretty_name(symbol), ()) if symbol.startswith("?") else None
+        ret = proto.result if proto else "int"
+        _declare([*types, ret], forward)
+        methods[target].add(f"{ret} {method}({', '.join(types)}){cv};")
+        obj = "this" if target == owner else f"(({target}*)this)"
+        if i and instructions[i-1].mnemonic == "lea" and (m := _LEA.fullmatch(instructions[i-1].op_str)):
+            fields[int(m[1], 0)] = (1, f"{target} component")
+            obj = "(&component)"
+        if ins.mnemonic == "jmp" and i == len(instructions)-1 and not types and proto:
+            # Ghidra may inline the tail destination past the indexed end.
+            result = ret
+            body = re.sub(r"return [^;]+;\s*}$", f"return {obj}->{method}();\n}}", body)
+            if "*" in ret:
+                body = re.sub(r"return (\w+);", rf"return ({ret})\1;", body)
+            continue
+        for called in dict.fromkeys([pretty_name(symbol), f"{target}::{method}"]):
+            pattern = rf"\b{re.escape(called)}\(([^();]*)\)"
+            if not (found := re.search(pattern, body)):
+                continue
+            if not found[1] and len(types) == 1 and i and instructions[i-1].op_str == "ecx, eax":
+                # A pushed argument survives an intervening zero-argument
+                # virtual call. Ghidra attaches it to that call instead.
+                prior = re.search(r"(\(\*\*\(code \*\*\)\([^;]+\)\))\((\w+)\);\s*(\w+\s*=\s*)$", body[:found.start()])
+                if prior:
+                    arg = f"({types[0]}){prior[2]}"
+                    body = (body[:prior.start()] + prior[3] + f"(({target}*){prior[1]}())->{method}({arg})"
+                            + body[found.end():])
+                    break
+            body = re.sub(pattern, rf"{obj}->{method}(\1)", body)
+            break
+    return body, result
+
+
+def member_draft(row, result, params, body, calls, instructions):
+    if not (sig := _signature(row)):
+        return None
+    owner, _, types, cv = sig
+    method = row["name"]  # the verifier looks for the work ID
+    result = {"float10": "float", "bool": "int"}.get(result, result)
+    body = re.sub(r"\bfloat10\b", "float", body)
+    listed, body = _parameters(params, types, owner, body)
+    forward, fields, methods = set(), {}, defaultdict(set)
+    _declare(types, forward)
+    body, result = _direct(body, calls, instructions, methods, fields, forward, result, owner)
+    body, tables = _virtual(body, result)
+    if tables:
+        fields[0] = (4, "Methods *methods")
+    body = _offsets(body, fields, tables)
+    head = f"{result} {owner}::{method}({listed}){cv}"
+    methods[owner].add(f"{result} {method}({', '.join(types)}){cv};")
+    decls = [f"struct {name};" for name in sorted(forward | methods.keys())]
+    for name in sorted(methods, key=lambda x: x == owner):
+        data = _layout(fields) if name == owner else ""
+        decls.append(f"struct {name} {{ {data} {' '.join(sorted(methods[name]))} }};")
+    return "\n".join([*tables, *decls, head, body])
