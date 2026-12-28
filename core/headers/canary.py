@@ -9,10 +9,13 @@ import re
 import time
 from collections.abc import Iterable, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Lock
 
+from core.filelock import FileLock
+from core.headers.promotion import PromotionProof
 from core.headers.compile import ONE_READER, HeaderCompiler
 from core.headers.dependents import blamed_headers, find_dependents, missing_headers
 from core.headers.declaration import ChangeRefused, declaration_text, refuse_unless_inert
@@ -25,6 +28,8 @@ from core.headers.snapshot import (
     discard_snapshot,
     frozen,
     load_snapshot,
+    snapshot_root,
+    SnapshotError,
 )
 from core.headers.sources import HeaderSources
 from core.headers.lean_proof import (
@@ -37,6 +42,7 @@ from core.headers.lean_proof import (
 )
 from core.headers.lean_select import LeanContext, project_classes
 from core.schema import HeaderChangeRequest
+from core.stamp import DEFAULT_SHORT_ROOT, short_temp_dir
 from core.headers.type_facts import TypeFacts
 from core.headers.virtual_tables import has_overloads
 from matching.multi_ver import CompileError
@@ -77,7 +83,13 @@ class Canary:
         self, workspace: Path, folder: Path, pch_sources: Sequence[PchSource], deadline: float
     ) -> None:
         self.workspace, self.folder = workspace, folder
-        self.snapshot, self.pch_sources = load_snapshot(folder), tuple(pch_sources)
+        self.snapshot = load_snapshot(folder)
+        self.pch_sources = tuple(
+            src if src.compiler.codeview else replace(src, compiler=src.compiler.with_type_records())
+            for src in pch_sources
+        )
+        self.proof: PromotionProof | None = None
+        self.staged: set[str] = set()
         self.deadline, self.checks = deadline, 0
         self.unread: dict[str, tuple[str, ...]] = {}  # dependents that a build can't compile
         self.roots = [folder / "headers" / root.name for root in self.snapshot.header_roots]
@@ -85,7 +97,7 @@ class Canary:
         self.sources = HeaderSources(self.snapshot.project_folders(folder))
         self.compilers = {
             source.compiler.build_id: frozen(folder, self.snapshot, source.compiler)
-            for source in pch_sources
+            for source in self.pch_sources
         }
         self.trees: dict[str, HeaderTree] = {}
         self.one_at_a_time = Lock()
@@ -113,9 +125,19 @@ class Canary:
         """The new snapshot, or `Refused`. Each build is checked by its own compiler."""
         trees, texts, layouts, edits = self._change(requests)
         names, scopes = self.names, self.scopes
-        with ThreadPoolExecutor(len(self.compilers) + 1) as pool:
+        pending = self.staged.intersection(r.request_id for r in requests)
+        if pending and not self.proof:
+            raise Refused("no binary proof")
+        values = {}
+        # Keep unproved snapshots out of the wave directory. Publish the exact files
+        # checked by the callers, including the PCHs, in a single same-volume rename.
+        root = DEFAULT_SHORT_ROOT
+        if drive := self.workspace.absolute().drive:
+            root = Path(drive + "/tmp")
+        scratch = short_temp_dir(f"proof {wave_id}", root) if pending else nullcontext(self.workspace)
+        with scratch as home, ThreadPoolExecutor(len(self.compilers) + 1) as pool:
             self._refuse_lean(trees, layouts)
-            folder = self._create(wave_id, texts)
+            folder = self._create(Path(home), wave_id, texts)
             try:
                 unproven = pool.submit(self._refuse_unproven, edits)  # the compilers are slower
                 snapshot = load_snapshot(folder)
@@ -126,12 +148,26 @@ class Canary:
                 self._refuse_any(
                     pool.map(
                         lambda b: self._check_all(
-                            trees[b], layouts[b], names, scopes[b], compilers[b]
+                            trees[b], layouts[b], names, scopes[b], compilers[b], values
                         ),
                         trees,
                     )
                 )
                 unproven.result()
+                if self.proof:
+                    wanted = []
+                    for request, edit in edits:
+                        ref = self.proof.evidence(request, edit, values)
+                        if request.request_id in pending:
+                            wanted.append((request.function, ref))
+                    if wanted:
+                        self.proof.corroborate(folder, wanted, self.deadline)
+                        dest = snapshot_root(self.workspace) / wave_id
+                        with FileLock(dest.with_name(f"{wave_id}.lock")):
+                            if dest.exists():
+                                raise SnapshotError(f"wave {wave_id} already exists")
+                            folder.rename(dest)
+                            folder = dest
             except BaseException:
                 discard_snapshot(folder)
                 raise
@@ -228,6 +264,8 @@ class Canary:
         """What the snapshot's own PCH and headers say about the classes."""
         compiler, tree = self.compilers[build], self.trees[build]
         context, asked = _project(tree, names)
+        if not compiler.codeview:
+            return whole, self._portable(tree, whole, compiler)
         lines = include_lines(context, self.sources)
         with ThreadPoolExecutor(1) as side:
             layout = side.submit(measure, self.in_time(compiler), lines, replace(asked, **_NOTHING))
@@ -298,31 +336,44 @@ class Canary:
             refuse_unless_inert(declaration_text(request.proposed_c_decl), tree, decl)
 
     def _check_lean(self, tree: HeaderTree, layout: Layout, build: str) -> tuple[str, ...]:
+        if not self.compilers[build].codeview:
+            return ()  # Full console headers are probed together with their dependents.
         context, asked = _project(tree, self.names)
         known, asked = replace(layout, types=TypeFacts()), replace(asked, **_NOTHING)
         return check_lean(context.text, known, self.in_time(self.compilers[build]), asked)
 
     def _check_all(
         self, tree: HeaderTree, layout: Layout, names: Sequence[str], scope: _Scope,
-        compiler: HeaderCompiler,
+        compiler: HeaderCompiler, values: dict,
     ) -> tuple[str, ...]:  # fmt: skip
         """The changed classes through the new PCH, and all that depend on them."""
         context, asked = _project(tree, names)
+        if not compiler.codeview:
+            found = self._portable(tree, scope, compiler)
+            values[compiler.build_id] = found.values
+            return layout.differences(found)
         lines = include_lines(context, tree.sources)
         with ThreadPoolExecutor(1) as side:
             found = side.submit(measure, self.in_time(compiler), lines, replace(asked, **_NOTHING))
             types = self._describe(compiler, scope)
+            values[compiler.build_id] = found.result().values
             return layout.differences(replace(found.result(), types=types))
 
-    def _create(self, wave_id: str, texts: Mapping[Path, str]) -> Path:
+    def _portable(self, tree: HeaderTree, scope: _Scope, compiler: HeaderCompiler) -> Layout:
+        from core.headers.portable import probe_layout
+
+        context, asked = _project(tree, scope.asked.described)
+        return probe_layout(self.in_time(compiler), context, asked, tree.sources)
+
+    def _create(self, workspace: Path, wave_id: str, texts: Mapping[Path, str]) -> Path:
         origins = {root: r.origin for root, r in zip(self.roots, self.snapshot.header_roots)}
         system = [root for root, r in zip(self.roots, self.snapshot.header_roots) if r.is_system]
         fresh = [
             replace(s, prebuilt=None, companions=(), compiler=self.in_time(s.compiler))
-            for s in self.pch_sources
+            for s in self.pch_sources if s.compiler.codeview
         ]
         return create_snapshot(
-            self.workspace, wave_id, self.roots, fresh, changed=texts, origins=origins,
+            workspace, wave_id, self.roots, fresh, changed=texts, origins=origins,
             system_roots=system,
         )  # fmt: skip
 
