@@ -9,7 +9,7 @@ import re
 from collections import Counter
 from functools import cache
 
-from projects.bw1.data_lint import internal, is_folded, is_variable, unplaced
+from projects.bw1.data_lint import internal, is_folded, is_variable, null_guarded_builds, unplaced
 from projects.bw1.mac_null import is_header, is_out_of_class, line_guards
 from projects.bw1.mac_source import use_word
 from projects.bw1.mac_tree import is_edited
@@ -137,8 +137,21 @@ class MissingChecks:
         """What to look for in the tree at once, for `placed`."""
         return {search_word(d) for path in {*self.touched, *self.finishing} for d, _, _ in self.missing(path)}
 
+    def placed_in_other_windows(self, source, d):
+        """Whether a `// BW1W120 null` variable guarded out of BW1W120 matches a data symbol in its active build(s)."""
+        builds = null_guarded_builds(source, d)
+        if not builds:
+            return False
+        checked = [build for build in builds if self.has_symbols(build)]
+        if not checked:
+            return False
+        qualified = "::".join((*plain(d.scope), d.name))
+        return all(self.windows(build).has_data(source.path, qualified, bool(d.local), bool(d.anonymous)) for build in checked)
+
     def check_missing(self, source):
         for d, level, why in self.missing(source.path):
+            if is_variable(d) and self.placed_in_other_windows(source, d):
+                continue
             named = self.corpus.declarations(d.name, class_of(d.scope), search_word(d), plain(d.scope))
             others = [(s, o) for s, o in named if o is not d and self.is_same(source, d, s, o)]
             if self.is_placed(d, [o for _, o in others]):

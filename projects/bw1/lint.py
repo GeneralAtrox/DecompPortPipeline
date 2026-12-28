@@ -37,9 +37,11 @@ from projects.bw1.change import Change
 from projects.bw1.cli import BASE, add_bw1_commands
 from projects.bw1.coff_data import built_findings, read_placements
 from projects.bw1.comments import COMMENTS
-from projects.bw1.data_lint import HeaderPlaces, check_wave_members, lint_bw1_data, placed_in, placed_in_headers
+from projects.bw1.data_lint import HeaderPlaces, _DataFinding, check_wave_members, lint_bw1_data, placed_in, placed_in_headers
 from projects.bw1.layout import THIRD_PARTY
 from projects.bw1.mac_null import check_wave_mac_annotations, lint_bw1_mac_null
+from projects.bw1.mac_symbols import Windows
+from projects.bw1.mac_tree import Tree
 from projects.bw1.project_copy import git_bytes
 from projects.waves import CONFIGURE, files_of_unit, sources_at
 
@@ -114,8 +116,29 @@ def _headers(change: Change) -> Iterator[tuple[str, str]]:
     yield from change.after(paths).items()
 
 
-def checkout_policy(headers: HeaderPlaces) -> LintPolicy:
-    return replace(LINT, excuse=headers, extra_checks=(lint_bw1_mac_null, partial(lint_bw1_data, require_members=True)))
+def _checkout_excuse(headers: HeaderPlaces, change: Change):
+    """Also accept `// BW1W120 null` variables guarded out of BW1W120 when confirmed in their build's symbols."""
+    tree = Tree(change.root, change.ref)
+    windows = cache(lambda build: Windows(change.root, tree, build))
+    has_symbols = cache(lambda build: f"config/{build}/symbols.txt" in tree.symbol_files(build))
+
+    def excuse(finding: Finding) -> bool:
+        if headers(finding):
+            return True
+        if not isinstance(finding, _DataFinding) or not finding.guarded_builds or finding.identity is None:
+            return False
+        checked = [build for build in finding.guarded_builds if has_symbols(build)]
+        if not checked:
+            return False
+        qualified, local, anonymous = finding.identity
+        return all(windows(build).has_data(finding.path, qualified, local, anonymous) for build in checked)
+
+    return excuse
+
+
+def checkout_policy(headers: HeaderPlaces, change: Change | None = None) -> LintPolicy:
+    excuse = headers if change is None else _checkout_excuse(headers, change)
+    return replace(LINT, excuse=excuse, extra_checks=(lint_bw1_mac_null, partial(lint_bw1_data, require_members=True)))
 
 
 def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
@@ -134,7 +157,7 @@ def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
     before = {path: text for path, text in change.before(files).items() if path.casefold() not in whole_folded}
     with short_temp_dir(f"dp-bw1-lint:{change.root}:{change.refs}:{time.time_ns()}") as folder:
         excuse = placed_in_headers(change.root) if change.ref is None else placed_in(_headers(change))
-        policy = checkout_policy(excuse)
+        policy = checkout_policy(excuse, change)
         reports = lint_change(files, _manifest(change, folder), policy, before)
         if change.ref is None:
             symbols = cache(read_placements)

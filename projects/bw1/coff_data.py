@@ -10,7 +10,15 @@ from pathlib import Path
 from core.c_phases import replace_trigraphs
 from formats import FormatError, ObjectUnit, load_object
 from modes.lint_text import Finding, blanked
-from projects.bw1.data_lint import HeaderPlaces, active_source, addressed, extern_declaration, internal, is_variable
+from projects.bw1.data_lint import (
+    HeaderPlaces,
+    active_source,
+    addressed,
+    extern_declaration,
+    internal,
+    is_variable,
+    null_guarded_builds,
+)
 from projects.bw1.layout import WINDOWS_BUILDS
 from projects.bw1.mac_source import Decl, Source
 from projects.bw1.mac_symbols import MsvcName
@@ -36,6 +44,7 @@ class Placements:
     names: Collection[str] | None = None
     shared: Collection[str] = ()
     ios_pairs: Collection[int] = ()
+    objects: Collection[str] | None = None
 
 
 def _module_of(root: Path, build: str, path: str) -> str:
@@ -49,13 +58,16 @@ def _module_of(root: Path, build: str, path: str) -> str:
 
 def read_placements(root: Path, build: str, module: str = "") -> Placements:
     """Only global writable objects can place another unit's copy. DTK need not mark the winner 'comdat'."""
-    names, shared, wide, narrow = set(), set(), set(), set()
+    names, shared, wide, narrow, objects = set(), set(), set(), set(), set()
     for row in symbol_rows(root / "config" / build / module / "symbols.txt"):
         name = row["name"]
         names.add(name)
-        if row["type"] != "object" or row["section"].partition("$")[0] not in (".data", ".bss"):
-            continue
+        section = row["section"].partition("$")[0]
         va = int(row["va"], 16)
+        if va and row["type"] == "object" and section in (".data", ".bss", ".rdata"):
+            objects.add(name)
+        if row["type"] != "object" or section not in (".data", ".bss"):
+            continue
         if not va:
             continue
         attrs = row["attributes"].split()
@@ -68,7 +80,7 @@ def read_placements(root: Path, build: str, module: str = "") -> Placements:
                 narrow.add(va)
         elif "scope:global" in attrs or "comdat" in attrs:
             shared.add(name)
-    return Placements(names, shared, {va for va in wide if va + 1 in narrow})
+    return Placements(names, shared, {va for va in wide if va + 1 in narrow}, objects)
 
 
 def _placed_ios(unit: ObjectUnit, path: str, splits: Path, places: Placements) -> bool:
@@ -142,7 +154,7 @@ def _span(source: Source, physical: list[str], decl: Decl) -> range:
 def coff_findings(unit: ObjectUnit, source: Source, headers: HeaderPlaces,
                   versioned_symbols: Collection[str] | None = None) -> tuple[Finding, ...]:
     """Check emitted slots. A supplied name set represents placements in this build's data."""
-    places = Placements(versioned_symbols, versioned_symbols or ())
+    places = Placements(versioned_symbols, versioned_symbols or (), (), versioned_symbols)
     return tuple(one for one, _ in _checks(unit, source, headers, places))
 
 
@@ -151,6 +163,8 @@ def _checks(unit: ObjectUnit, source: Source, headers: HeaderPlaces, places: Pla
     """Pair a refusal with its declaration lines. An unlocated symbol has no baseline evidence."""
     if unit.format_name != "coff":
         raise FormatError("expected a BW1 COFF object")
+    raw_source = source
+    raw_by_line = {(d.start, d.qualified()): d for d in raw_source.decls}
     physical = source.lines
     source = active_source(source, unit.build_id)
     shared = {s.index for s in unit.sections if s.is_comdat and s.coff_selection == _IMAGE_COMDAT_SELECT_ANY}
@@ -187,7 +201,19 @@ def _checks(unit: ObjectUnit, source: Source, headers: HeaderPlaces, places: Pla
             yield Finding("unplaced-coff-data", definitions[1].start,
                           f"{unit.build_id} {symbol.section} {symbol.name}: multiple definitions"), lines
             continue
-        if candidates and all(addressed(source, d, active_only=True) for d in candidates):
+
+        def _placed(d: Decl) -> bool:
+            if addressed(source, d, active_only=True):
+                return True
+            raw_d = raw_by_line.get((d.start, d.qualified()))
+            return (
+                raw_d is not None
+                and unit.build_id in null_guarded_builds(raw_source, raw_d, active_only=True)
+                and places.objects is not None
+                and symbol.name in places.objects
+            )
+
+        if candidates and all(_placed(d) for d in candidates):
             if placed := next((d for d in candidates if d not in used), None):
                 used.add(placed)
                 continue

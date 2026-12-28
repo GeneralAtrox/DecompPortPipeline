@@ -14,11 +14,12 @@ from pathlib import Path, PurePosixPath
 
 from modes.lint_text import Finding, blanked, joined
 from projects.bw1.layout import WINDOWS_BUILDS
-from projects.bw1.mac_null import _PP, _eval_pp, guards_by_line
+from projects.bw1.mac_null import _PP, _eval_pp, guards_by_line, line_guards
 from projects.bw1.mac_source import PP_END, Decl, Source
-from projects.bw1.mac_types import Mangled, base_name, cpp_type
+from projects.bw1.mac_types import Mangled, base_name, cpp_type, plain
 
 _RULE = "unannotated-data"
+_UNCOMMENTED_BUILDS = frozenset({"BW1W100", "BW1W110", "BW1W130"})
 _SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
 _COLON = re.compile(r"\b(BW1[WM]\w+):")
 _EXTERN = re.compile(r"\bextern\b")
@@ -127,6 +128,36 @@ def addressed(source: Source, d: Decl, *, active_only: bool = False) -> bool:
                for line in d.comments)
 
 
+def _guard_in_build(guards: tuple[str, ...], build: str) -> bool | None:
+    vals = [_eval_pp(expr, WINDOWS_BUILDS.index(build), windows=True) for expr in guards]
+    return False if False in vals else (True if all(v is True for v in vals) else None)
+
+
+def null_guarded_builds(source: Source, d: Decl, *, active_only: bool = False) -> tuple[str, ...]:
+    """Windows builds where a `// BW1W120 null` variable compiles when `BW1W120` is guarded out.
+
+    `tools/check_addr_comments.py` only permits `BW1W120` and `BW1WCI` tags, so a variable that only
+    exists in another Windows build (such as `BW1W130`) must carry `// BW1W120 null` under its guard.
+    """
+    has_null = any(
+        source.comments[line]["win"] == "BW1W120"
+        and source.comments[line]["waddr"].lower() == "null"
+        and (not active_only or PP_END not in source.text[source.starts[line]:d.offset])
+        for line in d.comments
+    )
+    if not has_null:
+        return ()
+    guards = line_guards(source)[0][d.start]
+    if _guard_in_build(guards, "BW1W120") is not False:
+        return ()
+    active = tuple(b for b in WINDOWS_BUILDS if b != "BW1W120" and _guard_in_build(guards, b) is True)
+    return active if any(b in _UNCOMMENTED_BUILDS for b in active) else ()
+
+
+def decl_identity(d: Decl) -> tuple[str, bool, bool]:
+    return "::".join((*plain(d.scope), d.name)), bool(d.local), bool(d.anonymous)
+
+
 def internal(d: Decl) -> bool:
     return d.anonymous or not d.in_class and bool(_STATIC.search(d.head))
 
@@ -160,19 +191,26 @@ def unplaced(source: Source) -> Iterator[Decl]:
 @dataclass(frozen=True, kw_only=True)
 class _DataFinding(Finding):
     external_name: str | None
+    path: str = ""
+    guarded_builds: tuple[str, ...] = ()
+    identity: tuple[str, bool, bool] | None = None
 
 
 def lint_bw1_data(text: str, path: str = "work.cpp", *, require_members: bool = False) -> tuple[Finding, ...]:
     if _suffix(path) not in _SOURCES:
         return ()
+    source = _read(path, text)
     found = []
-    for d in unplaced(_read(path, text)):
+    for d in unplaced(source):
+        guarded = null_guarded_builds(source, d)
+        ident = decl_identity(d)
         if not require_members and _class_of(d) and not internal(d):
             found.append(_DataFinding(_RULE, d.start, f"{d.qualified()}: its header has to have its address", "review",
-                                      external_name=d.qualified()))
+                                      external_name=d.qualified(), path=path, guarded_builds=guarded, identity=ident))
         else:
             external = None if internal(d) else d.qualified()
-            found.append(_DataFinding(_RULE, d.start, f"{d.qualified()}: no `// BW1W...` address comment above it", external_name=external))
+            found.append(_DataFinding(_RULE, d.start, f"{d.qualified()}: no `// BW1W...` address comment above it",
+                                      external_name=external, path=path, guarded_builds=guarded, identity=ident))
     return tuple(found)
 
 

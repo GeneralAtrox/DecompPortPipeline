@@ -8,10 +8,38 @@ from collections import Counter, defaultdict
 
 from projects.bw1.mac_pef import Pef
 from projects.bw1.mac_tree import Tree
-from projects.bw1.mac_types import OPERATORS, MacName, Mangled, base_name
+from projects.bw1.mac_types import OPERATORS, MacName, Mangled, base_name, plain
 
 MAC_BINARY = {"BW1M119": "orig/BW1M119/Black & White", "BW1MCI119": "orig/BW1MCI119/Creature Isle"}
 _CODE_BASE = 0x01000000  # where decomp-toolkit places the code of each fragment
+_NON_DATA_RAW = re.compile(r"(?:fn|lbl|data|gap|jumptable|pad)_|_\$|\$|__imp_|\?\?_[C7R89]")
+_LOCAL_DATA = re.compile(r"^\?(\w+)@\?(?:[0-9]|[A-P]+@)\?\?(.+)")
+_ANONYMOUS_NS = re.compile(r"@\?A(?:0x)?[0-9a-fA-F]+@")
+_C_LOCAL_DATA = re.compile(r"^_?(\w+)\$\d+$")
+_SPLIT_SECTION = re.compile(r"^\s+\.(\S+)\s+start:0x([0-9A-Fa-f]+)\s+end:0x([0-9A-Fa-f]+)\b")
+
+
+def msvc_data_identity(raw):
+    """(qualified name, block-local, anonymous namespace) for a Windows data symbol, or None if generated/unreadable."""
+    raw = re.sub(r"#\d+$", "", raw)
+    raw = raw[1:] if raw.startswith("_?") else raw
+    if _NON_DATA_RAW.match(raw):
+        return None
+    local = _LOCAL_DATA.match(raw)
+    if local:
+        raw = "?" + local[2]
+    anonymous = bool(_ANONYMOUS_NS.search(raw))
+    raw = _ANONYMOUS_NS.sub("@", raw)
+    try:
+        if local:
+            owner = MsvcName(raw)
+            return "::".join((*plain(owner.scope), owner.name, local[1])), True, anonymous
+        if c_local := _C_LOCAL_DATA.fullmatch(raw):
+            return c_local[1], True, anonymous
+        name = MsvcName(raw)
+        return "::".join((*plain(name.scope), name.name)), False, anonymous
+    except Mangled:
+        return None
 
 MSVC_SPECIAL = {
     "0": "__ct", "1": "__dt", "2": "new", "3": "delete", "4": "=", "5": ">>", "6": "<<", "7": "!", "8": "==", "9": "!=", "A": "[]",
@@ -103,19 +131,73 @@ class Windows:
     """The symbols one Windows version names at each address, from the tree that is checked."""
 
     def __init__(self, repo, tree, version):
+        self.tree, self.version = tree, version
         main = f"config/{version}/symbols.txt"
         files = [main] + [file for file in tree.symbol_files(version) if file != main]
         tree.load(files)
         self.by_address, self.raw = defaultdict(list), set()
         self.functions = {}  # {DLL, or None for the program: [(start, end) of its functions, in order]}
+        self._data_rows = []  # [(module, address, raw)] for non-.text, non-zero objects
+        self._data_index = None
+        self._data_splits = None
         for file in files:
-            starts = self.functions[None if file == files[0] else file.split("/")[2]] = []
-            for raw, section, address, _, size in SYMBOL.findall(tree.text(file)):
-                self.by_address[int(address, 16)].append((raw, section.startswith("text")))
+            mod = None if file == files[0] else file.split("/")[2]
+            starts = self.functions[mod] = []
+            for raw, section, address, kind, size in SYMBOL.findall(tree.text(file)):
+                va = int(address, 16)
+                is_code = section.startswith("text")
+                self.by_address[va].append((raw, is_code))
                 self.raw.add(raw)
-                if section.startswith("text"):
-                    starts.append((int(address, 16), int(address, 16) + int(size, 16) if size else 1 << 32))
+                if is_code:
+                    starts.append((va, va + int(size, 16) if size else 1 << 32))
+                elif va and kind != "function" and section in ("data", "bss", "rdata"):
+                    self._data_rows.append((mod, va, raw))
             starts.sort()
+
+    def _splits(self):
+        if self._data_splits is None:
+            self._data_splits = {}
+            paths = {mod: (f"config/{self.version}/splits.txt" if mod is None else f"config/{self.version}/{mod}/splits.txt")
+                     for mod in self.functions}
+            self.tree.load(paths.values())
+            for mod, split_path in paths.items():
+                text = self.tree.text(split_path)
+                if not text:
+                    continue
+                units, current = defaultdict(list), None
+                for line in text.splitlines():
+                    if line and not line[0].isspace():
+                        current = line.rstrip()[:-1].casefold() if line.rstrip().endswith(":") else None
+                    elif current and (m := _SPLIT_SECTION.match(line)) and not m[1].startswith("text"):
+                        units[current].append((int(m[2], 16), int(m[3], 16)))
+                self._data_splits[mod] = units
+        return self._data_splits
+
+    def _index_data(self):
+        if self._data_index is None:
+            index = defaultdict(list)
+            for mod, va, raw in self._data_rows:
+                if ident := msvc_data_identity(raw):
+                    index[ident].append((mod, va))
+            self._data_index = index
+        return self._data_index
+
+    def has_data(self, path, qualified, local=False, anonymous=False):
+        """Whether this Windows build has a matching non-code object symbol, inside `path`'s split if splits exist."""
+        index = self._index_data()
+        hits = list(index.get((qualified, local, anonymous), ()))
+        if not hits and local and "::" in qualified:
+            hits = list(index.get((qualified.rsplit("::", 1)[-1], True, anonymous), ()))
+        if not hits:
+            return False
+        splits = self._splits()
+        unit = path.replace("\\", "/").removeprefix("src/").casefold()
+        for mod, va in hits:
+            if mod not in splits:
+                return True
+            if any(start <= va < end for start, end in splits[mod].get(unit, ())):
+                return True
+        return False
 
     def at(self, word):
         """[(MsvcName, whether it is code)] of the readable names at an address; DLLs may share one."""
