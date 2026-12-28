@@ -118,3 +118,31 @@ def align_definition(text, symbol, prototype):
     for order in orders:
         if [actual[j] for j in order] == wanted:
             return _apply(text, [(sig.start(1), sig.end(1), params)], order)
+
+
+def reconcile_float_calls(text):
+    """Drop an inferred trailing float only when every call omits it.
+
+    This repairs a candidate declaration locally. It cannot establish whether
+    the callee actually consumes a float register at entry.
+    """
+    edits = []
+    for decl in _PROTO.finditer(text):
+        args = decl["args"].split(", ")
+        if len(args) < 2 or args[-1] != "float" or "..." in args:
+            continue
+        name = decl["name"]
+        uses = list(re.finditer(rf"\b{name}\b", text))
+        if len(uses) < 2 or uses[0].start() != decl.start("name"):
+            continue
+        for use in uses[1:]:
+            if text[use.end():use.end()+1] != "(":
+                break
+            parsed = _arguments(text, use.end()+1)
+            if not parsed or len(parsed[1]) != len(args)-1:
+                break
+        else:
+            edits.append((decl.start("args"), decl.end("args"), ", ".join(args[:-1])))
+    for start, end, replacement in reversed(edits):
+        text = text[:start] + replacement + text[end:]
+    return text

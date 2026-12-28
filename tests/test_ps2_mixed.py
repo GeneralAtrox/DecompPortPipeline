@@ -1,7 +1,7 @@
 """Mixed argument scheduling in generated PS2 translation units."""
 import pytest
 
-from matching.ps2_mixed import align_definition, mixed_arguments
+from matching.ps2_mixed import align_definition, mixed_arguments, reconcile_float_calls
 
 
 def test_order_changes_all_uses_including_nested_expressions():
@@ -59,3 +59,26 @@ def test_no_definition_rewrite_with_other_references_or_unknown_types():
         assert align_definition(body, "me_X", ["float", "int"]) is None
     assert align_definition(src, "me_X", ["float", "float"]) is None
     assert align_definition(src, "me_X", ["float"]) is None
+
+@pytest.mark.parametrize("use", [
+    "fn_100abc(a, b, f0);", "fn_100abc(a);", "ref = fn_100abc;",
+    "fn_100abc(a, b", "fn_100abc(a, );",
+])
+def test_inconsistent_or_uncertain_float_calls_preserve_declaration(use):
+    src = "int fn_100abc(int, int, float);\nfn_100abc(a, b);\n" + use
+    assert reconcile_float_calls(src) == src
+
+
+def test_consistent_float_omissions_across_multiple_callees():
+    src = """int fn_100abc(int, int, float);
+void * fno_123456(void *, float);
+int fn2_120000(float);
+void me_X() {
+  fn_100abc(index(a, b), (int)fno_123456(t0));
+  fn_100abc(a, b);
+  fn2_120000();
+}
+"""
+    expected = src.replace("int, int, float", "int, int").replace("void *, float", "void *")
+    assert reconcile_float_calls(src) == expected
+    assert reconcile_float_calls(expected) == expected
