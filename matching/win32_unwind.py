@@ -10,12 +10,19 @@ def link_guarded_object(raw, bases, targets, handler, info):
     The input object can also define an out-of-line copy of its inlined
     constructor. Only sections reached by the function are admitted here.
     """
-    return _link(raw, bases, targets, handler, info, True)
+    return _link(raw, bases, targets, handler, info, ("Temp",))
 
 
 def link_external_cleanup(raw, bases, targets, handler, info):
     """Require the unwind thunk to reference an external Part destructor."""
-    return _link(raw, bases, targets, handler, info, False)
+    return _link(raw, bases, targets, handler, info, ())
+
+
+def link_temporaries(raw, bases, targets, handler, info, count):
+    """Verify both inline destructor copies for nested temporary objects."""
+    if count not in (1, 2):
+        raise ValueError("invalid temporary count")
+    return _link(raw, bases, targets, handler, info, ("Part", "Wrap")[:count])
 
 
 def _link(raw, bases, targets, handler, info, inline):
@@ -23,12 +30,17 @@ def _link(raw, bases, targets, handler, info, inline):
     sections = {s.index: s for s in unit.sections}
     prefixes = ("?run@Self@@", "??1Self@@", "??0Self@@")
     entry = [s for s in unit.symbols if s.name.startswith(prefixes) and s.section_index]
-    dtor = unit.symbol("??1Temp@@QAE@XZ" if inline else "??1Part@@QAE@XZ")
-    if len(entry) != 1 or entry[0].offset or dtor.offset or bool(dtor.section_index) != inline:
+    if len(entry) != 1 or entry[0].offset:
         raise ValueError("unexpected function layout")
     owners = {entry[0].section_index: "body"}
-    if inline:
-        owners[dtor.section_index] = "destructor"
+    required = set()
+    for index, cls in enumerate(inline or ("Part",)):
+        dtor = unit.symbol(f"??1{cls}@@QAE@XZ")
+        if dtor.offset or bool(dtor.section_index) != bool(inline):
+            raise ValueError("unexpected function layout")
+        required.add(dtor.name)
+        if inline:
+            owners[dtor.section_index] = "destructor" if not index else "outer_destructor"
     parent = entry[0].section_index
     for name in (".text$x", ".xdata$x"):
         # Inlined member functions can also emit separate EH graphs.
@@ -39,11 +51,11 @@ def _link(raw, bases, targets, handler, info, inline):
             raise ValueError("ambiguous EH section")
         parent = matches[0]
         owners[parent] = name
-    if len(owners) != 3 + inline or set(bases) != set(owners.values()):
+    if len(owners) != 3 + len(inline) or set(bases) != set(owners.values()):
         raise ValueError("incomplete section layout")
     linked = {}
     used = set()
-    cleanup = False
+    cleanup = set()
     for idx, name in owners.items():
         buf = bytearray(sections[idx].data)
         occupied = set()
@@ -53,9 +65,9 @@ def _link(raw, bases, targets, handler, info, inline):
                 raise ValueError("invalid relocation span")
             occupied.update(range(off, off + 4))
             sym = unit.symbol(site.target_name)
-            if (name == ".text$x" and sym.name == dtor.name
+            if (name == ".text$x" and sym.name in required
                     and site.kind == "IMAGE_REL_I386_REL32" and bases[name] + off < handler):
-                cleanup = True
+                cleanup.add(sym.name)
             if sym.section_index is None:
                 addr = targets[sym.name]
                 used.add(sym.name)
@@ -71,7 +83,7 @@ def _link(raw, bases, targets, handler, info, inline):
                 raise ValueError("unsupported relocation")
             struct.pack_into("<I", buf, off, addr & 0xffffffff)
         linked[name] = bytes(buf)
-    if used != set(targets) or not cleanup:
+    if used != set(targets) or cleanup != required:
         raise ValueError("unused binding or missing cleanup")
     if (bases[".text$x"] + len(linked[".text$x"]) != handler + 10
             or bases[".xdata$x"] + len(linked[".xdata$x"]) != info + 28):
