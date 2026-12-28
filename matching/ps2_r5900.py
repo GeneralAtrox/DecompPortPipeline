@@ -13,6 +13,9 @@ def register(index):
 def extended_set(decoded):
     """Return (destination, expression) or None to defer to the ordinary lifter."""
     op = decoded[0]
+    if op == "por" and decoded[2] and decoded[3]:
+        _, dst, left, right = decoded
+        return dst, ("por128", register(left), register(right))
     if decoded[:3] == ("mmi", 9, 14):
         _, _, _, dst, high, low = decoded
         return dst, ("pack64", register(high), register(low))
@@ -97,6 +100,9 @@ def scalar_pack_operand(expr):
     An ordinary R5900 integer operation reads at most 64 bits. Do not apply
     this to SQ, POR, calls, or any other whole-register use.
     """
+    if expr[0] == "pack64":
+        # PCPYLD takes the low doubleword from each source.
+        return ("pack64", *(_low_or(x) for x in expr[1:]))
     if expr[0] != "b" or expr[1] not in ("&", "|", "^", "==", "!=", "+", "-", "d+", "d-", "<", "<u"):
         return expr
 
@@ -106,9 +112,16 @@ def scalar_pack_operand(expr):
         return value[0] not in ("ld", "call") and all(pure(x) for x in value[1:])
 
     def low(x):
-        return x[2] if x[0] == "pack64" and pure(x[1]) else x
+        return x[2] if x[0] == "pack64" and pure(x[1]) else _low_or(x)
 
     return (*expr[:2], low(expr[2]), low(expr[3]))
+
+
+def _low_or(x):
+    """Project POR only at a consumer that discards the upper doubleword."""
+    if x[0] != "por128":
+        return x
+    return ("b", "|", _low_or(x[1]), _low_or(x[2]))
 
 
 def leaf_preserves(blocks):
@@ -231,3 +244,26 @@ def rebase_stack_value(expr, local, saved_end, frame):
         return tuple(visit(x) for x in node)
 
     return visit(expr)
+
+
+def preserve_stack_fields(blocks):
+    """Guard against eliminating stores inside an address-taken local.
+
+    In low-optimization code a 16-byte aligned store from an argument
+    register can also initialize a later field of an aggregate passed by
+    address. Keep the stack representation as a recompilation candidate.
+    """
+    sp = ("r", 29)
+    stores, bases = set(), {}
+    for op in blocks[0].ops:
+        if op.k == "call":
+            return any(address < slot and address in stores
+                       for address in bases.values() for slot in stores if slot % 16 == 0)
+        if op.k == "st" and op.ex[0] == sp and op.val[0] == "r":
+            if 4 <= op.val[1] <= 11 or 44 <= op.val[1] <= 51:
+                stores.add(op.ex[1])
+        if op.k == "set" and 4 <= op.dst <= 11:
+            bases.pop(op.dst, None)
+            if op.ex[:2] == ("+i", sp):
+                bases[op.dst] = op.ex[2]
+    return False

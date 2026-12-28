@@ -52,3 +52,55 @@ def trim_external_padding(text):
         r"m0;) char tail\[64\];( \} D[0-9o]?_[0-9a-f]+;)$",
         r"\1\2", text, flags=re.MULTILINE,
     )
+
+
+def widened_results(text, decoded):
+    """Try 64-bit results where a direct call is followed by a low-word shift.
+
+    The shift alone does not prove a signature. Retain explicit conversions
+    at uses and validate the entire recompiled body.
+    """
+    targets = set()
+    for i, op in enumerate(decoded):
+        if op[0] != "jal":
+            continue
+        for use in decoded[i + 2:i + 7]:
+            if use[0] in ("jal", "jalr", "j", "jr"):
+                break
+            if use[0] == "dsll32" and use[2:] == (2, 0):
+                targets.add(op[1])
+                break
+    slots = [m.span("result") for m in _PROTO.finditer(text)
+             if m["result"] in ("int", "unsigned int")
+             and int(m["name"].split("_")[1], 16) in targets]
+    if not slots:
+        return
+    for group in [slots] + ([[item] for item in slots] if len(slots) > 1 else []):
+        variant = text
+        for start, end in reversed(group):
+            prefix = "unsigned " if text[start:end].startswith("unsigned") else ""
+            variant = variant[:start] + prefix + "long long" + variant[end:]
+        yield variant
+
+
+def ordered_accesses(text):
+    """Try ordered reads and writes without changing function result types.
+
+    Only target the emitter's object arguments and named data fields.
+    Matching instruction order alone cannot establish original qualifiers.
+    """
+    seen = {text}
+    args = list(dict.fromkeys(re.findall(r"\bstruct S_a\d+ \*a\d+\b", text)))
+    for group in [args] + [[a] for a in args[:4]]:
+        variant = text
+        for arg in group:
+            variant = re.sub(r"\b" + re.escape(arg) + r"\b", "volatile " + arg, variant)
+        if variant not in seen:
+            seen.add(variant)
+            yield variant
+    for kind in ("float", "int", "unsigned char", "short", "unsigned short", "long long", "u128"):
+        pattern = r"([;{]\s*)(" + kind + r" m[0-9a-f]+\b)"
+        variant = re.sub(pattern, r"\1volatile \2", text)
+        if variant not in seen:
+            seen.add(variant)
+            yield variant

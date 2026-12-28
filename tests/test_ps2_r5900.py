@@ -166,3 +166,29 @@ def test_frame_anchor_must_fit(anchor, end, size):
 
     with pytest.raises(ValueError):
         rebase_stack_value(("spa", 0), anchor, end, size)
+
+
+def test_por_projection_only_at_low_lane_consumer():
+    dst, expr = extended_set(("por", 7, 8, 9))
+    assert dst == 7 and expr == ("por128", ("r", 8), ("r", 9))
+    assert extended_set(("por", 7, 8, 0)) is None
+    assert scalar_pack_operand(expr) == expr
+    low = ("b", "|", ("r", 8), ("r", 9))
+    assert scalar_pack_operand(("pack64", expr, expr)) == ("pack64", low, low)
+    assert scalar_pack_operand(("b", "|", expr, ("r", 3)))[2] == low
+    assert scalar_pack_operand(("b", "por", expr, expr))[2] == expr
+
+
+def test_preserve_later_field_in_stack_argument():
+    from matching.ps2_r5900 import preserve_stack_fields
+
+    def store(offset):
+        return Obj(k="st", ex=(("r", 29), offset), val=("r", 6))
+
+    take = Obj(k="set", dst=5, ex=("+i", ("r", 29), 16))
+    overwrite = Obj(k="set", dst=5, ex=("c", 0))
+    call = Obj(k="call")
+    assert preserve_stack_fields([Obj(ops=[store(16), store(32), take, call])])
+    assert not preserve_stack_fields([Obj(ops=[store(16), take, call])])
+    assert not preserve_stack_fields([Obj(ops=[store(16), store(32), take, overwrite, call])])
+    assert not preserve_stack_fields([Obj(ops=[store(16), store(32), call, take])])
