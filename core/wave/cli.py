@@ -60,6 +60,11 @@ def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentP
     local.add_argument("--local-provider", choices=LOCAL_PROVIDERS, help="the server that runs it")
     local.add_argument("--local-model", metavar="MODEL", help="its name there")
     local.add_argument("--local-url", metavar="URL", help="another loopback address of the server")
+    parser.add_argument(
+        "--enable-mode-c", action="store_true",
+        help="opt-in Mode C behavioral fallback for unmatched functions (quarantined from exact matches)",
+    )  # fmt: skip
+    parser.add_argument("--mode-c-jobs", type=Path, help="JSON map of fn_id to Mode C job specs")
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     return parser
@@ -279,6 +284,11 @@ def _wave(args: argparse.Namespace) -> int:
     )  # fmt: skip
     metrics = {}
     hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics)
+    if args.enable_mode_c:
+        from dataclasses import replace
+        from modes.mode_c.wave_bridge import load_mode_c_hook
+
+        hooks = replace(hooks, mode_c=load_mode_c_hook(root, args.mode_c_jobs))
     profile = getattr(specs, "profile", None)
     orchestrator = Orchestrator(hooks, root, profile.settings if profile else OrchSettings.from_config(config))
     tasks = [spec.task for spec in specs.values()]
@@ -292,12 +302,13 @@ def _wave(args: argparse.Namespace) -> int:
         return _NO_VERDICT
     entries = {name: report.entries[name].to_json() for name in report.order if name in report.entries}
     matched = sum(e.outcome.startswith("MATCHED") for e in report.entries.values())
+    mode_c_accepted = sum(e.outcome == "MODE_C_ACCEPTED" for e in report.entries.values())
     tampered = any(e.outcome == "TAMPER" for e in report.entries.values())
     if args.json:
         print(json.dumps({
             "functions": entries, "order": report.order, "stopped": report.stopped,
             "reused": report.reused, "profile": profile.metadata() if profile else None,
-            "matched": matched, "warnings": warnings, "metrics": metrics,
+            "matched": matched, "mode_c_accepted": mode_c_accepted, "warnings": warnings, "metrics": metrics,
         }, indent=2))  # fmt: skip
     else:
         for name, entry in report.entries.items():

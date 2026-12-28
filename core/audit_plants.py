@@ -26,6 +26,7 @@ from core.wave.verdict_memo import VerdictMemo
 from core.workspace_facts import DOCUMENTS
 from modes.mode_b.object import BlockerProvenance
 from modes.mode_b.records import SCHEMA, ModeBRecord, records_path
+from modes.mode_c.records import record_mode_c
 from symbols.plant_report import PlantReport, judge_plants
 
 CLEAN_ROOM = "clean-room"
@@ -284,6 +285,18 @@ FAULTS: Mapping[str, tuple[str, Callable[[Path], object]]] = {
         CLEAN_ROOM,
         lambda r: write_json(r / "machines.local.json", {"machines": [{"x": f"D:/{_ANY_REPO}/x"}]}),
     ),
+    "Mode C claimed without state/mode_c.json": (
+        "mode-c-missing",
+        lambda r: record_entry(r, "?Ghost@Hut@@QAEXXZ", LedgerEntry("MODE_C_ACCEPTED", 0.5)),
+    ),
+    "Mode C function also marked exact-matched": (
+        "mode-c-quarantine",
+        lambda r: record_mode_c(r, FIRST, {
+            "mode": "C", "behavioral_accepted": True, "function": FIRST, "arch": "x86_32",
+            "engine": "box64", "blocks_hit": 2, "blocks_total": 2,
+            "requested_vectors": {"dev": 48, "hidden": 48}, "mutants": {"m0": "killed"},
+        }, b"int f(){return 1;}\n"),
+    ),
 }  # fmt: skip
 
 
@@ -326,6 +339,14 @@ CONTROLS: Mapping[str, Callable[[Path], object]] = {
     ),
     "function named like a clean-room repository": lambda root: add_match(
         root, f"Hut::{_ANY_REPO}", "int f() { return 2; }\n"
+    ),
+    "quarantined Mode C behavioral acceptance": lambda root: (
+        record_mode_c(root, "?Behave@Hut@@QAEXXZ", {
+            "mode": "C", "behavioral_accepted": True, "function": "?Behave@Hut@@QAEXXZ",
+            "arch": "x86_32", "engine": "box64", "blocks_hit": 2, "blocks_total": 2,
+            "requested_vectors": {"dev": 48, "hidden": 48}, "mutants": {"m0": "killed"},
+        }, b"int behave(){return 1;}\n"),
+        record_entry(root, "?Behave@Hut@@QAEXXZ", LedgerEntry("MODE_C_ACCEPTED", 0.6)),
     ),
 }
 

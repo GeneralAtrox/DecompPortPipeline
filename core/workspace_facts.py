@@ -34,6 +34,8 @@ from core.schema import Mode, ProjectConfig, load_project
 from core.stamp import slug
 from matching.twin_cluster import CLUSTERS_SCHEMA
 from modes.mode_b.records import ModeBRecord, read_mode_b, record_of, records_path
+from modes.mode_c.records import ModeCRecord, read_mode_c
+from modes.mode_c.records import records_path as mode_c_records_path
 from symbols.graph import GRAPH_SCHEMA
 
 MODES: tuple[str, ...] = get_args(Mode)  # from the strongest proof to the weakest
@@ -77,6 +79,7 @@ class WorkspaceFacts:
     ledger: WaveLedger = field(default_factory=WaveLedger)
     requests: tuple[QueuedRequest, ...] = ()
     mode_b: dict[str, ModeBRecord] = field(default_factory=dict)  # by unit
+    mode_c: dict[str, ModeCRecord] = field(default_factory=dict)  # by fn_id
 
     @property
     def name(self) -> str:
@@ -193,6 +196,8 @@ class WorkspaceFacts:
         if (record := self._proven_record(function, unit)) is not None:
             caps.append("mode_b")
             blockers.append(record.blocker)
+        if entry is not None and entry.outcome == "MODE_C_ACCEPTED" or function in self.mode_c:
+            caps.append("mode_c")
         default = self.project.default_mode if self.project else MODES[0]
         mode = max([default, *caps], key=MODES.index)
         return Placement(mode, unit, tuple(dict.fromkeys(filter(None, blockers))))
@@ -261,5 +266,6 @@ def read_facts(
             facts.documents[name] = found
     facts.ledger = attempt("ledger", ledger_path(root), lambda: read_ledger(root)) or WaveLedger()
     facts.mode_b = attempt("mode_b", records_path(root), lambda: read_mode_b(root)) or {}
+    facts.mode_c = attempt("mode_c", mode_c_records_path(root), lambda: read_mode_c(root)) or {}
     facts.requests = attempt("requests", queue_path(root), lambda: list_requests(root)) or ()
     return facts

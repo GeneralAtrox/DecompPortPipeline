@@ -26,6 +26,7 @@ from core.wave.orch_types import LedgerEntry
 from core.schema import ProvenanceRecord
 from core.wave.verdict_memo import PASS, VerdictMemo, builds_of
 from core.workspace_facts import MODES, PROJECT_FILE, WorkspaceFacts, rows, table
+from modes.mode_c.audit import check_mode_c
 from symbols.graph import SymbolGraph, is_placeholder
 
 VERDICTS = Path("state", "verdicts")
@@ -363,5 +364,5 @@ def _scan(audit: Audit, top: Path) -> None:
 
 CHECKS = (
     check_artifacts, check_binaries, check_ledger, check_memo, check_names, check_modes,
-    check_clean_room,
+    check_mode_c, check_clean_room,
 )  # fmt: skip

@@ -16,7 +16,6 @@ is recompiled for every source mutation. The report exposes no hidden vector con
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import os
@@ -31,18 +30,17 @@ from core.cleanroom import assert_clean_room_path
 from core.filelock import atomic_write_bytes
 from core.run_scope import plant_run
 from core.stamp import short_temp_dir
-from formats import FormatError, load_binary, load_object
+from formats import FormatError, load_binary
 from matching.multi_ver import CompileError, CompileJob, CompilerUnavailable, run_compiler
-from modes.mode_c.mips import Mips, ee_instruction, linked_mips
+from modes.mode_c.mips import Mips, ee_instruction
 from modes.mode_c.mutants import c_mutants
 from modes.mode_c.oracle import MIN_COVERAGE, CandidateError, OracleError, judge_mode_c
+from modes.mode_c.pool import ARCHES, bind_object, check_mode_c_source
 from modes.mode_c.vectors import SET_SIZE, Parameter, make_vectors
 from modes.mode_c.x86 import BUFFER, MASK, Contract, Frame, Stub, X86
 from modes.mode_c.x86_box64 import INTERP_DEFAULT, X86Box64, vet_interp
 from modes.mode_c.zword_run import run_tool
 
-ARCHES = {"x86_32": "i386", "mips32": "mips32le", "r5900": "mips32le",
-          "mips_32_le": "mips32le", "mips_r5900": "mips32le"}
 ENGINE = (f"Zword {VERSION} instructions-at + dp-x86-interp (box64 MIT) / MIPS scalar interpreter"
           if INTERP_DEFAULT.is_file() else f"Zword {VERSION} instructions-at + local scalar interpreter")
 
@@ -129,36 +127,8 @@ class Decoder:
 
 def linked_object(path, symbol, arch, va, names, gp, regions=None):
     """A fully bound function slice. Never guess an unresolved external or constant."""
-    record = load_object(path).slice_symbol(symbol)
-    if ARCHES.get(record.arch) != ARCHES[arch]:
-        raise OracleError(f"object architecture {record.arch} differs from {arch}")
-    for site in record.relocs:
-        if site.target_kind == "self":
-            names = {**names, site.target_name: va}
-        elif (arch == "x86_32" and site.target_kind == "const" and site.target_const_bytes_b64
-              and not site.target_relocs and site.kind == "IMAGE_REL_I386_DIR32" and not site.addend
-              and site.target_name in names and regions is not None):
-            expected = base64.b64decode(site.target_const_bytes_b64, validate=True)
-            if regions.get(names[site.target_name]) != expected:
-                raise OracleError(f"wrong bytes for {site.target_name}")
-        elif site.target_kind not in ("extern", "function", "bss", "data") or site.target_const_bytes_b64:
-            raise OracleError(f"cannot bind {site.target_kind} relocation for {site.target_name}")
-    if arch != "x86_32":
-        return linked_mips(record.raw_bytes, va, record.relocs, names, gp)
-    data, used = bytearray(record.raw_bytes), set()
-    for s in record.relocs:
-        at = s.offset
-        if (s.target_name not in names or not 0 <= at <= len(data)-4
-                or used.intersection(range(at, at+4))):
-            raise OracleError(f"invalid/unresolved {s.kind} {s.target_name} at +{at:#x}")
-        used.update(range(at, at+4))
-        value = names[s.target_name] + s.addend
-        if s.kind == "IMAGE_REL_I386_REL32":
-            value -= va + at + 4
-        elif s.kind != "IMAGE_REL_I386_DIR32":
-            raise OracleError(f"unsupported {s.kind}")
-        data[at:at+4] = (value & MASK).to_bytes(4, "little")
-    return bytes(data)
+    code, _ = bind_object(path, symbol, arch, va, names, gp, regions, allow_pool=False)
+    return code
 
 
 class Backend32:
@@ -229,17 +199,18 @@ class Backend32:
     def blocks(self):
         return frozenset(self.decoder.model(self.arch, self.va, self.original).blocks.values())
 
-    def _run(self, who, code, vectors, fill):
+    def _run(self, who, code, vectors, fill, extra_regions=None):
         try:
             model = self.decoder.model(self.arch, self.va, code)
+            spec = replace(self.spec, regions={**self.spec.regions, **extra_regions}) if extra_regions else self.spec
             if hasattr(model, "run_batch"):
-                frames = [Frame(vector, fill, self.spec) for vector in vectors]
+                frames = [Frame(vector, fill, spec) for vector in vectors]
                 results = model.run_batch(frames)
                 self.counts[who, fill] = self.counts.get((who, fill), 0) + len(results)
                 return results
             results = []
             for vector in vectors:
-                results.append(model.run(Frame(vector, fill, self.spec)))
+                results.append(model.run(Frame(vector, fill, spec)))
                 self.counts[who, fill] = self.counts.get((who, fill), 0) + 1
             return results
         except OracleError as e:
@@ -253,6 +224,12 @@ class Backend32:
             self.coverage = len(hit & blocks), len(blocks)
         return results
 
+    def _compiled(self, source):
+        if source not in self.code:
+            built = self.compile(source)
+            self.code[source] = built if isinstance(built, tuple) else (built, {})
+        return self.code[source]
+
     def candidate(self, source, vectors, fill):
         hit, total = self.coverage
         # The shared judge normally grants one missed block to small functions.
@@ -261,12 +238,12 @@ class Backend32:
         if self.subject is None:
             self.subject = source
         who = "candidate" if source == self.subject else "mutant"
-        return self._run(who, self.identity(source), vectors, fill)
+        code, extra = self._compiled(source)
+        return self._run(who, code, vectors, fill, extra)
 
     def identity(self, source):
-        if source not in self.code:
-            self.code[source] = self.compile(source)
-        return self.code[source]
+        code, _ = self._compiled(source)
+        return code
 
     def mutants(self, source):
         try:
@@ -324,10 +301,11 @@ def run_job(job, base, config=None):
     params = [Parameter(**p) for p in job["parameters"]]
 
     def compile_one(text):
+        check_mode_c_source(text)
         with short_temp_dir("mode-c32-compile") as folder:
             try:
                 path = run_compiler(task, text.encode(), folder)
-                return linked_object(path, job["symbol"], arch, va, names, spec.gp, spec.regions)
+                return bind_object(path, job["symbol"], arch, va, names, spec.gp, spec.regions)
             except (CompilerUnavailable, FormatError) as e:
                 raise OracleError(str(e)) from e
             except CompileError as e:

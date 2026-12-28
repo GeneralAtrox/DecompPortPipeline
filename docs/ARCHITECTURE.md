@@ -567,6 +567,10 @@ D:\DecompilePipeline\
 │   ├── mode_c_portpipeline.py   # Backend for PowerPC through PortPipeline's emulator and judge
 │   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword 0.2.7's emulator
 │   ├── x86_box64.py             # Backend for i386/x87/MMX/SSE through standalone MIT `dp-x86-interp` (box64 core)
+│   ├── pool.py                  # Synthetic constant-pool binder & source policy guard for 32-bit Mode C objects
+│   ├── records.py               # `state/mode_c.json`: quarantined Mode C behavioral verdicts and sources
+│   ├── wave_bridge.py           # Opt-in `--enable-mode-c` host bridge from `dp.py wave` to Mode C jobs
+│   ├── audit.py                 # Quarantine and integrity checks for `state/mode_c.json` in `dp.py audit`
 │   ├── zword_run.py             # Zword process lifetime, masked function identities and ABI return registers
 │   ├── plants_mode_a.py         # Faults that the lint, the clean-up and the link gate must reject
 │   ├── plants_scope.py          # Faults at file scope and in the data of a unit, to reject

@@ -159,8 +159,12 @@ class Mips:
                 slots[pc+4] = Step(pc+4, targets, falls)
         if slots.keys() - self.words.keys():
             raise OracleError("missing delay slot")
-        if any(t not in self.words or t in slots for s in steps for t in s.targets):
-            raise OracleError("branch outside slice or into delay slot")
+        tail_slots = {pc + 4 for pc, w in self.words.items() if (w >> 26) == 2}
+        for s in steps:
+            for t in s.targets:
+                if t in slots or (t not in self.words and s.at not in tail_slots):
+                    raise OracleError("branch outside slice or into delay slot")
+        steps = [Step(s.at, tuple(t for t in s.targets if t in self.words), s.falls) for s in steps]
         self.blocks = blocks_of(steps)
 
     def run(self, m: Frame):
@@ -292,6 +296,13 @@ class Mips:
                         raise OracleError("invalid MIPS call link or stack")
                     invoke(dest)
                     condition = None
+                elif kind == 2 and dest not in self.words:
+                    if (get(31) & MASK) != EXIT or any(r.get(i) != v for i, v in saved.items()):
+                        raise OracleError("changed saved register, ra, sp or gp")
+                    if any(f.get(i) != v for i, v in fsaved.items()):
+                        raise OracleError("changed saved FP register")
+                    invoke(dest)
+                    return m.finish(f.get(0) if spec.returns == "float" else r.get(2))
                 else:
                     pc = dest
         raise OracleError("MIPS instruction limit")

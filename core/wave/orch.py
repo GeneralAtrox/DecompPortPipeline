@@ -133,6 +133,11 @@ class Orchestrator:
             sleep=self._sleep, start=resume.start, dead_ends=resume.dead_ends,
             exhausted_6d=resume.exhausted_6d, exhausted_6c=resume.exhausted_6c,
         )  # fmt: skip
+        if match.entry.outcome == "MODE_C_ACCEPTED" and match.mode_c_verdict is not None:
+            from modes.mode_c.records import record_mode_c
+
+            record_mode_c(self.workspace, task.fn_id, match.mode_c_verdict, match.mode_c_source, unit=task.unit)
+            return match.entry
         if match.check is None:
             try:
                 self.attempts.save(task, match, self.hooks, resume.unchecked)

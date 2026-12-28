@@ -158,8 +158,17 @@ class X86:
                             "sahf", "int3"}:
                 raise OracleError(f"unsupported x86 at {pc:#x}: {text}")
             steps.append(Step(pc, targets, op not in {"ret", "jmp", "int3"}))
-        if any(t not in self.rows for s in steps for t in s.targets):
-            raise OracleError("branch outside x86 slice")
+        seen = set(self.rows)
+        for step in steps:
+            for target in step.targets:
+                if target not in seen:
+                    ins = self.rows[step.at]
+                    if ins.mnemonic != "jmp":
+                        raise OracleError("branch outside x86 slice")
+        steps = [
+            Step(s.at, tuple(t for t in s.targets if t in seen), s.falls)
+            for s in steps
+        ]
         self.blocks = blocks_of(steps)
 
     def run(self, m: Frame):
@@ -301,6 +310,30 @@ class X86:
                     raise OracleError(f"unknown flags at {pc:#x}")
                 if op == "jmp" or flags[op]:
                     after = read(args[0])
+                    if op == "jmp" and after not in self.rows:
+                        stub = m.stub(after)
+                        if r["esp"] != SP or m.read(SP) != EXIT:
+                            raise OracleError(f"bad stack on tail call, esp={r['esp']:#x}")
+                        if any(r[k] != v for k, v in saved.items()):
+                            raise OracleError("callee-saved register changed")
+                        if fp.stack:
+                            raise OracleError("live x87 state across stub")
+                        locs, stub_pop = locations(stub.abi or "cdecl", stub.arity, stub.floats)
+                        if stub_pop != cleanup:
+                            raise OracleError(f"tail call cleanup {stub_pop} != caller cleanup {cleanup}")
+                        values = [reg(k) if isinstance(k, str) else m.read(SP + 4 + k) for k in locs]
+                        result = m.call(stub, values)
+                        if spec.returns == 0:
+                            ret_val = None
+                        elif spec.returns in ("float", "double"):
+                            if stub.returns != spec.returns:
+                                raise OracleError("tail-call stub return type mismatch")
+                            ret_val = result
+                        else:
+                            if stub.returns != 32:
+                                raise OracleError("tail-call stub return type mismatch")
+                            ret_val = result
+                        return m.finish(ret_val, (("cleanup", cleanup),))
             elif op in ("cmp", "test", "sub", "add", "inc", "dec", "and", "or", "xor"):
                 a = args[0]
                 width = 8 * a.size

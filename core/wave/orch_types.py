@@ -19,7 +19,7 @@ from matching.mismatch import MismatchClass
 LEDGER_SCHEMA = "wave-ledger/1"
 Outcome = Literal[
     "MATCHED_6A", "MATCHED_6B", "MATCHED_6C", "MATCHED_6D", "HEADER_REQUEST", "TAMPER",
-    "UNMATCHED", "MODE_B_CAPPED", "RETRY",
+    "UNMATCHED", "MODE_B_CAPPED", "MODE_C_ACCEPTED", "RETRY",
 ]  # fmt: skip
 
 
@@ -97,6 +97,8 @@ class Hooks:
     # once `confirm_headers`, at the end of the wave, has read them all and raised nothing
     scope_keys: Callable[[FunctionTask], Mapping[str, str]] | None = None
     confirm_headers: Callable[[], None] | None = None
+    # Opt-in Mode C behavioral fallback; strictly quarantined from exact-match verdicts
+    mode_c: Callable[[FunctionTask, bytes], Mapping[str, object] | None] | None = None
 
 
 @dataclass(frozen=True)

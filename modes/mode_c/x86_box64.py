@@ -47,6 +47,8 @@ def _mem_widths(ins: cs.CsInsn) -> tuple[int, int, int]:
         kind = 1
     elif op == "call":
         kind = 2
+    elif op == "jmp":
+        kind = 6
     elif op in _STRING_WRITE:
         kind = 3
     elif op.startswith("f") and op not in _X87_RAW_COPY:
@@ -112,8 +114,14 @@ class X86Box64:
             steps.append(Step(pc, targets, op not in {"ret", "jmp", "int3", "ud2"}))
             read_sz, write_sz, kind = _mem_widths(ins)
             insns.append((pc, read_sz, write_sz, kind))
-        if any(t not in seen for s in steps for t in s.targets):
-            raise OracleError("branch outside x86 slice")
+        for step in steps:
+            for target in step.targets:
+                if target not in seen:
+                    off = step.at - self.va
+                    ins = next(decoder.disasm(self.code[off:], step.at), None)
+                    if not ins or ins.mnemonic != "jmp":
+                        raise OracleError("branch outside x86 slice")
+        steps = [Step(s.at, tuple(t for t in s.targets if t in seen), s.falls) for s in steps]
         self.blocks = blocks_of(steps)
         self._block_list = sorted(set(self.blocks.values()))
         block_idx = {b: i for i, b in enumerate(self._block_list)}

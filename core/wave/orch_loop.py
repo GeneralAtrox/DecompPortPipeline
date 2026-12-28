@@ -8,7 +8,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 from core.wave.failure_reason import clipped, open_reason
@@ -42,6 +42,8 @@ class Match:
     best_check: CheckResult | None = None
     tried: tuple[str, ...] = ()
     exhausted_6c: bool = False
+    mode_c_verdict: Mapping[str, object] | None = None
+    mode_c_source: bytes = b""
 
 
 def match_function(
@@ -165,6 +167,14 @@ def match_function(
                 enqueue_request(workspace, found.request)
                 name = found.request.request_id
                 return stopped("HEADER_REQUEST", ratio, name, found.padding, Candidate(source, check))
+    if hooks.mode_c is not None and source:
+        verdict = hooks.mode_c(task, source)
+        if isinstance(verdict, Mapping) and verdict.get("mode") == "C" and verdict.get("behavioral_accepted") is True:
+            entry = LedgerEntry(
+                "MODE_C_ACCEPTED", ratio, reason=clipped("behavioral Mode C accepted"),
+                mismatch_class=check.mismatch_class, sem_excess=check.sem_excess, **spent,
+            )
+            return Match(entry, mode_c_verdict=dict(verdict), mode_c_source=source)
     outcome = "MODE_B_CAPPED" if task.is_capped else "UNMATCHED"
     return stopped(outcome, ratio, open_reason(absent, check), best=Candidate(source, check))
 
