@@ -9,7 +9,7 @@ import hashlib
 import ntpath
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -32,11 +32,11 @@ from projects.bw1.data_lint import header_places
 from projects.bw1.mac_source import Source
 from projects.bw1.layout import (
     WINDOWS_BUILDS,
-    read_symbols,
+    module_lists,
     source_trees,
 )
 from projects.bw1.ninja import Ninja, Recipe
-from projects.dtk_files import Symbol, symbol_vas_of
+from projects.dtk_files import Symbol, symbol_vas_of, symbols_of
 
 _WORKERS = 10
 _FUNCTION_ALIGN = 16
@@ -45,29 +45,37 @@ _Key, _Answer = TypeVar("_Key"), TypeVar("_Answer")
 
 
 def _profile(recipe: Recipe) -> str:
-    key = f"{recipe.compiler}:{recipe.pch_path}"
+    key = f"{recipe.compiler}:{recipe.executable}:{recipe.pch_path}:{recipe.pch.header.casefold()}"
     return hashlib.sha256(key.encode()).hexdigest()[:16]
 
 
-def freeze_headers(workspace: Path, root: Path, wave_id: str) -> Path:
-    """Freeze the include roots and rebuild each distinct PCH from the frozen headers."""
+def freeze_headers(workspace: Path, root: Path, wave_id: str, units: Collection[str] | None = None) -> Path:
+    """Freeze headers and producers for this wave's compile edges, across every build."""
     graph = Ninja(root, source_trees(root))
     project = (root / "src", root / "include")
     folders, profiles = set(), {}
+    names = units if units is not None else {r.unit for edges in graph.edges.values() for r in edges.values()}
     for build in WINDOWS_BUILDS:
-        units = graph.edges.get(build) or next(iter(graph.edges.values()), {})
-        recipes = [graph.for_unit(build, r.unit) for r in units.values()] or [graph.for_unit(build)]
+        recipes = [graph.for_unit(build, unit) for unit in sorted(names)] or [graph.for_unit(build)]
         for recipe in recipes:
             folders.update(recipe.real(path) for path in include_folders(recipe.flags))
             if recipe.pch:
-                profiles.setdefault((build, _profile(recipe)), graph.pch_builder(build, recipe))
+                key = build, _profile(recipe)
+                if key not in profiles:
+                    producer = profiles[key] = graph.pch_builder(build, recipe)
+                    folders.update(producer.real(path) for path in include_folders(producer.flags))
     system = sorted(p for p in folders if p.is_dir() and not any(p.is_relative_to(base) for base in project))
     roots = (*project, *system)
     sources = []
     for (build, profile), recipe in profiles.items():
         job = mapped_job(compile_job(build, recipe, prebuilt=False), roots)
         sources.append(PchSource(HeaderCompiler.of(job), profile))
-    return create_snapshot(workspace, wave_id, roots, sources, system_roots=system)
+    # The VC7 distribution also contains CLR-only headers with #using directives.
+    # A native job must fail if it tries to read one, even through another header.
+    clr = root / "build/compilers/MSVC/7.0/include"
+    blocked = {clr / name: "#error Managed headers unavailable in a native BW1 wave\n"
+               for name in ("gcroot.h", "vcclr.h") if clr in system}
+    return create_snapshot(workspace, wave_id, roots, sources, system_roots=system, changed=blocked)
 
 
 @dataclass(frozen=True)
@@ -98,6 +106,7 @@ class UnitCompiler:
         self._headers = header_places(self._manifest.project_folders(self.snapshot_folder))
         self._graph, self._temp_root = Ninja(root, source_trees(root)), temp_root
         self._jobs: dict[tuple[str, str], Future[CompileJob]] = {}
+        self._targets: dict[tuple[str, str], Future[ObjectUnit | None]] = {}
         self._rounds: dict[tuple[str, str], Future[UnitRound]] = {}
         self._refused: dict[tuple[str, str, str, str], Future[dict[str, str]]] = {}
         self._lock = threading.Lock()
@@ -153,13 +162,26 @@ class UnitCompiler:
             except (CompileError, FormatError) as error:
                 return CompiledUnit(None, job, str(error), (time.perf_counter() - started) * 1000)
 
+    def target(self, build: str, unit: str) -> ObjectUnit | None:
+        def read():
+            folder = self._graph.root / "build" / build
+            path = Path(unit.removeprefix("src/")).with_suffix(".o")
+            files = [folder / "obj" / path, *folder.glob(f"*/obj/{path.as_posix()}")]
+            found = [p for p in files if p.is_file()]
+            if len(found) > 1:
+                raise FormatError(f"{build}/{unit}: ambiguous split object")
+            return load_object(found[0], build) if found else None
+
+        return self._once(self._targets, (build, unit), read)
+
     def _round(self, unit: str, source: bytes) -> UnitRound:
         started = time.perf_counter()
         futures = {b: self._pool.submit(self._compile, b, unit, source) for b in WINDOWS_BUILDS}
         builds = {build: future.result() for build, future in futures.items()}
         parsed = Source(unit, source.decode("utf-8", "replace"))
         for build, made in builds.items():
-            if made.unit is not None and (faults := coff_findings(made.unit, parsed, self._headers)):
+            if made.unit is not None and (faults := coff_findings(
+                    made.unit, parsed, self._headers, target=self.target(build, unit))):
                 builds[build] = replace(made, unit=None, error=" | ".join(f.text for f in faults))
         return UnitRound(builds, time.perf_counter() - started)
 
@@ -237,10 +259,10 @@ class RetailBuild:
         return symbol.va, len(image.read_va(symbol.va, symbol.size).rstrip(_NOP))
 
 
-def retail_builds(root: Path, binaries: Mapping[str, Path]) -> dict[str, RetailBuild]:
+def retail_builds(root: Path, binaries: Mapping[str, Path], *, module: str | None = None) -> dict[str, RetailBuild]:
     def load(build: str) -> RetailBuild:
-        symbols = read_symbols(root, build)
-        names = symbol_vas_of(root / "config" / build / "symbols.txt")
+        path = root / module_lists(root, build)[module].symbols
+        symbols, names = symbols_of(path), symbol_vas_of(path)
         image = load_binary(binaries[build], build)
         # The protector of Creature Isle left its constants writable. By name they are not.
         constants = {s.name: (s.va, len(s.data)) for s in image.sections if s.name == ".rdata"}

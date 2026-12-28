@@ -132,16 +132,15 @@ class Windows:
 
     def __init__(self, repo, tree, version):
         self.tree, self.version = tree, version
-        main = f"config/{version}/symbols.txt"
-        files = [main] + [file for file in tree.symbol_files(version) if file != main]
-        tree.load(files)
+        lists = tree.lists(version)
+        tree.load(row.symbols for row in lists.values())
         self.by_address, self.raw = defaultdict(list), set()
         self.functions = {}  # {DLL, or None for the program: [(start, end) of its functions, in order]}
         self._data_rows = []  # [(module, address, raw)] for non-.text, non-zero objects
         self._data_index = None
         self._data_splits = None
-        for file in files:
-            mod = None if file == files[0] else file.split("/")[2]
+        for mod, row in lists.items():
+            file = row.symbols
             starts = self.functions[mod] = []
             for raw, section, address, kind, size in SYMBOL.findall(tree.text(file)):
                 va = int(address, 16)
@@ -157,8 +156,7 @@ class Windows:
     def _splits(self):
         if self._data_splits is None:
             self._data_splits = {}
-            paths = {mod: (f"config/{self.version}/splits.txt" if mod is None else f"config/{self.version}/{mod}/splits.txt")
-                     for mod in self.functions}
+            paths = {mod: row.splits for mod, row in self.tree.lists(self.version).items()}
             self.tree.load(paths.values())
             for mod, split_path in paths.items():
                 text = self.tree.text(split_path)
@@ -250,7 +248,8 @@ class Mac:
     def __init__(self, repo, main, version, tree=None):
         tree = tree or Tree(repo, None)
         files = tree.symbol_files(version)
-        if f"config/{version}/symbols.txt" not in files:  # without it no `null` would be false: that is no verdict
+        lists = tree.lists(version)
+        if None not in lists or lists[None].symbols not in files:  # without it no `null` would be false: that is no verdict
             sys.exit(f"no config/{version}/symbols.txt in {tree.rev or repo}")
         tree.load(files)
         self.version, self.code_base = version, code_base(repo, tree)
@@ -259,7 +258,7 @@ class Mac:
         self.by_method = defaultdict(list)
         self.by_data = defaultdict(list)  # named data; a descriptor without its function (ZLib Release) is in both
         self.by_raw = defaultdict(list)
-        self.modules = [None] + [file.split("/")[2] for file in files[1:]]
+        self.modules = [mod for mod, row in lists.items() if row.symbols in files]
         self.binary = next((p for p in (repo / MAC_BINARY[version], main / MAC_BINARY[version]) if p.is_file()), None)
         self._pefs, self._toc = None, {}
         for module, file in zip(self.modules, files):

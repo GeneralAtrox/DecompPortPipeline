@@ -38,14 +38,14 @@ from projects.bw1.layout import (
     THIRD_PARTY,
     WINDOWS_BUILDS,
     binary_specs,
+    module_lists,
     original_files,
     source_trees,
-    split_units,
 )
 from projects.bw1.lint import LINT as _LINT
 from projects.bw1.ninja import Ninja
 from projects.bw1.relink import relink_checkout
-from projects.dtk_files import configured_units
+from projects.dtk_files import configured_units, units_of_splits
 from projects.waves import WaveClaim, open_wave
 from symbols.rtc_rtti_asserts import source_references
 
@@ -93,8 +93,7 @@ class Bw1Adapter:
             if not (root / "config" / build / "config.yml").is_file():
                 continue
             binaries = binary_specs(root, build)
-            builds.append(BuildSpec(build, "reference", "pef", "ppc_32_be", binaries,
-                                    symbols_hint=binaries[0].symbols_path))
+            builds.append(BuildSpec(build, "reference", "pef", "ppc_32_be", binaries))
         return ProjectConfig(
             PROJECT_SCHEMA, "bw1-decomp", self.adapter_id, PRIMARY, tuple(builds),
             header_roots=(str(root / "src"), str(root / "include")),
@@ -112,7 +111,7 @@ class Bw1Adapter:
                     overrides[own.unit] = own.compiler_id
         return BuildSpec(
             build, "target", "pe", "x86_32", binaries, default.compiler_id, overrides,
-            default.base_flags, default.pch, binaries[0].symbols_path,
+            default.base_flags, default.pch,
         )
 
     def list_units(
@@ -122,11 +121,8 @@ class Bw1Adapter:
         caps = self.preflight_mode_caps(root)
         builds_of: dict[str, list[str]] = {}
         for build in WINDOWS_BUILDS:
-            folder = root / "config" / build
-            for name in split_units(root, build):
-                builds_of.setdefault(name, []).append(build)
-            for module in sorted(path.parent.name for path in folder.glob("*/splits.txt")):
-                for name in split_units(root, f"{build}/{module}"):
+            for row in module_lists(root, build).values():
+                for name in units_of_splits(root / row.splits):
                     builds_of.setdefault(name, []).append(build)
         units = []
         for unit in configured_units(root):
@@ -146,7 +142,8 @@ class Bw1Adapter:
         root = workspace_path(workspace)
         files = {f"src/{unit.name}" for unit in configured_units(root) if unit.is_source}
         for build in WINDOWS_BUILDS:
-            files |= {f"src/{n}" for n in split_units(root, build) if n.endswith((".c", ".cpp"))}
+            for row in module_lists(root, build).values():
+                files |= {f"src/{n}" for n in units_of_splits(root / row.splits) if n.endswith((".c", ".cpp"))}
         trees, binaries = source_trees(root), retail_binaries(root)
         with ThreadPoolExecutor(len(binaries)) as pool:
             for strings, classes in pool.map(self._named_in, binaries.values()):
@@ -192,7 +189,11 @@ class Bw1Adapter:
         """Only for units that configure.py still calls NonMatching: once one of them matches, its
         cap is gone."""
         root = workspace_path(workspace)
-        open_units = {unit.name for unit in configured_units(root) if unit.state != "Matching"}
+        return self.caps_for_config(root, root)
+
+    def caps_for_config(self, root: Path, config_root: Path) -> dict[str, tuple[str, str]]:
+        """The holdout can replay an earlier configuration against the same retail inputs."""
+        open_units = {unit.name for unit in configured_units(config_root) if unit.state != "Matching"}
         caps = {}
         if LHDLL in open_units:
             caps[LHDLL] = (MODE_B, self._lhdll_gap(root))

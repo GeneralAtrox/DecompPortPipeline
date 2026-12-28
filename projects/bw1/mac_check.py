@@ -39,7 +39,7 @@ class Checker(AbsentChecks, NullInlinedChecks, CalleeChecks, OverrideChecks, Mis
         self.notes, self.bodies, self.reported = [], [], set()
         self.sources, self.macs, self.windows_symbols, self.by_scope = {}, {}, {}, {}
         self.win_of = dict(WINDOWS_OF)
-        self.has_symbols = cache(lambda version: f"config/{version}/symbols.txt" in self.tree.symbol_files(version))
+        self.has_symbols = cache(self.tree.has_main_symbols)
         self.typedefs, self.claimed_by = set(), defaultdict(dict)
         self.skipped_callees = 0
         self.start_usage()

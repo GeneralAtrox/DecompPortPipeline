@@ -221,13 +221,21 @@ class Ninja:
 
     def pch_builder(self, build: str, recipe: Recipe) -> Recipe:
         """The PCH producer may have other defines and switches than its consumers."""
+        if not recipe.pch:
+            raise AdapterError(f"{build}/{recipe.unit}: no PCH requested")
+        if not self.edges:
+            return recipe
         path = next(f[3:] for f in recipe.flags if f.startswith("/Fp"))
-        if builder := self.builders.get((build, edge_key(path))):
-            return builder
-        for (old, output), builder in self.builders.items():
-            if edge_key(path) == output.replace(old.lower(), build.lower()):
-                return self._retarget(builder, old, build, recipe.unit)
-        return recipe
+        builder = self.builders.get((build, edge_key(path)))
+        if not builder:
+            for (old, output), candidate in self.builders.items():
+                if edge_key(path) == output.replace(old.lower(), build.lower()):
+                    builder = self._retarget(candidate, old, build, recipe.unit)
+                    break
+        if (not builder or builder.compiler != recipe.compiler or builder.executable != recipe.executable
+                or not builder.pch or builder.pch.header.casefold() != recipe.pch.header.casefold()):
+            raise AdapterError(f"{build}/{recipe.unit}: missing or incompatible PCH producer for {path}")
+        return builder
 
     def _uses_fallback(self, key: str) -> bool:
         return not self.edges and key.startswith("black/")
@@ -237,13 +245,26 @@ class Ninja:
         key = edge_key(unit).removeprefix("src/")
         if self._uses_fallback(key):
             return set(_forced_includes(unit, _FALLBACK_PCH))
-        return {name for recipes in self.edges.values() if key in recipes for name in recipes[key].forced_includes}
+        return {name for build, recipes in self.edges.items() if key in recipes
+                for name in self.for_unit(build, unit).forced_includes}
 
     def for_unit(self, build: str, unit: str = DEFAULT_UNIT) -> Recipe:
         key = edge_key(unit).removeprefix("src/")
         own = self.edges.get(build, {})
         if key in own:
-            return own[key]
+            recipe = own[key]
+            # A generated edge can outlive a change to the unit's pch= selector.
+            # Preserve explicit compiler edges and all unrelated switches.
+            if (self.root / "configure.py").is_file() and key in self._config.units:
+                configured = self._config.settings(recipe.unit, build)
+                yu = next((f[3:] for f in recipe.flags if f.startswith("/Yu")), None)
+                wanted = configured.pch
+                if configured.compiler == recipe.compiler and (
+                    yu != (wanted[0] if wanted else None)
+                    or (wanted and wanted[2] != (yu in recipe.forced_includes))
+                ):
+                    return self._retarget(recipe, build, build)
+            return recipe
         for old, recipes in self.edges.items():
             if key in recipes and old in self.trees and build in self.trees:
                 return self._retarget(recipes[key], old, build)

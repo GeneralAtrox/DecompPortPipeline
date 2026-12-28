@@ -19,10 +19,12 @@ from projects.bw1.data_lint import (
     is_variable,
     null_guarded_builds,
 )
-from projects.bw1.layout import WINDOWS_BUILDS
+from projects.bw1.labels import label_pairs
+from projects.bw1.layout import WINDOWS_BUILDS, module_lists
 from projects.bw1.mac_source import Decl, Source
 from projects.bw1.mac_symbols import MsvcName
 from projects.bw1.mac_types import Mangled
+from projects.bw1.modules import Lists
 from projects.dtk_files import symbol_rows
 from projects.msvc_names import convention
 
@@ -47,19 +49,23 @@ class Placements:
     objects: Collection[str] | None = None
 
 
-def _module_of(root: Path, build: str, path: str) -> str:
+def _module_of(root: Path, build: str, path: str, lists: dict[str | None, Lists]) -> str:
     """The DLL's folder below the build's config that lists the unit, or "" for the game itself."""
-    owner = path.removeprefix("src/") + ":"
-    for splits in sorted((root / "config" / build).glob("*/splits.txt")):
-        if owner in map(str.rstrip, splits.read_text(encoding="utf-8").splitlines()):
-            return splits.parent.name
-    return ""
+    owner = path.replace("\\", "/").removeprefix("src/").casefold() + ":"
+    owners = []
+    for module, row in lists.items():
+        splits = root / row.splits
+        if splits.is_file() and owner in map(str.rstrip, splits.read_text(encoding="utf-8").casefold().splitlines()):
+            owners.append(module or "")
+    if len(owners) > 1:
+        raise FormatError(f"{build}/{path}: ambiguous module placement")
+    return owners[0] if owners else ""
 
 
 def read_placements(root: Path, build: str, module: str = "") -> Placements:
     """Only global writable objects can place another unit's copy. DTK need not mark the winner 'comdat'."""
     names, shared, wide, narrow, objects = set(), set(), set(), set(), set()
-    for row in symbol_rows(root / "config" / build / module / "symbols.txt"):
+    for row in symbol_rows(root / module_lists(root, build)[module or None].symbols):
         name = row["name"]
         names.add(name)
         section = row["section"].partition("$")[0]
@@ -152,14 +158,15 @@ def _span(source: Source, physical: list[str], decl: Decl) -> range:
 
 
 def coff_findings(unit: ObjectUnit, source: Source, headers: HeaderPlaces,
-                  versioned_symbols: Collection[str] | None = None) -> tuple[Finding, ...]:
+                  versioned_symbols: Collection[str] | None = None, *, target: ObjectUnit | None = None) -> tuple[Finding, ...]:
     """Check emitted slots. A supplied name set represents placements in this build's data."""
     places = Placements(versioned_symbols, versioned_symbols or (), (), versioned_symbols)
-    return tuple(one for one, _ in _checks(unit, source, headers, places))
+    pairs = label_pairs(target, unit) if target is not None else None
+    return tuple(one for one, _ in _checks(unit, source, headers, places, pairs=pairs))
 
 
 def _checks(unit: ObjectUnit, source: Source, headers: HeaderPlaces, places: Placements,
-            ios: bool = False) -> Iterator[tuple[Finding, tuple[tuple[int, str], ...]]]:
+            ios: bool = False, pairs: Collection[str] | None = None) -> Iterator[tuple[Finding, tuple[tuple[int, str], ...]]]:
     """Pair a refusal with its declaration lines. An unlocated symbol has no baseline evidence."""
     if unit.format_name != "coff":
         raise FormatError("expected a BW1 COFF object")
@@ -174,7 +181,10 @@ def _checks(unit: ObjectUnit, source: Source, headers: HeaderPlaces, places: Pla
         section = (symbol.section or "").partition("$")[0]
         if section not in (".data", ".bss") or symbol.storage_class not in ("static", "external"):
             continue
-        if _GENERATED.match(symbol.name) or (symbol.storage_class == "static" and _guard(symbol.name)):
+        if _GENERATED.match(symbol.name):
+            continue
+        if (symbol.section == ".bss" and symbol.storage_class == "static" and _guard(symbol.name)
+                and (symbol.name in pairs if pairs is not None else 0 < symbol.size <= 4)):
             continue
         name, local, anonymous = _identity(symbol.name)
         private = local or anonymous or symbol.storage_class == "static"
@@ -242,15 +252,18 @@ def built_findings(root: Path, path: str, text: str, headers: HeaderPlaces, *, b
                     unchanged = {b + i: a + i for a, b, size in blocks for i in range(1, size + 1)}
             try:
                 unit = load_object(file, build)
-                module = _module_of(root, build, path)
-                config = root / "config" / build / module
-                places = symbols(root, build, module) if (config / "symbols.txt").is_file() else Placements()
-                ios = _placed_ios(unit, path, config / "splits.txt", places)
-                checks = list(_checks(unit, source, headers, places, ios))
+                lists = module_lists(root, build)
+                module = _module_of(root, build, path, lists)
+                row = lists[module or None]
+                places = symbols(root, build, module) if (root / row.symbols).is_file() else Placements()
+                ios = _placed_ios(unit, path, root / row.splits, places)
+                split = (root / "build" / build / module / "obj" / path.removeprefix("src/")).with_suffix(".o")
+                pairs = label_pairs(load_object(split, build), unit) if split.is_file() else None
+                checks = list(_checks(unit, source, headers, places, ios, pairs))
                 # Match the same refusal on the same declarations, even if edits shifted their lines.
                 prior = set()
                 if old and checks:
-                    prior = {(one.text, lines) for one, lines in _checks(unit, old, headers, places, ios) if lines}
+                    prior = {(one.text, lines) for one, lines in _checks(unit, old, headers, places, ios, pairs) if lines}
                 for one, lines in checks:
                     if (one.text, tuple((unchanged.get(n), line) for n, line in lines)) in prior:
                         one = replace(one, severity="review")

@@ -120,7 +120,7 @@ def _checkout_excuse(headers: HeaderPlaces, change: Change):
     """Also accept `// BW1W120 null` variables guarded out of BW1W120 when confirmed in their build's symbols."""
     tree = Tree(change.root, change.ref)
     windows = cache(lambda build: Windows(change.root, tree, build))
-    has_symbols = cache(lambda build: f"config/{build}/symbols.txt" in tree.symbol_files(build))
+    has_symbols = cache(tree.has_main_symbols)
 
     def excuse(finding: Finding) -> bool:
         if headers(finding):
