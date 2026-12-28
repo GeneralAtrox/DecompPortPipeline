@@ -17,13 +17,13 @@ from modes.mode_c.x86 import BUFFER, Contract, Frame, Stub
 from modes.mode_c.plants_mode_c_x86_mips import HELPER, VA, mips, x86
 from tests.binary_fixtures import COFF_TEXT, Sec, Sym, coff_object, elf_file
 
-requires_zword = pytest.mark.skipif(not ZWORD_DEFAULT.is_file(), reason="needs Zword 0.2.3")
+requires_zword = pytest.mark.skipif(not ZWORD_DEFAULT.is_file(), reason="needs Zword binary")
 
 
 @pytest.fixture
 def decoder(work):
     if not ZWORD_DEFAULT.is_file():
-        pytest.skip("needs Zword 0.2.3")
+        pytest.skip("needs Zword binary")
     return Decoder(work)
 
 

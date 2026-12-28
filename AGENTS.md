@@ -111,9 +111,9 @@ Full index and cherry-pick table: `C:\Projects\Phangrade\External\LAPTOP2_PDBS.m
 
 ## 4. Local Reverse-Engineering Engine & Benchmark Suite (`C:\Tools\zword`)
 
-- **Source / Remote:** `https://github.com/sai2fast/zword.git` @ `1d2f55f` (**Zword 0.2.3**, Apache-2.0, Rust)
-- **Prebuilt binaries:** `C:\Tools\zword\bin\zword-v0.2.2-x86_64-pc-windows-msvc` and `zword-v0.2.3-x86_64-pc-windows-msvc` (also exposed as the `zword` MCP server)
-- **Coverage:** ELF/PE/PE32+/16-bit NE/Mach-O; x86-16/32/64, AArch64 (`arm64e`), ARM32/Thumb, RISC-V, PowerPC, MIPS32/64, R5900, Cell PPU/SPU, SPARC, AVR, Xtensa, 68k; Apple IPSW/kernelcache/dyld shared cache/Obj-C/Swift; .NET CIL, Android DEX, Java class/JAR/JMOD, WebAssembly; PS1–5 discs/packages & Xbox XBE; Go runtime tables; MSVC/Itanium/Rust/Swift demangling.
+- **Source / Remote:** `https://github.com/sai2fast/zword.git` @ `9b04013` (**Zword 0.2.7**, Apache-2.0, Rust)
+- **Prebuilt binaries:** `C:\Tools\zword\bin\zword-v0.2.7-x86_64-pc-windows-msvc` (active pipeline default; older `v0.2.2` and `v0.2.3` builds retained alongside)
+- **Coverage:** ELF/PE/PE32+/16-bit NE/Mach-O/DOS EXE+COM/GBA ROM/Intel HEX+SREC+UF2/raw firmware; x86-16/32/64, AArch64 (`arm64e`), ARM32/Thumb, RISC-V, PowerPC, MIPS32/64, R5900, Cell PPU/SPU, SPARC, AVR, Xtensa, 68k; Apple IPSW/kernelcache/dyld shared cache/Obj-C/Swift; .NET CIL, Android DEX, Java class/JAR/JMOD, WebAssembly; PS1–5 discs/packages & Xbox XBE; Go runtime tables; MSVC/Itanium/Rust/Swift demangling.
 - **Benchmarks (`C:\Tools\zword\benchmarks\`, 1,963 files):** Key reference notes covering areas not present as full retail decomps locally — e.g., `ps4-orbis-packages.md`, `ps5-native-preview.md`, `ps5-sweep-smoke.md`, `ps3-ppu-whole-export.md`, `playstation-cell-and-xa.md`, `cil-newtonsoft.md`, `dex-paging.md`, `jvm-methods.md`, `wasm-sql-js.md`, `matched-go-export.md`, `aarch64-whole-qualification.md`, `xbox-kernel-imports.md`, `corpus.md`, `function-corpus.md`, and `evidence-status.md`.
 - **Docs (`C:\Tools\zword\docs\`, 29 files) & tests (310 files):** Includes `apple-platform.md`, `objc-swift-metadata.md`, `dyld-shared-cache.md`, `ne-16bit.md`, `m68k.md`, `pseudocode-semantics.md`.
 

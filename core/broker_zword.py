@@ -1,4 +1,4 @@
-"""Zword 0.2.3 as a static parser: a content-addressed store and a bounded pool of calls.
+"""Zword 0.2.7 as a static parser: a content-addressed store and a bounded pool of calls.
 
 A binary is imported once, under its SHA-256, and every later call names that ID. Zword reads
 ELF, PE and Mach-O; a PowerPC Mac PEF is given to it as an ELF view of its code and symbols.
@@ -26,7 +26,7 @@ from core.stamp import hash_file
 from formats import FormatError, load_binary
 from formats.apple import is_macho, is_pef
 
-VERSION = "0.2.3"
+VERSION = "0.2.7"
 TOOL_ROOTS = (Path(r"C:\Tools"),)
 ZWORD_DEFAULT = Path(rf"C:\Tools\zword\bin\zword-v{VERSION}-x86_64-pc-windows-msvc\zword.exe")
 ZWORD_NAMES = frozenset({"zword.exe", "zword"})

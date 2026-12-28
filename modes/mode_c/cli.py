@@ -46,7 +46,7 @@ ENGINE = f"Zword {VERSION} instructions-at + local scalar interpreter"
 
 
 class Decoder:
-    """0.2.3 emulate explicitly refuses i386 and mips32le. Use its bounded decoder instead."""
+    """Zword emulate explicitly refuses i386 and mips32le. Use its bounded decoder instead."""
 
     def __init__(self, scratch):
         self.tool, self.root = vet_tool(ZWORD_DEFAULT, ZWORD_NAMES), scratch

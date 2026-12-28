@@ -15,6 +15,7 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
+from core.broker_zword import ZWORD_DEFAULT
 from core.run_scope import compiler_timeout
 from core.worker.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
@@ -22,7 +23,7 @@ from symbols.readers.debug_model import (
     Collector, DebugField, DebugFormatError, DebugLocal, DebugSymbol, DebugType,
 )  # fmt: skip
 
-DEFAULT_ZWORD = r"C:\Tools\zword\bin\zword-v0.2.3-x86_64-pc-windows-msvc\zword.exe"
+DEFAULT_ZWORD = str(ZWORD_DEFAULT)
 _ZWORD_PAGE, _ZWORD_PAGES = 256, 80
 _TOOL_TIMEOUT = 120
 _KINDS = {

@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
-from core.broker_zword import is_placeholder_pseudocode
+from core.broker_zword import VERSION as ZWORD_VERSION, is_placeholder_pseudocode
 from matching.code_aside import masked, restored
 from matching.starter.body import with_prototype
 from matching.starter.indexed import IndexedNames
@@ -88,9 +88,10 @@ def synthesize_starter(
         base, confidence = "disassembly", 0.1
         listing = "\n".join(f"  // {line}" for line in disassembly) or "  // nothing disassembled"
         code = f"void {display}()\n{{\n{listing}\n}}"
-    used.append("zword:0.2.3" if base == "zword" else base)
+    zword_tag = f"zword:{ZWORD_VERSION}"
+    used.append(zword_tag if base == "zword" else base)
     if ghidra_code and zword_code:
-        used.append("zword:0.2.3")
+        used.append(zword_tag)
         confidence += 0.05
     unsure = base != "disassembly" and bool(_UNSURE.search(code))
     code, aside = masked(code)  # a word in a comment or a literal is no parameter, no type and no address
