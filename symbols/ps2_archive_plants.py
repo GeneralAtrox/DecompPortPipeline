@@ -6,10 +6,9 @@ and the relocations that say what belongs there.
 from __future__ import annotations
 
 import struct
-import tempfile
-from pathlib import Path
 from typing import Callable, Mapping, Sequence
 
+from core.stamp import short_temp_dir
 from formats.archive import MAGIC
 from formats.base import FormatError
 from formats.ps2 import MACH_5900, parse_program
@@ -141,8 +140,7 @@ def run_archives() -> Results:
 
     calls = calls_of("other")
     foreign = source.file(flags=0x20000001)
-    with tempfile.TemporaryDirectory() as folder:
-        root = Path(folder)
+    with short_temp_dir("ps2 archives") as root:
         (root / "empty.a").write_bytes(b"")
         (root / "foreign.a").write_bytes(archive(foreign))
         nothing = not _refused(lambda: load_library(root))
