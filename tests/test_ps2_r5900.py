@@ -91,3 +91,44 @@ def test_packed_word_delay_slot(right, left, reg):
         assert packed_word_leaf(seq[:2] + [end]) is None
     assert packed_word_leaf([seq[0], ("jr", 25), seq[2]]) is None
     assert packed_word_leaf(seq + [("nop",)]) is None
+
+
+def test_guarded_lui_uses_only_taken_path():
+    from arch.mips_r5900 import Constant, constants, guarded_address
+
+    # bne, lui, unconditional exit, clear, sll, addiu, jr, nop
+    words = [0x14800003, 0x3C051234, 0x10000003, 0x00002821,
+             0x00043080, 0x24A28008, 0x03E00008, 0]
+    pair = Constant(4, 20, 0x12338008, False)
+    assert guarded_address(words) == pair
+    assert list(constants(words)) == [pair]
+    for i, word in [(0, 0x14800004), (1, 0x3C071234), (2, 0x10000002),
+                    (3, 0x00003021), (4, 0x00042880), (5, 0x24C28008),
+                    (6, 0x1000FFFA), (7, 0x00001021)]:
+        bad = words.copy()
+        bad[i] = word
+        assert guarded_address(bad) is None
+
+
+def test_wide_mask_and_widening_tail():
+    from matching.ps2_r5900 import wide_integer_leaf
+
+    mask = [("dsll32", 2, 4, 9), ("jr", 31), ("dsrl32", 2, 2, 9)]
+    assert "0x7fffffULL" in wide_integer_leaf(mask)
+    assert wide_integer_leaf(mask[:2] + [("dsrl32", 2, 2, 8)]) is None
+    high = [("dsll32", 3, 4, 3), ("lui", 2, 0xF000), ("dsrl32", 3, 3, 3),
+            ("jr", 31), ("or", 2, 3, 2)]
+    assert "0xfffffffff0000000ULL" in wide_integer_leaf(high)
+    assert wide_integer_leaf(high[:-1] + [("or", 2, 4, 2)]) is None
+    tail = [("dsll32", 4, 4, 0), ("j", 0x1234), ("dsrl32", 4, 4, 0)]
+    assert "fn_1234(unsigned long long)" in wide_integer_leaf(tail)
+    assert wide_integer_leaf(tail[:2] + [("dsra32", 4, 5, 0)]) is None
+
+
+def test_wide_difference_requires_signed_result():
+    from matching.ps2_r5900 import wide_integer_leaf
+
+    seq = [("lw", 3, 4, 16), ("lw", 2, 4, 4), ("subu", 2, 3, 2),
+           ("dsll32", 2, 2, 0), ("jr", 31), ("dsra32", 2, 2, 0)]
+    assert "a[4] - (unsigned int)a[1]" in wide_integer_leaf(seq)
+    assert wide_integer_leaf(seq[:-1] + [("dsrl32", 2, 2, 0)]) is None

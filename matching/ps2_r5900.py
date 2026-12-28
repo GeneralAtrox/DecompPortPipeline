@@ -165,3 +165,42 @@ def packed_word_leaf(seq):
         return None
     pad = f"char pad[{offset}]; " if offset else ""
     return f"#pragma pack(1)\nstruct Field {{ {pad}int value; }};\n#pragma pack()\n{body}\n"
+
+
+def wide_integer_leaf(seq):
+    """Emit candidate C++ for low-bit masks, argument widening and signed differences."""
+    if not seq or not seq[0]:
+        return None
+    if len(seq) == 3 and seq[0] == ("dsll32", 4, 4, 0) and seq[1][0] == "j":
+        if seq[2] not in (("dsrl32", 4, 4, 0), ("dsra32", 4, 4, 0)):
+            return None
+        sign = "unsigned " if seq[2][0] == "dsrl32" else ""
+        name = f"fn_{seq[1][1]:x}"
+        return (f"int {name}({sign}long long);\n"
+                f"int me_X({sign}int a) {{ return {name}(a); }}\n")
+    if len(seq) == 6 and seq[0][:3] == ("lw", 3, 4) and seq[1][:3] == ("lw", 2, 4):
+        if list(seq[2:]) != [("subu", 2, 3, 2), ("dsll32", 2, 2, 0),
+                             ("jr", 31), ("dsra32", 2, 2, 0)]:
+            return None
+        left, right = seq[0][3], seq[1][3]
+        if min(left, right) < 0 or left % 4 or right % 4:
+            return None
+        return (f"long long me_X(int *a) {{ return (int)((unsigned int)a[{left // 4}]"
+                f" - (unsigned int)a[{right // 4}]); }}\n")
+    if len(seq) not in (3, 5) or seq[0][0] != "dsll32":
+        return None
+    _, tmp, arg, shift = seq[0]
+    if arg != 4 or not 0 <= shift < 32 or seq[2] != ("dsrl32", tmp, tmp, shift):
+        return None
+    expr = f"(a & {(1 << (32 - shift)) - 1:#x}ULL)"
+    if len(seq) == 3:
+        if tmp != 2 or seq[1] != ("jr", 31):
+            return None
+    else:
+        if (tmp != 3 or seq[1][:2] != ("lui", 2) or seq[3] != ("jr", 31)
+                or seq[4] != ("or", 2, 3, 2)):
+            return None
+        high = seq[1][2] & 0xFFFF
+        upper = (high - 65536 if high >= 32768 else high) << 16
+        expr += f" | {upper & ((1 << 64) - 1):#x}ULL"
+    return f"unsigned long long me_X(unsigned long long a) {{ return {expr}; }}\n"

@@ -102,6 +102,8 @@ class Constant(NamedTuple):
 def constants(words: list[int], first: int = 0) -> Iterator[Constant]:
     """Every pair, by following each `lui` until its register changes. A label may come between the
     two, so this is what the code most probably means, not a proof."""
+    if first == 0 and (guarded := guarded_address(words)) is not None:
+        yield guarded
     live: dict[int, tuple[int, int]] = {}
     for at, word in enumerate(words, first):
         op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
@@ -118,3 +120,39 @@ def constants(words: list[int], first: int = 0) -> Iterator[Constant]:
             live[register] = kept
         if op == 15 and rt:
             live[rt] = at, (word & 0xFFFF) << 16
+
+
+def guarded_address(words: list[int]) -> Constant | None:
+    """Recover a split address across a two-arm leaf with an early exit.
+
+    An ordinary conditional branch executes its LUI delay slot on both
+    paths. The fallthrough clears that register in the delay slot of an
+    unconditional branch to the return. Only the taken arm reaches the low
+    half. Require a closed leaf and a straight-line path through integer
+    shifts to the address calculation, so there is no other reaching value.
+    """
+    if len(words) < 7 or words[-2:] != [RETURN, 0]:
+        return None
+    guard, upper, skip, clear = words[:4]
+    if guard >> 26 not in (1, 4, 5, 6, 7) or flow(guard) != "branch":
+        return None
+    if guard >> 26 == 1 and (guard >> 16 & 31) not in (0, 1):
+        return None
+    if branch_target(guard, 0) != 16 or upper >> 21 != 15 << 5:
+        return None
+    reg = upper >> 16 & 31
+    if not reg or reg == RA or skip >> 16 != 0x1000:
+        return None
+    if branch_target(skip, 8) != (len(words) - 2) * 4:
+        return None
+    if clear not in ((reg << 11) | 0x21, (reg << 11) | 0x2D):
+        return None
+    if any(flow(w) or not is_valid(w) for w in words[4:-2]):
+        return None
+    for index in range(4, len(words) - 2):
+        word = words[index]
+        if word >> 26 in (9, 25) and (word >> 21 & 31) == reg:
+            return Constant(4, 4 * index, ((upper << 16) + low16(word)) & 0xFFFFFFFF, False)
+        if word >> 21 or word & 63 not in (0, 2, 3) or written(word) == reg:
+            break
+    return None
