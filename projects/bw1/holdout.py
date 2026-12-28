@@ -28,10 +28,15 @@ from matching.starter import pretty_name
 from projects.base import ProvenFunction, ProvingWaveResult
 from projects.bw1.adapter import LHDLL, LHVERSION, Bw1Adapter, retail_binaries
 from projects.bw1.compile import RetailBuild, UnitCompiler, freeze_headers, retail_builds
+from projects.bw1.coff_data import coff_findings
+from projects.bw1.data_lint import placed_in_headers
+from projects.bw1.mac_source import Source
 from projects.bw1.gates import Relinked, mac_references
 from projects.bw1.judges import ModeAWave, blockers, judge_blocked_unit, mode_b_facts
 from projects.bw1.layout import BW1_ROOT, PRIMARY, WINDOWS_BUILDS, is_plain_game_code
-from projects.bw1.relink import prepare_links, relink_with
+from projects.bw1.mac_tree import git
+from projects.bw1.qualification import qualification_links
+from projects.bw1.relink import relink_with
 from projects.dtk_files import configured_units
 from projects.holdout import by_hash, definition, name_hash, placeholder_names, scripted_turns, stubbed, why
 from projects.wave_judge import Claim, WaveOutcome
@@ -81,6 +86,29 @@ class Draw:
     root: Path
     retail: Mapping[str, RetailBuild]
     taken: dict[str, Drawn] = field(default_factory=dict)
+    eligible: dict[str, bool] = field(default_factory=dict)
+
+    def __post_init__(self):
+        self.headers = placed_in_headers(self.root)
+
+    def placed(self, unit: str, text: str) -> bool:
+        """Known controls must already pass writable-data lint before the draw.
+
+        Use existing objects only. No candidate compile or match score is consulted.
+        """
+        if unit not in self.eligible:
+            source = Source(unit, text)
+            path = Path(unit).with_suffix(".o")
+            for build in WINDOWS_BUILDS:
+                folder = self.root / "build" / build
+                made, split = folder / "src" / path, folder / "obj" / path
+                if made.is_file() and coff_findings(load_object(made, build), source, self.headers,
+                        target=load_object(split, build) if split.is_file() else None):
+                    self.eligible[unit] = False
+                    break
+            else:
+                self.eligible[unit] = True
+        return self.eligible[unit]
 
     def functions(self, unit: str) -> list[str]:
         """Those that every build has, by their place in the primary build's own object."""
@@ -110,6 +138,8 @@ class Draw:
                 if mine == min(2, wanted):
                     break
                 if name not in self.taken and fits(name, size) and suits(source, name) is not None:
+                    if stratum != "open" and not self.placed(unit, source):
+                        break
                     self.taken[name] = Drawn(name, unit, stratum, size)
                     mine += 1
             wanted -= mine
@@ -153,6 +183,8 @@ class GroundA:
     retail: Mapping[str, RetailBuild]
     compiler: UnitCompiler
     sources: dict[str, bytes] = field(default_factory=dict)  # as they were when the wave began
+    caps: Mapping[str, tuple[str, str]] = field(default_factory=dict)
+    replayed: tuple[str, ...] = ()
     seconds: dict[str, float] = field(default_factory=dict)
     verify_ms: dict[str, tuple[float, ...]] = field(default_factory=dict)
     details: dict[str, str] = field(default_factory=dict)  # what kept each from a match, last
@@ -160,9 +192,8 @@ class GroundA:
     reports: dict[str, dict[str, VerifyReport]] = field(default_factory=dict)  # of the last match
 
     def tasks(self) -> list[FunctionTask]:
-        caps = self.adapter.preflight_mode_caps(self.root)
         return [
-            FunctionTask(name, unit=one.unit, mode_cap=caps.get(one.unit, (None, ""))[0])
+            FunctionTask(name, unit=one.unit, mode_cap=self.caps.get(one.unit, (None, ""))[0])
             for name, one in self.drawn.items()
         ]
 
@@ -250,14 +281,25 @@ class GroundA:
 def run_ground_a(workspace: Path, root: Path = BW1_ROOT) -> ProvingWaveResult:
     """`workspace` takes the snapshot and the ledger. The checkout is only read."""
     adapter = Bw1Adapter()
-    snapshot = freeze_headers(workspace, root, WAVE_ID)
+    retail = retail_builds(root, retail_binaries(root))
+    drawn = {one.symbol: one for one in draw_wave(root, retail)}
+    caps = adapter.preflight_mode_caps(root)
+    # LHVersion graduated in #2251. Exercise the real order exception from its
+    # last NonMatching configuration without downgrading the live checkout.
+    replayed = ()
+    if LHVERSION not in caps:
+        with short_temp_dir(f"ground-a:preflight:{workspace}") as old:
+            text = git(root, "show", "3f141d55c^:configure.py")
+            (old / "configure.py").write_text(text, encoding="utf-8")
+            previous = adapter.caps_for_config(root, old)
+            caps[LHVERSION] = previous[LHVERSION]
+            replayed = (LHVERSION,)
+    snapshot = freeze_headers(workspace, root, WAVE_ID, {one.unit for one in drawn.values()} - caps.keys())
     try:
-        retail = retail_builds(root, retail_binaries(root))
-        drawn = {one.symbol: one for one in draw_wave(root, retail)}
         sources = {one.unit: (root / "src" / one.unit).read_bytes() for one in drawn.values()}
         before = frozen_state(snapshot)
         with UnitCompiler(root, snapshot) as compiler:
-            ground = GroundA(root, adapter, drawn, retail, compiler, sources)
+            ground = GroundA(root, adapter, drawn, retail, compiler, sources, caps, replayed)
             script = ground.script()
             worker = SandboxedWorker(script, check=ground.check)
             started = time.perf_counter()
@@ -295,14 +337,13 @@ def judge_ground_a(ground: GroundA, entries: Mapping[str, LedgerEntry], workspac
         Claim(name, f"src/{ground.drawn[name].unit}", ground.reports[name]) for name in matched if name not in held
     ]  # fmt: skip
     texts = {claim.path: ground.source_of(claim.symbol) for claim in claims}
-    caps = ground.adapter.preflight_mode_caps(ground.root)
     compiled = lambda unit, build: ground.compiler.compile(unit, ground.sources[unit]).builds[build].data  # noqa: E731
     with short_temp_dir(f"dp-ground-a:{workspace}") as folder, ThreadPoolExecutor(1) as pool:
         blocked = pool.submit(lambda: {
             unit: mode_b_facts(judge_blocked_unit(ground.root, unit, why))
-            for unit, why in blockers(ground.root, caps).items()
+            for unit, why in blockers(ground.root, ground.caps).items()
         })  # fmt: skip
-        links = prepare_links(ground.root, folder, WINDOWS_BUILDS)
+        links = qualification_links(ground.root, folder)
         relinked = relink_with(links, folder)
         wave = ModeAWave(ground.root, ground.adapter, links, ground.retail, folder / "w", compiled)
         outcome = wave.judge(claims, texts)
@@ -326,11 +367,15 @@ def _result(
     hashes, macs = ground.adapter.check_sha1(ground.root), mac_references(ground.root)
     return ProvingWaveResult("ground-a", functions, wall, rebuilds, {
         "builds": len(WINDOWS_BUILDS),
+        "preflight_replayed": list(ground.replayed),
+        "preflight_live": sorted(ground.caps.keys() - set(ground.replayed)),
         "units": len({one.unit for one in ground.drawn.values()}),
         "compiles": ground.compiler.compiles,
         "asked_of_the_worker": sorted({turn.fn_id for turn in script.asked}),
         "mode_a": len(judged.mode_a.accepted),
         "mode_a_units": len({claim.path for claim in judged.mode_a.accepted}),
+        "mode_a_placeholders": {c.path: names for c in judged.mode_a.accepted
+                                if (names := placeholder_names(ground.source_of(c.symbol), c.symbol))},
         "mode_a_linked": bool(last and last[0].accepted and last[0].linked),
         "mode_a_hooks_skipped": list(last[0].skipped) if last else [],
         "mode_a_refused": dict(judged.mode_a.refused),

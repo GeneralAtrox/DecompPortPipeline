@@ -4,24 +4,32 @@ Nothing here writes into bw1-decomp, dolsdk2004 or SkiesOfArcadia, and nothing r
 """
 from __future__ import annotations
 
+import struct
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
+from statistics import median
+from time import perf_counter_ns
 
 import pytest
 
 from core.cleanroom import FORBIDDEN_REPOS, MARKER, CleanRoomViolation, assert_clean_room_path
 from core.stamp import short_temp_dir
+from formats import FormatError, load_binary
+from matching.fast_verify import verify_slice
 from matching.multi_ver import run_compiler
 from projects.bw1.adapter import LHDLL, LHVERSION
-from projects.bw1.holdout import run_ground_a
+from projects.bw1.holdout import STRATA as A_STRATA, run_ground_a
 from projects.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
 from projects.debug_pair import align_pair, build_pair, draft_starters, facts_of, right_pairs
 from projects.dtk_tools import objdiff_percent
-from projects.holdout import AGNOSTIC, is_proof, name_uses, scan_pipeline
+from projects.holdout import AGNOSTIC, is_proof, name_uses, placeholder_names, scan_pipeline
 from projects.mwcc import TYPES_HEADER, workspace_compiler
 from projects.skies_behaviour import CASES, behaviour
-from projects.skies_holdout import SDK_ROOT, SKIES_ROOT, Ground, align_dreamcast, run_ground_b
+from projects.skies_holdout import STRATA as B_STRATA, SDK_ROOT, SKIES_ROOT, Ground, align_dreamcast, run_ground_b
+from projects.skies_mwcc import mwcc_object
 from symbols.graph import is_placeholder
+from tests.binary_fixtures import Sec, Sym, elf_file, rel_file
 
 REPO = Path(__file__).resolve().parents[1]
 EXTERNAL = Path("C:/Projects/Phangrade/External")
@@ -56,6 +64,14 @@ def test_no_module_decides_by_a_projects_name():
 def test_plant_branch_on_a_projects_name(text):
     assert any(use.decides for use in name_uses(text, "core/planted.py"))
     assert name_uses('"""As in bw1."""\n', "core/prose.py") == []
+    assert not any(use.decides for use in name_uses('root = args.repo or Path("D:/bw1-decomp")', "core/a.py"))
+
+
+@pytest.mark.plant
+def test_sibling_placeholder_blocks_an_entire_unit():
+    source = 'void Real() {} // fn_12345678\nconst char *s = "field_0x44";\n'
+    assert placeholder_names(source, "Real") == []
+    assert placeholder_names(source + "void fn_12345678() {}\n", "Real") == ["fn_12345678"]
 
 
 # --- Ground A: bw1-decomp, five builds ---------------------------------------------------------
@@ -78,10 +94,16 @@ def _within_limits(result) -> None:
     metrics = result.metrics()
     assert metrics["functions"] == 50 and metrics["pch_rebuilds"] == 0 and metrics["capped_tokens"] == 0
     assert metrics["verify_ms_p95"] < VERIFY_LIMIT_MS and metrics["median_s_per_match"] < MATCH_LIMIT_S
+    assert metrics["max_s_per_match"] < MATCH_LIMIT_S
 
 
 def test_ground_a_wave(ground_a):
     _within_limits(ground_a)
+    assert Counter(f.stratum for f in ground_a.functions) == A_STRATA
+    live, replayed = ground_a.facts["preflight_live"], ground_a.facts["preflight_replayed"]
+    assert LHDLL in live and set(live + replayed) == {LHDLL, LHVERSION}
+    assert not set(live).intersection(replayed)
+    assert ground_a.facts["mode_a_placeholders"] == {}
     assert ground_a.facts["sha1"] == "50/50" and ground_a.facts["mac_sha1"] == "4/4"
     known = [f for f in ground_a.functions if f.stratum.startswith(("matching", "hidden"))]
     assert len(known) == 38 and all(f.is_match for f in known), ground_a.surprises
@@ -116,6 +138,45 @@ def test_ground_a_goes_through_the_real_judges(ground_a):
 # --- Ground B: GameCube, the real mwcceppc -----------------------------------------------------
 
 
+@pytest.mark.plant
+def test_ground_b_rel_slice_and_reference_verification(work):
+    code = struct.pack(">5I", 0x3C600000, 0x38630000, 0x48000001, 0x4E800020, 0x4E800020)
+    path = work / "module.rel"
+    path.write_bytes(rel_file(code, [(2, 6, 2, 8), (6, 4, 2, 8), (8, 10, 1, 16)]))
+    image = load_binary(path)
+    target = image.slice_va(0x100, 16, "f")
+    address = f"0x{image.sections[-1].va + 8:08X}"
+    assert [(r.offset, r.kind, r.target_name) for r in target.relocs] == [
+        (2, "R_PPC_ADDR16_HA", address), (6, "R_PPC_ADDR16_LO", address), (8, "R_PPC_REL24", "0x00000110")]
+    elapsed = []
+    for _ in range(100):
+        start = perf_counter_ns()
+        assert verify_slice(target, image.slice_va(0x100, 16, "f")).verified
+        elapsed.append((perf_counter_ns() - start) / 1e6)
+    print(f"\nREL 100 slice + verify, p50 {median(elapsed):.3f} ms, "
+          f"p95 {sorted(elapsed)[94]:.3f} ms, max {max(elapsed):.3f} ms")
+    assert max(elapsed) < VERIFY_LIMIT_MS
+    bad = replace(target.relocs[-1], target_name="0x00000104")
+    assert not verify_slice(target, replace(target, relocs=(*target.relocs[:-1], bad))).verified
+
+
+@pytest.mark.plant
+def test_ground_b_mwcc_halfword_sda21_requires_an_appropriate_instruction():
+    def obj(word):
+        section = Sec(".text", struct.pack(">I", word), 6, ((2, "x", 109, 0),))
+        data = bytearray(elf_file([section], [Sym("f", 1, is_function=True), Sym("x", 0)]))
+        # The shared synthetic ELF writer leaves sh_entsize blank. Fill in ELF32 sizes.
+        table, = struct.unpack_from(">I", data, 32)
+        for index, size in ((2, 16), (4, 12)):
+            struct.pack_into(">I", data, table + 40 * index + 36, size)
+        return mwcc_object(bytes(data))
+
+    site, = obj(0x80600000).relocs_by_section[1]
+    assert (site.kind, site.offset) == ("R_PPC_EMB_SDA21", 0)
+    with pytest.raises(FormatError, match="incompatible instruction"):
+        obj(0x48000001)
+
+
 @pytest.fixture(scope="module")
 def ground_b():
     needs(SKIES_ROOT, SDK_ROOT)
@@ -124,6 +185,11 @@ def ground_b():
 
 def test_ground_b_wave(ground_b):
     _within_limits(ground_b)
+    assert Counter(f.stratum for f in ground_b.functions) == B_STRATA
+    for prefix in ("game/", "sdk/"):
+        times = [ms for f in ground_b.functions if f.stratum.startswith(prefix) for ms in f.verify_ms]
+        print(f"{prefix} {len(times)} verifications, max {max(times):.3f} ms")
+        assert max(times) < VERIFY_LIMIT_MS
     facts = ground_b.facts
     assert facts["sha1"] == {"decomp/disc/main.dol": True} and facts["broken_control_refused"] is True
     kinds = {"R_PPC_REL24", "R_PPC_EMB_SDA21", "R_PPC_ADDR16_HA", "R_PPC_ADDR16_LO"}
@@ -165,8 +231,10 @@ def test_ground_b_objdiff_agrees_with_the_verdict(work):
 
 
 def test_ground_b_dreamcast_and_gamecube_align():
-    needs(SKIES_DC, SKIES_ROOT)
-    found = align_dreamcast(SKIES_DC)
+    track = next(SKIES_ROOT.glob("ISOs/Skies of Arcadia US/*CD1/track03.bin"), SKIES_DC)
+    program = SKIES_DC if SKIES_DC.is_file() else track
+    needs(program, SKIES_ROOT)
+    found = align_dreamcast(program)
     print("\n", found)
     assert found["checked"] >= 150 and found["correct"] / found["checked"] >= 0.99
 

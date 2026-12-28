@@ -17,7 +17,6 @@ from pathlib import Path
 from compilers.registry import is_available
 from core.stamp import hash_file
 from formats import FormatError, load_object
-from modes.matched_items import matched_items
 from modes.mode_a_linked import LinkedWave, LinkStep, Matched, hook_script
 from modes.mode_b_object import BlockerProvenance, ModeBVerdict, ObjectPair, judge_mode_b
 from projects.base import AdapterError
@@ -27,6 +26,7 @@ from projects.bw1.compile import RetailBuild
 from projects.bw1.data_lint import placed_in_headers
 from projects.bw1.mac_source import Source
 from projects.bw1.gates import WRITING
+from projects.bw1.labels import paired_items, paired_object
 from projects.bw1.layout import WINDOWS_BUILDS
 from projects.bw1.relink import LINKER, PROGRAM, BuildLink
 from projects.wave_judge import (
@@ -92,7 +92,7 @@ class ModeAWave:
         in those of the wave. A unit that the checkout has not split or compiled has nothing to lose."""
         found = {}
         for build in WINDOWS_BUILDS:
-            folder, items = self.root / "build" / build, set()
+            folder, items = self.links[build].root / "build" / build, set()
             for unit in self._objects(build, claims):
                 splits = [folder / "obj" / f"{unit}.o", *folder.glob(f"*/obj/{unit}.o")]
                 split = next((path for path in splits if path.is_file()), None)
@@ -100,7 +100,8 @@ class ModeAWave:
                 if split is None or not standing.is_file():
                     continue
                 made = self.folder / "compiled" / build / f"{unit}.o" if is_after else standing
-                items |= {f"{item} of {unit}" for item in matched_items(load_object(split, build), load_object(made, build))}
+                target = load_object(split, build)
+                items |= {f"{item} of {unit}" for item in paired_items(target, load_object(made, build))}
             found[build] = frozenset(items)
         return found
 
@@ -120,7 +121,9 @@ class ModeAWave:
             for build in WINDOWS_BUILDS:
                 self._object(build, unit)
                 compiled = load_object(self.folder / "compiled" / build / f"{unit}.o", build)
-                if faults := coff_findings(compiled, source, headers):
+                split = self.links[build].root / "build" / build / "obj" / f"{unit}.o"
+                target = load_object(split, build) if split.is_file() else None
+                if faults := coff_findings(compiled, source, headers, target=target):
                     raise AdapterError(f"{path}: {faults[0].text}")
         steps = tuple(self._step(build, claims) for build in WINDOWS_BUILDS)
         wave = self.adapter.linked_wave(self.root, WaveClaim(
@@ -234,12 +237,13 @@ def judge_blocked_unit(root: Path, unit: str, provenance: BlockerProvenance) -> 
     for build in WINDOWS_BUILDS:
         folder = root / "build" / build
         target, compiled = load_object(folder / module / "obj" / path, build), load_object(folder / "src" / path, build)
+        compiled = paired_object(target, compiled)
         names = [
             s.name for s in target.symbols
             if s.is_function and s.section_index and not s.name.startswith(_SPLIT_ONLY)
         ]  # fmt: skip
         expected[build] = frozenset(names)
-        for name in expected[build]:
+        for name in sorted(expected[build]):
             try:
                 pairs.append(ObjectPair(target.slice_symbol(name), compiled.slice_symbol(name)))
             except FormatError:
