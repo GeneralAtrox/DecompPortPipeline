@@ -23,7 +23,7 @@ from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry, load_registry
 from core.cleanroom import assert_clean_room_path
 from core.run_scope import compiler_timeout
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp, hash_file, short_temp_dir
 from formats import FormatError, ObjectUnit
 from formats.elf import MAGIC as ELF_MAGIC, parse_elf_object

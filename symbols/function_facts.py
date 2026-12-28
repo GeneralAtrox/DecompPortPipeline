@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Mapping, Protocol, Sequence
 
 from formats.base import BinaryImage, FormatError
-from symbols.rtti import Memory, extract_rtti
+from symbols.readers.rtti import Memory, extract_rtti
 
 MIN_STRING = 4
 _PLAIN_FLOATS = frozenset({0x00000000, 0x3F800000, 0xBF800000, 0x3F000000, 0x40000000})

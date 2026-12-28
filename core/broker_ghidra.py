@@ -22,7 +22,7 @@ from typing import Callable, Iterator, Protocol, Sequence
 
 from core.broker_zword import TOOL_ROOTS, ToolRefusedError, vet_binary, vet_tool
 from core.ghidra_server import SERVER
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.ram_brake import RamBrake, RamBrakeTimeoutError, SlotMeter
 from core.stamp import short_temp_dir
 

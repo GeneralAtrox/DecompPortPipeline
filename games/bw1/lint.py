@@ -30,8 +30,8 @@ if not __package__:  # run by its path: the folder above `projects` is what it i
 
 from core.schema import matching_prefix
 from core.stamp import short_temp_dir
-from modes.lint_text import Finding
-from modes.mode_a_lint import SOURCES, LintPolicy, LintReport, UnitManifest, lint_change
+from modes.mode_a.lint_text import Finding
+from modes.mode_a.lint import SOURCES, LintPolicy, LintReport, UnitManifest, lint_change
 from projects.base import AdapterError, GateCheck
 from games.bw1.change import Change
 from games.bw1.cli import BASE, add_bw1_commands

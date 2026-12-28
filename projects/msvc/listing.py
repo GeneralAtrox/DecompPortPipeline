@@ -13,7 +13,7 @@ from pathlib import Path
 
 from matching.multi_ver import CompileJob
 from projects.msvc.target import steady_name
-from symbols.map_reader import MSVC_NAME
+from symbols.readers.map import MSVC_NAME
 
 _APART = "/Ob0"  # puts no function into another
 _LISTING = "work.asm"

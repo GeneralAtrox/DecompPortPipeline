@@ -14,10 +14,10 @@ from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path, PurePosixPath
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.schema import FastVerifyResult
 from formats import FormatError, load_binary
-from modes.mode_a_linked import LinkedWave, Matched, ModeAVerdict, Runner, judge_mode_a
+from modes.mode_a.linked import LinkedWave, Matched, ModeAVerdict, Runner, judge_mode_a
 from projects.holdout import definition
 
 _MOST_ROUNDS = 6

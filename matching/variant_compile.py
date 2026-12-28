@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Literal, Protocol
 
-from core.c_phases import _BLANK, _SHARP, control_byte, plain_text, risky_readings
+from core.cxx.c_phases import _BLANK, _SHARP, control_byte, plain_text, risky_readings
 from core.cleanroom import (
     CleanRoomViolation,
     assert_clean_room_path,
@@ -23,7 +23,7 @@ from core.cleanroom import (
 )
 from core.run_scope import compiler_timeout
 from core.schema import SliceRecord
-from core.sealed_text import SealedText
+from core.worker.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import hash_file, short_temp_dir
 from formats import BinaryImage, FormatError, ObjectUnit, load_object
@@ -98,7 +98,7 @@ class MatchGoal:
     def compiled_name(self, unit: ObjectUnit) -> str:
         if not self.resolve_decoration or self.symbol.startswith("?"):
             return self.symbol
-        from matching.permuter_batch import symbol_of
+        from matching.doctor.permuter_batch import symbol_of
         return symbol_of(unit, re.escape(self.symbol))
 
     def verify(self, unit: ObjectUnit, compiled_symbol: str | None = None) -> VerifyReport:

@@ -10,7 +10,7 @@ from core.cleanroom import assert_clean_room_path
 from formats.object_unit import ObjectUnit
 from formats.ps2 import Ps2Program, symbol_image
 from matching.ps2.verify import REFUSED, Problem, Verdict, known_names, verify_function
-from modes.mode_a_lint import lint_source
+from modes.mode_a.lint import lint_source
 from symbols.ps2.functions import list_functions
 
 LINT = "lint"

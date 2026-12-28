@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from core.c_phases import risky_readings
-from core.header_mock import mock_compiler
-from core.header_snapshot import SnapshotError, compile_against_snapshot, create_snapshot
-from core.recheck_plants import CONTROLS, FAULTS, RecheckProject
+from core.cxx.c_phases import risky_readings
+from core.headers.mock import mock_compiler
+from core.headers.snapshot import SnapshotError, compile_against_snapshot, create_snapshot
+from core.headers.recheck_plants import CONTROLS, FAULTS, RecheckProject
 from core.stamp import short_temp_dir
 from matching.bench_5ver import BW1, SOURCE
 from matching.bench_headers import (

@@ -10,7 +10,7 @@ import re
 from collections.abc import Iterator, Sequence
 from functools import cached_property
 
-from modes.lint_text import Word
+from modes.mode_a.lint_text import Word
 from projects.x360.used import NAME
 from projects.x360.vector_statements import (
     BESIDE, CALLS, CLASS, CONTROL, CV, DECLARATIONS, IN_EXPRESSION, ONLY_IF, QUALIFIERS, SPECIFIERS, VALUES, Statements,

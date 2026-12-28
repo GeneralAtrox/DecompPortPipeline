@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from modes.mode_a_lint import LintPolicy
+from modes.mode_a.lint import LintPolicy
 from projects.base import get_adapter
 from games.bw1.layout import BW1_ROOT
 

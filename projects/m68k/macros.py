@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import Iterable, NamedTuple
 
 from matching.m68k.header import HEADER
-from modes.lint_text import CONTROL, Finding, comments, words_of
+from modes.mode_a.lint_text import CONTROL, Finding, comments, words_of
 
 DIRECTIVE = re.compile(r"[ \t]*#[ \t]*(\w*)")
 KEYWORDS = CONTROL | frozenset(

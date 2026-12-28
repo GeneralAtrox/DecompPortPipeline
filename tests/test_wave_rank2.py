@@ -12,26 +12,27 @@ from unittest.mock import Mock, patch
 import pytest
 
 import dp
-from core import process_share, wave_check, wave_stamp
+from core import process_share
+from core.wave import check as wave_check, stamp as wave_stamp
 from core.broker import BrokerAnalysis
 from core.broker_zword import ZwordDecompResult
 from core.filelock import read_json, write_json
-from core.header_snapshot import SnapshotError, assert_intact, create_snapshot
-from core.orch import Orchestrator
-from core.orch_matched import RetryLater
-from core.orch_support import read_ledger
-from core.orch_types import FunctionTask, Hooks, Prepared
-from core.prepare import OUTPUT, prepare
-from core.prepare_inputs import unit_manifest
-from core.prepare_plants import scoped_plants
+from core.headers.snapshot import SnapshotError, assert_intact, create_snapshot
+from core.wave.orch import Orchestrator
+from core.wave.orch_matched import RetryLater
+from core.wave.orch_support import read_ledger
+from core.wave.orch_types import FunctionTask, Hooks, Prepared
+from core.onboard.prepare import OUTPUT, prepare
+from core.onboard.prepare_inputs import unit_manifest
+from core.onboard.prepare_plants import scoped_plants
 from core.ram_brake import RamBrakeTimeoutError
-from core.sandbox import CheckResult
-from core.wave_calibrate import CalibrationError, calibrate
-from core.wave_calibrate_plants import calibration_plants, dead_end_plants
-from core.wave_plants import snapshot_plants
-from core.wave_project import load_wave, wave_hooks
-from core.worker_policy import STRICT
-from matching.doctor_fixtures import has_msvc
+from core.worker.sandbox import CheckResult
+from core.wave.calibrate import CalibrationError, calibrate
+from core.wave.calibrate_plants import calibration_plants, dead_end_plants
+from core.wave.wave_plants import snapshot_plants
+from core.wave.project import load_wave, wave_hooks
+from core.worker.policy import STRICT
+from matching.doctor.doctor_fixtures import has_msvc
 from matching.fast_verify import verify_slice
 from matching.multi_ver import CompilerUnavailable
 from matching.plants import _record, embedded_table
@@ -251,8 +252,8 @@ def test_calibration_outcomes_through_cli(work, capsys, case, code):
         check.side_effect = OSError("read failed")
     brake = patch("core.ram_brake.RamBrake.admit", side_effect=RamBrakeTimeoutError("busy"))
     with (
-        patch("core.wave_project.load_wave", return_value=(work, {"f": SimpleNamespace(task=task)}, [])),
-        patch("core.wave_project.wave_hooks", return_value=hooks),
+        patch("core.wave.project.load_wave", return_value=(work, {"f": SimpleNamespace(task=task)}, [])),
+        patch("core.wave.project.wave_hooks", return_value=hooks),
         brake if case == "ram" else nullcontext(),
     ):
         assert dp.main(["wave", "--project", str(work)]) == code
@@ -262,8 +263,8 @@ def test_calibration_outcomes_through_cli(work, capsys, case, code):
 
 
 def test_wave_calibration_cli_exit_and_explicit_skip(work, capsys):
-    with patch("core.wave_project.load_wave", return_value=(work, {}, [])), patch(
-        "core.orch.calibrate", side_effect=CalibrationError("calibration failed")
+    with patch("core.wave.project.load_wave", return_value=(work, {}, [])), patch(
+        "core.wave.orch.calibrate", side_effect=CalibrationError("calibration failed")
     ):
         args = ["wave", "--project", str(work)]
         assert dp.main(args) == 2

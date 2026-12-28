@@ -29,9 +29,9 @@ from matching.m68k.spec import M68kRoutineSpec
 from matching.m68k.trace import Original, Reader, Reading, explained
 from matching.m68k.vectors import start_of, synthesize_m68k_vectors
 from matching.m68k.vint import VINT
-from modes.mode_c_mutants import EquivalentTag, Mutant, draw
-from modes.mode_c_oracle import MAX_MUTANTS, CandidateError, Failure, Fill, OracleError, OracleReport, judge_mode_c
-from modes.mode_c_vectors import Trace, Vector
+from modes.mode_c.mutants import EquivalentTag, Mutant, draw
+from modes.mode_c.oracle import MAX_MUTANTS, CandidateError, Failure, Fill, OracleError, OracleReport, judge_mode_c
+from modes.mode_c.vectors import Trace, Vector
 from projects.m68k.lint import lint_m68k_source
 
 FILLS: tuple[Fill, ...] = ("zero", "junk")

@@ -23,7 +23,7 @@ from core.filelock import (
 )
 from core.schema import FastVerifyResult, RelocSite, SliceRecord
 from core.stamp import compiler_identity_stamp, hash_file, hash_tree, verdict_key
-from core.verdict_memo import VerdictMemo
+from core.wave.verdict_memo import VerdictMemo
 
 PROCESSES = 8
 UPDATES = 200

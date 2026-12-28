@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 from core.cleanroom import assert_clean_room_path
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.stamp import hash_tree, short_temp_dir
 from projects.base import AdapterError
 from games.bw1.change import Change, commit_id

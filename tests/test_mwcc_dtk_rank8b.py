@@ -10,7 +10,7 @@ from formats.nintendo import ARCH
 from projects.base import AdapterError
 from projects.dtk.layout import compiler_id, read_layout
 from projects.dtk.adapter import DtkAdapter
-from symbols.debug_fixtures import build_elf
+from symbols.readers.debug_fixtures import build_elf
 
 
 def _comment(comment):

@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from formats.base import BinaryImage, SectionView
 from symbols.cold.code import ColdImage
 from symbols.cold.emit import check_program, compile_header, emit_cold_header, identifiers

@@ -138,7 +138,7 @@ def execution_faults(path: str, tree: ast.AST) -> list[str]:
         name = names.get(id(call.func), "")
         where = f"{path}:{call.lineno}"
         if RUNNER.search(name) or EXEC_RUNNER.search(name):
-            if path == "core/sandbox_exec.py" and name == "subprocess.Popen":
+            if path == "core/worker/sandbox_exec.py" and name == "subprocess.Popen":
                 continue
             errors.append(f"{where}: use SandboxExec for {name}")
         if name.startswith("tempfile."):

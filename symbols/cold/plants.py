@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
-from core.prepare_types import Types
+from core.onboard.prepare_types import Types
 from core.stamp import short_temp_dir
 from symbols.cold.batch_plants import plant_batches
 from symbols.cold.branch_plants import plant_branches

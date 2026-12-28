@@ -6,12 +6,12 @@ import pytest
 import dp
 from compilers.registry import load_registry
 from core.filelock import write_json
-from core.indexed_plants import ps2_fixture, win_tables
-from core.prepare import prepare
+from core.onboard.indexed_plants import ps2_fixture, win_tables
+from core.onboard.prepare import prepare
 from core.schema import PROJECT_SCHEMA, BinarySpec, BuildSpec, ProjectConfig
-from core.wave_check import check_builds, read_spec
-from core.wave_project import compile_flags, load_wave, wave_hooks
-from matching.doctor import rules_for
+from core.wave.check import check_builds, read_spec
+from core.wave.project import compile_flags, load_wave, wave_hooks
+from matching.doctor.doctor import rules_for
 from matching.multi_ver import compiler_environment
 from matching.variant_compile import CompilerBackend
 from symbols.ps2.fixture import BASE
@@ -23,7 +23,7 @@ def test_indexed_plants():
 
 
 def test_command_limits_and_handoff():
-    from core.indexed_plants import command_session
+    from core.onboard.indexed_plants import command_session
 
     read = "import json,sys; data=json.load(sys.stdin); assert 'work.cpp' in data['prompt']; "
     answer = "print(json.dumps(dict(source='int f(){return 3;}',tokens=7)))"
@@ -43,7 +43,7 @@ def test_command_limits_and_handoff():
     "print('{\"source\":\"#include <../x.h>\", \"tokens\":10}')",
 ])
 def test_command_tamper(script):
-    from core.indexed_plants import command_session
+    from core.onboard.indexed_plants import command_session
 
     result = command_session(script)
     assert result.outcome == "TAMPER" and result.handoff is None and not result.accepted
@@ -51,7 +51,7 @@ def test_command_tamper(script):
 
 
 def test_command_rejects_oversize_before_json_or_check():
-    from core.indexed_plants import command_session
+    from core.onboard.indexed_plants import command_session
 
     result = command_session("print('a'*200000)")
     assert result.outcome == "TOKEN_CAP" and result.attempts == 1 and not result.tried

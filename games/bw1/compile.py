@@ -15,13 +15,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TypeVar
 
-from core.header_compile import HeaderCompiler
-from core.header_escape import include_folders
-from core.header_snapshot import PchSource, create_snapshot, frozen, load_snapshot
+from core.headers.compile import HeaderCompiler
+from core.headers.escape import include_folders
+from core.headers.snapshot import PchSource, create_snapshot, frozen, load_snapshot
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
-from core.unit_lines import aligned
-from core.worker_expansion import expansion_refusal
+from core.cxx.unit_lines import aligned
+from core.worker.expansion import expansion_refusal
 from formats import FormatError, ObjectUnit, load_binary, load_object
 from matching.bench_5ver import compile_job
 from matching.bench_headers import mapped_job

@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.cleanroom import assert_clean_room_path
 from core.filelock import atomic_write_bytes
 from core.ram_brake import RamBrake, SlotMeter

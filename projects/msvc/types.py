@@ -11,13 +11,13 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from functools import cached_property
 
-from core.type_records import RecordReader
+from core.headers.type_records import RecordReader
 from formats.base import SymbolDef
 from formats.object_unit import ObjectUnit
 from projects.msvc.elements import Held, function_of, row_of
 from projects.msvc.target import steady_name
-from symbols.debug_model import DebugFormatError
-from symbols.pdb_types import name_at, records_in
+from symbols.readers.debug_model import DebugFormatError
+from symbols.readers.pdb_types import name_at, records_in
 
 _SYMBOLS, _TYPES = ".debug$S", ".debug$T"
 _VARIABLES = (0x1007, 0x1008)  # `static` ones, and all others

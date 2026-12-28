@@ -13,7 +13,7 @@ from typing import TypeVar
 import psutil
 
 from core.config import load_config
-from core.sandbox_exec import heavy_slot
+from core.worker.sandbox_exec import heavy_slot
 from core.ram_brake import RamBrake, format_ram_pressure
 
 CONFIG = Path(__file__).resolve().parents[1] / "config.json"

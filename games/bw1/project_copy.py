@@ -18,7 +18,7 @@ from functools import cached_property
 from pathlib import Path, PureWindowsPath
 
 from core.run_scope import compiler_timeout
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from formats.archive import archive_members
 from projects.base import AdapterError
 from projects.ninja_graph import Edge, edge_key, read_graph

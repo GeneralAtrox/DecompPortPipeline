@@ -68,14 +68,14 @@ ARRAYS = {
 
 
 def compilers() -> list[str]:
-    from matching.doctor_fixtures import MWCC_ROOT, MWCC_VERSIONS
+    from matching.doctor.doctor_fixtures import MWCC_ROOT, MWCC_VERSIONS
 
     return [v for v in MWCC_VERSIONS if any(MWCC_ROOT.glob(f"compilers-*/GC/{v}/mwcceppc.exe"))]
 
 
 @lru_cache(maxsize=None)
 def _compiled(version: str, source: str) -> ObjectUnit:
-    from matching.doctor_fixtures import MWCC_FLAGS, MWCC_ROOT
+    from matching.doctor.doctor_fixtures import MWCC_FLAGS, MWCC_ROOT
     from matching.multi_ver import Toolchain
     from matching.variant_compile import CompilerBackend
 
@@ -85,7 +85,7 @@ def _compiled(version: str, source: str) -> ObjectUnit:
 
 def _function(version: str, source: str, section: str) -> SliceRecord:
     """`f` as compiled, with what it refers to in the section of that name."""
-    from matching.permuter_batch import symbol_of
+    from matching.doctor.permuter_batch import symbol_of
 
     unit = _compiled(version, source)
     sections = tuple(

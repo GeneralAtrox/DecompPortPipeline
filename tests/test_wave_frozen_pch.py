@@ -6,10 +6,10 @@ import json
 
 import pytest
 
-from core.onboard import open_workspace
-from core.wave_check import check_builds
-from core.wave_project import load_wave
-from matching.doctor_fixtures import has_msvc
+from core.onboard.onboard import open_workspace
+from core.wave.check import check_builds
+from core.wave.project import load_wave
+from matching.doctor.doctor_fixtures import has_msvc
 from tests.binary_fixtures import COFF_TEXT, Sec, pe_file
 from tests.test_phase4_cli import CASE, project, run
 

@@ -15,7 +15,7 @@ from formats import FormatError, ObjectUnit, load_binary
 from formats.base import SymbolDef
 from matching.reloc_compare import stated_address, without_local_index
 from projects.msvc.layout import LinkedProgram
-from symbols.debug_model import DebugSymbol
+from symbols.readers.debug_model import DebugSymbol
 
 FUNCTION_ALIGN = 16
 _NOP, _INT3 = b"\x90", b"\xcc"  # what linkers and compilers fill the space between functions with

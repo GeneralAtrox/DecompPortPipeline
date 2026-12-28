@@ -18,16 +18,16 @@ from typing import Callable, Literal, Mapping, Sequence
 
 import capstone
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from arch import ArchError
 from core.cleanroom import assert_clean_room_path
-from core.object_audit import extra_definition
+from core.worker.object_audit import extra_definition
 from core.run_scope import compiler_timeout
 from core.schema import SliceRecord
-from core.sealed_text import SealedText, TamperError
+from core.worker.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import compiler_identity_stamp, hash_file, short_temp_dir, verdict_key
-from core.verdict_memo import VerdictMemo
+from core.wave.verdict_memo import VerdictMemo
 from formats import FormatError, load_object
 from matching.fast_verify import VerifyReport, verify_slice
 
@@ -42,12 +42,13 @@ _COMPILER_VARIABLES = frozenset(
 _OUTPUT_TAIL = 2000
 # The files of `core` that decide what counts as a match.
 _JUDGES = (
-    "schema", "c_phases", "object_audit", "sealed_text", "wave_check", "worker_expansion",
-    "worker_policy", "source_definitions", "windows_names", "wave_headers", "header_escape",
-    "definition_scan", "declarators", "head_tokens", "head_angles", "symbol_scopes", "unit_text",
-    "unit_lock", "unit_lines", "header_opened", "overloads", "open_types", "symbol_types", "written_types",
-    "written_scopes", "written_names", "written_heads", "written_numbers", "written_parts",
-    "written_places", "special_types", "tied_types",
+    "schema", "cxx/c_phases", "worker/object_audit", "worker/sealed_text", "wave/check",
+    "worker/expansion", "worker/policy", "cxx/source_definitions", "worker/windows_names",
+    "wave/headers", "headers/escape", "cxx/definition_scan", "cxx/declarators", "cxx/head_tokens",
+    "cxx/head_angles", "cxx/symbol_scopes", "cxx/unit_text", "wave/unit_lock", "cxx/unit_lines",
+    "headers/opened", "cxx/overloads", "cxx/open_types", "cxx/symbol_types", "cxx/written_types",
+    "cxx/written_scopes", "cxx/written_names", "cxx/written_heads", "cxx/written_numbers",
+    "cxx/written_parts", "cxx/written_places", "cxx/special_types", "cxx/tied_types",
 )  # fmt: skip
 
 
@@ -154,7 +155,7 @@ def verifier_stamp() -> str:
     digest = hashlib.sha256(f"capstone {capstone.__version__}".encode())
     files = [REPO / "core" / f"{name}.py" for name in _JUDGES]
     for name in ("arch", "formats", "matching"):
-        files += (REPO / name).glob("*.py")
+        files += (REPO / name).rglob("*.py")
     for path in sorted(files):
         digest.update(f"{path.relative_to(REPO).as_posix()} {hash_file(path)}\n".encode())
     return digest.hexdigest()

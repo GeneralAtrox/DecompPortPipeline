@@ -9,14 +9,14 @@ import pytest
 
 from core.cleanroom import CleanRoomViolation
 from core.run_scope import compiler_timeout
-from symbols import debug_fixtures as fixtures
-from symbols.debug_readers import read_debug_file
-from symbols.rtc_rtti_asserts import (
+from symbols.readers import debug_fixtures as fixtures
+from symbols.readers.debug_readers import read_debug_file
+from symbols.readers.rtc_rtti_asserts import (
     extract_metadata, rtc_frames, run_debug_rtc_plants, source_references,
 )  # fmt: skip
-from symbols.rtti import extract_rtti
-from symbols.stabs_mdebug import Stab, read_stabs
-from symbols.debug_model import Collector
+from symbols.readers.rtti import extract_rtti
+from symbols.readers.stabs_mdebug import Stab, read_stabs
+from symbols.readers.debug_model import Collector
 
 PHANGRADE = Path("C:/Projects/Phangrade")
 BW1 = Path("D:/bw1-decomp")

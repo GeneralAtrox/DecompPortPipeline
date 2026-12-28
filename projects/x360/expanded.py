@@ -12,10 +12,10 @@ import re
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 
-from core.worker_policy import expanded_refusal
-from modes.lint_code import identifiers
-from modes.lint_text import Finding, blanked, joined, line_of
-from modes.mode_a_lint import ANY_COPY, ANY_COPY_TEXT, LintPolicy, lint_source
+from core.worker.policy import expanded_refusal
+from modes.mode_a.lint_code import identifiers
+from modes.mode_a.lint_text import Finding, blanked, joined, line_of
+from modes.mode_a.lint import ANY_COPY, ANY_COPY_TEXT, LintPolicy, lint_source
 from projects.x360.bodies import casts_in
 from projects.x360.lint import DUPLICATE_TYPE, RAW_BYTES, header_bans, hidden_code, placeholders, type_names
 from projects.x360.macros import TextTooLarge

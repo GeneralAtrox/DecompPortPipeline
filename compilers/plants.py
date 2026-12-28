@@ -8,16 +8,16 @@ import struct
 from compilers import mwcc
 from compilers.clues import Clue, CompilerFingerprint, combine
 from compilers.fingerprint import fingerprint_functions, fingerprint_image
-from compilers.msvc6 import RTM_SP3
-from compilers.msvc_modern import ltcg_probe
-from compilers.rich import compilers_in
+from compilers.msvc.msvc6 import RTM_SP3
+from compilers.msvc.modern import ltcg_probe
+from compilers.msvc.rich import compilers_in
 from compilers.sh2.drivers import FIXED_FLAGS, Sh2Compiler, check_flags
 from compilers.x360.probe import probe_program
 from core.schema import RelocSite, SliceRecord
 from formats.xbox_xbe_xex import parse_xex
 from formats.xenon_pe import parse_xenon_pe
 from matching.x360.forged import BODY_VA, forged_pe, wrap_xex
-from symbols.debug_fixtures import build_elf, image
+from symbols.readers.debug_fixtures import build_elf, image
 from symbols.plant_report import PlantReport, judge_plants
 
 _CALL = b"\xe8\0\0\0\0"

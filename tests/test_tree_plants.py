@@ -15,7 +15,7 @@ import pytest
 from core.filelock import FileLock, lock_path_for, read_json, write_json
 from core.schema import FastVerifyResult, SchemaError
 from core.stamp import hash_tree
-from core.verdict_memo import VerdictMemo
+from core.wave.verdict_memo import VerdictMemo
 
 EXACT = {
     "build_id": "B1",

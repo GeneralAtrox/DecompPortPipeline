@@ -16,8 +16,8 @@ from formats.base import FormatError
 from formats.coff_debug import declared_variables, variable_records
 from formats.object_unit import ObjectUnit
 from formats.xenon_pe import XenonImage, parse_xenon_pe
-from symbols.pdb_msf import MsfFile
-from symbols.pdb_reader import _modules, _old_or_new_dbi
+from symbols.readers.pdb_msf import MsfFile
+from symbols.readers.pdb import _modules, _old_or_new_dbi
 
 _FUNCTION = re.compile(r"^ [0-9a-f]{4}:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8}) f ", re.M | re.I)
 _MOST_PADDING = 7

@@ -15,17 +15,17 @@ from typing import Any, NamedTuple
 
 from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError, loads_json, require
-from core.onboard import OUTPUT, Binary, binary_key, open_binary, placed
-from core.onboard_symbols import SYMBOLS_SCHEMA
+from core.onboard.onboard import OUTPUT, Binary, binary_key, open_binary, placed
+from core.onboard.symbols import SYMBOLS_SCHEMA
 from core.schema import BuildSpec, load_project, project_path
 from formats import BinaryImage, FormatError, ObjectUnit, load_binary, load_object
 from formats.base import READ_ONLY_NAMES, WRITABLE_NAMES
 from matching.address_proof import KnownSymbols, Place
 from matching.linked_target import LinkedTarget
 from matching.reloc_compare import is_named
-from symbols.debug_model import DebugExtraction, DebugSymbol
-from symbols.debug_readers import read_debug_file
-from symbols.map_reader import parse_map
+from symbols.readers.debug_model import DebugExtraction, DebugSymbol
+from symbols.readers.debug_readers import read_debug_file
+from symbols.readers.map import parse_map
 
 _MAPS = {"msvc_map", "mwcc_map", "sn_map", "symbols_txt", "smap", "vita_binmap"}
 _ANCHORS = {"_SDA_BASE_", "_SDA2_BASE_"}  # they are 0x8000 into the section that they are listed in
@@ -263,7 +263,7 @@ def project_inputs(
     if not symbols:
         return image, None
     if listed is None and build.function_inputs is not None and build.format == "pe" and target is None:
-        from core.indexed_inputs import open_build
+        from core.onboard.indexed_inputs import open_build
         indexed = open_build(root, build)[0].indexed
         return image, SymbolTable.of((r["name"], va, r["size"]) for va, r in indexed.items())
     hint = build.binaries[index].symbols_path or (build.symbols_hint if index == 0 else None)

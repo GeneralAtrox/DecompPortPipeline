@@ -161,7 +161,7 @@ def _sh4_offsets(*words: int, base: int = 0x8C010000) -> set[int]:
 
 
 def run_range_plants() -> PlantReport:
-    from core.onboard_symbols import _Unifier
+    from core.onboard.symbols import _Unifier
 
     image = _xenon()
     expected = {TEXT_VA + at: size for at, size in ((0, 8), (8, 28), (36, 8), (44, 8), (60, 8), (68, 8))}

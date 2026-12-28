@@ -11,7 +11,7 @@ from capture.store import MemoryImage, Recording
 from core.codec import require
 from formats.base import BinaryImage
 from formats.pe_coff import parse_pe
-from symbols.rtti import extract_rtti
+from symbols.readers.rtti import extract_rtti
 
 _WORD = struct.Struct("<I")
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from compilers.fingerprint import fingerprint_file, fingerprint_functions, fingerprint_object
-from compilers.msvc6 import RTM_SP3, functions_of
+from compilers.msvc.msvc6 import RTM_SP3, functions_of
 from compilers.registry import CompilerRegistry, RemoteMachine, load_registry
 from core.codec import SchemaError
 from core.cleanroom import CleanRoomViolation

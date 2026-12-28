@@ -5,7 +5,7 @@ import struct
 from typing import Mapping
 
 from symbols.function_facts import Extractor, Notes
-from symbols.rtti import Memory
+from symbols.readers.rtti import Memory
 
 _LOGICAL = frozenset({20, 21, 23, 25, 26, 27, 28, 29, 31})  # these put the result in rA
 _INTO_FLOAT_OR_MEMORY = frozenset({36, 37, 38, 39, 44, 45, 47, *range(48, 56)})

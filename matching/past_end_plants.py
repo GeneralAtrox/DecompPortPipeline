@@ -13,7 +13,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import NamedTuple
 
-from core.onboard_symbols import SYMBOLS_SCHEMA
+from core.onboard.symbols import SYMBOLS_SCHEMA
 from core.schema import RelocSite, SliceRecord
 from core.stamp import short_temp_dir
 from matching.fast_verify import VerifyReport, verify_slice

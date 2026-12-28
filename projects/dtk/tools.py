@@ -10,7 +10,7 @@ import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from compilers.registry import CompilerRegistry, load_registry
 from core.run_scope import compiler_timeout
 from matching.linked_target import READ_ONLY_NAMES, WRITABLE_NAMES

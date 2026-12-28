@@ -4,7 +4,7 @@ from dataclasses import replace
 import pytest
 
 from core.broker import BrokerAnalysis
-from core.prepare_inputs import ProgramNames
+from core.onboard.prepare_inputs import ProgramNames
 from formats.base import BinaryImage, SectionView
 from matching.dossier import DossierInput, build_dossier, prepare_function
 

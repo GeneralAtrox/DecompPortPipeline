@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from typing import Collection, Iterator, Sequence
 
-from core.header_parse import closing_brace, squeeze, without_comments
+from core.headers.parse import closing_brace, squeeze, without_comments
 from matching.cxx_source import FunctionSource, SourceError
 
 MAX_NEIGHBOR_BYTES = 700

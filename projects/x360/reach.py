@@ -9,7 +9,7 @@ import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
-from modes.lint_text import Word, line_of, words_of
+from modes.mode_a.lint_text import Word, line_of, words_of
 from projects.x360.macros import TextTooLarge, definitions, flag_macros
 from projects.x360.pieces import Piece, pieces_of
 from projects.x360.text import Whole, readings, with_headers

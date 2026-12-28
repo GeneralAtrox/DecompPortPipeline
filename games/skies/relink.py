@@ -15,8 +15,8 @@ from core.run_scope import compiler_timeout
 from core.stamp import hash_file
 from formats import FormatError, ObjectUnit, load_object
 from matching.fast_verify import verify_object_against_target
-from modes.mode_a_linked import LinkedWave, LinkStep, Matched, hash_problems
-from modes.mode_a_lint import UnitManifest
+from modes.mode_a.linked import LinkedWave, LinkStep, Matched, hash_problems
+from modes.mode_a.lint import UnitManifest
 from projects.base import AdapterError, GateCheck
 from projects.dtk.tools import DTK, toolchain
 from projects.wave_judge import (

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Hashable, Iterable, Mapping, Sequence
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from formats import ObjectUnit, load_object
 from matching.m68k.answers import Answers, Place, Results
 from matching.m68k.bus import ROM_LIMIT
@@ -30,8 +30,8 @@ from matching.m68k.runner import FULL, HEAD_WORDS, HUNG, MOST_WORDS, RUNNER
 from matching.m68k.spec import VintSpec
 from matching.m68k.vectors import JUNK_RAM, OTHER_SP, ZERO_RAM, Start
 from matching.m68k.vint import played, vint_words
-from modes.lint_text import blanked, functions, joined, views
-from modes.mode_c_oracle import CandidateError, OracleError
+from modes.mode_a.lint_text import blanked, functions, joined, views
+from modes.mode_c.oracle import CandidateError, OracleError
 
 RUN_LIMIT_S = 60.0
 _HEAD = 9  # words before the ranges

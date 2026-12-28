@@ -79,7 +79,7 @@ def _plants(args: argparse.Namespace) -> int:
 
 def _equivalents(path: str | None) -> list:
     from core.codec import load_json_file, require
-    from modes.mode_c_mutants import EquivalentTag
+    from modes.mode_c.mutants import EquivalentTag
 
     rows = load_json_file(path) if path else []
     names = {"mutant_id", "reason", "tagged_by"}

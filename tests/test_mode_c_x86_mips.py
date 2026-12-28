@@ -9,12 +9,12 @@ import pytest
 
 from core.broker_zword import ZWORD_DEFAULT
 from core.schema import RelocSite
-from modes.mode_c_cli import Backend32, Decoder, add_mode_c_command, behavioral_verdict, linked_object, run_mode_c
-from modes.mode_c_mips import linked_mips, locations
-from modes.mode_c_oracle import OracleError, judge_mode_c
-from modes.mode_c_vectors import Parameter, Vector
-from modes.mode_c_x86 import BUFFER, Contract, Frame, Stub
-from modes.plants_mode_c_x86_mips import HELPER, VA, mips, x86
+from modes.mode_c.cli import Backend32, Decoder, add_mode_c_command, behavioral_verdict, linked_object, run_mode_c
+from modes.mode_c.mips import linked_mips, locations
+from modes.mode_c.oracle import OracleError, judge_mode_c
+from modes.mode_c.vectors import Parameter, Vector
+from modes.mode_c.x86 import BUFFER, Contract, Frame, Stub
+from modes.mode_c.plants_mode_c_x86_mips import HELPER, VA, mips, x86
 from tests.binary_fixtures import COFF_TEXT, Sec, Sym, coff_object, elf_file
 
 requires_zword = pytest.mark.skipif(not ZWORD_DEFAULT.is_file(), reason="needs Zword 0.2.3")

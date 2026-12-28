@@ -16,8 +16,8 @@ from pathlib import Path
 
 import pytest
 
-from modes.mode_a_linked import _hook_command
-from modes.mode_a_linked import run_tool as run_hook
+from modes.mode_a.linked import _hook_command
+from modes.mode_a.linked import run_tool as run_hook
 from games.bw1.gates import BUNDLED, run_tool, static_checks, wave_hooks
 from games.bw1.layout import BW1_ROOT
 from games.bw1.mac_symbols import MAC_BINARY, code_base

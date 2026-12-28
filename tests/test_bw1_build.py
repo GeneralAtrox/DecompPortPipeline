@@ -5,9 +5,9 @@ from unittest.mock import patch
 
 import pytest
 
-from core.header_opened import preprocessed
-from core.header_snapshot import create_snapshot
-from core.onboard import open_binary
+from core.headers.opened import preprocessed
+from core.headers.snapshot import create_snapshot
+from core.onboard.onboard import open_binary
 from core.schema import ProjectConfig
 from matching.multi_ver import run_compiler
 from projects.base import AdapterError

@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import pytest
 
-from core.orch import Orchestrator
-from core.orch_types import FunctionTask, Hooks, Prepared
-from core.sandbox import CheckResult, TamperError, WorkerRequest, WorkerSandbox
+from core.wave.orch import Orchestrator
+from core.wave.orch_types import FunctionTask, Hooks, Prepared
+from core.worker.sandbox import CheckResult, TamperError, WorkerRequest, WorkerSandbox
 from projects.base import MODE_B
 from projects.worker_adapter import MAX_CHECKS, SandboxedWorker, ScriptedRunner, ScriptedTurn
 from projects.worker_adapter import TokenBudgetError, ToolRefused, load_script

@@ -10,8 +10,8 @@ import pytest
 
 from formats import load_object
 from formats.coff_object import parse_coff_object
-from modes.mode_a_lint import LintPolicy, lint_source
-from modes.mode_a_linked import item_problems
+from modes.mode_a.lint import LintPolicy, lint_source
+from modes.mode_a.linked import item_problems
 from games.bw1.coff_data import coff_findings
 from games.bw1.data_lint import is_folded, lint_bw1_data, placed_in
 from games.bw1.gate_plants import _SCAN_TOOL

@@ -6,18 +6,18 @@ from pathlib import Path
 
 import pytest
 
-from compilers.ltcg_reduced import ReducedImage, link_command, link_reduced
+from compilers.msvc.ltcg_reduced import ReducedImage, link_command, link_reduced
 from compilers.registry import load_registry
 from compilers.x360.drivers import find_compiler, staged
 from core.cleanroom import CleanRoomViolation
 from core.run_scope import plant_run
-from core.sandbox_exec import SandboxExec
-from core.wave_project import compile_flags
+from core.worker.sandbox_exec import SandboxExec
+from core.wave.project import compile_flags
 from formats.base import FormatError
 from formats.coff_object import parse_coff_object
-from matching.ltcg_caveats import check_reduced, compare_callees
-from matching.ltcg_signatures import signature_scan, signatures_match
-from matching.thunk_triggers import thunk_body, thunk_trigger
+from matching.win32.ltcg_caveats import check_reduced, compare_callees
+from matching.win32.ltcg_signatures import signature_scan, signatures_match
+from matching.win32.thunk_triggers import thunk_body, thunk_trigger
 from matching.variant_compile import CompilerBackend
 from symbols.global_consensus import Reference, entry_first, global_consensus
 from tests.binary_fixtures import COFF_TEXT, Sec, Sym, coff_object, pe_file

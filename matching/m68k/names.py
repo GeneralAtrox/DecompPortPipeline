@@ -12,7 +12,7 @@ from typing import Callable, Iterator, Mapping, Sequence
 
 from matching.cxx_source import ASSIGNMENTS, BUILTIN, FunctionSource, Range
 from matching.m68k.header import HEADER
-from modes.lint_text import words_of
+from modes.mode_a.lint_text import words_of
 from projects.m68k.words import BESIDE, constants_of, declarations_of, names_declared, types_of
 
 TYPE, CONSTANT, VALUE = "type", "constant", "value"  # a constant is a name from an `enum`

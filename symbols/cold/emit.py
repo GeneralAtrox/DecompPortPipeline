@@ -1,6 +1,6 @@
 """Writes recovered classes as a C++ header that Visual C++ 6 compiles to the same layout.
 
-Each field has its offset behind it, `float field_08; /* 0x08 */`, which is what `core.prepare_types`
+Each field has its offset behind it, `float field_08; /* 0x08 */`, which is what `core.onboard.prepare_types`
 reads. Gaps are filled, so that every member and `sizeof` come out as they are in the program.
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from core.run_scope import compiler_timeout
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from symbols.cold.layout import ColdField
 from symbols.cold.model import ColdClass, ColdProgram, classes_by
 from symbols.cold.sigs import STDCALL, ColdSignature

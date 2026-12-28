@@ -12,7 +12,7 @@ import subprocess
 from pathlib import Path, PureWindowsPath
 from typing import Callable
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError
 from core.remote_command import DEFAULT_PYTHON, check_python_command, check_ssh_alias

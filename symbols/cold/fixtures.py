@@ -14,12 +14,12 @@ from pathlib import Path
 import pefile
 
 from core.run_scope import compiler_timeout
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from formats import BinaryImage
-from matching.doctor_fixtures import MSVC_ROOT
+from matching.doctor.doctor_fixtures import MSVC_ROOT
 from symbols.cold.eval import load_stripped
 from symbols.cold.truth import Truth
-from symbols.debug_readers import read_debug_file
+from symbols.readers.debug_readers import read_debug_file
 
 COMPILER = MSVC_ROOT / "6.5/cl.exe"
 _TIMEOUT_S = 60.0

@@ -10,8 +10,8 @@ from dataclasses import replace
 from pathlib import Path
 
 from core.stamp import short_temp_dir
-from modes.mode_a_lint import LintPolicy, lint_change
-from modes.mode_a_linked import _hook_command, run_tool
+from modes.mode_a.lint import LintPolicy, lint_change
+from modes.mode_a.linked import _hook_command, run_tool
 from games.bw1.cli import add_bw1_commands, run_bw1
 from games.bw1.gates import static_checks, wave_hooks
 from games.bw1.lint import LINT, lint_check

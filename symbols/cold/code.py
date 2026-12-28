@@ -17,7 +17,7 @@ import capstone
 from formats.base import BinaryImage, FormatError
 from symbols.code_xrefs import function_starts
 from symbols.function_starts import find_starts
-from symbols.rtti import Memory
+from symbols.readers.rtti import Memory
 
 _SIZES = {"byte": 1, "word": 2, "dword": 4, "qword": 8, "xword": 10, "fword": 6, "xmmword": 16}
 _FULL = ("eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi")

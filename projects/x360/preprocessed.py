@@ -11,7 +11,7 @@ from collections.abc import Callable, Container, Iterator, Sequence
 from dataclasses import dataclass
 from functools import cached_property
 
-from modes.lint_text import blanked, line_of, words_of
+from modes.mode_a.lint_text import blanked, line_of, words_of
 from projects.x360.hints import HINT
 from projects.x360.text import Whole
 from projects.x360.used import NAME

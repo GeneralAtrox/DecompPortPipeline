@@ -8,9 +8,9 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 
-from modes.lint_facts import AliasScopes, declared_in, facts_from
-from modes.lint_flow import casts
-from modes.lint_text import Finding, Function, words_of
+from modes.mode_a.lint_facts import AliasScopes, declared_in, facts_from
+from modes.mode_a.lint_flow import casts
+from modes.mode_a.lint_text import Finding, Function, words_of
 from projects.x360.vector_statements import BESIDE, DECLARATIONS, STATEMENTS, Statements
 
 

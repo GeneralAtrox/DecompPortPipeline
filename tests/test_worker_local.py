@@ -8,17 +8,17 @@ from types import SimpleNamespace
 
 import pytest
 
-from core import wave_project
-from core.orch import Orchestrator
-from core.orch_types import Candidate, FunctionTask, Hooks, Prepared
-from core.sandbox import CheckResult, SandboxSession, WorkerSandbox
+from core.wave import project as wave_project
+from core.wave.orch import Orchestrator
+from core.wave.orch_types import Candidate, FunctionTask, Hooks, Prepared
+from core.worker.sandbox import CheckResult, SandboxSession, WorkerSandbox
 from core.schema import SliceRecord
-from core.worker_local import PRESETS, EndpointRefused, LocalModelConfig, LocalServerError
-from core.worker_local import _require_loopback, extract_source, list_local_models
-from core.worker_local import MAX_FEEDBACK, MAX_LISTING, listing_window
-from core.worker_local import make_local_worker, probe_local_server, strip_thinking
-from core.worker_local_plants import CONTROLS, FAULTS, GOOD, STARTER, Answer, HostCheck
-from core.worker_local_plants import fenced, mock_server, run_local_session, run_local_worker_plants, says
+from core.worker.local import PRESETS, EndpointRefused, LocalModelConfig, LocalServerError
+from core.worker.local import _require_loopback, extract_source, list_local_models
+from core.worker.local import MAX_FEEDBACK, MAX_LISTING, listing_window
+from core.worker.local import make_local_worker, probe_local_server, strip_thinking
+from core.worker.local_plants import CONTROLS, FAULTS, GOOD, STARTER, Answer, HostCheck
+from core.worker.local_plants import fenced, mock_server, run_local_session, run_local_worker_plants, says
 from matching.dossier import DossierInput, build_dossier
 from projects.worker_adapter import tool_prompt
 

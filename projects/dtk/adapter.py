@@ -8,8 +8,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from core.schema import PROJECT_SCHEMA, BinarySpec, BuildSpec, ProjectConfig
-from modes.mode_a_lint import LintPolicy
-from modes.mode_a_linked import LinkedWave
+from modes.mode_a.lint import LintPolicy
+from modes.mode_a.linked import LinkedWave
 from projects.base import MODE_B, AdapterError, AdapterUnit, Folder, LinkGateResult, StyleCard, workspace_path
 from projects.dtk.layout import DtkLayout, DtkVersion, check_binaries, read_layout
 from projects.dtk.tools import dol_check, registry

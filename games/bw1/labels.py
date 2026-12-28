@@ -7,7 +7,7 @@ from dataclasses import replace
 
 from formats import ObjectUnit
 from formats.base import SymbolDef
-from modes.matched_items import matched_items
+from modes.mode_a.matched_items import matched_items
 
 _NUMBER = r"(?:\d+|_[\da-fA-F]{8})"
 _INIT = re.compile(rf"_\$E{_NUMBER}")

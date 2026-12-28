@@ -13,7 +13,7 @@ from typing import Sequence
 
 import psutil
 
-from core.header_escape import absolute_folders
+from core.headers.escape import absolute_folders
 from core.stamp import hash_file
 from formats import load_object
 from matching.multi_ver import CompileJob, verify_builds

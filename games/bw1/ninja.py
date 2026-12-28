@@ -9,7 +9,7 @@ from functools import cached_property
 from pathlib import Path
 
 from compilers.catalogue import CATALOGUE
-from core.header_escape import change_folders, shown_folders
+from core.headers.escape import change_folders, shown_folders
 from core.schema import PchSpec
 from matching.multi_ver import Toolchain
 from projects.base import AdapterError

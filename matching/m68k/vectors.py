@@ -18,7 +18,7 @@ from matching.m68k.bus import STEADY, Script
 from matching.m68k.cpu import Effect, EffectStream
 from matching.m68k.spec import NUMBER, CalleeStubSpec, M68kRoutineSpec, RamFieldSpec, RegInputSpec, VintSpec
 from matching.m68k.vint import LOOKS, Frame
-from modes.mode_c_vectors import SET_SIZE, Vector, junk
+from modes.mode_c.vectors import SET_SIZE, Vector, junk
 
 SENTINEL = 0x00FF0000  # where a routine returns to
 DEV_SEED, HIDDEN_SEED = "m68k_c:dev:1", "m68k_c:hidden:1"

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from core.stamp import short_temp_dir
 from formats.coff_object import parse_coff_object
-from modes.mode_a_lint import lint_source
+from modes.mode_a.lint import lint_source
 from games.bw1.coff_data import coff_findings
 from games.bw1.data_lint import lint_bw1_data, placed_in
 from games.bw1.mac_absent import AbsentChecks

@@ -10,8 +10,8 @@ from pathlib import Path
 
 from core.stamp import short_temp_dir
 from formats.archive import archive_members
-from modes.mode_a_linked import LinkedWave, LinkStep, placeholder_problems
-from modes.plants_mode_a import _Project
+from modes.mode_a.linked import LinkedWave, LinkStep, placeholder_problems
+from modes.mode_a.plants_mode_a import _Project
 from projects.base import AdapterError, LinkGateResult
 from games.bw1.adapter import Bw1Adapter
 from games.bw1.includes import Includes

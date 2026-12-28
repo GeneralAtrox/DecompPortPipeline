@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import Collection, Mapping
 
 from formats.base import BinaryImage, FormatError
-from symbols.rtti import Memory, _MAX_SLOTS, _MSVC_NAME, msvc_bases, msvc_class_name
+from symbols.readers.rtti import Memory, _MAX_SLOTS, _MSVC_NAME, msvc_bases, msvc_class_name
 
 
 @dataclass(frozen=True)

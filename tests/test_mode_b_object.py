@@ -8,8 +8,8 @@ from core.schema import SliceRecord
 from formats.coff_object import parse_coff_object
 from matching.fast_verify import verify_object_against_target, verify_slice
 from matching.linked_target import LinkedTarget
-from matching.win32_plants import EH_FAULTS, EH_SIZES, HANDLER, eh_linked, eh_object, eh_results, mode_b
-from symbols.debug_fixtures import CODE_VA
+from matching.win32.win32_plants import EH_FAULTS, EH_SIZES, HANDLER, eh_linked, eh_object, eh_results, mode_b
+from symbols.readers.debug_fixtures import CODE_VA
 from tests.binary_fixtures import COFF_COMDAT, COFF_RDATA, COFF_TEXT, Sec, Sym, coff_object
 
 

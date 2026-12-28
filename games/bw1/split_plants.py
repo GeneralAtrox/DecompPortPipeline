@@ -11,7 +11,7 @@ import tarfile
 from collections.abc import Callable
 from pathlib import Path
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from games.bw1.split_check import (

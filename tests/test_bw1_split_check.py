@@ -8,7 +8,7 @@ import pytest
 
 from core.stamp import short_temp_dir
 from formats.archive import archive_members
-from modes.mode_a_linked import LinkStep, _objects_of
+from modes.mode_a.linked import LinkStep, _objects_of
 from projects.base import AdapterError
 from games.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
 from games.bw1.link_inputs import linked_objects, unit_of

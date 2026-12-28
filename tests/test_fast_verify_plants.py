@@ -14,7 +14,7 @@ import pytest
 import dp
 from arch import get_adapter
 from core.schema import SliceRecord
-from core.wave_check import describe
+from core.wave.check import describe
 from formats import FormatError, load_binary, load_object
 from matching import plants
 from matching.alignment import MAX_LINES

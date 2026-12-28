@@ -6,8 +6,8 @@ import dataclasses
 
 import pytest
 
-from core.escape_plants import MAPPED_CONTROL, MAPPED_FAULTS, _codewarriors, mapped_refusal
-from core.inline_plants import (
+from core.worker.escape_plants import MAPPED_CONTROL, MAPPED_FAULTS, _codewarriors, mapped_refusal
+from core.cxx.inline_plants import (
     CONTROLS,
     GC,
     HELPERS,
@@ -17,25 +17,25 @@ from core.inline_plants import (
     inline_plants,
     unit_refusal,
 )
-from core.lock_plants import CONTROLS as LOCK_CONTROLS
-from core.lock_plants import FAULTS as LOCK_FAULTS
-from core.lock_plants import LOCAL_CONTROLS, LOCAL_FAULTS
-from core.orch_types import FunctionTask
-from core.overload_array import ARRAY
-from core.overload_bound import BOUND
-from core.overload_cases import UNITS as OVERLOADED
-from core.overload_heads import HEADED
-from core.overload_hidden import HIDDEN
-from core.overload_loose import LOOSE
-from core.overload_member import MEMBER
-from core.overload_special import SPECIAL
-from core.overload_templates import TEMPLATED
-from core.overload_tied import TIED
-from core.worker_policy import STRICT, SourcePolicy
-from matching import rewrites_data, rewrites_flow
+from core.wave.lock_plants import CONTROLS as LOCK_CONTROLS
+from core.wave.lock_plants import FAULTS as LOCK_FAULTS
+from core.wave.lock_plants import LOCAL_CONTROLS, LOCAL_FAULTS
+from core.wave.orch_types import FunctionTask
+from core.cxx.overload_array import ARRAY
+from core.cxx.overload_bound import BOUND
+from core.cxx.overload_cases import UNITS as OVERLOADED
+from core.cxx.overload_heads import HEADED
+from core.cxx.overload_hidden import HIDDEN
+from core.cxx.overload_loose import LOOSE
+from core.cxx.overload_member import MEMBER
+from core.cxx.overload_special import SPECIAL
+from core.cxx.overload_templates import TEMPLATED
+from core.cxx.overload_tied import TIED
+from core.worker.policy import STRICT, SourcePolicy
+from matching.doctor import rewrites_data, rewrites_flow
 from matching.cxx_types import TypedFunction
-from matching.doctor_fixtures import PPC, X86, goal_of, has_msvc, msvc
-from matching.permuter import permute_near_miss
+from matching.doctor.doctor_fixtures import PPC, X86, goal_of, has_msvc, msvc
+from matching.doctor.permuter import permute_near_miss
 from games.bw1.adapter import Bw1Adapter, retail_binaries
 from games.bw1.compile import UnitCompiler, freeze_headers, retail_builds
 from games.bw1.holdout import Drawn, GroundA

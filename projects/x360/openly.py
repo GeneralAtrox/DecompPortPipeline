@@ -6,8 +6,8 @@ from __future__ import annotations
 import re
 from collections.abc import Container, Iterable, Iterator, Sequence
 
-from modes.lint_text import Word, closing, line_of, words_of
-from modes.mode_a_lint import ANY_COPY
+from modes.mode_a.lint_text import Word, closing, line_of, words_of
+from modes.mode_a.lint import ANY_COPY
 from projects.x360.macros import Macro, definitions, flag_macros
 from projects.x360.text import code_of
 from projects.x360.used import NAME, angle

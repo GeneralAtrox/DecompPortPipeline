@@ -8,14 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from core.header_requests import list_requests
-from core.louvain import bottom_up_communities, bottom_up_order, louvain_communities
-from core.orch import Orchestrator
-from core.orch_support import PREFETCH_THREAD, RateLimitError, read_ledger, with_backoff
-from core.orch_types import Candidate, FunctionTask, Hooks, OrchSettings, Prepared
+from core.headers.requests import list_requests
+from core.wave.louvain import bottom_up_communities, bottom_up_order, louvain_communities
+from core.wave.orch import Orchestrator
+from core.wave.orch_support import PREFETCH_THREAD, RateLimitError, read_ledger, with_backoff
+from core.wave.orch_types import Candidate, FunctionTask, Hooks, OrchSettings, Prepared
 from core.ram_brake import RamBrake
-from core.sandbox import CheckResult, SandboxSession, SessionLimits, WorkerSandbox, WorkerTurn
-from core.sandbox_plants import (
+from core.worker.sandbox import CheckResult, SandboxSession, SessionLimits, WorkerSandbox, WorkerTurn
+from core.worker.sandbox_plants import (
     POLICY_SOURCES,
     SEALED,
     STARTER,
@@ -25,7 +25,7 @@ from core.sandbox_plants import (
 )
 from core.schema import ChangeEvidence, FastVerifyResult, HeaderChangeRequest
 from core.stamp import short_temp_dir
-from core.verdict_memo import VerdictMemo
+from core.wave.verdict_memo import VerdictMemo
 from matching.multi_ver import CompileError
 
 KEY = "ab" * 32
@@ -67,7 +67,7 @@ def sandbox_paths(monkeypatch):
             paths.append(folder)
             yield folder
 
-    monkeypatch.setattr("core.sandbox.short_temp_dir", tracking)
+    monkeypatch.setattr("core.worker.sandbox.short_temp_dir", tracking)
     yield
     assert paths and not any(path.exists() for path in paths)
 

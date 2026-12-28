@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 
 import core.process_share as process_share
-from core.onboard import Binary
-from core.onboard_align import counterparts
+from core.onboard.onboard import Binary
+from core.onboard.align import counterparts
 from core.process_share import share
 from core.schema import BinarySpec
 

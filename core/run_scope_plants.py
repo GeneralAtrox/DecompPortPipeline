@@ -15,27 +15,29 @@ from unittest.mock import patch
 import dp
 from compilers.sh2 import drivers as sh2_drivers
 from compilers.x360 import drivers as x360_drivers
-from core import onboard_gates, prepare_gates, stamp, wave_cli
-from core.header_compile import HeaderCompiler
+from core.onboard import gates as onboard_gates, prepare_gates
+from core import stamp
+from core.wave import cli as wave_cli
+from core.headers.compile import HeaderCompiler
 from core.run_scope import TEMP_SCOPE, compiler_timeout, own_key
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from matching.m68k import msvc as m68k_msvc
 from matching.multi_ver import CompileJob
 from matching.variant_compile import CompilerBackend
-from modes import mode_c_zword
-from modes.mode_a_linked import LinkStep
+from modes.mode_c import zword as mode_c_zword
+from modes.mode_a.linked import LinkStep
 from projects.dtk import debug_pair, tools as dtk_tools
 from projects.msvc import fixture as msvc_fixture
 from games.skies import relink as skies_relink
 from games.bw1 import relink as bw1_relink, split_check as bw1_split_check
 from symbols.cold import emit as cold_emit, fixtures as cold_fixtures
-from symbols import dwarf_reader
+from symbols.readers import dwarf as dwarf_reader
 from symbols.plant_report import PlantReport
 
 Checks = dict[str, bool]
 _LEAST_S = 180.0
 _VARIABLES = ("DP_TEMP_SCOPE", "DP_COMPILER_TIMEOUT_S")
-_ELSEWHERE = {"checkout": ("core.wave_cli.__file__", str(Path("C:/other/core/wave_cli.py"))), "process": ("os.getpid", lambda: 1)}
+_ELSEWHERE = {"checkout": ("core.wave.cli.__file__", str(Path("C:/other/core/wave/cli.py"))), "process": ("os.getpid", lambda: 1)}
 
 
 def _patience() -> dict[str, float]:
@@ -163,7 +165,7 @@ def _wave_folder(**elsewhere: object) -> str:
     seen: list[str] = []
     taken = partial(stamp.short_temp_dir, timeout_s=0.5)
     with (
-        patch("core.ledger_plants.run_wave_plants", lambda folder: seen.append(str(folder)) or {}),
+        patch("core.wave.ledger_plants.run_wave_plants", lambda folder: seen.append(str(folder)) or {}),
         patch.object(stamp, "short_temp_dir", taken), contextlib.suppress(TimeoutError, OSError),
         contextlib.ExitStack() as stack,
     ):  # fmt: skip

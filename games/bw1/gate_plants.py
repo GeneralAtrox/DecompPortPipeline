@@ -7,8 +7,8 @@ from pathlib import Path
 
 from core.broker_zword import TOOL_ROOTS, ToolRefusedError, vet_tool
 from core.stamp import short_temp_dir
-from modes.mode_a_lint import LintPolicy, UnitManifest, lint_change
-from modes.mode_a_linked import LINK_TOOLS, LINT_ROOTS, _hook_command, lint_tool, run_tool
+from modes.mode_a.lint import LintPolicy, UnitManifest, lint_change
+from modes.mode_a.linked import LINK_TOOLS, LINT_ROOTS, _hook_command, lint_tool, run_tool
 from projects.base import GateCheck
 from games.bw1.build_plants import build_tables
 from games.bw1.data_lint import check_wave_members, lint_bw1_data, placed_in_headers

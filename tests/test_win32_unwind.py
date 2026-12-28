@@ -4,7 +4,7 @@ from types import SimpleNamespace as Obj
 
 import pytest
 
-from matching import win32_unwind as eh
+from matching.win32 import unwind as eh
 
 
 def test_destructor_layout():

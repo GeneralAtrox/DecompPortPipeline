@@ -10,8 +10,8 @@ import json
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from core.orch_types import FunctionTask
-from core.sandbox import CheckResult, WorkerRequest, WorkerSandbox, WorkerTurn, clip_detail, run_check
+from core.wave.orch_types import FunctionTask
+from core.worker.sandbox import CheckResult, WorkerRequest, WorkerSandbox, WorkerTurn, clip_detail, run_check
 from core.schema import HeaderChangeRequest
 from matching.multi_ver import CompileError
 

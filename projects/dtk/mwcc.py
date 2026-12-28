@@ -13,7 +13,7 @@ from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from core.header_compile import HeaderCompiler
+from core.headers.compile import HeaderCompiler
 from core.stamp import short_temp_dir
 from formats import FormatError, ObjectUnit, load_object
 from matching.multi_ver import CompileError, run_compiler

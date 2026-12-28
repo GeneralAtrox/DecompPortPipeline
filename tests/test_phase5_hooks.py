@@ -7,10 +7,10 @@ import json
 import pytest
 
 from core.audit_fixture import FIRST, SECOND, add_match, small_workspace
-from core.prepare_neighbors import Neighbors
+from core.onboard.prepare_neighbors import Neighbors
 from core.workspace_facts import read_facts
-from modes.mode_b_object import BlockerProvenance, ModeBVerdict
-from modes.mode_b_records import read_mode_b, record_mode_b
+from modes.mode_b.object import BlockerProvenance, ModeBVerdict
+from modes.mode_b.records import read_mode_b, record_mode_b
 from tests.test_prepare_cli import NAMES, done, run, workspace
 
 SOURCE = "void Abode::F3()\n{\n    Wood = 3; // as it was matched\n}\n"

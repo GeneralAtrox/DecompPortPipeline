@@ -15,8 +15,8 @@ from typing import Generator, Iterable, Iterator
 
 from matching.cxx_source import Edit, Range, SourceError, Stmt
 from matching.m68k.names import CHANGES, NamedSource
-from modes.lint_text import blanked, functions, joined, line_of
-from modes.mode_c_mutants import Mutant, c_mutants, numbered
+from modes.mode_a.lint_text import blanked, functions, joined, line_of
+from modes.mode_c.mutants import Mutant, c_mutants, numbered
 from projects.m68k.macros import expanded, uncommented
 
 REACH = "dp_reach"  # of the harness. No candidate can name it

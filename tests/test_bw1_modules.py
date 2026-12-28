@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from core.header_snapshot import discard_snapshot, load_snapshot
+from core.headers.snapshot import discard_snapshot, load_snapshot
 from core.stamp import short_temp_dir
 from formats import load_object
 from games.bw1.adapter import Bw1Adapter

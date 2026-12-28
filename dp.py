@@ -17,7 +17,7 @@ from core.gate import add_gate_command, run_gate
 from core.run_scope import plant_run
 from core.serve import add_serve_command, run_serve
 from core.stamp import short_temp_dir
-from core.wave_cli import add_permute_command, add_wave_command, run_permute, run_wave
+from core.wave.cli import add_permute_command, add_wave_command, run_permute, run_wave
 from games.bw1.cli import add_bw1_commands, run_bw1
 from projects.m68k.cli import add_m68k_commands, run_m68k
 from projects.sh2.cli import add_sh2_commands, run_sh2
@@ -259,12 +259,12 @@ def add_onboard_command(commands: argparse._SubParsersAction) -> argparse.Argume
 
 def run_onboard(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.plant:
-        from core.onboard_gates import run_gates
+        from core.onboard.gates import run_gates
 
         return run_gates(args.json)
     if not args.project:
         parser.error("give --project, or --plant")
-    from core.onboard import run_onboard as onboard
+    from core.onboard.onboard import run_onboard as onboard
 
     return onboard(args.project, args.until, args.json)
 
@@ -288,12 +288,12 @@ def run_prepare(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
     """Exit code 0 when the packets are written, 2 for unusable input, 4 on a host that stays
     above the RAM brake."""
     if args.plant:
-        from core.prepare_gates import run_gates
+        from core.onboard.prepare_gates import run_gates
 
         return run_gates(args.json)
     if not args.project:
         parser.error("give --project, or --plant")
-    from core.prepare import run_prepare as prepare
+    from core.onboard.prepare import run_prepare as prepare
 
     if args.limit is None and (args.min_size != 1 or args.max_size != 2**32):
         parser.error("give --limit with size bounds")
@@ -347,11 +347,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "prepare":
         return run_prepare(args, prepare)
     if args.command == "map-functions":
-        from core.function_mapping import run_map_functions
+        from core.onboard.function_mapping import run_map_functions
 
         if args.plant:
-            from core.indexed_plants import run_plants as run_indexed_plants
-            from core.onboard_gates import print_gates
+            from core.onboard.indexed_plants import run_plants as run_indexed_plants
+            from core.onboard.gates import print_gates
             with plant_run():
                 return print_gates({"indexed inputs": run_indexed_plants()}, "map-functions --plant")
         if not args.project:
@@ -378,7 +378,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in capture:
         return run_capture(args)
     if args.command == "mode-c":
-        from modes.mode_c_cli import run_mode_c
+        from modes.mode_c.cli import run_mode_c
 
         return run_mode_c(args, mode_c)
     if args.command == "verify":

@@ -11,8 +11,8 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import PurePosixPath
 
 from arch.ppc_vmx128 import is_vector
-from modes.lint_text import Finding, blanked, functions, joined, line_of, views
-from modes.mode_a_lint import ANY_COPY_TEXT, HEADERS, LintPolicy, LintReport, lint_source
+from modes.mode_a.lint_text import Finding, blanked, functions, joined, line_of, views
+from modes.mode_a.lint import ANY_COPY_TEXT, HEADERS, LintPolicy, LintReport, lint_source
 from projects.x360.hints import HINT, without_hints
 from projects.x360.preprocessed import BARRIER, Preprocessed
 from projects.x360.reach import TextTooLarge, uses_in, vector_uses

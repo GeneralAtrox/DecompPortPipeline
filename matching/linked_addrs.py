@@ -11,7 +11,7 @@ from collections.abc import Collection, Mapping
 from arch import mips
 from core.schema import RelocSite
 from formats import BinaryImage
-from matching.ppc_flow import written
+from matching.ppc.flow import written
 
 SMALL_DATA_KIND = "R_PPC_EMB_SDA21"
 SMALL_DATA_REGISTERS = (2, 13)  # .sdata2 and .sdata

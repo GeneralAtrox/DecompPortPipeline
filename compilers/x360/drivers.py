@@ -27,7 +27,7 @@ from compilers.x360.statics import with_static_variables
 from compilers.x360.units import merged_unit
 from core.cleanroom import assert_clean_room_path
 from core.run_scope import compiler_timeout
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp, short_temp_dir
 from formats.coff_object import parse_coff_object
 from formats.coff_ppc import LTCG_MAGIC, is_bigobj, is_ltcg

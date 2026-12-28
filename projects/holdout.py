@@ -11,12 +11,12 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from core.sandbox_guard import source_doubt
-from core.worker_policy import STRICT
+from core.worker.sandbox_guard import source_doubt
+from core.worker.policy import STRICT
 from matching.cxx_source import FunctionSource, SourceError
 from matching.fast_verify import VerifyReport
-from matching.starter import pretty_name
-from modes.lint_text import blanked
+from matching.starter.starter import pretty_name
+from modes.mode_a.lint_text import blanked
 from projects.worker_adapter import ScriptedTurn
 from symbols.graph import is_placeholder
 

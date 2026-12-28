@@ -10,15 +10,15 @@ from types import SimpleNamespace
 import pytest
 
 import dp
-from core import prepare
+from core.onboard import prepare
 from core.cleanroom import CleanRoomViolation
 from core.codec import SchemaError
-from core.function_mapping import Target, _node, _tables
-from core.louvain import bottom_up_order
-from core.orch import order_tasks
-from core.orch_types import FunctionTask
-from core.runtime_evidence import evidence_for_rva, load_runtime_evidence
-from core.wave_project import load_wave
+from core.onboard.function_mapping import Target, _node, _tables
+from core.wave.louvain import bottom_up_order
+from core.wave.orch import order_tasks
+from core.wave.orch_types import FunctionTask
+from core.onboard.runtime_evidence import evidence_for_rva, load_runtime_evidence
+from core.wave.project import load_wave
 from formats.pe_coff import parse_pe
 from matching.dossier import DossierInput, MAX_DOSSIER_BYTES, build_dossier
 from symbols.function_map import FunctionMap, FunctionNode, rank_functions

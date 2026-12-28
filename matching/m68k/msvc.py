@@ -16,10 +16,10 @@ from typing import Iterator, Sequence
 
 from core.broker_zword import vet_tool
 from core.run_scope import compiler_timeout
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.stamp import compiler_identity_stamp
 from matching.multi_ver import CompilerUnavailable
-from modes.mode_c_zword import VISUAL_STUDIO
+from modes.mode_c.zword import VISUAL_STUDIO
 
 WINDOWS_KITS = Path(r"C:\Program Files (x86)\Windows Kits\10\Lib")
 FLAGS = ("/nologo", "/O2", "/std:c11", "/GS-", "/MT")

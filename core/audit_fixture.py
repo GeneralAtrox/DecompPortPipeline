@@ -8,14 +8,14 @@ from pathlib import Path
 from typing import Any
 
 from core.filelock import read_json, write_json
-from core.onboard import INGEST_SCHEMA
-from core.onboard_symbols import SYMBOLS_SCHEMA
-from core.orch_matched import MatchedSources
-from core.orch_support import ledger_path, record_entry
-from core.orch_types import LedgerEntry
+from core.onboard.onboard import INGEST_SCHEMA
+from core.onboard.symbols import SYMBOLS_SCHEMA
+from core.wave.orch_matched import MatchedSources
+from core.wave.orch_support import ledger_path, record_entry
+from core.wave.orch_types import LedgerEntry
 from core.schema import PROJECT_SCHEMA, FastVerifyResult, ProvenanceRecord
 from core.stamp import slug
-from core.verdict_memo import VerdictMemo
+from core.wave.verdict_memo import VerdictMemo
 from core.workspace_facts import DOCUMENTS
 from symbols.graph import SymbolGraph
 

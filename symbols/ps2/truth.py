@@ -15,8 +15,8 @@ from elftools.elf.elffile import ELFFile
 
 from core.cleanroom import assert_clean_room_path
 from formats.ps2 import Ps2Part, Ps2Program, symbol_image
-from symbols.debug_model import Collector
-from symbols.dwarf1_reader import read_dwarf1
+from symbols.readers.debug_model import Collector
+from symbols.readers.dwarf1 import read_dwarf1
 from symbols.ps2.functions import Ps2Function
 
 RIGHT, WRONG_START, WRONG_END, MISSED, LABEL, OTHER = (

@@ -5,7 +5,7 @@ import struct
 
 import pytest
 
-from modes.mode_a_lint import UnitManifest, lint_change, lint_source
+from modes.mode_a.lint import UnitManifest, lint_change, lint_source
 from projects.base import get_adapter
 from games.bw1.gates import wave_hooks
 from games.bw1.layout import BW1_ROOT

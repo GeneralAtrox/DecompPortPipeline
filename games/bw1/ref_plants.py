@@ -10,7 +10,7 @@ import io
 import re
 from pathlib import Path
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from games.bw1.mac_bypass_plants import bypass_tables
 from games.bw1.mac_change_plants import change_tables

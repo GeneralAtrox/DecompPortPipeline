@@ -5,11 +5,11 @@ from __future__ import annotations
 import pytest
 
 from compilers.catalogue import CATALOGUE
-from core.c_phases import SAFE_PRAGMAS
-from matching.starter import synthesize_starter
-from modes.lint_steers import ban_findings, classify_steers, has_match_only_steer
+from core.cxx.c_phases import SAFE_PRAGMAS
+from matching.starter.starter import synthesize_starter
+from modes.mode_a.lint_steers import ban_findings, classify_steers, has_match_only_steer
 from modes.mode_plants import VOLATILE_NONSTORAGE, VOLATILE_STORAGE, suites
-from modes.plants_mode_a import run_lint_plants
+from modes.mode_a.plants_mode_a import run_lint_plants
 from projects.authentic import authentic_sources
 
 AUTHENTIC = authentic_sources()

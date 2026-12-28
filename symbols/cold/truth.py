@@ -10,7 +10,7 @@ from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from symbols.debug_model import DebugExtraction, DebugType
+from symbols.readers.debug_model import DebugExtraction, DebugType
 
 _BASIC = {
     "C": ("signed char", 1), "D": ("char", 1), "E": ("unsigned char", 1), "F": ("short", 2),

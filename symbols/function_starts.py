@@ -17,7 +17,7 @@ from arch.sh_values import written
 from formats.base import BinaryImage, FormatError, SectionView
 from formats.xenon_pe import XenonImage
 from symbols.code_xrefs import function_starts
-from symbols.rtti import extract_rtti
+from symbols.readers.rtti import extract_rtti
 
 _PPC_BLR = 0x4E800020
 SH4_ARCHES = ("sh4_le", "sh4")  # the first is the name of the adapter

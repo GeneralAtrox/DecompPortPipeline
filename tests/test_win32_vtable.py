@@ -7,11 +7,11 @@ import pytest
 from formats.base import SymbolDef
 from matching.linked_target import LinkedTarget
 from matching.verify_inputs import parse_symbols
-from matching.win32_plants import (
+from matching.win32.win32_plants import (
     FIRST, SECOND, SECONDARY, SLOT_FAULTS, TABLE, table_object, table_result, table_target,
 )
-from symbols.debug_fixtures import CODE_VA, DATA_VA
-from symbols.rtti import extract_rtti
+from symbols.readers.debug_fixtures import CODE_VA, DATA_VA
+from symbols.readers.rtti import extract_rtti
 
 VA = DATA_VA + 0x80
 SLOTS = {FIRST: CODE_VA, SECOND: CODE_VA + 4}

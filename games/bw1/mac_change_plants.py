@@ -11,7 +11,7 @@ import re
 import struct
 from pathlib import Path
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from games.bw1.mac_crosscheck import main
 from games.bw1.mac_symbols import MAC_BINARY

@@ -14,15 +14,15 @@ from typing import Callable, Iterator, NamedTuple
 from arch import get_adapter
 from core.schema import RelocSite, SliceRecord
 from matching.alignment import MismatchClass
-from matching.doctor_evidence import Evidence
+from matching.doctor.evidence import Evidence
 from matching.fast_verify import VerifyReport, verify_slice
 from matching.jump_flow_plants import flow_faults, sound_flows
 from matching.jump_table_plants import compilers, sound_tables, table_faults
 from matching.address_plants import address_controls, address_faults
-from matching.nintendo_plants import nintendo_controls, nintendo_faults
+from matching.ppc.nintendo_plants import nintendo_controls, nintendo_faults
 from matching.past_end_plants import past_end_controls, past_end_faults
 from matching.verify_input_plants import input_controls, input_faults
-from matching.win32_plants import win32_controls, win32_faults
+from matching.win32.win32_plants import win32_controls, win32_faults
 
 ONE, ONE_AND_ONE_ULP = 0x3F800000, 0x3F800001
 _X86, _PPC = "x86_32", "ppc_32_be"

@@ -12,7 +12,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Iterable, Mapping
 
-from compilers import msvc6, msvc_modern, mwcc
+from compilers.msvc import msvc6, modern as msvc_modern
+from compilers import mwcc
 from compilers.callees import variadic_imports
 from compilers.clues import (
     UNKNOWN,
@@ -21,7 +22,7 @@ from compilers.clues import (
     combine,
     covers,
 )
-from compilers.rich import compilers_in, linker_version, object_tool
+from compilers.msvc.rich import compilers_in, linker_version, object_tool
 from core.cleanroom import assert_clean_room_path
 from core.schema import SliceRecord
 from formats import XexUnsupportedError, load_binary, load_object

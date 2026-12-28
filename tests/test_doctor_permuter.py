@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import pytest
 
-from matching.doctor_fixtures import (
+from matching.doctor.doctor_fixtures import (
     NEAR_MISSES,
     NearMiss,
     WINDOW_BUILDS,
@@ -15,9 +15,9 @@ from matching.doctor_fixtures import (
     has_msvc,
     measure,
 )
-from matching.order_solver import bss_variants, mwcc_pool_variants, solve_bss_order
-from matching.permuter import permute_near_miss
-from matching.phase4_plants import run_phase4_matching_plants
+from matching.doctor.order_solver import bss_variants, mwcc_pool_variants, solve_bss_order
+from matching.doctor.permuter import permute_near_miss
+from matching.doctor.phase4_plants import run_phase4_matching_plants
 
 pytestmark = pytest.mark.skipif(not has_msvc(), reason="needs the MSVC 6 of bw1-decomp")
 LIMIT_S = 45

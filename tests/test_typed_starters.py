@@ -4,11 +4,11 @@ from types import SimpleNamespace
 import pytest
 
 from compilers.registry import load_registry
-from core.indexed_inputs import starter_symbols
-from core.wave_project import compile_flags
+from core.onboard.indexed_inputs import starter_symbols
+from core.wave.project import compile_flags
 from matching.ps2.source import lint_problems
-from matching.starter import synthesize_starter
-from matching.starter_indexed import IndexedNames
+from matching.starter.starter import synthesize_starter
+from matching.starter.indexed import IndexedNames
 from matching.variant_compile import CompilerBackend
 
 

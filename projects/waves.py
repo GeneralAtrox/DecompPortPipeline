@@ -13,12 +13,12 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.cleanroom import assert_clean_room_path
 from core.schema import FastVerifyResult, matching_prefix
 from core.stamp import short_temp_dir
-from modes.mode_a_lint import HEADERS, SOURCES, LintPolicy, UnitManifest
-from modes.mode_a_linked import LinkedWave, LinkStep, LinterHook, Matched
+from modes.mode_a.lint import HEADERS, SOURCES, LintPolicy, UnitManifest
+from modes.mode_a.linked import LinkedWave, LinkStep, LinterHook, Matched
 from projects.base import AdapterError
 from projects.dtk.files import configured_units
 

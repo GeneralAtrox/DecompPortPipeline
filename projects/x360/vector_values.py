@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from modes.lint_text import Word
+from modes.mode_a.lint_text import Word
 from projects.x360.used import NAME
 from projects.x360.vector_names import Names
 from projects.x360.vector_statements import CALLS, CONTROL

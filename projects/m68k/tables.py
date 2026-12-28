@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Iterator, Mapping
 
 from matching.m68k.header import HEADER
-from modes.lint_text import Word, closing, words_of
+from modes.mode_a.lint_text import Word, closing, words_of
 from projects.m68k.words import AGGREGATES, BESIDE, WORDS, end_of, end_of_declaration, end_of_type, is_literal
 from projects.m68k.words import openers_of, parts_of, start_of_declaration
 

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 from pathlib import Path, PurePosixPath
 
-from modes.lint_text import Finding, blanked, joined
+from modes.mode_a.lint_text import Finding, blanked, joined
 from games.bw1.layout import WINDOWS_BUILDS
 from games.bw1.mac_null import _PP, _eval_pp, guards_by_line, line_guards
 from games.bw1.mac_source import PP_END, Decl, Source

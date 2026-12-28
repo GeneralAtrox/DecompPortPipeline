@@ -17,12 +17,12 @@ from core.broker import AnalysisBroker
 from core.broker_ghidra import GhidraError, GhidraSlotPool
 from core.broker_zword import ZWORD_NAMES, ToolRefusedError, vet_binary, vet_tool
 from core.cleanroom import CleanRoomViolation
-from core.prepare_plants import prepare_controls, prepare_faults
+from core.onboard.prepare_plants import prepare_controls, prepare_faults
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
 from core.run_scope import own_key
 from core.schema import RelocSite, SliceRecord
 from core.stamp import short_temp_dir
-from core.wave_check import describe
+from core.wave.check import describe
 from matching.dossier import MAX_DOSSIER_BYTES, DossierInput, annotate_disassembly, build_dossier
 from matching.fast_verify import verify_slice
 from matching.linked_target import LinkedTarget

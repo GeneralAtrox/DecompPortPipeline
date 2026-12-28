@@ -1,0 +1,180 @@
+"""Self-contained indexed drafts. Never add inferred names to the linker's bindings."""
+from __future__ import annotations
+
+import re
+import struct
+from dataclasses import replace
+
+from arch import get_adapter
+from core.headers.parse import split_commas
+from matching.code_aside import masked, restored
+from matching.starter.body import draft_parameters, split_head
+from matching.starter.declarator import CALLING
+from matching.starter.names import pretty_name
+
+_TEMP = re.compile(r"\b(?:[a-z]{1,3}(?:Var\d+|Stack_[\da-f]+)|param_\d+|(?:extraout|in)_\w+)\b")
+_EE = re.compile(r"\bEeBody_(\d+)_([0-9a-f]{8})\b", re.I)
+_TYPE = r"(?:u?int(?:8|16|32|64)_t|(?:unsigned |signed )?(?:short|char|int|long)|float|double)"
+_DECL = re.compile(rf"\b({_TYPE})\s+(\**)(\w+)\s*;")
+_WIDTHS = {8: "char", 16: "short", 32: "int", 64: "long long"}
+
+
+def _clean(code):
+    names, used = {}, set(re.findall(r"\b\w+\b", code))
+    for match in _TEMP.finditer(code):
+        old = match[0]
+        if old in names:
+            continue
+        stem = "cursor" if old.startswith("p") else "amount" if old.startswith("f") else "local"
+        name, n = stem, 2
+        while name in used:
+            name, n = stem + str(n), n + 1
+        names[old] = name
+        used.add(name)
+    return _TEMP.sub(lambda m: names[m[0]], code)
+
+
+def _widths(code, win):
+    declarations = []
+    for width, base in _WIDTHS.items():
+        if win and width == 64:
+            base = "__int64"
+        for prefix, sign in (("u", "unsigned"), ("", "signed")):
+            name = f"{prefix}int{width}_t"
+            if re.search(rf"\b{name}\b", code):
+                declarations.append(f"typedef {sign} {base} {name};")
+    return "\n".join([*declarations, code])
+
+
+class IndexedNames(dict):
+    """One image and its visible, part-qualified rows. Shared read-only by packet jobs."""
+
+    def __init__(self, names, rows, image):
+        super().__init__({va: row["name"] for va, row in rows.items()} | names)
+        self.rows, self.image = rows, image
+
+    def typed(self, va, source):
+        row = self.rows[va]
+        raw = self.image.read_va(va, row["size"])
+        win = self.image.arch == "x86_32"
+        code, aside = masked(source)
+        comments, head, body = split_head(code)
+        ahead, params = draft_parameters(head)
+        match = re.fullmatch(r"(.*?)\b[\w:]+\s*", CALLING.sub("", ahead), re.S)
+        if not match or not body or not match[1].strip():
+            return source
+        result = match[1].strip()
+        targets = dict.fromkeys(get_adapter(self.image.arch).extract_outgoing_refs(raw, va))
+        calls = {at: self.rows[at] for at in targets if at in self.rows}
+        def alias(m):
+            callee = calls.get(int(m[1], 16))
+            return pretty_name(callee["name"]) if callee else m[0]
+
+        body = re.sub(r"\bfn_(?:0x)?([\da-fA-F]{4,8})(?=\s*\()", alias, body)
+        if win:
+            from matching.starter.win32 import member_draft
+
+            instructions = get_adapter(self.image.arch).disasm(raw, va)
+            text = member_draft(row, result, params, body, calls, instructions)
+        else:
+            text = _ee(row, result, params, body, calls, raw)
+        if not text:
+            return source
+        return restored(_widths(comments + _clean(text), win), aside)
+
+
+def _live_inputs(body, params, raw):
+    """Ghidra calls preserved EE inputs extraout after a jal. Recover moves made
+    before the first call, including the independent floating argument bank."""
+    registers = {i: i for i in range(4, 12)}
+    for word, in struct.iter_unpack("<I", raw):
+        if word >> 26 == 3:
+            break
+        if word & 0xfc1f07ff in (0x21, 0x2d, 0x25):
+            registers[(word >> 11) & 31] = registers.get((word >> 21) & 31)
+    live = {}
+    for decl in _DECL.finditer(body):
+        name = decl[3]
+        if m := re.fullmatch(r"(?:in|extraout)_([at])([0-3])_lo", name):
+            reg = registers.get((4 if m[1] == "a" else 8) + int(m[2]))
+            if reg is not None:
+                live[name] = reg - 4
+        elif m := re.fullmatch(r"(?:in|extraout)_f(1[2-9])", name):
+            live[name] = 8 + int(m[1]) - 12
+    if not live:
+        return body, [p.text for p in params]
+    # Some drafts list saved f12/f13 as integer parameters while showing
+    # a0/a1 as extraout_tN. Their entry moves identify the separate bank.
+    saved_fp = sorted({(w >> 11) & 31 for w, in struct.iter_unpack("<I", raw)
+                       if w & 0xffff003f == 0x46000006 and 12 <= (w >> 11) & 31 < 20})
+    overlap = set(range(len(params))) & set(live.values())
+    if overlap and len(params) == len(saved_fp) and len(overlap) == len(params):
+        slots = {reg - 4: f"float {p.name}" for reg, p in zip(saved_fp, params)}
+    else:
+        slots = {i: p.text for i, p in enumerate(params)}
+    for old, i in live.items():
+        name = slots[i].split()[-1].lstrip("*") if i in slots else f"input{i+1}"
+        body = re.sub(rf"\b{_TYPE}\s+{old}\s*;\s*", "", body)
+        body = re.sub(rf"\b{old}\b", name, body)
+        slots.setdefault(i, ("float " if i >= 8 else "uint32_t ") + name)
+    return body, [slots[i] for i in sorted(slots)]
+
+
+def _argument(expr, kinds):
+    expr = expr.strip()
+    if expr.startswith("&"):
+        return kinds.get(expr[1:], "void") + "*"
+    if found := re.match(rf"\(({_TYPE}\s*\**)\)", expr):
+        return found[1]
+    if found := re.fullmatch(r"(\w+)\s*(?:\+.*)?", expr):
+        return kinds.get(found[1], "int")
+    if found := re.match(r"\*(\w+)|(\w+)\[", expr):
+        return kinds.get(found[1] or found[2], "int").removesuffix("*")
+    if found := re.match(rf"\*\(({_TYPE})\s*\*\)", expr):
+        return found[1]
+    return "int"
+
+
+def _ee(row, result, params, body, calls, raw):
+    # A saved a0 cast to a pointer, dereferenced and returned unchanged
+    # is a receiver. A 64-bit integer here costs an extra callee-save slot.
+    if params and params[0].before == result and result in ("uint64_t", "uint32_t"):
+        first = params[0].name
+        cast = re.search(rf"\b(\w+)\s*=\s*\(({_TYPE})\s*\*\){first}\s*;", body)
+        if cast and re.search(rf"\*{cast[1]}\s*=", body) and re.search(rf"\breturn {first};", body):
+            result = cast[2] + "*"
+            params = [replace(params[0], before=result), *params[1:]]
+    body, listed = _live_inputs(body, params, raw)
+    kinds = {d[3]: d[1] + d[2] for d in _DECL.finditer(body)}
+    for param in listed:
+        if m := re.fullmatch(r"(.+?)(\w+)", param):
+            kinds[m[2]] = m[1].strip()
+    # The ELF view was built before labels were applied. An overlay's name
+    # must not be used for a different overlay at the same address.
+    def label(m):
+        callee = calls.get(int(m[2], 16))
+        if callee and callee["part_number"] == int(m[1]):
+            return callee["name"]
+        return m[0]
+
+    body = _EE.sub(label, body)
+    body = re.sub(r"(?<![\w.])(\d+\.\d+)\b", r"\1f", body)
+    decls = {}
+    unknown = {}
+
+    def external(m):
+        return unknown.setdefault(m[0], f"externalCall{len(unknown)+1}")
+
+    body = re.sub(r"\bfunc_0x[\da-fA-F]+(?=\s*\()", external, body)
+    direct = {pretty_name(c["name"]) for c in calls.values()}
+    for m in re.finditer(r"\b(\w+)\s*\(((?:[^();]|\([^();]*\))*)\)\s*;", body):
+        name, args = m.groups()
+        if name == row["name"] or name not in direct and name not in unknown.values():
+            continue
+        before = body[:m.start()].rstrip()
+        out = re.search(r"(\w+)\s*=$", before)
+        kind = kinds.get(out[1], "int") if out else result if before.endswith("return") else "void"
+        taken = ", ".join(_argument(arg, kinds) for arg in split_commas(args))
+        decls[name] = f'extern "C" {kind} {name}({taken});'
+    head = f'extern "C" {result} {row["name"]}({", ".join(listed)})'
+    return "\n".join([*decls.values(), head, body])

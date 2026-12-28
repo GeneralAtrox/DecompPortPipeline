@@ -18,15 +18,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from compilers.registry import is_available
-from core.orch import Orchestrator
-from core.orch_types import FunctionTask, Hooks, Prepared
-from core.sandbox import CheckResult
+from core.wave.orch import Orchestrator
+from core.wave.orch_types import FunctionTask, Hooks, Prepared
+from core.worker.sandbox import CheckResult
 from core.stamp import short_temp_dir
 from formats import FormatError, load_binary
 from matching.dossier import DossierInput, build_dossier, full_listing, golden_neighbors
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.linked_target import LinkedTarget
-from modes.mode_b_object import judge_mode_b
+from modes.mode_b.object import judge_mode_b
 from projects.base import AdapterError, ProvenFunction, ProvingWaveResult
 from projects.dtk.layout import best_names, functions_of
 from projects.dtk.tools import dol_sections

@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Iterator, Mapping
 
-from modes.lint_text import CONTROL, Word, closing, words_of
+from modes.mode_a.lint_text import CONTROL, Word, closing, words_of
 
 Found = Iterator[tuple[int, str, str]]  # the offset, the rule and the text
 _QUALIFIERS = frozenset({"const", "volatile", "restrict"})

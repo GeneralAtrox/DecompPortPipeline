@@ -19,8 +19,8 @@ from core.schema import (
     matching_prefix,
 )
 from formats import load_binary, load_object
-from modes.mode_a_lint import LintPolicy
-from modes.mode_a_linked import LinkedWave
+from modes.mode_a.lint import LintPolicy
+from modes.mode_a.linked import LinkedWave
 from projects.base import (
     MODE_B,
     AdapterError,
@@ -47,7 +47,7 @@ from games.bw1.ninja import Ninja
 from games.bw1.relink import relink_checkout
 from projects.dtk.files import configured_units, units_of_splits
 from projects.waves import WaveClaim, open_wave
-from symbols.rtc_rtti_asserts import source_references
+from symbols.readers.rtc_rtti_asserts import source_references
 
 LHDLL = "Lionhead/LHDLL/ver1.0/LHDLL.cpp"
 LHVERSION = "Lionhead/LHLog/ver4.0/LHVersion.cpp"

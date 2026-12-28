@@ -11,17 +11,17 @@ from pathlib import Path
 
 import pytest
 
-from core.orch import Orchestrator
-from core.orch_support import read_ledger
-from core.orch_types import FunctionTask, OrchSettings, WorkerTurn
+from core.wave.orch import Orchestrator
+from core.wave.orch_support import read_ledger
+from core.wave.orch_types import FunctionTask, OrchSettings, WorkerTurn
 from core.ram_brake import RamBrake
-from core.verdict_memo import VerdictMemo
-from core.wave_check import Build, Program
-from core.wave_project import FunctionSpec, wave_hooks
+from core.wave.verdict_memo import VerdictMemo
+from core.wave.check import Build, Program
+from core.wave.project import FunctionSpec, wave_hooks
 from matching.bench_5ver import BW1
-from matching.doctor_fixtures import MSVC_FLAGS, NEAR_MISSES, has_msvc, msvc
+from matching.doctor.doctor_fixtures import MSVC_FLAGS, NEAR_MISSES, has_msvc, msvc
 from matching.multi_ver import CompileJob
-from matching.permuter_batch import symbol_of
+from matching.doctor.permuter_batch import symbol_of
 from tests.binary_fixtures import COFF_TEXT, Sec, pe_file
 
 REPO = Path(__file__).resolve().parent.parent

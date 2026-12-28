@@ -25,7 +25,7 @@ def add_gate_command(commands: argparse._SubParsersAction) -> argparse.ArgumentP
 
 
 def run_gate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
-    from core.starter_rate import starter_gate
+    from core.onboard.starter_rate import starter_gate
     from matching.multi_ver import CompilerUnavailable
     from projects.base import AdapterError
     from games.bw1.layout import BW1_ROOT as DEFAULT_REPO

@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Iterable, Mapping
 
 from core.codec import require
-from core.runtime_evidence import RuntimeEvidence
+from core.onboard.runtime_evidence import RuntimeEvidence
 from symbols.neutral_names import neutral_name, split_name
 
 

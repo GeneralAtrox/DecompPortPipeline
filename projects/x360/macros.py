@@ -12,7 +12,7 @@ from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from modes.lint_text import Word, words_of
+from modes.mode_a.lint_text import Word, words_of
 
 _DIRECTIVE = re.compile(
     r"^[ \t]*#[ \t]*(define|undef|if|ifdef|ifndef|elif|else|endif)\b[ \t]*(?:([A-Za-z_$][\w$]*)(.*))?|\b(pop_macro)\b", re.M

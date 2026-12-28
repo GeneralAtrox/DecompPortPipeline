@@ -30,7 +30,7 @@ from matching.dossier_inlines import (
     inline_hint as inline_hint,
     macro_hint as macro_hint,
 )
-from matching.starter import StarterResult, name_places, pretty_name, synthesize_starter
+from matching.starter.starter import StarterResult, name_places, pretty_name, synthesize_starter
 
 MAX_DOSSIER_BYTES = 12 * 1024
 MIN_DOSSIER_BYTES = 2 * 1024

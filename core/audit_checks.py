@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from core.audit import Finding
-from core.c_phases import included_names, plain_text
+from core.cxx.c_phases import included_names, plain_text
 from core.cleanroom import (
     MARKER,
     CleanRoomViolation,
@@ -20,11 +20,11 @@ from core.cleanroom import (
     refuse_forbidden_names,
 )
 from core.codec import SchemaError, load_json_file
-from core.failure_reason import clipped
-from core.header_snapshot import MANIFEST, snapshot_root
-from core.orch_types import LedgerEntry
+from core.wave.failure_reason import clipped
+from core.headers.snapshot import MANIFEST, snapshot_root
+from core.wave.orch_types import LedgerEntry
 from core.schema import ProvenanceRecord
-from core.verdict_memo import PASS, VerdictMemo, builds_of
+from core.wave.verdict_memo import PASS, VerdictMemo, builds_of
 from core.workspace_facts import MODES, PROJECT_FILE, WorkspaceFacts, rows, table
 from symbols.graph import SymbolGraph, is_placeholder
 

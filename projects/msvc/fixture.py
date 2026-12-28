@@ -11,8 +11,8 @@ from collections.abc import Mapping
 from pathlib import Path
 
 from core.run_scope import compiler_timeout
-from core.sandbox_exec import SandboxExec
-from matching.doctor_fixtures import MSVC_ROOT
+from core.worker.sandbox_exec import SandboxExec
+from matching.doctor.doctor_fixtures import MSVC_ROOT
 from projects.msvc.layout import split_command
 
 TOOLS = MSVC_ROOT / "6.5"

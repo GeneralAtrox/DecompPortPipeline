@@ -3,8 +3,8 @@ from __future__ import annotations
 
 import pytest
 
-from core.attempt_plants import ATTEMPT_GROUPS
-from matching.doctor_fixtures import has_msvc
+from core.wave.attempt_plants import ATTEMPT_GROUPS
+from matching.doctor.doctor_fixtures import has_msvc
 from symbols.plant_report import judge_plants
 
 

@@ -18,12 +18,12 @@ from core.audit_plants import FAULTS
 from core.cleanroom import MARKER, CleanRoomViolation
 from core.codec import SchemaError
 from core.filelock import write_json
-from core.header_requests import enqueue_request, queue_path
-from core.orch_support import ledger_path, record_entry
-from core.orch_types import LedgerEntry
+from core.headers.requests import enqueue_request, queue_path
+from core.wave.orch_support import ledger_path, record_entry
+from core.wave.orch_types import LedgerEntry
 from core.schema import PAD_NAME, ChangeEvidence, HeaderChangeRequest
 from core.workspace_facts import DOCUMENTS, read_facts
-from matching.doctor_fixtures import has_msvc
+from matching.doctor.doctor_fixtures import has_msvc
 from ui.monitor import render_html, render_json, render_terminal
 from ui.server import LOOPBACK, BindRefused, MonitorServer, running
 from ui.status import RamStatus, collect_status
@@ -98,7 +98,7 @@ def test_a_functions_mode_comes_from_its_own_unit(project):
 
 @pytest.mark.skipif(not has_msvc(), reason="MSVC 6 of bw1-decomp is not here")
 def test_audit_passes_what_a_real_wave_wrote(project):
-    from core.wave_fixture import run_wave, small_spec
+    from core.wave.wave_fixture import run_wave, small_spec
 
     root = project.parent
     spec = small_spec(root / "built", "int f(int a) { return a * 3; }\n", "int f(int a) { return a * 3; }\n")

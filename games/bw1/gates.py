@@ -16,9 +16,9 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
-from core.sandbox_exec import SandboxExec
-from modes.mode_a_lint import HEADERS
-from modes.mode_a_linked import LinterHook, LinkedWave, lint_tool
+from core.worker.sandbox_exec import SandboxExec
+from modes.mode_a.lint import HEADERS
+from modes.mode_a.linked import LinterHook, LinkedWave, lint_tool
 from projects.base import AdapterError, GateCheck, LinkGateResult, read_input, read_sha1_list, sha1_of
 from games.bw1.cli import BASE
 from games.bw1.includes import Includes

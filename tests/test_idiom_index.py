@@ -1,4 +1,4 @@
-"""Examples from other units, and what the headers have inline: `core.idiom_index`, `core.prepare_types`."""
+"""Examples from other units, and what the headers have inline: `core.wave.idiom_index`, `core.onboard.prepare_types`."""
 from __future__ import annotations
 
 import json
@@ -7,9 +7,9 @@ from pathlib import Path
 import pytest
 
 from compilers.registry import WORKSPACE_COMPILERS
-from core.idiom_index import INDEX_FILE
-from core.idiom_plants import Bench, run_idiom_plants
-from core.prepare_types import Types, evidence_of, types_in
+from core.wave.idiom_index import INDEX_FILE
+from core.wave.idiom_plants import Bench, run_idiom_plants
+from core.onboard.prepare_types import Types, evidence_of, types_in
 from matching.dossier import MAX_DOSSIER_BYTES, DossierInput, accessors, build_dossier
 from tests.test_prepare_cli import HEADER, NAMES, done, run, workspace
 

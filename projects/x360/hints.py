@@ -11,7 +11,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 
-from modes.lint_text import blanked, joined
+from modes.mode_a.lint_text import blanked, joined
 from projects.x360.macros import TextTooLarge
 from projects.x360.text import UnreadableText, with_headers
 

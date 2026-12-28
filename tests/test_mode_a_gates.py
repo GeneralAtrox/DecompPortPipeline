@@ -5,11 +5,11 @@ from __future__ import annotations
 import pytest
 
 from formats import load_object
-from modes.lint_facts import Facts
-from modes.matched_items import matched_items
-from modes.mode_a_lint import lint_source
+from modes.mode_a.lint_facts import Facts
+from modes.mode_a.matched_items import matched_items
+from modes.mode_a.lint import lint_source
 from modes.mode_plants import OFFSET_CONTROLS, OFFSET_FAULTS
-from modes.plants_scope import run_item_plants, run_scope_plants
+from modes.mode_a.plants_scope import run_item_plants, run_scope_plants
 from projects.authentic import authentic_sources
 from projects.base import get_adapter
 from games.bw1.layout import BW1_ROOT, WINDOWS_BUILDS

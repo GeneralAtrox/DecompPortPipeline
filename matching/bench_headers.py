@@ -7,9 +7,9 @@ from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
 
-from core.header_compile import HeaderCompiler
-from core.header_escape import shown_folders
-from core.header_snapshot import PchSource, create_snapshot
+from core.headers.compile import HeaderCompiler
+from core.headers.escape import shown_folders
+from core.headers.snapshot import PchSource, create_snapshot
 from matching.bench_5ver import BW1, BW1_BUILDS, compile_job
 from games.bw1.layout import source_trees
 from games.bw1.ninja import Ninja

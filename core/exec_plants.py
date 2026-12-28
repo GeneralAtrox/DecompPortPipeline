@@ -15,7 +15,7 @@ import psutil
 
 from core.exec_lint import execution_faults
 from core.filelock import FileLock
-from core.sandbox_exec import HEAVY_LIMIT, SandboxExec
+from core.worker.sandbox_exec import HEAVY_LIMIT, SandboxExec
 from core.stamp import short_temp_dir
 from symbols.plant_report import PlantReport, judge_plants
 
@@ -44,7 +44,7 @@ def lint_report() -> PlantReport:
     faults["short root TEMP"] = not execution_faults("core/short_root.py", ast.parse(_BAD["host TEMP"]))
     controls = {"repository": not errors, **{error: False for error in errors}}
     controls["sandbox launch"] = not execution_faults(
-        "core/sandbox_exec.py", ast.parse('import subprocess; subprocess.Popen(["tool"], shell=False)')
+        "core/worker/sandbox_exec.py", ast.parse('import subprocess; subprocess.Popen(["tool"], shell=False)')
     )
     return judge_plants(faults, controls)
 
@@ -150,7 +150,7 @@ def contention_report() -> PlantReport:
 
 
 def _slot_worker(root: Path, role: str) -> None:
-    from core import sandbox_exec
+    from core.worker import sandbox_exec
 
     # Never abandon a real build's permits, even when testing a broken implementation.
     sandbox_exec._HEAVY_NAME += f"-plant-{root.name}"

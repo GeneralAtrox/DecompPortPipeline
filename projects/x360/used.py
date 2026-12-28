@@ -5,7 +5,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from modes.lint_text import Word, closing
+from modes.mode_a.lint_text import Word, closing
 
 NAME = re.compile(r"[A-Za-z_$][\w$]*")
 SCOPE, POINTER, OBJECT, VALUE = 1, 1, 2, 3  # how far a type is used where it is named

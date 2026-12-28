@@ -14,7 +14,7 @@ from matching.multi_ver import CompileError
 from projects.msvc.compile import MsvcUnitCompiler
 from projects.msvc.fixture import START, build_project
 from projects.msvc.layout import SYMBOLS, read_layout
-from symbols.map_reader import parse_map
+from symbols.readers.map import parse_map
 
 Cases = dict[str, bool]
 Sources = Mapping[str, str]

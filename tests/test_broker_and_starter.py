@@ -18,9 +18,9 @@ from core.schema import RelocSite, SliceRecord
 from formats import load_binary, load_object
 from matching.broker_plants import fake_factory, run_broker_plants
 from matching.dossier import MAX_DOSSIER_BYTES, prepare_function
-from matching.starter import codewarrior_parameters, synthesize_starter
+from matching.starter.starter import codewarrior_parameters, synthesize_starter
 from matching.twin_cluster import cluster_twins, write_clusters
-from symbols.map_reader import parse_map
+from symbols.readers.map import parse_map
 from symbols.neutral_names import neutral_name
 
 BW1 = Path(r"D:\bw1-decomp")

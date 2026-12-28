@@ -21,7 +21,7 @@ from symbols.cold.emit import check_program
 from symbols.cold.model import ColdClass, ColdProgram
 from symbols.cold.truth import Truth, class_of_descriptor, class_of_table
 from symbols.cold.types import recover_cold_program
-from symbols.debug_readers import read_debug_file
+from symbols.readers.debug_readers import read_debug_file
 
 _CATEGORY = {
     "float": "float", "double": "double", "uint8_t": "1", "uint16_t": "2", "uint32_t": "4",

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
-from modes.lint_text import Word
+from modes.mode_a.lint_text import Word
 from projects.x360.used import NAME, angle
 
 CONTROL = frozenset({"if", "while", "for", "switch", "catch", "__except"})

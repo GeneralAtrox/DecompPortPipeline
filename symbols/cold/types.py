@@ -26,7 +26,7 @@ from symbols.cold.receivers import Receivers
 from symbols.cold.sigs import is_unoptimised, live_registers, recover_signatures, resolve_pops
 from symbols.cold.stack import leaves_all, takes_none
 from symbols.cold.thunks import without_link_thunks
-from symbols.rtti import VTable, extract_rtti
+from symbols.readers.rtti import VTable, extract_rtti
 
 _FIELD_ROUNDS = 3
 _MAX_METHODS = 20_000  # of one class, with all that they pass the object on to

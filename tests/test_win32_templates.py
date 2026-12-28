@@ -4,7 +4,7 @@ from types import SimpleNamespace as Obj
 import pytest
 from capstone import Cs, CS_ARCH_X86, CS_MODE_32
 
-from matching.win32_templates import TemplateBody, template_bodies, template_probes
+from matching.win32.templates import TemplateBody, template_bodies, template_probes
 
 
 def decode(code):
@@ -85,7 +85,7 @@ def test_probes_select_header_and_convention():
 
 
 def test_record_candidates_from_immediate_multiplication():
-    from matching.win32_templates import record_strides, record_probes
+    from matching.win32.templates import record_strides, record_probes
 
     scales = list(record_strides(decode(bytes.fromhex("6bc034 69c104020000 0fafc1 6bc001"))))
     assert scales == [52, 516]
@@ -99,7 +99,7 @@ def test_record_candidates_from_immediate_multiplication():
 
 
 def test_loop_stride_requires_internal_branch_and_excludes_stack():
-    from matching.win32_templates import loop_strides
+    from matching.win32.templates import loop_strides
 
     # Skip the initial advance and stack adjustment, include both pointer steps.
     code = bytes.fromhex("83c008 83c134 83ec18 83ea20 75f5 83c004")

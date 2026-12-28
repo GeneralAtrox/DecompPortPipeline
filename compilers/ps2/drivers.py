@@ -13,7 +13,7 @@ from typing import Iterable, Sequence
 from compilers.catalogue import CATALOGUE
 from compilers.registry import load_registry
 from core.cleanroom import assert_clean_room_path
-from core.header_compile import HeaderCompiler
+from core.headers.compile import HeaderCompiler
 from core.stamp import short_temp_dir
 from formats import FormatError
 from formats.elf import parse_elf_object

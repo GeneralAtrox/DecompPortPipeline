@@ -14,8 +14,8 @@ import pytest
 
 from core.run_scope import compiler_timeout
 from core.schema import ProjectConfig
-from modes.mode_a_lint import lint_source
-from modes.mode_a_linked import judge_mode_a
+from modes.mode_a.lint import lint_source
+from modes.mode_a.linked import judge_mode_a
 from projects.base import ADAPTERS, MODE_B, AdapterError, LinkGateResult, ProjectAdapter, get_adapter
 from games.bw1.adapter import LHDLL, LHVERSION
 from games.bw1.gates import Relinked, run_tool

@@ -6,13 +6,13 @@ from functools import partial
 
 import pytest
 
-import core.header_snapshot as header_snapshot
-from core.c_phases import risky_readings
-from core.header_escape import Reach
-from core.header_opened import can_tell
-from core.header_snapshot import SnapshotError, compile_against_snapshot, create_snapshot
-from core.hidden_plants import CONTROLS, FAULTS, HiddenProject
-from core.layout_plants import SOURCE
+import core.headers.snapshot as header_snapshot
+from core.cxx.c_phases import risky_readings
+from core.headers.escape import Reach
+from core.headers.opened import can_tell
+from core.headers.snapshot import SnapshotError, compile_against_snapshot, create_snapshot
+from core.headers.hidden_plants import CONTROLS, FAULTS, HiddenProject
+from core.headers.layout_plants import SOURCE
 from core.stamp import short_temp_dir
 from matching.bench_5ver import BW1
 from matching.bench_5ver import SOURCE as BW1_SOURCE

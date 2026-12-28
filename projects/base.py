@@ -15,7 +15,7 @@ from typing import Protocol, runtime_checkable
 
 from core.cleanroom import assert_clean_room_path
 from core.schema import ProjectConfig
-from modes.mode_a_lint import LintPolicy
+from modes.mode_a.lint import LintPolicy
 
 type Folder = str | os.PathLike[str]
 MODE_B = "mode_b"

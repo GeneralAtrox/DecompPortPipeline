@@ -16,7 +16,7 @@ from matching.m68k.cpu import CALL, OBSERVE, M68kCpu
 from matching.m68k.spec import NUMBER, REGISTERS, M68kRoutineSpec
 from matching.m68k.vectors import JUNK_RAM, OTHER_SP, SENTINEL, ZERO_RAM, Start
 from matching.m68k.vint import VINT
-from modes.mode_c_vectors import Call, Trace, difference
+from modes.mode_c.vectors import Call, Trace, difference
 
 NOISE = 0xA5A5A5A5
 _RAM = "ram"

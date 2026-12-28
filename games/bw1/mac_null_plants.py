@@ -5,7 +5,7 @@ Every positive control must pass: without a finding, or without a ban where only
 """
 from __future__ import annotations
 
-from modes.mode_a_lint import UnitManifest, lint_change
+from modes.mode_a.lint import UnitManifest, lint_change
 from games.bw1.adapter import Bw1Adapter
 from games.bw1.mac_null import check_wave_mac_annotations, lint_bw1_mac_null
 from symbols.plant_report import PlantReport, judge_plants

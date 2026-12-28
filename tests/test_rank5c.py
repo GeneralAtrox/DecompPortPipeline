@@ -15,7 +15,7 @@ import dp
 from compilers.sh2.drivers import Sh2Compiler, staged
 from core.broker_ghidra import HeadlessBackend
 from core.stamp import hash_tree
-from core.starter_rate import rate
+from core.onboard.starter_rate import rate
 from matching.sh.fixtures import TEXT_VA, coff_first_alone, coff_pair, patched, shc_leaf
 from matching.sh.standin import verify_with_standins
 from matching.sh.verify import CPU, verify_sh_tu
@@ -171,7 +171,7 @@ def test_starter_gate_counts_each_failed_file(tmp_path, monkeypatch):
     def compile_each(sources):
         return {name: text == "valid" for name, text in sources.items()}
 
-    monkeypatch.setattr("core.starter_rate.compile_starters", compile_each)
+    monkeypatch.setattr("core.onboard.starter_rate.compile_starters", compile_each)
     args = ["gate", "--starter-rate", "--starters", str(tmp_path)]
     for i in range(20):
         path = tmp_path / str(i) / "starter.cpp"

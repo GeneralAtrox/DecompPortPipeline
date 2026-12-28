@@ -17,8 +17,8 @@ from pathlib import Path
 from compilers.registry import is_available
 from core.stamp import hash_file
 from formats import FormatError, load_object
-from modes.mode_a_linked import LinkedWave, LinkStep, Matched, hook_script
-from modes.mode_b_object import BlockerProvenance, ModeBVerdict, ObjectPair, judge_mode_b
+from modes.mode_a.linked import LinkedWave, LinkStep, Matched, hook_script
+from modes.mode_b.object import BlockerProvenance, ModeBVerdict, ObjectPair, judge_mode_b
 from projects.base import AdapterError
 from games.bw1.adapter import LHDLL, LHVERSION, Bw1Adapter
 from games.bw1.coff_data import coff_findings

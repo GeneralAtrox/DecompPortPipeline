@@ -21,7 +21,7 @@ Static, proof-gated matching and behavioral decompilation pipeline (`dp.py`). Ta
 
 | Family | Supported Toolchains | Location |
 |---|---|---|
-| **Microsoft Visual C++** | MSVC 6.0–6.5 SP5, 7.0, 7.1, modern MSVC, `/GL` LTCG fingerprinting & reduced verification | `compilers/` (`msvc6.py`, `msvc_modern.py`, `rich.py`, `ltcg_reduced.py`) |
+| **Microsoft Visual C++** | MSVC 6.0–6.5 SP5, 7.0, 7.1, modern MSVC, `/GL` LTCG fingerprinting & reduced verification | `compilers/msvc/` (`msvc6.py`, `modern.py`, `rich.py`, `ltcg_reduced.py`), `matching/win32/`, `projects/msvc/` |
 | **Xbox 360 Xenon MSVC** | Multi-build XDK probe, LTCG/ordinary verification, kit macros & stand-ins | `compilers/x360/`, `projects/x360/`, `matching/x360/` |
 | **Metrowerks CodeWarrior** | MWCC EPPC (GC/Wii), MWCC PS2 EE (3.0 / 3.0.1 builds), Mac CodeWarrior | `compilers/mwcc.py`, `compilers/ps2/`, `projects/dtk/` |
 | **Hitachi / Renesas SHC & GCC** | SH-2 / SH-4 Saturn & Dreamcast compiler matrix & probes | `compilers/sh2/`, `projects/sh2/`, `matching/sh/` |
@@ -29,16 +29,16 @@ Static, proof-gated matching and behavioral decompilation pipeline (`dp.py`). Ta
 
 ### Debug & Symbol Recovery
 
-- **Debug formats:** MSF7 PDB, classic MSVC 6 PDB2 (`NB10`), DWARF 1–5 (with `llvm-dwarfdump`/Zword), STABS, MDEBUG, PsyQ `.sym`, PEF traceback tables, MSVC `.map`, `_RTC_framedesc`, RTTI (`symbols/`).
+- **Debug formats:** MSF7 PDB, classic MSVC 6 PDB2 (`NB10`), DWARF 1–5 (with `llvm-dwarfdump`/Zword), STABS, MDEBUG, PsyQ `.sym`, PEF traceback tables, MSVC `.map`, `_RTC_framedesc`, RTTI (`symbols/readers/`).
 - **Automated recovery:** SDK `.lib`/`.a` signature matching, cross-build & cross-ISA alignment (e.g., x86 Win32 ↔ PPC Mac PEF, SH-4 Dreamcast ↔ PPC GameCube), cold-start ABI/type recovery (`symbols/cold/`), and PS2 archive/function recovery (`symbols/ps2/`).
 
 ### Verification Modes
 
 | Mode | Guarantee | Scope |
 |---|---|---|
-| **Mode A** (`modes/mode_a_linked.py`) | Whole-image linked exactness (SHA-1 match, 0 placeholders, lint clean) | Full build / relinked units |
-| **Mode B** (`modes/mode_b_object.py`) | Object-exact slice + relocation proof with recorded blocker provenance | Functions blocked by compiler/link-order gaps |
-| **Mode C** (`modes/mode_c_*.py`) | 96-vector behavioral equivalence (dev + hidden, zero + junk fills, coverage & mutant kills) | PPC32, x86-64/AArch64 (Zword), x86-32 (incl. x87/SSE) & MIPS32/R5900 (incl. `sq`/`lq` & COP1 FP) |
+| **Mode A** (`modes/mode_a/linked.py`) | Whole-image linked exactness (SHA-1 match, 0 placeholders, lint clean) | Full build / relinked units |
+| **Mode B** (`modes/mode_b/object.py`) | Object-exact slice + relocation proof with recorded blocker provenance | Functions blocked by compiler/link-order gaps |
+| **Mode C** (`modes/mode_c/`) | 96-vector behavioral equivalence (dev + hidden, zero + junk fills, coverage & mutant kills) | PPC32, x86-64/AArch64 (Zword), x86-32 (incl. x87/SSE) & MIPS32/R5900 (incl. `sq`/`lq` & COP1 FP) |
 
 Verdicts for Mode A, Mode B, and Mode C are tracked strictly separately.
 
@@ -99,25 +99,39 @@ DecompilePipeline/
 │   ├── sh2/               #   SuperH SH-2 CLI, lint & manifests
 │   ├── splat/             #   splat (N64/PS1/PS2) generic adapter
 │   └── x360/              #   Xbox 360 CLI, lint & kit preprocessing
-├── compilers/             # Compiler registry, Rich/LTCG fingerprinting & driver packs
+├── compilers/             # Compiler registry, fingerprinting & toolchain driver packs
+│   ├── msvc/              #   MSVC 6/modern, Rich/@comp.id & /GL LTCG reduced verification
 │   ├── ps2/               #   PS2 CodeWarrior drivers
 │   ├── sh2/               #   SuperH compiler matrix & probes
 │   └── x360/              #   Xbox 360 Xenon compiler matrix & probes
 ├── arch/                  # ISA adapters (x86, PPC/VMX128, MIPS/R5900, SH, m68k, ARM/ARM64)
 ├── formats/               # Binary/object loaders (PE/COFF, ELF, DOL/REL/RPX, XBE/XEX, PS2, PEF, Mach-O, SH, MD)
-├── matching/              # Fast verifier, diff doctor, batched permuter, starters & platform verifiers
+├── matching/              # Fast verifier, dossier, multi-ver runner, jump tables & subpackages
+│   ├── doctor/            #   Subtier 6D: Diff Doctor, rewrites, batched permuter & solvers
 │   ├── m68k/              #   68k verifier & bounded emulator
+│   ├── ppc/               #   PowerPC flow, frame, stand-in & Nintendo plant checks
 │   ├── ps2/               #   PS2 overlay & relocation verifier
 │   ├── sh/                #   SuperH verifier & pool checks
+│   ├── starter/           #   Starter draft generation, signatures & ABI/shape checks
+│   ├── win32/             #   Win32 unwind, templates, thunks & LTCG caveat/signature checks
 │   └── x360/              #   Xbox 360 verifier, LTCG & unwind checks
-├── modes/                 # Mode A linked gate, Mode B object gate & Mode C behavioral oracles
-├── symbols/               # Debug readers, SDK matcher, cross-build/cross-game alignment
+├── modes/                 # Verification mode gates & behavioral oracles
+│   ├── mode_a/            #   Mode A whole-image linked gate, lint & cleanup
+│   ├── mode_b/            #   Mode B object-exact gate, evidence & records
+│   └── mode_c/            #   Mode C 96-vector behavioral oracles (PPC, x86, MIPS/R5900, Zword)
+├── symbols/               # Symbol graph, SDK matcher, cross-build/cross-game alignment
 │   ├── cold/              #   Cold-start ABI/type recovery engine
-│   └── ps2/               #   PS2 archive & function inventory recovery
-├── core/                  # Orchestrator, wave ledger, sandbox, lean headers, broker & audit
+│   ├── ps2/               #   PS2 archive & function inventory recovery
+│   └── readers/           #   Debug & map readers (PDB/MSF, DWARF 1–5, STABS/MDEBUG, PsyQ, RTTI, PEF)
+├── core/                  # Core primitives (config, schema, stamp, lock, audit, broker, serve)
+│   ├── cxx/               #   C++ phases, declarators, overloads, mangled & written types
+│   ├── headers/           #   Header snapshots, lean projection, canary, parsing & type records
+│   ├── onboard/           #   Onboarding, preparation, indexed inputs & function mapping
+│   ├── wave/              #   Orchestrator, wave runner/calibration, attempts, ledger & idiom index
+│   └── worker/            #   Sandbox execution/guards, local/CLI workers & sealed text
 ├── capture/               # Runtime snapshot capture & comparison tooling
 ├── ui/                    # Local wave/status monitor server
-└── tests/                 # Pytest & --plant fault-injection regression suites
+└── tests/                 # Pytest & --plant fault-injection regression suites (flat for discovery)
 ```
 
 ## Proven Game Integrations & Pilots

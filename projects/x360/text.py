@@ -11,8 +11,8 @@ from bisect import bisect_right
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from core.c_phases import control_byte, lone_return
-from modes.lint_text import Word, blanked, comments, joined, line_of, views, words_of
+from core.cxx.c_phases import control_byte, lone_return
+from modes.mode_a.lint_text import Word, blanked, comments, joined, line_of, views, words_of
 from projects.x360.macros import Expander, Macros, TextTooLarge, flag_macros
 
 _INCLUDE = re.compile(r"^[ \t]*#[ \t]*include\b[ \t]*(.*)$", re.M)

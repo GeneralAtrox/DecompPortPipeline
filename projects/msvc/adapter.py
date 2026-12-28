@@ -13,9 +13,9 @@ from pathlib import Path
 
 from compilers.fingerprint import fingerprint_file
 from compilers.registry import load_registry
-from core.onboard_headers import outermost
+from core.onboard.headers import outermost
 from core.schema import PROJECT_SCHEMA, BinarySpec, BuildSpec, ProjectConfig
-from modes.mode_a_lint import LintPolicy
+from modes.mode_a.lint import LintPolicy
 from projects.base import (
     MODE_B,
     AdapterError,

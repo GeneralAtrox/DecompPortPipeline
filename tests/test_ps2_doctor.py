@@ -2,11 +2,11 @@
 import pytest
 
 from compilers.registry import load_registry
-from core.indexed_plants import EE_PAIRS, doctor_pair
-from core.wave_project import compile_flags
-from matching.doctor import rules_for, run_doctor
-from matching.doctor_rules_mips import MIPS_RULES
-from matching.subtier_6d import BuildInput, doctor_round, proposals
+from core.onboard.indexed_plants import EE_PAIRS, doctor_pair
+from core.wave.project import compile_flags
+from matching.doctor.doctor import rules_for, run_doctor
+from matching.doctor.rules_mips import MIPS_RULES
+from matching.doctor.subtier_6d import BuildInput, doctor_round, proposals
 from matching.variant_compile import CompilerBackend, MatchGoal, judge_alone
 
 COMPILER = "mwps2_3.0b52_030722"

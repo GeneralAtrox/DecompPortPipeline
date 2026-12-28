@@ -19,8 +19,8 @@ from core.cleanroom import assert_clean_room_path
 from core.codec import load_json_file
 from core.schema import PROJECT_SCHEMA, load_project
 from projects.base import AdapterError
-from symbols.debug_model import DebugExtraction
-from symbols.map_reader import parse_map
+from symbols.readers.debug_model import DebugExtraction
+from symbols.readers.map import parse_map
 
 DATABASE, HINTS, SYMBOLS = "compile_commands.json", "project.json", "symbols.txt"
 SOURCES = (".c", ".cc", ".cpp", ".cxx")

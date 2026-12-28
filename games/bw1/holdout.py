@@ -15,16 +15,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.codec import load_json_file
-from core.failure_reason import blocker_of
-from core.header_snapshot import assert_intact, discard_snapshot, frozen_state
-from core.orch import Orchestrator
-from core.orch_types import FunctionTask, Hooks, LedgerEntry, Prepared
-from core.sandbox import CheckResult
+from core.wave.failure_reason import blocker_of
+from core.headers.snapshot import assert_intact, discard_snapshot, frozen_state
+from core.wave.orch import Orchestrator
+from core.wave.orch_types import FunctionTask, Hooks, LedgerEntry, Prepared
+from core.worker.sandbox import CheckResult
 from core.stamp import short_temp_dir
 from formats import FormatError, load_object
 from matching.dossier import DossierInput, build_dossier, full_listing, golden_neighbors
 from matching.fast_verify import VerifyReport, verify_object_against_target
-from matching.starter import pretty_name
+from matching.starter.starter import pretty_name
 from projects.base import ProvenFunction, ProvingWaveResult
 from games.bw1.adapter import LHDLL, LHVERSION, Bw1Adapter, retail_binaries
 from games.bw1.compile import RetailBuild, UnitCompiler, freeze_headers, retail_builds

@@ -11,9 +11,9 @@ import pytest
 import dp
 from compilers.x360 import drivers as x360_drivers, matrix as x360_matrix
 from compilers.fingerprint import fingerprint_image
-from compilers.msvc_modern import xenon_clues
+from compilers.msvc.modern import xenon_clues
 from compilers.plants import run_compiler_plants
-from compilers.rich import compilers_in, rich_header
+from compilers.msvc.rich import compilers_in, rich_header
 from compilers.x360.probe import function_size, probe_program, read_anchor_file
 from formats.base import FormatError
 from formats.coff_object import parse_coff_object

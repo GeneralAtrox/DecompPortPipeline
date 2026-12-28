@@ -11,8 +11,8 @@ from functools import partial
 from pathlib import Path
 
 from core.codec import SchemaError
-from core.onboard import DREAMCAST_BASE
-from core.onboard_symbols import SYMBOLS_SCHEMA
+from core.onboard.onboard import DREAMCAST_BASE
+from core.onboard.symbols import SYMBOLS_SCHEMA
 from core.schema import RelocSite, SliceRecord
 from core.stamp import short_temp_dir
 from formats.base import BinaryImage, SectionView, SymbolDef

@@ -50,7 +50,7 @@ if not __package__:  # run by its path: the folder above `projects` is what it i
 
 from core.ram_brake import RamBrake
 from core.run_scope import compiler_timeout
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.stamp import short_temp_dir
 from projects.base import AdapterError, GateCheck
 from games.bw1.change import Change, commit_id, merge_base, refuse_options

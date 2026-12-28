@@ -17,20 +17,20 @@ from core.broker import BrokerAnalysis
 from core.broker_ghidra import GhidraSlotPool, HeadlessBackend
 from core.broker_zword import ToolRefusedError
 from core.codec import SchemaError
-from core.header_compile import HeaderCompiler
-from core.header_mock import run_mock
-from core.header_plants import _Project, request
-from core.header_requests import apply_batch_canary, enqueue_request, list_requests
-from core.header_snapshot import (
+from core.headers.compile import HeaderCompiler
+from core.headers.mock import run_mock
+from core.headers.header_plants import _Project, request
+from core.headers.requests import apply_batch_canary, enqueue_request, list_requests
+from core.headers.snapshot import (
     SnapshotError,
     compile_against_snapshot,
     load_snapshot,
     snapshot_root,
     verify_snapshot_intact,
 )
-from core.layout_plants import CONTROLS, FAULTS, LayoutProject
-from core.onboard import ingest, open_workspace
-from core.onboard_headers import freeze_headers, header_roots, pch_sources
+from core.headers.layout_plants import CONTROLS, FAULTS, LayoutProject
+from core.onboard.onboard import ingest, open_workspace
+from core.onboard.headers import freeze_headers, header_roots, pch_sources
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
 from core.stamp import short_temp_dir
 from formats import load_object

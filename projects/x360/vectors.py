@@ -14,7 +14,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
-from modes.lint_text import Word, closing, words_of
+from modes.mode_a.lint_text import Word, closing, words_of
 from projects.x360.preprocessed import Preprocessed
 from projects.x360.text import Whole
 from projects.x360.vector_values import Values

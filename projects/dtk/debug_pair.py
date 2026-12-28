@@ -15,17 +15,17 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from core.broker import AnalysisBroker
 from core.cleanroom import assert_clean_room_path
-from core.header_compile import HeaderCompiler
+from core.headers.compile import HeaderCompiler
 from core.run_scope import compiler_timeout
 from core.stamp import short_temp_dir
 from formats import ObjectUnit, load_binary
 from formats.base import BinaryImage
 from matching.dossier import prepare_function
 from matching.multi_ver import CompileError, run_compiler
-from matching.starter import StarterResult
+from matching.starter.starter import StarterResult
 from projects.base import AdapterError
 from projects.dtk.tools import toolchain
 from projects.dtk.adapter import DtkAdapter

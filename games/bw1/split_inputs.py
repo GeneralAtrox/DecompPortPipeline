@@ -88,7 +88,10 @@ def digest_of_inputs(root: Path, built: Path, build: str) -> tuple[str, str]:
     for name in _LIBRARIES:
         folder = first_with(root, built, name)
         files += [(path.relative_to(folder).as_posix(), path) for path in folder.rglob("*.lib")]
-    code = [*own.glob("split_*.py"), own / "project_copy.py", *(own.parent / name for name in ("ninja_graph.py", "dtk_files.py"))]
+    code = [
+        *own.glob("split_*.py"), own / "project_copy.py",
+        own.parents[1] / "projects/ninja_graph.py", own.parents[1] / "projects/dtk/files.py",
+    ]
     code.append(own.parents[1] / "formats/archive.py")
     files += [("code", path) for path in code if not path.stem.endswith("_plants")]
     files += [("tool", path) for path in [first_with(root, built, ARCHIVER.as_posix())] if path.is_file()]

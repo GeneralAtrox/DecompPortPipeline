@@ -20,7 +20,7 @@ from matching.m68k.spec import parse_spec
 from matching.m68k.vectors import start_of, synthesize_m68k_vectors
 from matching.m68k.verify import judge_compiled, spec_problems, verify_m68k_routine
 from matching.multi_ver import CompilerUnavailable
-from modes.lint_text import words_of
+from modes.mode_a.lint_text import words_of
 from projects.m68k.lint import lint_m68k_source
 from projects.m68k.manifest import check_manifest
 from projects.m68k.tables import lists

@@ -21,7 +21,7 @@ from arch.m68k_decode import (
     shape_of,
     signed,
 )
-from modes.mode_c_blocks import Step, blocks_of
+from modes.mode_c.blocks import Step, blocks_of
 
 Read = Callable[[int, int], bytes | None]
 _LONGEST = 10  # bytes of an instruction

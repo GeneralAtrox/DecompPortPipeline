@@ -13,7 +13,7 @@ from core.schema import load_project
 from core.stamp import short_temp_dir
 from formats import FormatError
 from matching.multi_ver import CompileError
-from matching.permuter import permute_near_miss
+from matching.doctor.permuter import permute_near_miss
 from projects.base import MODE_B, AdapterError, get_adapter, sha1_of
 from projects.msvc.alias_plants import alias_cases
 from projects.msvc.bounds_plants import bounds_cases

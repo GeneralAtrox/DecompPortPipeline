@@ -12,7 +12,7 @@ from symbols.cold.model import ColdClass, ColdProgram
 from symbols.cold.types import recover_cold_program
 from symbols.cross_build import align_builds, run_cross_build_plants
 from symbols.cross_game import Donor, match_code, run_cross_game_plants, transplant
-from symbols.debug_model import (
+from symbols.readers.debug_model import (
     DebugExtraction,
     DebugField,
     DebugFormatError,
@@ -20,9 +20,9 @@ from symbols.debug_model import (
     DebugSymbol,
     DebugType,
 )
-from symbols.debug_readers import read_debug_file
+from symbols.readers.debug_readers import read_debug_file
 from symbols.graph import STREAMS, SymbolGraph, is_placeholder
-from symbols.rtc_rtti_asserts import (
+from symbols.readers.rtc_rtti_asserts import (
     extract_file_metadata,
     extract_metadata,
     run_debug_rtc_plants,

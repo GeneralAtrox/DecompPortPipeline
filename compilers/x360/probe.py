@@ -18,14 +18,14 @@ from pathlib import Path
 from arch import get_adapter
 from arch.ppc_vmx128 import is_vector, is_vmx128
 from compilers.catalogue import CATALOGUE
-from compilers.rich import xenon_objects
+from compilers.msvc.rich import xenon_objects
 from compilers.x360.matrix import Anchor, FlagResult
 from compilers.x360.traits import census_of
 from formats.coff_ppc import ARCH
 from formats.xbox_xbe_xex import XexMetadata, is_xex, xex_program
 from formats.xenon_pe import XenonImage
 from matching.x360.code_map import function_size, map_code
-from modes.mode_b_object import BlockerProvenance
+from modes.mode_b.object import BlockerProvenance
 
 REPORT, DOCUMENT = "COMPILER_PROBE.md", "probe_report.json"
 _BEST = 12

@@ -10,19 +10,19 @@ import pytest
 from compilers import registry
 from compilers.registry import RemoteMachine, load_machines
 from core.codec import SchemaError
-from core.header_index import HeaderTree
-from core.header_mock import mock_compiler
-from core.header_plants import request, run_header_plants
-from core.header_requests import CANARY_LIMIT_S, apply_batch_canary, enqueue_request, list_requests
-from core.header_snapshot import (
+from core.headers.index import HeaderTree
+from core.headers.mock import mock_compiler
+from core.headers.header_plants import request, run_header_plants
+from core.headers.requests import CANARY_LIMIT_S, apply_batch_canary, enqueue_request, list_requests
+from core.headers.snapshot import (
     compile_against_snapshot,
     discard_snapshot,
     load_snapshot,
     verify_snapshot_intact,
 )
-from core.header_sources import HeaderSources
-from core.lean_proof import prove_lean
-from core.lean_select import MAX_LEAN_BYTES, select_lean_context
+from core.headers.sources import HeaderSources
+from core.headers.lean_proof import prove_lean
+from core.headers.lean_select import MAX_LEAN_BYTES, select_lean_context
 from core.schema import ChangeEvidence, HeaderChangeRequest
 from core.stamp import hash_file, short_temp_dir
 from matching.bench_5ver import BW1, BW1_BUILDS, SOURCE

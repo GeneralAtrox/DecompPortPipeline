@@ -24,7 +24,7 @@ from symbols.function_facts import ProgramFacts, function_bounds, gather
 from symbols.function_starts import find_starts, fixed_registers, flat_image
 from symbols.graph import STREAMS, SymbolGraph, is_placeholder
 from symbols.neutral_names import neutral_name
-from symbols.pef_pointers import resolve_pointers
+from symbols.readers.pef_pointers import resolve_pointers
 from symbols.sdk_matcher import match_libraries, run_sdk_plants
 from symbols.sdk_signature import load_library
 from symbols.symbol_library import SymbolLibrary, pack_names

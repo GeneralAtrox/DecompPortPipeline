@@ -18,21 +18,21 @@ from pathlib import Path, PurePosixPath
 from typing import Any, get_args
 
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
-from core.failure_reason import blocker_of
+from core.wave.failure_reason import blocker_of
 from core.filelock import read_json
-from core.header_requests import QueuedRequest, list_requests, queue_path
-from core.onboard import INGEST_SCHEMA
-from core.onboard import OUTPUT as ONBOARD
-from core.onboard_headers import HEADERS_SCHEMA
-from core.onboard_symbols import SYMBOLS_SCHEMA
-from core.orch_support import ledger_path, read_ledger
-from core.orch_types import LedgerEntry, WaveLedger
-from core.prepare import INDEX_SCHEMA
-from core.prepare import OUTPUT as PREPARED
+from core.headers.requests import QueuedRequest, list_requests, queue_path
+from core.onboard.onboard import INGEST_SCHEMA
+from core.onboard.onboard import OUTPUT as ONBOARD
+from core.onboard.headers import HEADERS_SCHEMA
+from core.onboard.symbols import SYMBOLS_SCHEMA
+from core.wave.orch_support import ledger_path, read_ledger
+from core.wave.orch_types import LedgerEntry, WaveLedger
+from core.onboard.prepare import INDEX_SCHEMA
+from core.onboard.prepare import OUTPUT as PREPARED
 from core.schema import Mode, ProjectConfig, load_project
 from core.stamp import slug
 from matching.twin_cluster import CLUSTERS_SCHEMA
-from modes.mode_b_records import ModeBRecord, read_mode_b, record_of, records_path
+from modes.mode_b.records import ModeBRecord, read_mode_b, record_of, records_path
 from symbols.graph import GRAPH_SCHEMA
 
 MODES: tuple[str, ...] = get_args(Mode)  # from the strongest proof to the weakest

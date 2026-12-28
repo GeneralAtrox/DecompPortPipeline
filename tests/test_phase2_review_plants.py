@@ -12,13 +12,13 @@ import pytest
 
 from compilers.clues import CompilerFingerprint
 from compilers.fingerprint import fingerprint_functions, fingerprint_image
-from compilers.msvc6 import RTM_SP3
+from compilers.msvc.msvc6 import RTM_SP3
 from compilers.plants import _variadic
-from core.onboard import ingest, open_workspace
+from core.onboard.onboard import ingest, open_workspace
 from formats import load_binary
 from matching.fast_verify import verify_object_against_target, verify_slice
-from symbols.debug_fixtures import build_msf
-from symbols.debug_readers import read_debug_file
+from symbols.readers.debug_fixtures import build_msf
+from symbols.readers.debug_readers import read_debug_file
 from tests.binary_fixtures import COFF_DATA, COFF_TEXT, Sec, Sym, coff_object
 from tests.test_formats_and_arch import load, needs
 from tests.test_reference_proof_plants import ONE, reader_unit, rejected

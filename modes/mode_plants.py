@@ -8,16 +8,16 @@ from functools import partial
 from pathlib import Path
 from typing import Callable, Sequence
 
-from core.onboard_gates import print_gates
+from core.onboard.gates import print_gates
 from core.schema import RelocSite, SliceRecord
-from matching.doctor_fixtures import find_mwcc, has_msvc
-from modes.lint_steers import ban_findings, classify_steers, has_match_only_steer
-from modes.mode_a_lint import LintPolicy, lint_source
-from modes.mode_b_object import BlockerProvenance, ObjectPair, judge_mode_b
-from modes.plants_mode_a import run_cleanup_plants, run_linked_plants, run_lint_plants
-from modes.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_abi_plants, run_zword_plants
-from modes.plants_mode_c_code import run_ppc_code_plants, run_x64_code_plants
-from modes.plants_scope import run_item_plants, run_scope_plants
+from matching.doctor.doctor_fixtures import find_mwcc, has_msvc
+from modes.mode_a.lint_steers import ban_findings, classify_steers, has_match_only_steer
+from modes.mode_a.lint import LintPolicy, lint_source
+from modes.mode_b.object import BlockerProvenance, ObjectPair, judge_mode_b
+from modes.mode_a.plants_mode_a import run_cleanup_plants, run_linked_plants, run_lint_plants
+from modes.mode_c.plants_mode_c import find_visual_cpp, run_oracle_plants, run_ppc_plants, run_zword_abi_plants, run_zword_plants
+from modes.mode_c.plants_mode_c_code import run_ppc_code_plants, run_x64_code_plants
+from modes.mode_a.plants_scope import run_item_plants, run_scope_plants
 from symbols.plant_report import PlantReport, judge_plants
 
 _CODE = bytes.fromhex("e80000000033c0c3")  # call Next; xor eax, eax; ret

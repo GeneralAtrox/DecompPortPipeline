@@ -17,7 +17,7 @@ from collections.abc import Iterable, Iterator, Mapping, Set
 from functools import cache
 from pathlib import PurePosixPath
 
-from modes.lint_text import Finding, comments, joined, line_of
+from modes.mode_a.lint_text import Finding, comments, joined, line_of
 from games.bw1.layout import MAC_BUILDS, WINDOWS_BUILDS
 from games.bw1.mac_data_use import is_data_use
 from games.bw1.mac_pe import DLL_BASE

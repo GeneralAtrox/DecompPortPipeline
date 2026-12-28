@@ -13,8 +13,8 @@ import struct
 from collections.abc import Callable, Collection, Iterable, Mapping
 
 from core.schema import RelocSite, SliceRecord
-from matching.ppc_flow import CTR, ENTRY as CALLER, Flow, is_jump_by_ctr
-from matching.ppc_frame import LR
+from matching.ppc.flow import CTR, ENTRY as CALLER, Flow, is_jump_by_ctr
+from matching.ppc.frame import LR
 
 ENTRY = 4
 _POINTERS = frozenset({"R_PPC_ADDR32", "R_PPC_UADDR32"})

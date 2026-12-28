@@ -21,14 +21,14 @@ from pathlib import Path
 from typing import TypeVar
 
 from compilers.catalogue import CATALOGUE
-from compilers.rich import object_tool
+from compilers.msvc.rich import object_tool
 from core.cleanroom import assert_clean_room_path
 from core.schema import SliceRecord
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import hash_file, short_temp_dir, tree_digest
-from core.unit_lines import aligned
-from core.worker_expansion import expansion_refusal
-from core.worker_policy import added_refusal
+from core.cxx.unit_lines import aligned
+from core.worker.expansion import expansion_refusal
+from core.worker.policy import added_refusal
 from formats import FormatError, ObjectUnit, load_object
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.multi_ver import CompileError, CompileJob, Toolchain, run_compiler

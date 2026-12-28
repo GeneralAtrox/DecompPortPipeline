@@ -8,10 +8,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from formats import ObjectUnit
-from modes.mode_c_mutants import EquivalentTag
-from modes.mode_c_oracle import CandidateError, OracleReport, judge_mode_c
-from modes.mode_c_ppc import PpcFunction, PpcOracleBackend
-from modes.mode_c_vectors import Parameter
+from modes.mode_c.mutants import EquivalentTag
+from modes.mode_c.oracle import CandidateError, OracleReport, judge_mode_c
+from modes.mode_c.ppc import PpcFunction, PpcOracleBackend
+from modes.mode_c.vectors import Parameter
 from projects.dtk.debug_pair import DEBUG, at_level
 from projects.dtk.mwcc import SourceCompiler, sdk_compiler
 from games.skies.holdout import Ground

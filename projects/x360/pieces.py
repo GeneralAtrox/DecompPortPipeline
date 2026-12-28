@@ -10,7 +10,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 
-from modes.lint_text import Word, closing
+from modes.mode_a.lint_text import Word, closing
 from projects.x360.used import CLASS, NAME, Used, angle, hidden_names, statement_end
 
 _ACCESS = frozenset({"public", "private", "protected"})

@@ -17,15 +17,15 @@ from core.audit_fixture import (
 )  # fmt: skip
 from core.cleanroom import FORBIDDEN_REPOS, MARKER, CleanRoomViolation
 from core.filelock import read_json, write_json
-from core.orch_support import ledger_path, record_entry
-from core.orch_types import LedgerEntry
+from core.wave.orch_support import ledger_path, record_entry
+from core.wave.orch_types import LedgerEntry
 from core.run_scope import own_key
 from core.schema import FastVerifyResult
 from core.stamp import short_temp_dir, slug
-from core.verdict_memo import VerdictMemo
+from core.wave.verdict_memo import VerdictMemo
 from core.workspace_facts import DOCUMENTS
-from modes.mode_b_object import BlockerProvenance
-from modes.mode_b_records import SCHEMA, ModeBRecord, records_path
+from modes.mode_b.object import BlockerProvenance
+from modes.mode_b.records import SCHEMA, ModeBRecord, records_path
 from symbols.plant_report import PlantReport, judge_plants
 
 CLEAN_ROOM = "clean-room"

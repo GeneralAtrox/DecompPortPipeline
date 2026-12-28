@@ -15,8 +15,8 @@ from typing import Iterable, Iterator
 
 from matching.m68k.object import CHARGE, DEVICE, HELPERS, MOST_DATA
 from matching.m68k.spec import M68kRoutineSpec
-from modes.lint_text import CONTROL, Finding, blanked, closing, functions, joined, line_of, words_of
-from modes.mode_a_lint import LintPolicy, LintReport, lint_source
+from modes.mode_a.lint_text import CONTROL, Finding, blanked, closing, functions, joined, line_of, words_of
+from modes.mode_a.lint import LintPolicy, LintReport, lint_source
 from projects.m68k.macros import DIRECTIVE, KIT, expanded, uncommented
 from projects.m68k.tables import lists
 from projects.m68k.words import memory_faults, state_faults

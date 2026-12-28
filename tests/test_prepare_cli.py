@@ -12,17 +12,17 @@ import psutil
 import pytest
 
 from compilers.registry import CompilerRegistry
-from core import prepare as prepare_module
+from core.onboard import prepare as prepare_module
 from core.cleanroom import MARKER
 from core.codec import SchemaError
-from core.header_mock import run_mock
-from core.header_snapshot import load_snapshot, snapshot_root, verify_snapshot_intact
-from core.onboard import ingest, open_workspace
-from core.onboard_headers import compile_flags, freeze_headers, header_roots, pch_header
-from core.prepare_types import MAX_TYPE_LINES, Types
+from core.headers.mock import run_mock
+from core.headers.snapshot import load_snapshot, snapshot_root, verify_snapshot_intact
+from core.onboard.onboard import ingest, open_workspace
+from core.onboard.headers import compile_flags, freeze_headers, header_roots, pch_header
+from core.onboard.prepare_types import MAX_TYPE_LINES, Types
 from matching.dossier import MAX_DOSSIER_BYTES
-from matching.starter import pretty_name
-from matching.starter_signature import prototype_of
+from matching.starter.starter import pretty_name
+from matching.starter.signature import prototype_of
 from tests.test_symbol_gates_plants import REFERENCE, TARGET, program, symbols_txt
 
 plant = pytest.mark.plant

@@ -7,9 +7,9 @@ from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from pathlib import Path
 
-from core.c_phases import replace_trigraphs
+from core.cxx.c_phases import replace_trigraphs
 from formats import FormatError, ObjectUnit, load_object
-from modes.lint_text import Finding, blanked
+from modes.mode_a.lint_text import Finding, blanked
 from games.bw1.data_lint import (
     HeaderPlaces,
     active_source,

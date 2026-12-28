@@ -205,7 +205,7 @@ def test_four_workers_timeout_without_temp_or_process_leaks():
 
 def test_sandbox_brakes_before_starting_a_tool(work):
     from core.ram_brake import RamBrake, RamBrakeTimeoutError
-    from core.sandbox_exec import SandboxExec
+    from core.worker.sandbox_exec import SandboxExec
 
     brake = RamBrake(sampler=lambda: 99, timeout_s=0)
     with pytest.raises(RamBrakeTimeoutError):
@@ -219,7 +219,7 @@ def test_sandbox_brakes_before_starting_a_tool(work):
     ["wibo", "link.exe"], ["ninja"], ["dtk-windows-x86_64.exe"],
 ])
 def test_heavy_tools_take_a_permit(command):
-    from core.sandbox_exec import _is_heavy
+    from core.worker.sandbox_exec import _is_heavy
 
     assert _is_heavy(command)
     assert not _is_heavy(["cl.exe", "/c", "unit.cpp"])

@@ -10,7 +10,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 
-from core.sandbox_exec import SandboxExec
+from core.worker.sandbox_exec import SandboxExec
 from games.bw1.modules import Lists, parse_lists
 
 CPP = (".h", ".hpp", ".inl", ".cpp", ".c")

@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 from symbols.cold.layout import ColdField
 from symbols.cold.sigs import ColdSignature
-from symbols.rtti import VTable
+from symbols.readers.rtti import VTable
 
 
 @dataclass(frozen=True)
