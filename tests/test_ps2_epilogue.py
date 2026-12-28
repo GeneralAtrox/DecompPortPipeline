@@ -64,3 +64,29 @@ def test_loop_carried_copy():
     src = dict(frame_candidates(text, seq))["loop_copy"]
     assert "  nextItem = t3;\n  }" in src
     assert not list(frame_candidates(text, seq[:2]))
+
+
+def test_switch_default_shares_int_result():
+    src = """int me_X(int a0) {
+  int t2;
+  switch (a0) {
+  case 1:
+  t2 = 0;
+  break;
+  default:
+  log_error(a0);
+  return 1;
+  }
+  return t2;
+}
+"""
+    def candidates(text):
+        return [t for label, t in frame_candidates(text, []) if label == "default_result"]
+
+    assert candidates(src) == [src.replace("return 1;", "t2 = 1;")]
+    call = src.replace("return 1;", "return fn_1234(a0);")
+    assert candidates(call) == [call.replace("return fn_", "t2 = fn_")]
+    assert not candidates(src.replace("int t2;", "short t2;"))
+    assert not candidates(src.replace("default:", "case 2:"))
+    assert not candidates(src.replace("return t2;", "notify();\n  return t2;"))
+    assert not candidates(src.replace("return 1;", "if (a0) {\n  return 1;\n  }"))

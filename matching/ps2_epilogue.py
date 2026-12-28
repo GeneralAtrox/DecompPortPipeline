@@ -48,6 +48,13 @@ def epilogues(text):
                        r"  \1;\n", prefix, flags=re.M)
         if "return " not in calls:
             yield "discard", text[:sig.start()] + "void" + text[sig.start()+3:sig.end()] + calls + "}\n"
+    # A final default arm can fall through to the shared result register.
+    if re.fullmatch(r"t\d+", tail[1]) and f"  int {tail[1]};\n" in prefix:
+        arm = re.search(r"^  default:\n(?:  [^{};\n]+;\n)*?  return ([^;{}\n]+);\n  }\n\Z",
+                        prefix, re.M)
+        if arm and "  switch (" in prefix[:arm.start()]:
+            pos = sig.end() + arm.start(1) - len("return ")
+            yield "default_result", text[:pos] + tail[1] + " = " + text[pos+7:]
     last = re.search(r"^  if \(([^\n]+)\) (?:\{ } else )?\{\n  return ([^;\n]+);\n  }\n\Z", prefix, re.M)
     if last:
         head = text[:sig.end()] + prefix[:last.start()]
