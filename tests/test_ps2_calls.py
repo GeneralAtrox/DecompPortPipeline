@@ -59,3 +59,22 @@ def test_ordered_fields_preserve_function_result_and_pads():
     assert any("volatile unsigned short m10;" in z for z in variants)
     assert any("volatile struct S_a0 *a0" in z for z in variants)
     assert all("volatile char pad" not in z for z in variants)
+
+
+def test_unsigned_store_only_changes_selected_field():
+    from matching.ps2_calls import unsigned_half_stores
+
+    text = """struct S { short m0; short m2; };
+extern struct { char tail[64]; } D_1000;
+void me_X(struct S *a0) {
+  a0->m0 = 65535;
+  read(&D_1000);
+}
+"""
+    code = [("ori", 3, 0, 65535), ("sh", 3, 4, 0)]
+    basic, array = unsigned_half_stores(text, code)
+    assert "unsigned short m0; short m2;" in basic
+    assert "extern char D_1000[];" in array
+    assert len(list(unsigned_half_stores(text.replace("&D_1000", "D_1000.tail"), code))) == 1
+    assert not list(unsigned_half_stores(text, [code[0], ("sh", 2, 4, 0)]))
+    assert not list(unsigned_half_stores(basic, code))

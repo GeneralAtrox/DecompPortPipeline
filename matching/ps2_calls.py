@@ -125,3 +125,32 @@ def argument_result(text, decoded):
     if result[1] == arg or not re.search(rf"\b{arg}\b", result[1]):
         return None
     return text[:result.start()] + f"  {arg} = {result[1]};\n  return {arg};\n}}\n"
+
+
+def unsigned_half_stores(text, decoded):
+    """Try unsigned fields for high-half constants loaded with ORI before SH."""
+    values = {a[3] for a, b in zip(decoded, decoded[1:])
+              if a[0] == "ori" and a[2] == 0 and a[3] >= 32768
+              and b[0] == "sh" and b[1] == a[1]}
+    fields = set()
+    for var, field, value in re.findall(r"\b(\w+)->(m[0-9a-f]+) = (\d+);", text):
+        if int(value) not in values:
+            continue
+        match = re.search(rf"\bstruct (\w+) \*{var}\b", text)
+        if match:
+            fields.add((match[1], field))
+    changed = text
+    for owner, field in sorted(fields):
+        pattern = rf"(\bstruct {owner} \{{[^}}\n]*?)(?<!unsigned )(?<!signed )\bshort {field};"
+        changed = re.sub(pattern, rf"\g<1>unsigned short {field};", changed)
+    if changed == text:
+        return
+    yield changed
+    # A padding-only declaration is not evidence for a global's full size.
+    # Only relax it when the source uses the symbol solely by address.
+    for decl in re.finditer(r"extern struct \{\s+char tail\[64\]; \} (D[0-9o]?_[0-9a-f]+);", changed):
+        name = decl[1]
+        others = changed[:decl.start()] + changed[decl.end():]
+        uses = re.findall(rf"\b{name}\b", others)
+        if uses and len(uses) == len(re.findall(rf"&{name}\b(?![.\[])", others)):
+            yield changed[:decl.start()] + f"extern char {name}[];" + changed[decl.end():]
