@@ -48,6 +48,8 @@ class Proposal:
     closed_by: str = ""
     padding: int = 0
     request: HeaderChangeRequest | None = None
+    variants: int = 0
+    invocations: int = 0
 
 
 def doctor_round(source: str, build: BuildInput, *, arch: str, compiler: str) -> Proposal | None:
@@ -81,7 +83,7 @@ def proposals(
         )
     except _NO_START:
         return
-    yield Proposal(done.source, done.closed_by or done.stage)
+    yield Proposal(done.source, done.closed_by or done.stage, variants=done.tried, invocations=done.invocations)
     if not compiler.startswith("msvc6"):  # only VC6 counts parsed declarations modulo 64
         return
     close = {one.source: None for one in (done.start, done.result) if one and _is_tied(one)}

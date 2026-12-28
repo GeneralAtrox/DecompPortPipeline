@@ -262,6 +262,10 @@ def project_inputs(
         require(image is not None, f"{key}: not a linked program that can be read")
     if not symbols:
         return image, None
+    if listed is None and build.function_inputs is not None and build.format == "pe" and target is None:
+        from core.indexed_inputs import open_build
+        indexed = open_build(root, build)[0].indexed
+        return image, SymbolTable.of((r["name"], va, r["size"]) for va, r in indexed.items())
     hint = build.binaries[index].symbols_path or (build.symbols_hint if index == 0 else None)
     if listed is None and hint:
         listed = str(root / hint)

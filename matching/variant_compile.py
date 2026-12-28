@@ -82,6 +82,7 @@ class MatchGoal:
     symbol: str
     va: int | None = None
     size: int | None = None
+    resolve_decoration: bool = False
     _known: dict[tuple | SliceRecord, VerifyReport] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
@@ -94,10 +95,16 @@ class MatchGoal:
             return self.target.slice_symbol(self.symbol)
         return self.target
 
+    def compiled_name(self, unit: ObjectUnit) -> str:
+        if not self.resolve_decoration:
+            return self.symbol
+        from matching.permuter_batch import symbol_of
+        return symbol_of(unit, re.escape(self.symbol))
+
     def verify(self, unit: ObjectUnit, compiled_symbol: str | None = None) -> VerifyReport:
         """Compare a compiled function with the target. Many variants compile to the same code, and
         the key holds all that a comparison looks at, so the same code is compared only once."""
-        name = compiled_symbol or self.symbol
+        name = compiled_symbol or self.compiled_name(unit)
         key = unit.code_key(name) or nameless(unit.slice_symbol(name))
         if key not in self._known:
             self._known[key] = verify_object_against_target(
@@ -197,7 +204,7 @@ class CompilerBackend:
         names = [self.source_name, *(f"u{i:03}{suffix}" for i in range(1, len(sources)))]
         files = [str(Path("{tmp}") / name) for name in names]
         # mwcceppc gives up at the first file that fails unless it is told to go on.
-        is_mwcc = Path(self.toolchain.command[-1]).name.lower() == "mwcceppc.exe"
+        is_mwcc = Path(self.toolchain.command[-1]).name.lower() in ("mwcceppc.exe", "mwccps2.exe", "mwccmips.exe")
         flags = ["-nofail"] if is_mwcc else []
         for flag in self.flags:
             if flag == "{src}":

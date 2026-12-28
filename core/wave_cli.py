@@ -276,7 +276,8 @@ def _wave(args: argparse.Namespace) -> int:
         args.project, args.unit, args.wave, allow_asm=args.allow_asm,
         allow_tuning=args.allow_tuning_pragmas, allow_tu_local_inline=args.allow_tu_local_inline,
     )  # fmt: skip
-    hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker)
+    metrics = {}
+    hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics)
     orchestrator = Orchestrator(hooks, root, OrchSettings.from_config(config))
     tasks = [spec.task for spec in specs.values()]
     if worker:
@@ -294,7 +295,7 @@ def _wave(args: argparse.Namespace) -> int:
         print(json.dumps({
             "functions": entries, "order": report.order, "stopped": report.stopped,
             "reused": report.reused,
-            "matched": matched, "warnings": warnings,
+            "matched": matched, "warnings": warnings, "metrics": metrics,
         }, indent=2))  # fmt: skip
     else:
         for name, entry in report.entries.items():

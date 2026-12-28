@@ -95,6 +95,7 @@ class CompilerRegistry:
     roots: tuple[Path, ...] = ()
     wrapper: Path | None = None
     machines: tuple[RemoteMachine, ...] = ()
+    ps2_license_file: str | None = None
 
     def __post_init__(self) -> None:
         unknown = sorted(set(self.compilers) - set(CATALOGUE))
@@ -147,7 +148,8 @@ class CompilerRegistry:
         if self.wrapper is not None and not Path(self.wrapper).is_file():
             raise ValueError(f"the wrapper {self.wrapper} does not exist")
         wrapper = (Path(self.wrapper),) if self.wrapper else ()
-        return Toolchain(wrapper + tuple(folder / name for name in files))
+        license_file = self.ps2_license_file if files[0] in ("mwccps2.exe", "mwccmips.exe") else None
+        return Toolchain(wrapper + tuple(folder / name for name in files), ps2_license_file=license_file)
 
 
 @dataclass(frozen=True)
@@ -157,6 +159,7 @@ class _CompilerSettings(Record):
     compilers: dict[str, str] = field(default_factory=dict)
     compiler_roots: tuple[str, ...] = ()
     wrapper: str | None = None
+    ps2_license_file: str | None = None
 
 
 @dataclass(frozen=True)
@@ -215,7 +218,7 @@ def load_registry(
     if Path(config).is_file():
         content = load_json_file(config)
         require(isinstance(content, dict), f"{config} must hold an object")
-        known = ("compilers", "compiler_roots", "wrapper")  # other keys belong to other tools
+        known = ("compilers", "compiler_roots", "wrapper", "ps2_license_file")  # other keys belong to other tools
         settings = _CompilerSettings.from_json(
             {key: content[key] for key in known if key in content}, "config.local.json"
         )
@@ -224,7 +227,7 @@ def load_registry(
         {name: Path(folder) for name, folder in settings.compilers.items()},
         tuple(own + [Path(root) for root in settings.compiler_roots]),
         Path(settings.wrapper) if settings.wrapper else None,
-        load_machines(workspace, machines),
+        load_machines(workspace, machines), settings.ps2_license_file,
     )
 
 

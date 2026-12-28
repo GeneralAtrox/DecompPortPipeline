@@ -58,7 +58,9 @@ class Binary:
     spec: BinarySpec
     path: Path
     data: bytes
-    primary: bool  # the build's first binary, which its symbols_hint describes
+    primary: bool
+    part: str = ""
+    indexed: dict[int, dict] | None = None
 
     @cached_property
     def parsed(self) -> tuple[BinaryImage | None, ObjectUnit | None]:
@@ -131,11 +133,8 @@ def open_workspace(project_json: str | Path) -> Workspace:
     project = load_project(path)
     root = path.parent
     require_files(root, project)
-    binaries = [
-        open_binary(root, build, index)
-        for build in project.builds
-        for index in range(len(build.binaries))
-    ]
+    from core.indexed_inputs import open_build
+    binaries = [b for build in project.builds for b in open_build(root, build)]
     require(len({b.key for b in binaries}) == len(binaries), "two binaries of a build share a name")
     hints, splits = {}, {}
     for b in binaries:
@@ -184,9 +183,6 @@ def placed(
     return inside, note if outside else None
 
 
-# --- stage 1 -----------------------------------------------------------------------------------
-
-
 def _tool_stamp() -> str:
     """The content of the code that makes the verdicts, so that a changed rule is run again."""
     digest = hashlib.sha256()
@@ -208,6 +204,7 @@ def ingest_key(workspace: Workspace, registry: CompilerRegistry) -> str:
         "schema": INGEST_SCHEMA,
         "project": hashlib.sha256(workspace.project_path.read_bytes()).hexdigest(),
         "binaries": {b.key: hashlib.sha256(b.data).hexdigest() for b in workspace.binaries},
+        "indexed": {b.key: b.indexed for b in workspace.binaries if b.indexed is not None},
         "hints": _hashes(workspace.hints),
         "splits": _hashes(workspace.splits),
         "compilers": {name: registry.is_available(name) for name in CATALOGUE},
@@ -269,7 +266,7 @@ def _ingest_binary(
         found = fingerprint_object(unit, None, registry.is_available, data=binary.data)
     else:
         found = fingerprint_image(binary.data, image, registry.is_available)
-        if image is not None:
+        if image is not None and binary.indexed is None:
             units = _units(workspace, binary, found, registry, warnings)
     loaded = image or unit
     if loaded is not None and loaded.arch != adapter_arch(binary.build.arch):

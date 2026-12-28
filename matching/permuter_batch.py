@@ -176,8 +176,9 @@ class BatchCompiler:
         RamBrake().admit()
         unit = self.backend.compile_one(self.base)
         self.base_result = VariantResult(self.base, "single", self.goal.verify(unit))
-        self._base_slice = unit.slice_symbol(self.goal.symbol)
-        self._base_key = unit.code_key(self.goal.symbol)
+        symbol = self.goal.compiled_name(unit)
+        self._base_slice = unit.slice_symbol(symbol)
+        self._base_key = unit.code_key(symbol)
         try:
             self._fn = find_function(self.base, self.function or self.goal.symbol)
             self.function = "::".join((*self._fn.scope, self._fn.name))

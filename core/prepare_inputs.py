@@ -160,8 +160,12 @@ def _program(
     image = binary.image
     program = Program(binary)
     program.names = ProgramNames(image, {int(row["symbol_id"], 16): row["name"] for row in entry.get("names", ())})
-    sizes, units, data, unsized = _debug_functions(workspace, binary)
-    ranges = dict(function_ranges(image, sizes, unsized))
+    if binary.indexed is not None:
+        sizes, units, data, unsized = {}, {}, set(), set()
+        ranges = {va: row["size"] for va, row in binary.indexed.items()}
+    else:
+        sizes, units, data, unsized = _debug_functions(workspace, binary)
+        ranges = dict(function_ranges(image, sizes, unsized))
     if unsized and not sizes and unsized.isdisjoint(ranges):
         warnings.append(
             f"{binary.key}: none of its {len(unsized)} known functions has a size, and no function "

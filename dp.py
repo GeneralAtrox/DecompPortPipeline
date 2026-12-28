@@ -275,6 +275,9 @@ def add_prepare_command(commands: argparse._SubParsersAction) -> argparse.Argume
     parser.add_argument("--unit", help="only the functions of this unit or class")
     parser.add_argument("--wave", help="take the types from this frozen wave")
     parser.add_argument("--runtime-evidence", help="primary PE observer JSON for ordering and dossiers")
+    parser.add_argument("--limit", type=int, help="take up to N open functions in map order")
+    parser.add_argument("--min-size", type=int, default=1, help="minimum bytes with --limit")
+    parser.add_argument("--max-size", type=int, default=2**32, help="maximum bytes with --limit")
     parser.add_argument("--no-ghidra", action="store_true", help="draft with Zword alone")
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
@@ -292,8 +295,11 @@ def run_prepare(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
         parser.error("give --project, or --plant")
     from core.prepare import run_prepare as prepare
 
+    if args.limit is None and (args.min_size != 1 or args.max_size != 2**32):
+        parser.error("give --limit with size bounds")
+    bounds = None if args.limit is None else (args.limit, args.min_size, args.max_size)
     return prepare(args.project, args.unit, args.wave, args.json, ghidra=not args.no_ghidra,
-                   runtime_evidence=args.runtime_evidence)
+                   runtime_evidence=args.runtime_evidence, bounds=bounds)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -305,8 +311,9 @@ def main(argv: list[str] | None = None) -> int:
     verify = add_verify_command(commands)
     onboard = add_onboard_command(commands)
     prepare = add_prepare_command(commands)
-    mapping = commands.add_parser("map-functions", help="rank named functions of the primary x86-32 PE")
-    mapping.add_argument("--project", required=True, help="the workspace's project.json")
+    mapping = commands.add_parser("map-functions", help="rank named functions of the primary PE or PS2 build")
+    mapping.add_argument("--plant", action="store_true", help="inject indexed input and ranking faults")
+    mapping.add_argument("--project", help="the workspace's project.json")
     mapping.add_argument("--runtime-evidence", help="build-bound observer JSON")
     permute = add_permute_command(commands)
     wave = add_wave_command(commands)
@@ -336,6 +343,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "map-functions":
         from core.function_mapping import run_map_functions
 
+        if args.plant:
+            from core.indexed_plants import run_plants
+            from core.onboard_gates import print_gates
+            with plant_run():
+                return print_gates({"indexed inputs": run_plants()}, "map-functions --plant")
+        if not args.project:
+            mapping.error("give --project or --plant")
         return run_map_functions(args.project, args.runtime_evidence)
     if args.command == "permute":
         return run_permute(args, permute)

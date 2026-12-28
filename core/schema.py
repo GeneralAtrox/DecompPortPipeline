@@ -84,6 +84,7 @@ class BuildSpec(Record):
     base_cflags: tuple[str, ...] = ()
     pch: PchSpec | None = None
     symbols_hint: str | None = None
+    function_inputs: dict[str, str] | None = None
 
     def __post_init__(self) -> None:
         require(bool(self.id), "build id is empty")
@@ -140,6 +141,7 @@ class ProjectConfig(Record):
         for build in self.builds:
             for binary in build.binaries:
                 paths.extend(p for p in (binary.path, binary.symbols_path, binary.splits_path) if p)
+            paths.extend((build.function_inputs or {}).values())
             paths += flag_paths(build.base_cflags)
             if build.pch:
                 paths += [build.pch.header, build.pch.pch_name]

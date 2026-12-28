@@ -102,7 +102,7 @@ class FunctionSpec:
 
 
 def wave_hooks(
-    specs: Mapping[str, FunctionSpec], *, temp_root: str = DEFAULT_SHORT_ROOT, worker=None
+    specs: Mapping[str, FunctionSpec], *, temp_root: str = DEFAULT_SHORT_ROOT, worker=None, metrics=None
 ) -> Hooks:
     """The hooks of `core.orch` over these functions; `worker` is Subtier 6C's, if one is there."""
     workers = load_config(REPO / "config.json").worker_limits.get("compile", 4)
@@ -127,6 +127,8 @@ def wave_hooks(
             sealed[task.fn_id], source, snapshot=spec.snapshot, workers=workers,
             temp_root=temp_root,
         )  # fmt: skip
+        if metrics is not None and source == spec.starter.encode("utf-8"):
+            metrics.setdefault(task.fn_id, {})["starter_compared"] = found.compared
         if found.verified:
             spec.assert_headers()
         return found
@@ -161,9 +163,13 @@ def wave_hooks(
             return None
         text = source.decode("utf-8", "surrogateescape")
         best = None
+        if metrics is not None:
+            metrics.setdefault(task.fn_id, {})["entered_6d"] = True
         for proposal in proposals(
             text, inputs, arch=spec.arch, compiler=spec.compiler, unit=task.unit
         ):
+            if metrics is not None and proposal.invocations:
+                metrics[task.fn_id].update(variants=proposal.variants, compiler_runs=proposal.invocations)
             found = tried(task, proposal.source, proposal.closed_by)
             if found is None:
                 continue
@@ -186,7 +192,7 @@ def wave_hooks(
 def compile_flags(flags: tuple[str, ...], family: str) -> tuple[str, ...]:
     """The build's flags with what makes them compile one source to one object, and no more."""
     found = list(flags)
-    compile_only, out = ("-c", ["-o", "{obj}"]) if family == "mwcc" else ("/c", ["/Fo{obj}"])
+    compile_only, out = ("-c", ["-o", "{obj}"]) if family in ("mwcc", "mwcc_ps2") else ("/c", ["/Fo{obj}"])
     if not {"/c", "-c"} & set(found):
         found.append(compile_only)
     if "{src}" not in found:
@@ -270,12 +276,24 @@ def load_wave(
     linked, stamps = {}, {}
     for program in targets:
         names: dict[str, set[int]] = {}
-        for va, name in program.names.items():
-            names.setdefault(name, set()).add(va)
+        visible = [program]
+        if program.binary.part and not program.binary.primary:
+            visible += [p for p in targets if p.binary.build == program.binary.build and p.binary.primary]
+        for owner in visible:
+            for va, name in owner.names.items():
+                names.setdefault(name, set()).add(va)
         symbols = {name: tuple(sorted(vas)) for name, vas in names.items()}
         key = program.binary.key
-        linked[key] = Program(program.binary.path, program.binary.build.format, symbols, key)
-        stamps[key] = f"{hashlib.sha256(program.binary.data).hexdigest()} {names_digest(symbols)}"
+        binary = program.binary
+        originals = ()
+        if binary.part:
+            from core.indexed_inputs import original_files
+            originals = original_files(workspace.root, binary.build)
+        linked[key] = Program(binary.path, binary.build.format, symbols, key,
+                              binary.indexed is not None, binary.part, originals)
+        stamps[key] = f"{hashlib.sha256(binary.data).hexdigest()} {names_digest(symbols)}"
+        if originals:
+            stamps[key] += f" {binary.part} " + " ".join(digest for _, digest in originals)
     headers = WaveHeaders(workspace, snapshot)
     primary = next(b for b in workspace.project.builds if b.id == workspace.project.primary_build)
     types = Types(roots, flag_defines(primary.base_cflags))
@@ -305,6 +323,8 @@ def load_wave(
                 if name in callers
             }
             family = compiler.partition("_")[0].rstrip("0123456789.")
+            if compiler in CATALOGUE:
+                family = CATALOGUE[compiler].family
             toolchain = toolchain_of(registry, compiler)
             if toolchain is None:
                 warnings.append(f"{build.id}: no compiler {compiler} here for {name}")

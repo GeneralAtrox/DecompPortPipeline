@@ -1,4 +1,4 @@
-"""Map the primary PE's named functions. Only the prepare and map-functions commands
+"""Map named functions in a PE or part-qualified PS2 program. Only the prepare and map-functions commands
 consume these hints. No evidence enters the symbol stream, ledger or SliceRecord.
 """
 from __future__ import annotations
@@ -33,6 +33,13 @@ class Target:
     def bind(cls, workspace: Workspace, path: str | Path | None) -> Target:
         binary = next(b for b in workspace.binaries
                       if b.primary and b.build.id == workspace.project.primary_build)
+        if binary.part:
+            require(path is None, "PE runtime evidence is not valid for PS2")
+            digest = hashlib.sha256()
+            for part in workspace.binaries:
+                if part.build.id == binary.build.id:
+                    digest.update(hashlib.sha256(part.data).digest())
+            return cls(binary.key, 0, digest.hexdigest(), None)
         digest = hashlib.sha256(binary.data).hexdigest()
         evidence = load_runtime_evidence(path, digest) if path is not None else None
         base = _pe_base(binary.data)
@@ -109,11 +116,14 @@ def _tables(image: BinaryImage, names: dict[int, str], base: int) -> tuple[dict,
 def map_program(workspace: Workspace, programs: list[Program], target: Target) -> FunctionMap:
     program = next((p for p in programs if p.binary.key == target.key), None)
     require(program is not None, f"{target.key}: could not read target functions")
+    matched = {name for name, entry in read_ledger(workspace.root).functions.items() if entry.is_match}
+    matched.update(row["name"] for p in programs for row in (p.binary.indexed or {}).values() if row["prior"])
+    if program.binary.part:
+        return _ee_graph(programs, program.binary.build.id, matched, target.digest, workspace.project)
     image = program.binary.image
     writable = [range(s.va, s.va + s.size) for s in image.sections
                 if not s.executable and (s.bss or s.name in WRITABLE_NAMES)]
     tables, owners = _tables(image, program.names, target.base)
-    matched = {name for name, entry in read_ledger(workspace.root).functions.items() if entry.is_match}
     nodes = (_node(fn, target.base, writable, fn.name in matched) for fn in program.functions.values()
              if not workspace.project.ignored_prefix(fn.unit))
     return FunctionMap(nodes, vtables=tables, table_owners=owners, evidence=target.evidence,
@@ -123,6 +133,10 @@ def map_program(workspace: Workspace, programs: list[Program], target: Target) -
 def order_work(work: list[tuple[Program, Function]], target: Target, graph: FunctionMap) -> None:
     """Leave functions homed in another binary in their original relative order."""
     order = {row.rva: i for i, row in enumerate(graph.rank_functions())}
+    if work and work[0][0].binary.part:
+        by_name = {node.name: order[key] for key, node in graph.nodes.items()}
+        work.sort(key=lambda pair: by_name.get(pair[1].name, len(order)))
+        return
     work.sort(key=lambda pair: order.get(pair[1].va - target.base, len(order))
               if pair[0].binary.key == target.key else len(order))
 
@@ -145,3 +159,42 @@ def run_map_functions(project: str, runtime_evidence: str | None) -> int:
     except (OSError, ValueError, ArchError) as error:
         print(f"map-functions: {error}", file=sys.stderr)
         return 2
+
+
+def _ee_graph(programs, build, matched, digest, project):
+    """Keep the real address in the low word. A main-to-overlay call has no known owner."""
+    from struct import iter_unpack
+
+    nodes = []
+    for program in programs:
+        if program.binary.build.id != build:
+            continue
+        bank = int(program.binary.key.rsplit("/", 1)[1]) << 32
+        for fn in program.functions.values():
+            if project.ignored_prefix(fn.unit):
+                continue
+            calls, branches, indirect = set(), 0, 0
+            for i, (word,) in enumerate(iter_unpack("<I", fn.record.raw_bytes)):
+                opcode = word >> 26
+                if opcode == 3:
+                    va = ((fn.va + i * 4 + 4) & 0xf0000000) | ((word & 0x3ffffff) << 2)
+                    calls.add((bank if va in program.names else 0) | va)
+                elif opcode in (1, 4, 5, 6, 7, 20, 21, 22, 23):
+                    branches += 1
+                elif not opcode and word & 63 == 9:
+                    indirect += 1
+            nodes.append(FunctionNode(bank | fn.va, fn.name, fn.record.size, fn.unit,
+                                      matched=fn.name in matched, branches=branches,
+                                      indirect_calls=indirect, calls=tuple(sorted(calls))))
+    return FunctionMap(nodes, exe_sha256=digest)
+
+
+def ranked_batch(workspace, programs, work, target, bounds):
+    graph = map_program(workspace, programs, target)
+    order_work(work, target, graph)
+    if bounds is not None:
+        limit, minimum, maximum = bounds
+        require(limit > 0 and 0 < minimum <= maximum, "invalid batch limit or byte bounds")
+        allowed = {n.name for n in graph.nodes.values() if not n.matched and minimum <= n.size <= maximum}
+        work[:] = [pair for pair in work if pair[1].name in allowed][:limit]
+        require(bool(work), "no open function in the selected size range")

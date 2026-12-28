@@ -161,6 +161,15 @@ class _Unifier:
             if binary.image is None:
                 self.warn(f"{binary.key}: not a linked program, so only its compiler was read")
                 continue
+            if binary.indexed is not None:
+                self.details[binary.key] = {address(a): r for a, r in binary.indexed.items()}
+                self.sizes[binary.key] = {a: r["size"] for a, r in binary.indexed.items()}
+                for va, row in binary.indexed.items():
+                    section = binary.image.section_at(va, row["size"])
+                    if not section.executable:
+                        raise SchemaError(f"{binary.key}: {va:#x} in data")
+                    self.claim(binary.key, va, row["name"], "debug_info", "external work ID", 1.0)
+                continue
             self.debug_info(binary)
             self.embedded_metadata(binary)
             if libraries:

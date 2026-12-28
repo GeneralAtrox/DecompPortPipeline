@@ -242,5 +242,5 @@ def aligned(before: bytes, source: bytes, job=None, folder: Path | None = None) 
 def aligned_to_compile(before: bytes, source: bytes, job, folder: Path) -> bytes:
     """The same with the numbers that end up in the object. MSVC compiles with those of the file's
     lines, whatever its `/E` says; CodeWarrior counts in the same way for both."""
-    is_mwcc = Path(job.toolchain.command[-1]).name.lower() == "mwcceppc.exe"
+    is_mwcc = Path(job.toolchain.command[-1]).name.lower() in ("mwcceppc.exe", "mwccps2.exe", "mwccmips.exe")
     return aligned(before, source, *((job, folder) if is_mwcc else ()))

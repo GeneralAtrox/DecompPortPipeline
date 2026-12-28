@@ -65,6 +65,7 @@ class CheckResult:
     has_transient: bool = False
     mismatch_class: MismatchClass | None = None
     sem_excess: int = 0
+    compared: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.match_ratio <= 1.0:

@@ -73,11 +73,12 @@ def vet_binary(path: str | os.PathLike[str]) -> Path:
     return source
 
 
-def elf_view(va: int, code: bytes, symbols: Sequence[tuple[str, int, int]]) -> bytes:
-    """A big-endian PowerPC ELF holding one code section at `va` and its function symbols."""
+def elf_view(va: int, code: bytes, symbols: Sequence[tuple[str, int, int]], *, ee=False) -> bytes:
+    """A PowerPC or R5900 ELF holding one code section at `va` and its function symbols."""
+    order = "<" if ee else ">"
     names, strings, table = b"\0.text\0.symtab\0.strtab\0.shstrtab\0", bytearray(1), bytearray(16)
     for name, address, size in symbols:
-        table += struct.pack(">IIIBBH", len(strings), address, size, 0x12, 0, 1)
+        table += struct.pack(order + "IIIBBH", len(strings), address, size, 0x12, 0, 1)
         strings += name.encode("utf-8", "surrogateescape") + b"\0"
     text_at = 52 + 32
     table_at = text_at + len(code)
@@ -88,11 +89,12 @@ def elf_view(va: int, code: bytes, symbols: Sequence[tuple[str, int, int]]) -> b
     def header(name, kind, flags, address, offset, size, link=0, info=0, entry=0):
         index = names.index(name) if name else 0
         fields = (index, kind, flags, address, offset, size, link, info, 4 if kind else 0, entry)
-        return struct.pack(">10I", *fields)
+        return struct.pack(order + "10I", *fields)
 
-    ident = b"\x7fELF\x01\x02\x01" + bytes(9)
-    top = struct.pack(">HHIIIIIHHHHHH", 2, 20, 1, va, 52, headers_at, 0, 52, 32, 1, 40, 5, 4)
-    load = struct.pack(">8I", 1, text_at, va, va, len(code), len(code), 5, 4)
+    ident = b"\x7fELF\x01" + bytes([1 if ee else 2, 1]) + bytes(9)
+    top = struct.pack(order + "HHIIIIIHHHHHH", 2, 8 if ee else 20, 1, va, 52, headers_at,
+                      0x20920001 if ee else 0, 52, 32, 1, 40, 5, 4)
+    load = struct.pack(order + "8I", 1, text_at, va, va, len(code), len(code), 5, 4)
     body = ident + top + load + code + table + strings + names
     return (
         body.ljust(headers_at, b"\0")

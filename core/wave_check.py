@@ -67,6 +67,10 @@ class Program:
     symbols: dict[str, tuple[int, ...]]
     key: str  # the binary's name in the project, which its reports carry
 
+    indexed: bool = False
+    part: str = ""
+    originals: tuple[tuple[str, str], ...] = ()
+
     def target(self) -> LinkedTarget:
         return self._linked
 
@@ -145,7 +149,7 @@ class Build:
         return extra_definition(unit, self.symbol, alone)
 
     def goal(self) -> MatchGoal:
-        return MatchGoal(self.program.target(), self.symbol, va=self.va, size=self.size)
+        return MatchGoal(self.program.target(), self.symbol, self.va, self.size, self.program.indexed)
 
     def input(self, temp_root: str = DEFAULT_SHORT_ROOT) -> BuildInput:
         """The same build as Subtier 6D takes it."""
@@ -159,6 +163,8 @@ class Build:
     def to_json(self) -> dict:
         job = self.job
         return {
+            "license_file": job.toolchain.ps2_license_file,
+            "indexed": self.program.indexed, "part": self.program.part, "originals": self.program.originals,
             "binaries": [str(path) for path in job.toolchain.binaries],
             "flags": list(job.flags),
             "header_stamp": job.header_stamp,
@@ -184,7 +190,7 @@ class Build:
         """The sealed files are those beside the spec in `folder`."""
         sealed = data["sealed_files"].items()
         job = CompileJob(
-            Toolchain(tuple(map(Path, data["binaries"]))),
+            Toolchain(tuple(map(Path, data["binaries"])), ps2_license_file=data.get("license_file")),
             tuple(data["flags"]),
             data["header_stamp"],
             SliceRecord.from_json(data["target"]),
@@ -196,7 +202,8 @@ class Build:
             tuple(SealedText(name, (folder / name).read_bytes(), sha) for name, sha in sealed),
         )
         policy = SourcePolicy.from_json(data["policy"])
-        program = Program(Path(data["program"]), data["format"], symbols, data["key"])
+        program = Program(Path(data["program"]), data["format"], symbols, data["key"],
+                          data.get("indexed", False), data.get("part", ""), tuple(map(tuple, data.get("originals", ()))))
         before = data["baseline"]
         return cls(
             job, program, data["va"], data["size"], policy, tuple(map(Path, data["headers"])),
@@ -233,9 +240,16 @@ def _one(
         with short_temp_dir(f"wave {key}", temp_root) as folder:
             before = build.unit_before(source, folder)
             unit = load_object(run_compiler(build.job, source, folder), build.job.build_id)
-            report = verify_object_against_target(
-                build.program.target(), unit, build.symbol, va=build.va, size=build.size
-            )
+            symbol = build.goal().compiled_name(unit) if build.program.indexed else build.symbol
+            report = verify_object_against_target(build.program.target(), unit, symbol,
+                                                  target_symbol=build.symbol, va=build.va, size=build.size)
+            if build.program.part:
+                from core.indexed_inputs import confirm_ee
+                report = confirm_ee(build, unit, symbol, report)
+            if symbol != build.symbol:
+                report = dataclasses.replace(report, symbol_id=build.symbol)
+                job = dataclasses.replace(build.job, target=dataclasses.replace(build.job.target, symbol_id=symbol))
+                build = dataclasses.replace(build, job=job)
             left_out = before and left_out_before(
                 build.job, build.baseline, source, folder, build.headers
             )
@@ -359,7 +373,7 @@ def check_builds(
         not verified and all(is_transient or r and r.verified for _, r, _, is_transient in found),
         any(is_transient for *_, is_transient in found),
         mismatch_class=worst.mismatch_class if worst else None,
-        sem_excess=worst.sem_excess if worst else 0,
+        sem_excess=worst.sem_excess if worst else 0, compared=all(reports),
     )
 
 

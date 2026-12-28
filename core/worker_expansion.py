@@ -33,7 +33,7 @@ from matching.multi_ver import CompileError, CompilerUnavailable, compiler_envir
 
 _CL_MARK = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"[^\r\n]*', re.MULTILINE)
 _MWCC_MARK = re.compile(
-    rb'^/\* #line \d+\t"([^"\r\n]*)"\t/\* stack depth (\d+) \*/[^\r\n]*', re.MULTILINE
+    rb'^/\* #line \d+\t"([^"\r\n]*)"\t/\* stack depth (\d+) \*/', re.MULTILINE
 )
 _MWCC_READ = re.compile(rb"^\t(.+?) ?\\?\r?$", re.MULTILINE)  # a line of what `-M` writes
 
@@ -135,7 +135,7 @@ def _expanded(job, source: bytes, folder: Path, places: _Places, plain: bytes = 
     """The source as its compiler expands it. `CompileError` if that can't be told. `plain` is the
     source without the `#line` of `aligned`, for which CodeWarrior would list it as a header."""
     name = Path(job.toolchain.command[-1]).name.lower()
-    is_mwcc = name == "mwcceppc.exe"
+    is_mwcc = name in ("mwcceppc.exe", "mwccps2.exe", "mwccmips.exe")
     written, error = preprocessed(job, source, folder, PREPROCESS[name])
     if is_mwcc and not error:
         listed, error = preprocessed(job, plain or source, folder, "-M")
@@ -220,7 +220,7 @@ def expansion_refusal(
     if why := place_refusal(source, baseline_source):
         return why
     text = source.decode("latin-1")
-    if name == "mwcceppc.exe" and ("stack depth" in text or "stack depth" in joined_text(text)):
+    if name in ("mwcceppc.exe", "mwccps2.exe", "mwccmips.exe") and ("stack depth" in text or "stack depth" in joined_text(text)):
         return "text that looks like a mark of the preprocessor"
     places = _Places(job, folder, headers)
     before: Parts | None = None

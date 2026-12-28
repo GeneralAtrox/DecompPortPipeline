@@ -79,6 +79,7 @@ class Toolchain:
 
     binaries: tuple[Path, ...]
     sdk_roots: tuple[Path, ...] = ()
+    ps2_license_file: str | None = None
 
     def __post_init__(self) -> None:
         names = [Path(path).name for path in self.binaries]
@@ -170,6 +171,8 @@ def compiler_environment(job: CompileJob, folder: Path) -> dict[str, str]:
         name: value.replace("{src}", str(folder / job.source_name)).replace("{tmp}", str(folder))
         for name, value in job.env.items()
     }
+    if job.toolchain.ps2_license_file:
+        kept.setdefault("LM_LICENSE_FILE", job.toolchain.ps2_license_file)
     return {**kept, **own, "TMP": str(folder), "TEMP": str(folder)}
 
 
@@ -231,6 +234,8 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
         raise CompilerUnavailable(f"it crashed: exit code {result.returncode:#x}")
     if result.returncode or not object_path.is_file():
         text = log.read_bytes().decode("utf-8", "replace").strip()
+        if "license" in text.lower() and Path(job.toolchain.command[-1]).name.lower() in ("mwccps2.exe", "mwccmips.exe"):
+            raise CompilerUnavailable("PS2 compiler licence unavailable", text)
         raise CompileError(f"exit code {result.returncode}: {text[-_OUTPUT_TAIL:]}", text)
     return object_path
 
