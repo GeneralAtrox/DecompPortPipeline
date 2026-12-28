@@ -2,9 +2,9 @@
 from operator import add, sub
 
 
-def allocation_size(ops):
-    """Compute the multiplier and constant of the allocation request in EBX units."""
-    regs = {"ebx": (1, 0), None: (0, 0)}
+def allocation_size(ops, count_register="ebx"):
+    """Compute the multiplier and constant of the allocation request in count-register units."""
+    regs = {count_register: (1, 0), None: (0, 0)}
     if not ops or ops[-1].mnemonic != "push" or ops[-1].operands[0].type != 1:
         return
     for i in ops[:-1]:

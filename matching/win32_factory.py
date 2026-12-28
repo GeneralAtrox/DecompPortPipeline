@@ -159,8 +159,10 @@ def allocation_candidate(seq, *, ordered=False):
                    order=order)
 
 
-def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=None):
+def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=None, helpers=None):
     """Resolve external references. Tail entries are names or (name, opcode offset)."""
+    helpers = helpers or {}
+    verified_helpers = set()
     pending = {t for t in tails if isinstance(t, tuple)}
     if data_offsets is None:
         data_offsets = {"_guard": (0,)}
@@ -195,6 +197,17 @@ def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=No
                     or not literal.data.endswith(b"\0") or b"\0" in literal.data[:-1]):
                 raise ValueError("invalid string literal")
             checked.add(sym.name)
+        elif sym.name in helpers:
+            # A local COMDAT helper needs independent address and full-body evidence.
+            expected, code = helpers[sym.name]
+            helper = next((s for s in unit.sections if s.index == sym.section_index), None)
+            if (helper is None or helper.index == idx or not helper.executable
+                    or not sym.is_function or not sym.is_comdat or not code
+                    or sym.size != len(code) or helper.data != code or expected != dest
+                    or unit.relocs_by_section.get(helper.index)
+                    or r.kind != "IMAGE_REL_I386_REL32" or r.addend):
+                raise ValueError("invalid local helper")
+            verified_helpers.add(sym.name)
         elif sym.section_index is not None and not (
                 sym == entries[0] and dest == address and sym.name not in tails
                 and r.kind == "IMAGE_REL_I386_REL32"):
@@ -218,6 +231,6 @@ def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=No
             raise ValueError("unexpected data reference")
         struct.pack_into("<I", buf, off, dest & 0xffffffff)
         used.add(sym.name)
-    if pending or used != set(targets) or checked != set(literals):
+    if pending or verified_helpers != set(helpers) or used != set(targets) or checked != set(literals):
         raise ValueError("unused binding")
     return bytes(buf)

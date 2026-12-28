@@ -145,3 +145,22 @@ def test_same_target_called_then_tail_jumped(image):
     for tails in [(), ("_allocate",), (("_allocate", 6),), (("_allocate", 11), ("_allocate", 16))]:
         with pytest.raises(ValueError):
             wf.link_body(b"", 256, targets, tails=tails)
+
+
+def test_local_helper_needs_full_independent_evidence(image):
+    _, _, targets = image
+    unit = wf.parse_coff_object(b"")
+    sym = unit.symbol("_allocate")
+    sym.section_index, sym.size, sym.is_function, sym.is_comdat = 2, 2, True, True
+    unit.sections.append(Obj(index=2, executable=True, data=b"\x90\xc3"))
+    with pytest.raises(ValueError, match="recursive"):
+        wf.link_body(b"", 256, targets)
+    evidence = {"_allocate": (128, b"\x90\xc3")}
+    linked = wf.link_body(b"", 256, targets, helpers=evidence)
+    assert struct.unpack_from("<i", linked, 7)[0] == 128 - 267
+    for pair in [(128, b"\x90"), (129, b"\x90\xc3"), (128, b"\x90\x90")]:
+        with pytest.raises(ValueError, match="invalid local helper"):
+            wf.link_body(b"", 256, targets, helpers={"_allocate": pair})
+    unit.relocs_by_section[2] = [object()]
+    with pytest.raises(ValueError, match="invalid local helper"):
+        wf.link_body(b"", 256, targets, helpers=evidence)
