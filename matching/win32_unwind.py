@@ -35,7 +35,12 @@ def link_new_cleanup(raw, bases, targets, handler, info):
     return _link(raw, bases, targets, handler, info, (), release)
 
 
-def _link(raw, bases, targets, handler, info, inline, external="??1Part@@QAE@XZ"):
+def link_base_member(raw, bases, targets, handler, info):
+    """Require both an inline base destructor and an external member destructor."""
+    return _link(raw, bases, targets, handler, info, ("Temp",), mixed=True)
+
+
+def _link(raw, bases, targets, handler, info, inline, external="??1Part@@QAE@XZ", mixed=False):
     unit = parse_coff_object(raw)
     sections = {s.index: s for s in unit.sections}
     prefixes = ("?run@Self@@", "??1Self@@", "??0Self@@")
@@ -51,6 +56,11 @@ def _link(raw, bases, targets, handler, info, inline, external="??1Part@@QAE@XZ"
         required.add(dtor.name)
         if inline:
             owners[dtor.section_index] = "destructor" if not index else "outer_destructor"
+    if mixed:
+        member = unit.symbol(external)
+        if member.offset or member.section_index:
+            raise ValueError("member destructor must be external")
+        required.add(member.name)
     parent = entry[0].section_index
     for name in (".text$x", ".xdata$x"):
         # Inlined member functions can also emit separate EH graphs.
