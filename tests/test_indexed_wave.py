@@ -126,3 +126,65 @@ def test_indexed_round_trip(work, ee, monkeypatch):
         tables["returns"].write_text(f"address\tsize\tverdict\n0x401000\t{len(code)}\tcontradicts")
         with pytest.raises(ValueError, match="unknown or repeated function"):
             load_wave(work)
+
+
+def test_wave_scale_and_overlay_edges(work, monkeypatch):
+    """Time task and compile job loading and a complete history sweep after synthetic ingestion."""
+    import time
+    from types import SimpleNamespace as NS
+
+    from core.wave import project
+    from core.wave.orch_attempts import AttemptLedger, AttemptRecord, _line_of
+    from core.wave.orch_types import Hooks
+    from core.wave.orch import order_tasks
+    from core.onboard.prepare_inputs import Program
+
+    count = 10_000
+    build = BuildSpec("ee", "target", "ps2", "mips_32_le", (BinarySpec("main", "main"),), "mwps2")
+    config = ProjectConfig(PROJECT_SCHEMA, "test", "indexed", build.id, (build,))
+    workspace = NS(root=work, project=config, output=work)
+    programs, binaries = [], []
+    for primary, part in enumerate(("west", "pal/0")):
+        binary = NS(key=part, primary=bool(primary), part=part, build=build, indexed={}, data=b"", path=work)
+        programs.append(Program(binary))
+        binaries.append(dict(key=part, units={}, declared={}, fingerprint=dict(compiler_id="mwps2", mode_cap="mode_c")))
+    overlay, main = programs
+    rows = []
+    packets = work / project.OUTPUT
+    packets.mkdir(parents=True)
+    for i in range(count):
+        name = f"f{i}"
+        owner = main if i == 0 else overlay
+        owner.names[i] = name
+        owner.functions[name] = NS(binary=owner.binary, unit="u", va=i, record=NS(raw_bytes=bytes(4)))
+        if i:
+            owner.callers[i - 1] = [name]
+        rows.append(dict(name=name, unit="u", starter=f"{i}.cpp", dossier=f"{i}.md"))
+        (packets / f"{i}.cpp").write_text(f"int {name}(){{return 0;}}")
+        (packets / f"{i}.md").write_text(f"# {name}")
+    write_json(packets / "index.json", dict(schema=project.INDEX_SCHEMA, ingest_key="k", functions=rows))
+    monkeypatch.setattr(project, "open_workspace", lambda _: workspace)
+    monkeypatch.setattr(project, "ingest", lambda _: (dict(key="k", binaries=binaries), None))
+    monkeypatch.setattr(project, "current_symbols", lambda *_: {})
+    monkeypatch.setattr(project, "load_programs", lambda *a, **kw: programs)
+    monkeypatch.setattr(project, "toolchain_of", lambda *_: NS(stamp="synthetic"))
+    monkeypatch.setattr("core.onboard.indexed_inputs.original_files", lambda *_: ())
+    attempts = AttemptLedger(work)
+    attempts.log.parent.mkdir(exist_ok=True)
+    with attempts.log.open("wb") as log:
+        for row in rows:
+            record = AttemptRecord(row["name"], "h", "UNMATCHED", .5, "t", "a"*64, ("b"*64,), "c"*64)
+            log.write((_line_of(record) + b"\n") * 5)
+    start = time.perf_counter()
+    _, specs, _ = load_wave(work)
+    loaded = time.perf_counter()
+    with attempts.wave(Hooks(None, None)):
+        assert all(len(attempts.history(name)) == 5 for name in specs)
+    end = time.perf_counter()
+    print(f"10k wave {loaded-start:.3f}s, 50k history {end-loaded:.3f}s, total {end-start:.3f}s")
+    assert len(specs) == count and all(s.task.mode_cap == "mode_c" for s in specs.values())
+    assert all(len(s.builds) == 1 for s in specs.values())
+    assert specs["f1"].starter == "int f1(){return 0;}" and specs["f1"].dossier == "# f1"
+    assert specs["f1"].task.callees == ("f0",)
+    assert specs["f9999"].task.callees == ("f9998",)
+    assert [t.fn_id for t in order_tasks([specs["f1"].task, specs["f0"].task])] == ["f0", "f1"]

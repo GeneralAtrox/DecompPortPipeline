@@ -215,14 +215,36 @@ def compiled_plants(folder: Path) -> tuple[Checks, Checks]:
     controls = {
         "the first wave came close": 0.5 < first.entry.match_ratio < 1.0,
         "the second lost nothing of it": again.entry.match_ratio == first.entry.match_ratio,
-        "each first turn is told what the compiler made": len(told) == 2 and all(told),
+        "the first turn is told what the compiler made": bool(told and told[0]),
+        "the stalled session costs nothing on replay": len(told) == 1 and not again.entry.output_tokens,
         "the right header closes it with no token": closed.entry.outcome == "MATCHED_6A"
         and not closed.entry.output_tokens,
     }
     return faults, controls
 
 
+def budget_plants(folder: Path) -> tuple[Checks, Checks]:
+    capped = wave(folder / "cap", [BEST], mode_cap="mode_c")
+    home = folder / "stall"
+    first = wave(home, [BEST, WORSE, OTHER], keys="a")
+    record = AttemptLedger(home).history("f")[-1]
+    again = wave(home, [BEST], keys="a")
+    transient = folder / "transient"
+    wave(transient, [BEST, WORSE, OTHER], {**RATIOS, WORSE: GONE}, keys="a")
+    return {
+        "Mode C paid a worker": bool(capped.told or capped.entry.output_tokens or capped.entry.attempts),
+        "improvement then stall paid twice": bool(again.told or again.entry.output_tokens),
+        "transient session exhausted": bool(AttemptLedger(transient).history("f")[-1].exhausted_6c_scope),
+    }, {
+        "Mode C capped": capped.entry.outcome == "MODE_B_CAPPED",
+        "gain, stall and immediate exhaustion": first.entry.attempts == 3 and bool(record.exhausted_6c_scope),
+        "6D still sees the gain": again.in_6d == [BEST],
+        "a transient worker retries": bool(wave(transient, [OTHER], keys="a").told),
+    }
+
+
 ATTEMPT_GROUPS: dict[str, Callable[[Path], tuple[Checks, Checks]]] = {
+    "wave budgets": budget_plants,
     "best disk": disk_plants, "best tamper": tamper_plants, "best stale": stale_plants,
     "best resume": resume_plants, "best msvc": compiled_plants, **WAVE_GROUPS, **REASON_GROUPS,
 }  # fmt: skip

@@ -1,8 +1,6 @@
 """What a wave of a project is made of, and the orchestrator's hooks for it.
 
-The functions and their starters are those that `dp.py prepare` wrote. Each is compiled for every
-target build that names it and has its compiler here. Stage 6C needs a model to be connected; none
-is from the command line, so a function goes from 6A straight to 6D.
+Read prepared functions for every target build with an available compiler.
 
 What a worker can reach proves nothing: `lean_context.h` and the check's spec are sealed from the
 host's memory, and the wave keeps no copy of them in the workspace.
@@ -22,6 +20,7 @@ from core.cleanroom import assert_clean_room_path
 from core.codec import require
 from core.config import load_config
 from core.wave.failure_reason import NO_BUILD
+from core.wave.profile import WaveProfile, resolve_profile
 from core.filelock import read_json
 from core.headers.compile import flag_defines
 from core.headers.snapshot import assert_intact, snapshot_root
@@ -99,6 +98,37 @@ class FunctionSpec:
     def assert_headers(self) -> None:
         """Raise TamperError if a header changed since the wave began."""
         assert_unchanged(self.header_roots, self.snapshot)
+
+
+class _PacketText:
+    """A disk-backed FunctionSpec field. Preloading tasks needs no packet I/O."""
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __set__(self, spec, value):
+        vars(spec)[self.name] = value
+
+    def __get__(self, spec, owner):
+        if spec is None:
+            return self
+        value = vars(spec)[self.name]
+        if isinstance(value, Path):
+            value = assert_clean_room_path(value).read_text(encoding="utf-8")
+            vars(spec)[self.name] = value
+        return value
+
+
+class _DiskSpec(FunctionSpec):
+    starter, dossier, reference = _PacketText(), _PacketText(), _PacketText()
+
+
+class WaveSpecs(dict[str, FunctionSpec]):
+    """Prepared functions sharing the same resolved profile."""
+
+    def __init__(self, profile: WaveProfile):
+        super().__init__()
+        self.profile = profile
 
 
 def wave_hooks(
@@ -241,7 +271,7 @@ def _indexes(prepared: Path, unit: str | None) -> Iterator[dict]:
 def load_wave(
     project_json: str | Path, unit: str | None = None, wave_id: str | None = None, *,
     allow_asm: Collection[str] = (), allow_tuning: bool = False, allow_tu_local_inline: bool = False,
-) -> tuple[Path, dict[str, FunctionSpec], list[str]]:  # fmt: skip
+) -> tuple[Path, WaveSpecs, list[str]]:  # fmt: skip
     """The workspace, the functions to run and what was left out. `allow_asm` names the functions
     whose source may have inline assembler; `allow_tuning` lets all have CodeWarrior's pragmas,
     and `allow_tu_local_inline` helpers of their own that leave nothing in the object."""
@@ -273,7 +303,7 @@ def load_wave(
         assert_intact(snapshot, "before the wave")
     targets = [p for p in programs if p.binary.build.role == "target"]
     targets.sort(key=lambda p: p.binary.build.id != workspace.project.primary_build)
-    linked, stamps = {}, {}
+    linked, stamps, outgoing, tools = {}, {}, {}, {}
     for program in targets:
         names: dict[str, set[int]] = {}
         visible = [program]
@@ -285,6 +315,14 @@ def load_wave(
         symbols = {name: tuple(sorted(vas)) for name, vas in names.items()}
         key = program.binary.key
         binary = program.binary
+        # An overlay sees the main image of its own build. Local names win at shared addresses.
+        by_caller: dict[str, set[str]] = {}
+        for va, callers in program.callers.items():
+            callee = next((p.names[va] for p in visible if va in p.names), None)
+            if callee is not None:
+                for caller in callers:
+                    by_caller.setdefault(caller, set()).add(callee)
+        outgoing[key] = by_caller
         originals = ()
         if binary.part:
             from core.onboard.indexed_inputs import original_files
@@ -302,7 +340,8 @@ def load_wave(
     header_id = live_header_id(workspace) if is_live else types.header_id
     unknown = sorted(set(allow_asm) - names_in_wave)
     require(not unknown, f"no such function to allow assembler in: {', '.join(unknown)}")
-    specs: dict[str, FunctionSpec] = {}
+    specs = WaveSpecs(resolve_profile(load_config(REPO / "config.json"), workspace.project))
+    technique = specs.profile.technique
     for position, row in enumerate(rows):
         name = row["name"]
         builds, seen, caps, callees, compilers, missing = [], set(), set(), set(), [], []
@@ -317,15 +356,13 @@ def load_wave(
             shown = shown or (function.record, program.names)  # the primary build comes first
             compiler, mode_cap = _verdict(ingested, function)
             caps.add(mode_cap)
-            callees |= {
-                program.names.get(va)
-                for va, callers in program.callers.items()
-                if name in callers
-            }
+            callees.update(outgoing[program.binary.key].get(name, ()))
             family = compiler.partition("_")[0].rstrip("0123456789.")
             if compiler in CATALOGUE:
                 family = CATALOGUE[compiler].family
-            toolchain = toolchain_of(registry, compiler)
+            if compiler not in tools:
+                tools[compiler] = toolchain_of(registry, compiler)
+            toolchain = tools[compiler]
             if toolchain is None:
                 warnings.append(f"{build.id}: no compiler {compiler} here for {name}")
                 missing.append(build.id)
@@ -342,21 +379,21 @@ def load_wave(
                 headers=headers.folders(live),
             ))  # fmt: skip
             compilers.append((build.arch, compiler))
+        caps.add(specs.profile.mode)
         task = FunctionTask(
             name, tuple(sorted(n for n in callees if n in names_in_wave and n != name)),
-            mode_cap="mode_b" if "mode_b" in caps else None, unit=row["unit"],
-            missing_builds=tuple(missing), header_wave_id=header_id,
+            mode_cap=next((m for m in ("mode_c", "mode_b") if m in caps), None), unit=row["unit"],
+            missing_builds=tuple(missing), header_wave_id=header_id, technique_stamp=technique,
             prepare_rank=position if index.get("ordering") == "function-map/1" else None,
             policy=SourcePolicy(name in allow_asm, allow_tuning, allow_tu_local_inline),
         )  # fmt: skip
         arch, compiler = compilers[0] if compilers else ("", "")
-        specs[name] = FunctionSpec(
+        specs[name] = _DiskSpec(
             task, tuple(builds),
-            (prepared / row["starter"]).read_text(encoding="utf-8"),
-            (prepared / row["dossier"]).read_text(encoding="utf-8"),
+            prepared / row["starter"], prepared / row["dossier"],
             "".join(f"{line}\n" for line in types.of(name)) or "// no types are known\n",
             arch, compiler, snapshot, tuple(hashed.items()), shown,
-            (prepared / row["reference"]).read_text(encoding="utf-8") if row.get("reference") else "",
+            prepared / row["reference"] if row.get("reference") else "",
         )  # fmt: skip
     if frozen_wave and not wave_id:
         warnings.append(f"types from {frozen_wave}; give --wave to compile against it")

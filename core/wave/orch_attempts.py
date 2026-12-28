@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import get_args, get_type_hints
 
 from core.cleanroom import CleanRoomViolation
 from core.codec import Record, loads_json, require
@@ -131,6 +132,7 @@ class AttemptLedger:
         self.workspace = Path(workspace).absolute()
         self.log = self.workspace / "state" / "attempts.jsonl"
         self.folder = self.workspace / "state" / "best"
+        self._index: dict[str, list[AttemptRecord]] | None = None
         self._provisional: list[bytes] = []  # lines whose headers are not confirmed yet
 
     @contextmanager
@@ -138,9 +140,14 @@ class AttemptLedger:
         """Around the functions of one wave. If the headers turn out to have changed in it, what it
         noted as failed is taken back."""
         self._provisional = []
+        index: dict[str, list[AttemptRecord]] = {}
+        for record in self._records():
+            index.setdefault(record.fn_id, []).append(record)
+        self._index = index
         try:
             yield
         finally:
+            self._index = None
             lines, self._provisional = self._provisional, []
             try:
                 if hooks.confirm_headers:
@@ -166,21 +173,19 @@ class AttemptLedger:
 
     def history(self, fn_id: str) -> list[AttemptRecord]:
         """The function's records, oldest first. A line that can't be read tells nothing."""
+        if self._index is not None:
+            return self._index.get(fn_id, []).copy()
+        return [one for one in self._records() if one.fn_id == fn_id]
+
+    def _records(self) -> Iterator[AttemptRecord]:
         try:
             lines = retry_permission_error(self._direct(self.log).read_bytes).splitlines()
-        except OSError:  # there is none, or it can't be read: then nothing is taken over
-            return []
-        needle = json.dumps(fn_id).encode("ascii")
-        return [one for one in self._records(lines, needle) if one.fn_id == fn_id]
-
-    @staticmethod
-    def _records(lines: list[bytes], needle: bytes) -> Iterator[AttemptRecord]:
+        except OSError:
+            return
         for line in lines:
-            if needle not in line:
-                continue
             try:
-                record = AttemptRecord.from_json(loads_json(line))
-            except (ValueError, RecursionError):
+                record = _decode_line(line)
+            except (ValueError, RecursionError, TypeError, OverflowError):
                 continue
             if record.outcome != "TAMPER":
                 yield record
@@ -234,13 +239,16 @@ class AttemptLedger:
                 start = Candidate(source, check)
         scope = check_scope(task, hooks) if history else ""
         technique = _technique(scope, task)
-        exhausted = bool(technique) and any(
-            r.check_scope == scope and r.exhausted_6c_scope == technique for r in history
+        # A custom check without build keys cannot establish the same verifier on replay.
+        keyed = hooks.scope_keys is not None or hooks.verdict_keys is not None
+        digest = hashlib.sha256(start.source).hexdigest() if start else ""
+        exhausted = keyed and bool(technique) and any(
+            r.check_scope == scope and r.exhausted_6c_scope == technique
+            and r.best_source_sha256 == digest for r in history
         )
         # Without a source its dead ends do not hold either: they were only worse than that.
         if start is None or start.check.verified:
             return Resume(start, unchecked=unchecked, exhausted_6c=exhausted and unchecked is None)
-        digest = hashlib.sha256(start.source).hexdigest()
         was_in_6d = any(
             one.best_source_sha256 == digest and one.outcome in _AFTER_6D
             and (one.header_wave_id, one.check_scope) == (task.header_wave_id, scope)
@@ -297,6 +305,8 @@ class AttemptLedger:
                 if handle.read(1) != b"\n":  # a writer that was stopped in the middle of a line
                     handle.write(b"\n")
             handle.write(line + b"\n")
+        if self._index is not None:
+            self._index.setdefault(record.fn_id, []).append(record)
         if record.check_scope:
             self._provisional.append(line)
 
@@ -322,3 +332,31 @@ def _name_of(task: FunctionTask) -> str:
 def _line_of(record: AttemptRecord) -> bytes:
     text = json.dumps(record.to_json(), sort_keys=True, separators=(",", ":"), allow_nan=False)
     return text.encode("ascii")
+
+
+# Resolve annotations once for the hot path, retaining strict field and hash validation.
+_FIELDS = get_type_hints(AttemptRecord)
+_OUTCOMES = get_args(Outcome)
+
+
+def _decode_line(line: bytes) -> AttemptRecord:
+    data = loads_json(line)
+    if not isinstance(data, dict):
+        raise ValueError("expected an attempt")
+    for key, value in data.items():
+        if key == "outcome":
+            if value not in _OUTCOMES:
+                raise ValueError("unknown outcome")
+        elif key == "tried_sha256s":
+            if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+                raise ValueError("invalid hashes")
+            data[key] = tuple(value)
+        elif key == "best_ratio" and type(value) is int:
+            data[key] = float(value)
+        elif key == "mismatch_class" and value is not None:
+            if not isinstance(value, dict) or any(type(v) is not bool for v in value.values()):
+                raise ValueError("invalid mismatch flags")
+            data[key] = MismatchClass(**value)
+        elif key != "mismatch_class" and type(value) is not _FIELDS.get(key):
+            raise ValueError("invalid attempt field")
+    return AttemptRecord(**data)
