@@ -91,11 +91,13 @@ def _project_waits(folder: Path, limit: float | None = None) -> dict[str, float]
             return waits
         msvc_fixture._run(str(tool), folder=folder)
         waits["MSVC fixture"] = run.call_args.kwargs["timeout"]
+        (folder / "pair.elf").touch()
         with (
             patch.object(debug_pair, "_objects", return_value={}),
             patch.object(debug_pair, "sdk_compiler", return_value=HeaderCompiler("V1", chain, ())),
             patch.object(debug_pair, "run_compiler", return_value=tool),
             patch.object(debug_pair, "toolchain", return_value=chain),
+            patch.object(debug_pair, "mwcc_view", return_value=b""),
             patch.object(debug_pair, "load_binary", return_value=SimpleNamespace(symbols=())),
         ):
             debug_pair._link(folder, (), (), folder)
