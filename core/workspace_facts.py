@@ -11,6 +11,7 @@ lists, and only if the record itself is sound.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -86,10 +87,17 @@ class WorkspaceFacts:
         """What a verdict may call a build of the project. If it has several programs, a wave
         names the one that holds the function, as `onboard` does."""
         found = set()
+        part_builds = set()
         for build in self.project.builds if self.project else ():
             found.add(build.id)
             if len(build.binaries) > 1:
                 found |= {f"{build.id}/{spec.name}" for spec in build.binaries}
+            if build.format == "ps2" and build.function_inputs is not None:
+                part_builds.add(build.id)
+        for row in rows(self.documents.get("ingest"), "binaries"):
+            build_id, key = str(row.get("build") or ""), str(row.get("key") or "")
+            if build_id in part_builds and re.fullmatch(rf"{re.escape(build_id)}/\d+", key):
+                found.add(key)
         return frozenset(found)
 
     @cached_property

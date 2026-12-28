@@ -81,7 +81,7 @@
 - [x] **Zero Mid-Wave PCH Rebuild Proof:** Generates wave-immutable `.pch` snapshots across all 5 `bw1-decomp` versions; parallel workers compile against read-only snapshots with **`0` `.pch` invalidations**.
 - [x] **Lean Header Projection + `static_assert` Proof:** Slices `bw1-decomp`'s `6.2 MB` header tree down to **`<= 20 KB`** per unit while `lean_proof.py` compiles and passes `static_assert(sizeof(...) && offsetof(...))` against the master PCH.
 - [x] **Out-of-Band `HeaderChangeRequest` Canary:** Queuing a struct-field update runs the canary check in **`<= 15 s`** and catches a planted offset shift (`--plant` wrong field size) before refreshing the wave snapshot.
-- [x] **Warm Broker Throughput:** Served Ghidra JVM slot + Zword `0.2.3` produces fused multi-build `dossier.md` (`<= 12 KB`) + starter C/C++ (incorporating aligned PowerPC Mac PEF or `-O0` DWARF pseudocode) in **`<= 2.0 s` median** per function, with deadlock-free slot release under `85%` RAM-brake testing.
+- [x] **Warm Broker Throughput:** Served Ghidra JVM slot + Zword `0.2.7` produces fused multi-build `dossier.md` (`<= 12 KB`) + starter C/C++ (incorporating aligned PowerPC Mac PEF or `-O0` DWARF pseudocode) in **`<= 2.0 s` median** per function, with deadlock-free slot release under `85%` RAM-brake testing.
 
 ---
 

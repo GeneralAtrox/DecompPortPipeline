@@ -96,6 +96,42 @@ def test_a_functions_mode_comes_from_its_own_unit(project):
     assert (placed.mode, placed.unit, placed.blockers) == ("mode_b", "Pen.cpp", (GAP,))
 
 
+def test_ps2_multipart_audit_accepts_part_builds_and_catches_tamper(work):
+    import hashlib
+    from core.audit_fixture import edit_artifact, edit_ledger, edit_project
+    from core.schema import FastVerifyResult
+    from core.wave.verdict_memo import VerdictMemo
+
+    proj = small_workspace(work / "ps2")
+    root = proj.parent
+    raw_file = root / "game.exe"
+    raw_sha256 = hashlib.sha256(raw_file.read_bytes()).hexdigest()
+    view_sha256 = hashlib.sha256(b"synthesized elf view part 0").hexdigest()
+    edit_project(lambda p: p["builds"][0].update(
+        format="ps2", arch="mips_32_le", function_inputs={"worklist": "w.tsv", "discovery": "d.json"},
+    ))(root)
+    edit_artifact("ingest", lambda d: d["binaries"].__setitem__(0, d["binaries"][0] | {
+        "key": "V1/0", "part": "main", "sha256": view_sha256, "file_sha256": raw_sha256,
+    }))(root)
+    memo = VerdictMemo(root / "state" / "verdicts")
+    key = hashlib.sha256(b"ps2-v1-0").hexdigest()
+    memo.record(key, FastVerifyResult("V1/0", FIRST, True, True, True, 1.0, 8, 8))
+    edit_ledger(lambda f: f[FIRST].update(closed_builds=["V1/0"], verdict_keys={"V1/0": key}))(root)
+    report = audit.audit_workspace(proj)
+    assert report.passed and not report.findings, report.findings
+    # Tampering file_sha256 in ingest must be caught as binary-changed
+    edit_artifact("ingest", lambda d: d["binaries"][0].update(file_sha256="0" * 64))(root)
+    tampered = audit.audit_workspace(proj)
+    assert not tampered.passed and {f.code for f in tampered.findings} == {"binary-changed"}
+    # Unknown non-ingested part key must still be refused as verdict-builds
+    edit_artifact("ingest", lambda d: d["binaries"][0].update(file_sha256=raw_sha256))(root)
+    key_bad = hashlib.sha256(b"ps2-v1-9").hexdigest()
+    memo.record(key_bad, FastVerifyResult("V1/9", FIRST, True, True, True, 1.0, 8, 8))
+    edit_ledger(lambda f: f[FIRST].update(closed_builds=["V1/9"], verdict_keys={"V1/9": key_bad}))(root)
+    bad_part = audit.audit_workspace(proj)
+    assert not bad_part.passed and {f.code for f in bad_part.findings} == {"verdict-builds"}
+
+
 @pytest.mark.skipif(not has_msvc(), reason="MSVC 6 of bw1-decomp is not here")
 def test_audit_passes_what_a_real_wave_wrote(project):
     from core.wave.wave_fixture import run_wave, small_spec

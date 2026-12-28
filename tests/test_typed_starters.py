@@ -90,6 +90,28 @@ def test_win_widths_and_virtual_return():
     assert compile_text(src, False).slice_symbol("?Ratio@Unit@@QAEMXZ").raw_bytes
 
 
+def test_win_free_function_emits_width_typedefs():
+    rows = {0x1000: dict(name="FreeHelper", signature="FreeHelper(uint32_t)", size=5)}
+    code = """uint32_t FUN_00001000(uint32_t param_1) {
+        return param_1 + 1;
+    }"""
+    src = draft("x86_32", bytes.fromhex("8b44240440c3"), rows, code)
+    assert "typedef unsigned int uint32_t;" in src
+    assert compile_text(src, False).slice_symbol("?FreeHelper@@YAII@Z").raw_bytes
+
+
+def test_win_member_value_enum_and_dual_types():
+    rows = {0x1000: dict(name="Pick", signature="Unit::Pick(TRIBE_TYPE, FlagBox*, FlagBox)", size=4)}
+    code = """int __thiscall FUN_00001000(int *param_1, int param_2, int param_3, int param_4) {
+        if (param_2 == 0) return 1;
+        return 0;
+    }"""
+    src = draft("x86_32", bytes.fromhex("33c0c20c00"), rows, code)
+    assert "typedef int TRIBE_TYPE;" in src
+    assert "struct FlagBox { int value; };" in src
+    assert compile_text(src, False).slice_symbol("?Pick@Unit@@QAEHHPAUFlagBox@@U2@@Z").raw_bytes
+
+
 @pytest.mark.plant
 @pytest.mark.parametrize("offset,width", [(6, 16), (4, 8)])
 def test_overlap_refuses_member_draft(offset, width):

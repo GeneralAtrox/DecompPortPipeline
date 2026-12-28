@@ -69,11 +69,11 @@ def check_artifacts(audit: Audit) -> None:
 
 
 def check_binaries(audit: Audit) -> None:
-    ingested = {
-        (row.get("build"), row.get("name")): row.get("sha256")
-        for row in rows(audit.facts.documents.get("ingest"), "binaries")
-    }
+    ingested: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
+    for row in rows(audit.facts.documents.get("ingest"), "binaries"):
+        ingested.setdefault((row.get("build"), row.get("name")), []).append(row)
     for build in audit.facts.project.builds:
+        part_re = re.compile(rf"{re.escape(build.id)}/\d+")
         for spec in build.binaries:
             where = f"{build.id}/{spec.name}"
             sha1, sha256 = hashlib.sha1(), hashlib.sha256()
@@ -93,9 +93,24 @@ def check_binaries(audit: Audit) -> None:
                 audit.error("no-sha1", where, "the project gives no sha1, so nothing says that it is the original")
             elif sha1.hexdigest() != spec.sha1:
                 audit.error("binary-sha1", where, f"is {sha1.hexdigest()}, not {spec.sha1}")
-            known = ingested.get((build.id, spec.name))
-            if known is not None and known != sha256.hexdigest():
-                audit.error("binary-changed", where, "is not the file that was onboarded")
+            matched = ingested.get((build.id, spec.name), ())
+            if not matched:
+                continue
+            if (
+                build.format == "ps2"
+                and build.function_inputs is not None
+                and all(part_re.fullmatch(str(r.get("key") or "")) for r in matched)
+            ):
+                file_hashes = {r.get("file_sha256") for r in matched if r.get("file_sha256") is not None}
+                if file_hashes:
+                    if file_hashes != {sha256.hexdigest()}:
+                        audit.error("binary-changed", where, "is not the file that was onboarded")
+                else:
+                    audit.warn("outdated-artifact", where, "part ingest lacks file_sha256; re-run onboard")
+            else:
+                known = matched[-1].get("sha256")
+                if known is not None and known != sha256.hexdigest():
+                    audit.error("binary-changed", where, "is not the file that was onboarded")
 
 
 # --- the ledger --------------------------------------------------------------------------------

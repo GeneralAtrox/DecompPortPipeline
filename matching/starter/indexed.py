@@ -42,9 +42,9 @@ def _widths(code, win):
             base = "__int64"
         for prefix, sign in (("u", "unsigned"), ("", "signed")):
             name = f"{prefix}int{width}_t"
-            if re.search(rf"\b{name}\b", code):
+            if re.search(rf"\b{name}\b", code) and not re.search(rf"\btypedef\b[^;\n]*\b{name}\b\s*;", code):
                 declarations.append(f"typedef {sign} {base} {name};")
-    return "\n".join([*declarations, code])
+    return "\n".join([*declarations, code]) if declarations else code
 
 
 class IndexedNames(dict):
@@ -80,6 +80,10 @@ class IndexedNames(dict):
         else:
             text = _ee(row, result, params, body, calls, raw)
         if not text:
+            if win:
+                updated = _widths(code, True)
+                if updated != code:
+                    return restored(updated, aside)
             return source
         return restored(_widths(comments + _clean(text), win), aside)
 

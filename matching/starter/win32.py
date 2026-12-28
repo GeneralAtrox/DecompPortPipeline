@@ -27,11 +27,12 @@ def _signature(row):
     return owner, method, types, cv or ""
 
 
-def _declare(types, forward):
+def _declare(types, forward, values):
     for t in types:
         match = _TYPE.fullmatch(t)
-        if match and match[1] not in KEYWORDS and match[2] and not re.fullmatch(r"u?int\d+_t", match[1]):
-            forward.add(match[1])
+        if not match or match[1] in KEYWORDS or re.fullmatch(r"u?int\d+_t", match[1]):
+            continue
+        (forward if match[2] else values).add(match[1])
 
 
 def _parameters(params, types, owner, body):
@@ -117,7 +118,7 @@ def _virtual(body, result):
     return body, declarations
 
 
-def _direct(body, calls, instructions, methods, fields, forward, result, owner):
+def _direct(body, calls, instructions, methods, fields, forward, values, result, owner):
     for i, ins in enumerate(instructions):
         if ins.mnemonic not in ("call", "jmp") or not ins.op_str.startswith("0x"):
             continue
@@ -128,7 +129,7 @@ def _direct(body, calls, instructions, methods, fields, forward, result, owner):
         symbol = row["name"]
         proto = prototype_of(symbol, pretty_name(symbol), ()) if symbol.startswith("?") else None
         ret = proto.result if proto else "int"
-        _declare([*types, ret], forward)
+        _declare([*types, ret], forward, values)
         methods[target].add(f"{ret} {method}({', '.join(types)}){cv};")
         obj = "this" if target == owner else f"(({target}*)this)"
         if i and instructions[i-1].mnemonic == "lea" and (m := _LEA.fullmatch(instructions[i-1].op_str)):
@@ -177,9 +178,9 @@ def _member_draft(row, result, params, body, calls, instructions):
     result = {"float10": "float", "bool": "int"}.get(result, result)
     body = re.sub(r"\bfloat10\b", "float", body)
     listed, body = _parameters(params, types, owner, body)
-    forward, fields, methods = set(), {}, defaultdict(set)
-    _declare(types, forward)
-    body, result = _direct(body, calls, instructions, methods, fields, forward, result, owner)
+    forward, values, fields, methods = set(), set(), {}, defaultdict(set)
+    _declare(types, forward, values)
+    body, result = _direct(body, calls, instructions, methods, fields, forward, values, result, owner)
     body, tables = _virtual(body, result)
     if tables:
         if 0 in fields:
@@ -188,7 +189,13 @@ def _member_draft(row, result, params, body, calls, instructions):
     body = _offsets(body, fields, tables)
     head = f"{result} {owner}::{method}({listed}){cv}"
     methods[owner].add(f"{result} {method}({', '.join(types)}){cv};")
-    decls = [f"struct {name};" for name in sorted(forward | methods.keys())]
+    complete = sorted((forward & values) - methods.keys())
+    value_decls = [f"typedef int {name};" for name in sorted(values - forward - methods.keys())]
+    decls = [
+        *value_decls,
+        *(f"struct {name} {{ int value; }};" for name in complete),
+        *(f"struct {name};" for name in sorted((forward | methods.keys()) - set(complete))),
+    ]
     for name in sorted(methods, key=lambda x: x == owner):
         data = _layout(fields) if name == owner else ""
         decls.append(f"struct {name} {{ {data} {' '.join(sorted(methods[name]))} }};")

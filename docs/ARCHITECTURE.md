@@ -161,7 +161,7 @@ D:\DecompilePipeline\
 │   ├── control_plants.py         # Control bytes that hide a directive from the checks, to reject
 │   ├── ledger_plants.py          # Lost or unproven matches, compiler gaps, dummy padding & wasted turns to reject
 │   ├── broker.py                 # One door to Zword, warm Ghidra slots and the RAM brake
-│   ├── broker_zword.py           # Zword 0.2.3 as a static parser: content-addressed store, bounded calls
+│   ├── broker_zword.py           # Zword 0.2.7 as a static parser: content-addressed store, bounded calls
 │   ├── broker_ghidra.py          # Bounded pool of warm headless Ghidra slots that cannot leak or deadlock
 │   ├── ghidra_server.py          # The Ghidra script that answers decompile requests
 │   ├── sandbox_exec.py           # RamBrake, two Global\dp-heavy-link permits, private TEMP and ProcessTree
@@ -415,7 +415,7 @@ D:\DecompilePipeline\
 │   ├── subtier_6d.py             # Sources that 6D offers, or the number of declarations that are missing
 │   ├── twin_cluster.py           # Identical / compiler-variant / patch-delta twin classes
 │   ├── broker_plants.py          # Faults that the broker, dossier and RAM brake must refuse
-│   ├── starter.py                # Fused Zword 0.2.3 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
+│   ├── starter.py                # Fused Zword 0.2.7 + warm Ghidra + sibling-build (-O0/Mac PEF) C/C++ lifter
 │   ├── starter_signature.py      # The prototype that a starter has: as the headers declare it, else as its mangled name says
 │   ├── starter_declarator.py     # One declaration read by its parentheses: its name, result and parameters, or nothing
 │   ├── starter_draft.py          # What a draft lists as its parameters, and the head it gets where no prototype is known
@@ -565,7 +565,8 @@ D:\DecompilePipeline\
 │   ├── linked_x64.py            # The code of an x86-64 object that nobody linked, as it reads in an image
 │   ├── ppc_model.py             # What 32-bit PowerPC integer code does, instruction by instruction
 │   ├── mode_c_portpipeline.py   # Backend for PowerPC through PortPipeline's emulator and judge
-│   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword's emulator
+│   ├── mode_c_zword.py          # Backend for x86-64 and AArch64 through Zword 0.2.7's emulator
+│   ├── x86_box64.py             # Backend for i386/x87/MMX/SSE through standalone MIT `dp-x86-interp` (box64 core)
 │   ├── zword_run.py             # Zword process lifetime, masked function identities and ABI return registers
 │   ├── plants_mode_a.py         # Faults that the lint, the clean-up and the link gate must reject
 │   ├── plants_scope.py          # Faults at file scope and in the data of a unit, to reject
@@ -1001,7 +1002,7 @@ Only the files that a donor needs are copied, to `.work/onboard/library/`, and c
   - **Class I (Byte-Identical Twins):** identical masked bytes + isomorphic relocations across builds.
   - **Class II (Compiler-Variant Twins):** identical source compiled under two known period compilers (e.g., `BW1W100` MSVC 6.4 vs `BW1W120` MSVC 6.5).
   - **Class III (Patch Deltas):** real control-flow/constant diff requiring `#ifdef` version guards.
-- Synthesizes starter C/C++ by fusing **Zword `0.2.3`** (fast Rust pseudocode, demangling, class layout) + **warm served Ghidra slot** (`~1 s`) + **aligned reference build pseudocode** (`-O0` debug ELF or PowerPC Mac PEF).
+- Synthesizes starter C/C++ by fusing **Zword `0.2.7`** (fast Rust pseudocode, demangling, class layout) + **warm served Ghidra slot** (`~1 s`) + **aligned reference build pseudocode** (`-O0` debug ELF or PowerPC Mac PEF).
 - The head of a starter is the function's real prototype, not the decompiler's `uint32_t f(uint32_t value)` (`starter_signature.py`). First comes the declaration in the frozen headers, read uncut, with their spelling (`bool32_t`, `Town* town`) and without what only stands in a class (`virtual`, `static`, `extern`, default values). The mangled name picks the overload, as `overloads.py` reads it. If the headers have none, or more than one that may be meant, an MSVC name gives the types; if that can't say it either, the draft's head stays. The headers are read as the compiler sees them, without comments and macro definitions. The calling convention is part of the head, and an operator stands as C++ writes it (`operator new[]`, `Hut::operator int()`), in heads and in calls, with a prototype or without. A conversion whose type nobody can name has a plain name made of its symbol. A declaration is read by its parentheses up to its end (`starter_declarator.py`), so `void (**Handlers(int which))(int)` is whole; one that has anything else in it is no prototype. A macro ahead of a declaration is replaced by its text if a header defines it as plain words, and a declaration with a word that nobody defines is not used. A member that is `__cdecl` or `__stdcall` has `this` as its first stack slot, so the draft's first parameter is the object and not the first declared one; the address of a returned object comes after `this`. Each parameter of the draft gets its place from the convention and the register or slot that it names, not from its number (`starter_places.py`): a `__fastcall` that never reads `edx` and a `static` that Ghidra calls `__thiscall` move nothing. The body takes over the declared names, and where the draft used another type it has a cast (`starter_body.py`). Comments and literals are never edited.
 
 The `prepare`, `wave`, `onboard` and `verify` commands accept either a project file or its directory. A missing `project.json` in a directory gives exit 2.
@@ -1050,6 +1051,6 @@ Rules for a match, in every subtier:
 
 `machines.local.json` allows `core/wave/orch.py` and `compilers/registry.py` to dispatch stateless `compile_many` + `fast_verify` batches and consult remote read-only corpora without copying 150+ GiB across machines:
 - **Fields of a machine:** `host`, `machine_id`, `compilers` (id to path), `pdb_library_root` (the library's path on that machine), `pdb_library_mount` (the same folder as seen from here; without it `ssh` is used), `ssh` (alias, default the host's name) and `python` (default `py -3.12`; only `py`, `python`, `python3` or the full path of a `python.exe`, with an optional version flag). A `machines.local.json` beside `project.json` says which machines the project uses and where their library is (`pdb_library_root`, `pdb_library_mount`); `ssh`, `python`, `compilers` and `machine_id` always come from the repository's own file.
-- **Main Machine (`D:\DecompilePipeline`):** Orchestrator, Zword `0.2.3`, warm Ghidra slots, local `C:\Projects\Phangrade` SDKs/maps & `External\` 78-directory corpus.
+- **Main Machine (`D:\DecompilePipeline`):** Orchestrator, Zword `0.2.7`, `dp-x86-interp` (MIT `box64` i386/x87/MMX/SSE Mode C runner), warm Ghidra slots, local `C:\Projects\Phangrade` SDKs/maps & `External\` corpus.
 - **`Laptop2` (`a0971f9c-744c-43ef-8c87-1d131c4f18bd`):** Hosts `D:\bw1-decomp` (Proving Ground A) and the **242-build / 147-engine / 151.8 GiB** PDB & Symbol Library (`D:\Workspaces\samuel_DevTools\Dev-Tools\PDBs`).
 - **`MAGNUS` (`ac48de86-f5d1-4842-90e6-8a7e75ecc144`):** High-core parallel worker & ASan/oracle verification node.

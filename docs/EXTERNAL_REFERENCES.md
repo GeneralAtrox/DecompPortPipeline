@@ -223,7 +223,8 @@ Local Git HEADs and top-level license files were checked separately from local `
 ### 1.13 Other Core Corpus Benchmarks (`C:\Projects\Phangrade\External\`)
 - **Saturn SH-1.** GNU `-m1` and Hitachi `-cpu=sh1` selection in `compilers/sh2/drivers.py` and `compilers/sh2/matrix.py` landed on `main` in `127f97e`.
 - **`scarface_decomp`** (Win32 MSVC 7.1, 23,809/23,819 fns) & **`f4_decomp` / `f4_decomp_exe`** (Win64 MSVC 2012, 273,058/273,101 fns): Reference for large-scale MSVC function slicing, per-function isolation, and multi-version linker verification.
-- **`C:\Tools\zword`** (`zword` 0.2.3, Apache-2.0): Primary multi-arch static analysis & Mode C emulation backend (also exposed architecture-prefixed ABI parameter names `arm_r0`, `mips32_r4`, `ppc_r3` fixed in `t3/wave-failure-typed-starters` `049d7cf`).
+- **`C:\Tools\zword`** (`zword` 0.2.7, `9b04013`, Apache-2.0): Primary multi-arch static analysis, disassembly/lifter, and Mode C emulation backend (also exposed architecture-prefixed ABI parameter names `arm_r0`, `mips32_r4`, `ppc_r3` fixed in `t3/wave-failure-typed-starters` `049d7cf`).
+- **`C:\Tools\dp-x86-interp`** (`dp-x86-interp` 1.0.0, MIT): Standalone i386/x87/MMX/SSE Mode C behavioral interpreter built from MIT `box64` interpreter sources + freshly written MIT runner/shims (`modes/mode_c/x86_box64.py`, landed @ `729f617`). No GPL files are included.
 
 ---
 

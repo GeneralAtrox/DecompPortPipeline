@@ -278,6 +278,7 @@ def _ingest_binary(
         "name": binary.spec.name,
         "path": binary.spec.path,
         "sha256": hashlib.sha256(binary.data).hexdigest(),
+        **({"part": binary.part, "file_sha256": hashlib.sha256((workspace.root / binary.spec.path).read_bytes()).hexdigest()} if binary.part else {}),
         "size": len(binary.data),
         "format": loaded.format_name if loaded else binary.build.format,
         "arch": loaded.arch if loaded else binary.build.arch,
