@@ -25,7 +25,17 @@ def link_temporaries(raw, bases, targets, handler, info, count):
     return _link(raw, bases, targets, handler, info, ("Part", "Wrap")[:count])
 
 
-def _link(raw, bases, targets, handler, info, inline):
+def link_new_cleanup(raw, bases, targets, handler, info):
+    """Link a scalar new expression with an external exception-only delete."""
+    custom = "??2Part@@SAPAXI@Z" in targets
+    alloc = "??2Part@@SAPAXI@Z" if custom else "??2@YAPAXI@Z"
+    release = "??3Part@@SAXPAX@Z" if custom else "??3@YAXPAX@Z"
+    if {k for k in targets if k.startswith(("??2", "??3"))} != {alloc, release}:
+        raise ValueError("inconsistent allocation operators")
+    return _link(raw, bases, targets, handler, info, (), release)
+
+
+def _link(raw, bases, targets, handler, info, inline, external="??1Part@@QAE@XZ"):
     unit = parse_coff_object(raw)
     sections = {s.index: s for s in unit.sections}
     prefixes = ("?run@Self@@", "??1Self@@", "??0Self@@")
@@ -34,8 +44,8 @@ def _link(raw, bases, targets, handler, info, inline):
         raise ValueError("unexpected function layout")
     owners = {entry[0].section_index: "body"}
     required = set()
-    for index, cls in enumerate(inline or ("Part",)):
-        dtor = unit.symbol(f"??1{cls}@@QAE@XZ")
+    for index, cls in enumerate(inline or (None,)):
+        dtor = unit.symbol(f"??1{cls}@@QAE@XZ" if cls else external)
         if dtor.offset or bool(dtor.section_index) != bool(inline):
             raise ValueError("unexpected function layout")
         required.add(dtor.name)
