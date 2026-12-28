@@ -84,7 +84,7 @@ class WorkspaceStatus(Record):
 
     @property
     def queued(self) -> tuple[RequestRow, ...]:
-        return tuple(row for row in self.requests if row.status == "queued")
+        return tuple(row for row in self.requests if row.status in ("queued", "staged"))
 
 
 def share(part: int, whole: int) -> float:

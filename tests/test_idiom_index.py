@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from compilers.registry import WORKSPACE_COMPILERS
+from compilers.registry import CATALOGUE, WORKSPACE_COMPILERS, load_registry
 from core.wave.idiom_index import INDEX_FILE
 from core.wave.idiom_plants import Bench, run_idiom_plants
 from core.onboard.prepare_types import Types, evidence_of, types_in
@@ -40,7 +40,12 @@ def test_accessors_over_several_lines():
 def test_prepare_shows_and_evicts_an_example_of_another_unit(work):
     """The whole way: the headers are frozen, a match of `Villager` is an example for `Abode`, whose
     functions call the same, and is none any more once other headers are frozen."""
-    project = workspace(work, "msvc6.5_sp5", header_roots=["include"])
+    registry = load_registry()
+    candidates = ("msvc6.5_sp5", "msvc6.6_sp6", "msvc6.0_rtm_sp3", "msvc8.0", "msvc9.0", "msvc10.0")
+    compiler = next((c for c in candidates if not registry.resolve(c).is_available), None)
+    assert compiler is not None, "need an unavailable MSVC compiler in catalogue for Mode B cap test"
+    spec = CATALOGUE[compiler]
+    project = workspace(work, compiler, header_roots=["include"])
     home = project.parent
     content = json.loads(project.read_bytes())
     del content["builds"][0]["pch"]  # so that no compiler is run
@@ -60,9 +65,9 @@ def test_prepare_shows_and_evicts_an_example_of_another_unit(work):
     headers = json.loads((home / INDEX_FILE).read_bytes())["header_wave_id"]
     Bench(home, headers).match(NAMES[8], SOURCE)
     assert shown() == {NAMES[7], NAMES[9]}, "no compiler caps the unit at Mode B: shown to its own unit only"
-    tools = home / WORKSPACE_COMPILERS / "MSVC" / "6.5"
+    tools = home / WORKSPACE_COMPILERS / spec.places[0]
     tools.mkdir(parents=True)
-    for name in ("cl.exe", "c1.dll", "c1xx.dll", "c2.dll"):
+    for name in spec.files_in(spec.places[0]):
         (tools / name).write_bytes(b"not a program")  # only read, for the stamp
     assert shown() == {NAMES[6], NAMES[7], NAMES[9]}, "F6 of Abode calls F7 of Villager"
     assert list(json.loads((home / INDEX_FILE).read_bytes())["entries"]) == [NAMES[8]]

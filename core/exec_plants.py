@@ -79,6 +79,17 @@ def _alive(pid: int) -> bool:
         return False
 
 
+def _read_ready(path: Path) -> bytes:
+    deadline = time.monotonic() + 2.0
+    while True:
+        try:
+            return path.read_bytes()
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 def _worker(root: Path, number: str) -> dict:
     # Each worker's simulated host TEMP is empty and private. A leak leaves a real probe file
     # here without writing into or counting unrelated activity in the user's profile.
@@ -97,7 +108,7 @@ def _worker(root: Path, number: str) -> dict:
             with SandboxExec.start(command, cwd=work, heavy=True, stdout=subprocess.PIPE) as proc:
                 entered = time.monotonic_ns()
                 _wait(lambda: ready.exists() or proc.poll() is not None, 10)
-                pid, *temps = json.loads(ready.read_bytes())
+                pid, *temps = json.loads(_read_ready(ready))
                 if not _alive(pid):
                     raise RuntimeError("grandchild never ran")
                 try:

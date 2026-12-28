@@ -377,7 +377,8 @@ class SandboxSession:
                 self.best_check = check
             elif check.match_ratio < self.best:
                 self.sandbox.write_work(self.best_source)
-                detail = f"Previous edit regressed and was reverted. Its diagnostic:\n{detail}"
+                if detail != ALREADY_TRIED:
+                    detail = f"Previous edit regressed and was reverted. Its diagnostic:\n{detail}"
             if check.match_ratio > mark and self._is_progress(check.match_ratio - mark):
                 stalls, mark = 0, check.match_ratio
             else:

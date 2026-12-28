@@ -34,6 +34,7 @@ _PYTHON = Path(sys.executable).parent  # of a virtual environment, it is the fol
 LINT_ROOTS = (_PYTHON if _PYTHON.name.lower() == "scripts" else _PYTHON / "Scripts", *TOOL_ROOTS)  # only for LINT_TOOLS
 HOOK_FOLDERS = ("tools", ".work/tools")
 BUNDLED_FOLDER = Path(__file__).resolve().parents[2] / "projects"  # the pipeline's own copies of hooks
+BUNDLED_FOLDERS = (BUNDLED_FOLDER, Path(__file__).resolve().parents[2] / "games")
 SPLIT_FOLDER = "obj"  # of `build/<version>`: the objects cut out of the original
 _HASH_LINE = re.compile(r"^([0-9a-fA-F]{40})[ \t]+\*?(.+?)[ \t]*$", re.MULTILINE)
 _PLACEHOLDER = re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER|NOT_IMPLEMENTED|STUBBED|__opaque|halt_baddata)\b")
@@ -229,12 +230,12 @@ def hook_script(root: Path, hook: LinterHook) -> Path | None:
     """The script that the hook runs: the project's own, else the pipeline's copy, else None."""
     if hook.bundled_only:
         script = hook.bundled.resolve() if hook.bundled else None
-        return script if script and script.is_relative_to(BUNDLED_FOLDER) and script.is_file() else None
+        return script if script and any(map(script.is_relative_to, BUNDLED_FOLDERS)) and script.is_file() else None
     folders = [(root / name).resolve() for name in HOOK_FOLDERS]
     scripts = [((root / hook.command[0]).resolve(), folders)]
     if hook.bundled is not None:
         scripts += [((folder / Path(hook.command[0]).name).resolve(), folders) for folder in folders]
-        scripts.append((hook.bundled.resolve(), [BUNDLED_FOLDER]))
+        scripts.append((hook.bundled.resolve(), list(BUNDLED_FOLDERS)))
     for script, allowed in scripts:
         if any(map(script.is_relative_to, allowed)) and script.is_file():
             return script

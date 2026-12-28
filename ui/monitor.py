@@ -177,8 +177,8 @@ def render_html(status: WorkspaceStatus) -> str:
         )
         for tier in SUBTIERS
     )  # fmt: skip
-    order = {"queued": 0, "rejected": 1, "applied": 2}
-    requests = sorted(status.requests, key=lambda row: order.get(row.status, 3))
+    order = {"queued": 0, "staged": 1, "conflict": 2, "rejected": 3, "applied": 4}
+    requests = sorted(status.requests, key=lambda row: order.get(row.status, 5))
     more = len(requests) - MAX_REQUESTS
     stages = [
         ("Ingest", status.artifacts.get("ingest", ""), _counted(status.ingest)),
