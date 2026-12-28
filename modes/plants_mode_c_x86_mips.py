@@ -51,10 +51,59 @@ class Planted(Backend32):
         return [Mutant("const", i, ("good", name), name) for i, name in enumerate(changes)]
 
 
+def x87(change):
+    # A binary32 result in ST(0) multiplied by the caller's argument.
+    code = b"\xe8" + struct.pack("<i", HELPER - VA - 5)
+    if change == "stub":
+        code += bytes.fromhex("dd d8 d9 ee")  # discard the stub result and substitute zero
+    return code + bytes.fromhex("d8 44 24 04 c3" if change == "add" else "d8 4c 24 04 c3")
+
+
+def ee_float(change):
+    # Save s0, clobber its scalar half, compute int(x*y+x), then restore all 128 bits.
+    words = [0x27BDFFF0, 0x7FB00008 if change == "sq" else 0x7FB00000, 0x0000802D,
+             0x460D6000 if change == "mul.s" else 0x460D6002,
+             0x460C0001 if change == "add.s" else 0x460C0000,
+             0x46000006 if change == "cvt.w.s" else 0x46000024, 0x44020000]
+    if change == "upper":
+        words.append(0xAFA0000C)
+    words += [0x7BB00008 if change == "lq" else 0x7BB00000, 0x03E00008, 0x27BD0010]
+    return struct.pack(f"<{len(words)}I", *words)
+
+
+def float_plants(decoder, controls, faults):
+    cases = [
+        ("x86_32", x87, Contract("cdecl", "float", (0,), {HELPER: Stub("scale", 0, returns="float")}),
+         ("add", "stub"), {}),
+        ("r5900", ee_float, Contract("eabi32", floats=(0, 1)), ("mul.s", "add.s", "cvt.w.s"),
+         {"sq": "unaligned", "lq": "unaligned", "upper": "changed saved register"}),
+    ]
+    for arch, code, spec, changes, errors in cases:
+        class Floating(Backend32):
+            def mutants(self, source):
+                return [Mutant("arith", i, ("good", name), name) for i, name in enumerate(changes)]
+
+        def judge(change):
+            params = [Parameter("int") for _ in spec.floats]
+            backend = Floating(decoder, arch, VA, code("good"), spec, params, "work", code)
+            return judge_mode_c(backend, change)
+
+        report = judge("good")
+        controls[arch + " FP"] = report.accepted and [v for _, v in report.mutants] == ["killed"] * len(changes)
+        for change in changes:
+            report = judge(change)
+            faults[f"{arch} FP {change}"] = report.accepted or not any("returned" in f.text for f in report.failures)
+        for change, reason in errors.items():
+            report = judge(change)
+            faults[f"{arch} {change}"] = report.accepted or not any(
+                f"candidate: {reason}" in s for s in report.reasons)
+
+
 def run_plants():
     controls, faults = {}, {}
     with short_temp_dir("plant-mode-c32") as folder:
         decoder = Decoder(folder)
+        float_plants(decoder, controls, faults)
         for arch, abi in (("x86_32", "fastcall"), ("mips32", "o32"), ("r5900", "eabi32")):
             code = x86 if arch == "x86_32" else mips
             spec = Contract(abi, stubs={HELPER: Stub("helper", 2)})

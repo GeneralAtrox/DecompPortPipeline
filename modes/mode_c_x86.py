@@ -1,7 +1,6 @@
 """Win32 scalar interpreter over Zword instruction boundaries, and shared 32-bit call memory.
 
-Only the explicit instruction forms below are modeled. In particular x87 supports bit-preserving
-loads, stores and returns, not extended-precision arithmetic. Unknown state stops the judgement.
+Only explicit instruction forms are modeled. Unknown state stops the judgement.
 """
 from __future__ import annotations
 
@@ -11,6 +10,7 @@ from typing import Mapping
 import capstone as cs
 
 from modes.mode_c_blocks import Step, blocks_of
+from modes.mode_c_fp import SSE, X87, Value, X87Stack, condition, scalar
 from modes.mode_c_memory import Moment, Stack, seen_by_callees
 from modes.mode_c_oracle import OracleError
 from modes.mode_c_vectors import Call, Trace, Vector, junk
@@ -22,7 +22,7 @@ PAINT = junk(STACK_SIZE + 512)
 KEPT = ("ebx", "esi", "edi", "ebp")
 LOW = {"al": "eax", "bl": "ebx", "cl": "ecx", "dl": "edx"}
 REG_ARGS = {"cdecl": (), "stdcall": (), "thiscall": ("ecx",), "fastcall": ("ecx", "edx")}
-JUMPS = {"je", "jne", "jmp", "jb", "jae", "ja", "jbe", "jg", "jle", "jl", "jge"}
+JUMPS = {"je", "jne", "jmp", "jb", "jae", "ja", "jbe", "jg", "jle", "jl", "jge", "jp", "jnp"}
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,10 @@ class Stub:
     arity: int
     abi: str = ""
     floats: tuple[int, ...] = ()
+    returns: Return = 32
+    pointer: int | None = None  # a nullable pointer result into mapped memory
+    preserve_gpr: tuple[int, ...] = ()  # declared MIPS leaf-stub register effects
+    preserve_fpr: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,7 @@ class Contract:
     regions: Mapping[int, bytes] = field(default_factory=dict)  # declared global bytes
     patches: Mapping[int, bytes] = field(default_factory=dict)  # e.g. a vtable pointer in arg0
     gp: int = 0x5AFE1000
+    nullable_patches: Mapping[int, int] = field(default_factory=dict)
 
 
 class Frame:
@@ -102,6 +107,10 @@ class Frame:
         stack = Stack(SP - STACK_SIZE, SP + 512, self.local.copy(), 4, "little")
         self.names.append(stub.name)
         self.moments.append(Moment(tuple(args), self.writes.copy(), stack))
+        if not stub.returns:
+            return None
+        if stub.name not in self.results:
+            raise OracleError(f"missing stub result for {stub.name}")
         return self.results[stub.name]
 
     def finish(self, value, extra=()):
@@ -138,13 +147,15 @@ class X86:
                 raise OracleError(f"unsupported x86 encoding at {pc:#x}: {text}")
             self.rows[pc] = ins
             op, targets = ins.mnemonic, ()
+            if op in X87 and any(a.type == cs.CS_OP_MEM and a.size == 10 for a in ins.operands):
+                raise OracleError(f"unsupported x87 precision at {pc:#x}")
             if op in JUMPS:
                 if ins.operands[0].type != cs.CS_OP_IMM:
                     raise OracleError(f"unknown jump target at {pc:#x}")
                 targets = (ins.operands[0].imm & MASK,)
-            elif op not in {"mov", "movzx", "lea", "ret", "call", "nop", "push", "pop", "leave",
+            elif op not in X87 | SSE | {"mov", "movzx", "lea", "ret", "call", "nop", "push", "pop", "leave",
                             "add", "sub", "and", "or", "xor", "inc", "dec", "cmp", "test",
-                            "fld", "fldz", "fstp", "movss", "xorps", "int3"}:
+                            "sahf", "int3"}:
                 raise OracleError(f"unsupported x86 at {pc:#x}: {text}")
             steps.append(Step(pc, targets, op not in {"ret", "jmp", "int3"}))
         if any(t not in self.rows for s in steps for t in s.targets):
@@ -155,7 +166,7 @@ class X86:
         spec, pc = m.spec, next(iter(self.rows))
         places, cleanup = locations(spec.abi, len(m.args), spec.floats)
         saved = {name: EXIT + i + 1 for i, name in enumerate(KEPT)}
-        r, fp, flags, partial = dict(saved, esp=SP), [], {}, {}
+        r, fp, flags, partial = dict(saved, esp=SP), X87Stack(), {}, {}
         m.stack_end = SP + 4 + 4 * sum(isinstance(p, int) for p in places)
         m.write(SP, EXIT)
         for place, value in zip(places, m.args):
@@ -165,6 +176,9 @@ class X86:
                 r[place] = value
 
         def reg(name):
+            if name in ("ax", "ah"):
+                ax = partial["ax"] if "ax" in partial else reg("eax") & 65535
+                return ax >> 8 if name == "ah" else ax
             if name in LOW:
                 if name in partial:
                     return partial[name]
@@ -193,12 +207,22 @@ class X86:
                 name = ins.reg_name(a.reg)
                 if name in LOW:
                     whole = LOW[name]
+                    if name == "al" and "ax" in partial:
+                        partial["ax"] = (partial["ax"] & 0xff00) | (value & 255)
                     if whole in r:
                         r[whole] = (r[whole] & ~255) | (value & 255)
                     else:
                         partial[name] = value & 255
                     return
-                if a.size != 4 and not (name.startswith("xmm") and op in ("movss", "xorps")):
+                if name == "ax" and op == "fnstsw":
+                    if "eax" in r:
+                        r["eax"] = (r["eax"] & 0xffff0000) | value
+                    else:
+                        partial.update(ax=value, al=value & 255)
+                    return
+                if name == "eax":
+                    partial.pop("ax", None)
+                if a.size != 4 and not (name.startswith("xmm") and op in SSE):
                     raise OracleError(f"unsupported register width at {pc:#x}")
                 if name in LOW.values():
                     partial.pop(name[1] + "l", None)
@@ -219,13 +243,14 @@ class X86:
                 if any(r[k] != v for k, v in saved.items()):
                     raise OracleError("callee-saved register changed")
                 if spec.returns in ("float", "double"):
-                    if len(fp) != 1 or fp[0][1] not in (0, 4 if spec.returns == "float" else 8):
-                        raise OracleError("unknown st(0) or unsupported precision conversion")
-                    value = fp[0][0]
+                    if len(fp.stack) != 1:
+                        raise OracleError("expected one x87 result in st(0)")
+                    value = fp.stack[0].as_bits(4 if spec.returns == "float" else 8)
                 else:
-                    if fp:
+                    if fp.stack:
                         raise OracleError("unbalanced x87 stack")
-                    value = reg("al") if spec.returns == 8 else r.get("eax")
+                    low = {8: "al", 16: "ax"}.get(spec.returns)
+                    value = reg(low) if low else r.get("eax")
                 return m.finish(value, (("cleanup", pop),))
             if op == "push":
                 value = read(args[0])
@@ -240,36 +265,37 @@ class X86:
                     r["ebp"] = value
                 else:
                     write(args[0], value)
-            elif op in ("mov", "movzx", "movss", "lea"):
+            elif op in ("mov", "movzx", "lea"):
                 write(args[0], address(args[1]) if op == "lea" else read(args[1]))
-            elif op == "xorps" and args[0].reg == args[1].reg:
-                write(args[0], 0)
-            elif op == "fldz":
-                fp.append((0, 0))
-            elif op in ("fld", "fstp"):
-                a = args[0]
-                if a.type != cs.CS_OP_MEM or a.size not in (4, 8):
-                    raise OracleError(f"unsupported x87 operand at {pc:#x}")
-                if op == "fld":
-                    fp.append((read(a), a.size))
-                elif fp and fp[-1][1] in (0, a.size):
-                    write(a, fp.pop()[0])
-                else:
-                    raise OracleError("unknown x87 store")
+            elif op in SSE:
+                scalar(op, args, read, write, flags)
+            elif op in X87:
+                fp.step(op, args, read, write, flags)
+            elif op == "sahf":
+                condition(flags, reg("ah"), sahf=True)
             elif op == "call":
                 stub = m.stub(read(args[0]))
                 locs, pop = locations(stub.abi or "cdecl", stub.arity, stub.floats)
                 values = [reg(k) if isinstance(k, str) else m.read(r["esp"] + k) for k in locs]
                 m.write(r["esp"] - 4, after)
-                r["eax"] = m.call(stub, values)
+                if fp.stack:
+                    raise OracleError("live x87 state across stub")
+                result = m.call(stub, values)
+                r.pop("eax", None)
+                fp = X87Stack()
+                if stub.returns in ("float", "double"):
+                    size = 4 if stub.returns == "float" else 8
+                    fp.push(Value(result & ((1 << (8*size))-1), size))
+                elif stub.returns == 32:
+                    r["eax"] = result & MASK
+                elif stub.returns:
+                    raise OracleError("unsupported x86 stub result")
                 partial.clear()
                 r["esp"] += pop
                 for k in list(r):
                     if k in ("ecx", "edx") or k.startswith("xmm"):
                         del r[k]
                 flags.clear()
-                if fp:
-                    raise OracleError("live x87 state across stub")
             elif op in JUMPS:
                 if op != "jmp" and op not in flags:
                     raise OracleError(f"unknown flags at {pc:#x}")
@@ -287,13 +313,13 @@ class X86:
                 lt = bool(z & sign) != bool(overflow)
                 carry = x < y if sub else add and x + y > mask
                 flags = dict(je=z == 0, jne=z != 0, jl=lt, jge=not lt, jg=not lt and z != 0, jle=lt or not z)
+                odd = (z & 255).bit_count() % 2
+                flags.update(jp=not odd, jnp=bool(odd))
                 if op not in ("inc", "dec"):
                     flags.update(jb=carry, jae=not carry, ja=not carry and z != 0, jbe=carry or not z)
                 if op not in ("cmp", "test"):
                     write(a, z)
             elif op != "nop":
                 raise OracleError(f"unsupported {op} at {pc:#x}")
-            if len(fp) > 8:
-                raise OracleError("x87 overflow")
             pc = after
         raise OracleError("x86 instruction limit")

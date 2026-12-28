@@ -7,13 +7,16 @@ Example job (paths relative to the JSON, addresses decimal or 0x strings):
 
 Optional fields: optimization (/O1, /O2 or /Od on Win32), floats (binary32 parameter indices),
 gp, names (object symbol to address), buffers at 0x71000000 + parameter index * 0x10000,
-regions and patches (address to hex bytes), stubs (address to {name, arity, abi, floats}).
-Stub arguments are observed and the result is one vector-supplied integer word. The object
+regions and patches (address to hex bytes), nullable_patches (buffer field address to pointer,
+null when the original low bit is clear), stubs (address to {name, arity, abi, floats, returns}).
+A stub can map nonzero results to a fixed pointer or declare preserved MIPS registers with
+preserve_gpr and preserve_fpr. Results are vector-supplied words or raw FP bits. The object
 is recompiled for every source mutation. The report exposes no hidden vector contents.
 """
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -30,7 +33,7 @@ from core.run_scope import plant_run
 from core.stamp import short_temp_dir
 from formats import FormatError, load_binary, load_object
 from matching.multi_ver import CompileError, CompileJob, CompilerUnavailable, run_compiler
-from modes.mode_c_mips import Mips, linked_mips
+from modes.mode_c_mips import Mips, ee_instruction, linked_mips
 from modes.mode_c_mutants import c_mutants
 from modes.mode_c_oracle import MIN_COVERAGE, CandidateError, OracleError, judge_mode_c
 from modes.mode_c_vectors import SET_SIZE, Parameter, make_vectors
@@ -102,12 +105,22 @@ class Decoder:
                     raise OracleError("Zword instruction boundary or byte mismatch")
                 rows.append((va+off, raw, row["instruction"]))
                 off += len(raw)
-            if before == off or page.get("undecoded"):
+            hole = page.get("undecoded")
+            if hole and arch in ("r5900", "mips_r5900"):
+                raw = code[off:off+4]
+                text = ee_instruction(int.from_bytes(raw, "little"))
+                if (text and len(raw) == 4 and (va+off) % 4 == 0 and isinstance(hole, dict)
+                        and hole.get("address") == hex(va+off) and hole.get("size") == 4
+                        and hole.get("bytes") == raw.hex()):
+                    rows.append((va+off, raw, text))
+                    off += 4
+                    continue
+            if before == off or hole:
                 raise OracleError(f"Zword {page.get('reason')} at {va+off:#x}: {code[off:off+4].hex()}")
         return rows
 
 
-def linked_object(path, symbol, arch, va, names, gp):
+def linked_object(path, symbol, arch, va, names, gp, regions=None):
     """A fully bound function slice. Never guess an unresolved external or constant."""
     record = load_object(path).slice_symbol(symbol)
     if ARCHES.get(record.arch) != ARCHES[arch]:
@@ -115,6 +128,12 @@ def linked_object(path, symbol, arch, va, names, gp):
     for site in record.relocs:
         if site.target_kind == "self":
             names = {**names, site.target_name: va}
+        elif (arch == "x86_32" and site.target_kind == "const" and site.target_const_bytes_b64
+              and not site.target_relocs and site.kind == "IMAGE_REL_I386_DIR32" and not site.addend
+              and site.target_name in names and regions is not None):
+            expected = base64.b64decode(site.target_const_bytes_b64, validate=True)
+            if regions.get(names[site.target_name]) != expected:
+                raise OracleError(f"wrong bytes for {site.target_name}")
         elif site.target_kind not in ("extern", "function", "bss", "data") or site.target_const_bytes_b64:
             raise OracleError(f"cannot bind {site.target_kind} relocation for {site.target_name}")
     if arch != "x86_32":
@@ -165,18 +184,39 @@ class Backend32:
         for stub in spec.stubs.values():
             if not 0 <= stub.arity <= 64 or any(i not in range(stub.arity) for i in stub.floats):
                 raise OracleError("invalid stub parameters")
+            if stub.returns not in (0, 32, "float", "double") or arch != "x86_32" and stub.returns == "double":
+                raise OracleError("unsupported stub result")
+            if stub.pointer is not None and (stub.returns != 32 or not 0 < stub.pointer <= MASK):
+                raise OracleError("invalid stub pointer")
+            if (any(i not in (*range(1, 16), 24, 25) or i == 2 for i in stub.preserve_gpr)
+                    or any(i not in range(1, 20) for i in stub.preserve_fpr)
+                    or arch == "x86_32" and (stub.preserve_gpr or stub.preserve_fpr)):
+                raise OracleError("invalid stub preservation")
 
     def vectors(self):
-        vectors = make_vectors(self.parameters, sorted(s.name for s in self.spec.stubs.values()))
+        stubs = {s.name: s for s in self.spec.stubs.values() if s.returns}
+        vectors = make_vectors(self.parameters, sorted(stubs))
         # Check uniqueness after fixing pointers, since a patch can erase the only entropy.
-        if not self.spec.patches:
-            return vectors
         prepared = []
         for v in vectors:
             frame = Frame(v, "zero", self.spec)
+            for at, pointer in self.spec.nullable_patches.items():
+                name, data, off = frame.home(at, 4)
+                if not name.startswith("arg") or not 0 < pointer <= MASK:
+                    raise OracleError("invalid nullable buffer field")
+                data[off:off+4] = (pointer if data[off] & 1 else 0).to_bytes(4, "little")
+            results = []
+            for name, result in v.results:
+                stub = stubs[name]
+                if stub.pointer is not None and result:
+                    result = stub.pointer
+                if stub.returns == "double":
+                    key = f"mode_c:double:{v.group}:{v.index}:{name}".encode()
+                    result |= int.from_bytes(hashlib.shake_256(key).digest(4), "little") << 32
+                results.append((name, result))
             args = tuple(bytes(frame.home(BUFFER + i * 0x10000, len(a))[1]) if isinstance(a, bytes)
                          else a for i, a in enumerate(v.arguments))
-            prepared.append(replace(v, arguments=args))
+            prepared.append(replace(v, arguments=args, results=tuple(results)))
         return tuple(prepared)
 
     def blocks(self):
@@ -260,20 +300,22 @@ def run_job(job, base, config=None):
              else ("-c", optimization, "-Cpp_exceptions", "off", "{src}", "-o", "{obj}"))
     task = CompileJob(compiler.toolchain, flags, "", target)
     names = {n: number(v) for n, v in job.get("names", {}).items()}
-    stubs = {number(v): Stub(**s) for v, s in job.get("stubs", {}).items()}
+    stubs = {number(v): Stub(**{**s, "pointer": number(s.get("pointer"))})
+             for v, s in job.get("stubs", {}).items()}
 
     def memory(key):
         return {number(v): bytes.fromhex(raw) for v, raw in job.get(key, {}).items()}
 
     spec = Contract(job["abi"], job.get("returns", 32), job.get("floats", ()), stubs,
-                    memory("regions"), memory("patches"), number(job.get("gp", Contract.gp)))
+                    memory("regions"), memory("patches"), number(job.get("gp", Contract.gp)),
+                    {number(k): number(v) for k, v in job.get("nullable_patches", {}).items()})
     params = [Parameter(**p) for p in job["parameters"]]
 
     def compile_one(text):
         with short_temp_dir("mode-c32-compile") as folder:
             try:
                 path = run_compiler(task, text.encode(), folder)
-                return linked_object(path, job["symbol"], arch, va, names, spec.gp)
+                return linked_object(path, job["symbol"], arch, va, names, spec.gp, spec.regions)
             except (CompilerUnavailable, FormatError) as e:
                 raise OracleError(str(e)) from e
             except CompileError as e:
