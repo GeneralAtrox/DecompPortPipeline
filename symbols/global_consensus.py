@@ -12,15 +12,22 @@ class Reference:
     symbol: str
     retail_disp_va: int
     compiled_sym_offset: int
+    access_width: int = 1  # zero only for a proven one-past pointer
+    part: str = ""
+
+
+# Preserve unqualified keys for callers without overlays.
+Symbol = str | tuple[str, str]
+Address = int | tuple[str, int]
 
 
 @dataclass(frozen=True)
 class Consensus:
     # One vote per function per candidate, even for repeated accesses in a loop.
-    votes: dict[tuple[str, int], tuple[str, ...]]
-    over_merged: dict[str, tuple[int, ...]]
-    over_split: dict[int, tuple[str, ...]]
-    bases: dict[str, int]  # only unambiguous, non-overlapping candidates
+    votes: dict[tuple[Symbol, int], tuple[str, ...]]
+    over_merged: dict[Symbol, tuple[int, ...]]
+    over_split: dict[Address, tuple[str, ...]]
+    bases: dict[Symbol, int]  # only unambiguous, non-overlapping candidates
 
 
 def global_consensus(references: Iterable[Reference]) -> Consensus:
@@ -36,26 +43,36 @@ def global_consensus(references: Iterable[Reference]) -> Consensus:
         base = ref.retail_disp_va - ref.compiled_sym_offset
         if not ref.symbol or not ref.function or not 0 <= base <= ref.retail_disp_va <= 0xFFFFFFFF:
             raise ValueError("invalid 32-bit global reference")
-        key = ref.symbol, base
-        voters[key].add(ref.function)
-        candidates[ref.symbol].add(base)
-        ends[key] = max(ends.get(key, base), ref.retail_disp_va)
+        end = ref.retail_disp_va + ref.access_width
+        if type(ref.access_width) is not int or ref.access_width < 0 or end > 2**32 or not isinstance(ref.part, str):
+            raise ValueError("invalid global span")
+        symbol = (ref.part, ref.symbol) if ref.part else ref.symbol
+        voters[symbol, base].add(ref.function)
+        candidates[symbol].add(base)
+        key = ref.part, base, ref.symbol
+        ends[key] = max(ends.get(key, base), end)
 
     merged = {s: tuple(sorted(b)) for s, b in candidates.items() if len(b) > 1}
-    spans = sorted((base, name, end) for (name, base), end in ends.items() if name not in merged)
     active = {}
     split = {}
     bases = {}
-    for base, name, end in spans:
-        active = {s: last for s, last in active.items() if last >= base}
-        active[name] = end
+    previous = None
+    for (part, base, name), end in sorted(ends.items()):
+        if part != previous:
+            active.clear()
+            previous = part
+        if end == base:
+            continue
+        active = {s: last for s, last in active.items() if last > base}
+        active[name] = max(active.get(name, base), end)
+        symbol = (part, name) if part else name
         if len(active) > 1:
-            split[base] = tuple(sorted(active))
+            split[(part, base) if part else base] = tuple(sorted(active))
             for other in active:
-                bases.pop(other, None)
-        else:
-            bases[name] = base
-    votes = {k: tuple(sorted(v)) for k, v in sorted(voters.items())}
+                bases.pop((part, other) if part else other, None)
+        elif symbol not in merged and len(voters[symbol, base]) >= 2:
+            bases[symbol] = base
+    votes = {k: tuple(sorted(v)) for k, v in voters.items()}
     return Consensus(votes, merged, split, bases)
 
 

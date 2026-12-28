@@ -7,6 +7,7 @@ that of the ledger, its verdicts are remembered, and the lint has nothing to say
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from core.onboard.onboard import Workspace
 from core.onboard.prepare_inputs import Function, Program, scope_of
 from core.onboard.prepare_types import Evidence, evidence_of
 from core.stamp import slug
+from matching.code_aside import masked
 from matching.dossier import MAX_NEIGHBOR_BYTES, golden_neighbors
 from matching.starter.starter import pretty_name
 from modes.mode_b.records import read_mode_b, record_of
@@ -27,12 +29,31 @@ MAX_OTHER_BYTES = 700  # of the one from another unit
 MAX_BOTH_BYTES = 1400  # the dossier still leaves room for the style card and the inline functions
 
 
+class _FrozenMatches(IdiomIndex):
+    """Same-unit fallback for older snapshots. No recipes or cross-unit index."""
+
+    def text_of(self, name: str) -> str:
+        entry = self.ledger.get(name)
+        if not entry or entry.header_wave_id != self.header_wave_id:
+            raise NoExample("it was verified with other headers")
+        return self.source(name)
+
+
+def _local_declarations(text: str) -> bool:
+    code, _ = masked(text.replace("\\\n", ""))
+    code = re.sub("[\U000f0000-\U0010ffff]", " ", code)
+    return bool(re.search(r"\b(?:struct|class|union)\b|\bextern\b\s*(?:\{|[^;{}]*\([^;{}]*\)[^;{}]*;)", code))
+
+
 class Neighbors:
     """`units` maps every function to its unit. Without an `index` only the same unit is asked."""
 
     def __init__(
-        self, workspace: str | os.PathLike[str], units: Mapping[str, str], index: IdiomIndex | None = None
+        self, workspace: str | os.PathLike[str], units: Mapping[str, str], index: IdiomIndex | None = None,
+        header_wave_id: str = "",
     ) -> None:
+        if index is None and header_wave_id:
+            index = _FrozenMatches(workspace, header_wave_id)
         self.index, self.units = index, units
         self.live = index or LiveMatches(workspace)
         self._read = index.text_of if index else self.live.source
@@ -46,7 +67,9 @@ class Neighbors:
         """The function's own text, or empty if it can't be shown."""
         key = name, text, limit
         if key not in self._code:
-            self._code[key] = "".join(golden_neighbors(text, "", {pretty_name(name)}, limit))
+            self._code[key] = "" if _local_declarations(text) else "".join(
+                golden_neighbors(text, "", {pretty_name(name)}, limit)
+            )
         return self._code[key]
 
     def _shown(self, name: str) -> str:
@@ -84,8 +107,7 @@ def open_index(
     workspace: Workspace, header_id: str, wave_id: str | None, placed: Mapping[str, tuple[Program, Function]],
     programs: Sequence[Program], verdict: Callable[[Function], tuple[str, str | None]], packets: Path,
 ) -> IdiomIndex | None:  # fmt: skip
-    """The index of the workspace as it stands now; None without headers, or where the packets are
-    made from the headers of an earlier wave, which are not those that count.
+    """The index of the workspace as it stands now; None without headers, same-unit only for older snapshots.
 
     `wave_id` is the wave that the headers are frozen in, `verdict` tells a function's compiler and
     the mode it is capped at, and `packets` is the folder of the starters."""
@@ -95,8 +117,10 @@ def open_index(
     except ValueError:
         known = None
     newest = known.get("wave_id") if isinstance(known, dict) else None
-    if not header_id or wave_id != newest:
+    if not header_id:
         return None
+    if wave_id != newest:
+        return _FrozenMatches(root, header_id)
     targets = [p for p in programs if p.binary.build.role == "target"]
     proven_otherwise = read_mode_b(root)
     is_mode_a = workspace.project.default_mode == "mode_a"

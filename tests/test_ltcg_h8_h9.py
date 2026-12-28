@@ -202,7 +202,7 @@ def test_consensus_counts_functions():
     result = global_consensus([ref, ref, Reference("two", "obj", 0x104, 4),
                                Reference("one", "next", 0x109, 0)])
     assert result.votes["obj", 0x100] == ("one", "two")
-    assert result.bases == {"obj": 0x100, "next": 0x109}
+    assert result.bases == {"obj": 0x100}
     assert not result.over_merged and not result.over_split
 
 
@@ -260,6 +260,28 @@ def test_vc71_native_thunks(kind):
     else:
         assert code.endswith(bytes.fromhex("c20400"))
         assert code == thunk_body(backend.compile_one(thunk_trigger(kind)), kind).raw_bytes
+
+
+@pytest.mark.plant
+def test_global_width_and_loop_end():
+    def pair(name, offset, width, base=0x100):
+        return [Reference(f, name, base + offset, offset, width) for f in ("a", "b")]
+
+    first = pair("first", 4, 4)
+    overlap = global_consensus(first + pair("second", 0, 1, 0x106))
+    assert not overlap.bases and overlap.over_split == {0x106: ("first", "second")}
+    adjacent = global_consensus(first + pair("first", 8, 0) + pair("second", 0, 1, 0x108))
+    assert not adjacent.over_split and adjacent.bases == {"first": 0x100, "second": 0x108}
+
+
+@pytest.mark.plant
+def test_global_overlay_votes_are_independent():
+    east = Reference("one", "obj", 100, 0, part="east")
+    west = Reference("two", "obj", 100, 0, part="west")
+    assert not global_consensus([east, east, west]).bases
+    both = global_consensus([east, west, Reference("three", "obj", 100, 0, part="east"),
+                             Reference("four", "obj", 100, 0, part="west")])
+    assert not both.over_split and both.bases == {("east", "obj"): 100, ("west", "obj"): 100}
 
 
 if __name__ == "__main__":

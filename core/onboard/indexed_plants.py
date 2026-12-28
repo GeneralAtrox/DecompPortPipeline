@@ -110,6 +110,7 @@ def run_plants():
         rejected("member convention", lambda: check_member(member.replace("QAE", "QAI"), row, image, 0x401000))
         wrong = parse_pe(_program(bytes.fromhex("33c0c20800"), 128))
         rejected("callee stack pop", lambda: check_member(member, row, wrong, 0x401000))
+        _member_controls(faults, controls)
         for ee in (True, False):
             _compiled_controls(root, ee, faults, controls)
         _worker_controls(faults, controls)
@@ -248,3 +249,47 @@ def _worker_controls(faults, controls):
             controls["command"] = result.accepted and result.output_tokens == 10
         else:
             faults[label] = result.outcome == ("TOKEN_CAP" if label == "over cap" else "TAMPER")
+
+
+def _member_controls(faults, controls):
+    from core.onboard.indexed_inputs import check_member
+    from core.wave.wave_fixture import _program
+    from formats.pe_coff import parse_pe
+
+    for shape, encoded, args, pop in (
+        ("QAE", "HM_NAAHN", "int, float, bool, int&, double", 24),
+        ("UAE", "H", "int", 4),
+        ("QAA", "H", "int", 0),
+        ("QAG", "H", "int", 8),
+        ("QAI", "HM", "int, float", 4),
+        ("SA", "H", "int", 0),
+        ("SG", "H", "int", 4),
+        ("SI", "HMH", "int, float, int", 4),
+    ):
+        name = f"?Test@Unit@@{shape}H{encoded}@Z"
+        row = dict(signature=f"Unit::Test({args})", size=3)
+        for amount in (pop, pop + 4):
+            image = parse_pe(_program(bytes((0xc2, amount, 0)), 128))
+            try:
+                check_member(name, row, image, 0x401000)
+            except ValueError:
+                accepted = False
+            else:
+                accepted = True
+            if amount == pop:
+                controls["member " + shape] = accepted
+            else:
+                faults["wrong pop " + shape] = not accepted
+
+    for opcode in ("c3", "c20400"):
+        image = parse_pe(_program(bytes.fromhex("e900000000" + opcode), 128))
+        try:
+            check_member("?Test@Unit@@QAEHXZ", dict(signature="Unit::Test()", size=5), image, 0x401000)
+        except ValueError:
+            accepted = False
+        else:
+            accepted = True
+        if opcode == "c3":
+            controls["tail return"] = accepted
+        else:
+            faults["tail pop"] = not accepted

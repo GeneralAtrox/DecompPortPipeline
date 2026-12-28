@@ -149,7 +149,7 @@ def labelled(binaries, path):
         name = label["name"]
         require(key in owners and key not in used, f"unknown or repeated function {key}")
         if name.startswith("?") and binaries[0].build.format == "pe":
-            check_member(name, owners[key], binaries[0].image, key[1])
+            check_member(name, owners[key], binaries[0].image, key[1], binaries[0].indexed)
         else:
             require(name.isascii() and name.isidentifier(), f"invalid C++ label {name}")
         used.add(key)
@@ -209,23 +209,77 @@ def confirm_ee(build, unit, symbol, report):
                    reloc_mismatches=(*report.reloc_mismatches, *problems))
 
 
-def check_member(name, row, image, va):
-    """A reviewed VC71 thiscall binding must agree with the independent method and stack evidence."""
+def _stack_bytes(shape, parameters):
+    # ECX holds this for fastcall, leaving EDX for the first eligible argument.
+    registers = (2 - int(shape.is_member)) if shape.code == "I" else 0
+    size = 4 if shape.is_member and shape.code == "G" else 0
+    for kind in parameters:
+        while isinstance(kind, tuple) and kind[0] == "Q":
+            kind = kind[-1]
+        require((isinstance(kind, str) and kind not in ("void", "..."))
+                or isinstance(kind, tuple) and kind[0] in ("P", "R")
+                or kind in shape.enums, "unknown argument width")
+        if kind in ("double", "long double", "long long", "unsigned long long"):
+            size += 8
+        elif registers and kind != "float":
+            registers -= 1
+        else:
+            size += 4
+    return 0 if shape.code == "A" else size
+
+
+def _cleanup(image, va, size, rows):
+    """Propagate returns across direct tail jumps, never assume an unknown jump pops zero."""
     from arch import get_adapter
-    from core.cxx.symbol_types import symbol_signature
+
+    adapter = get_adapter(image.arch)
+    pending, seen, pops = [(va, size)], set(), set()
+    while pending:
+        start, length = pending.pop()
+        if start in seen:
+            continue
+        seen.add(start)
+        code = image.read_va(start, length)
+        insns = adapter.disasm(code, start)
+        require(insns and insns[-1].offset + insns[-1].size == length, "incomplete member code")
+        for ins in insns:
+            if ins.mnemonic == "ret":
+                pops.add(int(ins.op_str or "0", 0))
+            elif ins.mnemonic.startswith("j"):
+                require(ins.op_str.startswith("0x"), "unconfirmed indirect exit")
+                target = int(ins.op_str, 16)
+                if start <= target < start + length:
+                    continue
+                if target in rows:
+                    pending.append((target, rows[target]["size"]))
+                else:
+                    # A bare return thunk may be outside the indexed worklist.
+                    op = image.read_va(target, 1)
+                    require(op in (b"\xc3", b"\xc2"), "unknown tail destination")
+                    pending.append((target, 1 if op == b"\xc3" else 3))
+    return pops
+
+
+def check_member(name, row, image, va, rows=None):
+    """Check the reviewed VC71 convention against the method and all observed exits."""
+    from core.cxx.symbol_types import _Typed, symbol_signature
     from matching.starter.names import spelled
     from matching.starter.signature import shape_of
     from symbols.neutral_names import neutral_name
 
     sig, shape = symbol_signature(name), shape_of(name)
-    require(shape and shape.is_member and shape.code == "E" and not shape.gives_object
+    display = neutral_name(name)
+    # A namespace-qualified free function (Y) is not a static class method.
+    reader = _Typed(name)
+    if shape and not shape.is_member:
+        reader.name()
+        require(reader._next() != "Y", f"not a member at {va:#x}")
+    require(shape and shape.code in ("A", "E", "G", "I") and not shape.gives_object
+            and (shape.is_member or shape.code != "E" and display and "::" in display)
             and sig and sig.parameters is not None, f"unsupported member ABI at {va:#x}")
-    # Only pointer arguments have a known one-word layout in this import profile.
-    require(all(isinstance(t, tuple) and t[0] == "P" for t in sig.parameters), "unknown argument width")
+    expected = _stack_bytes(shape, sig.parameters)
     args = ", ".join(spelled(t) for t in sig.parameters)
-    signature = f"{neutral_name(name)}({args}) " + " ".join(sorted(sig.cv))
+    signature = f"{display}({args}) " + " ".join(sorted(sig.cv))
     require(signature.rstrip() == row["signature"], f"member signature mismatch at {va:#x}")
-    code = image.read_va(va, row["size"])
-    instructions = get_adapter(image.arch).disasm(code, va)
-    pops = {int(i.op_str or "0", 0) for i in instructions if i.mnemonic == "ret"}
-    require(pops == {4 * len(sig.parameters)}, f"unconfirmed stack cleanup at {va:#x}")
+    pops = _cleanup(image, va, row["size"], rows or {})
+    require(pops == {expected}, f"unconfirmed stack cleanup at {va:#x}")

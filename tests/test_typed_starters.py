@@ -88,3 +88,76 @@ def test_win_widths_and_virtual_return():
     assert "float Unit::Ratio()" in src and "float (__fastcall *invoke" in src
     assert "float10" not in src and "code **" not in src and "uint8_t member" in src
     assert compile_text(src, False).slice_symbol("?Ratio@Unit@@QAEMXZ").raw_bytes
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("offset,width", [(6, 16), (4, 8)])
+def test_overlap_refuses_member_draft(offset, width):
+    from matching.starter.win32 import member_draft
+
+    body = "{ return *(int *)((int)this + 4) + *(uint%d_t *)((int)this + %d); }" % (width, offset)
+    assert member_draft(dict(name="Test", signature="Unit::Test()"), "int", [], body, {}, []) is None
+
+
+@pytest.mark.plant
+def test_component_overlap_refuses_member_draft():
+    from matching.starter.win32 import member_draft
+
+    calls = {0x2000: dict(name="Ready", signature="Point::Ready()")}
+    instructions = [SimpleNamespace(mnemonic="lea", op_str="ecx, [eax + 2]"),
+                    SimpleNamespace(mnemonic="call", op_str="0x2000")]
+    row = dict(name="Test", signature="Unit::Test()")
+    assert member_draft(row, "int", [], "{ Ready(); return this[0]; }", calls, instructions) is None
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("clobber", [0x8fa80000, 0x3c080001, 0x24080001, 0x00a64021])
+def test_saved_inputs_killed(clobber):
+    import struct
+    from matching.starter.indexed import _live_inputs
+
+    body = "{ int extraout_t0_lo; return extraout_t0_lo; }"
+    move, jal = 0x00044025, 0x0c000000  # or t0, zero, a0
+    assert _live_inputs(body, [], struct.pack("<III", move, clobber, jal)) == (body, [])
+    kept, params = _live_inputs(body, [], struct.pack("<III", move, jal, clobber))
+    assert params == ["uint32_t input1"] and "return input1;" in kept
+
+
+@pytest.mark.plant
+def test_ee_repeated_call_types():
+    from matching.starter.indexed import _ee
+
+    def emit(calls):
+        return _ee(dict(name="Start"), "void", [], "{ int32_t x; float f; " + calls + " }",
+                   {1: dict(name="Lookup")}, b"")
+
+    for calls in ("x = Lookup(x); Lookup(1);", "Lookup(1); x = Lookup(x);"):
+        source = emit(calls)
+        assert source.count('extern "C" int32_t Lookup(int);') == 1
+    assert emit("Lookup(x); Lookup();") is None
+    assert emit("Lookup(x); Lookup(f);") is None
+    assert emit("x = Lookup(); f = Lookup();") is None
+
+
+@pytest.mark.plant
+def test_indexed_member_stack_controls():
+    from core.onboard.indexed_plants import _member_controls
+
+    faults, controls = {}, {}
+    _member_controls(faults, controls)
+    assert len(faults) == len(controls) == 9
+    assert all(faults.values()), faults
+    assert all(controls.values()), controls
+
+
+@pytest.mark.plant
+def test_namespace_function_and_unresolved_tail_refused():
+    from core.onboard.indexed_inputs import check_member
+
+    row = dict(signature="Unit::Test()", size=1)
+    image = SimpleNamespace(arch="x86_32", read_va=lambda va, size: b"\xc3")
+    with pytest.raises(ValueError):
+        check_member("?Test@Unit@@YAHXZ", row, image, 0)
+    image.read_va = lambda va, size: b"\xff\xe0"
+    with pytest.raises(ValueError):
+        check_member("?Test@Unit@@QAEHXZ", dict(row, size=2), image, 0)

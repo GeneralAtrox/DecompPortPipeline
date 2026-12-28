@@ -52,9 +52,15 @@ def _parameters(params, types, owner, body):
     return ", ".join(listed), re.sub(r"\b\w+\b", lambda m: mapping.get(m[0], m[0]), body)
 
 
+class _Overlap(ValueError):
+    pass
+
+
 def _layout(fields):
     end, lines = 0, []
     for n, (at, (size, decl)) in enumerate(sorted(fields.items())):
+        if at < end or size <= 0:
+            raise _Overlap(at)
         if at > end:
             lines.append(f"unsigned char reserved{n}[{at-end}];")
         lines.append(decl + ";")
@@ -65,7 +71,10 @@ def _layout(fields):
 def _offsets(body, fields, tables):
     def member(at, kind, size):
         name = "member" + str(len(fields) + 1)
-        return fields.setdefault(at, (size, f"{kind} {name}"))[1].split()[-1]
+        width, decl = fields.setdefault(at, (size, f"{kind} {name}"))
+        if width != size or decl.rsplit(" ", 1)[0] != kind:
+            raise _Overlap(at)
+        return decl.split()[-1]
 
     def load(m):
         width = re.search(r"\d+", m[1])
@@ -123,7 +132,10 @@ def _direct(body, calls, instructions, methods, fields, forward, result, owner):
         methods[target].add(f"{ret} {method}({', '.join(types)}){cv};")
         obj = "this" if target == owner else f"(({target}*)this)"
         if i and instructions[i-1].mnemonic == "lea" and (m := _LEA.fullmatch(instructions[i-1].op_str)):
-            fields[int(m[1], 0)] = (1, f"{target} component")
+            at = int(m[1], 0)
+            component = (1, f"{target} component")
+            if fields.setdefault(at, component) != component or len(fields) > 1:
+                raise _Overlap(at)
             obj = "(&component)"
         if ins.mnemonic == "jmp" and i == len(instructions)-1 and not types and proto:
             # Ghidra may inline the tail destination past the indexed end.
@@ -151,6 +163,13 @@ def _direct(body, calls, instructions, methods, fields, forward, result, owner):
 
 
 def member_draft(row, result, params, body, calls, instructions):
+    try:
+        return _member_draft(row, result, params, body, calls, instructions)
+    except _Overlap:
+        return None
+
+
+def _member_draft(row, result, params, body, calls, instructions):
     if not (sig := _signature(row)):
         return None
     owner, _, types, cv = sig
@@ -163,6 +182,8 @@ def member_draft(row, result, params, body, calls, instructions):
     body, result = _direct(body, calls, instructions, methods, fields, forward, result, owner)
     body, tables = _virtual(body, result)
     if tables:
+        if 0 in fields:
+            raise _Overlap(0)
         fields[0] = (4, "Methods *methods")
     body = _offsets(body, fields, tables)
     head = f"{result} {owner}::{method}({listed}){cv}"
