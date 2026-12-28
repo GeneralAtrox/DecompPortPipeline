@@ -2,6 +2,28 @@
 
 Static, proof-gated matching and behavioral decompilation pipeline (`dp.py`). Target/retail binaries are treated as read-only static inputs and are never executed.
 
+## Why Decompile Instead of Patching & Hooking?
+
+Binary patches, DLL detours, and Gecko/Action Replay codes break across builds, cannot grow structs or functions cleanly, and carry no compiler checks against silent stack or register corruption. `DecompilePipeline` verifies the retail executable first—byte-exact (`Mode A` / `Mode B`) or behaviorally equivalent (`Mode C`)—so downstream changes are written as normal, type-checked C/C++ modules.
+
+### Showcase: Skies of Arcadia Legends (GameCube MWCC PPC)
+
+| Retail Equipment UI | Live Battle Party Slot | Native Add-on Toggle Menu |
+| :---: | :---: | :---: |
+| ![Playable Galcian comparing custom blades](docs/assets/compare.png) | ![Playable Ramirez in active battle party slot](docs/assets/ramirez.png) | ![Native Playable Humans menu](docs/assets/selector.png) |
+| Playable Galcian comparing custom weapons (`At 742 -> 791`) inside the native menu. | Playable Ramirez in the active turn camera with custom portrait, weapon, and battle HUD. | 13 modular C add-ons compiled with `/W4 /WX` (`0` warnings across 77 units). |
+
+- **Retail baseline stays intact:** With `--addons off`, zero guest hooks are active and the build matches **61/61** retail PNG frame hashes over 10,420 frames.
+- **Pipeline foundation:** `0.48 ms` p50 DOL/REL verification, **151/151** Dolphin SDK alignment, **164/165** Dreamcast SH-4 ↔ GameCube PPC function alignment, **38/50** holdout byte-exact matches, and **6/6** 96-vector Mode C behavioral passes.
+
+### Measured Impact: Without the Kit vs. With `DecompilePipeline`
+
+| Project | Without the Kit | With `DecompilePipeline` |
+|---|---|---|
+| **Black & White 1**<br>`5 Win32 + 4 Mac PEF` | Patches and hooks break across `BW1W100`–`CI` (shifted VAs, MSVC 6.4/6.5/7.0 + ICC codegen, build-only statics). Manual PCH rebuilds and hand-checked Mac parity cost hours per PR. | **50/50** Windows SHA-1 hashes & **25/25** independent relinks from one C++ tree; **4/4** Mac PEF checks; **0** mid-wave PCH rebuilds; **0** wasted tokens on Mode B caps; **3.39 ms** p50 verify; **274/274** planted gate faults caught. |
+| **Black & White 2**<br>`Stripped Win32 VC71` | No decomp repo or PDB: modding means raw VA detours into stripped x86 (e.g. `0x4FB970`) with unverified calling conventions and no way to prove a readable C++ rewrite behaves identically. | Typed starters compile **6/6** from scratch (**5/6** byte-exact at 6A). Non-exact `/Od` & `/O1` C++ rebuilds (`EndPhysics`, `Get2DRadius` with x87 `fmul`) pass Mode C **96/96** vectors & kill **100%** of seeded mutants. |
+| **Skies of Arcadia**<br>`GC MWCC + DC SH-4` | Gecko codes & fixed-byte DOL patches cannot expand structs, retarget animations cleanly, or cross-reference Dreamcast SH-4 routines automatically. | **38/50** holdout matched (**0.48 ms** p50), **151/151** Dolphin SDK + **164/165** DC↔GC alignment, **6/6** Mode C passes—backing the clean C add-ons above with **61/61** retail frame parity when disabled. |
+
 ## Supported Platforms & Capabilities
 
 ### Architectures & Consoles
@@ -87,7 +109,7 @@ DecompilePipeline/
 ├── config.json            # Pipeline settings & 400-line per-file cap
 ├── README.md              # This overview & support matrix
 ├── AGENTS.md              # Agent workspace rules & reference corpus index
-├── docs/                  # Architecture, phase gates, external references & wave reports
+├── docs/                  # Architecture, phase gates, external references, wave reports & showcase assets
 ├── games/                 # Game-specific integrations (isolated from generic pipeline)
 │   ├── bw1/               #   Black & White (5 Win32 builds + 4 Mac PEF builds)
 │   └── skies/             #   Skies of Arcadia (GameCube MWCC + Dreamcast alignment)
