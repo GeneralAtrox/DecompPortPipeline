@@ -12,7 +12,8 @@ from compilers.registry import RemoteMachine, load_machines
 from core.codec import SchemaError
 from core.headers.index import HeaderTree
 from core.headers.mock import mock_compiler
-from core.headers.header_plants import request, run_header_plants
+from core.headers.header_plants import _Project, console_probe, request, run_header_plants
+from core.headers.promotion import Access, Caller, PromotionProof
 from core.headers.requests import CANARY_LIMIT_S, apply_batch_canary, enqueue_request, list_requests
 from core.headers.snapshot import (
     compile_against_snapshot,
@@ -172,10 +173,10 @@ def test_real_canary_takes_a_harmless_change_and_no_shift(wave):
         kind = "add_struct_field"
         return HeaderChangeRequest(name, "WorshipSite", "f", kind, "WorshipSite", decl, evidence, "0xc5")
 
-    enqueue_request(workspace, field("shift", "uint32_t NewWord"))
+    enqueue_request(workspace, field("shift", "uint32_t NewWord"), matched=True)
     refused = apply_batch_canary(workspace, folder, sources)
     assert not refused.passed and "offsetof" in refused.rejected["shift"]
-    enqueue_request(workspace, field("fits", "uint8_t NewByte"))
+    enqueue_request(workspace, field("fits", "uint8_t NewByte"), matched=True)
     taken = apply_batch_canary(workspace, folder, sources)
     assert taken.passed and taken.applied == ("fits",) and taken.snapshot.name == "wave-002"
     assert max(refused.seconds, taken.seconds) <= CANARY_LIMIT_S
@@ -187,3 +188,113 @@ def test_real_canary_takes_a_harmless_change_and_no_shift(wave):
     assert after.verified and after.pch_rebuilds == 0
     assert verify_snapshot_intact(folder)  # units under way keep the old wave
     discard_snapshot(taken.snapshot)
+
+@pytest.mark.parametrize("profile", ["mwccps2", "mwcceppc", "gcc", "shc"])
+def test_console_refuses_shift(work, profile):
+    assert not console_probe(work, profile, "int TooBig")
+
+
+def test_worker_cannot_bypass_staging_with_explicit_list(work):
+    project = _Project(work)
+    one = request("worker", "uint8_t Guess", "0x9")
+    enqueue_request(work, one)
+    assert list_requests(work)[0].status == "staged"
+    for given in (None, [one]):
+        result = apply_batch_canary(work, project.snapshot, project.sources, given)
+        assert not result.passed and not result.rejected and "worker" in result.staged
+
+
+def test_interaction_isolates_pair_and_leaves_bystander_pending(work):
+    project = _Project(work)
+    for one in (request("a", "uint8_t Same", "0x9"), request("b", "short Same", "0xa"),
+                request("c", "int Named", "0x18", "Box")):
+        enqueue_request(work, one, matched=True)
+    result = apply_batch_canary(work, project.snapshot, project.sources)
+    assert not result.passed and not result.rejected and set(result.conflicts) == {"a", "b"}
+    assert [i.status for i in list_requests(work)] == ["conflict", "conflict", "queued"]
+
+
+def _caller(project):
+    from core.headers.mock import run_mock
+    from formats import load_object
+    from matching.multi_ver import CompileJob
+
+    master = project.compilers[0]
+    source = b'#include "Box.h"\nvoid dp_slot_of_0() { dp_sink(0, &Box::Open); }\n'
+    with short_temp_dir(f"caller {project.folder}") as temp:
+        obj = run_mock(master.without_pch(), source, temp)
+        target = load_object(obj, "V1").slice_symbol("_dp_slot_of_0")
+    job = CompileJob(master.toolchain, master.flags, "", target)
+    return Caller(target.symbol_id, source, (job,), 0.3)
+
+
+def test_staged_promotion_requires_actual_access_and_verified_caller(work):
+    import capstone
+    from core.headers.mock import run_mock
+
+    project = _Project(work)
+    caller = _caller(project)
+    decoder = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    decoder.detail = True
+
+    def read(build, va):
+        if (build, va) != ("V1", 0x401000):
+            return None
+        insn, = decoder.disasm(bytes.fromhex("8a4109"), va)
+        operand = insn.operands[1]
+        return Access(f"{insn.mnemonic} {insn.op_str}", operand.mem.disp, operand.size)
+
+    access = read("V1", 0x401000)
+    evidence = ChangeEvidence("V1", "0x401000", access.insn)
+    one = replace(request("new", "uint8_t Guess", "0x9"), function=caller.function,
+                  evidence=(evidence,))
+    enqueue_request(work, one)
+
+    def attempt(proof):
+        return apply_batch_canary(work, project.snapshot, project.sources, proof=proof)
+
+    proof = PromotionProof(read, (caller,), run_mock)
+    wrong = replace(caller, source=caller.source.replace(b"Box::Open", b"Box::Area"))
+    for bad in (replace(proof, instruction=lambda *_: None),
+                replace(proof, instruction=lambda *_: replace(access, width=2)),
+                replace(proof, instruction=lambda *_: replace(access, insn="different")),
+                replace(proof, callers=(wrong,)), replace(proof, callers=())):
+        result = attempt(bad)
+        assert not result.passed and result.staged and not result.rejected
+        assert list_requests(work)[0].status == "staged"
+        assert not (project.snapshot.parent / "plant1-02").exists()
+    assert attempt(proof).applied == ("new",)
+    assert list_requests(work)[0].status == "applied"
+
+
+def test_independent_improvements_and_matched_regression(work, monkeypatch):
+    from types import SimpleNamespace
+    from core.headers.declaration import ChangeRefused
+
+    project = _Project(work)
+    caller = _caller(project)
+    ref = ("Shape", 9, "uint8_t", 1)
+    def named(name):
+        job, = caller.jobs
+        target = replace(job.target, symbol_id=name)
+        return replace(caller, function=name, jobs=(replace(job, target=target),), references=(ref,))
+
+    a, b = named("a"), named("b")
+    matched = replace(named("matched"), matched=True)
+
+    def compile_trial(*args, **kwargs):
+        outcome = SimpleNamespace(report=SimpleNamespace(match_ratio=0.6))
+        return SimpleNamespace(verified=False, invalidated=(), outcomes={"V1": outcome})
+
+    monkeypatch.setattr("core.headers.promotion.compile_against_snapshot", compile_trial)
+
+    def check(*callers):
+        proof = PromotionProof(lambda *_: None, callers)
+        proof.corroborate(work, [("requester", ref)], float("inf"))
+
+    for group in ((a, a), (a, replace(a, function="alias")),
+                  (a, replace(b, references=(("Shape", 9, "char", 1),))),
+                  (a, b, matched), (a, replace(b, ratio=0.6))):
+        with pytest.raises(ChangeRefused):
+            check(*group)
+    check(a, b)

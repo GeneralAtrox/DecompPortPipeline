@@ -291,7 +291,7 @@ def test_a_batch_has_one_deadline_for_all_its_requests(work):
     project = _Project(work)
     sources = [replace(s, compiler=replace(s.compiler, runner=slowly)) for s in project.sources]
     for index in range(16):
-        enqueue_request(work, request(f"bad{index}", "int Dirty", "0x9"))
+        enqueue_request(work, request(f"bad{index}", "int Dirty", "0x9"), matched=True)
     started = time.perf_counter()
     result = apply_batch_canary(work, project.snapshot, sources, limit_s=3.0)
     assert not result.passed and time.perf_counter() - started <= 3.5

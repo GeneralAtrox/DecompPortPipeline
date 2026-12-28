@@ -13,7 +13,8 @@ from core.filelock import write_json
 from core.headers.compile import HeaderCompiler
 from core.headers.index import HeaderTree
 from core.headers.mock import mock_compiler, run_mock
-from core.headers.requests import apply_batch_canary
+from core.headers.promotion import Access, PromotionProof
+from core.headers.requests import apply_batch_canary, enqueue_request, list_requests
 from core.headers.snapshot import (
     MANIFEST,
     PchSource,
@@ -260,6 +261,9 @@ def run_header_plants(folder: Path | None = None) -> PlantReport:
     hidden = HiddenProject(folder / "hidden", _mock)
     faults |= {name: check(hidden) for name, check in HIDDEN_FAULTS.items()}
     controls |= {name: check(hidden) for name, check in HIDDEN_CONTROLS.items()}
+    faults |= _quarantine(project)
+    for name in ("mwccps2", "mwcceppc", "shc", "gcc"):
+        controls[f"{name} measures fields without CodeView"] = console_probe(folder, name)
     return judge_plants(faults, controls)
 
 
@@ -267,3 +271,45 @@ def _mock(folder: Path, build: str, roots: tuple[Path, ...], pch: str) -> Header
     compiler = mock_compiler(folder, build, roots[0], pch)
     others = (flag for root in roots[1:] for flag in ("/I", str(root)))
     return replace(compiler, flags=(*others, *compiler.flags))
+
+
+def _quarantine(project: _Project) -> dict[str, bool]:
+    home = project.folder
+    access = Access("mov al, byte ptr [ecx + 8]", 8, 1)
+    evidence = ChangeEvidence("V1", "0x401000", access.insn)
+    bad = replace(request("wrong", "uint8_t Wrong", "0x9"), evidence=(evidence,))
+    enqueue_request(home, bad)
+    proof = PromotionProof(lambda build, va: access)
+    result = apply_batch_canary(home, project.snapshot, project.sources, proof=proof)
+    faults = {"wrong displacement consumes padding": result.passed or
+              "unverified field access" not in (result.staged or {}).get("wrong", "")}
+    enqueue_request(home, request("other", "char Other", "0x09"))
+    result = apply_batch_canary(home, project.snapshot, project.sources)
+    faults["one conflicting field wins"] = (
+        result.passed or bool(result.rejected) or len(list_requests(home, "conflict")) != 2
+    )
+    return faults
+
+
+def console_probe(folder: Path, name: str, decl: str = "char Named") -> bool:
+    from matching.multi_ver import Toolchain
+
+    home = folder / name
+    headers = home / "src"
+    headers.mkdir(parents=True)
+    (headers / "P.h").write_text("struct P { char A; int B; };\n", encoding="utf-8")
+    master = mock_compiler(home, "V1", headers, "P.h").without_pch()
+    binary = home / (name + ".exe")
+    binary.write_bytes(b"mock profile only")
+    seen = []
+
+    def run(job, source, temp):
+        seen.append((job.flags, source))
+        return run_mock(job, source, temp)
+
+    compiler = replace(master, toolchain=Toolchain((binary,)), runner=run)
+    snapshot = create_snapshot(home, "wave-01", [headers], [])
+    change = request("console", decl, "0x1", "P")
+    result = apply_batch_canary(home, snapshot, [PchSource(compiler, name)], [change])
+    assert seen and all("/Z7" not in flags and b"offsetof(P," in src for flags, src in seen)
+    return result.passed

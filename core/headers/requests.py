@@ -11,11 +11,14 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from itertools import combinations
 from pathlib import Path
+from threading import local
 from typing import Any, Literal
 
 from core.codec import Record, SchemaError, require
 from core.filelock import FileLock, atomic_update_json, read_json
+from core.headers.promotion import PromotionProof
 from core.headers.canary import Canary, Refused
 from core.headers.declaration import ChangeRefused
 from core.headers.snapshot import (
@@ -28,19 +31,25 @@ from core.headers.snapshot import (
 )
 from core.headers.lean_select import UnitNotFound
 from core.schema import PAD_NAME, HeaderChangeRequest
-from matching.multi_ver import CompileError
+from matching.multi_ver import CompileError, run_compiler
 
 QUEUE = "header_requests.json"
 CANARY_LIMIT_S = 15.0
-Status = Literal["queued", "applied", "rejected"]
+Status = Literal["queued", "staged", "conflict", "applied", "rejected"]
 
 
 @dataclass(frozen=True)
 class QueuedRequest(Record):
     request: HeaderChangeRequest
-    status: Status = "queued"
+    status: Status = "staged"
     reason: str = ""
     wave_id: str | None = None  # the first wave that has the change
+    matched: bool = False
+
+    def __post_init__(self) -> None:
+        # Older queues did not distinguish pending guesses from matched changes.
+        if self.status == "queued" and not (self.matched or self.request.synthetic_pad):
+            object.__setattr__(self, "status", "staged")
 
 
 @dataclass(frozen=True)
@@ -62,6 +71,8 @@ class BatchResult:
     rejected: dict[str, str] | None = None  # request id: reason
     checks: int = 0  # sizes, offsets and slots compared, over all builds
     seconds: float = 0.0
+    staged: dict[str, str] | None = None
+    conflicts: dict[str, str] | None = None
 
     @property
     def passed(self) -> bool:
@@ -82,8 +93,10 @@ def _update(workspace: str | os.PathLike[str], change: Callable[[RequestQueue], 
     atomic_update_json(queue_path(workspace), apply)
 
 
-def enqueue_request(workspace: str | os.PathLike[str], request: HeaderChangeRequest) -> bool:
-    """False if the very same request is there already."""
+def enqueue_request(
+    workspace: str | os.PathLike[str], request: HeaderChangeRequest, *, matched: bool = False
+) -> bool:
+    """Workers stage by default. Only the host may attest that the caller matched."""
     is_new = True
 
     def add(queue: RequestQueue) -> RequestQueue:
@@ -94,7 +107,8 @@ def enqueue_request(workspace: str | os.PathLike[str], request: HeaderChangeRequ
                     raise SchemaError(f"request {request.request_id} exists with other content")
                 is_new = False
                 return queue
-        return replace(queue, items=(*queue.items, QueuedRequest(request)))
+        status = "queued" if matched or request.synthetic_pad else "staged"
+        return replace(queue, items=(*queue.items, QueuedRequest(request, status, matched=matched)))
 
     _update(workspace, add)
     return is_new
@@ -105,6 +119,9 @@ def list_requests(
 ) -> tuple[QueuedRequest, ...]:
     data = read_json(queue_path(workspace), None)
     items = RequestQueue.from_json(data).items if data is not None else ()
+    # The existing UI's "queued" view lists all pending work, including staged items.
+    if status == "queued":
+        return tuple(item for item in items if item.status in ("queued", "staged"))
     return tuple(item for item in items if status in (None, item.status))
 
 
@@ -112,7 +129,11 @@ def _record(workspace: str | os.PathLike[str], result: BatchResult) -> None:
     def note(item: QueuedRequest) -> QueuedRequest:
         name = item.request.request_id
         if name in result.applied:
-            return replace(item, status="applied", wave_id=result.snapshot.name)
+            return replace(item, status="applied", reason="", wave_id=result.snapshot.name)
+        if name in (result.conflicts or {}):
+            return replace(item, status="conflict", reason=result.conflicts[name])
+        if name in (result.staged or {}):
+            return replace(item, status="staged", reason=result.staged[name])
         if name in (result.rejected or {}):
             return replace(item, status="rejected", reason=result.rejected[name])
         return item
@@ -123,14 +144,29 @@ def _record(workspace: str | os.PathLike[str], result: BatchResult) -> None:
 # --- the batch --------------------------------------------------------------------------------
 
 
+_retry = local()
+
+
+def _baseline_key(canary: Canary):
+    """A rejected edit often returns immediately with a narrower declaration.
+    Reuse only the unchanged parent layout, never the trial or its proof."""
+    jobs = tuple(canary.compilers.values())
+    if any(job.runner is not run_compiler for job in jobs):
+        return None
+    return canary.folder, canary.snapshot, jobs, tuple(
+        (job.toolchain.stamp, tuple(sorted(job.env.items()))) for job in jobs
+    )
+
+
 def apply_batch_canary(
     workspace: str | os.PathLike[str], snapshot_dir: str | os.PathLike[str],
     pch_sources: Sequence[PchSource], requests: Sequence[HeaderChangeRequest] | None = None, *,
     limit_s: float = CANARY_LIMIT_S, allow_synthetic: bool = False,
+    proof: PromotionProof | None = None,
 ) -> BatchResult:  # fmt: skip
-    """Try all queued requests, or the given ones, on the builds of `pch_sources`. The next wave's
-    snapshot is made only if all of them pass. Otherwise those that fail on their own are rejected,
-    and the others stay queued. `limit_s` is for all of it together.
+    """Try pending requests under one deadline. Explicit unqueued changes are host
+    layout trials. Passing a pending worker request explicitly keeps its proof gate.
+    Conflicts and staged changes without proof are excluded before compiling.
 
     Dummy padding never goes into a header: such a request stays queued for the user, who has to
     find the declarations that it counts. `allow_synthetic` is for trials that are thrown away."""
@@ -138,8 +174,9 @@ def apply_batch_canary(
     lock = FileLock(queue_path(workspace).with_suffix(".canary.lock"))
     with lock, ThreadPoolExecutor(1) as side:
         started = time.perf_counter()
+        known = {i.request.request_id: i for i in list_requests(workspace)}
         if requests is None:
-            waiting = [item.request for item in list_requests(workspace, "queued")]
+            waiting = [i.request for i in known.values() if i.status in ("queued", "staged")]
             requests = [one for one in waiting if allow_synthetic or not one.synthetic_pad]
         if not allow_synthetic and (pads := [one for one in requests if one.synthetic_pad]):
             count = pads[0].proposed_c_decl.count(PAD_NAME)
@@ -149,23 +186,51 @@ def apply_batch_canary(
             )
         if not requests or not pch_sources:
             raise ValueError("no header request to try" if pch_sources else "no build to try on")
+        staged, conflicts = {}, _collisions(requests)
+        for one in requests:
+            key = one.request_id
+            if item := known.get(key):
+                if item.request != one or item.status not in ("staged", "queued"):
+                    raise SchemaError(f"{key} is not the pending request")
+                if item.status == "staged":
+                    staged[key] = "awaiting binary and caller proof"
+        candidates = [r for r in requests if r.request_id not in conflicts
+                      and (proof is not None or r.request_id not in staged)]
         # The compilers need not wait for this check. Without its result nothing is decided.
         before = side.submit(verify_snapshot_intact, folder)
         made: list[Path] = []
         try:
             canary = Canary(workspace, folder, pch_sources, started + limit_s - _reserve(limit_s))
+            baseline = _baseline_key(canary)
+            previous = vars(_retry).pop("last", None)
+            if baseline and previous and previous[0] == baseline:
+                _, canary.names, canary.slotted, canary.scopes, canary.layouts, canary.trees = previous
+                canary.checks = sum(layout.count for layout in canary.layouts.values())
             wave_id = next_wave_id(canary.snapshot.wave_id)
-            applied, rejected = tuple(request.request_id for request in requests), {}
-            reason = _refusal(lambda: made.append(canary.attempt(requests, wave_id)))
-            if reason is not None:
-                applied, rejected = (), _offenders(canary, requests, reason, f"{wave_id}-trial")
+            canary.proof, canary.staged = proof, set(staged)
+            applied, rejected = (), {}
+            if candidates:
+                reason = _refusal(lambda: made.append(canary.attempt(candidates, wave_id)))
+                if reason is None:
+                    applied = tuple(r.request_id for r in candidates)
+                else:
+                    rejected = _offenders(canary, candidates, reason, f"{wave_id}-trial", conflicts)
+            for key in tuple(staged):
+                if key in applied or key in conflicts:
+                    del staged[key]
+                elif key in rejected:
+                    staged[key] = rejected.pop(key)
         except Exception:
             _refuse_damaged(folder, before.result(), made)  # this tells more
             raise
         _refuse_damaged(folder, before.result(), made)
         _refuse_damaged(folder, verify_snapshot_intact(folder), made)
+        if baseline and not made and canary.layouts:
+            _retry.last = (baseline, canary.names, canary.slotted, canary.scopes,
+                           canary.layouts, canary.trees)
         seconds = time.perf_counter() - started
-        result = BatchResult(made[0] if made else None, applied, rejected, canary.checks, seconds)
+        result = BatchResult(made[0] if made else None, applied, rejected, canary.checks, seconds,
+                             staged, conflicts)
         _record(workspace, result)
     return result
 
@@ -192,26 +257,53 @@ def _refusal(trial: Callable[[], object]) -> str | None:
     return None
 
 
+def _collisions(requests: Sequence[HeaderChangeRequest]) -> dict[str, str]:
+    groups = {}
+    for r in requests:
+        if r.byte_offset is not None:
+            groups.setdefault((r.target_type, int(r.byte_offset, 16)), []).append(r)
+    return {r.request_id: f"conflicting declarations at {owner}+{offset:#x}"
+            for (owner, offset), group in groups.items()
+            if len({item.proposed_c_decl for item in group}) > 1 for r in group}
+
+
 def _offenders(
-    canary: Canary, requests: Sequence[HeaderChangeRequest], reason: str, trial: str
+    canary: Canary, requests: Sequence[HeaderChangeRequest], reason: str, trial: str,
+    conflicts: dict[str, str],
 ) -> dict[str, str]:
-    """Which requests fail on their own. If none does, the last one conflicts with the others.
-    All trials share the time of the whole batch: a request whose turn does not come, or does not
-    end, is no worse for that and stays queued. The quick check of all comes before the whole
-    trial of any, so that a batch with a plain fault in it always gets rid of that."""
+    """Separate individual failures from interactions. Timeouts prove neither."""
+    if canary.is_late:
+        return {}
     if len(requests) == 1:
         return {requests[0].request_id: reason}
 
-    def whole(request: HeaderChangeRequest) -> None:
-        discard_snapshot(canary.attempt([request], trial))
+    def whole(group):
+        discard_snapshot(canary.attempt(group, trial))
 
     found: dict[str, str] = {}
-    for check in (lambda request: canary.check_alone([request]), whole):
+    for check in (canary.check_alone, whole):
         for request in requests:
             if request.request_id not in found:
-                why = _refusal(lambda: check(request))
-                if canary.is_late:  # whatever went wrong may be for want of time
+                why = _refusal(lambda: check([request]))
+                if canary.is_late:
                     return found
                 if why is not None:
                     found[request.request_id] = why
-    return found or {requests[-1].request_id: f"conflicts with the others: {reason}"}
+    clean = [r for r in requests if r.request_id not in found]
+    for pair in combinations(clean, 2):
+        why = reason if len(requests) == 2 else _refusal(lambda: whole(pair))
+        if canary.is_late:
+            return found
+        if why is not None:
+            conflicts.update({r.request_id: why for r in pair})
+    # Reduce higher-order interactions to an inclusion-minimal failing subset.
+    group = [r for r in clean if r.request_id not in conflicts]
+    if len(group) > 2 and (why := _refusal(lambda: whole(group))):
+        for one in tuple(group):
+            smaller = [r for r in group if r != one]
+            if refusal := _refusal(lambda: whole(smaller)):
+                group, why = smaller, refusal
+            if canary.is_late:
+                return found
+        conflicts.update({r.request_id: why for r in group})
+    return found

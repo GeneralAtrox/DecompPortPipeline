@@ -67,13 +67,30 @@ class HeaderCompiler:
     def pch_header(self) -> str | None:
         return next((flag[3:] for flag in self.flags if flag.startswith("/Yu")), None)
 
+    @property
+    def codeview(self) -> bool:
+        return Path(self.toolchain.command[-1]).name.lower() in {"cl.exe", "icl.exe"}
+
     def without_pch(self) -> HeaderCompiler:
         """For a text that brings its own declarations."""
+        if not self.codeview:
+            return self.with_type_records()
         flags = tuple(flag for flag in self.flags if not flag.startswith(_PCH_FLAGS))
         return replace(self, flags=flags, support_files=())
 
     def with_type_records(self) -> HeaderCompiler:
         """A compile that reads the headers' text, and describes the types in its object."""
+        if not self.codeview:
+            # Keep normal includes and SDK support files. The probe reads source headers.
+            flags = []
+            args = iter(self.flags)
+            for flag in args:
+                if flag in ("-include-pch", "-precompile"):
+                    next(args, None)
+                elif not flag.startswith(("-include-pch=", "-precompile=", "/Yu", "/Yc", "/Fp", "/YX")):
+                    if not _DEBUG_FLAG.fullmatch(flag):
+                        flags.append(flag)
+            return replace(self, flags=tuple(flags))
         flags = [f for f in self.flags if not f.startswith(("/Yu", "/Yc", "/Fp", "/YX"))]
         flags = ["/Z7", *(flag for flag in flags if not _DEBUG_FLAG.fullmatch(flag))]
         return replace(self, flags=tuple(flags), support_files=())
