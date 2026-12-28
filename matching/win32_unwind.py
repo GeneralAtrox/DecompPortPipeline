@@ -40,7 +40,37 @@ def link_base_member(raw, bases, targets, handler, info):
     return _link(raw, bases, targets, handler, info, ("Temp",), mixed=True)
 
 
-def _link(raw, bases, targets, handler, info, inline, external="??1Part@@QAE@XZ", mixed=False):
+def link_throw(raw, bases, targets, handler, info):
+    """Include the throw descriptor and all three catchable types and RTTI records."""
+    return _link(raw, bases, targets, handler, info, (), throwing=True)
+
+
+def _throw_sections(unit, sections, entry):
+    extra = {}
+    queue = [entry]
+    while queue:
+        parent = queue.pop()
+        for r in unit.relocs_by_section.get(parent, ()):
+            name = r.target_name
+            if not name.startswith(("__TI3?", "__CT", "??_R0?")):
+                continue
+            symbol = unit.symbol(name)
+            idx = symbol.section_index
+            expected = ".data" if name.startswith("??_R0?") else ".xdata$x"
+            if (not idx or idx in extra or symbol.offset or sections[idx].name != expected
+                    or r.kind != "IMAGE_REL_I386_DIR32"):
+                raise ValueError("invalid throw dependency")
+            extra[idx] = name
+            queue.append(idx)
+    if len(extra) != 8 or any(sum(n.startswith(prefix) for n in extra.values()) != count
+                              for prefix, count in (("__TI3?", 1), ("__CTA3?", 1),
+                                                    ("__CT?", 3), ("??_R0?", 3))):
+        raise ValueError("incomplete catchable type graph")
+    return extra
+
+
+def _link(raw, bases, targets, handler, info, inline, external="??1Part@@QAE@XZ",
+          mixed=False, throwing=False):
     unit = parse_coff_object(raw)
     sections = {s.index: s for s in unit.sections}
     prefixes = ("?run@Self@@", "??1Self@@", "??0Self@@")
@@ -71,7 +101,9 @@ def _link(raw, bases, targets, handler, info, inline, external="??1Part@@QAE@XZ"
             raise ValueError("ambiguous EH section")
         parent = matches[0]
         owners[parent] = name
-    if len(owners) != 3 + len(inline) or set(bases) != set(owners.values()):
+    if throwing:
+        owners.update(_throw_sections(unit, sections, entry[0].section_index))
+    if len(owners) != 3 + len(inline) + 8*throwing or set(bases) != set(owners.values()):
         raise ValueError("incomplete section layout")
     linked = {}
     used = set()
