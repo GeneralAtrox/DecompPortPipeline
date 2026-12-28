@@ -94,7 +94,7 @@ def test_request_is_bounded_by_the_cap_and_carries_the_rules():
         result = run_local_session(mock, HostCheck(), dossier=dossier, max_tokens=500)
         first, second = mock.asked
         assert len(mock.prompt(0).encode()) < 13 * 1024 and STARTER in mock.prompt(0)
-        assert "held no ```cpp block" in mock.prompt(1)
+        assert "held no ```cpp block" in mock.prompt(1) and "50.00% match" in mock.prompt(1)
     assert result.accepted and result.output_tokens == 50
     assert (first["max_tokens"], first["temperature"], first["stream"]) == (500, 0.0, False)
     rules = first["messages"][0]["content"]
@@ -215,3 +215,91 @@ def test_a_broken_answer_costs_the_function_and_says_so(work, body):
     with mock_server(Answer(body)) as mock:
         entry = wave(work, mock).entries["f"]
     assert entry.outcome == "UNMATCHED" and "protocol" in entry.reason
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("reply", [
+    Answer(says(fenced(GOOD)).body, drip_s=0.05),
+    says("```cpp\nint f(", finish="length"),
+    says("```cpp\nint f("),
+    says("<think>draft", finish="length"),
+], ids=["timeout", "cut", "unclosed", "thinking"])
+def test_transient_replies_do_not_exhaust_6c(work, reply):
+    from core.wave.orch_loop import match_function
+    from core.wave.orch_types import OrchSettings
+
+    prepared = Prepared(STARTER, "# f", "", "# host")
+    with mock_server(reply) as mock:
+        worker = make_local_worker(mock.config(timeout_s=0.3))
+        hooks = Hooks(lambda task: prepared, lambda task, source: CheckResult(0.82), worker=worker)
+        result = match_function(FunctionTask("f"), prepared, hooks, OrchSettings(), workspace=work)
+        assert len(mock.asked) == result.entry.attempts == 2
+        assert not result.exhausted_6c and result.best_source == STARTER.encode()
+        check = HostCheck(is_gullible=True)
+        session = run_local_session(mock, check, timeout_s=0.3)
+        assert session.has_transient and not session.tried and not check.compiled
+
+
+@pytest.mark.plant
+def test_regression_keeps_best_work_and_failed_diagnostic():
+    from matching.multi_ver import CompileError
+
+    files = {"dossier.md": "# f", "check.py": "", "lean_context.h": "struct Item {};" + "é" * 5000,
+             "reference.asm": "reference row" + "x" * 5000}
+
+    def check(source):
+        raise CompileError("missing declaration")
+
+    with mock_server(says(fenced("int f() { return missing; }\n"))) as mock:
+        worker = make_local_worker(mock.config())
+        with WorkerSandbox(files, STARTER, key="regression") as sandbox:
+            def turn(request):
+                return worker(FunctionTask("f"), request)
+            result = SandboxSession(sandbox, turn, check, baseline=CheckResult(0.82)).run()
+            assert sandbox.read_text("work.cpp") == STARTER
+        assert result.history == (0, 0) and result.best_source == STARTER.encode()
+        prompt = mock.prompt(1)
+        assert STARTER in prompt and "return missing" not in prompt and "82.00%" in prompt
+        assert "missing declaration" in prompt and "reverted" in prompt
+        for marker in ("struct Item {};", "reference row"):
+            assert marker in prompt and len(prompt.encode()) < 2 * MAX_LISTING + 600
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("transport", ["local", "command", "command_with_source"])
+@pytest.mark.parametrize("extra", ["", "outer", "inner"])
+def test_header_request_transport(transport, extra):
+    from core.onboard.indexed_plants import command_session
+
+    change = dict(request_id="field1", unit="u", function="f", kind="add_struct_field",
+                  target_type="Item", proposed_c_decl="int count;", byte_offset="0x4",
+                  evidence=[dict(build_id="B1", va="0x10", insn="load count")])
+    payload = {"header_request": change}
+    if extra:
+        (payload if extra == "outer" else change)["unexpected"] = "no"
+    if transport == "local":
+        with mock_server(says(json.dumps(payload))) as mock:
+            result = run_local_session(mock, HostCheck())
+    else:
+        payload["tokens"] = 60
+        if transport == "command_with_source":
+            payload["source"] = "int f(){return 2;}"
+        result = command_session(f"print({json.dumps(payload)!r})")
+    if extra:
+        assert result.outcome == ("STALL_CUTOFF" if transport == "local" else "TAMPER")
+        assert result.header_request is None and not result.tried
+    else:
+        assert result.outcome == "HEADER_REQUEST" and result.attempts == 1
+        assert result.header_request.to_json() == change | {"synthetic_pad": False}
+        assert bool(result.tried) == (transport == "command_with_source")
+
+
+@pytest.mark.plant
+def test_model_must_be_listed_when_inventory_is_available():
+    from core.worker.local import LocalServerStatus, validate_local_model
+
+    status = LocalServerStatus(True, "local", "http://127.0.0.1", ("model",))
+    validate_local_model(status, "model")
+    validate_local_model(LocalServerStatus(True, "local", status.base_url), "unknown")
+    with pytest.raises(LocalServerError, match="modle"):
+        validate_local_model(status, "modle")

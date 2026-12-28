@@ -18,25 +18,15 @@ from core.headers.requests import enqueue_request
 from core.schema import FastVerifyResult, HeaderChangeRequest
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
-from core.worker.sandbox_guard import (
-    MAX_WORK_BYTES,
-    WORK_FILE,
-    SealManifest,
-    TamperError,
-    check_seal,
-    resolve_inside,
-    seal,
-    source_doubt,
-    source_escape,
-)
+from core.worker.sandbox_guard import MAX_WORK_BYTES, WORK_FILE, SealManifest, TamperError
+from core.worker.sandbox_guard import check_seal, resolve_inside, seal, source_doubt, source_escape
 from core.worker.policy import STRICT, SourcePolicy
 from matching.mismatch import MismatchClass
 from matching.multi_ver import CompileError, CompilerUnavailable
 
 SUBTIER_6D = "subtier_6d"
 SessionOutcome = Literal[
-    "MATCHED", "TAMPER", "HEADER_REQUEST", "STALL_CUTOFF", "TOKEN_CAP", "NEAR_MISS_PLATEAU",
-    "ATTEMPT_CAP",
+    "MATCHED", "TAMPER", "HEADER_REQUEST", "STALL_CUTOFF", "TOKEN_CAP", "NEAR_MISS_PLATEAU", "ATTEMPT_CAP",
 ]  # fmt: skip
 MAX_DETAIL = 6000  # characters of what a check said
 _CUT = "\n... [the middle is left out]\n"
@@ -212,7 +202,7 @@ def _bytes(data: str | bytes) -> bytes:
 @dataclass(frozen=True)
 class WorkerRequest:
     """One turn. `max_output_tokens` is what is left of the cap; the worker's model call must not
-    ask for more. `last_detail` is what the host's check said of `work.cpp` as it stands."""
+    ask for more. `last_detail` is feedback on the previous attempt."""
 
     sandbox: WorkerSandbox
     attempt: int
@@ -225,6 +215,8 @@ class WorkerRequest:
 class WorkerTurn:
     output_tokens: int
     header_request: HeaderChangeRequest | None = None
+    unused_reason: str = ""
+    has_transient: bool = False
 
 
 @dataclass(frozen=True)
@@ -340,6 +332,18 @@ class SandboxSession:
     def _is_progress(self, gain: float) -> bool:
         return gain > self.limits.min_ratio_delta - 1e-9
 
+    def _submission(self, seen: dict[bytes, CheckResult]) -> tuple[bytes, CheckResult]:
+        try:
+            source = self.sandbox.read_submission()
+        except SourceRefused as error:
+            return b"", CheckResult(0.0, detail=str(error))
+        digest = hashlib.sha256(source).digest()
+        if digest not in seen:
+            seen[digest] = run_check(self.check_fn, source)
+            if seen[digest].is_complete and not seen[digest].verified:
+                self.tried.append(digest.hex())
+        return source, seen[digest]
+
     def _is_plateau(self, start: float, stalls: int) -> bool:
         level = self.limits.plateau_threshold
         if not self.limits.handoff_on_plateau or self.best < level:
@@ -356,24 +360,24 @@ class SandboxSession:
             self.attempts += 1
             turn = self._turn(detail)
             self.tokens += turn.output_tokens
-            try:
-                source = self.sandbox.read_submission()
-            except SourceRefused as error:
-                source, check = b"", CheckResult(0.0, detail=str(error))  # a stall
+            if turn.unused_reason:
+                source = self.best_source
+                note = f"Your last reply was not used: {turn.unused_reason}."
+                check = CheckResult(
+                    self.best, detail=clip_detail(f"{note}\n{detail}"), is_transient=turn.has_transient,
+                )
             else:
-                digest = hashlib.sha256(source).digest()
-                if digest not in seen:  # the same source is not compiled twice
-                    seen[digest] = run_check(self.check_fn, source)
-                    if seen[digest].is_complete and not seen[digest].verified:
-                        self.tried.append(digest.hex())
-                check = seen[digest]
-            self.has_transient |= not check.is_complete
+                source, check = self._submission(seen)
+            self.has_transient |= turn.has_transient or not check.is_complete
             detail = check.detail
             self.sandbox.verify_integrity()  # again, before anything is accepted
             self.history.append(check.match_ratio)
             if check.match_ratio > self.best:
                 self.best, self.best_source = check.match_ratio, source
                 self.best_check = check
+            elif check.match_ratio < self.best:
+                self.sandbox.write_work(self.best_source)
+                detail = f"Previous edit regressed and was reverted. Its diagnostic:\n{detail}"
             if check.match_ratio > mark and self._is_progress(check.match_ratio - mark):
                 stalls, mark = 0, check.match_ratio
             else:

@@ -202,7 +202,10 @@ def _drip_refused() -> bool:
     started = time.monotonic()
     with mock_server(slow) as mock:
         result = run_local_session(mock, HostCheck(is_gullible=True), timeout_s=0.3)
-    return result.outcome == "STALL_CUTOFF" and time.monotonic() - started < 5
+    return (
+        result.outcome == "STALL_CUTOFF" and len(mock.asked) == 2 and result.has_transient
+        and not result.tried and time.monotonic() - started < 5
+    )
 
 
 def _big_list_refused() -> bool:

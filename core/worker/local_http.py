@@ -39,7 +39,7 @@ class EndpointRefused(ValueError):
 
 class LocalServerError(RuntimeError):
     """A request that brought no usable answer. `kind` is `offline`, `timeout`, `busy`, `redirect`,
-    `http`, `too_large` or `protocol`. `tokens` are those of a reply that is too large, or 0 if it
+    `http`, `too_large`, `model` or `protocol`. `tokens` are those of a reply that is too large, or 0 if it
     was not read to its end."""
 
     def __init__(
@@ -175,6 +175,12 @@ class LocalServerStatus(Record):
     models: tuple[str, ...] = ()
     error: str | None = None
     warnings: tuple[str, ...] = ()  # of a server that answers, but may work badly
+
+
+def validate_local_model(status: LocalServerStatus, model: str) -> None:
+    """An empty inventory gives no evidence against a configured model."""
+    if status.models and model not in status.models:
+        raise LocalServerError("model", f"model {model!r} is not listed by the local server")
 
 
 def list_local_models(config: LocalModelConfig, *, timeout_s: float = PROBE_S) -> tuple[str, ...]:

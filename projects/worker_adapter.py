@@ -90,7 +90,7 @@ class WorkerTools:
             raise ToolRefused(f"{name}: {error}") from None
 
 
-type ModelRunner = Callable[[WorkerTools, TurnContext], int]  # returns its output tokens
+type ModelRunner = Callable[[WorkerTools, TurnContext], int | WorkerTurn]
 type Verifier = Callable[[FunctionTask, bytes], CheckResult]
 
 
@@ -168,14 +168,16 @@ class SandboxedWorker:
             tuple(request.sandbox.manifest.sealed),
         )  # fmt: skip
         try:
-            tokens = self._runner(WorkerTools(turn), context)
+            result = self._runner(WorkerTools(turn), context)
         finally:
             turn.is_open = False  # a tool that the runner kept does nothing any more
+        result = result if isinstance(result, WorkerTurn) else WorkerTurn(result)
+        tokens = result.output_tokens
         if type(tokens) is not int or tokens < 0:
             raise ValueError(f"bad output token count {tokens!r}")
         if tokens > allowed:  # after the call: the session ends without a match
             raise TokenBudgetError(f"{tokens} output tokens where {allowed} were allowed")
-        return WorkerTurn(tokens, turn.header_request)
+        return WorkerTurn(tokens, turn.header_request, result.unused_reason, result.has_transient)
 
 
 # --- a script in the place of a model ----------------------------------------------------------

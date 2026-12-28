@@ -2,7 +2,7 @@
 
 Pass make_command_worker((absolute_client, ...)) as worker= to wave_hooks. The
 client gets one UTF-8 JSON object on stdin (system, prompt, max_tokens) and
-returns {"source": "...", "tokens": N} on stdout. Count reasoning in N.
+returns tokens plus source, header_request or both on stdout. Count reasoning in tokens.
 The client gets a private working directory. SandboxExec owns its lifetime
 and does not provide OS access control. As with the HTTP client, the model's
 output is untrusted and only the host can score it.
@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from core.cleanroom import assert_clean_room_path
+from core.schema import HeaderChangeRequest
 from core.exec_lint import starts_shell
 from core.worker.sandbox import SessionLimits, TamperError
 from core.worker.sandbox_exec import SandboxExec
@@ -89,12 +90,19 @@ def _answer(raw: bytes, limit: int) -> Reply:
         obj = json.loads(raw.decode("utf-8"))
     except (ValueError, RecursionError) as exc:
         raise LocalServerError("protocol", "bad command JSON") from exc
-    if not isinstance(obj, dict) or set(obj) != {"source", "tokens"}:
-        raise TamperError("worker may return only source and tokens")
-    text, tokens = obj["source"], obj["tokens"]
-    if not isinstance(text, str) or type(tokens) is not int or tokens < 1:
+    if not isinstance(obj, dict) or "tokens" not in obj or obj.keys() - {"source", "header_request", "tokens"}:
+        raise TamperError("worker may return only source, header_request and tokens")
+    tokens = obj.pop("tokens")
+    text = obj.get("source", "")
+    if not obj or not isinstance(text, str) or type(tokens) is not int or tokens < 1:
         raise LocalServerError("protocol", "invalid command reply")
+    if "header_request" in obj:
+        try:
+            HeaderChangeRequest.from_json(obj["header_request"])
+        except ValueError as error:
+            raise TamperError("invalid header_request") from error
+        text += json.dumps(obj["header_request"], ensure_ascii=False)
     tokens = max(tokens, (len(text.encode("utf-8", "replace")) + 7) // 8)
     if tokens > limit:
         raise LocalServerError("too_large", "command exceeded token cap", tokens=tokens)
-    return Reply(json.dumps({"source": text}), tokens)
+    return Reply(json.dumps(obj), tokens)

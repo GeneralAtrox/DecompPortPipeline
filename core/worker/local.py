@@ -21,6 +21,7 @@ from dataclasses import dataclass
 
 from core.cleanroom import FORBIDDEN_REPOS, MARKER, CleanRoomViolation
 from core.cleanroom import assert_clean_room_path, refuse_forbidden_names
+from core.schema import HeaderChangeRequest
 from core.wave.orch_support import RateLimitError
 from core.wave.orch_types import FunctionTask
 from core.worker.sandbox import WorkerRequest, WorkerTurn
@@ -37,6 +38,7 @@ from core.worker.local_http import (
     check_ollama_runtime as check_ollama_runtime,
     list_local_models as list_local_models,
     probe_local_server as probe_local_server,
+    validate_local_model as validate_local_model,
 )
 from matching.dossier import MAX_DOSSIER_BYTES
 from projects.worker_adapter import TARGET_LISTING, SandboxedWorker, TurnContext, WorkerTools, clip_detail
@@ -52,7 +54,10 @@ SYSTEM_PROMPT = f"""\
 You write C++ that has to compile to exactly the bytes of one function of an old program.
 Reply with ONLY the whole new content of {WORK_FILE} in one ```cpp block: its #include lines as they \
 are, and the implementation of the requested function. No explanation.
-(A JSON object {{"source": "..."}} with nothing else in it is accepted too.)
+Alternatively return JSON {{"source": "..."}}. If a shared header needs changing, return
+{{"header_request": {{"request_id":"...", "unit":"...", "function":"...", "kind":"add_struct_field",
+"target_type":"...", "proposed_c_decl":"...", "byte_offset":"0x...", "evidence":[{{"build_id":"...",
+"va":"0x...", "insn":"..."}}]}}}}. Use actual evidence. Other kinds: fix_vtable_slot, decl_count_window.
 
 Rules:
 - Prefer the methods, members and types that the headers already have, and the idioms of the matched \
@@ -112,9 +117,21 @@ def strip_thinking(text: str) -> str:
     return kept.rpartition("</think>")[2]
 
 
+@dataclass(frozen=True)
+class _Edit:
+    source: str | None = None
+    header: HeaderChangeRequest | None = None
+    reason: str = ""
+    truncated: bool = False
+
+
 def extract_source(text: str) -> tuple[str | None, str]:
-    """(source, "") or (None, why there is none). The last closed C++ block counts, since a draft
-    may stand before it."""
+    """The last closed source block, or the reason no source was supplied."""
+    edit = _extract(text)
+    return edit.source, edit.reason or ("" if edit.source else "header request only")
+
+
+def _extract(text: str) -> _Edit:
     text = strip_thinking(text).replace("\r\n", "\n").strip()
     if text.startswith("{"):
         return _payload(text)
@@ -131,21 +148,31 @@ def extract_source(text: str) -> tuple[str | None, str]:
         else:
             lines.append(line)
     if label in _BLOCKS:
-        return None, "its last code block was not closed"
+        return _Edit(reason="its last code block was not closed", truncated=True)
     if not found[1].strip():
-        return None, "it held no ```cpp block"
-    return _payload(found[1]) if found[0] == "json" else (found[1] + "\n", "")
+        return _Edit(reason="it held no ```cpp block")
+    return _payload(found[1]) if found[0] == "json" else _Edit(found[1] + "\n")
 
 
-def _payload(text: str) -> tuple[str | None, str]:
+def _payload(text: str) -> _Edit:
     try:
         data = json.loads(text)
     except (ValueError, RecursionError):
-        return None, "its JSON can't be read"
-    if not isinstance(data, dict) or set(data) != {"source"} or not isinstance(data["source"], str):
-        return None, 'its JSON may hold "source" and nothing else; no other file can be written'
-    source = data["source"].encode("utf-8", "replace").decode("utf-8")
-    return (source, "") if source.strip() else (None, "its source is empty")
+        return _Edit(reason="its JSON can't be read", truncated=not text.rstrip().endswith("}"))
+    if not isinstance(data, dict) or not data or data.keys() - {"source", "header_request"}:
+        return _Edit(reason="only source and header_request are allowed")
+    source = data.get("source")
+    if "source" in data and (not isinstance(source, str) or not source.strip()):
+        return _Edit(reason="invalid source")
+    try:
+        header = HeaderChangeRequest.from_json(data["header_request"]) if "header_request" in data else None
+        if header:
+            refuse_clean_room_text(json.dumps(header.to_json(), ensure_ascii=False))
+        if source:
+            source = source.encode("utf-8", "replace").decode("utf-8")
+    except (ValueError, OSError):
+        return _Edit(reason="invalid header request")
+    return _Edit(source, header)
 
 
 _WORDS = FORBIDDEN_REPOS - {"melee", "tp"}  # those two are ordinary names in a game's code
@@ -198,18 +225,15 @@ def listing_window(listing: str, feedback: str, limit: int = MAX_LISTING) -> str
 
 
 class CompletionRunner:
-    """A `ModelRunner`: one request for each turn. `_notes` says why a function's last reply was not
-    used, which the host's check can't know."""
+    """One request per turn. Retry feedback belongs to the session, never to the wave."""
 
     def __init__(self, complete: Callable[[str, int], Reply], max_turns: int) -> None:
         self._complete, self._max_turns = complete, max_turns
-        self._notes: dict[str, str] = {}
 
-    def __call__(self, tools: WorkerTools, context: TurnContext) -> int:
-        note = self._notes.get(context.fn_id, "") if context.attempt > 1 else ""
+    def __call__(self, tools: WorkerTools, context: TurnContext) -> int | WorkerTurn:
         if context.attempt > self._max_turns:
-            return 0  # nothing new is a stall, so the session goes on to 6D
-        question = self._question(tools, context, note)
+            return WorkerTurn(0, unused_reason="turn limit reached")
+        question = self._question(tools, context)
         refuse_clean_room_text(question)
         try:
             reply = self._complete(question, context.max_output_tokens)
@@ -218,32 +242,39 @@ class CompletionRunner:
                 raise RateLimitError(str(error), error.retry_after_s) from error
             if error.kind != "timeout":
                 raise
-            self._notes[context.fn_id] = "it took too long; think less"
-            return 0
-        source, why = extract_source(reply.text)
-        try:
-            refuse_clean_room_text(source or "")
-        except OSError:  # CleanRoomViolation is one
-            source, why = None, "it named a file that may not be used"
-        if source is not None:
-            tools.write_work(source)
-        elif reply.is_cut:
-            why += " (cut at the token limit)"
-        self._notes[context.fn_id] = why
+            return WorkerTurn(0, unused_reason="it took too long", has_transient=True)
+        edit = _extract(reply.text)
+        if edit.reason:
+            reason = edit.reason + (" (cut at the token limit)" if reply.is_cut else "")
+            return WorkerTurn(reply.tokens, unused_reason=reason, has_transient=reply.is_cut or edit.truncated)
+        if edit.source is not None:
+            try:
+                refuse_clean_room_text(edit.source)
+            except OSError:
+                return WorkerTurn(reply.tokens, unused_reason="it named a file that may not be used")
+            tools.write_work(edit.source)
+        if edit.header:
+            tools.request_header_change(edit.header)
         return reply.tokens
 
-    def _question(self, tools: WorkerTools, context: TurnContext, note: str) -> str:
+    def _question(self, tools: WorkerTools, context: TurnContext) -> str:
         dossier = tools.read_text("dossier.md")
         parts = [
             f"Function: {context.fn_id}",
             dossier.encode("utf-8")[:MAX_DOSSIER_BYTES].decode("utf-8", "ignore"),
             f"{WORK_FILE} as it stands:\n```cpp\n{tools.read_text(WORK_FILE)}\n```",
         ]
+        for name, language in (("lean_context.h", "cpp"), ("reference.asm", "asm")):
+            if name in context.sealed_files:
+                raw = tools.read_text(name).encode("utf-8")
+                if shown := raw[:MAX_LISTING].decode("utf-8", "ignore").strip():
+                    parts.append(f"{name}:\n```{language}\n{shown}\n```")
         if context.attempt > 1 or context.last_detail:
-            if note:
-                parts.append(f"Your last reply was not used: {note}.")
             said = clip_detail(context.last_detail, MAX_FEEDBACK) or "it does not match"
-            parts.append(f"The checker on this {WORK_FILE}:\n{said}")
+            if said.startswith(("Previous edit regressed", "Your last reply was not used")):
+                parts.append(said)
+            else:
+                parts.append(f"The checker on this {WORK_FILE}:\n{said}")
             if TARGET_LISTING in context.sealed_files and _OMITTED in dossier:
                 if shown := listing_window(tools.read_text(TARGET_LISTING), said):
                     parts.append(f"{TARGET_LISTING} around what differs:\n```asm\n{shown}\n```")
