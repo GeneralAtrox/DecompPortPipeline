@@ -139,7 +139,8 @@ def allocation_candidate(seq):
 
 
 def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=None):
-    """Resolve external calls and explicitly permitted data displacements."""
+    """Resolve external references. Tail entries are names or (name, opcode offset)."""
+    pending = {t for t in tails if isinstance(t, tuple)}
     if data_offsets is None:
         data_offsets = {"_guard": (0,)}
     literals = {} if literals is None else literals
@@ -180,7 +181,12 @@ def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=No
         if not 0 < dest <= 0xffffffff:
             raise ValueError("invalid target")
         if r.kind == "IMAGE_REL_I386_REL32":
-            opcode = 0xe9 if sym.name in tails else 0xe8
+            site = (sym.name, off-1)
+            opcode = 0xe9 if sym.name in tails or site in pending else 0xe8
+            if site in pending:
+                if sym.section_index is not None:
+                    raise ValueError("invalid recursive reference")
+                pending.remove(site)
             if not off or buf[off-1] != opcode or sym.name in data_offsets or r.addend:
                 raise ValueError("unexpected call")
             dest -= address + off + 4
@@ -191,6 +197,6 @@ def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=No
             raise ValueError("unexpected data reference")
         struct.pack_into("<I", buf, off, dest & 0xffffffff)
         used.add(sym.name)
-    if used != set(targets) or checked != set(literals):
+    if pending or used != set(targets) or checked != set(literals):
         raise ValueError("unused binding")
     return bytes(buf)

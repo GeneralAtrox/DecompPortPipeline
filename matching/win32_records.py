@@ -172,10 +172,10 @@ def _stream(s, shape, table, root, expr, tg, offsets):
     return "stream", src, tg, offsets, ()
 
 
-def _filtered(s, table):
+def _filter_parts(s, table, receiver):
     root = _absolute(s[0], 1)
     mode, index = (s[k].operands[0] for k in (1, 4))
-    field = _field(s[10], 1, "ecx")
+    field = _field(s[10], 1, receiver)
     if not root or field is None or table.count < 2:
         return
     for op, width in ((mode, 4), (index, 1)):
@@ -189,13 +189,22 @@ def _filtered(s, table):
     if any(op.type != 2 for op in values) or s[-1].op_str not in ("", "4"):
         return
     cond = " || ".join(f"type == {op.imm}" for op in values[1:])
+    decl = (table.record() + f"struct Root {{ {table.fields()} {_pad(a-table.end, 'gap')}unsigned mode; "
+            f"{_pad(b-a-4, 'after')}unsigned char index; }};\n" + 'extern "C" Root *root;\n')
+    guard = (f"    if (root->mode > {values[0].imm}) {{\n"
+             "        Record *p = &root->items[!root->index];\n"
+             f"        if (p && ({cond})) ")
+    return root, field, decl, guard
+
+
+def _filtered(s, table):
+    parts = _filter_parts(s, table, "ecx")
+    if not parts:
+        return
+    root, field, decl, guard = parts
     args = "int" if s[-1].op_str else ""
-    src = (table.record() + f"struct Root {{ {table.fields()} {_pad(a-table.end, 'gap')}unsigned mode; "
-           f"{_pad(b-a-4, 'after')}unsigned char index; }};\n" + 'extern "C" Root *root;\n'
-           f"struct Self {{ {_pad(field)}int type; int run({args}); }};\n"
-           f"int Self::run({args}) {{\n    if (root->mode > {values[0].imm}) {{\n"
-           "        Record *p = &root->items[!root->index];\n"
-           f"        if (p && ({cond})) return 1;\n    }}\n    return 0;\n}}\n")
+    src = (decl + f"struct Self {{ {_pad(field)}int type; int run({args}); }};\n"
+           f"int Self::run({args}) {{\n{guard}return 1;\n    }}\n    return 0;\n}}\n")
     return "filtered", src, {"_root": root}, {"_root": (0,)}, ()
 
 

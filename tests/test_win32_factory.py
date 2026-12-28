@@ -133,3 +133,15 @@ def test_recursive_call_must_resolve_to_entry(image):
     sites[0].target_name = "_run"
     with pytest.raises(ValueError):
         wf.link_body(b"", 256, {"_run": 256}, data_offsets={"_run": (0,)})
+
+
+def test_same_target_called_then_tail_jumped(image):
+    body, sites, targets = image
+    body.data = body.data[:-1] + bytes.fromhex("e900000000")
+    sites.append(Obj(offset=12, target_name="_allocate", addend=0, kind="IMAGE_REL_I386_REL32"))
+    linked = wf.link_body(b"", 256, targets, tails=(("_allocate", 11),))
+    assert struct.unpack_from("<i", linked, 7)[0] == 128 - 267
+    assert struct.unpack_from("<i", linked, 12)[0] == 128 - 272
+    for tails in [(), ("_allocate",), (("_allocate", 6),), (("_allocate", 11), ("_allocate", 16))]:
+        with pytest.raises(ValueError):
+            wf.link_body(b"", 256, targets, tails=tails)
