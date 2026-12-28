@@ -70,3 +70,39 @@ def saved_constant(text, code):
     match = re.fullmatch(r"\s*int me_X(\([^()]*\)) \{\s*int (t\d+);\s*return \2;\s*\}\s*", text)
     if match:
         yield f"void me_X{match[1]} {{\n  int local = {assign[3]};\n}}\n"
+
+
+def compared_results(text):
+    """Separate integer calls from comparison operands that might be hoisted."""
+    if "call_result" in text:
+        return
+    returns = {m["name"] for m in _PROTO.finditer(text) if m["result"] == "int"}
+    pattern = re.compile(
+        r"^  if \(((fn\d*_[a-f0-9]+)\((?:[^();\n]|\([^();\n]*\))*\))"
+        r" (?=[!=<>]=? )", re.M)
+    sites = [m for m in pattern.finditer(text) if m[2] in returns]
+    if not sites:
+        return
+    combined = text
+    for i, m in reversed(list(enumerate(sites))):
+        var = f"call_result{i}"
+        replacement = f"  int {var} = {m[1]};\n  if ({var} "
+        combined = combined[:m.start()] + replacement + combined[m.end():]
+        if 1 < len(sites) <= 5:
+            yield text[:m.start()] + replacement + text[m.end():]
+    yield combined
+
+
+def indexed_call_base(text):
+    """Fold a four-byte element offset into a returned base before field access."""
+    pattern = re.compile(
+        r"\(\(struct (S_\w+) \*\)(fn\d*_[a-f0-9]+\([^();\n]*\))\)"
+        r"->(m[a-f0-9]+)\[([at]\d+)\]")
+    for m in pattern.finditer(text):
+        typ, call, member, index = m.groups()
+        if not re.search(rf"^struct {typ} \{{ [^}}]*\bint {member}\[\d+\];", text, re.M):
+            continue
+        if not re.search(rf"\bint {index}\b", text):
+            continue
+        ptr = f"((struct {typ} *)({index} * 4u + (unsigned int){call}))"
+        yield text[:m.start()] + f"{ptr}->{member}[0]" + text[m.end():]
