@@ -177,6 +177,25 @@ def test_ground_b_mwcc_halfword_sda21_requires_an_appropriate_instruction():
         obj(0x48000001)
 
 
+@pytest.mark.plant
+def test_elf_loader_normalizes_valid_ppc32_halfword_sda21_and_rejects_bad_sites():
+    from formats.elf import parse_elf_object
+
+    def build(word, relocs=((2, "x", 109, 0),), flags=6):
+        sec = Sec(".text" if flags & 4 else ".data", struct.pack(">I", word), flags, relocs)
+        return parse_elf_object(elf_file([sec], [Sym("f", 1, is_function=bool(flags & 4)), Sym("x", 0)]))
+
+    site, = build(0x80600000).relocs_by_section[1]
+    assert (site.kind, site.offset) == ("R_PPC_EMB_SDA21", 0)
+    for bad in (
+        lambda: build(0x48000001),
+        lambda: build(0x80600000, ((0, "x", 109, 0), (2, "x", 109, 0))),
+        lambda: build(0x80600000, ((2, "x", 109, 0),), flags=2),
+    ):
+        with pytest.raises(FormatError, match="invalid or overlapping relocation"):
+            bad()
+
+
 @pytest.fixture(scope="module")
 def ground_b():
     needs(SKIES_ROOT, SDK_ROOT)

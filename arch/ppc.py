@@ -81,6 +81,20 @@ def instruction_offset_ok(kind: str, offset: int) -> bool:
     return True
 
 
+def normalize_ppc_sda21(
+    rows: list[tuple[int, str, int, int]], code: bytes, *, linked: bool
+) -> list[tuple[int, str, int, int]]:
+    """MWCC GC 1.2.5 records R_PPC_EMB_SDA21 at the low halfword (+2); align valid code sites."""
+    normalized = []
+    for offset, kind, index, addend in rows:
+        if kind == "R_PPC_EMB_SDA21" and offset % 4 == 2 and 2 <= offset <= len(code) - 2:
+            word = int.from_bytes(code[offset - 2 : offset + 2], "big")
+            if compatible_instruction(kind, word, linked=linked):
+                offset -= 2
+        normalized.append((offset, kind, index, addend))
+    return normalized
+
+
 def compatible_instruction(kind: str, word: int, *, linked: bool = True) -> bool:
     """Can this instruction encode the address named by the relocation?"""
     opcode, ra = word >> 26, word >> 16 & 31

@@ -113,3 +113,20 @@ def test_initializer_cycle_terminates_without_proving_a_missing_extent():
     record = parse_coff_object(coff_object([caller, loop], symbols)).slice_symbol("_f")
     assert record.relocs[0].target_relocs[0].target_kind == "unexpanded"
     assert not verify_slice(record, record).verified
+
+
+@pytest.mark.plant
+def test_linked_target_accepts_address_proven_startup_thunk():
+    target, compiled = _initializer("_$E50"), _initializer("_$E52")
+    t_site, c_site = target.relocs[0], compiled.relocs[0]
+    linked = replace(
+        target, linked=True,
+        relocs=(replace(t_site, target_name="0x00401050", is_local=False, target_section=None),),
+    )
+    stated = replace(compiled, relocs=(replace(c_site, target_name="_$E_00401050"),))
+    assert verify_slice(linked, stated).verified
+    wrong_va = replace(compiled, relocs=(replace(c_site, target_name="_$E_00401060"),))
+    unproven = replace(compiled, relocs=(replace(c_site, target_name="_$E3"),))
+    bad_body = replace(compiled, relocs=(replace(c_site, target_name="_$E_00401050", target_relocs=()),))
+    for bad in (wrong_va, unproven, bad_body):
+        assert not verify_slice(linked, bad).verified

@@ -13,6 +13,7 @@ from elftools.elf import enums
 from elftools.elf.elffile import ELFFile
 
 from arch import ArchError, get_adapter, has_adapter
+from arch.ppc import normalize_ppc_sda21
 from core.schema import RelocSite
 from formats.archive import archive_members
 from formats.base import (
@@ -253,10 +254,7 @@ class _ElfReader:
                 raise FormatError(f"invalid or overlapping relocation at {section.name}+{min(bad):#x}")
 
     def in_section(self, rows: list[Row], section: SectionView) -> list[tuple[int, str, int, int]]:
-        """Rows with offsets from the start of the section they change, and with their addends.
-
-        Normalize PC-relative addends to distances from the symbol.
-        """
+        """Section-relative offsets and addends, with PC-relative bias and GC 1.2.5 SDA21 aligned."""
         if self.header.e_type != "ET_REL":
             rows = [(va - section.va, *rest) for va, *rest in rows]
         if self.arch in SH_ARCHES.values():
@@ -266,6 +264,8 @@ class _ElfReader:
             addends = implicit_addends(self.arch, self.endian, section.data, places)
             rows = [(*place, addend) for place, addend in zip(places, addends)]
         if section.executable:
+            if self.arch == "ppc_32_be":
+                rows = normalize_ppc_sda21(rows, section.data, linked=self.header.e_type != "ET_REL")
             rows = [(*row[:3], row[3] + _PCREL_BIAS.get(row[1], 0)) for row in rows]
         return rows
 

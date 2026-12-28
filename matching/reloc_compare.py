@@ -231,11 +231,14 @@ class RelocComparer:
         c_name = without_local_index(compiled.target_name)
         t_address, c_address = stated_address(t_name), stated_address(c_name)
         left, right = _INIT.fullmatch(t_name), _INIT.fullmatch(c_name)
+        linked_address = t_address is not None and c_address is not None and not (left and right)
         # A cycle, depth cutoff or older slice supplies no extent for this addend.
-        if (left or right) and "unexpanded" in kinds:
+        if (left or right) and not linked_address and "unexpanded" in kinds:
             return "unproven: " + wrong
         numbered_code = "code" in kinds and (left or right)
-        if (left or right) and (numbered_code or any(n.startswith(("_$S", "_$E")) for n in (t_name, c_name))):
+        if (left or right) and not linked_address and (
+            numbered_code or any(n.startswith(("_$S", "_$E")) for n in (t_name, c_name))
+        ):
             # The loader expands local bodies and slots. Numbering alone proves
             # nothing, and equal writable variables are not initializer slots.
             if not (left and right and left[1] == right[1] and target.is_local and compiled.is_local
