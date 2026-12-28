@@ -104,10 +104,17 @@ def constants(words: list[int], first: int = 0) -> Iterator[Constant]:
     two, so this is what the code most probably means, not a proof."""
     if first == 0 and (guarded := guarded_address(words)) is not None:
         yield guarded
+    split = {}
     live: dict[int, tuple[int, int]] = {}
     for at, word in enumerate(words, first):
         op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
-        if rs in live and (op in (8, 9, 13, 24, 25) or op in MEMORY):
+        if not first and op == 15 and at and words[at-1] >> 26 in (4, 5):
+            pair = split_arm_address(words, at)
+            if pair:
+                split[pair.low // 4] = pair
+        if at in split:
+            yield split[at]
+        elif rs in live and (op in (8, 9, 13, 24, 25) or op in MEMORY):
             place, high = live[rs]
             value = high | word & 0xFFFF if op == 13 else (high + low16(word)) & 0xFFFFFFFF
             yield Constant(4 * place, 4 * at, value, op in MEMORY)
@@ -156,3 +163,54 @@ def guarded_address(words: list[int]) -> Constant | None:
         if word >> 21 or word & 63 not in (0, 2, 3) or written(word) == reg:
             break
     return None
+
+
+def split_arm_address(words: list[int], high: int) -> Constant | None:
+    """Recover a delay-slot LUI shadowed by a second LUI on fallthrough.
+
+    Both arms build separate addresses in the same register. The first arm
+    must jump past the second low half. Reject alternate entries, computed
+    jumps and writes on the taken path. A direct call can consume the
+    address in its delay slot before transferring control.
+    """
+    if not 1 <= high < len(words) - 1:
+        return None
+    guard, upper, shadow = words[high-1:high+2]
+    if guard >> 26 not in (4, 5) or flow(guard) != "branch":
+        return None
+    reg = upper >> 16 & 31
+    if upper >> 21 != 15 << 5 or reg in (0, RA) or shadow >> 16 != upper >> 16:
+        return None
+    start = high + low16(guard)
+    if not high + 4 <= start < len(words):
+        return None
+    skip = start - 2
+    if words[start-1] == 0 and words[skip] >> 16 != 0x1000:
+        skip -= 1
+    if skip <= high + 1 or words[skip] >> 16 != 0x1000 or flow(words[skip+1]):
+        return None
+    for low in range(start, min(start + 3, len(words))):
+        w = words[low]
+        if w >> 26 == 9 and w >> 21 & 31 == reg and w >> 16 & 31 == reg:
+            break
+        if w >> 26 == 3:
+            if low + 1 >= len(words) or words[low+1] >> 16 != (9 << 10 | reg << 5 | reg):
+                return None
+        elif not (w >> 26 == 9 or (w >> 26 == 0 and w & 63 == 0 and is_valid(w))):
+            return None
+        if written(w) == reg:
+            return None
+    else:
+        return None
+    if not low < skip + 1 + low16(words[skip]) < len(words):
+        return None
+    for i, w in enumerate(words):
+        kind = flow(w)
+        if kind in ("jump", "computed") or (kind == "call" and w >> 26 != 3):
+            return None
+        if kind in ("branch", "goto") and i != high-1 and skip + 1 <= i+1+low16(w) <= low:
+            return None
+        if i in (high-2, skip-1) and kind:
+            return None
+    value = (((upper & 0xffff) << 16) + low16(words[low])) & 0xffffffff
+    return Constant(high * 4, low * 4, value, False)
