@@ -344,10 +344,10 @@ def main(argv: list[str] | None = None) -> int:
         from core.function_mapping import run_map_functions
 
         if args.plant:
-            from core.indexed_plants import run_plants
+            from core.indexed_plants import run_plants as run_indexed_plants
             from core.onboard_gates import print_gates
             with plant_run():
-                return print_gates({"indexed inputs": run_plants()}, "map-functions --plant")
+                return print_gates({"indexed inputs": run_indexed_plants()}, "map-functions --plant")
         if not args.project:
             mapping.error("give --project or --plant")
         return run_map_functions(args.project, args.runtime_evidence)
