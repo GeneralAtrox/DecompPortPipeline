@@ -197,22 +197,22 @@ def listing_window(listing: str, feedback: str, limit: int = MAX_LISTING) -> str
     return "\n".join(found)
 
 
-class _LocalRunner:
+class CompletionRunner:
     """A `ModelRunner`: one request for each turn. `_notes` says why a function's last reply was not
     used, which the host's check can't know."""
 
-    def __init__(self, config: LocalModelConfig) -> None:
-        self._config = config
+    def __init__(self, complete: Callable[[str, int], Reply], max_turns: int) -> None:
+        self._complete, self._max_turns = complete, max_turns
         self._notes: dict[str, str] = {}
 
     def __call__(self, tools: WorkerTools, context: TurnContext) -> int:
         note = self._notes.get(context.fn_id, "") if context.attempt > 1 else ""
-        if context.attempt > self._config.max_turns:
+        if context.attempt > self._max_turns:
             return 0  # nothing new is a stall, so the session goes on to 6D
         question = self._question(tools, context, note)
         refuse_clean_room_text(question)
         try:
-            reply = chat(self._config, question, context.max_output_tokens)
+            reply = self._complete(question, context.max_output_tokens)
         except LocalServerError as error:
             if error.kind in ("offline", "busy"):  # waited for, and then the wave ends
                 raise RateLimitError(str(error), error.retry_after_s) from error
@@ -256,7 +256,12 @@ def make_local_worker(config: LocalModelConfig) -> Callable[[FunctionTask, Worke
     if not config.model.strip():
         raise ValueError("a worker needs the name of a model")
     refuse_clean_room_text(config.model)
-    worker = SandboxedWorker(_LocalRunner(config), max_output_tokens=config.max_tokens)
+    return completion_worker(lambda question, limit: chat(config, question, limit), config.max_turns, config.max_tokens)
+
+
+def completion_worker(complete: Callable[[str, int], Reply], turns: int, tokens: int):
+    """Share the prompt, answer policy and session accounting across transports."""
+    worker = SandboxedWorker(CompletionRunner(complete, turns), max_output_tokens=tokens)
 
     def turn(task: FunctionTask, request: WorkerRequest) -> WorkerTurn:
         try:

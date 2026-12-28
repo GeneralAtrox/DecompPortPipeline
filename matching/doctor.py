@@ -15,6 +15,7 @@ from core.schema import FastVerifyResult
 from matching.cxx_source import SourceError
 from matching.cxx_types import TypedFunction
 from matching.doctor_evidence import Evidence
+from matching.doctor_rules_mips import MIPS_RULES, is_ee
 from matching.doctor_rules_msvc7 import LTCG_RULE, MODERN_RULES
 from matching.doctor_rules_ppc import PPC_RULES
 from matching.doctor_rules_x86 import X86_RULES, Rule
@@ -91,8 +92,8 @@ def rules_for(arch: str, compiler: str, *, ltcg: bool = False) -> tuple[Rule, ..
     compiler = compiler.lower()
     if arch in ("ppc_xenon_be", "ppc_32_be") and compiler.startswith(("x360_", "xenon_", "msvc_xenon")):
         return MODERN_RULES
-    if arch in ("mips_32_le", "mips_r5900") and compiler.startswith("mwps2_"):
-        return tuple(r for r in PPC_RULES if r.shape in {"reg-swap", "exit-order", "r_store_via_ref", "minmax"})
+    if is_ee(arch, compiler):
+        return MIPS_RULES
     version = re.match(r"msvc(\d+)", compiler)
     if arch in ("x86_32", "x86_64") and version and int(version[1]) >= 7:
         base = X86_RULES if arch == "x86_32" else ()

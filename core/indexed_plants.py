@@ -112,6 +112,7 @@ def run_plants():
         rejected("callee stack pop", lambda: check_member(member, row, wrong, 0x401000))
         for ee in (True, False):
             _compiled_controls(root, ee, faults, controls)
+        _worker_controls(faults, controls)
     return PlantReport(len(faults), tuple(k for k, v in faults.items() if not v),
                        len(controls), tuple(k for k, v in controls.items() if not v))
 
@@ -163,6 +164,7 @@ def _compiled_controls(root, ee, faults, controls):
     hooks.subtier_6d(spec.task, wrong, miss)
     controls[compiler + " 6D"] = metrics[name].get("compiler_runs", 0) > 0
     if ee:
+        _doctor_controls(backend, faults, controls)
         b = spec.builds[0]
         shifted = replace(b, program=replace(b.program, part="west"))
         bad = wave_hooks({name: replace(spec, builds=(shifted,))})
@@ -173,3 +175,76 @@ def _compiled_controls(root, ee, faults, controls):
         faults["wrong stack cleanup"] = not hooks.check(
             spec.task, source.replace("int CountEntries", "int __stdcall CountEntries").encode()
         ).verified
+
+
+# Each pair must be different real objects. The specified rule, on its own,
+# must close the second object against the first, including relocations.
+EE_PAIRS = {
+    "frame": ("int f(int a,int b)", "int x=a; int y=b; use(&x,&y); return x+y;",
+              "int y=b; int x=a; use(&x,&y); return x+y;"),
+    "width": ("int f(int x)", "return (unsigned short)x;", "return (short)x;"),
+    "float_conversion": ("unsigned f(float x)", "return (unsigned)(int)x;", "return (unsigned)x;"),
+    "operands": ("float f(float a,float b,float c)", "return a+(b+c);", "return a+b+c;"),
+    "branch": ("int f(int x,int y)", "if(x<=y) return y; return x;", "if(x>y) return x; return y;"),
+    "cursor": ("int f(int *p,int n)", "int s=0; for(int i=0;i<n;++i) s+=*p++; return s;",
+               "int s=0; for(int i=0;i<n;++i) s+=p[i]; return s;"),
+    "registers": ("int f(int a,int b)", "return (b+7)*(a+3);", "return (a+3)*(b+7);"),
+    "stores": ("void f(int *p,int x,int y)", "p[1]=y; p[0]=x;", "p[0]=x; p[1]=y;"),
+}
+
+
+def doctor_pair(backend, name, pair):
+    from matching.doctor import classify_diff, propose_rewrites
+    from matching.variant_compile import MatchGoal, judge_alone
+
+    given = dict(arch="mips_32_le", compiler="mwps2_3.0b52_030722", function="f")
+    head, target, draft = pair
+    prefix = 'extern "C" void use(int*,int*); extern "C" ' + head + " { "
+    goal = MatchGoal(backend.compile_one(prefix + target + " }"), "f")
+    source = prefix + draft + " }"
+    first = judge_alone(backend, goal, source)
+    found = classify_diff(first.report, source, **given) if first.report else []
+    candidates = propose_rewrites(source, [d for d in found if d.shape == "ee_" + name], **given)
+    winner = next((c.source for c in candidates if judge_alone(backend, goal, c.source).verified), "")
+    # A changed return (or an extra store) must still be rejected after repair.
+    wrong = winner.rsplit("}", 1)[0] + (" p[0]=42; }" if head.startswith("void") else " }")
+    if not head.startswith("void"):
+        wrong = wrong.replace("return ", "return 42 + ")
+    mutation = judge_alone(backend, goal, wrong) if winner else None
+    return bool(first.report and not first.verified and winner), bool(mutation and mutation.report and not mutation.verified)
+
+
+def _doctor_controls(backend, faults, controls):
+    for name, pair in EE_PAIRS.items():
+        controls["EE " + name], faults["EE " + name] = doctor_pair(backend, name, pair)
+
+
+def command_session(script, *, cap=100, timeout=10):
+    import sys
+    from core.orch_types import FunctionTask
+    from core.sandbox import CheckResult, SandboxSession, SessionLimits, WorkerSandbox
+    from core.worker_cli import make_command_worker
+
+    worker = make_command_worker((sys.executable, "-I", "-c", script), timeout_s=timeout)
+    sealed = {"dossier.md": "# f", "check.py": "# host", "lean_context.h": ""}
+    with WorkerSandbox(sealed, "int f(){return 0;}", key="command test") as sandbox:
+        def check(source):
+            return CheckResult(1, True) if source == b"int f(){return 7;}" else CheckResult(0)
+        return SandboxSession(sandbox, lambda req: worker(FunctionTask("f"), req), check,
+                              SessionLimits(output_token_cap=cap), CheckResult(0)).run()
+
+
+def _worker_controls(faults, controls):
+    import json
+
+    good = dict(source="int f(){return 7;}", tokens=10)
+    for label, answer in (
+        ("control", good), ("host file", good | {"check.py": ""}),
+        ("source escape", good | {"source": '#include "../file.h"'}),
+        ("over cap", good | {"tokens": 101}),
+    ):
+        result = command_session(f"print({json.dumps(answer)!r})")
+        if label == "control":
+            controls["command"] = result.accepted and result.output_tokens == 10
+        else:
+            faults[label] = result.outcome == ("TOKEN_CAP" if label == "over cap" else "TAMPER")
