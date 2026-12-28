@@ -1,4 +1,4 @@
-"""VC7 x86 single-state unwind verification for an inline stack object."""
+"""VC7 x86 unwind verification for local objects and member lifetimes."""
 import struct
 
 from formats.coff_object import parse_coff_object
@@ -10,22 +10,40 @@ def link_guarded_object(raw, bases, targets, handler, info):
     The input object can also define an out-of-line copy of its inlined
     constructor. Only sections reached by the function are admitted here.
     """
+    return _link(raw, bases, targets, handler, info, True)
+
+
+def link_external_cleanup(raw, bases, targets, handler, info):
+    """Require the unwind thunk to reference an external Part destructor."""
+    return _link(raw, bases, targets, handler, info, False)
+
+
+def _link(raw, bases, targets, handler, info, inline):
     unit = parse_coff_object(raw)
     sections = {s.index: s for s in unit.sections}
-    entry = [s for s in unit.symbols if s.name.startswith(("?run@Self@@", "??1Self@@")) and s.section_index]
-    dtor = unit.symbol("??1Temp@@QAE@XZ")
-    if len(entry) != 1 or entry[0].offset or dtor.offset:
+    prefixes = ("?run@Self@@", "??1Self@@", "??0Self@@")
+    entry = [s for s in unit.symbols if s.name.startswith(prefixes) and s.section_index]
+    dtor = unit.symbol("??1Temp@@QAE@XZ" if inline else "??1Part@@QAE@XZ")
+    if len(entry) != 1 or entry[0].offset or dtor.offset or bool(dtor.section_index) != inline:
         raise ValueError("unexpected function layout")
-    owners = {entry[0].section_index: "body", dtor.section_index: "destructor"}
+    owners = {entry[0].section_index: "body"}
+    if inline:
+        owners[dtor.section_index] = "destructor"
+    parent = entry[0].section_index
     for name in (".text$x", ".xdata$x"):
-        matches = [s.index for s in unit.sections if s.name == name]
+        # Inlined member functions can also emit separate EH graphs.
+        reachable = {unit.symbol(r.target_name).section_index
+                     for r in unit.relocs_by_section.get(parent, ())}
+        matches = [s.index for s in unit.sections if s.name == name and s.index in reachable]
         if len(matches) != 1:
             raise ValueError("ambiguous EH section")
-        owners[matches[0]] = name
-    if len(owners) != 4 or set(bases) != set(owners.values()):
+        parent = matches[0]
+        owners[parent] = name
+    if len(owners) != 3 + inline or set(bases) != set(owners.values()):
         raise ValueError("incomplete section layout")
     linked = {}
     used = set()
+    cleanup = False
     for idx, name in owners.items():
         buf = bytearray(sections[idx].data)
         occupied = set()
@@ -35,6 +53,9 @@ def link_guarded_object(raw, bases, targets, handler, info):
                 raise ValueError("invalid relocation span")
             occupied.update(range(off, off + 4))
             sym = unit.symbol(site.target_name)
+            if (name == ".text$x" and sym.name == dtor.name
+                    and site.kind == "IMAGE_REL_I386_REL32" and bases[name] + off < handler):
+                cleanup = True
             if sym.section_index is None:
                 addr = targets[sym.name]
                 used.add(sym.name)
@@ -50,8 +71,8 @@ def link_guarded_object(raw, bases, targets, handler, info):
                 raise ValueError("unsupported relocation")
             struct.pack_into("<I", buf, off, addr & 0xffffffff)
         linked[name] = bytes(buf)
-    if used != set(targets):
-        raise ValueError("unused binding")
+    if used != set(targets) or not cleanup:
+        raise ValueError("unused binding or missing cleanup")
     if (bases[".text$x"] + len(linked[".text$x"]) != handler + 10
             or bases[".xdata$x"] + len(linked[".xdata$x"]) != info + 28):
         raise ValueError("wrong EH extent")
@@ -80,4 +101,74 @@ def member_destructor(offsets, first_word, base_word):
         cursor = offset + 1
     lines.extend(["struct Self: Temp {", *fields, " ~Self();", "};",
                   f"Self::~Self() {{ head={first_word:#x}u; }}"])
+    return "\n".join(lines) + "\n"
+
+
+def owner_method(destroy, offset, header=None, argument=False, nested=False):
+    """Render one managed subobject plus a call on the enclosing object.
+
+    The nested form puts the header write before entry into the inner
+    destructor. The resulting state transition must match in both the
+    normal instruction stream and the compiler's cleanup graph.
+    """
+    if offset and not 4 <= offset <= 65536:
+        raise ValueError("invalid member displacement")
+    if header is not None and not 0 <= header <= 0xffffffff:
+        raise ValueError("invalid header value")
+    if destroy and argument or nested and (not destroy or header is None):
+        raise ValueError("invalid lifetime operation")
+    if header is not None and not destroy and not offset:
+        raise ValueError("header overlaps base")
+    owner = "Inner" if nested else "Self"
+    base = "" if offset else ": Part"
+    part_head = "unsigned head; " if not offset and header is not None else ""
+    lines = [f"struct Part {{ {part_head}Part(); ~Part(); }};"]
+    fields = []
+    store = "" if header is None else f"head={header:#x}u;"
+    if offset:
+        if store and not destroy:
+            lines.append(f"struct Header {{ unsigned head; Header() {{ {store} }} }};")
+            fields.append("Header header;")
+            store = ""
+        else:
+            fields.append("unsigned head;")
+        if offset > 4:
+            fields.append(f"char gap[{offset - 4}];")
+        fields.append("Part child;")
+    name = ("~" if destroy else "") + owner
+    param = "unsigned a" if argument else ""
+    call = "act(a);" if argument else "act();"
+    lines.append(f"struct {owner}{base} {{")
+    lines.extend(f"  {field}" for field in fields)
+    lines.extend([f"  {name}({param});", f"  void act({param});", "};"])
+    body = call if nested or not store else f"{store} {call}"
+    lines.append(f"{owner}::{name}({param}) {{ {body} }}")
+    if nested:
+        lines.extend(["struct Self : Inner { ~Self(); };", f"Self::~Self() {{ {store} }}"])
+    return "\n".join(lines) + "\n"
+
+
+def wrapped_member(destroy, first, second, third, final, cleanup):
+    """Emit a header pair and a nested member with its own header at +12."""
+    if not all(0 <= x <= 0xffffffff for x in (first, second, third, final, cleanup)):
+        raise ValueError("invalid header value")
+    if destroy and final != cleanup:
+        raise ValueError("inconsistent base cleanup")
+    lines = ["typedef unsigned U;", "struct Temp {"]
+    if destroy:
+        lines.append("  volatile U head;")
+    else:
+        lines.extend(["  U head, second, gap;",
+                      f"  Temp() {{ head={first:#x}u; second={second:#x}u; }}"])
+    lines.extend([f"  ~Temp() {{ head={cleanup:#x}u; }}", "};",
+                  "struct Part { Part(); ~Part(); };",
+                  "struct Wrap {", "  U third;", "  Part child;"])
+    if destroy:
+        lines.extend([f"  ~Wrap() {{ third={third:#x}u; }}", "};",
+                      "struct Self: Temp { volatile U second; U gap; Wrap wrap; ~Self(); };",
+                      f"Self::~Self() {{ head={first:#x}u; second={second:#x}u; }}"])
+    else:
+        lines.extend([f"  Wrap(): third({third:#x}u) {{}}", "};",
+                      "struct Self: Temp { Wrap wrap; Self(); };",
+                      f"Self::Self() {{ second={final:#x}u; }}"])
     return "\n".join(lines) + "\n"

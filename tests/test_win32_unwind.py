@@ -27,12 +27,14 @@ def layout(monkeypatch):
     syms = {x.name: x for x in (
         symbol("?run@Self@@QAEIXZ", 1), symbol("??1Temp@@QAE@XZ", 2),
         symbol("__ehhandler$test", 3, 4), symbol("handler", None),
+        symbol("info", 4, 8),
     )}
     sections = [Obj(index=i, name=name, data=bytes(n)) for i, (name, n) in enumerate(
         [(".text", 4), (".text", 7), (".text$x", 14), (".xdata$x", 36)], 1)]
     rel = {
         1: [Obj(offset=0, kind="IMAGE_REL_I386_DIR32", target_name="__ehhandler$test", addend=0)],
         3: [Obj(offset=0, kind="IMAGE_REL_I386_REL32", target_name="??1Temp@@QAE@XZ", addend=0),
+            Obj(offset=5, kind="IMAGE_REL_I386_DIR32", target_name="info", addend=0),
             Obj(offset=10, kind="IMAGE_REL_I386_REL32", target_name="handler", addend=0)],
     }
     unit = Obj(sections=sections, symbols=syms.values(), symbol=syms.__getitem__,
@@ -63,3 +65,50 @@ def test_reject_inconsistent_metadata(layout, fault):
         setattr(sites[1][0], fault, 1)
     with pytest.raises(ValueError):
         eh.link_guarded_object(*args)
+
+
+def test_owner_call_order():
+    src = eh.owner_method(False, 12, 15, True)
+    assert "char gap[8];" in src and "Self::Self(unsigned a) { act(a); }" in src
+    nested = eh.owner_method(True, 0, 22, nested=True)
+    assert "Inner::~Inner() { act(); }" in nested
+    assert "Self::~Self() { head=0x16u; }" in nested
+
+
+@pytest.mark.parametrize("args", [(False, 2), (True, 65537), (False, 0, 9),
+                                  (True, 4, None, True), (True, 4, None, False, True)])
+def test_invalid_owner(args):
+    with pytest.raises(ValueError):
+        eh.owner_method(*args)
+
+
+def test_wrapped_cleanup():
+    src = eh.wrapped_member(True, 1, 2, 3, 4, 4)
+    assert "~Wrap() { third=0x3u; }" in src and "~Temp() { head=0x4u; }" in src
+    assert "Wrap(): third(0x3u)" in eh.wrapped_member(False, 1, 2, 3, 2, 4)
+    with pytest.raises(ValueError):
+        eh.wrapped_member(True, 1, 2, 3, 4, 5)
+
+
+def test_external_cleanup_selects_referenced_graph(layout):
+    rel, args = layout
+    unit = eh.parse_coff_object(b"")
+    symbols = unit.symbol.__self__
+    name = "??1Part@@QAE@XZ"
+    symbols[name] = Obj(name=name, section_index=None, offset=0)
+    unit.sections.extend([Obj(index=5, name=".text$x", data=bytes(14)),
+                          Obj(index=6, name=".xdata$x", data=bytes(36))])
+    rel[3][0].target_name = name
+    bases = args[1].copy()
+    targets = args[2] | {name: bases.pop("destructor")}
+    linked = eh.link_external_cleanup(b"", bases, targets, *args[3:])
+    assert struct.unpack_from("<I", linked[".text$x"], 5)[0] == 1032
+    for idx in (3, 1):
+        symbols["other"] = Obj(name="other", section_index=6 if idx == 3 else 5, offset=0)
+        rel[idx].append(Obj(offset=0, target_name="other"))
+        with pytest.raises(ValueError, match="ambiguous"):
+            eh.link_external_cleanup(b"", bases, targets, *args[3:])
+        rel[idx].pop()
+    rel[3][0].target_name = "handler"
+    with pytest.raises(ValueError, match="missing cleanup"):
+        eh.link_external_cleanup(b"", bases, args[2], *args[3:])
