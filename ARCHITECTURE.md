@@ -51,7 +51,7 @@ D:\DecompilePipeline\
 ├── config.json                   # Default model, token, attempt, worker & RAM-brake settings
 ├── config.local.json             # Git-ignored local paths (zword, ghidra, llvm, compilers, short_tmp)
 ├── machines.local.json           # Distributed hosts (local, Laptop2, MAGNUS)
-├── dp.py                         # CLI entrypoint: onboard | map-functions | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify | x360-probe | x360-verify | bw1-split | bw1-lint
+├── dp.py                         # CLI entrypoint: onboard | map-functions | prepare | verify | permute | wave | audit | sizes | serve | sh2-probe | sh2-verify | m68k-verify | x360-probe | x360-verify | ps2-functions | ps2-verify | bw1-split | bw1-lint
 │
 ├── core/
 │   ├── codec.py                  # Strict JSON decoding (duplicate/unknown keys, BOM, exact types) into typed records
@@ -227,6 +227,7 @@ D:\DecompilePipeline\
 │   ├── xenon_names.py           # Names in the symbol files of Xbox 360 programs that only say that nobody knows the real one: placeholders, with or without the address
 │   ├── coff_debug.py            # What an object says for a debugger (/Z7): the source file and the lines of each function, and the variables that the source names
 │   ├── elf.py                    # 32/64-bit LE/BE ELF, .o/.a, PS2 EE, PS3 PPU/SPU, PSP PRX, Linux, Android
+│   ├── ps2.py                   # A PlayStation 2 program with its overlays, `MWo3` files or a container of them. An address that several overlays have is refused until one is named, by name or number
 │   ├── elf_addends.py            # Addends that SHT_REL keeps in the relocated field (x86, MIPS, ARM)
 │   ├── elf_sh.py                # SuperH relocations in ELF: GNU as' hints for relaxation become marks, addends come out of the field
 │   ├── sh_unit.py               # `ShObjectUnit`: which bytes are data, switch entries, gaps for the linker, and names as in C
@@ -248,6 +249,7 @@ D:\DecompilePipeline\
 │   ├── ppc.py                    # Gekko/Broadway, Xenon VMX128, Cell PPU, Mac PPC PEF (TOC/r2/r13 SDA)
 │   ├── ppc_vmx128.py            # Vector instructions of the Xenon processor that capstone does not decode
 │   ├── mips.py                   # MIPS32 LE (PlayStation) and BE (N64), split addresses, GP and delay slots
+│   ├── mips_r5900.py            # The R5900 word by word: branches, calls, constants made of two halves, frames. Reads what a general MIPS disassembler gets wrong
 │   ├── arm.py                    # ARM and Thumb instruction boundaries, branch forms and PC-relative literal pools
 │   ├── arm64.py                  # AArch64 branches and register-tracked ADRP with ADD or scaled LDR/STR
 │   ├── sh.py                    # `ShAdapter` for `sh2_be` and `sh4_le`: relocation fields, frames of SHC and GNU C, padding
@@ -267,6 +269,7 @@ D:\DecompilePipeline\
 │   ├── msvc6.py                  # MSVC 4.2-6.5 + c2.dll IL/inliner/scheduler/64-decl tie-break probes
 │   ├── msvc_modern.py            # MSVC 7.0/7.1 -> VS2026, Xbox XDK, Xenon XDK, Intel C++ 5.0.1
 │   ├── mwcc.py                   # Metrowerks CodeWarrior (GC/Wii/NDS/PS2/Mac PEF) + pragma/pool probes
+│   ├── ps2_drivers.py           # Runs a Metrowerks compiler for the PlayStation 2 from the local config. One that stops for a licence counts as missing
 │   ├── gnu_llvm.py               # PsyQ, IDO, EE-GCC, SNC, ARMCC/RVCT, GCC 2.95-15, Clang/Orbis/NX
 │   ├── sh2_drivers.py           # Runs SHC and GNU C for SH-2 (and opt-in Dreamcast SH-4 SHC profile) with private outputs and content-keyed read-only installations
 │   ├── sh2_cpu_plants.py        # `dp.py sh2-probe --plant`: flags for another CPU, two CPUs at once, and small SH-1 and SH-2 games
@@ -355,6 +358,14 @@ D:\DecompilePipeline\
 │   ├── debug_model.py            # Records that every debug reader returns. No dependency on the symbol graph.
 │   ├── debug_plants.py           # Planted faults for every debug reader and metadata scanner: each must be refused.
 │   ├── dwarf1_reader.py          # DWARF 1: the `.debug` and `.line` sections that MetroWerks wrote for PS2 and others.
+│   ├── ps2_walk.py              # Follows R5900 code from one start: its end, calls, jumps out, jump tables, and what is doubtful
+│   ├── ps2_functions.py         # The functions of a stripped PlayStation 2 program with start, end and evidence; whatever is not proven is marked unsure
+│   ├── ps2_compilers.py         # Metrowerks or Sony GCC for each function, from register saves, starts and neighbours; signs that date the Metrowerks compiler
+│   ├── ps2_library.py           # Functions of builds with symbols, with the fields that a linker fills in set apart
+│   ├── ps2_names.py             # Names for the same code in another program, by code or by callers; what several names fit is listed as ambiguous
+│   ├── ps2_truth.py             # Bounds and names from a symbol table or DWARF 1, and the score of a list against them
+│   ├── ps2_fixture.py           # A small made-up program with two overlays at one address, for planted faults
+│   ├── ps2_plants.py            # The 28 faults that `dp.py ps2-functions --plant` must reject and its 14 controls
 │   ├── dwarf_reader.py           # DWARF 2 to 4 through pyelftools, the ELF symbol table, and a fallback for DWARF 5.
 │   ├── facts_ppc.py              # Facts of 32-bit PowerPC functions: GameCube, Wii and Mac.
 │   ├── facts_sh4.py              # Facts of SH-4 functions, which keep their constants in tables between the code.
@@ -457,6 +468,9 @@ D:\DecompilePipeline\
 │   ├── sh_recheck_plants.py     # Seven more, from its fourth gate: sizes in front of a known one, names behind types, casts and operators, switches cut short, extra functions
 │   ├── sh_closing_plants.py     # Nine more, from its fifth and sixth gates: variables that are not there or beside foreign ones, `0[p]`, `(q - q)[p]`, types in another branch, ends that undo no start or load a value
 │   ├── sh_outcomes.py           # What a checker made of a SuperH plant, and whether that is the refusal that was wanted
+│   ├── ps2_verify.py            # Byte-exact check of one PlayStation 2 function; every relocated field is read back and must lead where the source says, and names that only their use ties are listed
+│   ├── ps2_source.py            # Judges a source file: lint, compile, compare
+│   ├── ps2_plants.py            # The 39 faults that `dp.py ps2-verify --plant` must reject and its 8 controls; four of these need an installed compiler
 │   ├── x360_code_map.py         # Which words of an Xbox 360 function are code, and which are tables of its `switch`es
 │   ├── x360_switch_plants.py     # Bounded byte, halfword and word switches on both edges of a comparison
 │   ├── x360_flow.py             # Which `lis` gives the upper half of each split address, along branches and through stack slots
@@ -719,6 +733,7 @@ D:\DecompilePipeline\
 │   ├── m68k_cli.py             # `dp.py m68k-verify` (`--rom --spec --source --manifest`, `--plant`)
 │   ├── sh2_cpu_plants.py       # `dp.py sh2-verify --plant`: wrong CPU flags and SH-2-only instructions compiled for SH-1
 │   ├── sh2_cli.py              # `dp.py sh2-probe` (`--image`, `--arch`, `--profile`, `--plant`) and `dp.py sh2-verify` (`--manifest`, `--plant`)
+│   ├── ps2_cli.py               # `dp.py ps2-functions` (`--library`, `--shared`, `--find`, `--check`, `--out`, `--plant`) and `dp.py ps2-verify` (`--at NAME=ADDRESS`, `--plant`)
 │   ├── x360_lint.py             # What the source of an Xbox 360 function must not have, and the headers that it includes; the headers and vector intrinsics of the kit are allowed
 │   ├── x360_hints.py            # The one opcode that a source may emit: `__emit(0x7FFFFB78);`, where the original has a db16cyc
 │   ├── x360_preprocessed.py     # An Xbox 360 source as the compiler reads it: the project's own text with all macros replaced, and the lines of the kit that it changes

@@ -39,7 +39,7 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
 - **N64 (MIPS)**
   - `C:\Projects\Phangrade\Integrations\N64\Wave2`: 6 files (incl. `san.pdb`)
 - **PS2 (MIPS EE / DWARF)**
-  - `C:\Projects\Phangrade\Integrations\PS2\PDBs`: **8** symbol/DWARF directories:
+  - `C:\Projects\Phangrade\Integrations\PS2\PDBs`: **8** symbol/DWARF directories (seven have a symbol table; `SLPM-65900` has only DWARF 1, which does not describe its libraries):
     - `Kunoichi (Japan) [SLPM-65447]`
     - `Nightshade (USA) [SLUS-20810]`
     - `Sakura Taisen 3 - Paris wa Moeteiru ka (Japan) [SLPM-65900] (DWARF)`
@@ -68,7 +68,7 @@ Machine layout map: `C:\Projects\Phangrade\LOCATIONS.md`. Over **2,281** map/sym
   - `xc2-decomp` (Switch AArch64 Clang 3.9.1, 88.1% code / 98.0% fns per-fn, CC0, `CLEANROOM.md`), `ssbu-decomp` (Switch AArch64, ~25.3%), `botw` (Switch AArch64, ~20.8%)
 - **PlayStation (PS1 / PS2 / PS3 / PS4 / PSP):**
   - `lom-decomp` (PS1 MIPS R3000 4-compiler routing, 100% byte-exact disc image, MIT, `CLEANROOM.md`), `lain` (PS1), `psx-bios-decomp` (25 PS1 BIOS images)
-  - `so3-decomp` (PS2 EE CodeWarrior 3.0 b38, 100% matched & linked, MIT, `CLEANROOM.md`), `sly1-decomp` (PS2), `sotn-decomp` (PS1/Saturn/PSP WIP)
+  - `so3-decomp` (PS2 EE CodeWarrior 3.0 b38 by its own provisional account, MIT, `CLEANROOM.md`; its modules rebuild byte for byte, but most of the code is still original assembly, so this is **not** 100% matched C), `sly1-decomp` (PS2), `sotn-decomp` (PS1/Saturn/PSP WIP)
   - `White-Knight-Chronicles-2-JP-Byte-Match` (PS3 Cell PPU Sony GCC 4.1.1, 21.7% code / 67.8% fns, MIT, `CLEANROOM.md`), `tlg` (PS4 x86-64 Orbis Clang LLVM 3.3/3.7.1, 82.5% fns / 34.6% text, `CLEANROOM.md`)
   - `ridgeracerpsp` (PSP Allegrex SCE GCC 3.3.3, **100% M1 byte-exact & 100% M2 symbolic** + `docs/HANDBOOK.md`), `LBP-PSP-Decomp` (PSP, 20.1%), `psp-decomp-tools`
 - **Sega (Genesis / Saturn / Dreamcast / Arcade):** `toejam-earl-decomp` (Genesis 68k+Z80), `atolm` (Saturn SH-2), `sonic-adventure`, `sonic-adventure-2`, `jet-set-radio` (DC SH-4), `cvs2-naomi-dc` (NAOMI/DC SH-4), `sfIII-cps3-decomp` (CPS3 SH-2)

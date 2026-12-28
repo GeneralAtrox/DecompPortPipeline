@@ -143,7 +143,7 @@ All six checkouts are methodology references only. The marker column records loc
 | Pinned upstream revision | Platform and toolchain | License at revision | Local marker | Method |
 | --- | --- | --- | --- | --- |
 | [celophi/lom-decomp](https://github.com/celophi/lom-decomp/tree/5db075bb490639163c55f023ebf69ae2f68c56c9) | PS1 R3000A, multiple compiler profiles | MIT | Yes | Separate compiler selection by unit from whole-image equality. |
-| [celophi/so3-decomp](https://github.com/celophi/so3-decomp/tree/9bab1bcc8bcc73ad01600cca320df6d902b0a993) | PS2 EE CodeWarrior 3.0 b38 | MIT | Yes | Check object relocations and the final linked layout independently. |
+| [celophi/so3-decomp](https://github.com/celophi/so3-decomp/tree/9bab1bcc8bcc73ad01600cca320df6d902b0a993) | PS2 EE CodeWarrior 3.0 b38 | MIT | Yes | Check object relocations and the final linked layout independently. A rebuild that is byte-exact proves only the layout while sources include original assembly: at this commit 888 `INCLUDE_ASM` in 27 of 1,265 source files, and the README calls the compiler provisional. |
 | [OpenThievius/sly1-decomp](https://github.com/OpenThievius/sly1-decomp/tree/ba65811f65e5bbf8e70cec5fbec7ec554d6fc459) | PS2 R5900 SN Systems GCC 2.95.3 | CC0-1.0 | No | Preserve delay slots when slicing split objects. |
 | [jeff-strutb/ridgeracerpsp](https://github.com/jeff-strutb/ridgeracerpsp/tree/74f73b9ca86b5a5ab4de75a9e0faaf4daaa37615) | PSP Allegrex SCE GCC 3.3.3 | No top-level license found | No | Keep M1 byte equality separate from M2 symbolic proof. |
 | [amritadyne/White-Knight-Chronicles-2-JP-Byte-Match](https://github.com/amritadyne/White-Knight-Chronicles-2-JP-Byte-Match/tree/b76977aa6e7953e3fe7bc5e788300782d09d2070) | PS3 Cell PPU Sony GCC 4.1.1 | MIT | Yes | Preserve PPC64 branch form and TOC field placement. |
@@ -155,6 +155,16 @@ All six checkouts are methodology references only. The marker column records loc
 | 2. An isolated high half or a guessed GP cannot prove a MIPS address. | `arch/mips.py` and `formats/elf_addends.py` check pairing, signed carry and explicit GP evidence. `formats/psx_exe.py` bounds the load image and exposes initial GP. | Landed (`f148eee`) |
 | 3. An ELF section address can be nonzero in a relocatable object. | `formats/elf.py` preserves section-relative offsets for ET_REL. | Landed (`f148eee`) |
 | 4. Shared frame patterns and masked calls can obscure platform differences. | `compilers/fingerprint.py` limits GameCube heuristics to PPC32. `symbols/sdk_signature.py` and `symbols/sdk_callees.py` retain instruction bits and decode linked destinations. See `tests/test_ps_rank9.py`. | Landed (`f148eee`) |
+
+**PlayStation 2 tool kit, read on 2026-12-26.** [JessiGodsibb/decomp-compat-kit](https://github.com/JessiGodsibb/decomp-compat-kit/tree/0f6be51b2f138e40934a5dda197b68f01c575bfa) (MIT). Only its two CodeWarrior documents were read. Do not run it, install its agents or its server, use its symbols of games, or follow its licence recipe. Its rules were tested on programs with symbol tables:
+
+| Its rule for telling Metrowerks from Sony GCC, or for dating Metrowerks | Measured here | Used |
+| --- | --- | --- |
+| Metrowerks saves `$s` registers with `sq`, GCC with `sd` | Holds, with two exceptions seen | Yes, `symbols/ps2_compilers.py` |
+| Metrowerks functions start on 16 bytes | Holds for every one; about half of GCC's start at 8 of 16 | Yes, a start at 8 of 16 is GCC's |
+| Two `nop`s before `div.s` mark GCC | Does not hold: Metrowerks code has them too | No |
+| `addi` before and `addiu` after a change in 2003 for the lowest case of a `switch` | The programs and the compilers that run without a licence agree with it; the month is only others' claim | Yes, as a sign only |
+| `madda.s` and branch-likely only in later 3.0.1 builds | Not tested against those builds, which need a licence | No |
 
 ---
 
