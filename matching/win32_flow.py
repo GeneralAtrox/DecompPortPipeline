@@ -290,3 +290,72 @@ def alignment_gap(data):
 _PADDING = tuple(bytes.fromhex(x) for x in (
     "90", "cc", "8bff", "8d4900", "8d642400", "8d9b00000000", "8da42400000000",
 ))
+
+
+def guarded_tail(seq):
+    """Recover a guarded virtual forwarder including callee-popped arguments.
+
+    A compare in memory followed by a reload needs two separate accesses.
+    A TEST of the loaded receiver needs one. The guard's RET supplies the
+    byte count, but only recompilation can validate the candidate ABI.
+    """
+    if len(seq) < 5 or seq[-1].mnemonic != "ret":
+        return None
+    if any(a.address + a.size != b.address for a, b in zip(seq, seq[1:])):
+        return None
+    cleanup = seq[-1].operands[0].imm if seq[-1].operands else 0
+    if cleanup % 4 or not 0 <= cleanup <= 128:
+        return None
+    result = "void"
+    stop = len(seq) - 1
+    if seq[-2].mnemonic == "xor":
+        result = {"eax, eax": "U", "al, al": "unsigned char"}.get(seq[-2].op_str)
+        if not result:
+            return None
+        stop -= 1
+    load = seq[0].mnemonic == "mov"
+    branch = 2 if load else 1
+    if seq[branch].mnemonic != "je" or seq[branch].operands[0].imm != seq[stop].address:
+        return None
+    head = seq[0]
+    if load:
+        if seq[1].mnemonic != "test" or seq[1].op_str != "ecx, ecx":
+            return None
+        dst, field = head.operands
+        if dst.type != 1 or head.reg_name(dst.reg) != "ecx" or field.size != 4:
+            return None
+    elif head.mnemonic == "cmp":
+        field, zero = head.operands
+        if zero.type != 2 or zero.imm or field.size not in (1, 4):
+            return None
+    else:
+        return None
+    if field.type != 3 or field.mem.index or field.mem.segment:
+        return None
+    base = head.reg_name(field.mem.base)
+    offset = field.mem.disp
+    if base == "ecx":
+        ptr = f"(p + ({offset}))"
+    elif not base and load:
+        ptr = "&g_%08x" % (offset & 0xFFFFFFFF)
+    else:
+        return None
+    dispatch = virtual_tail(seq[branch + 1:stop])
+    if dispatch is None:
+        return None
+    src = render_tail(dispatch)
+    args = [f"a{i}" for i in range(cleanup // 4)]
+    params = ", ".join("U " + x for x in args)
+    src = src.replace("U run()", f"{result} run({params})")
+    src = src.replace("U Self::run()", f"{result} Self::run({params})")
+    src = src.replace("U invoke()", f"{result} invoke({params})")
+    src = src.replace("->invoke();", "->invoke(" + ", ".join(args) + ");")
+    if load:
+        guard = f"  p = *(char **){ptr};\n  if (!p) return"
+        if not base:
+            src = 'extern "C" unsigned int ' + ptr[1:] + ';\n' + src
+    else:
+        typ = "U" if field.size == 4 else "unsigned char"
+        guard = f"  if (!*(volatile {typ} *){ptr}) return"
+    init = "  char *p = (char *)this;"
+    return src.replace(init, init + "\n" + guard + (";" if result == "void" else " 0;"))
