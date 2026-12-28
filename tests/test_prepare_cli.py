@@ -313,3 +313,33 @@ def test_a_prototype_is_not_taken_from_a_comment_or_from_the_body_of_a_macro(wor
         assert "broken" not in "".join(lines) and "old" not in "".join(lines), lines
         assert prototype_of(symbol, pretty_name(symbol), lines).head == wanted
     assert types.header_of("?Gone@@YAHH@Z") == ()
+
+
+@plant
+@pytest.mark.parametrize("prefix", ["struct Invented { int field; };", "class Fake;", "union Fake { int a; };",
+                                    'extern "C" int helper(int);', "extern int helper();"])
+def test_neighbor_quarantine(work, prefix):
+    from core.audit_fixture import FIRST, SECOND, add_match, small_workspace
+    from core.onboard.prepare_neighbors import Neighbors
+
+    root = small_workspace(work / "ws").parent
+    units = {FIRST: "Hut.cpp", SECOND: "Hut.cpp"}
+    body = "int Hut::Tick(int k)\n{\n    return k;\n}\n"
+    add_match(root, FIRST, prefix + "\n" + body)
+    neighbors = Neighbors(root, units)
+    assert neighbors._code_of(FIRST, body)
+    assert not neighbors._code_of(FIRST, prefix + "\n" + body)
+    assert not neighbors.of(SECOND)
+
+
+@plant
+def test_neighbor_fallback_requires_active_headers(work):
+    from core.audit_fixture import FIRST, SECOND, add_match, edit_ledger, small_workspace
+    from core.onboard.prepare_neighbors import Neighbors
+
+    root = small_workspace(work / "ws").parent
+    units = {FIRST: "Hut.cpp", SECOND: "Hut.cpp"}
+    add_match(root, FIRST, "int Hut::Tick(int k)\n{\n    return k;\n}\n")
+    edit_ledger(lambda rows: rows[FIRST].update(header_wave_id="old"))(root)
+    assert not Neighbors(root, units, header_wave_id="new").of(SECOND)
+    assert Neighbors(root, units, header_wave_id="old").of(SECOND)

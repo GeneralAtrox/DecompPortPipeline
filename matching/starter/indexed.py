@@ -6,6 +6,7 @@ import struct
 from dataclasses import replace
 
 from arch import get_adapter
+from arch.mips import _writes
 from core.headers.parse import split_commas
 from matching.code_aside import masked, restored
 from matching.starter.body import draft_parameters, split_head
@@ -90,8 +91,22 @@ def _live_inputs(body, params, raw):
     for word, in struct.iter_unpack("<I", raw):
         if word >> 26 == 3:
             break
-        if word & 0xfc1f07ff in (0x21, 0x2d, 0x25):
-            registers[(word >> 11) & 31] = registers.get((word >> 21) & 31)
+        rs, rt = word >> 21 & 31, word >> 16 & 31
+        if word >> 26 in (49, 50, 53, 54):
+            continue  # coprocessor loads do not write the same-numbered GPR
+        dest = _writes(word)
+        if dest is None:
+            # Coprocessor transfers to a GPR write rt. FP arithmetic leaves GPRs alone.
+            if word >> 26 in (16, 17, 18):
+                if rs in (0, 1, 2):
+                    registers.pop(rt, None)
+            else:
+                registers.clear()
+        elif dest:
+            if word & 0xfc0007ff in (0x21, 0x2d, 0x25) and (not rs or not rt):
+                registers[dest] = registers.get(rs or rt)
+            else:
+                registers.pop(dest, None)
     live = {}
     for decl in _DECL.finditer(body):
         name = decl[3]
@@ -122,6 +137,8 @@ def _live_inputs(body, params, raw):
 
 def _argument(expr, kinds):
     expr = expr.strip()
+    if re.fullmatch(r"[+-]?\d+\.\d+[fF]", expr):
+        return "float"
     if expr.startswith("&"):
         return kinds.get(expr[1:], "void") + "*"
     if found := re.match(rf"\(({_TYPE}\s*\**)\)", expr):
@@ -133,6 +150,19 @@ def _argument(expr, kinds):
     if found := re.match(rf"\*\(({_TYPE})\s*\*\)", expr):
         return found[1]
     return "int"
+
+
+def _common(left, right):
+    if left == right:
+        return left
+    if left.endswith("*") and right.endswith("*") and "void*" in (left, right):
+        return "void*"
+    for aliases in (("int", "signed int", "int32_t"), ("unsigned int", "uint32_t"),
+                    ("short", "int16_t"), ("unsigned short", "uint16_t"),
+                    ("signed char", "int8_t"), ("unsigned char", "uint8_t")):
+        if left in aliases and right in aliases:
+            return aliases[0]
+    return None
 
 
 def _ee(row, result, params, body, calls, raw):
@@ -174,7 +204,19 @@ def _ee(row, result, params, body, calls, raw):
         before = body[:m.start()].rstrip()
         out = re.search(r"(\w+)\s*=$", before)
         kind = kinds.get(out[1], "int") if out else result if before.endswith("return") else "void"
-        taken = ", ".join(_argument(arg, kinds) for arg in split_commas(args))
-        decls[name] = f'extern "C" {kind} {name}({taken});'
+        taken = [re.sub(r"\s*\*", "*", _argument(arg, kinds)) for arg in split_commas(args)]
+        if name in decls:
+            previous, args_before = decls[name]
+            if len(args_before) != len(taken):
+                return None
+            taken = [_common(a, b) for a, b in zip(args_before, taken)]
+            if kind == "void":
+                kind = previous
+            elif previous != "void":
+                kind = _common(previous, kind)
+            if not kind or None in taken:
+                return None
+        decls[name] = kind, taken
+    prototypes = [f'extern "C" {kind} {name}({", ".join(args)});' for name, (kind, args) in decls.items()]
     head = f'extern "C" {result} {row["name"]}({", ".join(listed)})'
-    return "\n".join([*decls.values(), head, body])
+    return "\n".join([*prototypes, head, body])
