@@ -28,6 +28,7 @@ def run_gate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     from core.starter_rate import starter_gate
     from matching.multi_ver import CompilerUnavailable
     from projects.base import AdapterError
+    from projects.bw1.layout import BW1_ROOT as DEFAULT_REPO
     from projects.bw1.replay import live_replay, replay_plants
 
     if not (args.plant or args.replay or args.starter_rate):
@@ -44,8 +45,9 @@ def run_gate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     try:
         with plant_run() if args.plant else nullcontext():
             if args.replay or all_plants:
+                repo = DEFAULT_REPO if args.repo is None else args.repo
                 reports["replay"] = replay_plants() if args.plant else live_replay(
-                    args.repo or Path("D:/bw1-decomp"), args.ref or [], 3 if args.limit is None else args.limit
+                    repo, args.ref or [], 3 if args.limit is None else args.limit
                 )
             if args.starter_rate or all_plants:
                 reports["starter-rate"] = starter_gate(args.starters, args.plant)
