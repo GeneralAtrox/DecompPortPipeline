@@ -2,7 +2,8 @@
 the compiled candidate. Neither is started; `zword emulate` runs its own model of the instructions.
 
 Zword's arithmetic is a model too. An instruction that it does not know ends the run, which is then
-a fault and never a pass.
+a fault and never a pass. For i386 and MIPS use Zword32Backend with Zword32Decoder: version
+0.2.3 decodes these architectures, but its emulate command explicitly refuses both.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ from modes.jump_tables import Read
 from modes.jump_tables_64 import disassembled, jumps_64
 from modes.linked_x64 import linked_x64
 from modes.mode_c_blocks import Step, blocks_of
+from modes.mode_c_cli import Backend32 as Zword32Backend, Decoder as Zword32Decoder
 from modes.mode_c_memory import Moment, Stack, seen_by_callees
 from modes.mode_c_mutants import Mutant, c_mutants
 from modes.mode_c_oracle import CandidateError, Fill, OracleError
