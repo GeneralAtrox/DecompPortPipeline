@@ -160,3 +160,59 @@ def template_bodies(unit):
         if len(sec.data)-4*len(sites) < 20:
             continue
         yield TemplateBody(sym.name, sec.data, sites)
+
+
+def record_strides(instructions):
+    """Possible array scales from three-operand x86 immediate multiplies."""
+    for ins in instructions:
+        if ins.mnemonic != "imul" or len(ins.operands) != 3:
+            continue
+        scale = ins.operands[2]
+        if scale.type == 2 and 1 < scale.imm <= 4096:
+            yield scale.imm
+
+
+def record_probes(strides):
+    """Explore VC71 vector and sort code for observed element widths."""
+    for size in sorted(set(strides)):
+        if type(size) is not int or not 1 < size <= 4096:
+            raise ValueError("invalid record size")
+        unit, count = ("int", size // 4) if size % 4 == 0 else ("char", size)
+        decl = f"struct Record {{ {unit} data[{count}];\n"
+        methods = ("    bool operator<(const Record&) const;\n"
+                   "    bool operator==(const Record&) const;\n};\n")
+        lifetime = ("    Record(); Record(const Record&); ~Record();\n"
+                    "    Record& operator=(const Record&);\n")
+        for opts in ((), ("/Gr",)):
+            for special in ("", lifetime):
+                source = ("#include <vector>\n" + decl + special + methods
+                          + "template class std::vector<Record>;\n")
+                yield TemplateProbe("vector", source, opts)
+            for compare in ("bool (*cmp)(const Record&, const Record&)", "Compare cmp"):
+                source = ("#include <algorithm>\n" + decl + "};\n"
+                          "struct Compare { bool operator()(const Record&, const Record&) const; };\n"
+                          f"void instantiate(Record *first, Record *last, {compare}) {{\n"
+                          "    std::sort(first, last, cmp);\n}\n")
+                yield TemplateProbe("sort", source, opts)
+
+
+def loop_strides(instructions):
+    """Propose record widths from register advances inside backward branches."""
+    if not instructions:
+        return
+    starts = {i.address for i in instructions}
+    end = {}
+    for i in instructions:
+        if i.mnemonic.startswith("j") and i.operands[0].type == 2:
+            dst = i.operands[0].imm
+            if dst in starts and dst < i.address:
+                end[dst] = max(end.get(dst, 0), i.address)
+    stop = -1
+    for i in instructions:
+        stop = max(stop, end.get(i.address, -1))
+        if i.address >= stop or i.mnemonic not in ("add", "sub"):
+            continue
+        reg, amount = i.operands
+        if (reg.type == 1 and reg.size == 4 and i.reg_name(reg.reg) != "esp"
+                and amount.type == 2 and 1 < abs(amount.imm) <= 4096):
+            yield abs(amount.imm)

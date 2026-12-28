@@ -82,3 +82,28 @@ def test_probes_select_header_and_convention():
     assert {x.options for x in items} == {(), ("/Gr",)}
     assert any("std::vector<Record*>" in x.source and "_THROW" in x.source for x in items)
     assert any("std::sort" in x.source for x in items)
+
+
+def test_record_candidates_from_immediate_multiplication():
+    from matching.win32_templates import record_strides, record_probes
+
+    scales = list(record_strides(decode(bytes.fromhex("6bc034 69c104020000 0fafc1 6bc001"))))
+    assert scales == [52, 516]
+    probes = list(record_probes([52, 7, 52]))
+    assert len(probes) == len(set(probes)) == 16
+    assert any("int data[13]" in p.source and "~Record()" in p.source for p in probes)
+    assert any("char data[7]" in p.source and "std::sort" in p.source for p in probes)
+    for width in (0, 1, -1, 4097, 2.5):
+        with pytest.raises(ValueError):
+            list(record_probes([width]))
+
+
+def test_loop_stride_requires_internal_branch_and_excludes_stack():
+    from matching.win32_templates import loop_strides
+
+    # Skip the initial advance and stack adjustment, include both pointer steps.
+    code = bytes.fromhex("83c008 83c134 83ec18 83ea20 75f5 83c004")
+    assert list(loop_strides(decode(code))) == [52, 32]
+    assert not list(loop_strides(decode(code.replace(b"\xf5", b"\xf6"))))
+    assert not list(loop_strides(decode(code.replace(b"\xf5", b"\x00"))))
+    assert not list(loop_strides([]))
