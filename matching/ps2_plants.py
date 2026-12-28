@@ -139,6 +139,15 @@ def _comparing() -> Results:
         """Whether a fault goes through, or is refused for another reason than its own."""
         return verdict.accepted or kind not in verdict.kinds
 
+    def leading_to(place: int, name: str = "away", **parts: object) -> Verdict:
+        """The program calls `place` where it called `helper`."""
+        main, at = case.program.main, places["own"] + 4 - case.program.main.va
+        data = main.data[:at] + struct.pack("<I", call(place)) + main.data[at + 4 :]
+        moved = dataclasses.replace(case.program, main=dataclasses.replace(main, data=data))
+        return case.judge(sites=_renamed(1, name=name), program=moved, **parts)
+
+    first = case.program.overlays[0]
+    away = leading_to(first.text[0])
     swapped = _table(0)
     swapped[0], swapped[1] = swapped[1], swapped[0]
     faults = {
@@ -160,6 +169,9 @@ def _comparing() -> Results:
         "another string": passes(CONTENT, case.judge(text=b"made uq\0")),
         "a longer string": passes(CONTENT, case.judge(text=_TEXT + b"more\0\0\0\0")),
         "two cases of a switch changed over": passes(TARGET, case.judge(cases=swapped)),
+        "a call of what no overlay has": passes(TARGET, leading_to(max(part.end for part in case.program.overlays) + 0x100)),
+        "a call into the data of the overlays": passes(TARGET, leading_to(max(part.text[1] for part in case.program.overlays))),
+        "a known function in the place of an overlay": passes(TARGET, leading_to(first.text[0], "helper")),
         "an upper half without a lower half": passes(FIELD, case.judge(sites=_without(4), words={4: 0x8CA50000 | (places["value"] + 4) & 0xFFFF})),
         "a lower half without an upper half": passes(FIELD, case.judge(sites=_without(3), words={3: lui(A1, high(places["value"]))})),
         "halves of two names": passes(FIELD, case.judge(sites=_renamed(3, name="small"))),
@@ -172,6 +184,7 @@ def _comparing() -> Results:
     controls = {
         "the function that the program was made from": good.accepted,
         "an unknown callee is accepted and listed": dict(good.unproven) == {"stranger": places["stranger"]},
+        "a call of an overlay is accepted and listed": away.accepted and away.unproven.get("away") == first.text[0],
         "the same without any known name": case.judge(known={}).accepted,
         "then every name is listed": set(case.judge(known={}).unproven) == {"helper", "value", "small", "stranger"},
     }

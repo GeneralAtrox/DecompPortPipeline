@@ -157,12 +157,24 @@ class _Check:
                 self._say(TARGET, offset, f"{name} is unknown, and {place:#x} is {', '.join(sorted(there))}")
                 return
         if not self._holds(place):
-            self._say(TARGET, offset, f"{name} would be at {place:#x}, outside the program")
+            if symbol.section_index is not None or not self._in_overlay(offset, place):
+                self._say(TARGET, offset, f"{name} would be at {place:#x}, outside the program")
             return
         self._content(offset, name, symbol, place)
 
     def _holds(self, place: int) -> bool:
         return place in self.part or place in self.program.main
+
+    def _in_overlay(self, offset: int, place: int) -> bool:
+        """The main program uses overlays too, and nothing there says which one is loaded. So such a
+        name stays unproven, and a call has to lead to code."""
+        if self.part is not self.program.main:
+            return False
+        calls = self.part.words(self.va + offset, self.va + offset + 4)[0] >> 26 in _OPCODES[JUMP]
+        return any(
+            place in part and (not calls or part.text is None or part.text[0] <= place < part.text[1])
+            for part in self.program.overlays
+        )
 
     def _content(self, offset: int, name: str, symbol: SymbolDef, place: int) -> None:
         """Data that the source defines must be the same in the program."""
