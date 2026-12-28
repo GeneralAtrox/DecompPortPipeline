@@ -102,3 +102,112 @@ def retry_counter(text, decoded):
     if not re.search(rf"\b{m[5]}\b", prefix):
         yield (prefix + f"  {m[6]} = -1;\n  break;\n  }}\n  if ({m[1]} != 0) break;\n"
                f"  {m[2]} = {m[3]};\n  while ({m[2]}--) {{ }}\n  }}\n  return {m[6]};\n}}\n")
+
+def parameter_layout(text, decoded):
+    """Infer argument order from a complete run of EE parameter home stores."""
+    if not decoded or decoded[0][:3] != ("addiu", 29, 29):
+        return
+    size = -decoded[0][3]
+    sig = re.search(r"\bme_X\(([^()\n]+)\) \{", text)
+    if not sig or size <= 0 or size % 16:
+        return
+    args = sig[1].split(", ")
+    params = {}
+    for arg in args:
+        name = re.search(r"\b([af][0-7])$", arg)
+        if not name or name[1] in params or arg.startswith("float ") != name[1].startswith("f"):
+            return
+        params[name[1]] = arg
+    start = size - len(args) * 16
+    if start < 0:
+        return
+    order = []
+    for ins in decoded[1:]:
+        if ins[0] not in ("swc1", "sq", "sd", "sw", "sh", "sb") or ins[2] != 29:
+            break
+        op, reg, _, offset = ins
+        if offset < start and not order:
+            continue
+        if offset != start + 16 * len(order):
+            return
+        if op == "swc1" and 44 <= reg < 52:
+            name = f"f{reg - 44}"
+        elif op != "swc1" and 4 <= reg < 12:
+            name = f"a{reg - 4}"
+        else:
+            return
+        if name not in params or name in order:
+            return
+        order.append(name)
+        if len(order) == len(args):
+            break
+    if len(order) != len(args):
+        return
+    for prefix in ("a", "f"):
+        group = [x for x in order if x.startswith(prefix)]
+        if group != [f"{prefix}{i}" for i in range(len(group))]:
+            return
+    candidate = text[:sig.start(1)] + ", ".join(params[n] for n in order) + text[sig.end(1):]
+    if start >= 4:
+        key = format(start - 4, "x")
+        if not re.search(rf"&l{key}\b", text):
+            candidate = re.sub(
+                rf"^(struct S_L{key} \{{ (?:float|int) m0;) char pad4\[{size-start}\]; \}};",
+                r"\1 };", candidate, flags=re.M)
+    if candidate != text:
+        yield candidate
+
+
+def split_conversion(text):
+    """Keep a converted integer in its destination before incrementing."""
+    return re.sub(r"^  (t\d+) = (\(int\)l[0-9a-f]+\.m0) \+ 1;$",
+                  r"  \1 = \2;\n  ++\1;", text, flags=re.M)
+
+
+def _inline_float_pair(text):
+    """Expose the saved floating result in a sum of two calls."""
+    call = re.compile(r"^  (t\d+) = (fn\d*_[a-f0-9]+\([^();\n]*\));\n"
+                      r"(  l[0-9a-f]+\.m0 = __sqrt\(\(\()\1( \+ fn\d*_[a-f0-9]+\()", re.M)
+    for m in call.finditer(text):
+        decl = f"  float {m[1]};\n"
+        if decl in text[:m.start()] and len(re.findall(rf"\b{m[1]}\b", text)) == 3:
+            yield text[:m.start()].replace(decl, "") + m[3] + m[2] + m[4] + text[m.end():]
+
+
+def _byte_guard(text):
+    """Fold a nested rejection into the positive guard of the final block."""
+    field = r"\(unsigned char\)D\d*_[0-9a-f]+\[a\d+\]\.m[0-9a-f]+"
+    guard = re.compile(r"^  if \(!([at]\d+)\) \{\n  if \((" + field +
+                       r") != 0\) \{\n  return 0;\n  }\n  }\n"
+                       r"((?:  [^\n]*\n)*?  return 1;\n)  return 0;\n}\s*\Z", re.M)
+    m = guard.search(text)
+    if m and m[3].count("{") == m[3].count("}") and "goto " not in m[3]:
+        yield (text[:m.start()] + f"  if ({m[1]} || ({m[2]} == 0)) {{\n"
+               + m[3] + "  }\n  return 0;\n}\n")
+
+    cases = re.compile(
+        r"^  (t\d+) = (" + field + r");\n  if \(\1 != (\d+)\) \{\n"
+        r"  if \(\(\1 != (\d+)\) && \(\1 != (\d+)\)\) \{\n  } else \{\n"
+        r"  (a\d+) = 1;\n  }\n  }\n  }\n"
+        r"  if \(\(\6 == 0\) && \(\2 != (\d+)\)\) \{ } else \{", re.M)
+    for m in cases.finditer(text):
+        decl = f"  int {m[1]};\n"
+        if (decl not in text[:m.start()] or len(set(m.group(3, 4, 5))) != 3
+                or len(re.findall(rf"\b{m[1]}\b", text)) != 5):
+            continue
+        yield (text[:m.start()].replace(decl, "") + f"  switch ({m[2]}) {{\n"
+               f"  case {m[5]}: case {m[4]}: {m[6]} = 1; break;\n"
+               f"  case {m[3]}: break;\n  }}\n  }}\n"
+               f"  if ({m[6]} || ({m[2]} == {m[7]})) {{" + text[m.end():])
+
+
+def layout_candidates(text, decoded):
+    """Generate unoptimized source hypotheses for independent strict comparison."""
+    from matching.ps2_locals import byte_tests
+
+    for p in parameter_layout(text, decoded):
+        changed = split_conversion(p)
+        for y in dict.fromkeys([p, changed, byte_tests(p), byte_tests(changed)]):
+            yield y
+            yield from _inline_float_pair(y)
+            yield from _byte_guard(y)
