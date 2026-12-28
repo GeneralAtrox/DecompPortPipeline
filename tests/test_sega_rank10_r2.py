@@ -6,7 +6,7 @@ import pytest
 from core.schema import RelocSite
 from formats.base import address_site
 from matching.fast_verify import LinkedTarget, verify_slice
-from matching.sh_fixtures import Reloc
+from matching.sh.fixtures import Reloc
 from tests.test_sega_rank10 import ARCHES, BASE, code, image, make
 
 DATA = ("R_SH_DIR32", "R_SH_REL32")

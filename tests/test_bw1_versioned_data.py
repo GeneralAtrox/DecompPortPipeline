@@ -7,12 +7,12 @@ from pathlib import Path
 import pytest
 
 from formats.coff_object import parse_coff_object
-from projects.bw1.change import Change
-from projects.bw1.coff_data import built_findings, coff_findings
-from projects.bw1.data_lint import lint_bw1_data, null_guarded_builds, placed_in
-from projects.bw1.lint import lint
-from projects.bw1.mac_change_plants import M119, _commit, _git, _lines, _run
-from projects.bw1.mac_source import Source
+from games.bw1.change import Change
+from games.bw1.coff_data import built_findings, coff_findings
+from games.bw1.data_lint import lint_bw1_data, null_guarded_builds, placed_in
+from games.bw1.lint import lint
+from games.bw1.mac_change_plants import M119, _commit, _git, _lines, _run
+from games.bw1.mac_source import Source
 
 _UNIT = "src/Black/SpinningSprite.cpp"
 _OTHER = "src/Black/Other.cpp"

@@ -10,28 +10,28 @@ import pytest
 import dp
 from arch import get_adapter
 from arch.sh_insns import pool_load
-from compilers import sh2_matrix
-from compilers.sh2_drivers import check_flags, staged
-from compilers.sh2_matrix import AXES, Anchor, run_matrix
-from compilers.sh2_probe import probe_image
-from compilers.sh2_report import probe_document, write_reports
+from compilers.sh2 import matrix as sh2_matrix
+from compilers.sh2.drivers import check_flags, staged
+from compilers.sh2.matrix import AXES, Anchor, run_matrix
+from compilers.sh2.probe import probe_image
+from compilers.sh2.report import probe_document, write_reports
 from formats import FlatSpec, FormatError, load_flat_image, load_object
 from formats.flat_image import parse_flat_image, parse_ranges
 from formats.sh_coff import is_sh_coff, parse_sh_coff_object
 from formats.sysrof import is_sysrof, parse_sysrof_object
-from matching import sh_fixtures as fx
-from matching import sh_plants
+from matching.sh import fixtures as fx
+from matching.sh import plants as sh_plants
 from matching.delay_slots import sh_illegal_in_slot, sh_slot_use
-from matching.sh_fixtures import DATA, TEXT_VA, Case, words
-from matching.sh_link import link
-from matching.sh_pool import build_sh_code_map
-from matching.sh_standin import StandinError, verify_with_standins
-from matching.sh_verify import JUMPTABLE, PADDING, ShReport
-from projects import sh2_manifest
-from projects.sh2_lint import (
+from matching.sh.fixtures import DATA, TEXT_VA, Case, words
+from matching.sh.link import link
+from matching.sh.pool import build_sh_code_map
+from matching.sh.standin import StandinError, verify_with_standins
+from matching.sh.verify import JUMPTABLE, PADDING, ShReport
+from projects.sh2 import manifest as sh2_manifest
+from projects.sh2.lint import (
     DUPLICATE_TYPE, INLINE_ASM, LOCAL_EXTERN, UNKNOWN_INCLUDE, UNREADABLE, lint_sources,
 )  # fmt: skip
-from projects.sh2_manifest import ManifestError, load_image, load_manifest
+from projects.sh2.manifest import ManifestError, load_image, load_manifest
 from tests.sh2_workspace import LIMIT_S, compiled, compiler, same_folder, stage_of
 
 INSTALLED = ("shc_5.0_r26", "shc_5.1_r11", "gnu_sh_2.9_990407")

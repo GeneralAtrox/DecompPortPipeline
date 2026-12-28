@@ -13,14 +13,14 @@ from arch import get_adapter
 from arch.m68k_decode import decode
 from formats import FormatError, load_binary
 from formats.md_rom import parse_md_rom
-from matching.m68k_bus import Fault, MdBus
-from matching.m68k_cpu import M68kCpu
-from matching.m68k_plant_code import BASE, LEAVES, STREAM, Routine, cartridge
-from matching.m68k_harness import Harness
-from matching.m68k_msvc import installed_toolset
-from matching.m68k_plant_controls import CONTROLS, SPRITES, VBLANK
-from matching.m68k_vectors import start_of, synthesize_m68k_vectors
-from matching.m68k_verify import FILLS, M68kOriginal
+from matching.m68k.bus import Fault, MdBus
+from matching.m68k.cpu import M68kCpu
+from matching.m68k.plant_code import BASE, LEAVES, STREAM, Routine, cartridge
+from matching.m68k.harness import Harness
+from matching.m68k.msvc import installed_toolset
+from matching.m68k.plant_controls import CONTROLS, SPRITES, VBLANK
+from matching.m68k.vectors import start_of, synthesize_m68k_vectors
+from matching.m68k.verify import FILLS, M68kOriginal
 from matching.multi_ver import CompilerUnavailable
 
 SEMANTICS = Path("C:/Tools/zword/tests/fixtures/m68k/semantics.txt")

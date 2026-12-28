@@ -4,15 +4,15 @@ from __future__ import annotations
 import pytest
 
 from formats.coff_object import parse_coff_object
-from projects.bw1.change import Change
-from projects.bw1.coff_data import built_findings, coff_findings
-from projects.bw1.data_lint import lint_bw1_data, placed_in
-from projects.bw1.layout import MAC_BUILDS, WINDOWS_BUILDS
-from projects.bw1.lint import lint
-from projects.bw1.lint_plants import _Checkout, _DEPTHS, _FLIP, _ROOM, _write
-from projects.bw1.mac_null import _eval_pp
-from projects.bw1.mac_source import Source
-from projects.bw1.rank4_plants import ADDRESS, object_bytes
+from games.bw1.change import Change
+from games.bw1.coff_data import built_findings, coff_findings
+from games.bw1.data_lint import lint_bw1_data, placed_in
+from games.bw1.layout import MAC_BUILDS, WINDOWS_BUILDS
+from games.bw1.lint import lint
+from games.bw1.lint_plants import _Checkout, _DEPTHS, _FLIP, _ROOM, _write
+from games.bw1.mac_null import _eval_pp
+from games.bw1.mac_source import Source
+from games.bw1.rank4_plants import ADDRESS, object_bytes
 
 BUILD = "BW1W120"
 RECORD = "static int Record = 7;\n"

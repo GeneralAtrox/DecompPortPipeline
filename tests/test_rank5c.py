@@ -12,18 +12,18 @@ from unittest.mock import patch
 import pytest
 
 import dp
-from compilers.sh2_drivers import Sh2Compiler, staged
+from compilers.sh2.drivers import Sh2Compiler, staged
 from core.broker_ghidra import HeadlessBackend
 from core.stamp import hash_tree
 from core.starter_rate import rate
-from matching.sh_fixtures import TEXT_VA, coff_first_alone, coff_pair, patched, shc_leaf
-from matching.sh_standin import verify_with_standins
-from matching.sh_verify import CPU, verify_sh_tu
-from matching.x360_code_map import CODE, TABLE
-from matching.x360_switch_plants import BASE, BRANCHES, CASES, FAULTS, HELPERS, WIDTHS, switch
-from projects.bw1.replay import _history, replay
-from projects.sh2_cpu_plants import instruction
-from projects.sh2_manifest import Manifest, Unit, _judge, read_workspace
+from matching.sh.fixtures import TEXT_VA, coff_first_alone, coff_pair, patched, shc_leaf
+from matching.sh.standin import verify_with_standins
+from matching.sh.verify import CPU, verify_sh_tu
+from matching.x360.code_map import CODE, TABLE
+from matching.x360.switch_plants import BASE, BRANCHES, CASES, FAULTS, HELPERS, WIDTHS, switch
+from games.bw1.replay import _history, replay
+from projects.sh2.cpu_plants import instruction
+from projects.sh2.manifest import Manifest, Unit, _judge, read_workspace
 
 
 @pytest.mark.parametrize("branch", BRANCHES)

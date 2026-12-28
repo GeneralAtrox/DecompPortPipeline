@@ -1,0 +1,134 @@
+# DecompilePipeline
+
+Static, proof-gated matching and behavioral decompilation pipeline (`dp.py`). Target/retail binaries are treated as read-only static inputs and are never executed.
+
+## Supported Platforms & Capabilities
+
+### Architectures & Consoles
+
+| Platform / Family | Architectures | Binary & Object Formats |
+|---|---|---|
+| **Windows (x86 / x64)** | `x86_32`, `x86_64` | PE32 / PE32+, COFF `.obj` (incl. COMDAT, `__real@`, RTTI, Win32 EH), `.lib` |
+| **GameCube / Wii / Wii U** | `ppc_32_be` (Gekko/Broadway) | `.dol`, `.rel`, `.rpx` (zlib), big-endian ELF `.o` / `.a` |
+| **Xbox / Xbox 360** | `x86_32`, `ppc_xenon_be` (VMX128) | `.xbe`, `.xex`, Xenon PE / `.pdata`, COFF `.obj` (incl. `/GL` LTCG metadata) |
+| **PlayStation 1 / 2 / PSP / N64** | `mips_r3000`, `mips_r5900` (EE), `mips_allegrex`, `mips_32_be` | PSX-EXE, PS2 ELF & MWo3 overlays, ELF32 `.o` / `.a` |
+| **Sega Saturn / Dreamcast** | `sh2`, `sh4` | SH-COFF, SYSROF, ELF, flat images |
+| **Sega Mega Drive / Genesis** | `m68k` | Cartridge ROM, COFF/ELF objects |
+| **GBA / NDS / 3DS / Switch** | `arm_32`, `thumb`, `aarch64` | ELF32 / ELF64, interworking veneers |
+| **Classic Mac / macOS** | `ppc_32_be`, `x86_32`, `x86_64`, `aarch64` | PEF (traceback tables & pidata), thin & universal Mach-O |
+
+### Compilers
+
+| Family | Supported Toolchains | Location |
+|---|---|---|
+| **Microsoft Visual C++** | MSVC 6.0–6.5 SP5, 7.0, 7.1, modern MSVC, `/GL` LTCG fingerprinting & reduced verification | `compilers/` (`msvc6.py`, `msvc_modern.py`, `rich.py`, `ltcg_reduced.py`) |
+| **Xbox 360 Xenon MSVC** | Multi-build XDK probe, LTCG/ordinary verification, kit macros & stand-ins | `compilers/x360/`, `projects/x360/`, `matching/x360/` |
+| **Metrowerks CodeWarrior** | MWCC EPPC (GC/Wii), MWCC PS2 EE (3.0 / 3.0.1 builds), Mac CodeWarrior | `compilers/mwcc.py`, `compilers/ps2/`, `projects/dtk/` |
+| **Hitachi / Renesas SHC & GCC** | SH-2 / SH-4 Saturn & Dreamcast compiler matrix & probes | `compilers/sh2/`, `projects/sh2/`, `matching/sh/` |
+| **Mega Drive / 68k** | C-to-cartridge verification & bounded 68k harness | `projects/m68k/`, `matching/m68k/` |
+
+### Debug & Symbol Recovery
+
+- **Debug formats:** MSF7 PDB, classic MSVC 6 PDB2 (`NB10`), DWARF 1–5 (with `llvm-dwarfdump`/Zword), STABS, MDEBUG, PsyQ `.sym`, PEF traceback tables, MSVC `.map`, `_RTC_framedesc`, RTTI (`symbols/`).
+- **Automated recovery:** SDK `.lib`/`.a` signature matching, cross-build & cross-ISA alignment (e.g., x86 Win32 ↔ PPC Mac PEF, SH-4 Dreamcast ↔ PPC GameCube), cold-start ABI/type recovery (`symbols/cold/`), and PS2 archive/function recovery (`symbols/ps2/`).
+
+### Verification Modes
+
+| Mode | Guarantee | Scope |
+|---|---|---|
+| **Mode A** (`modes/mode_a_linked.py`) | Whole-image linked exactness (SHA-1 match, 0 placeholders, lint clean) | Full build / relinked units |
+| **Mode B** (`modes/mode_b_object.py`) | Object-exact slice + relocation proof with recorded blocker provenance | Functions blocked by compiler/link-order gaps |
+| **Mode C** (`modes/mode_c_*.py`) | 96-vector behavioral equivalence (dev + hidden, zero + junk fills, coverage & mutant kills) | PPC32, x86-64/AArch64 (Zword), x86-32 (incl. x87/SSE) & MIPS32/R5900 (incl. `sq`/`lq` & COP1 FP) |
+
+Verdicts for Mode A, Mode B, and Mode C are tracked strictly separately.
+
+## Quick Start & CLI (`dp.py`)
+
+```bash
+# Machine & repository health
+python dp.py doctor
+python dp.py sizes
+
+# Workspace onboarding, preparation, matching wave & audit
+python dp.py onboard --project <workspace>/project.json --until headers
+python dp.py map-functions --project <workspace>/project.json
+python dp.py prepare --project <workspace>/project.json --wave wave-001
+python dp.py wave --project <workspace>/project.json --wave wave-001
+python dp.py audit --project <workspace>/project.json
+python dp.py serve --project <workspace>/project.json
+
+# Direct function verification & behavioral Mode C
+python dp.py verify --project <workspace>/project.json --compiled <obj> --symbol <sym>
+python dp.py permute --fixtures
+python dp.py mode-c --job <job.json>
+
+# Platform-specific verifiers & probes
+python dp.py x360-probe ...       # Xbox 360 compiler probe
+python dp.py x360-verify ...      # Xbox 360 function verifier
+python dp.py ps2-functions ...    # PS2 ELF/overlay function inventory
+python dp.py ps2-verify ...       # PS2 function verifier
+python dp.py sh2-probe ...        # SuperH compiler probe
+python dp.py sh2-verify ...       # SuperH verifier
+python dp.py m68k-verify ...      # Mega Drive 68k verifier
+
+# Fault-injection proof gates (--plant)
+python dp.py verify --plant
+python dp.py map-functions --plant
+python dp.py mode-c --plant
+python dp.py wave --plant
+python dp.py audit --plant
+```
+
+## Repository Layout
+
+```text
+DecompilePipeline/
+├── dp.py                  # Main CLI entry point
+├── config.json            # Pipeline settings & 400-line per-file cap
+├── README.md              # This overview & support matrix
+├── AGENTS.md              # Agent workspace rules & reference corpus index
+├── docs/                  # Architecture, phase gates, external references & wave reports
+├── games/                 # Game-specific integrations (isolated from generic pipeline)
+│   ├── bw1/               #   Black & White (5 Win32 builds + 4 Mac PEF builds)
+│   └── skies/             #   Skies of Arcadia (GameCube MWCC + Dreamcast alignment)
+├── projects/              # Generic build-system & platform adapters
+│   ├── dtk/               #   decomp-toolkit / MWCC generic adapter
+│   ├── m68k/              #   Mega Drive / 68k CLI & manifest
+│   ├── msvc/              #   Generic Win32 MSVC adapter, witness & bounds proofs
+│   ├── ps2/               #   PlayStation 2 CLI
+│   ├── sh2/               #   SuperH SH-2 CLI, lint & manifests
+│   ├── splat/             #   splat (N64/PS1/PS2) generic adapter
+│   └── x360/              #   Xbox 360 CLI, lint & kit preprocessing
+├── compilers/             # Compiler registry, Rich/LTCG fingerprinting & driver packs
+│   ├── ps2/               #   PS2 CodeWarrior drivers
+│   ├── sh2/               #   SuperH compiler matrix & probes
+│   └── x360/              #   Xbox 360 Xenon compiler matrix & probes
+├── arch/                  # ISA adapters (x86, PPC/VMX128, MIPS/R5900, SH, m68k, ARM/ARM64)
+├── formats/               # Binary/object loaders (PE/COFF, ELF, DOL/REL/RPX, XBE/XEX, PS2, PEF, Mach-O, SH, MD)
+├── matching/              # Fast verifier, diff doctor, batched permuter, starters & platform verifiers
+│   ├── m68k/              #   68k verifier & bounded emulator
+│   ├── ps2/               #   PS2 overlay & relocation verifier
+│   ├── sh/                #   SuperH verifier & pool checks
+│   └── x360/              #   Xbox 360 verifier, LTCG & unwind checks
+├── modes/                 # Mode A linked gate, Mode B object gate & Mode C behavioral oracles
+├── symbols/               # Debug readers, SDK matcher, cross-build/cross-game alignment
+│   ├── cold/              #   Cold-start ABI/type recovery engine
+│   └── ps2/               #   PS2 archive & function inventory recovery
+├── core/                  # Orchestrator, wave ledger, sandbox, lean headers, broker & audit
+├── capture/               # Runtime snapshot capture & comparison tooling
+├── ui/                    # Local wave/status monitor server
+└── tests/                 # Pytest & --plant fault-injection regression suites
+```
+
+## Proven Game Integrations & Pilots
+
+- **Black & White (`games/bw1/`)** — Proving Ground A: 5 Win32 versions (`BW1W100`–`CI`) + 4 Mac PEF builds (`BW1M110`–`CI119`), multi-library compiler/PCH resolution, `dtk` split & relink gates, and Mac cross-check (`dp.py bw1-split`, `dp.py bw1-lint`).
+- **Skies of Arcadia (`games/skies/`)** — Proving Ground B: GameCube MWCC PPC `.dol`/`.rel` verification, Dreamcast SH-4 ↔ GameCube PPC alignment, and Mode C behavioral verification.
+- **External indexed workspaces** — PlayStation 2 *S.L.A.I.* (MWCC PS2 EE + packed MWo3 overlays) and Win32 *Black & White 2* (VC71), documented in [docs/PIPELINE_WAVES.md](docs/PIPELINE_WAVES.md).
+
+## Further Documentation
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — System specification, module contracts, JSON schemas, and execution stages.
+- [docs/PHASE_GATES.md](docs/PHASE_GATES.md) — Phase 0–5 acceptance gates, `--plant` criteria, and latency SLAs.
+- [docs/EXTERNAL_REFERENCES.md](docs/EXTERNAL_REFERENCES.md) — Audited external corpus findings and adoption ledger.
+- [docs/PIPELINE_WAVES.md](docs/PIPELINE_WAVES.md) — Indexed wave pilot results for S.L.A.I. and Black & White 2.

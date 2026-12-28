@@ -6,10 +6,10 @@ import struct
 import pytest
 
 from formats.coff_object import parse_coff_object
-from projects.bw1.coff_data import built_findings, coff_findings
-from projects.bw1.data_lint import placed_in
-from projects.bw1.lint_plants import _ROOM, _write
-from projects.bw1.mac_source import Source
+from games.bw1.coff_data import built_findings, coff_findings
+from games.bw1.data_lint import placed_in
+from games.bw1.lint_plants import _ROOM, _write
+from games.bw1.mac_source import Source
 
 _SOURCE = "#include <iostream>\n#include <map>\n"
 _TEMPLATE = "?s_val@?$Foo@H@@2HA"

@@ -8,7 +8,7 @@ import pytest
 
 from compilers.ltcg_reduced import ReducedImage, link_command, link_reduced
 from compilers.registry import load_registry
-from compilers.x360_drivers import find_compiler, staged
+from compilers.x360.drivers import find_compiler, staged
 from core.cleanroom import CleanRoomViolation
 from core.run_scope import plant_run
 from core.sandbox_exec import SandboxExec

@@ -8,19 +8,19 @@ from unittest.mock import Mock
 import pytest
 
 import dp
-from compilers import sh2_cpu_plants as probe, sh2_matrix
+from compilers.sh2 import cpu_plants as probe, matrix as sh2_matrix
 from compilers.catalogue import CATALOGUE
 from compilers.registry import CompilerRegistry
-from compilers.sh2_drivers import DEFAULT_ROOTS, Sh2Compiler, Stage, check_flags, find_compiler, full_flags
-from compilers.sh2_matrix import AXES, Anchor, Axis, MatrixResult, Trial, Vector, run_matrix
+from compilers.sh2.drivers import DEFAULT_ROOTS, Sh2Compiler, Stage, check_flags, find_compiler, full_flags
+from compilers.sh2.matrix import AXES, Anchor, Axis, MatrixResult, Trial, Vector, run_matrix
 from formats.flat_image import FlatSpec, parse_flat_image
 from matching.multi_ver import CompileError
-from matching.sh_fixtures import TEXT_VA
-from matching.sh_function import FunctionMatch
-from matching.sh_link import link
-from matching.sh_verify import OPCODE, SIZE, ShIssue, ShReport
-from projects import sh2_cpu_plants as verify
-from projects.sh2_manifest import UnitResult
+from matching.sh.fixtures import TEXT_VA
+from matching.sh.function import FunctionMatch
+from matching.sh.link import link
+from matching.sh.verify import OPCODE, SIZE, ShIssue, ShReport
+from projects.sh2 import cpu_plants as verify
+from projects.sh2.manifest import UnitResult
 from tests.sh2_workspace import compiled, compiler, same_folder, stage_of
 
 RELEASES = Path("C:/Tools/shc-releases")

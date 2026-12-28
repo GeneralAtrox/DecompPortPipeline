@@ -11,12 +11,12 @@ from compilers.fingerprint import fingerprint_functions, fingerprint_image
 from compilers.msvc6 import RTM_SP3
 from compilers.msvc_modern import ltcg_probe
 from compilers.rich import compilers_in
-from compilers.sh2_drivers import FIXED_FLAGS, Sh2Compiler, check_flags
-from compilers.x360_probe import probe_program
+from compilers.sh2.drivers import FIXED_FLAGS, Sh2Compiler, check_flags
+from compilers.x360.probe import probe_program
 from core.schema import RelocSite, SliceRecord
 from formats.xbox_xbe_xex import parse_xex
 from formats.xenon_pe import parse_xenon_pe
-from matching.x360_forged import BODY_VA, forged_pe, wrap_xex
+from matching.x360.forged import BODY_VA, forged_pe, wrap_xex
 from symbols.debug_fixtures import build_elf, image
 from symbols.plant_report import PlantReport, judge_plants
 

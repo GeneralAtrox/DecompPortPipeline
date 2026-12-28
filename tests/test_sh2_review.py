@@ -11,13 +11,13 @@ import pytest
 from arch.sh_code import sweep
 from formats import FormatError, load_flat_image, parse_elf_object
 from formats.sysrof import parse_sysrof_object
-from matching.sh_fixtures import BSS_VA, DATA_VA, TEXT_VA
-from matching.sh_pool import build_sh_code_map
-from matching.sh_review_plants import damaged, damaged_sysrof
-from matching.sh_verify import LAYOUT
-from projects.sh2_c_text import read_c
-from projects.sh2_lint import LOCAL_EXTERN, lint_externals, read_workspace
-from projects.sh2_splits import per_branch
+from matching.sh.fixtures import BSS_VA, DATA_VA, TEXT_VA
+from matching.sh.pool import build_sh_code_map
+from matching.sh.review_plants import damaged, damaged_sysrof
+from matching.sh.verify import LAYOUT
+from projects.sh2.c_text import read_c
+from projects.sh2.lint import LOCAL_EXTERN, lint_externals, read_workspace
+from projects.sh2.splits import per_branch
 from tests.sh2_workspace import compiled, judge  # noqa: F401
 
 ROBOPIT = Path("C:/Projects/Phangrade/Integrations/SegaSaturn/Robopit/research/ws-main/binary/image.bin")

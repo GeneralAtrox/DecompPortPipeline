@@ -9,14 +9,14 @@ from dataclasses import replace
 import psutil
 import pytest
 
-from compilers.sh2_drivers import Sh2Compiler, Stage
+from compilers.sh2.drivers import Sh2Compiler, Stage
 from formats.flat_image import FlatSpec, parse_flat_image
 from matching.multi_ver import CompilerUnavailable
-from matching.sh_fixtures import BSS_VA, TEXT_VA, words
-from matching.sh_link import link
-from matching.sh_pool import build_sh_code_map
-from matching.sh_verify import LAYOUT, UNMAPPED, ShFunction, ShTu, verify_sh_tu
-from projects.sh2_lint import DUPLICATE_TYPE, LOCAL_EXTERN, lint_object
+from matching.sh.fixtures import BSS_VA, TEXT_VA, words
+from matching.sh.link import link
+from matching.sh.pool import build_sh_code_map
+from matching.sh.verify import LAYOUT, UNMAPPED, ShFunction, ShTu, verify_sh_tu
+from projects.sh2.lint import DUPLICATE_TYPE, LOCAL_EXTERN, lint_object
 from tests.sh2_workspace import compiled, judge, stage_of  # noqa: F401
 
 GNU, SHC = "gnu_sh_2.9_990407", ("shc_5.1_r11", "shc_5.0_r26")

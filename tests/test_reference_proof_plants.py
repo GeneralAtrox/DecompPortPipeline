@@ -9,7 +9,7 @@ import pytest
 from formats import load_binary, load_object
 from matching.fast_verify import LinkedTarget, verify_object_against_target, verify_slice
 from matching.plants import x86_sample
-from projects.dtk_files import symbol_vas_of
+from projects.dtk.files import symbol_vas_of
 from tests.binary_fixtures import (
     COFF_DATA,
     COFF_RDATA,

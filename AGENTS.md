@@ -1,9 +1,10 @@
 # AGENTS.md — DecompilePipeline Workspace Rules, Reference Data & External Corpus
 
 Authoritative documents for agents working in `D:\DecompilePipeline`:
-- **[ARCHITECTURE.md](ARCHITECTURE.md)** — Full `DecompilePipeline` system specification, `<= 400`-line module tree, JSON schemas, 8-stage execution contracts, and distributed machine topology.
-- **[PHASE_GATES.md](PHASE_GATES.md)** — Mandatory Phase 0 → Phase 5 implementation roadmap, `--plant` fault-injection proof gates, timing SLAs, and Reviewer checkpoint format.
-- **[EXTERNAL_REFERENCES.md](EXTERNAL_REFERENCES.md)** — Audited external decompilation repos, extracted compiler/format findings (e.g., `halo2-decompiled` `/GL` Rich IDs, `nfsu2-gba` object-level `.data`/`.bss` refusal), rejected anti-patterns, and adoption status.
+- **[README.md](README.md)** — User-facing support matrix, CLI quick start, and repository layout.
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** — Full `DecompilePipeline` system specification, `<= 400`-line module tree, JSON schemas, 8-stage execution contracts, and distributed machine topology.
+- **[docs/PHASE_GATES.md](docs/PHASE_GATES.md)** — Mandatory Phase 0 → Phase 5 implementation roadmap, `--plant` fault-injection proof gates, timing SLAs, and Reviewer checkpoint format.
+- **[docs/EXTERNAL_REFERENCES.md](docs/EXTERNAL_REFERENCES.md)** — Audited external decompilation repos, extracted compiler/format findings (e.g., `halo2-decompiled` `/GL` Rich IDs, `nfsu2-gba` object-level `.data`/`.bss` refusal), rejected anti-patterns, and adoption status.
 - **Sister Pipeline Reference:** `C:\Projects\Phangrade\Tools\PortPipeline\AGENTS.md` (operational & proof-gate heritage).
 
 Notes below catalogue the existing decompilation repositories, symbol libraries, maps, Ghidra analyses, and SDK references available for `DecompilePipeline` research and testing.

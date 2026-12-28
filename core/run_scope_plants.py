@@ -13,19 +13,23 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import dp
-from compilers import sh2_drivers, x360_drivers
+from compilers.sh2 import drivers as sh2_drivers
+from compilers.x360 import drivers as x360_drivers
 from core import onboard_gates, prepare_gates, stamp, wave_cli
 from core.header_compile import HeaderCompiler
 from core.run_scope import TEMP_SCOPE, compiler_timeout, own_key
 from core.sandbox_exec import SandboxExec
-from matching import m68k_msvc
+from matching.m68k import msvc as m68k_msvc
 from matching.multi_ver import CompileJob
 from matching.variant_compile import CompilerBackend
 from modes import mode_c_zword
 from modes.mode_a_linked import LinkStep
-from projects import debug_pair, dtk_tools, msvc_fixture, skies_relink
-from projects.bw1 import relink as bw1_relink, split_check as bw1_split_check
-from symbols import cold_emit, cold_fixtures, dwarf_reader
+from projects.dtk import debug_pair, tools as dtk_tools
+from projects.msvc import fixture as msvc_fixture
+from games.skies import relink as skies_relink
+from games.bw1 import relink as bw1_relink, split_check as bw1_split_check
+from symbols.cold import emit as cold_emit, fixtures as cold_fixtures
+from symbols import dwarf_reader
 from symbols.plant_report import PlantReport
 
 Checks = dict[str, bool]
@@ -130,8 +134,8 @@ def _project_waits(folder: Path, limit: float | None = None) -> dict[str, float]
 
 _RUNNERS = {
     "audit": "core.audit._run_plants", "verify": "dp.run_plants",
-    "x360-verify": "projects.x360_cli._plants", "sh2-verify": "projects.sh2_cli._plants",
-    "m68k-verify": "projects.m68k_cli._plants",
+    "x360-verify": "projects.x360.cli._plants", "sh2-verify": "projects.sh2.cli._plants",
+    "m68k-verify": "projects.m68k.cli._plants",
 }
 
 

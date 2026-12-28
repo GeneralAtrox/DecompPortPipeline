@@ -10,21 +10,21 @@ import pytest
 
 import dp
 from core.codec import SchemaError
-from matching import m68k_harness
-from matching.m68k_msvc import installed_toolset
-from matching.m68k_plant_code import BASE, CAMERA, LEAVES
-from matching.m68k_plant_controls import CONTROLS, SPRITES, VBLANK, WAVE
-from matching.m68k_plant_escapes import ESCAPES
-from matching.m68k_plants import FAULTS, run_planted_self_test
-from matching.m68k_spec import parse_spec
-from matching.m68k_vectors import start_of, synthesize_m68k_vectors
-from matching.m68k_verify import judge_compiled, spec_problems, verify_m68k_routine
+from matching.m68k import harness as m68k_harness
+from matching.m68k.msvc import installed_toolset
+from matching.m68k.plant_code import BASE, CAMERA, LEAVES
+from matching.m68k.plant_controls import CONTROLS, SPRITES, VBLANK, WAVE
+from matching.m68k.plant_escapes import ESCAPES
+from matching.m68k.plants import FAULTS, run_planted_self_test
+from matching.m68k.spec import parse_spec
+from matching.m68k.vectors import start_of, synthesize_m68k_vectors
+from matching.m68k.verify import judge_compiled, spec_problems, verify_m68k_routine
 from matching.multi_ver import CompilerUnavailable
 from modes.lint_text import words_of
-from projects.m68k_lint import lint_m68k_source
-from projects.m68k_manifest import check_manifest
-from projects.m68k_tables import lists
-from projects.m68k_words import types_of
+from projects.m68k.lint import lint_m68k_source
+from projects.m68k.manifest import check_manifest
+from projects.m68k.tables import lists
+from projects.m68k.words import types_of
 
 
 @pytest.fixture(scope="module")

@@ -4,7 +4,7 @@ from __future__ import annotations
 import pytest
 
 from arch.sh_code import sweep
-from matching.sh_pool import build_sh_code_map
+from matching.sh.pool import build_sh_code_map
 from tests.sh2_workspace import compiled
 
 GNU = "gnu_sh_2.9_990407"

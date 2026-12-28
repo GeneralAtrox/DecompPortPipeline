@@ -1,8 +1,8 @@
 """The names that a project writes for the functions of an Xbox 360 program, against decorated ones."""
 import pytest
 
-from matching.x360_names import SourceName, decorated_name, is_same_function
-from matching.x360_signature import signature_of
+from matching.x360.names import SourceName, decorated_name, is_same_function
+from matching.x360.signature import signature_of
 
 PLAIN, METHOD = "?Ready@@YA_NPAUGun@@@Z", "?Ready@Gun@@SA_NPAU1@@Z"
 UNNAMED, UNNAMED_METHOD = "?Ready@?A0x12345678@@YA_NPAUGun@@@Z", "?Ready@?A0x1234@Weapon@@YAXXZ"

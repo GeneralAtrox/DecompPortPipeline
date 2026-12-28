@@ -160,7 +160,7 @@ def labelled(binaries, path):
 
 def check_indexed_source(build, source):
     from matching.multi_ver import CompileError
-    from matching.ps2_source import lint_problems
+    from matching.ps2.source import lint_problems
 
     problems = lint_problems(source.decode("utf-8", "replace"), build.job.source_name, {
         text.name: text.data.decode("utf-8", "replace") for text in build.job.sealed_files
@@ -183,7 +183,7 @@ def confirm_ee(build, unit, symbol, report):
     """The analysis view is not evidence. Check ownership and relocations on the original program."""
     from dataclasses import replace
     from formats.base import FormatError
-    from matching.ps2_verify import verify_function
+    from matching.ps2.verify import verify_function
 
     program = build.program
     inputs = []

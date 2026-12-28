@@ -18,8 +18,8 @@ from core.stamp import hash_file
 from formats import load_object
 from matching.multi_ver import CompileJob, verify_builds
 from projects.base import AdapterError
-from projects.bw1.layout import BW1_ROOT as BW1, source_trees
-from projects.bw1.ninja import DEFAULT_UNIT, VERSIONS as BW1_BUILDS, Ninja, Recipe
+from games.bw1.layout import BW1_ROOT as BW1, source_trees
+from games.bw1.ninja import DEFAULT_UNIT, VERSIONS as BW1_BUILDS, Ninja, Recipe
 
 SOURCE = "src/Black/Alignment.cpp"
 SYMBOL = "?Update@GAlignment@@QAEXAAVCreature@@@Z"

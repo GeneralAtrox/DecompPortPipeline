@@ -4,8 +4,8 @@ from types import SimpleNamespace as Obj
 import pytest
 
 from formats.ps2 import Ps2Part, Ps2Program
-from matching.ps2_overlay import overlay_calls
-from matching.ps2_verify import EXACT, JUMP, Verdict
+from matching.ps2.overlay import overlay_calls
+from matching.ps2.verify import EXACT, JUMP, Verdict
 
 
 def example(*, overlapping=False, missing=False, known=True, other_text=True,

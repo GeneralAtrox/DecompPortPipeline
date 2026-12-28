@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from core.cleanroom import MARKER
-from symbols.cold_fixtures import has_tools
+from symbols.cold.fixtures import has_tools
 from symbols.graph import SymbolGraph
 from tests.binary_fixtures import COFF_RDATA, COFF_TEXT, Sec, Sym, coff_object, pe_file
 

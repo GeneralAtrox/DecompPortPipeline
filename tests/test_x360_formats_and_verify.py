@@ -11,25 +11,25 @@ import dp
 from arch import get_adapter
 from arch.ppc_vmx128 import decode_vector, is_vector, is_vmx128
 from compilers.catalogue import CATALOGUE
-from compilers.x360_drivers import check_flags, find_compiler, installed_compilers, staged, x360_compiler_ids
-from compilers.x360_matrix import Anchor, disagreements, flag_sets, run_matrix
-from compilers.x360_probe import add_flags, probe_program, read_anchor_file, report_text
-from compilers.x360_stand_ins import stand_in_object
+from compilers.x360.drivers import check_flags, find_compiler, installed_compilers, staged, x360_compiler_ids
+from compilers.x360.matrix import Anchor, disagreements, flag_sets, run_matrix
+from compilers.x360.probe import add_flags, probe_program, read_anchor_file, report_text
+from compilers.x360.stand_ins import stand_in_object
 from formats import FormatError, LtcgObjectError, load_binary
 from formats.coff_object import parse_coff_object
 from formats.coff_ppc import LTCG_MAGIC, REFHI, REFLO, REFLO_DS, REL24, halves, split_address
 from formats.xenon_pdata import MILLICODE_COUNT, MILLICODE_NAMES, PdataEntry, decode_info, encode_info, parse_pdata
 from formats.xenon_pe import LOAD_BASE, parse_xenon_pe, read_overlays
 from matching.reloc_compare import RelocComparer, normal_kind
-from matching.x360_binding import KnownNames
-from matching.x360_code_map import CODE, TABLE, map_code
-from matching.x360_flow import upper_halves, written_registers
-from matching.x360_plants import CONTROLS, FAULTS, run_x360_plants, stale_base
-from matching.x360_programs import SCALAR_NAME, build_programs
-from matching.x360_source import check_source, extra_functions
-from matching.x360_unit import ObjectCode
-from matching.x360_verify import verify_function
-from projects.x360_lint import DUPLICATE_TYPE, FORCED, PLACEHOLDER, lint_x360
+from matching.x360.binding import KnownNames
+from matching.x360.code_map import CODE, TABLE, map_code
+from matching.x360.flow import upper_halves, written_registers
+from matching.x360.plants import CONTROLS, FAULTS, run_x360_plants, stale_base
+from matching.x360.programs import SCALAR_NAME, build_programs
+from matching.x360.source import check_source, extra_functions
+from matching.x360.unit import ObjectCode
+from matching.x360.verify import verify_function
+from projects.x360.lint import DUPLICATE_TYPE, FORCED, PLACEHOLDER, lint_x360
 
 TEXT, DATA = 0x60000020, 0xC0000040
 BLR = 0x4E800020
@@ -300,7 +300,7 @@ def test_habits_rule_flags_out():
 
 @pytest.mark.parametrize(("control", "flags"), [("C01", ("/O2", "/Gy")), ("C04", ("/O2", "/GL"))])
 def test_the_matrix_finds_the_flags_of_a_known_function(programs, monkeypatch, control, flags):
-    from compilers import x360_matrix
+    from compilers.x360 import matrix as x360_matrix
 
     tried = [("/O1", "/fp:fast"), ("/O2", "/Gy"), ("/O2", "/GL")]
     monkeypatch.setattr(x360_matrix, "flag_sets", lambda quick: tried)
@@ -362,7 +362,7 @@ def test_a_source_that_the_lint_refuses_is_not_compiled(programs):
 @pytest.mark.plant
 @pytest.mark.parametrize("size", [0, 5, 0xffffffff])
 def test_anonymous_coff_bounds(size):
-    from compilers.x360_drivers import Compiled
+    from compilers.x360.drivers import Compiled
     from formats.base import FormatError
 
     def made(n):

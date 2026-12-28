@@ -147,4 +147,4 @@ def is_proof(path: str) -> bool:
     """A module of plants, fixtures or benchmarks. It proves the pipeline on a real project, so it
     may name that project."""
     name = Path(path).stem
-    return name.endswith(("_plants", "_fixtures")) or name.startswith("bench_")
+    return name in ("plants", "fixtures") or name.endswith(("_plants", "_fixtures")) or name.startswith("bench_")

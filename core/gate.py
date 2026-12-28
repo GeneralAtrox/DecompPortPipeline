@@ -28,8 +28,8 @@ def run_gate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     from core.starter_rate import starter_gate
     from matching.multi_ver import CompilerUnavailable
     from projects.base import AdapterError
-    from projects.bw1.layout import BW1_ROOT as DEFAULT_REPO
-    from projects.bw1.replay import live_replay, replay_plants
+    from games.bw1.layout import BW1_ROOT as DEFAULT_REPO
+    from games.bw1.replay import live_replay, replay_plants
 
     if not (args.plant or args.replay or args.starter_rate):
         parser.error("give --plant, --replay or --starter-rate")
@@ -52,7 +52,7 @@ def run_gate(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
             if args.starter_rate or all_plants:
                 reports["starter-rate"] = starter_gate(args.starters, args.plant)
             if all_plants:
-                from matching.x360_switch_plants import switch_plants
+                from matching.x360.switch_plants import switch_plants
 
                 rows, errors = switch_plants()
                 survived = [name for _, name, expected, actual in rows if not expected & actual]

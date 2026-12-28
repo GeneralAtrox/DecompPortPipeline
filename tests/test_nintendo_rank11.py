@@ -14,7 +14,7 @@ from formats.elf_addends import implicit_addends
 from matching.address_proof import Place
 from matching.fast_verify import verify_slice
 from matching.linked_target import LinkedTarget
-from projects import generic_splat as splat
+from projects.splat import adapter as splat
 from symbols.sdk_callees import target_of
 from tests.binary_fixtures import Sec, Sym, elf_file
 from tests.test_ps_rank9 import FLAGS, VA, be, le, record, site

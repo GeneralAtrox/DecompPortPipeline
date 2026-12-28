@@ -132,7 +132,7 @@ _SPECS = (
                   ("GC/3.0a5.2",), "mwcc_41_60831"),
     ToolchainSpec("mwcc_4.3.0", "mwcc", "CodeWarrior Wii 1.0, build 145", _MWCC,
                   ("Wii/1.0",), "mwcc_43_145"),
-    # SuperH. `compilers.sh2_drivers` puts all the files of one into a single short folder.
+    # SuperH. `compilers.sh2.drivers` puts all the files of one into a single short folder.
     ToolchainSpec("shc_3.0", "shc", "Hitachi SHC 3.0", _SHC + _SHC_STAGES, ("shc-3.0",)),
     ToolchainSpec("shc_4.0", "shc", "Hitachi SHC 4.0", _SHC + _SHC_STAGES, ("shc-4.0",)),
     ToolchainSpec("shc_4.1", "shc", "Hitachi SHC 4.1", _SHC + _SHC_STAGES, ("shc-4.1",)),

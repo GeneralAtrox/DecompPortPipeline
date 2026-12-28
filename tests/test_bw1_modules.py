@@ -6,13 +6,13 @@ import pytest
 from core.header_snapshot import discard_snapshot, load_snapshot
 from core.stamp import short_temp_dir
 from formats import load_object
-from projects.bw1.adapter import Bw1Adapter
-from projects.bw1.compile import UnitCompiler, freeze_headers
-from projects.bw1.labels import label_pairs
-from projects.bw1.layout import BW1_ROOT, MAC_BUILDS, WINDOWS_BUILDS, module_lists, source_trees
-from projects.bw1.mac_tree import Tree
-from projects.bw1.module_plants import compile_tables, label_tables, list_tables
-from projects.bw1.ninja import Ninja
+from games.bw1.adapter import Bw1Adapter
+from games.bw1.compile import UnitCompiler, freeze_headers
+from games.bw1.labels import label_pairs
+from games.bw1.layout import BW1_ROOT, MAC_BUILDS, WINDOWS_BUILDS, module_lists, source_trees
+from games.bw1.mac_tree import Tree
+from games.bw1.module_plants import compile_tables, label_tables, list_tables
+from games.bw1.ninja import Ninja
 
 installed = pytest.mark.skipif(not (BW1_ROOT / "build.ninja").exists(), reason="needs the BW1 build graph")
 

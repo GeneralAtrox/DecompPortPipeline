@@ -9,26 +9,26 @@ from dataclasses import replace
 import pytest
 
 import dp
-from compilers import x360_drivers, x360_matrix
+from compilers.x360 import drivers as x360_drivers, matrix as x360_matrix
 from compilers.fingerprint import fingerprint_image
 from compilers.msvc_modern import xenon_clues
 from compilers.plants import run_compiler_plants
 from compilers.rich import compilers_in, rich_header
-from compilers.x360_probe import function_size, probe_program, read_anchor_file
+from compilers.x360.probe import function_size, probe_program, read_anchor_file
 from formats.base import FormatError
 from formats.coff_object import parse_coff_object
 from formats.coff_ppc import REL24
 from formats.xbox_xbe_xex import parse_xex
 from formats.xenon_pe import HIGH_ADJUSTED, LOW, WORD, parse_xenon_pe
-from matching import x360_source, x360_unit
-from matching.x360_binding import INSTRUCTION, KnownNames
-from matching.x360_code import Field, Target
-from matching.x360_forged import (
+from matching.x360 import source as x360_source, unit as x360_unit
+from matching.x360.binding import INSTRUCTION, KnownNames
+from matching.x360.code import Field, Target
+from matching.x360.forged import (
     BODY, BODY_VA, REFHI, body_candidate, body_verdict, forged_object, forged_pe, judge_forged, words, wrap_xex,
 )
-from matching.x360_programs import OLD, RECIPES, Recipe, build
-from matching.x360_unit import LinkedCode, ObjectCode
-from matching.x360_verify import EXACT, HARNESS, MISMATCH, verify_function
+from matching.x360.programs import OLD, RECIPES, Recipe, build
+from matching.x360.unit import LinkedCode, ObjectCode
+from matching.x360.verify import EXACT, HARNESS, MISMATCH, verify_function
 
 
 @pytest.mark.plant

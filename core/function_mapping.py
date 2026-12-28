@@ -17,7 +17,7 @@ from core.orch_support import read_ledger
 from core.prepare_inputs import Function, Program, current_symbols, load_programs
 from core.runtime_evidence import RuntimeEvidence, evidence_for_rva, load_runtime_evidence
 from formats.base import BinaryImage, WRITABLE_NAMES
-from symbols.cold_code import Mem, parse_operands
+from symbols.cold.code import Mem, parse_operands
 from symbols.function_map import FunctionMap, FunctionNode
 from symbols.rtti import Memory, extract_rtti
 

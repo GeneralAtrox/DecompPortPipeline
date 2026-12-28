@@ -10,7 +10,7 @@ from core.schema import BinarySpec, BuildSpec
 from core.stamp import short_temp_dir
 from formats.ps2 import overlays_in
 from symbols.plant_report import PlantReport
-from symbols.ps2_fixture import BASE, SLOT, container, elf, overlay
+from symbols.ps2.fixture import BASE, SLOT, container, elf, overlay
 
 
 def ps2_fixture(root: Path, code: bytes) -> BuildSpec:

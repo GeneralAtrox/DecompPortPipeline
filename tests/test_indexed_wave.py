@@ -14,7 +14,7 @@ from core.wave_project import compile_flags, load_wave, wave_hooks
 from matching.doctor import rules_for
 from matching.multi_ver import compiler_environment
 from matching.variant_compile import CompilerBackend
-from symbols.ps2_fixture import BASE
+from symbols.ps2.fixture import BASE
 from tests.binary_fixtures import COFF_TEXT, Sec, pe_file
 
 

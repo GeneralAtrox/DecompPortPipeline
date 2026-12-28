@@ -20,7 +20,7 @@ from matching.address_plants import PPC, X86, row
 from matching.fast_verify import verify_object_against_target, verify_slice
 from matching.linked_target import LinkedTarget
 from matching.reloc_compare import _is_bare_section, is_real_name
-from matching.sh_fixtures import Content, Reloc, write_elf
+from matching.sh.fixtures import Content, Reloc, write_elf
 from matching.verify_inputs import SymbolTable, load_inputs, load_target, parse_symbols, read_symbols
 from symbols.function_starts import find_starts
 

@@ -7,9 +7,9 @@ known faults.
 `recover_cold_program` works without any of them, from a stripped Win32 program alone, and
 `emit_cold_header` writes what it found as C++. `cold_eval` scores it against a PDB.
 """
-from symbols.cold_emit import emit_cold_header
-from symbols.cold_model import ColdClass, ColdProgram
-from symbols.cold_types import recover_cold_program
+from symbols.cold.emit import emit_cold_header
+from symbols.cold.model import ColdClass, ColdProgram
+from symbols.cold.types import recover_cold_program
 from symbols.cross_build import align_builds, run_cross_build_plants
 from symbols.cross_game import Donor, match_code, run_cross_game_plants, transplant
 from symbols.debug_model import (

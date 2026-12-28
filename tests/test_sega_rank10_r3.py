@@ -10,7 +10,7 @@ from formats.elf import parse_elf_object
 from formats.elf_sh import SH_KINDS
 from matching.address_proof import Place
 from matching.fast_verify import LinkedTarget, verify_object_against_target, verify_slice
-from matching.sh_fixtures import Content, Reloc, write_elf
+from matching.sh.fixtures import Content, Reloc, write_elf
 from tests.test_sega_rank10 import ARCHES, BASE, code, image
 from tests.test_sega_rank10_r2 import BRANCHES, DATA, WORK, candidate, check
 

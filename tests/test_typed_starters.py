@@ -6,7 +6,7 @@ import pytest
 from compilers.registry import load_registry
 from core.indexed_inputs import starter_symbols
 from core.wave_project import compile_flags
-from matching.ps2_source import lint_problems
+from matching.ps2.source import lint_problems
 from matching.starter import synthesize_starter
 from matching.starter_indexed import IndexedNames
 from matching.variant_compile import CompilerBackend

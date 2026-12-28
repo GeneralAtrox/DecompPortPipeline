@@ -2,9 +2,9 @@
 written here as the compiler writes it, so nothing is compiled."""
 import pytest
 
-from projects.x360_expanded import expanded_findings, plain_macros
-from projects.x360_preprocessed import Chunk, kit_headers, project_text
-from projects.x360_vectors import with_vectors
+from projects.x360.expanded import expanded_findings, plain_macros
+from projects.x360.preprocessed import Chunk, kit_headers, project_text
+from projects.x360.vectors import with_vectors
 
 SOURCE, HEADER, KIT = "unit.cpp", "own.h", "c:\\kit\\xtl.h"
 VEC = "struct Vec3 { int a; };\n"

@@ -183,19 +183,19 @@ def get_adapter(name: str) -> ProjectAdapter:
     here, and only if it is asked for."""
     match name:
         case "bw1_adapter":
-            from projects.bw1.adapter import Bw1Adapter
+            from games.bw1.adapter import Bw1Adapter
 
             return Bw1Adapter()
         case "generic_dtk":
-            from projects.generic_dtk import DtkAdapter
+            from projects.dtk.adapter import DtkAdapter
 
             return DtkAdapter()
         case "generic_msvc":
-            from projects.generic_msvc import MsvcAdapter
+            from projects.msvc.adapter import MsvcAdapter
 
             return MsvcAdapter()
         case "generic_splat":
-            from projects.generic_splat import SplatAdapter
+            from projects.splat.adapter import SplatAdapter
 
             return SplatAdapter()
     raise AdapterError(f"no adapter {name!r}; there are {', '.join(ADAPTERS)}")

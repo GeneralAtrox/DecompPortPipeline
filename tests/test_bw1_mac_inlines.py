@@ -4,8 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from projects.bw1.mac_inlines import InlineChecks
-from projects.bw1.mac_source import Source
+from games.bw1.mac_inlines import InlineChecks
+from games.bw1.mac_source import Source
 
 
 class Checks(InlineChecks):

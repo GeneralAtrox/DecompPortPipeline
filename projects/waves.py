@@ -20,7 +20,7 @@ from core.stamp import short_temp_dir
 from modes.mode_a_lint import HEADERS, SOURCES, LintPolicy, UnitManifest
 from modes.mode_a_linked import LinkedWave, LinkStep, LinterHook, Matched
 from projects.base import AdapterError
-from projects.dtk_files import configured_units
+from projects.dtk.files import configured_units
 
 CONFIGURE = "configure.py"
 _TIMEOUT_S = 60.0

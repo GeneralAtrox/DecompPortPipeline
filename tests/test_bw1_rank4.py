@@ -12,23 +12,23 @@ from formats import load_object
 from formats.coff_object import parse_coff_object
 from modes.mode_a_lint import LintPolicy, lint_source
 from modes.mode_a_linked import item_problems
-from projects.bw1.coff_data import coff_findings
-from projects.bw1.data_lint import is_folded, lint_bw1_data, placed_in
-from projects.bw1.gate_plants import _SCAN_TOOL
-from projects.bw1.gates import header_items, static_checks, wave_hooks
-from projects.bw1.layout import BW1_ROOT
-from projects.bw1.lint import lint_check
-from projects.bw1.lint_plants import _Checkout, _HALL
-from projects.bw1.mac_absent import AbsentChecks
-from projects.bw1.mac_callees import CalleeChecks
-from projects.bw1.mac_change_plants import M119, ROOM_CPP, ROOM_H, _commit, _git, _run, _write
-from projects.bw1.mac_missing import MissingChecks
-from projects.bw1.mac_null import lint_bw1_mac_null
-from projects.bw1.mac_source import Source
-from projects.bw1.mac_types import MacName, Mangled, cpp_type
-from projects.bw1.mac_usage import folded_number
-from projects.bw1.minmax_check import _extra, problems, scanner
-from projects.bw1.rank4_plants import ADDRESS, STEERS, object_bytes, rank4_tables
+from games.bw1.coff_data import coff_findings
+from games.bw1.data_lint import is_folded, lint_bw1_data, placed_in
+from games.bw1.gate_plants import _SCAN_TOOL
+from games.bw1.gates import header_items, static_checks, wave_hooks
+from games.bw1.layout import BW1_ROOT
+from games.bw1.lint import lint_check
+from games.bw1.lint_plants import _Checkout, _HALL
+from games.bw1.mac_absent import AbsentChecks
+from games.bw1.mac_callees import CalleeChecks
+from games.bw1.mac_change_plants import M119, ROOM_CPP, ROOM_H, _commit, _git, _run, _write
+from games.bw1.mac_missing import MissingChecks
+from games.bw1.mac_null import lint_bw1_mac_null
+from games.bw1.mac_source import Source
+from games.bw1.mac_types import MacName, Mangled, cpp_type
+from games.bw1.mac_usage import folded_number
+from games.bw1.minmax_check import _extra, problems, scanner
+from games.bw1.rank4_plants import ADDRESS, STEERS, object_bytes, rank4_tables
 from projects.waves import WaveClaim, open_wave
 from tests.bw1_mac_fixtures import PROGRAM, windows_program
 

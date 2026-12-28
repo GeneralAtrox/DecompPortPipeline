@@ -9,15 +9,15 @@ from unittest.mock import Mock
 import pytest
 
 import dp
-from compilers import sh2_drivers as drivers, sh2_matrix as matrix
-from compilers.sh2_probe import discover_functions
+from compilers.sh2 import drivers, matrix
+from compilers.sh2.probe import discover_functions
 from core.schema import RelocSite
 from formats.flat_image import FlatSpec, parse_flat_image
-from matching import sh_fixtures as fx
+from matching.sh import fixtures as fx
 from matching.fast_verify import LinkedTarget, verify_object_against_target, verify_slice
-from matching.sh_function import compare_function
-from matching.sh_verify import LAYOUT, POOL16, POOL32, ShFunction, ShTu, verify_sh_tu
-from projects import sh2_manifest as manifest
+from matching.sh.function import compare_function
+from matching.sh.verify import LAYOUT, POOL16, POOL32, ShFunction, ShTu, verify_sh_tu
+from projects.sh2 import manifest
 
 BASE = 0x1000
 ARCHES = ("sh2_be", "sh4_le")

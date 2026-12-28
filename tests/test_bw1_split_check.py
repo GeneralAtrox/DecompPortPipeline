@@ -10,10 +10,10 @@ from core.stamp import short_temp_dir
 from formats.archive import archive_members
 from modes.mode_a_linked import LinkStep, _objects_of
 from projects.base import AdapterError
-from projects.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
-from projects.bw1.link_inputs import linked_objects, unit_of
-from projects.bw1.relink import LINKER, prepare_links
-from projects.bw1.split_inputs import changed_builds
+from games.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
+from games.bw1.link_inputs import linked_objects, unit_of
+from games.bw1.relink import LINKER, prepare_links
+from games.bw1.split_inputs import changed_builds
 
 FLIP = "0249e530c"  # Die is called matched, and one line of configure.py changes
 UNIT = "Lionhead/LHFile/ver3.0/LHOSFile"  # of LHFileLib.lib

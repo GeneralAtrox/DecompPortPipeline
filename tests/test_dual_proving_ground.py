@@ -18,16 +18,16 @@ from core.stamp import short_temp_dir
 from formats import FormatError, load_binary
 from matching.fast_verify import verify_slice
 from matching.multi_ver import run_compiler
-from projects.bw1.adapter import LHDLL, LHVERSION
-from projects.bw1.holdout import STRATA as A_STRATA, run_ground_a
-from projects.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
-from projects.debug_pair import align_pair, build_pair, draft_starters, facts_of, right_pairs
-from projects.dtk_tools import objdiff_percent
+from games.bw1.adapter import LHDLL, LHVERSION
+from games.bw1.holdout import STRATA as A_STRATA, run_ground_a
+from games.bw1.layout import BW1_ROOT, WINDOWS_BUILDS
+from projects.dtk.debug_pair import align_pair, build_pair, draft_starters, facts_of, right_pairs
+from projects.dtk.tools import objdiff_percent
 from projects.holdout import AGNOSTIC, is_proof, name_uses, placeholder_names, scan_pipeline
-from projects.mwcc import TYPES_HEADER, workspace_compiler
-from projects.skies_behaviour import CASES, behaviour
-from projects.skies_holdout import STRATA as B_STRATA, SDK_ROOT, SKIES_ROOT, Ground, align_dreamcast, run_ground_b
-from projects.skies_mwcc import mwcc_object
+from projects.dtk.mwcc import TYPES_HEADER, workspace_compiler
+from games.skies.behaviour import CASES, behaviour
+from games.skies.holdout import STRATA as B_STRATA, SDK_ROOT, SKIES_ROOT, Ground, align_dreamcast, run_ground_b
+from games.skies.mwcc import mwcc_object
 from symbols.graph import is_placeholder
 from tests.binary_fixtures import Sec, Sym, elf_file, rel_file
 

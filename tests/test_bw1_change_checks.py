@@ -8,17 +8,17 @@ import subprocess
 import pytest
 
 import dp
-from projects.bw1.data_lint import is_folded, is_number, is_variable, lint_bw1_data, placed_in_headers
-from projects.bw1.gate_plants import run_bw1_gate_plants
-from projects.bw1.gates import BUNDLED, MINMAX_CHECK, SPLIT_CHECK, run_tool, static_checks, wave_hooks
-from projects.bw1.layout import BW1_ROOT
-from projects.bw1.mac_missing import MissingChecks
-from projects.bw1.mac_null import is_inline_decl
-from projects.bw1.mac_source import Source
-from projects.bw1.ref_plants import crosscheck, run_bw1_ref_plants
-from projects.bw1.split_check import DTK, check_build
-from projects.bw1.split_input_plants import run_bw1_split_input_plants
-from projects.bw1.split_plants import BUILD, run_bw1_split_plants, split_repository
+from games.bw1.data_lint import is_folded, is_number, is_variable, lint_bw1_data, placed_in_headers
+from games.bw1.gate_plants import run_bw1_gate_plants
+from games.bw1.gates import BUNDLED, MINMAX_CHECK, SPLIT_CHECK, run_tool, static_checks, wave_hooks
+from games.bw1.layout import BW1_ROOT
+from games.bw1.mac_missing import MissingChecks
+from games.bw1.mac_null import is_inline_decl
+from games.bw1.mac_source import Source
+from games.bw1.ref_plants import crosscheck, run_bw1_ref_plants
+from games.bw1.split_check import DTK, check_build
+from games.bw1.split_input_plants import run_bw1_split_input_plants
+from games.bw1.split_plants import BUILD, run_bw1_split_plants, split_repository
 
 STALE_SPLIT = "b490c551c"  # PR #2314 with CreateSaveGameFiles at 0x2B
 DIE = "af0622b9be4eb2c2e76ea3f0cd9670ac122469ba"  # PR #2281

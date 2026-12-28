@@ -9,7 +9,7 @@ import capstone as cs
 from capstone import x86_const as x86
 
 from arch import get_adapter
-from matching.x360_flow import successors, written_registers
+from matching.x360.flow import successors, written_registers
 
 
 class Signature(NamedTuple):

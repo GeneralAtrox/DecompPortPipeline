@@ -5,7 +5,7 @@ from pathlib import Path
 
 from modes.mode_a_lint import LintPolicy
 from projects.base import get_adapter
-from projects.bw1.layout import BW1_ROOT
+from games.bw1.layout import BW1_ROOT
 
 _DOLPHIN = Path("C:/Projects/Phangrade/External/dolsdk2004/src")
 _FILES = {

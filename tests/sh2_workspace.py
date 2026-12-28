@@ -14,10 +14,10 @@ from typing import Sequence
 import pytest
 
 import dp
-from compilers.sh2_drivers import Compiled, Stage, find_compiler, staged
-from matching.sh_fixtures import BSS, BSS_VA, DATA, DATA_VA, TEXT_VA
-from matching.sh_link import link
-from projects import sh2_manifest
+from compilers.sh2.drivers import Compiled, Stage, find_compiler, staged
+from matching.sh.fixtures import BSS, BSS_VA, DATA, DATA_VA, TEXT_VA
+from matching.sh.link import link
+from projects.sh2 import manifest as sh2_manifest
 
 LIMIT_S = 180.0
 _folders = ExitStack()
