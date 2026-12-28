@@ -96,3 +96,24 @@ def test_link_refuses_bad_object(image, fault):
         body.name = ".data"
     with pytest.raises(ValueError):
         wf.link_body(b"", 256, targets)
+
+
+def test_explicit_table_displacement(image):
+    body, sites, targets = image
+    body.data = body.data[:2] + struct.pack("<I", 12) + body.data[6:]
+    sites[0].addend = 12
+    linked = wf.link_body(b"", 256, targets, data_offsets={"_guard": (0, 12)})
+    assert struct.unpack_from("<I", linked, 2)[0] == 44
+    with pytest.raises(ValueError):
+        wf.link_body(b"", 256, targets)
+    with pytest.raises(ValueError):
+        wf.link_body(b"", 256, dict(targets, _guard=0xfffffffc), data_offsets={"_guard": (12,)})
+
+
+def test_tail_requires_explicit_symbol(image):
+    body, _, targets = image
+    with pytest.raises(ValueError):
+        wf.link_body(b"", 256, targets, tails=("_allocate",))
+    body.data = body.data.replace(b"\xe8", b"\xe9")
+    linked = wf.link_body(b"", 256, targets, tails=("_allocate",))
+    assert struct.unpack_from("<i", linked, 7)[0] == 128 - 267

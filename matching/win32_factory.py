@@ -138,11 +138,13 @@ def allocation_candidate(seq):
                    offsets[0] if offsets else None, clears[:len(clears)//2], floats[:len(floats)//2])
 
 
-def link_body(raw, address, targets):
-    """Resolve only named, external, zero-addend relocations in the entry section."""
+def link_body(raw, address, targets, *, data_offsets=None, tails=()):
+    """Resolve external calls and explicitly permitted data displacements."""
+    if data_offsets is None:
+        data_offsets = {"_guard": (0,)}
     unit = parse_coff_object(raw)
     entries = [s for s in unit.symbols if s.section_index and
-               (s.name == "_run" or s.name.startswith("?run@Self@@"))]
+               (s.name in ("_run", "@run@8") or s.name.startswith("?run@Self@@"))]
     if len(entries) != 1 or entries[0].offset:
         raise ValueError("ambiguous entry")
     idx = entries[0].section_index
@@ -154,7 +156,7 @@ def link_body(raw, address, targets):
     for r in unit.relocs_by_section.get(idx, ()):
         off = r.offset
         if (not 0 <= off <= len(buf)-4 or occupied.intersection(range(off, off+4))
-                or r.addend or any(buf[off:off+4])):
+                or r.addend != struct.unpack_from("<I", buf, off)[0]):
             raise ValueError("invalid relocation")
         occupied.update(range(off, off+4))
         sym = unit.symbol(r.target_name)
@@ -164,10 +166,14 @@ def link_body(raw, address, targets):
         if not 0 < dest <= 0xffffffff:
             raise ValueError("invalid target")
         if r.kind == "IMAGE_REL_I386_REL32":
-            if not off or buf[off-1] != 0xe8 or sym.name == "_guard":
+            opcode = 0xe9 if sym.name in tails else 0xe8
+            if not off or buf[off-1] != opcode or sym.name in data_offsets or r.addend:
                 raise ValueError("unexpected call")
             dest -= address + off + 4
-        elif r.kind != "IMAGE_REL_I386_DIR32" or sym.name != "_guard":
+        elif (r.kind == "IMAGE_REL_I386_DIR32"
+              and r.addend in data_offsets.get(sym.name, ()) and dest + r.addend <= 0xffffffff):
+            dest += r.addend
+        else:
             raise ValueError("unexpected data reference")
         struct.pack_into("<I", buf, off, dest & 0xffffffff)
         used.add(sym.name)
