@@ -51,7 +51,7 @@ class Contract:
 
 class Frame:
     def __init__(self, vector: Vector, fill: str, spec: Contract):
-        self.spec, self.results = spec, dict(vector.results)
+        self.spec, self.fill, self.results = spec, fill, dict(vector.results)
         self.stack_end = SP
         self.regions = [("", SP - STACK_SIZE, bytearray(PAINT if fill == "junk" else len(PAINT)))]
         self.args, self.writes, self.local = [], {}, {}

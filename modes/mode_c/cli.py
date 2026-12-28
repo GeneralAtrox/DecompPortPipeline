@@ -38,18 +38,22 @@ from modes.mode_c.mutants import c_mutants
 from modes.mode_c.oracle import MIN_COVERAGE, CandidateError, OracleError, judge_mode_c
 from modes.mode_c.vectors import SET_SIZE, Parameter, make_vectors
 from modes.mode_c.x86 import BUFFER, MASK, Contract, Frame, Stub, X86
+from modes.mode_c.x86_box64 import INTERP_DEFAULT, X86Box64, vet_interp
 from modes.mode_c.zword_run import run_tool
 
 ARCHES = {"x86_32": "i386", "mips32": "mips32le", "r5900": "mips32le",
           "mips_32_le": "mips32le", "mips_r5900": "mips32le"}
-ENGINE = f"Zword {VERSION} instructions-at + local scalar interpreter"
+ENGINE = (f"Zword {VERSION} instructions-at + dp-x86-interp (box64 MIT) / MIPS scalar interpreter"
+          if INTERP_DEFAULT.is_file() else f"Zword {VERSION} instructions-at + local scalar interpreter")
 
 
 class Decoder:
     """Zword emulate explicitly refuses i386 and mips32le. Use its bounded decoder instead."""
 
-    def __init__(self, scratch):
+    def __init__(self, scratch, *, x86_native: bool | None = None):
         self.tool, self.root = vet_tool(ZWORD_DEFAULT, ZWORD_NAMES), scratch
+        use_native = INTERP_DEFAULT.is_file() if x86_native is None else x86_native
+        self.x86_tool = vet_interp(INTERP_DEFAULT) if use_native else None
         self.cache = {}
         self.env = os.environ | {"ZWORD_STATE_DIR": str(scratch / "state")}
         self.env.pop("ZWORD_SYMBOL_PATH", None)
@@ -75,7 +79,10 @@ class Decoder:
         key = (arch, va, code)
         if key not in self.cache:
             rows = self._decode(arch, va, code)
-            self.cache[key] = X86(rows) if arch == "x86_32" else Mips(rows, ee=arch in ("r5900", "mips_r5900"))
+            if arch == "x86_32":
+                self.cache[key] = X86Box64(rows, self.x86_tool, self.root) if self.x86_tool else X86(rows)
+            else:
+                self.cache[key] = Mips(rows, ee=arch in ("r5900", "mips_r5900"))
         return self.cache[key]
 
     def _decode(self, arch, va, code):
@@ -225,6 +232,11 @@ class Backend32:
     def _run(self, who, code, vectors, fill):
         try:
             model = self.decoder.model(self.arch, self.va, code)
+            if hasattr(model, "run_batch"):
+                frames = [Frame(vector, fill, self.spec) for vector in vectors]
+                results = model.run_batch(frames)
+                self.counts[who, fill] = self.counts.get((who, fill), 0) + len(results)
+                return results
             results = []
             for vector in vectors:
                 results.append(model.run(Frame(vector, fill, self.spec)))
