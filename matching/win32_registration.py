@@ -51,18 +51,18 @@ def registration_source(ready, cursor, init, tag, groups, helpers, parent=None, 
                 raise ValueError("invalid field")
             make = makers.setdefault(f.create, f"field{len(makers)}")
             apply = actions.setdefault(f.apply, f"apply{len(actions)}")
-            bindings[f"_{make}@36"] = f.create
-            bindings[f"?{apply}@Item@@QAEXXZ"] = f.apply
+            bindings[f"_{make}"] = f.create
+            bindings[f"?{apply}@Item@@QAEXIIIPAXIIIII@Z"] = f.apply
             a, b, c, d, e, g = f.arguments
-            body.append(f"  {make}({a}, {b:#x}u, name{index}, storage+{f.offset}, {c}, {d}, {e}, "
-                        f"((Name*){f.lookup:#x}u)->read(), {g})->{apply}();")
+            body.append(f"  {make}()->{apply}({a}, {b:#x}u, name{index}, storage+{f.offset}, {c}, {d}, {e}, "
+                        f"((Name*){f.lookup:#x}u)->read(), {g});")
         body.append("  cursor[-1]=1;")
     lines = [
         "typedef unsigned U;",
         "struct Meta { void init(U); void tag(U); };",
         *declarations,
         "struct Item {",
-        *(f"  void {a}();" for a in actions.values()),
+        *(f"  void {a}(U,U,U,void*,U,U,U,U,U);" for a in actions.values()),
         "};",
         "struct Name { U read(); };",
         "struct Self {",
@@ -74,7 +74,7 @@ def registration_source(ready, cursor, init, tag, groups, helpers, parent=None, 
         'extern "C" void begin(Meta*,Self*);',
         'extern "C" Meta *current();',
         'extern "C" void end(Meta*);',
-        *(f'extern "C" Item * __stdcall {m}(U,U,U,void*,U,U,U,U,U);' for m in makers.values()),
+        *(f'extern "C" Item *{m}();' for m in makers.values()),
         *(['extern "C" Meta *parent();'] if parent is not None else []),
         "void Self::run(bool first) {",
         "  Meta *m=get();",

@@ -20,9 +20,9 @@ def test_distinct_field_helpers_and_repeated_names():
     assert src.count("cursor[-1]=1;") == 2
     assert "name0, storage+20" in src and "name1, storage+16" in src
     assert "char storage[21]" in src
-    assert bindings["_field0@36"] == 768 and bindings["_field1@36"] == 772
-    assert bindings["?apply0@Item@@QAEXXZ"] == 1024
-    assert src.count("void apply0();") == 1
+    assert bindings["_field0"] == 768 and bindings["_field1"] == 772
+    assert bindings["?apply0@Item@@QAEXIIIPAXIIIII@Z"] == 1024
+    assert src.count("void apply0(U,U,U,void*,U,U,U,U,U);") == 1
     assert src.index("if (ready) return;") < src.index("begin(m,this)") < src.index("base(0)")
     assert src.rindex("cursor[-1]") < src.index("if (first) end(m)")
 
@@ -86,7 +86,7 @@ def test_registration_decodes_push_order_and_rejects_changed_lookup():
     pos = reads[1].address + 1
     raw[pos:pos+4] = displacement.to_bytes(4, "little")
     src, bindings = registration_candidate(list(md.disasm(raw, 0)))
-    assert "field0(1, 0x3000u, name0, storage+16, 1, 4, 0," in src
+    assert "field0()->apply0(1, 0x3000u, name0, storage+16, 1, 4, 0," in src
     assert bindings["_ready"] == 0x1000 and bindings["_cursor"] == 0x4000
     raw[pos] ^= 1
     assert registration_candidate(list(md.disasm(raw, 0))) is None
