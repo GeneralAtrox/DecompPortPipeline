@@ -97,7 +97,7 @@ def scalar_pack_operand(expr):
     An ordinary R5900 integer operation reads at most 64 bits. Do not apply
     this to SQ, POR, calls, or any other whole-register use.
     """
-    if expr[0] != "b" or expr[1] not in ("&", "|", "^", "==", "!=", "+", "-", "<", "<u"):
+    if expr[0] != "b" or expr[1] not in ("&", "|", "^", "==", "!=", "+", "-", "d+", "d-", "<", "<u"):
         return expr
 
     def pure(value):
@@ -204,3 +204,30 @@ def wide_integer_leaf(seq):
         upper = (high - 65536 if high >= 32768 else high) << 16
         expr += f" | {upper & ((1 << 64) - 1):#x}ULL"
     return f"unsigned long long me_X(unsigned long long a) {{ return {expr}; }}\n"
+
+
+def rebase_stack_value(expr, local, saved_end, frame):
+    """Express a frame-base value relative to a local above saved registers.
+
+    The anchor is a layout hypothesis to check by recompilation. Direct
+    stack accesses must never be disguised as address calculations.
+    """
+    if not 0 < saved_end <= local < frame or frame % 16:
+        raise ValueError("invalid frame anchor")
+
+    def visit(node):
+        if not isinstance(node, tuple) or not node:
+            return node
+        if node[0] == "ld" and node[2][0] == "spa":
+            width = {"b": 1, "B": 1, "h": 2, "H": 2, "w": 4, "W": 4,
+                     "f": 4, "q": 8, "Q": 16}.get(node[1])
+            if not width or not saved_end <= node[2][1] + node[3] <= frame - width:
+                raise ValueError("stack access outside locals")
+            return node
+        if node == ("spa", 0):
+            return ("frame_base", ("spa", local))
+        if node[0] == "spa" and not saved_end <= node[1] < frame:
+            raise ValueError("unexpected saved register address")
+        return tuple(visit(x) for x in node)
+
+    return visit(expr)

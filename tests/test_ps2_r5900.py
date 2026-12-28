@@ -16,6 +16,10 @@ def test_scalar_projection_is_local():
     pack = ("pack64", ("r", 6), ("r", 7))
     assert scalar_pack_operand(("b", "&", pack, ("c", 7))) == ("b", "&", ("r", 7), ("c", 7))
     assert scalar_pack_operand(("b", "por", pack, pack))[2] == pack
+    for op in ("d+", "d-"):
+        assert scalar_pack_operand(("b", op, pack, pack)) == ("b", op, ("r", 7), ("r", 7))
+        effect = ("pack64", ("call", 128), ("r", 7))
+        assert scalar_pack_operand(("b", op, effect, pack))[2] == effect
 
 
 @pytest.mark.parametrize("op,dst,sign", [
@@ -132,3 +136,33 @@ def test_wide_difference_requires_signed_result():
            ("dsll32", 2, 2, 0), ("jr", 31), ("dsra32", 2, 2, 0)]
     assert "a[4] - (unsigned int)a[1]" in wide_integer_leaf(seq)
     assert wide_integer_leaf(seq[:-1] + [("dsrl32", 2, 2, 0)]) is None
+
+
+def test_frame_base_is_a_value_not_a_local():
+    from matching.ps2_r5900 import rebase_stack_value
+
+    slot = ("ld", "w", ("spa", 68), 0)
+    save = ("st", slot, ("spa", 0))
+    anchor = ("frame_base", ("spa", 48))
+    assert rebase_stack_value(save, 48, 40, 80) == ("st", slot, anchor)
+    index = ("b", "+", ("v", "t1", "i"), ("spa", 0))
+    assert rebase_stack_value(index, 48, 40, 80) == (*index[:-1], anchor)
+
+
+@pytest.mark.parametrize("expr", [
+    ("ld", "w", ("spa", 0), 0), ("ld", "Q", ("spa", 72), 0),
+    ("ld", "w", ("spa", 48), -12), ("spa", 16), ("spa", 80),
+])
+def test_saved_frame_bytes_are_not_locals(expr):
+    from matching.ps2_r5900 import rebase_stack_value
+
+    with pytest.raises(ValueError):
+        rebase_stack_value(expr, 48, 40, 80)
+
+
+@pytest.mark.parametrize("anchor,end,size", [(32, 40, 80), (80, 40, 80), (48, 40, 79)])
+def test_frame_anchor_must_fit(anchor, end, size):
+    from matching.ps2_r5900 import rebase_stack_value
+
+    with pytest.raises(ValueError):
+        rebase_stack_value(("spa", 0), anchor, end, size)
