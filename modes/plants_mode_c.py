@@ -5,6 +5,7 @@ import struct
 from dataclasses import replace
 from pathlib import Path
 
+from core.broker_zword import ZWORD_DEFAULT
 from core.stamp import short_temp_dir
 from formats import ObjectUnit, load_object
 from formats.base import FormatError
@@ -122,7 +123,14 @@ def run_oracle_plants() -> PlantReport:
         "same mutants tagged with a reason": _judge(_ONLY_LOOKS_USEFUL, equivalents=tags).accepted,
         "two draws give the same verdict": _judge(_GOOD, seed=7) == _judge(_GOOD, seed=7),
     }
-    return judge_plants(faults, controls)
+    oracle = judge_plants(faults, controls)
+    if not ZWORD_DEFAULT.is_file():
+        return oracle
+    from modes.plants_mode_c_x86_mips import run_plants
+
+    scalar = run_plants()
+    return PlantReport(oracle.planted + scalar.planted, oracle.survived + scalar.survived,
+                       oracle.controls + scalar.controls, oracle.refused_controls + scalar.refused_controls)
 
 
 _C_SOURCE = """extern int helper(int a, int b);
