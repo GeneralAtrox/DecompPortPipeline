@@ -11,6 +11,7 @@ from typing import Callable
 
 from formats.base import FormatError
 from formats.ps2 import Ps2Program, overlays_in, parse_overlay, parse_program
+from symbols.ps2_archive_plants import run_archives
 from symbols.ps2_compilers import GCC, METROWERKS, UNKNOWN, all_makers, copies, dating, lowest_cases
 from symbols.ps2_fixture import (
     A0, BASE, FUNCTIONS, NOP, S0, SLOT, SP, V0, Layout, Piece, call, container, elf, framed, imm, leaf, lw,
@@ -227,7 +228,7 @@ def _naming() -> Results:
 def run_plants() -> Results:
     faults: dict[str, bool] = {}
     controls: dict[str, bool] = {}
-    for title, run in (("read", _reading), ("list", _listing), ("split", _makers), ("name", _naming)):
+    for title, run in (("read", _reading), ("list", _listing), ("split", _makers), ("name", _naming), ("archive", run_archives)):
         bad, good = run()
         faults.update({f"{title}: {name}": accepted for name, accepted in bad.items()})
         controls.update({f"{title}: {name}": accepted for name, accepted in good.items()})

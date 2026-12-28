@@ -362,10 +362,12 @@ D:\DecompilePipeline\
 │   ├── ps2_functions.py         # The functions of a stripped PlayStation 2 program with start, end and evidence; whatever is not proven is marked unsure
 │   ├── ps2_compilers.py         # Metrowerks or Sony GCC for each function, from register saves, starts and neighbours; signs that date the Metrowerks compiler
 │   ├── ps2_library.py           # Functions of builds with symbols, with the fields that a linker fills in set apart
+│   ├── ps2_archive.py           # Functions of `.a` archives as such a library: each object is linked by itself to made-up addresses, and the relocations say which halves belong together
 │   ├── ps2_names.py             # Names for the same code in another program, by code or by callers; what several names fit is listed as ambiguous
 │   ├── ps2_truth.py             # Bounds and names from a symbol table or DWARF 1, and the score of a list against them
 │   ├── ps2_fixture.py           # A small made-up program with two overlays at one address, for planted faults
-│   ├── ps2_plants.py            # The 28 faults that `dp.py ps2-functions --plant` must reject and its 14 controls
+│   ├── ps2_plants.py            # The faults that `dp.py ps2-functions --plant` must reject, 45 with those of the next file, and its 20 controls
+│   ├── ps2_archive_plants.py    # 17 of these faults and 6 of the controls: archives written byte for byte from the made-up program
 │   ├── dwarf_reader.py           # DWARF 2 to 4 through pyelftools, the ELF symbol table, and a fallback for DWARF 5.
 │   ├── facts_ppc.py              # Facts of 32-bit PowerPC functions: GameCube, Wii and Mac.
 │   ├── facts_sh4.py              # Facts of SH-4 functions, which keep their constants in tables between the code.

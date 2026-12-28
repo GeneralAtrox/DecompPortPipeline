@@ -3,7 +3,8 @@
 Two signs decide it, both measured on builds with symbols. Metrowerks saves the registers that a
 function must keep with `sq` and starts every function at a multiple of 16; GCC saves them with
 `sd` and starts at a multiple of 8. A function that shows neither takes the compiler of its
-neighbours, since the linker keeps the functions of an object together, if both sides agree.
+neighbours, since the linker keeps the functions of an object together, if both sides agree. One
+function with `sq` amid GCC's may be assembler of a library, so it stays unknown.
 """
 from __future__ import annotations
 
@@ -40,6 +41,10 @@ def makers(part: Ps2Part, functions: Iterable[Ps2Function]) -> dict[int, Maker]:
     """The compiler of each function of one part, by its start."""
     order = sorted((f for f in functions if f.part == part.name), key=lambda f: f.start)
     own = [_own(part, function) for function in order]
+    signed = [at for at, maker in enumerate(own) if maker and maker.compiler != UNKNOWN]
+    for left, at, right in zip(signed, signed[1:], signed[2:]):
+        if own[at].compiler == METROWERKS and own[left].compiler == own[right].compiler == GCC:
+            own[at] = Maker(UNKNOWN, "saves with sq amid GCC's")
     clear = [maker.compiler if maker and maker.compiler != UNKNOWN else "" for maker in own]
     before, after, last = [""] * len(own), [""] * len(own), ""
     for at, compiler in enumerate(clear):

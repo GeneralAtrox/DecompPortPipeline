@@ -9,12 +9,12 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Iterable
+from typing import Iterable, Protocol
 
 from arch.mips_r5900 import jump_target
 from formats.ps2 import MAIN, Ps2Program
 from symbols.ps2_functions import Ps2Function
-from symbols.ps2_library import Known, SymbolBuild, difference, outline
+from symbols.ps2_library import Known, difference, outline
 
 NAMED, BY_CALL, AMBIGUOUS, SHORT, REFUTED = "code", "called by a named function", "ambiguous", "short", "refuted"
 MINIMUM = 16  # instructions without a linked field that a name needs by code alone
@@ -53,15 +53,21 @@ def _groups(fits: Iterable[Known]) -> list[frozenset[str]]:
     return [frozenset(group) for group in groups]
 
 
+class HasFunctions(Protocol):
+    def functions(self) -> Iterable[Known]: ...
+
+
 class Library:
-    def __init__(self, builds: Iterable[SymbolBuild]) -> None:
+    def __init__(self, builds: Iterable[HasFunctions]) -> None:
         self.by_outline: dict[bytes, list[Known]] = defaultdict(list)
+        self.names: set[str] = set()  # of all functions whose code is known
         for build in builds:
             self.add(build.functions())
 
     def add(self, functions: Iterable[Known]) -> None:
         for known in functions:
             self.by_outline[outline(known.words)].append(known)
+            self.names |= known.names
 
     def fits(self, words: tuple[int, ...], start: int) -> list[Known]:
         return [known for known in self.by_outline.get(outline(words), ()) if not difference(known, words, start)]
@@ -69,7 +75,7 @@ class Library:
 
 class _Naming:
     def __init__(self, program: Ps2Program, functions: Iterable[Ps2Function], library: Library, minimum: int) -> None:
-        self.program, self.minimum = program, minimum
+        self.program, self.minimum, self.known_names = program, minimum, library.names
         self.matches: dict[Key, Match] = {}
         self.words: dict[Key, tuple[int, ...]] = {}
         for function in functions:
@@ -84,8 +90,11 @@ class _Naming:
             self._by_code(match, self.supported[key])
 
     def _is_supported(self, match: Match, known: Known) -> bool:
-        """Whether the code of each function that it calls equals that of the known one's."""
+        """Whether the code of each function that it calls equals that of the known one's. A name
+        whose code is nowhere in the library says nothing: an archive lacks what others define."""
         for at, names in known.calls.items():
+            if names.isdisjoint(self.known_names):
+                continue
             callee = self._callee(match, at)
             if callee and not any(names & other.names for other in callee.fits):
                 return False

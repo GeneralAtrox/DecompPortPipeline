@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from functools import cached_property
 from typing import Iterable, NamedTuple
 
-from arch.mips_r5900 import GP, MEMORY, constants, jump_target
+from arch.mips_r5900 import GP, MEMORY, constants, jump_target, low16
 from core.cleanroom import assert_clean_room_path
 from formats.base import BinaryImage, FormatError, c_string
 from formats.elf import parse_elf_image, stored_bytes, _ElfReader
@@ -21,7 +21,7 @@ from formats.ps2 import Ps2Part, Ps2Program, parse_program
 from symbols.ps2_functions import Ps2Function
 
 JUMP, HIGH, LOW, SMALL = "jump", "high", "low", "gp"
-_FIELDS = {
+FIELDS = {
     "R_MIPS_26": JUMP, "R_MIPS_HI16": HIGH, "R_MIPS_LO16": LOW, "R_MIPS_GPREL16": SMALL, "R_MIPS_LITERAL": SMALL,
 }  # fmt: skip
 _MASKS = {JUMP: 0x03FFFFFF, HIGH: 0xFFFF, LOW: 0xFFFF, SMALL: 0xFFFF}
@@ -31,7 +31,8 @@ _MEMORY = 0x2000000  # the size of the main memory
 
 class Known(NamedTuple):
     """A function of a build with symbols. `linked` has the kind of each field that was filled in, by
-    offset; `calls` has the names of what it calls, by offset."""
+    offset; `calls` has the names of what it calls, by offset. `pairs` has the offsets of the two
+    halves of each address where relocations say which belong together; else the code is asked."""
 
     names: frozenset[str]
     start: int
@@ -39,6 +40,7 @@ class Known(NamedTuple):
     linked: dict[int, str]
     calls: dict[int, frozenset[str]]
     source: str
+    pairs: tuple[tuple[int, int], ...] | None = None
 
     @property
     def fixed(self) -> int:
@@ -90,10 +92,10 @@ def load_build(path: str | os.PathLike[str], name: str = "") -> SymbolBuild:
         main = parse_program(data, source=source.name).main
         names = reader.content(reader.header.e_shstrndx)
         linked = {
-            va: _FIELDS[kind]
+            va: FIELDS[kind]
             for table in reader.tables(_RELOCATIONS)
             if c_string(names, reader.headers[table].name_offset, "section name").startswith(".rel")
-            for va, kind, *_ in reader.relocs(table) if kind in _FIELDS
+            for va, kind, *_ in reader.relocs(table) if kind in FIELDS
         }  # fmt: skip
     except (struct.error, ValueError) as error:
         raise FormatError(f"{source.name}: {error}") from error
@@ -133,16 +135,22 @@ def outline(words: Iterable[int]) -> bytes:
     return struct.pack(f"<{len(kept)}I", *kept)
 
 
-def _addresses(words: tuple[int, ...], start: int, linked: dict[int, str]) -> dict[int, tuple[str, int]]:
+def _addresses(words: tuple[int, ...], start: int, known: Known) -> dict[tuple[int, int], tuple[str, int]]:
     """What each linked field points to: (space, address) by offset. A low half is read with the
-    `lui` it belongs to; offsets from `$gp` are a space of their own."""
-    found = {at: ("code", jump_target(words[at // 4], start + at)) for at, kind in linked.items() if kind == JUMP}
-    for pair in constants(list(words)):
-        if linked.get(pair.high) == HIGH and linked.get(pair.low) == LOW:
-            found[pair.low] = ("data", pair.value)
+    `lui` it belongs to, and has the offsets of both; offsets from `$gp` are a space of their own."""
+    linked = known.linked
+    found = {(at, at): ("code", jump_target(words[at // 4], start + at)) for at, kind in linked.items() if kind == JUMP}
+    if known.pairs is None:
+        for pair in constants(list(words)):
+            if linked.get(pair.high) == HIGH and linked.get(pair.low) == LOW:
+                found[pair.low, pair.low] = ("data", pair.value)
+    else:
+        for high, low in known.pairs:
+            value = (words[high // 4] << 16) + low16(words[low // 4])
+            found[low, high] = ("data", value & 0xFFFFFFFF)
     for at, kind in linked.items():
         if kind == SMALL:
-            found[at] = ("gp", words[at // 4] & 0xFFFF)
+            found[at, at] = ("gp", words[at // 4] & 0xFFFF)
     return found
 
 
@@ -157,12 +165,12 @@ def difference(known: Known, words: tuple[int, ...], start: int, gp: tuple[int, 
             return f"another instruction at +{4 * at:#x}"
         if kind == SMALL and theirs >> 21 & 31 != GP:
             return f"no offset from $gp at +{4 * at:#x}"
-    ours, theirs = (_addresses(w, s, known.linked) for w, s in ((known.words, known.start), (words, start)))
+    ours, theirs = (_addresses(w, s, known) for w, s in ((known.words, known.start), (words, start)))
     forth: dict[tuple[str, int], tuple[str, int]] = {}
     back: dict[tuple[str, int], tuple[str, int]] = {}
     size = 4 * len(words)
-    for at, place in ours.items():
-        other = theirs.get(at)
+    for key, place in ours.items():
+        at, other = key[0], theirs.get(key)
         if other is None:
             return f"the address at +{at:#x} is not one"
         inside = place[0] == "code" and 0 <= place[1] - known.start < size

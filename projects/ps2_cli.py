@@ -22,7 +22,7 @@ def add_ps2_commands(commands: argparse._SubParsersAction) -> dict[str, argparse
     listing = commands.add_parser("ps2-functions", help="list the functions of a PlayStation 2 program")
     _add_program(listing)
     listing.add_argument("--library", action="append", default=[], metavar="PATH",
-                         help="a build with symbols whose names to use for the same code")  # fmt: skip
+                         help="what names the same code: a build with symbols, a .a archive, or a folder of them")  # fmt: skip
     listing.add_argument("--shared", metavar="PATH",
                          help="a program with DWARF 1 of another game: mark the code that both have")  # fmt: skip
     listing.add_argument("--minimum", type=int, help="instructions that a name needs by code alone")
@@ -104,7 +104,7 @@ def _functions(args: argparse.Namespace) -> int:
     from formats.ps2 import load_program
     from symbols.ps2_compilers import all_makers, copies, dating, lowest_cases
     from symbols.ps2_functions import list_functions
-    from symbols.ps2_library import load_build
+    from symbols.ps2_archive import load_library
     from symbols.ps2_names import MINIMUM, Library, name_functions
     from symbols.ps2_truth import score, truth_of
 
@@ -114,7 +114,7 @@ def _functions(args: argparse.Namespace) -> int:
     lowest, copied = lowest_cases(functions, made), copies(program, functions, made)
     matches = {}
     if args.library:
-        library = Library(load_build(path) for path in args.library)
+        library = Library(build for path in args.library for build in load_library(path))
         matches = name_functions(program, functions, library, args.minimum or MINIMUM)
     shared = _shared(args.shared, program, functions, args.minimum or MINIMUM) if args.shared else {}
     parts = {
@@ -204,17 +204,23 @@ def _shared(path: str, program, functions, minimum: int) -> dict[tuple[str, int]
 
 def _table(program, functions, made, matches, shared) -> str:
     numbers = {part.name: part.number for part in program.parts}
-    rows = ["overlay\tname_of_overlay\tstart\tend\tsize\tname\tname_evidence\tevidence\tcompiler\tcompiler_evidence\tshared\tstate\tdoubts"]
+    rows = ["overlay\tname_of_overlay\tstart\tend\tsize\tname\tname_evidence\tname_source\tevidence\tcompiler\tcompiler_evidence\tshared\tstate\tdoubts"]
     for f in functions:
         match, maker = matches.get((f.part, f.start)), made[f.part, f.start]
         shown = sorted(match.names)[:6] if match and match.how else []
         name = (match.name if match.is_named else f"?{'|'.join(shown)}") if shown else ""
         evidence = ", ".join(f"{why} {count}" for why, count in f.evidence)
         rows.append("\t".join((
-            str(numbers[f.part]), f.part, f"{f.start:#x}", f"{f.end:#x}", str(f.size), name, match.how if match else "", evidence,
+            str(numbers[f.part]), f.part, f"{f.start:#x}", f"{f.end:#x}", str(f.size), name, match.how if match else "", _sources(match) if shown else "", evidence,
             maker.compiler, maker.evidence, shared.get((f.part, f.start), ""), "sure" if f.sure else "unsure", "; ".join(f.doubts),
         )))  # fmt: skip
     return "\n".join(rows) + "\n"
+
+
+def _sources(match) -> str:
+    """The builds and archives that have this code under one of the names, the first three."""
+    found = sorted({known.source for known in match.fits if known.names & match.names})
+    return ", ".join(found[:3]) + (f" and {len(found) - 3} more" if len(found) > 3 else "")
 
 
 def _verify(args: argparse.Namespace) -> int:
