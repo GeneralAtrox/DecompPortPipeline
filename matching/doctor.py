@@ -198,7 +198,7 @@ def run_doctor(
     for number in range(1, max_rounds + 1):
         wave: list[RewriteCandidate] = []
         for result in front:
-            name = target.symbol
+            name = getattr(judge, "function", None) or target.symbol
             found = classify_diff(
                 result.report, result.source, arch=arch, compiler=compiler, function=name, ltcg=ltcg
             )

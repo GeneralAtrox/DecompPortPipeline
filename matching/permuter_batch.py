@@ -180,7 +180,7 @@ class BatchCompiler:
         self._base_slice = unit.slice_symbol(symbol)
         self._base_key = unit.code_key(symbol)
         try:
-            self._fn = find_function(self.base, self.function or self.goal.symbol)
+            self._fn = find_function(self.base, self.function or symbol)
             self.function = "::".join((*self._fn.scope, self._fn.name))
             combine(self._fn, [("_dp_b000", self._fn)], self.is_msvc)
         except (SourceError, NotBatchable) as error:

@@ -96,7 +96,7 @@ class MatchGoal:
         return self.target
 
     def compiled_name(self, unit: ObjectUnit) -> str:
-        if not self.resolve_decoration:
+        if not self.resolve_decoration or self.symbol.startswith("?"):
             return self.symbol
         from matching.permuter_batch import symbol_of
         return symbol_of(unit, re.escape(self.symbol))

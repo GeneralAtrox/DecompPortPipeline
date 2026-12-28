@@ -34,8 +34,10 @@ def test_indexed_round_trip(work, ee, monkeypatch):
     backend = CompilerBackend(resolved.toolchain, compile_flags(flags, resolved.spec.family))
     name = "CountEntries"
     src = f'extern "C" int {name}(int a) {{ return a + 3; }}'
+    if not ee:
+        src = "struct Group { int CountEntries(int); }; int Group::CountEntries(int a) { return a + 3; }"
     obj = backend.compile_one(src)
-    code = obj.slice_symbol(name if ee else "_" + name).raw_bytes
+    code = obj.slice_symbol(name if ee else "?CountEntries@Group@@QAEHH@Z").raw_bytes
     if ee:
         build = ps2_fixture(work, code)
     else:

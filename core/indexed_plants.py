@@ -98,6 +98,18 @@ def run_plants():
         paths = win_tables(root)
         paths["signatures"].write_text(paths["signatures"].read_text().replace("\t8\t", "\t9\t"))
         rejected("signature length", lambda: windows(paths))
+        from core.indexed_inputs import check_member
+        from core.wave_fixture import _program
+        from formats.pe_coff import parse_pe
+        image = parse_pe(_program(bytes.fromhex("33c0c20400"), 128))
+        member = "?IsAllied@Player@@QAEHPAU1@@Z"
+        row = dict(signature="Player::IsAllied(Player*)", size=5)
+        check_member(member, row, image, 0x401000)
+        controls["member binding"] = True
+        rejected("member identity", lambda: check_member(member.replace("Allied", "Other"), row, image, 0x401000))
+        rejected("member convention", lambda: check_member(member.replace("QAE", "QAI"), row, image, 0x401000))
+        wrong = parse_pe(_program(bytes.fromhex("33c0c20800"), 128))
+        rejected("callee stack pop", lambda: check_member(member, row, wrong, 0x401000))
         for ee in (True, False):
             _compiled_controls(root, ee, faults, controls)
     return PlantReport(len(faults), tuple(k for k, v in faults.items() if not v),

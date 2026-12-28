@@ -47,7 +47,7 @@ def permute_near_miss(
     """The Doctor's rewrites first, then every rule's, then rewrites of the closest variants."""
     started, before = time.perf_counter(), backend.invocations
     batch = BatchCompiler(backend, goal, source, batch_size, compiler.startswith("msvc"))
-    steerer = Steerer(goal.symbol, arch, compiler)
+    steerer = Steerer(batch.function or goal.symbol, arch, compiler)
     tried: list[VariantResult] = []
 
     def outcome(result: VariantResult, stage: str, shape: str | None = None) -> PermuteOutcome:

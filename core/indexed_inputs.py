@@ -63,7 +63,7 @@ def windows(files):
         require(prior or state == "generated" or state.startswith("refused "), f"unknown status {state}")
         signature = row["demangled"]
         unit = signature.partition("(")[0].rpartition("::")[0] or "global"
-        found[va] = dict(name=f"WinBody_{va:08X}", size=size, unit=unit, prior=prior,
+        found[va] = dict(name=f"WinBody_{va:08X}", size=size, unit=unit, prior=prior, signature=signature,
                          hint=f"Mac signature hint ({row['grade']}, ABI unverified): {signature}")
     return found
 
@@ -132,7 +132,10 @@ def labelled(binaries, path):
         key = label["part"], int(label["address"], 0)
         name = label["name"]
         require(key in owners and key not in used, f"unknown or repeated function {key}")
-        require(name.isascii() and name.isidentifier(), f"invalid C++ label {name}")
+        if name.startswith("?") and binaries[0].build.format == "pe":
+            check_member(name, owners[key], binaries[0].image, key[1])
+        else:
+            require(name.isascii() and name.isidentifier(), f"invalid C++ label {name}")
         used.add(key)
         owners[key]["name"] = name
     require(len({row["name"] for row in owners.values()}) == len(owners), "ambiguous function labels")
@@ -188,3 +191,25 @@ def confirm_ee(build, unit, symbol, report):
     problems.extend(f"unproven binding {n}" for n in check.unproven)
     return replace(report, verified=False, exact_relocs=False,
                    reloc_mismatches=(*report.reloc_mismatches, *problems))
+
+
+def check_member(name, row, image, va):
+    """A reviewed VC71 thiscall binding must agree with the independent method and stack evidence."""
+    from arch import get_adapter
+    from core.symbol_types import symbol_signature
+    from matching.starter_names import spelled
+    from matching.starter_signature import shape_of
+    from symbols.neutral_names import neutral_name
+
+    sig, shape = symbol_signature(name), shape_of(name)
+    require(shape and shape.is_member and shape.code == "E" and not shape.gives_object
+            and sig and sig.parameters is not None, f"unsupported member ABI at {va:#x}")
+    # Only pointer arguments have a known one-word layout in this import profile.
+    require(all(isinstance(t, tuple) and t[0] == "P" for t in sig.parameters), "unknown argument width")
+    args = ", ".join(spelled(t) for t in sig.parameters)
+    signature = f"{neutral_name(name)}({args}) " + " ".join(sorted(sig.cv))
+    require(signature.rstrip() == row["signature"], f"member signature mismatch at {va:#x}")
+    code = image.read_va(va, row["size"])
+    instructions = get_adapter(image.arch).disasm(code, va)
+    pops = {int(i.op_str or "0", 0) for i in instructions if i.mnemonic == "ret"}
+    require(pops == {4 * len(sig.parameters)}, f"unconfirmed stack cleanup at {va:#x}")
