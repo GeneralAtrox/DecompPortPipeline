@@ -27,7 +27,7 @@ extern "C" void run() {{
                     "_release": release}
 
 
-def factory(size, calls, head=None, member=None, clears=(), floats=()):
+def factory(size, calls, head=None, member=None, clears=(), floats=(), *, order=None):
     """Infer a placement path and a fresh allocation with the same temporary."""
     if not 4 <= size <= 0x7fffffff or size % 4 or len(calls) not in (5, 6, 7, 8):
         raise ValueError("unexpected allocation shape")
@@ -64,6 +64,12 @@ def factory(size, calls, head=None, member=None, clears=(), floats=()):
         targets["??0Part@@QAE@XZ"] = path[1]
     extent = member or min(clears, default=size)
     fields = "unsigned head;" + (f" char pad[{extent-4}];" if extent > 4 else "")
+    if order is not None:
+        if order not in ("first", "last") or not clears or head is None:
+            raise ValueError("ordered header needs trailing stores")
+        lines.insert(0, 'extern "C" unsigned header[];')
+        targets["_header"] = head
+        fields = fields.replace("unsigned head;", "unsigned *volatile head;")
     if inherited:
         lines.append("struct Base { " + fields + " Base(const Arg&); };")
         targets["??0Base@@QAE@ABUArg@@@Z"] = path[1]
@@ -81,14 +87,18 @@ def factory(size, calls, head=None, member=None, clears=(), floats=()):
             if cursor < off:
                 lines.append(f"  char gap{cursor}[{off-cursor}];")
             kind = "float" if off in floats else "unsigned"
+            if order == "last" or (order == "first" and off == extent):
+                kind = "volatile " + kind
             lines.append(f"  {kind} m{off};")
             cursor = off + 4
         if clears and cursor < size:
             lines.append(f"  char tail[{size-cursor}];")
         init = ": Base(a)" if inherited else ""
         lines.append(f"  Obj(const Arg &a){init} {{")
-        lines.append(f"    head={head:#x}u;")
-        lines.extend(f"    m{off}=0;" for off in clears)
+        stores = [f"    m{off}=0;" for off in clears]
+        header = "    head=header;" if order else f"    head={head:#x}u;"
+        stores.insert(len(stores) if order == "last" else 0, header)
+        lines.extend(stores)
         lines.append("  }")
     lines.extend(["};", "struct Self { Obj *run(void *p); };",
                   "Obj *Self::run(void *p) {",
@@ -97,7 +107,7 @@ def factory(size, calls, head=None, member=None, clears=(), floats=()):
     return "\n".join(lines) + "\n", targets
 
 
-def allocation_candidate(seq):
+def allocation_candidate(seq, *, ordered=False):
     """Infer bindings from direct calls and require both paths to agree."""
     if len(seq) < 5 or seq[-1].mnemonic != "ret":
         return None
@@ -134,8 +144,19 @@ def allocation_candidate(seq):
             return None
     if len(heads) > 2 or len(offsets) > 2:
         return None
+    order = None
+    if ordered:
+        # Require identical header placement in both allocation paths.
+        stores = [i.operands[0].mem.disp for i in seq if i.mnemonic in ("mov", "movss")
+                  and i.op_str.startswith("dword ptr [esi")]
+        half = len(stores)//2
+        if (not clears or len(heads) != 2 or stores[:half] != stores[half:]
+                or half != len(clears)//2 + 1 or 0 not in (stores[0], stores[half-1])):
+            return None
+        order = "first" if stores[0] == 0 else "last"
     return factory(sizes[0], calls, heads[0] if heads else None,
-                   offsets[0] if offsets else None, clears[:len(clears)//2], floats[:len(floats)//2])
+                   offsets[0] if offsets else None, clears[:len(clears)//2], floats[:len(floats)//2],
+                   order=order)
 
 
 def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=None):
