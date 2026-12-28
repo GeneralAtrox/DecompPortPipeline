@@ -1,0 +1,98 @@
+"""Synthetic allocation patterns and VC71 COFF linkage checks."""
+import struct
+from types import SimpleNamespace as Obj
+
+import pytest
+
+from matching import win32_factory as wf
+
+
+def test_guard_and_zero():
+    src, targets = wf.guarded_zero(10, 96, 20, 30, 40)
+    assert src.index("guard=1") < src.index("allocate(96)") < src.index("memset(p,0,96)")
+    assert targets["_guard"] == 10 and targets["_release"] == 40
+    with pytest.raises(ValueError):
+        wf.guarded_zero(10, -1, 20, 30, 40)
+
+
+def test_fresh_and_placement_paths():
+    src, targets = wf.factory(44, [10, 20, 30, 40, 50, 20, 30, 40], 256, clears=[32, 40])
+    assert "struct Obj: Base" in src and "char gap36[4]" in src
+    assert "new(p) Obj(Arg())" in src and "return new Obj(Arg())" in src
+    assert targets["??2Obj@@SAPAXIPAX@Z"] == 10
+    assert targets["??2Obj@@SAPAXI@Z"] == 50
+    assert targets["??0Base@@QAE@ABUArg@@@Z"] == 30
+
+
+def test_member_and_opaque_constructor():
+    calls = [20, 30, 40, 50, 20, 30, 40]
+    src, targets = wf.factory(64, calls, 100, member=8)
+    assert "char data[56]" in src and targets["??0Part@@QAE@XZ"] == 30
+    src, targets = wf.factory(64, calls)
+    assert "Obj(const Arg&);" in src and targets["??0Obj@@QAE@ABUArg@@@Z"] == 30
+    assert targets["??2@YAPAXI@Z"] == 50
+
+
+def test_sparse_float_layout():
+    src, _ = wf.factory(32, [1, 2, 3, 1, 2], 100, clears=[8, 24], floats=[24])
+    assert "char gap12[12]" in src and "float m24;" in src and "char tail[4]" in src
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"member": 64}, {"clears": [4, 4]}, {"clears": [0]}, {"clears": [5]},
+    {"clears": [64]}, {"floats": [8]}, {"member": 8, "clears": [16]},
+])
+def test_invalid_layout(kwargs):
+    with pytest.raises(ValueError):
+        wf.factory(64, [1, 2, 3, 4, 1, 2, 3], 5, **kwargs)
+
+
+def test_paths_must_agree():
+    with pytest.raises(ValueError, match="different construction"):
+        wf.factory(64, [1, 2, 3, 4, 1, 7, 3], 5)
+
+
+@pytest.fixture
+def image(monkeypatch):
+    symbols = {n: Obj(name=n, offset=0, section_index=i) for n, i in
+               [("_run", 1), ("_guard", None), ("_allocate", None)]}
+    sites = [Obj(offset=2, target_name="_guard", addend=0, kind="IMAGE_REL_I386_DIR32"),
+             Obj(offset=7, target_name="_allocate", addend=0, kind="IMAGE_REL_I386_REL32")]
+    body = Obj(index=1, name=".text", data=bytes.fromhex("803d00000000e800000000c3"))
+    unit = Obj(symbols=list(symbols.values()), symbol=symbols.__getitem__,
+               sections=[body], relocs_by_section={1: sites})
+    monkeypatch.setattr(wf, "parse_coff_object", lambda raw: unit)
+    return body, sites, {"_guard": 32, "_allocate": 128}
+
+
+def test_negative_displacement(image):
+    _, _, targets = image
+    linked = wf.link_body(b"", 256, targets)
+    assert struct.unpack_from("<I", linked, 2)[0] == 32
+    assert struct.unpack_from("<i", linked, 7)[0] == 128 - 267
+
+
+@pytest.mark.parametrize("fault", ["addend", "span", "overlap", "unknown", "unused",
+                                   "opcode", "data", "wrong_kind", "section"])
+def test_link_refuses_bad_object(image, fault):
+    body, sites, targets = image
+    if fault == "addend":
+        sites[1].addend = 1
+    elif fault == "span":
+        sites[1].offset = 11
+    elif fault == "overlap":
+        sites.append(sites[0])
+    elif fault == "unknown":
+        del targets["_guard"]
+    elif fault == "unused":
+        targets["extra"] = 8
+    elif fault == "opcode":
+        body.data = body.data.replace(b"\xe8", b"\xe9")
+    elif fault == "data":
+        body.data = body.data[:2] + b"\x01" + body.data[3:]
+    elif fault == "wrong_kind":
+        sites[1].kind = sites[0].kind
+    else:
+        body.name = ".data"
+    with pytest.raises(ValueError):
+        wf.link_body(b"", 256, targets)

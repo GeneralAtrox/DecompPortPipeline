@@ -1,0 +1,176 @@
+"""VC71 allocation and initialization candidates. Always verify the linked body."""
+import struct
+
+from formats.coff_object import parse_coff_object
+
+
+def guarded_zero(flag, size, alloc, init, release):
+    """Render guarded allocation where the compiler chooses how to clear memory."""
+    if not 0 < size <= 0x7fffffff:
+        raise ValueError("invalid allocation size")
+    source = f"""extern "C" void *memset(void *, int, unsigned);
+extern "C" unsigned char guard;
+struct Item {{ void init(int); }};
+extern "C" Item *allocate(unsigned);
+extern "C" void release(Item *);
+extern "C" void run() {{
+  if (!guard) {{
+    guard=1;
+    Item *p=allocate({size});
+    memset(p,0,{size});
+    p->init(1);
+    release(p);
+  }}
+}}
+"""
+    return source, {"_guard": flag, "_allocate": alloc, "?init@Item@@QAEXH@Z": init,
+                    "_release": release}
+
+
+def factory(size, calls, head=None, member=None, clears=(), floats=()):
+    """Infer a placement path and a fresh allocation with the same temporary."""
+    if not 4 <= size <= 0x7fffffff or size % 4 or len(calls) not in (5, 6, 7, 8):
+        raise ValueError("unexpected allocation shape")
+    custom = len(calls) % 2 == 0
+    path = calls[int(custom):]
+    mid = len(path) // 2
+    if path[:mid] != path[mid + 1:]:
+        raise ValueError("different construction paths")
+    targets = {"??0Arg@@QAE@XZ": path[0], "??1Arg@@QAE@XZ": path[mid - 1]}
+    if custom:
+        alloc = ["  static void *operator new(unsigned);",
+                 "  static void *operator new(unsigned,void *);"]
+        targets["??2Obj@@SAPAXIPAX@Z"] = calls[0]
+        targets["??2Obj@@SAPAXI@Z"] = path[mid]
+    else:
+        alloc = ["  static void *operator new(unsigned n) { return ::operator new(n); }",
+                 "  static void *operator new(unsigned,void *p) { return p; }"]
+        targets["??2@YAPAXI@Z"] = path[mid]
+    if head is None and (mid != 3 or clears or member is not None):
+        raise ValueError("missing header")
+    if head is not None and not 0 <= head <= 0xffffffff:
+        raise ValueError("invalid header")
+    if not set(floats).issubset(clears) or (clears and (
+            len(set(clears)) != len(clears) or member is not None
+            or any(not 4 <= off < size or off % 4 for off in clears))):
+        raise ValueError("invalid trailing fields")
+    lines = ["struct Arg { Arg(); ~Arg(); };"]
+    inherited = mid == 3 and head is not None and member is None
+    base = ": Base" if inherited else ""
+    if member is not None:
+        if mid != 3 or not 4 <= member < size:
+            raise ValueError("invalid member")
+        lines.append(f"struct Part {{ char data[{size-member}]; Part(); }};")
+        targets["??0Part@@QAE@XZ"] = path[1]
+    extent = member or min(clears, default=size)
+    fields = "unsigned head;" + (f" char pad[{extent-4}];" if extent > 4 else "")
+    if inherited:
+        lines.append("struct Base { " + fields + " Base(const Arg&); };")
+        targets["??0Base@@QAE@ABUArg@@@Z"] = path[1]
+    lines.extend([f"struct Obj{base} {{", *alloc])
+    if not inherited:
+        lines.append("  " + fields)
+    if member is not None:
+        lines.append("  Part part;")
+    if head is None:
+        lines.append("  Obj(const Arg&);")
+        targets["??0Obj@@QAE@ABUArg@@@Z"] = path[1]
+    else:
+        cursor = extent
+        for off in sorted(clears):
+            if cursor < off:
+                lines.append(f"  char gap{cursor}[{off-cursor}];")
+            kind = "float" if off in floats else "unsigned"
+            lines.append(f"  {kind} m{off};")
+            cursor = off + 4
+        if clears and cursor < size:
+            lines.append(f"  char tail[{size-cursor}];")
+        init = ": Base(a)" if inherited else ""
+        lines.append(f"  Obj(const Arg &a){init} {{")
+        lines.append(f"    head={head:#x}u;")
+        lines.extend(f"    m{off}=0;" for off in clears)
+        lines.append("  }")
+    lines.extend(["};", "struct Self { Obj *run(void *p); };",
+                  "Obj *Self::run(void *p) {",
+                  "  if (p) { new(p) Obj(Arg()); return (Obj*)p; }",
+                  "  return new Obj(Arg());", "}"])
+    return "\n".join(lines) + "\n", targets
+
+
+def allocation_candidate(seq):
+    """Infer bindings from direct calls and require both paths to agree."""
+    if len(seq) < 5 or seq[-1].mnemonic != "ret":
+        return None
+    calls, sizes, heads, offsets, clears = [], [], [], [], []
+    floats = []
+    for i in seq:
+        if i.mnemonic == "call":
+            if i.operands[0].type != 2:
+                return None
+            calls.append(i.operands[0].imm)
+        elif i.mnemonic == "push" and i.operands[0].type == 2:
+            sizes.append(i.operands[0].imm)
+        elif i.mnemonic == "mov" and i.op_str.startswith("dword ptr [esi], 0x"):
+            heads.append(i.operands[1].imm)
+        elif i.mnemonic == "lea" and i.op_str.startswith("ecx, [esi + "):
+            offsets.append(i.operands[1].mem.disp)
+        elif (i.mnemonic == "mov" and i.op_str.startswith("dword ptr [esi + ")
+              and i.op_str.endswith((", edi", ", 0"))):
+            clears.append(i.operands[0].mem.disp)
+        elif (i.mnemonic == "movss" and i.op_str.startswith("dword ptr [esi + ")
+              and i.op_str.endswith(", xmm0")):
+            clears.append(i.operands[0].mem.disp)
+            floats.append(clears[-1])
+    if (seq[0].mnemonic == "cmp" and seq[0].op_str.startswith("byte ptr [0x")
+            and seq[1].mnemonic == "jne" and len(calls) == 3
+            and len(sizes) == 2 and sizes[1] == 1):
+        return guarded_zero(seq[0].operands[0].mem.disp, sizes[0], *calls)
+    if (seq[-1].op_str != "4" or not any(i.op_str == "bl, 2" for i in seq)
+            or len(sizes) != 1 + (len(calls) % 2 == 0) or len(set(sizes)) != 1):
+        return None
+    for values in (heads, offsets, clears, floats):
+        split = len(values) // 2
+        if values[:split] != values[split:]:
+            return None
+    if len(heads) > 2 or len(offsets) > 2:
+        return None
+    return factory(sizes[0], calls, heads[0] if heads else None,
+                   offsets[0] if offsets else None, clears[:len(clears)//2], floats[:len(floats)//2])
+
+
+def link_body(raw, address, targets):
+    """Resolve only named, external, zero-addend relocations in the entry section."""
+    unit = parse_coff_object(raw)
+    entries = [s for s in unit.symbols if s.section_index and
+               (s.name == "_run" or s.name.startswith("?run@Self@@"))]
+    if len(entries) != 1 or entries[0].offset:
+        raise ValueError("ambiguous entry")
+    idx = entries[0].section_index
+    section = next(s for s in unit.sections if s.index == idx)
+    if section.name != ".text":
+        raise ValueError("unexpected code section")
+    buf = bytearray(section.data)
+    used, occupied = set(), set()
+    for r in unit.relocs_by_section.get(idx, ()):
+        off = r.offset
+        if (not 0 <= off <= len(buf)-4 or occupied.intersection(range(off, off+4))
+                or r.addend or any(buf[off:off+4])):
+            raise ValueError("invalid relocation")
+        occupied.update(range(off, off+4))
+        sym = unit.symbol(r.target_name)
+        if sym.section_index is not None or sym.offset or sym.name not in targets:
+            raise ValueError("unbound reference")
+        dest = targets[sym.name]
+        if not 0 < dest <= 0xffffffff:
+            raise ValueError("invalid target")
+        if r.kind == "IMAGE_REL_I386_REL32":
+            if not off or buf[off-1] != 0xe8 or sym.name == "_guard":
+                raise ValueError("unexpected call")
+            dest -= address + off + 4
+        elif r.kind != "IMAGE_REL_I386_DIR32" or sym.name != "_guard":
+            raise ValueError("unexpected data reference")
+        struct.pack_into("<I", buf, off, dest & 0xffffffff)
+        used.add(sym.name)
+    if used != set(targets):
+        raise ValueError("unused binding")
+    return bytes(buf)
