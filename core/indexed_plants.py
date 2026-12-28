@@ -71,6 +71,10 @@ def run_plants():
         graph = map_program(ws, programs, target)
         faults["overlay VA collision"] = len(graph.nodes) == 3
         rejected("empty byte interval", lambda: ranked_batch(ws, programs, [], target, (2, 9, 8)))
+        from dataclasses import replace
+        labelled = replace(build, function_inputs={**build.function_inputs, "labels": "labels"})
+        (root / "labels").write_text(f"part\taddress\tname\neast\t{SLOT+64}\tCount\nwest\t{SLOT+64}\tCount")
+        rejected("ambiguous overlay labels", lambda: open_build(root, labelled))
         work = root / "work"
         text = work.read_text()
         for label, change in [
@@ -115,7 +119,7 @@ def _compiled_controls(root, ee, faults, controls):
         return
     folder = root / compiler
     folder.mkdir()
-    name = f"EeBody_0_{BASE:08X}" if ee else "WinBody_00401000"
+    name = "CountEntries"
     flags = ("-O3,p",) if ee else ("/O2", "/Gy")
     backend = CompilerBackend(r.toolchain, compile_flags(flags, r.spec.family))
     source = f'extern "C" int {name}(int count) {{ return count + 3; }}'
@@ -128,6 +132,9 @@ def _compiled_controls(root, ee, faults, controls):
         files = {k: v.name for k, v in win_tables(folder, len(code)).items()}
         build = BuildSpec("win", "target", "pe", "x86_32", (BinarySpec("image", "image"),),
                           compiler, base_cflags=flags, function_inputs=files)
+    address = BASE if ee else 0x401000
+    (folder / "labels").write_text(f"part\taddress\tname\nmain\t{address:#x}\t{name}")
+    build.function_inputs["labels"] = "labels"
     project = ProjectConfig(PROJECT_SCHEMA, "test", "indexed", build.id, (build,))
     write_json(folder / "project.json", project.to_json())
     prepare(folder, bounds=(3, 1, 256), broker_factory=lambda *_: None)
@@ -136,6 +143,8 @@ def _compiled_controls(root, ee, faults, controls):
     metrics = {}
     hooks = wave_hooks(specs, metrics=metrics)
     controls[compiler] = hooks.check(spec.task, source.encode()).verified
+    dirty = source.replace("count", "count_00123000")
+    faults[compiler + " address in source"] = not hooks.check(spec.task, dirty.encode()).verified
     wrong = source.replace("+ 3", "+ 4").encode()
     miss = hooks.check(spec.task, wrong)
     faults[compiler + " changed code"] = miss.compared and not miss.verified
@@ -150,5 +159,5 @@ def _compiled_controls(root, ee, faults, controls):
         faults["changed overlay container"] = not hooks.check(spec.task, source.encode()).verified
     else:
         faults["wrong stack cleanup"] = not hooks.check(
-            spec.task, source.replace("int WinBody", "int __stdcall WinBody").encode()
+            spec.task, source.replace("int CountEntries", "int __stdcall CountEntries").encode()
         ).verified

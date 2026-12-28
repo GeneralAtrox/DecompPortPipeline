@@ -37,13 +37,7 @@ from matching.alignment import fit_hunks, head_and_tail
 from matching.doctor_evidence import Evidence
 from matching.fast_verify import VerifyReport, verify_object_against_target
 from matching.linked_target import LinkedTarget
-from matching.multi_ver import (
-    CompileError,
-    CompileJob,
-    CompilerUnavailable,
-    Toolchain,
-    run_compiler,
-)
+from matching.multi_ver import CompileError, CompileJob, CompilerUnavailable, Toolchain, run_compiler
 from matching.subtier_6d import BuildInput
 from matching.variant_compile import CompilerBackend, MatchGoal, check_source
 from symbols.function_starts import flat_image
@@ -256,6 +250,9 @@ def _one(
             if extra := build.extra(unit, before, left_out, temp_root):
                 raise CompileError(f"the source also defines {extra}")
             if report.verified:
+                if build.program.indexed:
+                    from core.indexed_inputs import check_indexed_source
+                    check_indexed_source(build, source)
                 if hidden := expansion_refusal(
                     build.job, source, folder, build.policy, headers=build.headers, unit=unit,
                     symbol=build.symbol, baseline_source=build.baseline, baseline_unit=before,

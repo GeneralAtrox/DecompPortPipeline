@@ -94,11 +94,12 @@ def open_build(root: Path, build: BuildSpec) -> list[Binary]:
     if build.function_inputs is None:
         return raw
     files = {k: assert_clean_room_path(root / v) for k, v in build.function_inputs.items()}
+    labels = files.pop("labels", None)
     if build.format == "pe":
         require(len(raw) == 1 and build.arch == "x86_32" and raw[0].data.startswith(b"MZ")
                 and set(files) == {"starts", "signatures", "returns", "inventory"}, "invalid PE function inputs")
         raw[0].indexed = windows(files)
-        return raw
+        return labelled(raw, labels)
     require(build.format == "ps2" and build.arch == "mips_32_le"
             and set(files) == {"worklist", "discovery"}, "invalid PS2 function inputs")
     require(all(b.spec.sha1 for b in raw), "PS2 inputs must be pinned")
@@ -118,7 +119,35 @@ def open_build(root: Path, build: BuildSpec) -> list[Binary]:
         result.append(Binary(f"{build.id}/{part.number}", build, raw[0].spec, path, data,
                              part.number == 0, part.name, index))
     require(result and result[0].primary, "no indexed PS2 main program")
-    return result
+    return labelled(result, labels)
+
+
+def labelled(binaries, path):
+    """Use reviewed working names where available. Never infer an address from a spelling."""
+    if path is None:
+        return binaries
+    owners = {(b.part or "main", va): row for b in binaries for va, row in b.indexed.items()}
+    used = set()
+    for label in rows(path, "part address name"):
+        key = label["part"], int(label["address"], 0)
+        name = label["name"]
+        require(key in owners and key not in used, f"unknown or repeated function {key}")
+        require(name.isascii() and name.isidentifier(), f"invalid C++ label {name}")
+        used.add(key)
+        owners[key]["name"] = name
+    require(len({row["name"] for row in owners.values()}) == len(owners), "ambiguous function labels")
+    return binaries
+
+
+def check_indexed_source(build, source):
+    from matching.multi_ver import CompileError
+    from matching.ps2_source import lint_problems
+
+    problems = lint_problems(source.decode("utf-8", "replace"), build.job.source_name, {
+        text.name: text.data.decode("utf-8", "replace") for text in build.job.sealed_files
+    })
+    if problems:
+        raise CompileError("not accepted: " + problems[0].message)
 
 
 def original_files(root, build):

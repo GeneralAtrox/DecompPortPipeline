@@ -32,7 +32,7 @@ def test_indexed_round_trip(work, ee, monkeypatch):
     assert rules_for(arch, compiler)
     flags = ("-O3,p",) if ee else ("/O2", "/Gy")
     backend = CompilerBackend(resolved.toolchain, compile_flags(flags, resolved.spec.family))
-    name = f"EeBody_0_{BASE:08X}" if ee else "WinBody_00401000"
+    name = "CountEntries"
     src = f'extern "C" int {name}(int a) {{ return a + 3; }}'
     obj = backend.compile_one(src)
     code = obj.slice_symbol(name if ee else "_" + name).raw_bytes
@@ -43,6 +43,9 @@ def test_indexed_round_trip(work, ee, monkeypatch):
         tables = win_tables(work, len(code))
         build = BuildSpec("win", "target", "pe", arch, (BinarySpec("pe", "pe"),), compiler,
                           base_cflags=flags, function_inputs={k: v.name for k, v in tables.items()})
+    address = BASE if ee else 0x401000
+    (work / "labels").write_text(f"part\taddress\tname\nmain\t{address:#x}\t{name}")
+    build.function_inputs["labels"] = "labels"
     write_json(work / "project.json", ProjectConfig(PROJECT_SCHEMA, "test", "indexed", build.id, (build,)).to_json())
     assert dp.main(["onboard", "--project", str(work)]) == 0
     assert dp.main(["map-functions", "--project", str(work)]) == 0
@@ -66,6 +69,9 @@ def test_indexed_round_trip(work, ee, monkeypatch):
         assert "LM_LICENSE_FILE" not in env
     result = check_builds(builds, src.encode())
     assert result.verified, result.detail
+    dirty = src.replace("int a", "int value_00123000").replace("return a", "return value_00123000")
+    refused = check_builds(builds, dirty.encode())
+    assert not refused.verified and "address-in-name" in refused.detail
     wrong = src.replace("+ 3", "+ 4").encode()
     miss = hooks.check(spec.task, wrong)
     assert miss.compared and not miss.verified
@@ -81,5 +87,5 @@ def test_indexed_round_trip(work, ee, monkeypatch):
         _, table = project_inputs(root, build.id)
         assert table.size_of(name) == len(code)
         tables["returns"].write_text(f"address\tsize\tverdict\n0x401000\t{len(code)}\tcontradicts")
-        with pytest.raises(ValueError, match="out of date"):
+        with pytest.raises(ValueError, match="unknown or repeated function"):
             load_wave(work)
