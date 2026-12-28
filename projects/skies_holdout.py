@@ -41,12 +41,13 @@ from projects.mwcc import (
     workspace_compiler,
 )
 from projects.skies_relink import DolLink, split_name
+from projects.skies_disc import disc_program
+from projects.skies_mwcc import WaveCompiler
 from projects.wave_judge import Claim
 from projects.worker_adapter import TARGET_LISTING, SandboxedWorker, ScriptedRunner
 from symbols.cross_build import align_builds
 from symbols.function_facts import function_bounds, gather
 from symbols.function_starts import find_starts, fixed_registers, flat_image
-from symbols.graph import is_placeholder
 
 SKIES_ROOT = Path("C:/Projects/Phangrade/Integrations/GameCube/SkiesOfArcadia")
 SDK_ROOT = Path("C:/Projects/Phangrade/External/dolsdk2004")
@@ -231,8 +232,7 @@ class GroundB:
 
     def made_up(self, name: str) -> list[str]:
         """The names in it that nobody gave, its own too. With any of them it is no Mode A."""
-        found = placeholder_names(self.source_of(name), name)
-        return sorted({*found, name}) if is_placeholder(name) else found
+        return placeholder_names(self.source_of(name), name)
 
 
 def judge_ground_b(wave: GroundB, matched: list[str], workspace: Path) -> dict[str, object]:
@@ -274,7 +274,7 @@ def judge_ground_b(wave: GroundB, matched: list[str], workspace: Path) -> dict[s
 
 
 def _compilers(ground: Ground, drawn: list[Drawn], types: Path) -> SourceCompiler:
-    return SourceCompiler({
+    return WaveCompiler({
         one.source: sdk_compiler(ground.sdk, one.source) if one.stratum.startswith("sdk/")
         else workspace_compiler(ground.version, ground.path_of(one.source), types)
         for one in drawn
@@ -350,7 +350,8 @@ def align_dreamcast(
     """The SH-4 program against the PowerPC one, by nothing but what the code does."""
     started = time.perf_counter()
     dol = DtkAdapter().layout(skies).versions[0].binaries[0][0]
-    left = flat_image(dreamcast.read_bytes(), DREAMCAST_BASE, "sh4_le", "dc")
+    raw = disc_program(dreamcast) if dreamcast.name.lower() == "track03.bin" else dreamcast.read_bytes()
+    left = flat_image(raw, DREAMCAST_BASE, "sh4_le", "dc")
     right = load_binary(dol, "gc")
     facts = [
         read_facts(image, function_bounds(image, find_starts(image)), registers=registers)

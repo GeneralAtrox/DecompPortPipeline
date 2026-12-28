@@ -16,6 +16,7 @@ from projects.bw1.gates import CLANG_FORMAT, static_checks, wave_hooks
 from projects.bw1.lint_plants import lint_tables
 from projects.bw1.mac_null import lint_bw1_mac_null
 from projects.bw1.mac_source import Source
+from projects.bw1.module_plants import compile_tables, label_tables, list_tables
 from projects.bw1.rank4_plants import rank4_tables
 from projects.bw1.relink_plants import relink_tables
 from projects.bw1.split_plants import _git
@@ -311,6 +312,8 @@ def run_bw1_gate_plants() -> PlantReport:
     with short_temp_dir("dp-plants:bw1-build") as root:
         parts.append(build_tables(root))
     parts.append(rank4_tables())
+    with short_temp_dir("dp-plants:bw1-modules") as root:
+        parts.extend((compile_tables(root), list_tables(root), label_tables()))
     parts += relink_tables()
     parts += lint_tables()
     with short_temp_dir("dp-plants:bw1-data") as root:

@@ -281,8 +281,9 @@ class NullInlinedChecks:
         """Use the checked revision's main and module lists, including extern references."""
         if version not in self.unit_evidence:
             units, names = set(), set()
-            for path in self.tree.symbol_files(version):
-                splits = self.tree.text(path.removesuffix("symbols.txt") + "splits.txt")
+            for row in self.tree.lists(version).values():
+                path = row.symbols
+                splits = self.tree.text(row.splits)
                 units.update(unit_stem(unit) for unit in re.findall(r"(?im)^([^\s:][^:\n]*\.(?:cpp|c|h)):", splits))
                 if version.startswith("BW1M"):
                     text = self.tree.text(path)

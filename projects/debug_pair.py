@@ -21,7 +21,7 @@ from core.cleanroom import assert_clean_room_path
 from core.header_compile import HeaderCompiler
 from core.run_scope import compiler_timeout
 from core.stamp import short_temp_dir
-from formats import load_binary, load_object
+from formats import ObjectUnit, load_binary
 from formats.base import BinaryImage
 from matching.dossier import prepare_function
 from matching.multi_ver import CompileError, run_compiler
@@ -30,6 +30,7 @@ from projects.base import AdapterError
 from projects.dtk_tools import toolchain
 from projects.generic_dtk import DtkAdapter
 from projects.mwcc import SDK_COMPILER, sdk_compiler
+from projects.skies_mwcc import mwcc_object, mwcc_view
 from symbols.cross_build import BuildAlignment, align_builds
 from symbols.function_facts import ProgramFacts, function_bounds, gather
 from symbols.function_starts import find_starts, fixed_registers
@@ -100,12 +101,11 @@ def _objects(sdk: Path, sources: Iterable[str], level: Sequence[str], folder: Pa
         return {source: path for source, path in pool.map(one, enumerate(sources)) if path}
 
 
-def _roots(objects: Iterable[Path]) -> str:
+def _roots(objects: Iterable[ObjectUnit]) -> str:
     """C for what the objects refer to and none of them defines, and an entry that refers to all of
     their functions: the linker drops what nothing refers to."""
     defined, functions, called, used = set(), set(), set(), set()
-    for path in objects:
-        unit = load_object(path)
+    for unit in objects:
         known = [s for s in unit.symbols if s.section_index is not None]
         defined |= {s.name for s in known}
         functions |= {s.name for s in known if s.is_function and s.storage_class == "external"}
@@ -121,12 +121,13 @@ def _roots(objects: Iterable[Path]) -> str:
 
 def _link(sdk: Path, sources: Sequence[str], level: Sequence[str], folder: Path) -> LinkedBuild:
     objects = _objects(sdk, sources, level, folder)
-    own = {s.name for path in objects.values() for s in load_object(path).symbols
+    units = [mwcc_object(path.read_bytes()) for path in objects.values()]
+    own = {s.name for unit in units for s in unit.symbols
            if s.is_function and s.section_index is not None}  # fmt: skip
     compiler = sdk_compiler(sdk, "src/os/OS.c")
     flags = tuple(flag for flag in compiler.flags if flag != "-requireprotos")
     with short_temp_dir(f"pair stubs {folder}") as home:
-        stubs = run_compiler(replace(compiler, flags=flags), _roots(objects.values()).encode(), home)
+        stubs = run_compiler(replace(compiler, flags=flags), _roots(units).encode(), home)
         (folder / "stubs.o").write_bytes(stubs.read_bytes())
     linker = Path(toolchain(SDK_COMPILER).command[0]).with_name("mwldeppc.exe")
     names = [path.name for path in sorted(objects.values())]
@@ -136,7 +137,8 @@ def _link(sdk: Path, sources: Sequence[str], level: Sequence[str], folder: Path)
     )  # fmt: skip
     if done.returncode:
         raise AdapterError(f"mwldeppc: {(done.stdout + done.stderr).decode('utf-8', 'replace')[-400:]}")
-    path = folder / "pair.elf"
+    path = folder / "analysis.elf"
+    path.write_bytes(mwcc_view((folder / "pair.elf").read_bytes()))
     image = load_binary(path)
     functions = {s.va: s for s in image.symbols if s.is_function and s.size and s.name in own}
     return LinkedBuild(

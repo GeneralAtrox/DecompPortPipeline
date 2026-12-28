@@ -16,12 +16,13 @@ from core.worker_policy import STRICT
 from matching.cxx_source import FunctionSource, SourceError
 from matching.fast_verify import VerifyReport
 from matching.starter import pretty_name
+from modes.lint_text import blanked
 from projects.worker_adapter import ScriptedTurn
 from symbols.graph import is_placeholder
 
 _BYTES_PER_TOKEN = 4  # of a scripted turn, which has no tokenizer
 _IDENTIFIER = re.compile(r"\b[A-Za-z_]\w*")
-AGNOSTIC = ("arch", "compilers", "core", "formats", "matching", "modes", "symbols", "ui")
+AGNOSTIC = ("arch", "capture", "compilers", "core", "formats", "matching", "modes", "symbols", "ui")
 _PROJECT_NAME = re.compile(r"bw1|black.?and.?white|openblack|skies|dolsdk", re.IGNORECASE)
 
 
@@ -58,11 +59,11 @@ def stubbed(source: str, symbol: str) -> str | None:
 
 
 def placeholder_names(source: str, symbol: str) -> list[str]:
-    """The made-up names in the function's own text. With any of them it is no Mode A match, however
-    exact its bytes are."""
-    body = definition(source, symbol)
-    text = body.span(body.first, body.end_at) if body else ""
-    return sorted({word for word in _IDENTIFIER.findall(text) if is_placeholder(word)})
+    """Mode A links the entire translation unit, including siblings of the claim."""
+    names = {word for word in _IDENTIFIER.findall(blanked(source)) if is_placeholder(word)}
+    if is_placeholder(symbol):
+        names.add(symbol)
+    return sorted(names)
 
 
 def scripted_turns(source: str, symbol: str) -> tuple[ScriptedTurn, ...]:
@@ -95,7 +96,11 @@ def _conditions(tree: ast.AST) -> Iterator[ast.AST]:
             yield node.test
         elif isinstance(node, ast.comprehension):
             yield from node.ifs
-        elif isinstance(node, ast.Compare | ast.BoolOp):
+        elif isinstance(node, ast.BoolOp):
+            # In a value expression only the operands before the last control
+            # evaluation. The last may simply supply a default checkout path.
+            yield from node.values[:-1]
+        elif isinstance(node, ast.Compare):
             yield node
         elif isinstance(node, ast.match_case):
             yield node.pattern
@@ -116,6 +121,12 @@ def name_uses(source: str, path: str) -> list[NameUse]:
     tree = ast.parse(source)
     prose = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Expr)}
     deciding = {id(part) for condition in _conditions(tree) for part in ast.walk(condition)}
+    # Registering a CLI subcommand group is independent of the selected project.
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Compare) and len(node.ops) == 1 and isinstance(node.ops[0], ast.In)
+                and isinstance(node.left, ast.Attribute) and node.left.attr == "command"
+                and isinstance(node.comparators[0], ast.Name)):
+            deciding.discard(id(node.comparators[0]))
     return [
         NameUse(path, node.lineno, name[:60], id(node) in deciding)
         for node in ast.walk(tree)
@@ -124,10 +135,10 @@ def name_uses(source: str, path: str) -> list[NameUse]:
 
 
 def scan_pipeline(repo: Path) -> list[NameUse]:
+    paths = [path for folder in AGNOSTIC for path in (repo / folder).rglob("*.py")]
     return [
         use
-        for folder in AGNOSTIC
-        for path in sorted((repo / folder).rglob("*.py"))
+        for path in sorted([*repo.glob("*.py"), *paths])
         for use in name_uses(path.read_text(encoding="utf-8"), path.relative_to(repo).as_posix())
     ]
 

@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import cached_property
 
 from core.sandbox_exec import SandboxExec
+from projects.bw1.modules import Lists, parse_lists
 
 CPP = (".h", ".hpp", ".inl", ".cpp", ".c")
 HEADER_KINDS = CPP[:3]
@@ -63,6 +64,7 @@ class Tree:
     """File contents at a revision, or in the working tree (rev None)."""
 
     def __init__(self, repo, rev):
+        self._lists, self._symbols = {}, {}
         self.repo, self.rev, self.cache = repo, rev if rev is None else check_ref(rev), {}
 
     def load(self, paths):
@@ -122,15 +124,36 @@ class Tree:
         stem = path.rsplit(".", 1)[0].casefold()
         return [found for kind in kinds if (found := self.source_paths.get(stem + kind))]
 
-    def symbol_files(self, version):
-        """The symbols.txt files of a version that are there: the program's own first, then those of its modules."""
+    def lists(self, version):
+        """Resolve the checked revision's own lists, including standalone split evidence."""
+        if version in self._lists:
+            return self._lists[version]
         base = f"config/{version}"
         if self.rev is None:
-            found = [p.relative_to(self.repo).as_posix() for p in (self.repo / base).rglob("symbols.txt")]
+            found = {p.relative_to(self.repo).as_posix() for p in (self.repo / base).rglob("*") if p.is_file()}
         else:
-            found = [p for p in git(self.repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree", self.rev, "--", base).split("\0")
-                     if p.endswith("/symbols.txt")]
-        return sorted((p for p in found if p.count("/") in (2, 3)), key=lambda p: (p.count("/"), p))
+            found = set(git(self.repo, "ls-tree", "-r", "-z", "--name-only", "--full-tree",
+                            self.rev, "--", base).split("\0"))
+        lists = parse_lists(version, self.text(f"{base}/config.yml"))
+        for path in sorted(found):
+            if path.count("/") == 3 and path.endswith(("/symbols.txt", "/splits.txt")):
+                folder, _ = path.rsplit("/", 1)
+                if not any(path in (row.symbols, row.splits) for row in lists.values()):
+                    lists.setdefault(folder.split("/")[-1], Lists(folder + "/symbols.txt", folder + "/splits.txt"))
+        # Preserve the primary/lexical tie-break when several fragments export a name.
+        order = sorted(lists, key=lambda mod: (mod is not None, lists[mod].symbols))
+        result = {mod: lists[mod] for mod in order if {lists[mod].symbols, lists[mod].splits} & found}
+        self._symbols[version] = [row.symbols for row in result.values() if row.symbols in found]
+        self._lists[version] = result
+        return result
+
+    def symbol_files(self, version):
+        self.lists(version)
+        return self._symbols[version]
+
+    def has_main_symbols(self, version):
+        rows = self.lists(version)
+        return None in rows and rows[None].symbols in self.symbol_files(version)
 
     def grep(self, *args, paths=("src", "include")):
         """The lines that `git grep` prints. The last argument is the pattern; there may be any number of paths. None is
