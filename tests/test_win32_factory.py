@@ -117,3 +117,19 @@ def test_tail_requires_explicit_symbol(image):
     body.data = body.data.replace(b"\xe8", b"\xe9")
     linked = wf.link_body(b"", 256, targets, tails=("_allocate",))
     assert struct.unpack_from("<i", linked, 7)[0] == 128 - 267
+
+
+def test_recursive_call_must_resolve_to_entry(image):
+    body, sites, _ = image
+    sites[1].target_name = "_run"
+    targets = {"_guard": 32, "_run": 256}
+    linked = wf.link_body(b"", 256, targets)
+    assert struct.unpack_from("<i", linked, 7)[0] == -11
+    with pytest.raises(ValueError):
+        wf.link_body(b"", 256, dict(targets, _run=260))
+    body.data = body.data.replace(b"\xe8", b"\xe9")
+    with pytest.raises(ValueError):
+        wf.link_body(b"", 256, targets, tails=("_run",))
+    sites[0].target_name = "_run"
+    with pytest.raises(ValueError):
+        wf.link_body(b"", 256, {"_run": 256}, data_offsets={"_run": (0,)})

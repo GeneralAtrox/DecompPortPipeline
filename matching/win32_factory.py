@@ -160,9 +160,13 @@ def link_body(raw, address, targets, *, data_offsets=None, tails=()):
             raise ValueError("invalid relocation")
         occupied.update(range(off, off+4))
         sym = unit.symbol(r.target_name)
-        if sym.section_index is not None or sym.offset or sym.name not in targets:
+        if sym.offset or sym.name not in targets:
             raise ValueError("unbound reference")
         dest = targets[sym.name]
+        if sym.section_index is not None and not (
+                sym == entries[0] and dest == address and sym.name not in tails
+                and r.kind == "IMAGE_REL_I386_REL32"):
+            raise ValueError("invalid recursive reference")
         if not 0 < dest <= 0xffffffff:
             raise ValueError("invalid target")
         if r.kind == "IMAGE_REL_I386_REL32":
