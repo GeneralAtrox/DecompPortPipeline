@@ -59,3 +59,43 @@ def callback_candidates(text):
         block = re.search(r"^(?:  (?:struct S_\w+ \*|int )t\d+;\n){2,}", y, re.M)
         if block:
             yield y[:block.start()] + "".join(reversed(block[0].splitlines(True))) + y[block.end():]
+
+
+def source_options(preferred, loop):
+    """Revisit baseline lowering and vary one source decision before profiling.
+
+    The best source at default optimizer settings can be a poor choice once
+    strength reduction or loop-invariant motion changes. Keep the previous
+    source as a separate candidate and never mutate its configuration.
+    """
+    base = {k: v for k, v in preferred.items() if k != "O"}
+    seen = set()
+    changes = [None, {}, {"dup": 0}, {"dupload": 1}, {"revvars": 1}, {"temps": 1}]
+    if loop:
+        changes.extend([{"iv": 1}, {"iv": 1, "dupload": 1}, {"noels": 1},
+                        {"iv": 1, "newiv": 1}, {"while": 1}, {"dowhile": 1}])
+    for change in changes:
+        opts = {} if change is None else {**base, **change}
+        key = tuple(sorted(opts.items()))
+        if key not in seen:
+            seen.add(key)
+            yield opts
+
+
+def source_profiles(flags, loop):
+    """Try loop transformations only on functions with a backward edge."""
+    base = ("-O3,p", *flags[1:])
+    yield base
+    yield (*base, "-pragma", "opt_common_subs off")
+    if loop:
+        for name in ("strength_reduction", "loop_invariants"):
+            yield (*base, "-pragma", f"opt_{name} off")
+            yield (*base, "-pragma", f"opt_{name} off", "-pragma", "opt_common_subs off")
+        yield (*base, "-pragma", "opt_loop_invariants off", "-pragma", "opt_strength_reduction off")
+
+
+def expression_profiles(flags):
+    """Vary arithmetic rewriting and conditional reconstruction independently."""
+    base = ("-O3,p", *flags[1:])
+    for name in ("arithtransformation", "rebuildconditionals"):
+        yield (*base, "-pragma", f"opt_{name} off")
