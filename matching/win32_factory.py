@@ -138,10 +138,11 @@ def allocation_candidate(seq):
                    offsets[0] if offsets else None, clears[:len(clears)//2], floats[:len(floats)//2])
 
 
-def link_body(raw, address, targets, *, data_offsets=None, tails=()):
+def link_body(raw, address, targets, *, data_offsets=None, tails=(), literals=None):
     """Resolve external calls and explicitly permitted data displacements."""
     if data_offsets is None:
         data_offsets = {"_guard": (0,)}
+    literals = {} if literals is None else literals
     unit = parse_coff_object(raw)
     entries = [s for s in unit.symbols if s.section_index and
                (s.name in ("_run", "@run@8") or s.name.startswith("?run@Self@@"))]
@@ -152,7 +153,7 @@ def link_body(raw, address, targets, *, data_offsets=None, tails=()):
     if section.name != ".text":
         raise ValueError("unexpected code section")
     buf = bytearray(section.data)
-    used, occupied = set(), set()
+    used, occupied, checked = set(), set(), set()
     for r in unit.relocs_by_section.get(idx, ()):
         off = r.offset
         if (not 0 <= off <= len(buf)-4 or occupied.intersection(range(off, off+4))
@@ -163,7 +164,16 @@ def link_body(raw, address, targets, *, data_offsets=None, tails=()):
         if sym.offset or sym.name not in targets:
             raise ValueError("unbound reference")
         dest = targets[sym.name]
-        if sym.section_index is not None and not (
+        if sym.name in literals:
+            literal = next((s for s in unit.sections if s.index == sym.section_index), None)
+            if (not sym.name.startswith("??_C@_0") or literal is None or literal.name != ".rdata"
+                    or not literal.readonly or literal.executable or not literal.is_comdat
+                    or unit.relocs_by_section.get(literal.index) or r.addend
+                    or r.kind != "IMAGE_REL_I386_DIR32" or literal.data != literals[sym.name]
+                    or not literal.data.endswith(b"\0") or b"\0" in literal.data[:-1]):
+                raise ValueError("invalid string literal")
+            checked.add(sym.name)
+        elif sym.section_index is not None and not (
                 sym == entries[0] and dest == address and sym.name not in tails
                 and r.kind == "IMAGE_REL_I386_REL32"):
             raise ValueError("invalid recursive reference")
@@ -181,6 +191,6 @@ def link_body(raw, address, targets, *, data_offsets=None, tails=()):
             raise ValueError("unexpected data reference")
         struct.pack_into("<I", buf, off, dest & 0xffffffff)
         used.add(sym.name)
-    if used != set(targets):
+    if used != set(targets) or checked != set(literals):
         raise ValueError("unused binding")
     return bytes(buf)
