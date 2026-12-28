@@ -91,3 +91,36 @@ def test_real_headers_of_bw1():
     clamped = dossier((), set(), 2, "?SetLife@Hut@@QAEXM@Z")
     assert "#define CLAMP(value, low, high) if (value < low) { value = low; }" in clamped
     assert "void LHMatrix::PreScale(float x, float y, float z) {" in dossier((), set(range(0, 36, 4)), 0)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("declaration", [
+    "struct Unshared { int value; };",
+    "class Unshared : public Base { int value; };",
+    "typedef union { int value; } Unshared;",
+    "extern int /* local */ calculate(int);",
+    'extern "C" { void calculate(int); }',
+])
+def test_quarantine_local_declarations(work, declaration):
+    from core.wave.idiom_index import LiveMatches, NoExample
+    from core.wave.idiom_plants import MATCH, SOURCE
+
+    bench = Bench(work)
+    bench.match(source=declaration + "\n" + SOURCE)
+    assert MATCH in bench.open().refused
+    with pytest.raises(NoExample, match="local"):
+        LiveMatches(work).source(MATCH)
+
+
+@pytest.mark.plant
+def test_live_headers_and_literal_control(work):
+    from core.wave.idiom_index import LiveMatches, NoExample
+    from core.wave.idiom_plants import MATCH, SOURCE
+
+    bench = Bench(work)
+    source = "// struct Example { }; extern void helper();\n" + SOURCE
+    bench.match(source=source)
+    assert LiveMatches(work, bench.wave).source(MATCH) == source
+    assert LiveMatches(work).source(MATCH) == source
+    with pytest.raises(NoExample, match="headers"):
+        LiveMatches(work, "different").source(MATCH)

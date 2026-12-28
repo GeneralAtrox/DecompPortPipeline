@@ -139,9 +139,9 @@ def match_function(
             return matched("MATCHED_6C", session.source, session.check, "worker")
         if session.outcome == "TAMPER":
             return stopped("TAMPER", check.match_ratio, session.tamper_reason or "")
-        stalled = (
-            session.outcome in ("STALL_CUTOFF", "TOKEN_CAP", "ATTEMPT_CAP")
-            and session.best_ratio <= check.match_ratio and not session.has_transient
+        stalled = not session.has_transient and (
+            session.outcome == "STALL_CUTOFF"
+            or session.outcome in ("TOKEN_CAP", "ATTEMPT_CAP") and session.best_ratio <= check.match_ratio
         )
         tried += session.tried
         if session.best_check is not None:
@@ -159,6 +159,7 @@ def match_function(
                 return matched("MATCHED_6D", found.source, found.check, found.closed_by or "6d")
             note(found.source, found.check)
             if found.check.match_ratio > ratio:
+                stalled = False  # 6C has never had this better starting point
                 source, check, ratio = found.source, found.check, found.check.match_ratio
             if found.request is not None:  # it lacks declarations, not a better source
                 enqueue_request(workspace, found.request)

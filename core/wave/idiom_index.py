@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import suppress
@@ -24,7 +25,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Literal
 
-from core.cxx.c_phases import included_names
+from core.cxx.c_phases import code_readings, included_names
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path, refuse_forbidden_names
 from core.codec import Record
 from core.filelock import atomic_update_json
@@ -127,7 +128,8 @@ def _keys_digest(entry: LedgerEntry) -> str:
 class LiveMatches:
     """The matches that stand now, whose sources are fit to be copied."""
 
-    def __init__(self, workspace: str | os.PathLike[str]) -> None:
+    def __init__(self, workspace: str | os.PathLike[str], header_wave_id: str | None = None) -> None:
+        self._required_headers = header_wave_id
         self.root = assert_clean_room_path(workspace)
         self._sources, self._memo = MatchedSources(self.root), VerdictMemo(self.root / "state" / "verdicts")
         self._state: tuple[int, ...] | None = None
@@ -150,6 +152,11 @@ class LiveMatches:
         """The text of a match, or NoExample."""
         entry = self.ledger.get(name)
         _need(entry and entry.is_match, "it is no match")
+        if self._required_headers is not None:
+            _need(entry.header_wave_id == self._required_headers, "it was verified with other headers")
+        return self._source(name, entry)
+
+    def _source(self, name: str, entry: LedgerEntry) -> str:
         for flag in _ALLOWANCES:
             _need(not getattr(entry, flag, False), f"it was matched with {flag}")
         try:
@@ -181,6 +188,12 @@ def _fault(data: bytes) -> str:
         return str(error)
     if why := policy_refusal(data, STRICT):
         return why
+    for code in code_readings(data):
+        code = re.sub(r"\b(?:alignas|__declspec|__attribute__)\s*\((?:[^()]|\([^()]*\))*\)", " ", code)
+        if re.search(r"\b(?:struct|class|union)\b[^;{}()]*\{", code):
+            return "local type definition"
+        if re.search(r'\bextern\b(?:\s*""\s*\{)?[^;{}]*\([^;{}]*;', code):
+            return "local extern prototype"
     if has_match_only_steer("", text):
         return "match_only steer"
     if findings := lint_source(text, policy=LintPolicy()).findings:
@@ -196,7 +209,7 @@ class IdiomIndex(LiveMatches):
     def __init__(self, workspace: str | os.PathLike[str], header_wave_id: str) -> None:
         if not header_wave_id:
             raise ValueError("the index needs to know the headers")
-        super().__init__(workspace)
+        super().__init__(workspace, header_wave_id)
         self.path, self.header_wave_id = self.root / INDEX_FILE, header_wave_id
         self.refused: dict[str, str] = {}  # by the last `refresh`
         self._show(IndexFile())
@@ -250,9 +263,10 @@ class IdiomIndex(LiveMatches):
         proven = set(entry.closed_builds) & set(entry.verdict_keys)
         _need(subject.builds and subject.builds <= proven, "it is not proven in every build that has it")
         _need(len(proven) > 1 or target_builds == 1, "it is proven in a single build only")
-        if known and known.steer_checked and known.unit == subject.unit:  # it is read again when it is asked for
+        text = self._source(name, entry)  # legacy entries are accepted only through a valid pin
+        if known and known.steer_checked and known.unit == subject.unit:
             return known
-        text, features = self.source(name), subject.features()
+        features = subject.features()
         return IdiomEntry(
             name, subject.unit, entry.source_sha256, dict(entry.verdict_keys), pin.header_wave_id,
             features, _recipe(entry, subject, features, text), steer_checked=True,
@@ -263,7 +277,8 @@ class IdiomIndex(LiveMatches):
         entry, pin = self.ledger.get(name), self.content.pins.get(name)
         _need(pin and pin.header_wave_id == self.header_wave_id, "it was verified with other headers")
         _need(entry and _keys_digest(entry) == pin.keys_sha256, "its verdict was replaced since")
-        return self.source(name)
+        _need(not entry.header_wave_id or entry.header_wave_id == self.header_wave_id, "other headers")
+        return self._source(name, entry)
 
     def nearest(self, function: str, unit: str, wanted: Features) -> Iterator[tuple[str, str]]:
         """The names and sources of matches in other units, those that share the most first. One

@@ -59,6 +59,10 @@ class Orchestrator:
         """One function's error is its own outcome. A host that stays short of RAM or a service
         that keeps refusing ends the wave, and leaves the rest without an outcome."""
         ordered = order_tasks(tasks)
+        with self.attempts.wave(self.hooks):
+            return self._ordered_wave(ordered, skip_calibrate)
+
+    def _ordered_wave(self, ordered: list[FunctionTask], skip_calibrate: bool) -> WaveReport:
         if not skip_calibrate:
             try:
                 calibrate(ordered, self.hooks, self.sources, self.attempts, self.ram_brake)
@@ -70,7 +74,8 @@ class Orchestrator:
         entries: dict[str, LedgerEntry] = {}
         reused: list[str] = []
         stopped = None
-        with self.attempts.wave(self.hooks), Prefetcher(self.hooks.prepare) as prefetch:
+        previous = read_ledger(self.workspace).functions
+        with Prefetcher(self.hooks.prepare) as prefetch:
             for index, task in enumerate(ordered):
                 try:
                     self.ram_brake.admit()
@@ -82,10 +87,12 @@ class Orchestrator:
                     prefetch.start(ordered[index + 1])
                 refuted: list[str] = []  # the hash of an earlier match that is none any more
                 try:
-                    if entry := self._reused(task, refuted):
+                    old = previous.get(task.fn_id)
+                    if entry := self._reused(task, refuted, old):
                         entries[task.fn_id] = replace(entry, attempts=0, output_tokens=0)
                         reused.append(task.fn_id)
-                        record_entry(self.workspace, task.fn_id, entry)
+                        if entry != old:
+                            record_entry(self.workspace, task.fn_id, entry)
                         continue
                     entry = self._run(task, packet)
                 except RateLimitError:
@@ -102,10 +109,9 @@ class Orchestrator:
         order = tuple(task.fn_id for task in ordered)
         return WaveReport(order, entries, stopped, tuple(reused))
 
-    def _reused(self, task: FunctionTask, refuted: list[str]) -> LedgerEntry | None:
+    def _reused(self, task: FunctionTask, refuted: list[str], entry: LedgerEntry | None) -> LedgerEntry | None:
         """The entry of an earlier wave if its source still matches in every build."""
         self._start = None
-        entry = read_ledger(self.workspace).functions.get(task.fn_id)
         if entry is None or not entry.is_match or task.missing_builds:
             return None
         source = self.sources.load(entry)

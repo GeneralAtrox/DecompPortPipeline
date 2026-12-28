@@ -20,7 +20,7 @@ from core.filelock import read_json, write_json
 from core.headers.snapshot import SnapshotError, assert_intact, create_snapshot
 from core.wave.orch import Orchestrator
 from core.wave.orch_matched import RetryLater
-from core.wave.orch_support import read_ledger
+from core.wave.orch_support import read_ledger, record_entry
 from core.wave.orch_types import FunctionTask, Hooks, Prepared
 from core.onboard.prepare import OUTPUT, prepare
 from core.onboard.prepare_inputs import unit_manifest
@@ -270,3 +270,69 @@ def test_wave_calibration_cli_exit_and_explicit_skip(work, capsys):
         assert dp.main(args) == 2
         assert "calibration failed" in capsys.readouterr().err
         assert dp.main([*args, "--skip-calibrate"]) == 0
+
+
+@pytest.mark.plant
+def test_unknown_local_model_stops_before_calibration(work, capsys):
+    status = SimpleNamespace(reachable=True, models=("installed",), warnings=())
+    with patch("core.worker.local.probe_local_server", return_value=status), patch("core.wave.orch.calibrate") as run:
+        assert dp.main(["wave", "--project", str(work), "--local-provider", "ollama", "--local-model", "typo"]) == 2
+        run.assert_not_called()
+    assert "typo" in capsys.readouterr().err
+
+
+def test_unchanged_reuse_skips_ledger_write(work):
+    task = FunctionTask("f", header_wave_id="old")
+    hooks = Hooks(lambda _: Prepared("int f() { return 1; }", "", "", ""), lambda *_: CheckResult(1, True))
+    host = Orchestrator(hooks, work)
+    host.run_wave([task])
+    with patch("core.wave.orch.record_entry", wraps=record_entry) as save:
+        assert host.run_wave([task]).reused == ("f",)
+        save.assert_not_called()
+        host.run_wave([replace(task, header_wave_id="new")])
+        save.assert_called_once()
+    assert read_ledger(work).functions["f"].header_wave_id == "new"
+
+
+@pytest.mark.plant
+def test_profile_precedence_and_isolation(work, monkeypatch, capsys):
+    import json
+    from core.config import load_config
+    from core.schema import PROJECT_SCHEMA, BinarySpec, BuildSpec, ProjectConfig
+    from core.wave import profile
+    from core.wave.project import WaveSpecs
+
+    config = load_config(dp.REPO / "config.json")
+    build = BuildSpec("target", "target", "pe", "x86_32", (BinarySpec("main", "main"),))
+    project = ProjectConfig(PROJECT_SCHEMA, "arbitrary", "fixture", build.id, (build,))
+    monkeypatch.setattr(profile, "GAMES", work)
+    monkeypatch.setitem(profile.CONSOLE_LIMITS, "win32_x86", {"max_attempts": 7, "max_stalls": 3})
+    path = work / "fixture" / "wave_profile.json"
+    write_json(path, {"max_attempts": 9})
+    resolved = profile.resolve_profile(config, project)
+    assert resolved == profile.resolve_profile(config, replace(project, name="another"))
+    assert resolved.settings.limits == replace(resolved.agnostic, max_attempts=9, max_stalls=3)
+    with patch("core.wave.project.load_wave", return_value=(work, WaveSpecs(resolved), [])):
+        assert dp.main(["wave", "--project", str(work), "--json"]) == 0
+    layers = json.loads(capsys.readouterr().out)["profile"]
+    assert layers["agnostic"]["limits"]["max_attempts"] == config.max_attempts
+    assert layers["console"]["overrides"]["max_attempts"] == 7
+    assert layers["game"]["overrides"]["max_attempts"] == layers["resolved"]["max_attempts"] == 9
+    for key in ("ledger", "cache", "worker_modes"):
+        write_json(path, {key: "invalid"})
+        with pytest.raises(ValueError, match="unknown wave limit"):
+            profile.resolve_profile(config, project)
+
+
+@pytest.mark.parametrize(("arch", "fmt", "compiler", "console"), [
+    ("mips_32_le", "elf", "mwps2_3.0", "ps2_ee"),
+    ("ppc_32_be", "dol", "", "gc_ppc"),
+    ("ppc_xenon_be", "pe", "", "x360_xenon"),
+    ("sh4_le", "raw", "", "dreamcast_sh4"),
+    ("m68k_be", "rom", "", "md_m68k"),
+    ("ppc_32_be", "pef", "", "ppc_32_be"),
+])
+def test_console_is_target_derived(arch, fmt, compiler, console):
+    from core.wave.profile import console_of
+
+    assert console_of(SimpleNamespace(arch=arch, format=fmt, default_compiler=compiler)) == console

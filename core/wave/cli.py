@@ -254,13 +254,14 @@ def _local_worker(args: argparse.Namespace):
 
     address = {"base_url": args.local_url} if args.local_url else {}
     config = LocalModelConfig.preset(args.local_provider, args.local_model, **address)
-    worker = make_local_worker(config)
     status = probe_local_server(config)
     if not status.reachable:
         raise ValueError(f"{args.local_provider} does not answer: {status.error}")
+    if status.models and args.local_model not in status.models:
+        raise ValueError(f"{args.local_provider} does not list model {args.local_model!r}")
     for warning in status.warnings:
         print(f"warning: {warning}", file=sys.stderr)
-    return worker
+    return make_local_worker(config)
 
 
 def _wave(args: argparse.Namespace) -> int:
@@ -278,7 +279,8 @@ def _wave(args: argparse.Namespace) -> int:
     )  # fmt: skip
     metrics = {}
     hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics)
-    orchestrator = Orchestrator(hooks, root, OrchSettings.from_config(config))
+    profile = getattr(specs, "profile", None)
+    orchestrator = Orchestrator(hooks, root, profile.settings if profile else OrchSettings.from_config(config))
     tasks = [spec.task for spec in specs.values()]
     if worker:
         from dataclasses import replace
@@ -294,7 +296,7 @@ def _wave(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps({
             "functions": entries, "order": report.order, "stopped": report.stopped,
-            "reused": report.reused,
+            "reused": report.reused, "profile": profile.metadata() if profile else None,
             "matched": matched, "warnings": warnings, "metrics": metrics,
         }, indent=2))  # fmt: skip
     else:

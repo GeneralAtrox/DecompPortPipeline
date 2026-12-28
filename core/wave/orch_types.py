@@ -26,7 +26,7 @@ Outcome = Literal[
 @dataclass(frozen=True)
 class FunctionTask:
     """`twin_builds` are proven Class I: identical to a build that `check` compiles. A `mode_cap`
-    of `mode_b` marks a compiler gap, on which no model tokens are spent.
+    of Mode B or C marks a compiler gap, on which no model tokens are spent.
 
     `missing_builds` are target builds that need a compile of their own, and whose compiler is not
     on this machine. Nothing can be said of those, so the function can't end as a match."""
@@ -44,7 +44,7 @@ class FunctionTask:
 
     @property
     def is_capped(self) -> bool:
-        return self.mode_cap == "mode_b" or bool(self.missing_builds)
+        return self.mode_cap in ("mode_b", "mode_c") or bool(self.missing_builds)
 
 
 @dataclass(frozen=True)
