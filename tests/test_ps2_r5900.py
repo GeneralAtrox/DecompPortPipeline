@@ -61,3 +61,33 @@ def test_unproved_frame_not_changed(index):
 def test_projection_cannot_drop_side_effect():
     expr = ("b", "&", ("pack64", ("call", "helper"), ("r", 7)), ("c", 3))
     assert scalar_pack_operand(expr) == expr
+
+
+def test_leaf_preservation_intersects_all_targets():
+    from matching.ps2_r5900 import leaf_preserves, preserved_mask
+
+    def leaf(reg):
+        return leaf_preserves([Obj(term=("ret",), ops=[Obj(k="set", dst=reg)])])
+
+    mask = {2: 1, 7: 6, 9: 8, 44: 16, 33: 32, 32: 64}
+    assert preserved_mask([leaf(9), leaf(44)], mask) == 38
+    assert preserved_mask([leaf(7), leaf(9)], mask) == 48
+    assert preserved_mask([], mask) == 0
+    assert preserved_mask([leaf(7), frozenset()], mask) == 0
+    for term, ops in [(("ret", "tail"), []), (("go", 0), []),
+                      (("ret",), [Obj(k="call")]), (("ret",), [Obj(k="unknown")])]:
+        assert not leaf_preserves([Obj(term=term, ops=ops)])
+
+
+@pytest.mark.parametrize("right,left,reg", [("lwr", "lwl", 2), ("swr", "swl", 5)])
+def test_packed_word_delay_slot(right, left, reg):
+    from matching.ps2_r5900 import packed_word_leaf
+
+    seq = [(right, reg, 4, 9), ("jr", 31), (left, reg, 4, 12)]
+    src = packed_word_leaf(seq)
+    assert "#pragma pack(1)" in src and "pad[9]" in src
+    assert ("return p->value" in src) == (reg == 2)
+    for end in [(left, reg, 4, 11), (left, reg, 5, 12), (left, 8, 4, 12)]:
+        assert packed_word_leaf(seq[:2] + [end]) is None
+    assert packed_word_leaf([seq[0], ("jr", 25), seq[2]]) is None
+    assert packed_word_leaf(seq + [("nop",)]) is None

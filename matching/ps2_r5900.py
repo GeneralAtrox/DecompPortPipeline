@@ -109,3 +109,59 @@ def scalar_pack_operand(expr):
         return x[2] if x[0] == "pack64" and pure(x[1]) else x
 
     return (*expr[:2], low(expr[2]), low(expr[3]))
+
+
+def leaf_preserves(blocks):
+    """Return volatile scalar registers provably untouched by a lifted leaf.
+
+    Requires the complete CFG including delay slots. A tail transfer or any
+    nested call invalidates this local proof. Exclude ABI result registers.
+    """
+    available = set(range(4, 16)) | {24, 25} | set(range(33, 52))
+    returns = False
+    for block in blocks:
+        if block.term == ("dead",):
+            continue
+        if block.term == ("ret",):
+            returns = True
+        elif block.term[0] not in ("go", "br"):
+            return frozenset()
+        for op in block.ops:
+            if op.k == "set":
+                available.discard(op.dst)
+            elif op.k not in ("cond", "st"):
+                return frozenset()
+    return frozenset(available) if returns else frozenset()
+
+
+def preserved_mask(targets, definitions):
+    """Keep definitions only when every possible callee preserves the register."""
+    shared = None
+    for preserved in targets:
+        shared = preserved if shared is None else shared.intersection(preserved)
+        if not shared:
+            return 0
+    mask = 0
+    for register_id in shared or ():
+        mask |= definitions.get(register_id, 0)
+    return mask
+
+
+def packed_word_leaf(seq):
+    """Recover a little-endian word access split around JR's delay slot."""
+    if len(seq) != 3 or seq[1] != ("jr", 31):
+        return None
+    first, last = seq[0], seq[2]
+    if not first or len(first) != 4:
+        return None
+    op, reg, base, offset = first
+    if base != 4 or not 0 <= offset <= 32764:
+        return None
+    if (op, reg) == ("lwr", 2) and last == ("lwl", 2, base, offset + 3):
+        body = "int me_X(Field *p) { return p->value; }"
+    elif (op, reg) == ("swr", 5) and last == ("swl", 5, base, offset + 3):
+        body = "void me_X(Field *p, int x) { p->value = x; }"
+    else:
+        return None
+    pad = f"char pad[{offset}]; " if offset else ""
+    return f"#pragma pack(1)\nstruct Field {{ {pad}int value; }};\n#pragma pack()\n{body}\n"
