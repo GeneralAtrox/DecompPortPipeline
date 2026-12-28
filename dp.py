@@ -325,6 +325,12 @@ def main(argv: list[str] | None = None) -> int:
     ps2 = add_ps2_commands(commands)
     bw1 = add_bw1_commands(commands)
     capture = add_capture_commands(commands)
+    mode_c = commands.add_parser("mode-c", help="run 96-vector Mode C behavioral oracle")
+    mode_c_group = mode_c.add_mutually_exclusive_group(required=True)
+    mode_c_group.add_argument("--plant", action="store_true")
+    mode_c_group.add_argument("--job", type=Path)
+    mode_c.add_argument("--config", type=Path, help="trusted local compiler registry")
+    mode_c.add_argument("--output", type=Path, help="write Mode C JSON")
     for name, summary in STUBS.items():
         commands.add_parser(name, help=f"{summary} (not implemented yet)")
 
@@ -371,6 +377,10 @@ def main(argv: list[str] | None = None) -> int:
         return run_bw1(args)
     if args.command in capture:
         return run_capture(args)
+    if args.command == "mode-c":
+        from modes.mode_c_cli import run_mode_c
+
+        return run_mode_c(args, mode_c)
     if args.command == "verify":
         if args.plant:
             with plant_run():
