@@ -104,3 +104,24 @@ def ordered_accesses(text):
         if variant not in seen:
             seen.add(variant)
             yield variant
+
+
+def argument_result(text, decoded):
+    """Recover an in-place scalar assignment before the delay-slot result move."""
+    if len(decoded) < 2 or decoded[-2] != ("jr", 31):
+        return None
+    move = decoded[-1]
+    if len(move) != 4 or move[:2] != ("daddu", 2) or move[3] or not 4 <= move[2] <= 11:
+        return None
+    arg = f"a{move[2]-4}"
+    signature = re.search(r"^(int|unsigned int) me_X\(([^()]*)\) \{", text, re.M)
+    result = re.search(r"^  return ([^;\n]+);\n\}\s*\Z", text, re.M)
+    if not signature or not result or signature.end() >= result.start():
+        return None
+    params = signature[2].split(", ")
+    index = move[2]-4
+    if index >= len(params) or params[index] != f"{signature[1]} {arg}":
+        return None
+    if result[1] == arg or not re.search(rf"\b{arg}\b", result[1]):
+        return None
+    return text[:result.start()] + f"  {arg} = {result[1]};\n  return {arg};\n}}\n"
