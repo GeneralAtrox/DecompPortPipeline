@@ -14,12 +14,18 @@ from dataclasses import asdict
 from pathlib import Path
 
 from core.run_scope import plant_run
+from core.wave.worker_cli import (
+    LOCAL_PROVIDERS as LOCAL_PROVIDERS,
+    add_worker_args,
+    build_worker,
+    validate_worker_args,
+    worker_stamp_suffix,
+)
 
 REPO = Path(__file__).resolve().parents[2]
 MIN_SPEEDUP = 6.0
 MIN_FIXTURES = 12
 MAX_FIXTURE_S = 45.0
-LOCAL_PROVIDERS = ("ollama", "lmstudio", "llama-server")  # `core.worker_local.PRESETS`
 _BAD_INPUT, _NO_VERDICT = 2, 4
 
 
@@ -84,11 +90,8 @@ def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentP
         "--cl-dir", metavar="DIR",
         help="relative staging working directory inside {tmp} for --source-token",
     )  # fmt: skip
-    local = parser.add_argument_group("a model on this machine as the worker of Subtier 6C")
-    local.add_argument("--local-provider", choices=LOCAL_PROVIDERS, help="the server that runs it")
-    local.add_argument("--local-model", metavar="MODEL", help="its name there")
-    local.add_argument("--local-url", metavar="URL", help="another loopback address of the server")
-    local.add_argument("--worker-tier", choices=("fast", "reasoning"), help="escalate technique_stamp/budget tier")
+    add_worker_args(parser)
+    parser.add_argument("--worker-tier", choices=("fast", "reasoning"), help="escalate technique_stamp/budget tier")
     parser.add_argument(
         "--enable-mode-c", action="store_true",
         help="opt-in Mode C behavioral fallback for unmatched functions (quarantined from exact matches)",
@@ -120,8 +123,7 @@ def run_wave(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         parser.error("give --project, or --plant")
     if args.apply_live and not (args.promote_headers or args.promote_only):
         parser.error("--apply-live requires --promote-headers or --promote-only")
-    if bool(args.local_provider) != bool(args.local_model) or args.local_url and not args.local_model:
-        parser.error("a local model needs --local-provider and --local-model")
+    validate_worker_args(args, parser)
     try:
         if args.plant:
             _require_msvc()
@@ -282,22 +284,7 @@ def _fixtures(as_json: bool) -> int:
 
 
 def _local_worker(args: argparse.Namespace):
-    """The worker that the flags ask for, or None. ValueError if its server does not answer, since
-    a wave would only find out after its first function."""
-    if not args.local_provider:
-        return None
-    from core.worker.local import LocalModelConfig, make_local_worker, probe_local_server
-
-    address = {"base_url": args.local_url} if args.local_url else {}
-    config = LocalModelConfig.preset(args.local_provider, args.local_model, **address)
-    status = probe_local_server(config)
-    if not status.reachable:
-        raise ValueError(f"{args.local_provider} does not answer: {status.error}")
-    if status.models and args.local_model not in status.models:
-        raise ValueError(f"{args.local_provider} does not list model {args.local_model!r}")
-    for warning in status.warnings:
-        print(f"warning: {warning}", file=sys.stderr)
-    return make_local_worker(config)
+    return build_worker(args)
 
 
 def _wave(args: argparse.Namespace) -> int:
@@ -335,7 +322,10 @@ def _wave(args: argparse.Namespace) -> int:
     config = load_config(REPO / "config.json")
     root, specs, warnings = load_wave(args.project, args.unit, args.wave, **options)
     metrics = {}
-    hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics)
+    hooks = wave_hooks(
+        specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics,
+        trajectory_log=args.trajectory_log, workspace=root,
+    )
     if args.enable_mode_c:
         from dataclasses import replace
         from modes.mode_c.wave_bridge import load_mode_c_hook
@@ -350,7 +340,8 @@ def _wave(args: argparse.Namespace) -> int:
         from core.wave.profile import escalate_task
 
         if worker:
-            tasks = [replace(t, technique_stamp=f"{t.technique_stamp}/{args.local_provider}/{args.local_model}") for t in tasks]
+            suffix = worker_stamp_suffix(args)
+            tasks = [replace(t, technique_stamp=f"{t.technique_stamp}/{suffix}") for t in tasks]
         if args.worker_tier:
             model_name = args.local_model or ""
             tasks = [escalate_task(t, tier=args.worker_tier, model=model_name, base_limits=settings.limits) for t in tasks]

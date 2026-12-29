@@ -131,7 +131,8 @@ class WaveSpecs(dict[str, FunctionSpec]):
 
 
 def wave_hooks(
-    specs: Mapping[str, FunctionSpec], *, temp_root: str = DEFAULT_SHORT_ROOT, worker=None, metrics=None
+    specs: Mapping[str, FunctionSpec], *, temp_root: str = DEFAULT_SHORT_ROOT, worker=None, metrics=None,
+    trajectory_log: Path | None = None, workspace: Path | None = None,
 ) -> Hooks:
     """The hooks of `core.wave.orch` over these functions; `worker` is Subtier 6C's, if one is there."""
     workers = load_config(REPO / "config.json").worker_limits.get("compile", 4)
@@ -212,9 +213,15 @@ def wave_hooks(
                 best = found
         return best
 
+    on_transition = None
+    if trajectory_log is not None:
+        from core.wave.trajectory_hook import make_transition_hook
+
+        on_transition = make_transition_hook(specs, trajectory_log, workspace or Path.cwd())
     return Hooks(
         prepare, check, worker=worker, subtier_6d=subtier_6d, doctor=doctor,
         verdict_keys=verdict_keys, scope_keys=scope_keys, confirm_headers=watch.confirm,
+        on_transition=on_transition,
     )  # fmt: skip
 
 

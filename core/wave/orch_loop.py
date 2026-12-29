@@ -95,6 +95,13 @@ def match_function(
         if check.is_complete and not check.verified:
             tried.append(hashlib.sha256(source).hexdigest())
 
+    def record_step(
+        before_source: bytes, before_check: CheckResult,
+        after_source: bytes, after_check: CheckResult, closed_by: str,
+    ) -> None:
+        if hooks.on_transition is not None:
+            hooks.on_transition(task, before_source, before_check, after_source, after_check, closed_by)
+
     # 6A
     source = prepared.starter.encode("utf-8")
     if start is not None:
@@ -127,21 +134,25 @@ def match_function(
         found = tool(task, source, check)
         if found is not None:
             if found.check.verified:
+                record_step(source, check, found.source, found.check, found.closed_by or name)
                 return matched("MATCHED_6B", found.source, found.check, found.closed_by or name)
             note(found.source, found.check)
             if found.check.match_ratio > check.match_ratio:
+                record_step(source, check, found.source, found.check, found.closed_by or name)
                 source, check = found.source, found.check
 
     # 6C
     if has_worker:
-        session = _worker_session(
+        session, transitions = _worker_session(
             task, prepared, source, check, hooks, settings, workspace, sleep, dead_ends
         )
         spent = {"attempts": session.attempts, "output_tokens": session.output_tokens}
-        if session.outcome == "MATCHED":
-            return matched("MATCHED_6C", session.source, session.check, "worker")
         if session.outcome == "TAMPER":
             return stopped("TAMPER", check.match_ratio, session.tamper_reason or "")
+        for before_s, before_c, after_s, after_c in transitions:
+            record_step(before_s, before_c, after_s, after_c, "worker")
+        if session.outcome == "MATCHED":
+            return matched("MATCHED_6C", session.source, session.check, "worker")
         stalled = not session.has_transient and (
             session.outcome == "STALL_CUTOFF"
             or session.outcome in ("TOKEN_CAP", "ATTEMPT_CAP") and session.best_ratio <= check.match_ratio
@@ -160,9 +171,11 @@ def match_function(
         found = hooks.subtier_6d(task, source, check)
         if found is not None:
             if found.check.verified:
+                record_step(source, check, found.source, found.check, found.closed_by or "6d")
                 return matched("MATCHED_6D", found.source, found.check, found.closed_by or "6d")
             note(found.source, found.check)
             if found.check.match_ratio > ratio:
+                record_step(source, check, found.source, found.check, found.closed_by or "6d")
                 stalled = False  # 6C has never had this better starting point
                 source, check, ratio = found.source, found.check, found.check.match_ratio
             if found.request is not None:  # it lacks declarations, not a better source
@@ -185,18 +198,29 @@ def _worker_session(
     task: FunctionTask, prepared: Prepared, source: bytes, check: CheckResult, hooks: Hooks,
     settings: OrchSettings, workspace: str | os.PathLike[str],
     sleep: Callable[[float], None], dead_ends: frozenset[bytes],
-) -> SessionResult:  # fmt: skip
+) -> tuple[SessionResult, list[tuple[bytes, CheckResult, bytes, CheckResult]]]:  # fmt: skip
     def worker(request):
         return with_backoff(
             lambda: hooks.worker(task, request), retries=settings.rate_limit_retries,
             base_s=settings.backoff_base_s, cap_s=settings.backoff_cap_s, sleep=sleep,
         )  # fmt: skip
 
+    transitions: list[tuple[bytes, CheckResult, bytes, CheckResult]] = []
+    best = [source, check]
+
+    def checked(data: bytes) -> CheckResult:
+        result = hooks.check(task, data)
+        if hooks.on_transition is not None and result.is_complete and not result.lint_rejected:
+            if result.verified or result.match_ratio > best[1].match_ratio:
+                transitions.append((best[0], best[1], data, result))
+                best[0], best[1] = data, result
+        return result
+
     key = f"{os.path.abspath(workspace)}:{task.fn_id}"
     root = settings.temp_root or DEFAULT_SHORT_ROOT
     limits = effective_limits(task, settings)
     with WorkerSandbox(prepared.sealed_files(), source, key=key, root=root, policy=task.policy) as sandbox:
-        return SandboxSession(
-            sandbox, worker, lambda data: hooks.check(task, data), limits,
-            check, None, dead_ends,
-        ).run()  # fmt: skip
+        session = SandboxSession(
+            sandbox, worker, checked, limits, check, None, dead_ends,
+        ).run()
+    return session, transitions

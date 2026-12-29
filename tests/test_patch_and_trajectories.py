@@ -245,3 +245,84 @@ def test_unc_marker_check_without_network(monkeypatch, prefix):
     monkeypatch.setattr(local, "assert_clean_room_path", seen.append)
     local.refuse_clean_room_text(f'"{prefix}/Clean Room/f.c"')
     assert Path("//host/share/Clean Room/f.c") in seen
+
+
+def test_orch_loop_trajectory_hook_and_tamper_suppression(tmp_path):
+    from types import SimpleNamespace
+    from core.wave.orch_loop import match_function
+    from core.wave.orch_types import FunctionTask, Hooks, OrchSettings, Prepared
+    from core.wave.trajectory_hook import make_transition_hook
+    from core.worker.sandbox import CheckResult, WorkerTurn
+
+    log = tmp_path / "traj.jsonl"
+    spec = SimpleNamespace(
+        arch="x86_64", compiler="msvc14.4x_x64", lean_context="struct S { int x; };\n",
+        builds=(SimpleNamespace(job=SimpleNamespace(
+            flags=("/O2",), target=SimpleNamespace(arch="x86_64", raw_bytes=b"\xc3" * 8),
+            toolchain=SimpleNamespace(compiler_id="msvc14.4x_x64"),
+        )),),
+        listing=lambda: "0000000140001000  ret\n",
+    )
+    hook = make_transition_hook({"f": spec}, log, tmp_path)
+    task = FunctionTask("f", code_bytes=8)
+    prep = Prepared(STARTER, "dossier", spec.lean_context, "raise SystemExit(0)")
+
+    def check(_, data: bytes) -> CheckResult:
+        if data.strip() == GOOD.encode().strip():
+            return CheckResult(1.0, verified=True, builds=("b1",), detail="match")
+        return CheckResult(0.5, detail="diff")
+
+    def good_worker(_, req) -> WorkerTurn:
+        req.sandbox.write_work(GOOD)
+        return WorkerTurn(42)
+
+    out = match_function(task, prep, Hooks(lambda _: prep, check, worker=good_worker, on_transition=hook),
+                         OrchSettings(), workspace=tmp_path)
+    assert out.entry.outcome == "MATCHED_6C"
+    rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == 1 and rows[0]["verified"] is True and rows[0]["closed_by"] == "worker"
+
+    # Tampered session must flush zero transitions even if turn 1 improved before turn 2 tampered
+    tamper_log = tmp_path / "tamper.jsonl"
+    tamper_hook = make_transition_hook({"f": spec}, tamper_log, tmp_path)
+
+    def bad_worker(_, req) -> WorkerTurn:
+        if req.attempt == 1:
+            req.sandbox.write_work("int f(int x) { return x + 2; }\n")
+            return WorkerTurn(10)
+        (req.sandbox.root / "extra.c").write_text("tampered", encoding="utf-8")
+        return WorkerTurn(10)
+
+    def mid_check(_, data: bytes) -> CheckResult:
+        return CheckResult(0.75 if b"+ 2" in data else 0.5, detail="diff")
+
+    tampered = match_function(task, prep, Hooks(lambda _: prep, mid_check, worker=bad_worker, on_transition=tamper_hook),
+                              OrchSettings(), workspace=tmp_path)
+    assert tampered.entry.outcome == "TAMPER"
+    assert not tamper_log.exists()
+
+
+def test_campaign_and_wave_worker_cli_flags():
+    import argparse
+    from core.campaign.cli import add_campaign_command
+    from core.wave.cli import add_wave_command
+    from core.wave.worker_cli import validate_worker_args
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd")
+    add_campaign_command(sub)
+    add_wave_command(sub)
+    args = parser.parse_args([
+        "campaign", "--proven-tu", "tu.json", "--project", "p.json",
+        "--worker-command", "C:/Python/python.exe", "--worker-arg", "bridge.py",
+        "--trajectory-log", "out.jsonl",
+    ])
+    validate_worker_args(args, parser)
+    assert args.worker_arg == ["bridge.py"] and args.trajectory_log.name == "out.jsonl"
+    bad = parser.parse_args([
+        "campaign", "--proven-tu", "tu.json", "--project", "p.json",
+        "--local-provider", "llama-server", "--local-model", "m",
+        "--worker-command", "C:/Python/python.exe",
+    ])
+    with pytest.raises(SystemExit):
+        validate_worker_args(bad, parser)

@@ -101,6 +101,8 @@ class Hooks:
     confirm_headers: Callable[[], None] | None = None
     # Opt-in Mode C behavioral fallback; strictly quarantined from exact-match verdicts
     mode_c: Callable[[FunctionTask, bytes], Mapping[str, object] | None] | None = None
+    # Optional clean-room trajectory observer for improving 6B/6C/6D transitions
+    on_transition: Callable[[FunctionTask, bytes, CheckResult, bytes, CheckResult, str], None] | None = None
 
 
 @dataclass(frozen=True)

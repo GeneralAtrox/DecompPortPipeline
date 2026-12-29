@@ -5,8 +5,11 @@ import json
 import os
 import sys
 from contextlib import redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
+
+from core.wave.worker_cli import add_worker_args, build_worker, validate_worker_args, worker_stamp_suffix
 
 
 def add_campaign_command(commands):
@@ -29,6 +32,7 @@ def add_campaign_command(commands):
     for name in ("escalate-reasoning", "no-auto-stitch", "strict-pragmas", "review-lint",
                  "allow-tu-local-inline", "no-synthesize-data", "json"):
         parser.add_argument("--" + name, action="store_true")
+    add_worker_args(parser)
     return parser
 
 
@@ -113,8 +117,13 @@ def project_hooks(project, workspace, tu, cfg, worker=None):
         except ValueError as error:
             raise ValueError(" ".join([str(error), *warnings[:3]])) from error
         tasks = tuple(spec.task for spec, _ in selected)
+        if worker and cfg.worker_stamp:
+            tasks = tuple(replace(t, technique_stamp=f"{t.technique_stamp}/{cfg.worker_stamp}") for t in tasks)
         settings = specs.profile.settings
-        orch = Orchestrator(wave_hooks(specs, worker=worker), root, settings, ram_brake=brake)
+        orch = Orchestrator(
+            wave_hooks(specs, worker=worker, trajectory_log=cfg.trajectory_log, workspace=root),
+            root, settings, ram_brake=brake,
+        )
         builds = [spec.sealed_builds()[i] for spec, i in selected]
         first = builds[0]
         job = first.job
@@ -161,9 +170,11 @@ def run_campaign(args, parser):
         from core.tu.cli import _unit
         from .driver import CampaignConfig, run_tu_campaign
 
+        validate_worker_args(args, parser)
         project = args.project or (args.workspace and args.workspace / "project.json")
         if not project:
             raise ValueError("provide --project or --workspace")
+        worker = build_worker(args)
         cfg = CampaignConfig(
             max_waves=args.max_waves, max_tu_repairs=args.max_tu_repairs,
             escalate_reasoning=args.escalate_reasoning, auto_stitch=not args.no_auto_stitch,
@@ -171,10 +182,11 @@ def run_campaign(args, parser):
             strict_pragmas=args.strict_pragmas, address_build_tag=args.address_build_tag,
             allow_asm=tuple(args.allow_asm), allow_tu_local_inline=args.allow_tu_local_inline,
             include_dirs=tuple(args.include_dir), symbols_txt=tuple(args.symbols_txt),
-            ram_brake_pct=args.ram_brake_pct,
+            ram_brake_pct=args.ram_brake_pct, trajectory_log=args.trajectory_log,
+            worker_stamp=worker_stamp_suffix(args),
         )
         report = run_tu_campaign(_unit(args), workspace=args.workspace, project=project, config=cfg,
-                                 output_path=args.output)
+                                 output_path=args.output, worker=worker)
         if args.json:
             print(json.dumps(report.to_json(), indent=2))
         else:

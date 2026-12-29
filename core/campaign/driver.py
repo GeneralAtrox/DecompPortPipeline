@@ -46,6 +46,8 @@ class CampaignConfig:
     include_dirs: tuple[Path, ...] = ()
     symbols_txt: tuple[Path, ...] = ()
     ram_brake_pct: int = 85
+    trajectory_log: Path | None = None
+    worker_stamp: str = ""
 
     def __post_init__(self):
         if self.max_waves < 1 or not 0 <= self.max_tu_repairs <= 2:
@@ -250,7 +252,8 @@ def run_tu_campaign(proven_tu: ProvenTu, linked_target: LinkedTarget | None = No
     if not isinstance(tu, ProvenTu):
         return replace(report, stopped_reason="unproven", reasons=("expected a ProvenTu",))
     try:
-        for path in (tu.source_artifact, project, output_path, *headers, *cfg.include_dirs, *cfg.symbols_txt):
+        for path in (tu.source_artifact, project, output_path, cfg.trajectory_log,
+                     *headers, *cfg.include_dirs, *cfg.symbols_txt):
             if path is not None:
                 assert_clean_room_path(path)
         brake = RamBrake(cfg.ram_brake_pct)
