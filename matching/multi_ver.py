@@ -126,6 +126,8 @@ class CompileJob:
     timeout_s: float = field(default_factory=compiler_timeout)
     sealed_files: tuple[SealedText, ...] = ()
     sole_function: bool = False  # the object may define nothing else: see `object_audit`
+    source_token: str | None = None  # literal {src} token for exact __FILE__ (no /FC)
+    cl_dir: str | None = None  # relative staging cwd inside {tmp} for source_token
 
     @property
     def build_id(self) -> str:
@@ -137,12 +139,15 @@ class CompileJob:
         settings += [f"copy {path.name} {hash_file(path)}" for path in self.support_files]
         settings += [f"copy {text.name} {text.sha256}" for text in self.sealed_files]
         settings += ["one function"] if self.sole_function else []
+        settings += [f"token {self.source_token}"] if self.source_token else []
+        settings += [f"cl_dir {self.cl_dir}"] if self.cl_dir else []
+        flags = [*self.flags, *_implicit_pdb_flag(self), f"source {self.source_name}", *settings]
         roots = [self.working_dir] if self.working_dir else []
         return verdict_key(
             compiler_stamp=self.toolchain.stamp,
             header_stamp=self.header_stamp,
             verifier_stamp=verifier_stamp(),
-            flags=[*self.flags, f"source {self.source_name}", *settings],
+            flags=flags,
             source=source,
             target=self.target,
             path_roots=roots,
@@ -195,18 +200,61 @@ def stage_source(folder: Path, name: str, source: bytes) -> Path:
     return path
 
 
+def _implicit_pdb_flag(job: CompileJob) -> tuple[str, ...]:
+    """Isolate VC 7.1 per-invocation PDB writes so parallel compiles never share vc71.pdb."""
+    bins = getattr(getattr(job, "toolchain", None), "binaries", ())
+    if (any(p.name.lower() == "mspdb71.dll" for p in bins)
+            and not any(f.startswith(("/Fd", "-Fd")) for f in job.flags)):
+        return (r"/Fd{tmp}\vc71.pdb",)
+    return ()
+
+
+def _stage_literal(folder: Path, token: str, cl_dir: str | None, source: bytes) -> tuple[Path, Path]:
+    """Stage `source` inside `folder` so `cwd = run_dir` compiles literal `token` without `/FC`."""
+    if not token or ":" in token or token.startswith(("/", "\\")):
+        raise CompileError(f"source_token must be a relative path: {token!r}")
+    if cl_dir is not None and (":" in cl_dir or cl_dir.startswith(("/", "\\"))):
+        raise CompileError(f"cl_dir must be a relative path: {cl_dir!r}")
+    root = folder.resolve()
+    if cl_dir is not None:
+        run_dir = folder / cl_dir
+    else:
+        up = sum(1 for part in token.replace("\\", "/").split("/") if part == "..")
+        run_dir = folder.joinpath(*(f"d{i}" for i in range(up))) if up else folder
+    if not run_dir.resolve().is_relative_to(root):
+        raise CompileError(f"cl_dir escapes staging folder: {cl_dir!r}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    path = run_dir / token
+    if not path.resolve().is_relative_to(root):
+        raise CompileError(f"source_token escapes staging folder: {token!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(source)
+    return path, run_dir
+
+
 def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     """Compile inside `folder`, a short temp folder, and return the object's path."""
-    source_path = stage_source(folder, job.source_name, source)
+    token = getattr(job, "source_token", None)
+    if token is not None:
+        if any(f.upper() in ("/FC", "-FC") for f in job.flags):
+            raise CompileError("/FC cannot be combined with literal source_token")
+        source_path, run_dir = _stage_literal(folder, token, getattr(job, "cl_dir", None), source)
+        src_arg: str | Path = token
+    else:
+        source_path, run_dir = stage_source(folder, job.source_name, source), job.working_dir or folder
+        src_arg = source_path
     object_path = folder / "work.obj"
     for path in job.support_files:
         shutil.copyfile(path, folder / path.name)
     sealed = getattr(job, "sealed_files", ())  # the compilers of headers have none
     for text in sealed:
         text.write(folder)
-    places = {"{src}": source_path, "{obj}": object_path, "{tmp}": folder}
+    places = {"{src}": src_arg, "{obj}": object_path, "{tmp}": folder}
     command = job.toolchain.command
-    for flag in job.flags:
+    if token is not None and sealed and source_path.parent != folder:
+        is_msvc = Path(command[-1]).name.lower() in ("cl.exe", "icl.exe")
+        command.append(f"{'/I' if is_msvc else '-I'}{folder}")
+    for flag in (*job.flags, *_implicit_pdb_flag(job)):
         for mark, path in places.items():
             flag = flag.replace(mark, str(path))
         command.append(flag)
@@ -216,7 +264,7 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
         try:
             result = SandboxExec.run(
                 command,
-                cwd=job.working_dir or folder,
+                cwd=run_dir,
                 env=compiler_environment(job, folder),
                 stdin=subprocess.DEVNULL,
                 stdout=output,

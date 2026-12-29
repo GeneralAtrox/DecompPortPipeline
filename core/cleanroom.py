@@ -18,12 +18,14 @@ FORBIDDEN_REPOS = frozenset({
     "halo2-decompiled", "nfsu2-gba", "rb3-xenon", "white-knight-chronicles-2-jp-byte-match",
     "tlg", "xc2-decomp", "so3-decomp", "lom-decomp", "radiant-dawn-decomp", "smt4-decomp",
     "dc-decomp-kickoff",
+    "bw2modtools", "gtasa-windows-matching", "sa_modern", "black-and-white-decomp-verified",
+    "info_fields.tsv",
 })
 REMOTE_HOSTS = frozenset({"laptop2", "magnus"})
 MAX_SCANNED_FOLDERS = 20_000
 
 _PREFIX = re.compile(r"([A-Za-z0-9_+.-]{2,}):")  # two or more characters: not a drive letter
-_CLONE_SUFFIX = re.compile(r"(\.git|-main|-master)$")  # bare clones and downloaded archives
+_CLONE_SUFFIX = re.compile(r"(\.git|\.zip|\.7z|\.rar|\.tar(?:\.gz)?|-main|-master)$")
 
 # Options whose value is a path the compiler reads. Too wide a match only checks a path that does
 # not exist, so nothing here needs to know which compiler the flags are for.
@@ -118,9 +120,9 @@ def _scan_below(root: Path) -> None:
                 linked = entry.is_symlink() or entry.is_junction()
                 if linked:
                     assert_clean_room_path(entry.path)
+                refuse_forbidden_names(entry.path)
                 if not entry.is_dir():
                     continue
-                refuse_forbidden_names(entry.path)
                 target = os.path.realpath(entry.path) if linked else entry.path
                 if target not in followed:
                     pending.append(target)

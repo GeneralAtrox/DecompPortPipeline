@@ -41,6 +41,8 @@ class FunctionTask:
     header_wave_id: str = ""  # the content of the headers that it is compiled against
     technique_stamp: str = "6c/1"
     prepare_rank: int | None = field(default=None, compare=False)  # scheduling only
+    code_bytes: int = 0
+    limits_override: SessionLimits | None = None
 
     @property
     def is_capped(self) -> bool:
@@ -112,6 +114,8 @@ class OrchSettings:
     backoff_cap_s: float = 60.0
     temp_root: str | None = None
     matched_dir: str | None = None  # `.work/wave/matched` of the workspace if None
+    reasoning_threshold_bytes: int = 800
+    reasoning_output_token_cap: int = 24000
 
     @classmethod
     def from_config(cls, config: PipelineConfig) -> OrchSettings:
@@ -147,6 +151,7 @@ class LedgerEntry(Record):
     allow_asm: bool = False
     allow_tuning: bool = False
     allow_tu_local_inline: bool = False
+    strict_pragmas: bool = False
     mismatch_class: MismatchClass | None = None
     sem_excess: int = 0
 

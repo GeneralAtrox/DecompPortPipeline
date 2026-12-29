@@ -56,10 +56,15 @@ def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentP
         "--allow-tu-local-inline", action="store_true",
         help="sources may define helpers that no other file can see and that the compiler inlines",
     )  # fmt: skip
+    parser.add_argument(
+        "--strict-pragmas", action="store_true",
+        help="exclude intrinsic/function/pack/vtordisp/pointers_to_members pragmas in worker sources",
+    )  # fmt: skip
     local = parser.add_argument_group("a model on this machine as the worker of Subtier 6C")
     local.add_argument("--local-provider", choices=LOCAL_PROVIDERS, help="the server that runs it")
     local.add_argument("--local-model", metavar="MODEL", help="its name there")
     local.add_argument("--local-url", metavar="URL", help="another loopback address of the server")
+    local.add_argument("--worker-tier", choices=("fast", "reasoning"), help="escalate technique_stamp/budget tier")
     parser.add_argument(
         "--enable-mode-c", action="store_true",
         help="opt-in Mode C behavioral fallback for unmatched functions (quarantined from exact matches)",
@@ -281,6 +286,7 @@ def _wave(args: argparse.Namespace) -> int:
     root, specs, warnings = load_wave(
         args.project, args.unit, args.wave, allow_asm=args.allow_asm,
         allow_tuning=args.allow_tuning_pragmas, allow_tu_local_inline=args.allow_tu_local_inline,
+        strict_pragmas=args.strict_pragmas,
     )  # fmt: skip
     metrics = {}
     hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics)
@@ -290,11 +296,18 @@ def _wave(args: argparse.Namespace) -> int:
 
         hooks = replace(hooks, mode_c=load_mode_c_hook(root, args.mode_c_jobs))
     profile = getattr(specs, "profile", None)
-    orchestrator = Orchestrator(hooks, root, profile.settings if profile else OrchSettings.from_config(config))
+    settings = profile.settings if profile else OrchSettings.from_config(config)
+    orchestrator = Orchestrator(hooks, root, settings)
     tasks = [spec.task for spec in specs.values()]
-    if worker:
+    if worker or args.worker_tier:
         from dataclasses import replace
-        tasks = [replace(t, technique_stamp=f"{t.technique_stamp}/{args.local_provider}/{args.local_model}") for t in tasks]
+        from core.wave.profile import escalate_task
+
+        if worker:
+            tasks = [replace(t, technique_stamp=f"{t.technique_stamp}/{args.local_provider}/{args.local_model}") for t in tasks]
+        if args.worker_tier:
+            model_name = args.local_model or ""
+            tasks = [escalate_task(t, tier=args.worker_tier, model=model_name, base_limits=settings.limits) for t in tasks]
     try:
         report = orchestrator.run_wave(tasks, skip_calibrate=args.skip_calibrate)
     except RetryLater as error:

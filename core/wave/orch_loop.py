@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from core.wave.failure_reason import clipped, open_reason
 from core.headers.requests import enqueue_request
 from core.wave.orch_support import with_backoff
+from core.wave.profile import effective_limits
 from core.wave.orch_types import (
     Candidate,
     FunctionTask,
@@ -192,8 +193,9 @@ def _worker_session(
 
     key = f"{os.path.abspath(workspace)}:{task.fn_id}"
     root = settings.temp_root or DEFAULT_SHORT_ROOT
+    limits = effective_limits(task, settings)
     with WorkerSandbox(prepared.sealed_files(), source, key=key, root=root, policy=task.policy) as sandbox:
         return SandboxSession(
-            sandbox, worker, lambda data: hooks.check(task, data), settings.limits,
+            sandbox, worker, lambda data: hooks.check(task, data), limits,
             check, workspace, dead_ends,
         ).run()  # fmt: skip

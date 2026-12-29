@@ -164,6 +164,7 @@ class Build:
             "header_stamp": job.header_stamp,
             "target": job.target.to_json(),
             "source_name": job.source_name,
+            "source_token": job.source_token, "cl_dir": job.cl_dir,
             "env": dict(job.env),
             "working_dir": str(job.working_dir) if job.working_dir else None,
             "support_files": [str(path) for path in job.support_files],
@@ -194,6 +195,7 @@ class Build:
             tuple(map(Path, data["support_files"])),
             data["timeout_s"],
             tuple(SealedText(name, (folder / name).read_bytes(), sha) for name, sha in sealed),
+            source_token=data.get("source_token"), cl_dir=data.get("cl_dir"),
         )
         policy = SourcePolicy.from_json(data["policy"])
         program = Program(Path(data["program"]), data["format"], symbols, data["key"],

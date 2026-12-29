@@ -29,9 +29,13 @@ from core.schema import PAD_NAME
 from core.worker.windows_names import names_stream, usual_path
 
 # They change how the text is read or what is warned of, but not the code of a function.
+# `intrinsic` and `function` change codegen; layout pragmas are excluded under strict_pragmas.
 PLAIN_PRAGMAS = frozenset(
     "once pack warning message region endregion vtordisp pointers_to_members push_macro pop_macro "
-    "component deprecated intrinsic function".split()
+    "component deprecated".split()
+)
+STRICT_CPP_BANNED_PRAGMAS = frozenset(
+    "intrinsic function pack vtordisp pointers_to_members".split()
 )
 # CodeWarrior's, which the original source may have had. Only for a function that was allowed them.
 TUNING_PRAGMAS = frozenset(
@@ -72,6 +76,7 @@ class SourcePolicy(Record):
     allow_asm: bool = False
     allow_tuning: bool = False
     allow_tu_local_inline: bool = False
+    strict_pragmas: bool = False
 
     @property
     def stamp(self) -> str:
@@ -81,6 +86,8 @@ class SourcePolicy(Record):
         return f" policy {' '.join(allowed)}" if allowed else ""
 
     def allows_pragma(self, word: str) -> bool:
+        if self.strict_pragmas and word in STRICT_CPP_BANNED_PRAGMAS:
+            return False
         return word in PLAIN_PRAGMAS or self.allow_tuning and word in TUNING_PRAGMAS
 
 

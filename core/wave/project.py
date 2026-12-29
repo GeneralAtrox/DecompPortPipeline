@@ -248,33 +248,24 @@ def _wanted(row: dict, unit: str | None) -> bool:
 
 
 def _indexes(prepared: Path, unit: str | None) -> Iterator[dict]:
-    """Newest first, preferring the full index on a tie. A fresh unit stays cheap to read."""
-    paths = [prepared / "index.json"]
-    if unit:
-        paths.append(unit_manifest(prepared, unit))
-    times = {}
-    for path in paths:
-        try:
-            times[path] = path.stat().st_mtime_ns
-        except FileNotFoundError:
-            continue
+    """Newest first, preferring the full index on a tie."""
+    paths = [prepared / "index.json", *([unit_manifest(prepared, unit)] if unit else [])]
+    times = {p: p.stat().st_mtime_ns for p in paths if p.exists()}
     for path in sorted(times, key=times.get, reverse=True):
         try:
             index = read_json(path)
         except ValueError:
             continue
-        if isinstance(index, dict) and index.get("schema") == INDEX_SCHEMA:
-            if isinstance(index.get("functions"), list) and index["functions"]:
-                yield index
+        if isinstance(index, dict) and index.get("schema") == INDEX_SCHEMA and isinstance(index.get("functions"), list) and index["functions"]:
+            yield index
 
 
 def load_wave(
     project_json: str | Path, unit: str | None = None, wave_id: str | None = None, *,
     allow_asm: Collection[str] = (), allow_tuning: bool = False, allow_tu_local_inline: bool = False,
+    strict_pragmas: bool = False,
 ) -> tuple[Path, WaveSpecs, list[str]]:  # fmt: skip
-    """The workspace, the functions to run and what was left out. `allow_asm` names the functions
-    whose source may have inline assembler; `allow_tuning` lets all have CodeWarrior's pragmas,
-    and `allow_tu_local_inline` helpers of their own that leave nothing in the object."""
+    """Return workspace, wave specs and warnings for the requested unit or project."""
     workspace = open_workspace(project_json)
     prepared = assert_clean_room_path(workspace.root / OUTPUT)
     indexes = _indexes(prepared, unit)
@@ -380,12 +371,15 @@ def load_wave(
             ))  # fmt: skip
             compilers.append((build.arch, compiler))
         caps.add(specs.profile.mode)
+        code_bytes = len(shown[0].raw_bytes) if shown else 0
+        use_strict = strict_pragmas or specs.profile.strict_pragmas
         task = FunctionTask(
             name, tuple(sorted(n for n in callees if n in names_in_wave and n != name)),
             mode_cap=next((m for m in ("mode_c", "mode_b") if m in caps), None), unit=row["unit"],
             missing_builds=tuple(missing), header_wave_id=header_id, technique_stamp=technique,
             prepare_rank=position if index.get("ordering") == "function-map/1" else None,
-            policy=SourcePolicy(name in allow_asm, allow_tuning, allow_tu_local_inline),
+            code_bytes=code_bytes,
+            policy=SourcePolicy(name in allow_asm, allow_tuning, allow_tu_local_inline, use_strict),
         )  # fmt: skip
         arch, compiler = compilers[0] if compilers else ("", "")
         specs[name] = _DiskSpec(

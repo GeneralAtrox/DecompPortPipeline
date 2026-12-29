@@ -152,7 +152,10 @@ class WaveHeaders:
                     "run `dp.py onboard --until headers` again",
                 )
                 pdb = next((Path(file.path).name for file in entry.companions), pdb)
-        if {"/Zi", "/ZI"} & set(flags) and not any(flag.startswith("/Fd") for flag in flags):
+        is_vc71 = any(path.name.lower() == "mspdb71.dll" for path in getattr(toolchain, "binaries", ()))
+        if pdb == "work.pdb" and is_vc71:
+            pdb = "vc71.pdb"
+        if ({"/Zi", "/ZI"} & set(flags) or is_vc71) and not any(f.startswith(("/Fd", "-Fd")) for f in flags):
             flags = (*flags, rf"/Fd{{tmp}}\{pdb}")
         return flags
 

@@ -50,9 +50,9 @@ def _widths(code, win):
 class IndexedNames(dict):
     """One image and its visible, part-qualified rows. Shared read-only by packet jobs."""
 
-    def __init__(self, names, rows, image):
+    def __init__(self, names, rows, image, tables=None):
         super().__init__({va: row["name"] for va, row in rows.items()} | names)
-        self.rows, self.image = rows, image
+        self.rows, self.image, self.tables = rows, image, tables
 
     def typed(self, va, source):
         row = self.rows[va]
@@ -74,9 +74,12 @@ class IndexedNames(dict):
         body = re.sub(r"\bfn_(?:0x)?([\da-fA-F]{4,8})(?=\s*\()", alias, body)
         if win:
             from matching.starter.win32 import member_draft
+            from matching.starter.win32_tables import fallback_win32_draft
 
             instructions = get_adapter(self.image.arch).disasm(raw, va)
-            text = member_draft(row, result, params, body, calls, instructions)
+            text = member_draft(row, result, params, body, calls, instructions, tables=self.tables)
+            if not text and self.tables is not None:
+                text = fallback_win32_draft(row, va, result, params, body, self.tables)
         else:
             text = _ee(row, result, params, body, calls, raw)
         if not text:

@@ -27,7 +27,7 @@ def starter_symbols(program, programs):
             if other.binary.build == binary.build and other.binary.primary:
                 visible.update(other.binary.indexed)
     visible.update(binary.indexed)
-    return IndexedNames(program.names, visible, binary.image)
+    return IndexedNames(program.names, visible, binary.image, getattr(binary, "pe_tables", None))
 
 
 def rows(path, fields):
@@ -112,9 +112,17 @@ def open_build(root: Path, build: BuildSpec) -> list[Binary]:
     files = {k: assert_clean_room_path(root / v) for k, v in build.function_inputs.items()}
     labels = files.pop("labels", None)
     if build.format == "pe":
-        require(len(raw) == 1 and build.arch == "x86_32" and raw[0].data.startswith(b"MZ")
-                and set(files) == {"starts", "signatures", "returns", "inventory"}, "invalid PE function inputs")
-        raw[0].indexed = windows(files)
+        from core.onboard.pe_tables import PE_TABLE_KEYS, load_cleanroom_pe
+
+        require(len(raw) == 1 and build.arch == "x86_32" and raw[0].data.startswith(b"MZ"),
+                "invalid PE function inputs")
+        if set(files) == {"starts", "signatures", "returns", "inventory"}:
+            raw[0].indexed = windows(files)
+        else:
+            require(bool(files) and set(files) <= PE_TABLE_KEYS
+                    and ("signatures" in files or "section_map" in files),
+                    "invalid PE function inputs")
+            raw[0].indexed, raw[0].pe_tables = load_cleanroom_pe(files, raw[0].image)
         return labelled(raw, labels)
     require(build.format == "ps2" and build.arch == "mips_32_le"
             and set(files) == {"worklist", "discovery"}, "invalid PS2 function inputs")

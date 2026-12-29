@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from compilers.clues import Family
 
 _MSVC = ("cl.exe", "c1.dll", "c1xx.dll", "c2.dll")
+_MSVC71 = (*_MSVC, "mspdb71.dll", "msvcr71.dll", "msvcp71.dll")
 _MWCC = ("mwcceppc.exe",)
 # Hitachi's driver starts one program per stage and reads its messages from the files beside it.
 _SHC_STAGES = ("shcmdl.exe", "shcpep.exe", "shcgen.exe", "shcasm.exe")
@@ -99,7 +100,7 @@ _SPECS = (
     ToolchainSpec("msvc6.6_sp6", "msvc", "Visual C++ 6.0 SP6", _MSVC, ("MSVC/6.6",), "msvc6.6"),
     ToolchainSpec("msvc7.0", "msvc", "Visual C++ .NET 2002, cl 13.00", _MSVC,
                   ("MSVC/7.0",), "msvc7.0"),
-    ToolchainSpec("msvc7.1", "msvc", "Visual C++ .NET 2003, cl 13.10", _MSVC,
+    ToolchainSpec("msvc7.1", "msvc", "Visual C++ .NET 2003, cl 13.10", _MSVC71,
                   ("MSVC/7.1",), "msvc7.1"),
     ToolchainSpec("msvc8.0", "msvc", "Visual C++ 2005, cl 14.00", _MSVC, ("MSVC/8.0",)),
     ToolchainSpec("msvc9.0", "msvc", "Visual C++ 2008, cl 15.00", _MSVC, ("MSVC/9.0",)),

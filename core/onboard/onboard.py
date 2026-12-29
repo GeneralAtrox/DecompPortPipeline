@@ -61,6 +61,7 @@ class Binary:
     primary: bool
     part: str = ""
     indexed: dict[int, dict] | None = None
+    pe_tables: object = None
 
     @cached_property
     def parsed(self) -> tuple[BinaryImage | None, ObjectUnit | None]:

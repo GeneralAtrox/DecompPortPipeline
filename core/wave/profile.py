@@ -13,10 +13,12 @@ from core.cleanroom import assert_clean_room_path
 from core.codec import load_json_file, require
 from core.config import PipelineConfig
 from core.schema import BuildSpec, ProjectConfig
-from core.wave.orch_types import LEDGER_SCHEMA, OrchSettings
+from core.wave.orch_types import FunctionTask, LEDGER_SCHEMA, OrchSettings
 from core.worker.sandbox import SessionLimits
 
 GAMES = Path(__file__).resolve().parents[2] / "games"
+REASONING_THRESHOLD_BYTES = 800
+REASONING_OUTPUT_TOKEN_CAP = 24000
 # Start with the configured budget on every ISA until a measured override is available.
 CONSOLE_LIMITS: dict[str, dict] = {
     "win32_x86": {}, "ps2_ee": {}, "gc_ppc": {}, "dreamcast_sh4": {}, "x360_xenon": {}, "md_m68k": {},
@@ -43,11 +45,48 @@ def console_of(build: BuildSpec) -> str:
 def _apply(base: SessionLimits, changes: dict) -> SessionLimits:
     require(isinstance(changes, dict), "wave profile must be an object")
     defaults = asdict(base)
+    limit_keys = {}
     for key, value in changes.items():
+        if key == "strict_pragmas":
+            require(type(value) is bool, "bad wave limit 'strict_pragmas'")
+            continue
         require(key in defaults, f"unknown wave limit {key!r}")
         kind = type(defaults[key])
         require(type(value) is kind or kind is float and type(value) is int, f"bad wave limit {key!r}")
-    return replace(base, **changes)
+        limit_keys[key] = value
+    return replace(base, **limit_keys)
+
+
+def escalated_technique(base_stamp: str, tier: str, model: str = "") -> str:
+    """Bump technique_stamp when escalating across worker tiers/models so exhausted_6c resets."""
+    parts = [base_stamp, f"tier:{tier}"]
+    if model:
+        parts.append(f"model:{model}")
+    return "/".join(parts)
+
+
+def escalate_task(
+    task: FunctionTask, *, tier: str, model: str = "", output_token_cap: int | None = None,
+    base_limits: SessionLimits | None = None,
+) -> FunctionTask:  # fmt: skip
+    """Prepare a task for an escalated model tier without hitting fast-model exhausted_6c skips."""
+    stamp = escalated_technique(task.technique_stamp, tier, model)
+    limits = task.limits_override or base_limits
+    if tier == "reasoning" or output_token_cap is not None:
+        base = limits or SessionLimits()
+        cap = max(base.output_token_cap, output_token_cap or REASONING_OUTPUT_TOKEN_CAP)
+        limits = replace(base, output_token_cap=cap)
+    return replace(task, technique_stamp=stamp, limits_override=limits)
+
+
+def effective_limits(task: FunctionTask, settings: OrchSettings) -> SessionLimits:
+    """Raise output_token_cap for functions above the reasoning byte threshold (>800 B)."""
+    limits = task.limits_override or settings.limits
+    if task.code_bytes > settings.reasoning_threshold_bytes:
+        cap = max(limits.output_token_cap, settings.reasoning_output_token_cap)
+        if cap != limits.output_token_cap:
+            limits = replace(limits, output_token_cap=cap)
+    return limits
 
 
 @dataclass(frozen=True)
@@ -59,13 +98,15 @@ class WaveProfile:
     game_limits: dict
     settings: OrchSettings
     mode: str
+    strict_pragmas: bool = False
 
     def metadata(self) -> dict:
         return {
             "agnostic": {"limits": asdict(self.agnostic), "ledger": LEDGER_SCHEMA,
                          "cache": "verified-only", "worker_modes": ["mode_a"]},
             "console": {"id": self.console, "overrides": self.console_limits},
-            "game": {"adapter": self.adapter, "overrides": self.game_limits, "mode": self.mode},
+            "game": {"adapter": self.adapter, "overrides": self.game_limits, "mode": self.mode,
+                     "strict_pragmas": self.strict_pragmas},
             "resolved": asdict(self.settings.limits),
         }
 
@@ -87,4 +128,6 @@ def resolve_profile(config: PipelineConfig, project: ProjectConfig) -> WaveProfi
     except FileNotFoundError:
         game = {}
     resolved = replace(settings, limits=_apply(limits, game))
-    return WaveProfile(settings.limits, console, overrides, project.adapter, game, resolved, project.default_mode)
+    strict = bool(game.get("strict_pragmas", False))
+    return WaveProfile(settings.limits, console, overrides, project.adapter, game, resolved,
+                       project.default_mode, strict)
