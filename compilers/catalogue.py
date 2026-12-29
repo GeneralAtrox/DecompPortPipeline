@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 
 from compilers.clues import Family
+from compilers.msvc.modern import x64_places
 
 _MSVC = ("cl.exe", "c1.dll", "c1xx.dll", "c2.dll")
 _MSVC71 = (*_MSVC, "mspdb71.dll", "msvcr71.dll", "msvcp71.dll")
@@ -88,7 +89,16 @@ def _ps2(version: str, date: str) -> ToolchainSpec:
     return ToolchainSpec(f"mwps2_{version}_{date}", "mwcc_ps2", text, (driver, "lmgr326b.dll"), places)
 
 
+_INSTALLED = x64_places()
 _SPECS = (
+    *(ToolchainSpec(f"msvc{v}_x64", "msvc", f"Visual C++ {v} for AMD64", _MSVC,
+                    (f"MSVC/{v}/bin/Hostx64/x64", f"MSVC/{v}/bin/amd64", f"MSVC/{v}/x64",
+                     *_INSTALLED.get(v, ()))) for v in (
+        "8.0", "9.0", "10.0", "11.0", "12.0", "14.0", "14.1x", "14.2x", "14.3x", "14.4x", "14.5x"
+    )),
+    ToolchainSpec("mingw_gcc_x64", "unknown", "MinGW-w64 GCC for AMD64", ("gcc.exe",),
+                  ("mingw64/bin", "msys64/mingw64/bin", "ucrt64/bin", "msys64/ucrt64/bin", "bin"),
+                  arranged=(("bin", ("x86_64-w64-mingw32-gcc.exe",)),)),
     ToolchainSpec("msvc6.0_rtm_sp3", "msvc", "Visual C++ 6.0 to SP3, cl 12.00.8168 or 8447", _MSVC,
                   ("MSVC/6.0", "MSVC/6.3"), "msvc6.3"),
     ToolchainSpec("msvc6.4_sp4", "msvc", "Visual C++ 6.0 SP4, build 8799", _MSVC,

@@ -6,9 +6,10 @@ from collections.abc import Collection
 
 from arch import get_adapter
 from formats.base import BinaryImage, FormatError
+from formats.win64_pdata import Win64PeImage
 from formats.xenon_pe import XenonImage
 from symbols.function_facts import function_bounds
-from symbols.function_starts import find_starts, ppc_gaps
+from symbols.function_starts import find_starts, ppc_gaps, win64_gaps
 
 
 class LostFunctionsError(FormatError):
@@ -44,12 +45,13 @@ def function_ranges(
     known = _own_functions(image) | sizes
     guessed = find_starts(image)
     check_known(image, sizes, unsized)
-    if isinstance(image, XenonImage) and image.pdata:
+    if isinstance(image, (XenonImage, Win64PeImage)) and image.pdata:
         # Preserve even trailing nops inside a recorded function. Debug labels may only
         # bound leaves, and a leaf must stop before the next exception header.
         ranges = [(entry.begin_va, entry.function_bytes) for entry in image.pdata if entry.function_bytes]
         starts = sorted(set(known) | guessed)
-        for _, start, end in ppc_gaps(image):
+        gaps = win64_gaps(image) if isinstance(image, Win64PeImage) else ppc_gaps(image)
+        for _, start, end in gaps:
             leaves = []
             covered = start
             for va in starts[bisect_left(starts, start):bisect_left(starts, end)]:

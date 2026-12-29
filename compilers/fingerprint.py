@@ -81,6 +81,12 @@ def _x86_clues(
     return clues + inherited if fits else clues
 
 
+def _mingw(data: bytes) -> list[Clue]:
+    if b"GCC: " in data and b"mingw" in data.lower():
+        return [Clue("mingw_gcc_x64", "unknown", 0.8, "MinGW runtime and GCC signature")]
+    return []
+
+
 def fingerprint_object(
     unit: ObjectUnit,
     program: CompilerFingerprint | None = None,
@@ -102,7 +108,11 @@ def fingerprint_object(
     tool = object_tool(unit)
     if not clues and tool and tool.compiler_id:
         text = f"@comp.id names tool {tool.product}, build {tool.build}"
-        clues.append(Clue(tool.compiler_id, "msvc", 0.99, text))
+        name = tool.x64_id if unit.arch == "x86_64" else tool.compiler_id
+        clues.append(Clue(name, "msvc", 0.99, text))
+    if not clues and unit.arch == "x86_64":
+        clues = _mingw(data) if unit.format_name == "coff" else []
+        return _with_gap(combine(clues or _inherited(program)), is_available)
     if not clues:
         code = b"".join(section.data for section in unit.sections if section.executable)
         literals = [symbol.name for symbol in unit.symbols]
@@ -124,7 +134,7 @@ def fingerprint_functions(
     """
     records = list(records)
     clues: list[Clue] = []
-    if records and records[0].arch.startswith("x86"):
+    if records and records[0].arch == "x86_32":
         code = b"".join(record.raw_bytes for record in records)
         literals = [site.target_name for record in records for site in record.relocs]
         clues = _x86_clues(code, records, literals, program, names)
@@ -159,9 +169,12 @@ def fingerprint_image(
             text = f"the Rich header counts {objects} of {counts.total()} C and C++ objects for it"
             clues.append(Clue(name, "msvc", 0.5 + 0.49 * share, text))
             linked = tuple(sorted(counts))
-        slots = variadic_imports(data) or None
-        clues += msvc_modern.linker_clue(linker_version(data))
-        for section in image.sections:
+        x64 = image.arch == "x86_64"
+        if x64 and not counts:
+            clues += _mingw(data)
+        slots = None if x64 else variadic_imports(data) or None
+        clues += msvc_modern.linker_clue(linker_version(data), x64=x64)
+        for section in (() if x64 else image.sections):
             if section.executable:
                 clues += msvc_modern.code_clues(section.data)
     found = dataclasses.replace(combine(clues), linked=linked, variadic_imports=slots)

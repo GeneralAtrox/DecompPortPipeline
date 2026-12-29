@@ -130,7 +130,10 @@ def prove_by_address(
     of a name whose object belongs to its own file: the list may mean that of another file.
     `mask` is the last address.
     """
-    if not {target.kind, compiled.kind} <= ADDRESS_KINDS:
+    # Both names are looked up in one linked image. Subtracting its common ImageBase
+    # preserves equality, but an RVA must never prove an absolute VA relocation.
+    rva = target.kind == compiled.kind == "IMAGE_REL_AMD64_ADDR32NB"
+    if not rva and not {target.kind, compiled.kind} <= ADDRESS_KINDS:
         return None
     ours, theirs = ([Place(*entry) for entry in set(found)] for found in entries)
     if not any(

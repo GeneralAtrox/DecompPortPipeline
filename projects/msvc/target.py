@@ -100,8 +100,8 @@ class MsvcTarget:
     def __init__(self, program: LinkedProgram, sources: Iterable[PureWindowsPath] = ()) -> None:
         self.program = program
         self.image = load_binary(program.path, program.build_id)
-        if self.image.arch != "x86_32":
-            raise FormatError(f"{program.path} is for {self.image.arch}, not x86_32")
+        if self.image.arch not in ("x86_32", "x86_64"):
+            raise FormatError(f"{program.path} is for {self.image.arch}, not x86_32 or x86_64")
         self._sources = tuple(dict.fromkeys(map(PureWindowsPath, sources)))
         self.symbols: dict[str, set[int]] = defaultdict(set)  # but for those in unnamed namespaces
         self.functions: dict[str, list[DebugSymbol]] = defaultdict(list)

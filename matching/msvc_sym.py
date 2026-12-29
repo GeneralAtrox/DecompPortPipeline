@@ -1,4 +1,4 @@
-"""Deterministic MSVC 32-bit C++ mangled symbol key extraction for clean-room binding.
+"""Deterministic MSVC x86 and x64 C++ mangled symbol key extraction for clean-room binding.
 
 Preserves symbol kind (data vs static/free vs member), calling convention, `const`
 qualification, and coarse parameter ABI categories so clean-room qualified-name matching
@@ -53,28 +53,21 @@ def _parse_type(tail: str, i: int, backrefs: list[str] | None) -> tuple[str, int
         if i + 1 >= n:
             return None
         return ("i" if tail[i + 1] in "NJKW" else "u"), i + 2
-    if ch in "PQRS":  # pointer (P/Q/R/S)
+    if ch in "PQRSAB":
         j = i + 1
-        if j < n and tail[j] in "ABCD":
+        while j < n and tail[j] in "EFI":
             j += 1
-        elif j < n and tail[j] in "678":  # function pointer — skip conservatively
+        if j >= n or tail[j] not in "ABCD":
             return None
-        inner = _parse_type(tail, j, None)
+        inner = _parse_type(tail, j + 1, None)
         if inner is None:
             return None
+        tag = "p" if ch in "PQRS" else "r"
+        if j > i + 1 or "[" in inner[0]:
+            tag += f"[{tail[i:j+1]}{inner[0]}]"
         if backrefs is not None and len(backrefs) < 10:
-            backrefs.append("p")
-        return "p", inner[1]
-    if ch in "AB":  # reference (A/B)
-        j = i + 1
-        if j < n and tail[j] in "ABCD":
-            j += 1
-        inner = _parse_type(tail, j, None)
-        if inner is None:
-            return None
-        if backrefs is not None and len(backrefs) < 10:
-            backrefs.append("r")
-        return "r", inner[1]
+            backrefs.append(tag)
+        return tag, inner[1]
     if ch in "UV":  # struct / class
         end = _skip_scoped_name(tail, i + 1)
         if end is None:
@@ -126,13 +119,22 @@ def msvc_cpp_keys(name: str) -> tuple[str, ...]:
     if not tail:
         return ()
     if tail[0] in "0123":
+        value = _parse_type(tail, 1, None)
+        if value and "[" in value[0]:
+            return (f"cpp:data:{value[0]}::{qname}",)
         return (f"cpp:data::{qname}",)
+    abi = ""
     if tail[0] in "CKSY":
         kind, const, idx = "static", "nc", 1
     elif tail[0] in "AEIMQU":
-        if len(tail) < 3 or tail[1] not in "AB":
+        idx = 1
+        while idx < len(tail) and tail[idx] in "EFI":
+            idx += 1
+        if idx > 1:
+            abi = tail[1:idx] + ":"
+        if idx >= len(tail) or tail[idx] not in "ABCD":
             return ()
-        kind, const, idx = "member", ("c" if tail[1] == "B" else "nc"), 2
+        kind, const, idx = "member", dict(A="nc", B="c", C="v", D="cv")[tail[idx]], idx + 1
     else:
         return ()
     cc = _CC_MAP.get(tail[idx] if idx < len(tail) else "")
@@ -147,6 +149,8 @@ def msvc_cpp_keys(name: str) -> tuple[str, ...]:
         ret = _parse_type(tail, idx, None)
         if ret is None:
             return ()
+        if "[" in ret[0]:
+            abi += ret[0] + ":"
         idx = ret[1]
     if idx >= len(tail):
         return ()
@@ -164,7 +168,7 @@ def msvc_cpp_keys(name: str) -> tuple[str, ...]:
         if idx >= len(tail) or tail[idx] not in "@Z":
             return ()
     psig = "".join(params)
-    return (f"cpp:fn:{kind}:{cc}:{const}:{psig}::{qname}", f"cpp:fn:any:{const}:{psig}::{qname}")
+    return (f"cpp:fn:{abi}{kind}:{cc}:{const}:{psig}::{qname}", f"cpp:fn:{abi}any:{const}:{psig}::{qname}")
 
 
 def lookup_symbol_vas(vas_of: dict[str, set[int]], name: str) -> set[int] | tuple[int, ...]:
@@ -230,14 +234,28 @@ def demangled_cpp_key(
         return None
     arg_str, _, after = rest.rpartition(")")
     const = "c" if re.search(r"\bconst\b", after) else "nc"
+    # Require explicit x64 evidence before manufacturing a key for a 64-bit this.
+    cc_norm = cc.strip().lstrip("_").lower()
+    win64 = cc_norm in ("x64", "win64", "amd64") or "__ptr64" in after
+    if win64:
+        cc_norm = "cdecl"
     tags: list[str] = []
     for p in _split_params(arg_str):
         tag = _classify_cpp_param(p)
         if tag is None:
             return None
+        if tag in ("p", "r") and (win64 or "__ptr64" in p):
+            if p.count("*") + p.count("&") != 1:
+                return None
+            inner = re.split(r"[*&]", p)[0].strip()
+            base = _classify_cpp_param(inner)
+            if not base:
+                return None
+            cv = int(bool(re.search(r"\bconst\b", inner))) + 2 * bool(re.search(r"\bvolatile\b", inner))
+            pointer = "P" if tag == "p" else "A"
+            tag += f"[{pointer}E{'ABCD'[cv]}{base}]"
         tags.append(tag)
     psig = "".join(tags)
-    cc_norm = cc.strip().lstrip("_").lower()
     if cc_norm in _STD_CCS:
         free_low = is_free.strip().lower()
         if free_low in ("1", "true", "yes", "static", "free"):
@@ -246,8 +264,13 @@ def demangled_cpp_key(
             kind = "member"
         else:
             kind = "static" if "::" not in qname else ""
+        if win64 and not kind and "__ptr64" in after:
+            kind = "member"
         if kind:
-            return qname, f"cpp:fn:{kind}:{cc_norm}:{const}:{psig}::{qname}"
+            abi = "E:" if win64 and kind == "member" else ""
+            return qname, f"cpp:fn:{abi}{kind}:{cc_norm}:{const}:{psig}::{qname}"
     if cc_norm and cc_norm not in _STD_CCS:
         return None  # custom/unknown calling convention: require exact mangled symbol in symbols.txt
+    if win64:
+        return None
     return qname, f"cpp:fn:any:{const}:{psig}::{qname}"

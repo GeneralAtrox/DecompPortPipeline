@@ -15,6 +15,7 @@ from arch.sh_code import CodeText
 from arch.sh_insns import NOP, branch_of, pool_load
 from arch.sh_values import written
 from formats.base import BinaryImage, FormatError, SectionView
+from formats.win64_pdata import Win64PeImage
 from formats.xenon_pe import XenonImage
 from symbols.code_xrefs import function_starts
 from symbols.readers.rtti import extract_rtti
@@ -41,6 +42,18 @@ def _words(section: SectionView, code: str) -> list[int]:
     size = struct.calcsize(code)
     data = section.data[: len(section.data) // size * size]
     return [word for (word,) in struct.iter_unpack(code, data)]
+
+
+def win64_gaps(image: Win64PeImage):
+    for section in image.sections:
+        if section.executable:
+            start, stop = section.va, section.va + len(section.data)
+            for entry in image.pdata.within(start, stop):
+                if start < entry.begin_va:
+                    yield section, start, entry.begin_va
+                start = entry.end_va
+            if start < stop:
+                yield section, start, stop
 
 
 def ppc_gaps(image: BinaryImage) -> Iterator[tuple[SectionView, int, int]]:
@@ -281,6 +294,19 @@ def _x86_starts(image: BinaryImage) -> set[int]:
     def in_code(va: int) -> bool:
         return any(s.va <= va < s.va + len(s.data) for s in code)
 
+    if isinstance(image, Win64PeImage):
+        found = set(image.pdata.begins)
+        targets = sorted(function_starts(image))
+        for section, start, end in win64_gaps(image):
+            data = section.data[start - section.va:end - section.va]
+            leaf = data.lstrip(b"\xcc\x90")
+            if leaf:
+                found.add(end - len(leaf))
+            found.update(targets[bisect_left(targets, start):bisect_left(targets, end)])
+            for pos in range(-start % 16 or 16, len(data), 16):
+                if data[pos - 1] in _X86_PADDING and data[pos] not in _X86_PADDING:
+                    found.add(start + pos)
+        return found
     found = set(function_starts(image))
     found.update(
         slot for table in extract_rtti(image).vtables for slot in table.slots if in_code(slot)

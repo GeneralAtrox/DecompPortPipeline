@@ -24,6 +24,8 @@ _LTCG = {
 }
 _C_COMPILERS = {
     **_LTCG,
+    # UTC 1900 PGO instrumentation and optimized C/C++ (exclude CIL, MSIL and linker tools).
+    **dict.fromkeys(range(0x10B, 0x10F), "14.x"),
     10: "6", 11: "6", 28: "7.0", 29: "7.0", 95: "7.1", 96: "7.1", 109: "8.0", 110: "8.0",
     131: "9.0", 132: "9.0", 170: "10.0", 171: "10.0", 206: "11.0", 207: "11.0",
     224: "12.0", 225: "12.0", 260: "14.x", 261: "14.x",
@@ -55,6 +57,17 @@ class ToolCount:
     def ltcg(self) -> bool:
         """Whether the object came from the C/C++ link-time code generator."""
         return self.product in _LTCG
+
+    @property
+    def x64_id(self) -> str | None:
+        name = self.compiler_id
+        if name == "msvc14.x":
+            # VS2015 onward reuse UTC 0x104/105 and LTCG 0x108/109.
+            for floor, version in ((36000, "5x"), (34000, "4x"), (30500, "3x"),
+                                   (27500, "2x"), (25000, "1x"), (23000, "0")):
+                if self.build >= floor:
+                    return f"msvc14.{version}_x64"
+        return name and name + "_x64"
 
     @property
     def compiler_id(self) -> str | None:
@@ -135,9 +148,11 @@ def compilers_in(data: bytes, *, ltcg_only: bool = False) -> Counter[str]:
             for row in xenon_objects(data) if not ltcg_only or row.ltcg
         })
     counts: Counter[str] = Counter()
+    x64 = machine_of(data) == 0x8664
     for tool in rich_header(data):
-        if tool.compiler_id and (not ltcg_only or tool.ltcg):
-            counts[tool.compiler_id] += tool.objects
+        name = tool.x64_id if x64 else tool.compiler_id
+        if name and (not ltcg_only or tool.ltcg):
+            counts[name] += tool.objects
     return counts
 
 

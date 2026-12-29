@@ -1,7 +1,6 @@
 """Relocatable objects: function slices whose relocations carry the constants they point at."""
 from __future__ import annotations
 
-import base64
 import bisect
 import dataclasses
 import re
@@ -18,13 +17,13 @@ from formats.base import (
     SCALAR_DELETE, VECTOR_DELETE, Endianness, FormatError, SectionView, SymbolDef,
     covered_bytes, literal_site, make_slice, places_referred_to,
 )
-from formats.win32_eh import belongs_to, contribution
+from formats.win32_eh import belongs_to
+from formats.win64_eh import contribution, expand
 
 # Compiler-made names that differ from one compile to the next: MSVC, GCC/Clang, MWCC.
 _ANONYMOUS = re.compile(r"\$|\.L|@\d")
 # Local initializer stubs in COFF may be renumbered or renamed after their linked VA.
 _INITIALIZER = re.compile(r"(?:_\$[ES](?:\d+|_[0-9a-fA-F]{8})|\$L\d+)(?:#\d+)?$")
-_MAX_DEPTH = 32
 
 
 def _is_anonymous(symbol: SymbolDef | None) -> bool:
@@ -251,7 +250,7 @@ class ObjectUnit:
 
         recorded = self._relocs_in(section.index, start, end)
         sites = [self._resolve(reloc, context(), depth) for reloc in recorded]
-        if section.executable and (walk is None or self.arch == "x86_32"):
+        if section.executable and (walk is None or self.arch in ("x86_32", "x86_64")):
             adapter = get_adapter(THUMB if walk is None and self.symbol(name).is_thumb else self.arch)
             taken = covered_bytes(adapter, sites)
             at_offset = {reloc.offset: i for i, reloc in enumerate(recorded)}
@@ -336,7 +335,7 @@ class ObjectUnit:
         if section.bss:
             return RelocSite(offset, kind, "bss", name, addend, is_local=is_static)
         local_label = self.arch == "x86_32" and is_static and _INITIALIZER.fullmatch(name)
-        eh = self.arch == "x86_32" and self.format_name == "coff" and contribution(section, name)
+        eh = self.arch in ("x86_32", "x86_64") and self.format_name == "coff" and contribution(section, name)
         # Ordinary data can hold FuncInfo and unwind tables. Named callees remain functions.
         eh = eh or (walk.in_eh and not section.executable)
         if eh and not belongs_to(section, walk.section, self._section_by_index):
@@ -348,30 +347,9 @@ class ObjectUnit:
         table = self.arch == "x86_32" and name.startswith("??_7")
         if not is_local and not table and (depth or not section.readonly):
             return RelocSite(offset, kind, target_kind, name, addend)
-        # Only a completed expansion can supply the body of a later reference.
-        # A back edge still hits seen while its initializer is being described.
-        key = section.index, low, name
-        if (local_label or eh or table) and (prior := walk.expanded.get(key)):
-            return dataclasses.replace(prior, offset=offset, kind=kind, addend=addend)
-        if (section.index, low) in walk.seen or depth >= _MAX_DEPTH:
-            if eh:
-                return RelocSite(offset, kind, "invalid", f"incomplete EH graph at {name}")
-            return RelocSite(offset, kind, "unexpanded", name, addend, is_local=is_static)
-        walk.seen.add((section.index, low))
-        content = section.read(low, high - low)
-        if eh and not walk.in_eh:
-            walk = dataclasses.replace(walk, in_eh=True)
-        nested = tuple(self._references(section, low, content, name, walk, depth + 1))
-        if nested and has_adapter(self.arch):
-            content = get_adapter(self.arch).mask_relocs(content, nested)
-        encoded = base64.b64encode(content).decode("ascii")
-        site = RelocSite(
-            offset, kind, target_kind, name, addend, encoded, nested, is_local=is_static,
-            target_section=section.name if local_label or eh else None,
-        )
-        if local_label or eh or table:
-            walk.expanded[key] = site
-        return site
+        site = RelocSite(offset, kind, target_kind, name, addend, is_local=is_static,
+                         target_section=section.name if local_label or eh else None)
+        return expand(self, walk, depth, section, low, high, site, eh, local_label or eh or table)
 
     def _covering(self, index: int, address: int) -> SymbolDef | None:
         symbols = self._layout.get(index, [])

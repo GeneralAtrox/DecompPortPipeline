@@ -1,6 +1,8 @@
 """Visual C++ 7.0 and later, the Xbox and Xbox 360 compilers, and Intel C++ 5."""
 from __future__ import annotations
 
+import os
+from pathlib import Path
 import re
 import struct
 
@@ -45,13 +47,30 @@ def code_clues(code: bytes) -> list[Clue]:
     return clues
 
 
-def linker_clue(version: tuple[int, int] | None) -> list[Clue]:
+def x64_places(root: Path | None = None) -> dict[str, list[str]]:
+    """Index installed native AMD64 drivers without invoking Visual Studio."""
+    roots = [root] if root else [Path(os.environ[key]) / "Microsoft Visual Studio"
+                                 for key in ("ProgramFiles", "ProgramFiles(x86)") if key in os.environ]
+    places = {}
+    for folder in roots:
+        for cl in sorted(folder.glob("*/*/VC/Tools/MSVC/*/bin/Hostx64/x64/cl.exe"), reverse=True):
+            version = cl.parents[3].name
+            if re.match(r"14\.[1-5]\d\.", version):
+                places.setdefault(version[:4] + "x", []).append(str(cl.parent))
+    return places
+
+
+def linker_clue(version: tuple[int, int] | None, *, x64=False) -> list[Clue]:
     if version is None:
         return []
     major, minor = version
     name = LINKERS.get(version) or ("msvc14.x" if major == 14 else None)
     if name is None:
         return []
+    if x64:
+        if major == 14 and minor < 60:
+            name = "msvc14.0" if minor < 10 else f"msvc14.{minor // 10}x"
+        name += "_x64"
     return [Clue(name, "msvc", 0.5, f"linked by a version {major}.{minor:02d} linker")]
 
 

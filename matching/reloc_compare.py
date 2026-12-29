@@ -16,7 +16,7 @@ from typing import Callable, Iterable, Iterator
 from arch import ArchAdapter
 from core.schema import RelocSite, SliceRecord
 from formats.base import SCALAR_DELETE, VECTOR_DELETE, covered_bytes
-from formats.win32_eh import exception_site
+from formats.win64_eh import exception_site
 from matching.address_proof import PROVEN, STORAGE, KnownSymbols, prove_by_address
 from matching.jump_tables import ENTRY, REFERENCES, dispatched_tables, is_code_table
 
@@ -38,6 +38,7 @@ _LOCAL_INDEX = re.compile(r"#\d+$")  # added by the loaders to local symbols tha
 _SAME_KIND = {
     kind: normal
     for normal, kinds in {
+        "RVA32": "IMAGE_REL_AMD64_ADDR32NB",
         "PCREL8": "R_386_PC8 R_X86_64_PC8",
         "PCREL16": "IMAGE_REL_I386_REL16 R_386_PC16 R_X86_64_PC16",
         "PCREL32": "IMAGE_REL_I386_REL32 IMAGE_REL_AMD64_REL32 IMAGE_REL_AMD64_REL32_1 "
@@ -118,7 +119,7 @@ def _proven_extent(site: RelocSite, adapter: ArchAdapter) -> bool:
     body = site.target_const_bytes
     if not body or not 0 <= site.addend < len(body):
         return False
-    if site.target_kind == "code" and adapter.name == "x86_32":
+    if site.target_kind == "code" and adapter.name in ("x86_32", "x86_64"):
         # Older slices can lack the destination of an assembler-resolved branch.
         # Only an internal displacement proves itself from the body alone.
         covered = covered_bytes(adapter, site.target_relocs)
@@ -187,6 +188,9 @@ class RelocComparer:
 
     def difference(self, target: RelocSite, compiled: RelocSite) -> str | None:
         """Why the two sites differ, or None when they are proven equal."""
+        if (target.kind != compiled.kind and target.kind.startswith("IMAGE_REL_AMD64_REL32")
+                and compiled.kind.startswith("IMAGE_REL_AMD64_REL32")):
+            return "different AMD64 trailing immediate lengths"
         if normal_kind(target.kind) != normal_kind(compiled.kind):
             return f"kind is {compiled.kind}, target has {target.kind}"
         kinds = {target.target_kind, compiled.target_kind}
@@ -211,7 +215,7 @@ class RelocComparer:
         is_other = bool(wanted and actual and wanted != actual)
         # A linked image may fold equal frames and keep only one of their names.
         # Never let that name stand in for the body or any edge of the frame.
-        if self._compiled_adapter.name == "x86_32" and (exception_site(compiled) or exception_site(target)):
+        if self._compiled_adapter.name in ("x86_32", "x86_64") and (exception_site(compiled) or exception_site(target)):
             linked = self._functions and self._functions[0].linked
             if not (target.target_kind == compiled.target_kind and target.addend == compiled.addend
                     and (linked or target.target_section == compiled.target_section)

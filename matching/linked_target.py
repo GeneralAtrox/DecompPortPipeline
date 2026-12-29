@@ -14,7 +14,9 @@ from formats import BinaryImage, FormatError
 from formats.base import (
     READ_ONLY_NAMES, SCALAR_DELETE, VECTOR_DELETE, WRITABLE_NAMES, SectionView, address_site,
 )
-from formats.win32_eh import eh_extent_problem, exception_site
+from formats.win32_eh import eh_extent_problem
+from formats.win64_eh import exception_site
+from formats.win64_pdata import Win64PeImage
 from matching.address_proof import ABSOLUTE_KINDS
 from matching.field_proof import PROOF_ARCHES, checked, linked_addresses
 from matching.jump_tables import ENTRY, is_code_table, is_cut_from, is_whole_table
@@ -82,6 +84,8 @@ class LinkedTarget:
         tagged = va
         if va is not None and self.image.arch in ("arm_32_le", "thumb_32_le"):
             va &= ~1
+        if isinstance(self.image, Win64PeImage) and va is not None and (entry := self.image.pdata.at(va)):
+            size = entry.function_bytes
         size = self._size_at(name, va) if size is None else size
         if va is None or size is None or size <= 0:
             missing = "address" if va is None else "size"
@@ -108,7 +112,6 @@ class LinkedTarget:
         return next(iter(vas), stated_address(name))
 
     def _size_at(self, name: str, va: int | None) -> int | None:
-        """The size of the function at an address, if the image's symbols agree on it."""
         known = self._sizes_at.get(va, ())
         sizes = {size for one, size in known if one == name} or {size for _, size in known}
         return sizes.pop() if len(sizes) == 1 else None
@@ -219,6 +222,14 @@ class LinkedTarget:
                 address = stated_address(record.target_name)
                 if address is not None:
                     found[site.offset] = address + record.addend & self._wrap
+            elif site.kind == "IMAGE_REL_AMD64_ADDR32NB" and isinstance(self.image, Win64PeImage):
+                found[site.offset] = self.image.base_va + field
+            elif site.kind.startswith("IMAGE_REL_AMD64_REL32"):
+                tail = int(site.kind.removeprefix("IMAGE_REL_AMD64_REL32").lstrip("_") or 0)
+                address = va + start + 4 + tail + int.from_bytes(code[start:start + 4], "little", signed=True)
+                if not data and targets.get(start) not in (address, address - site.addend):
+                    invalid.add(site.offset)
+                found[site.offset] = address
             elif start in targets:
                 found[site.offset] = targets[start]
             elif self.image.format_name == "rel":
@@ -253,12 +264,12 @@ class LinkedTarget:
         base = address - site.addend & self._wrap
         length = len(site.target_const_bytes or b"")
         section = self._section(base, length)
-        if self._tables:
+        if self._tables or isinstance(self.image, Win64PeImage):
             wanted, sizes = without_local_index(site.target_name), self._sizes_at.get(base, ())
             # Follow expanded contributions without requiring bodies for ordinary callees.
             in_eh = exception_site(site) or (in_eh and site.target_kind in ("const", "data", "code"))
             problem = eh_extent_problem(wanted, length, sizes) if in_eh else None
-            if not problem and site.target_kind in ("const", "data"):
+            if self._tables and not problem and site.target_kind in ("const", "data"):
                 problem = self._tables.problem(base, wanted, length, sizes)
             if not problem and site.is_local and site.target_kind == "code" and length > 0:
                 if any(0 < sym_sz < length for _, sym_sz in sizes):

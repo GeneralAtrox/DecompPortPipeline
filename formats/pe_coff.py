@@ -24,6 +24,7 @@ from formats.coff_object import (
 )
 from formats.coff_ppc import MACHINE as XENON_MACHINE
 from formats.object_unit import ObjectUnit
+from formats.win64_pdata import Win64PeImage, parse_pdata
 from formats.xenon_pe import parse_xenon_pe
 
 _CNT_CODE, _EXECUTE, _WRITE = 0x20, 0x20000000, 0x80000000
@@ -57,7 +58,10 @@ def parse_pe(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryImag
         entry = pe.OPTIONAL_HEADER.AddressOfEntryPoint
         if not any(section.executable for section in sections):
             sections = _unflagged_code(sections, base + entry if entry else None)
+        magic, image_size = pe.OPTIONAL_HEADER.Magic, pe.OPTIONAL_HEADER.SizeOfImage
         directories = pe.OPTIONAL_HEADER.DATA_DIRECTORY
+        if machine == 0x8664 and pe.OPTIONAL_HEADER.NumberOfRvaAndSizes >= 4 and len(directories) < 4:
+            raise FormatError("truncated PE32+ exception directory")
         directory = directories[5] if len(directories) > 5 else None
     image = BinaryImage(
         format_name="pe",
@@ -68,11 +72,19 @@ def parse_pe(data: bytes, binary_id: str = "", build_id: str = "") -> BinaryImag
         build_id=build_id,
         binary_id=binary_id,
     )
+    if machine == 0x8664:
+        if magic != 0x20B:
+            raise FormatError("AMD64 requires PE32+")
+        image = Win64PeImage(**vars(image), base_va=base)
+        if len(directories) > 3:
+            eh = directories[3]
+            pdata = parse_pdata(image, eh.VirtualAddress, eh.Size, image_size)
+            image = dataclasses.replace(image, pdata=pdata)
     if directory is None or not directory.Size:
         return image
     table = image.read_va(base + directory.VirtualAddress, directory.Size)
     fixups = sorted(_base_relocs(image, table, base), key=lambda item: item[0])
-    return BinaryImage(**{**vars(image), "fixups": tuple(fixups)})
+    return dataclasses.replace(image, fixups=tuple(fixups))
 
 
 def _section_view(data: bytes, index: int, header, base: int) -> SectionView:

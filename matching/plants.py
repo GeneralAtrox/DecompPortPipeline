@@ -22,6 +22,7 @@ from matching.address_plants import address_controls, address_faults
 from matching.ppc.nintendo_plants import nintendo_controls, nintendo_faults
 from matching.past_end_plants import past_end_controls, past_end_faults
 from matching.verify_input_plants import input_controls, input_faults
+from matching.win64_plants import win64_controls, win64_faults
 from matching.win32.win32_plants import win32_controls, win32_faults
 
 ONE, ONE_AND_ONE_ULP = 0x3F800000, 0x3F800001
@@ -51,11 +52,7 @@ def _b64(data: bytes) -> str:
 def _record(arch: str, code: bytes, relocs: list[RelocSite]) -> SliceRecord:
     frame = get_adapter(arch).analyze_frame(code, relocs)
     return SliceRecord(
-        build_id="plant",
-        binary_id="plant",
-        arch=arch,
-        symbol_id="f",
-        va=0,
+        build_id="plant", binary_id="plant", arch=arch, symbol_id="f", va=0,
         size=len(code),
         section=".text",
         raw_bytes_b64=_b64(code),
@@ -386,12 +383,15 @@ def run_planted_self_test() -> dict:
             survived.append(f"gate 2 {arch}: {name}")
     answers = {name: verify_slice(*pair).verified for name, pair in correct_answers().items()}
     answers |= past_end_controls() | address_controls() | input_controls() | _mismatch_controls()
-    answers |= win32_controls() | nintendo_controls()
+    answers |= win32_controls() | nintendo_controls() | win64_controls()
+    win64 = dict(win64_faults())
+    survived.extend(name for name, rejected in win64.items() if not rejected)
     refused = [name for name, accepted in answers.items() if not accepted]
     unplanted = [f"gate {gate} {arch}" for (gate, arch), row in rows.items() if not row["planted"]]
     return {
         "passed": not (survived or refused or unplanted),
-        **{key: sum(row[key] for row in rows.values()) for key in ("planted", "rejected")},
+        "planted": sum(r["planted"] for r in rows.values()) + len(win64),
+        "rejected": sum(r["rejected"] for r in rows.values()) + sum(win64.values()), "win64": win64,
         "survived": survived,
         "correct_answers": len(answers),
         "correct_answers_refused": refused,

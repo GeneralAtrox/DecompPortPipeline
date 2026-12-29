@@ -43,8 +43,8 @@ class Target:
         digest = hashlib.sha256(binary.data).hexdigest()
         evidence = load_runtime_evidence(path, digest) if path is not None else None
         base = _pe_base(binary.data)
-        require(base is not None and binary.image is not None and binary.image.arch == "x86_32",
-                f"{binary.key}: function mapping requires an x86-32 PE")
+        require(base is not None and binary.image is not None and binary.image.arch in ("x86_32", "x86_64"),
+                f"{binary.key}: function mapping requires an x86 or x64 PE")
         return cls(binary.key, base, digest, evidence)
 
     def summary(self, function: Function) -> str:
