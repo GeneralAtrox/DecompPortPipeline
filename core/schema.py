@@ -63,8 +63,31 @@ class BinarySpec(Record):
     symbols_path: str | None = None
     splits_path: str | None = None
     pef_member: bool = False  # embedded fragment, identified by its SHA-1
+    base_va: int | str | None = None
+    gaps: tuple[str, ...] = ()
+
+    @staticmethod
+    def _address(value: str) -> int:
+        try:
+            return int(value, 0)
+        except ValueError:
+            raise SchemaError(f"invalid base_va: {value!r}") from None
+
+    @classmethod
+    def from_json(cls, data, where=None):
+        # Record decodes optional unions using their first concrete type.
+        if isinstance(data, dict) and isinstance(data.get("base_va"), str):
+            data = {**data, "base_va": cls._address(data["base_va"])}
+        return super().from_json(data, where)
 
     def __post_init__(self) -> None:
+        if self.base_va is not None:
+            base = self._address(self.base_va) if isinstance(self.base_va, str) else self.base_va
+            require(type(base) is int and 0 <= base < 2**32 and base % 2 == 0,
+                    f"invalid aligned base_va: {self.base_va!r}")
+        for gap in self.gaps:
+            require(isinstance(gap, str) and re.fullmatch(r"(?:0[xX])?[\da-fA-F]+-(?:0[xX])?[\da-fA-F]+", gap),
+                    f"invalid gap: {gap!r}")
         require(bool(self.name and self.path), "binary needs a name and a path")
         require(
             self.sha1 is None or bool(_SHA1.fullmatch(self.sha1)),
@@ -89,6 +112,9 @@ class BuildSpec(Record):
     def __post_init__(self) -> None:
         require(bool(self.id), "build id is empty")
         require(bool(self.binaries), f"build {self.id} lists no binaries")
+        for binary in self.binaries:
+            if binary.base_va is not None or binary.gaps:
+                require(self.format == "flat" and not binary.pef_member, "memory layout requires a flat binary")
         for name in ("format", "arch"):
             value = getattr(self, name)
             require(bool(_IDENTIFIER.fullmatch(value)), f"build {self.id}: bad {name} {value!r}")

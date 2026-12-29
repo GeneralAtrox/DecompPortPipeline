@@ -111,10 +111,12 @@ def open_build(root: Path, build: BuildSpec) -> list[Binary]:
         return raw
     files = {k: assert_clean_room_path(root / v) for k, v in build.function_inputs.items()}
     labels = files.pop("labels", None)
+    require((build.format, build.arch) in {("pe", "x86_32"), ("ps2", "mips_32_le")},
+            f"unsupported indexed function inputs for {build.format}/{build.arch}")
     if build.format == "pe":
         from core.onboard.pe_tables import PE_TABLE_KEYS, load_cleanroom_pe
 
-        require(len(raw) == 1 and build.arch == "x86_32" and raw[0].data.startswith(b"MZ"),
+        require(len(raw) == 1 and raw[0].data.startswith(b"MZ"),
                 "invalid PE function inputs")
         if set(files) == {"starts", "signatures", "returns", "inventory"}:
             raw[0].indexed = windows(files)
@@ -124,8 +126,7 @@ def open_build(root: Path, build: BuildSpec) -> list[Binary]:
                     "invalid PE function inputs")
             raw[0].indexed, raw[0].pe_tables = load_cleanroom_pe(files, raw[0].image)
         return labelled(raw, labels)
-    require(build.format == "ps2" and build.arch == "mips_32_le"
-            and set(files) == {"worklist", "discovery"}, "invalid PS2 function inputs")
+    require(set(files) == {"worklist", "discovery"}, "invalid PS2 function inputs")
     require(all(b.spec.sha1 for b in raw), "PS2 inputs must be pinned")
     program = parse_program(raw[0].data, (part for b in raw[1:] for part in overlays_in(b.data)))
     indexes = ee_rows(files, program)
@@ -193,6 +194,7 @@ def confirm_ee(build, unit, symbol, report):
     from formats.base import FormatError
     from matching.ps2.verify import verify_function
 
+    require(build.job.target.arch == "mips_32_le", "EE verification requires mips_32_le")
     program = build.program
     inputs = []
     for path, digest in program.originals:

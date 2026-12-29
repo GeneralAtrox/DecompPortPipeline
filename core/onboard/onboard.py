@@ -22,6 +22,7 @@ from compilers.registry import CompilerRegistry, load_registry
 from core.cleanroom import assert_clean_room_path
 from core.codec import SchemaError, require
 from core.filelock import FileLock, lock_path_for, read_json, write_json
+from core.onboard.flat_binary import DREAMCAST_BASE as DREAMCAST_BASE, parse_binary
 from core.onboard.units import (
     fingerprint_units,
     group_units,
@@ -32,20 +33,18 @@ from core.onboard.units import (
 from core.process_share import share
 from core.project_files import require_files
 from core.schema import BinarySpec, BuildSpec, ProjectConfig, load_project, project_path
-from formats import XexUnsupportedError, load_binary, load_object
-from formats.apple_pef import parse_pef, pef_member
+from formats.apple_pef import pef_member
 from formats.base import BinaryImage, FormatError
 from formats.object_unit import ObjectUnit
 from symbols.readers.debug_model import DebugExtraction, DebugFormatError, DebugSymbol
 from symbols.readers.debug_readers import read_debug_file
-from symbols.function_starts import SH4_ARCHES, adapter_arch, flat_image
+from symbols.function_starts import adapter_arch
 
 INGEST_SCHEMA = "onboard-ingest/1"
 OUTPUT = Path(".work", "onboard")
 REPO = Path(__file__).resolve().parents[2]
 TOOL_FOLDERS = ("arch", "compilers", "core", "formats", "symbols")
 _LARGE_BYTES = 4 << 20  # of all binaries together, below which one process is enough
-DREAMCAST_BASE = 0x8C010000  # where the console loads 1ST_READ.BIN
 _UNPLACEABLE = ("va is an offset", "no section headers")
 
 
@@ -66,21 +65,7 @@ class Binary:
     @cached_property
     def parsed(self) -> tuple[BinaryImage | None, ObjectUnit | None]:
         """A linked program, or an object file. Neither for an encrypted Xbox 360 program."""
-        if self.spec.pef_member:
-            return parse_pef(self.data, self.spec.name, self.key), None
-        if self.build.format == "flat":
-            is_known = self.build.arch in SH4_ARCHES
-            require(is_known, f"{self.key}: only sh4 has a known load address")
-            return flat_image(self.data, DREAMCAST_BASE, self.build.arch, self.key), None
-        try:
-            return load_binary(self.path, self.key), None
-        except XexUnsupportedError:
-            return None, None
-        except FormatError as not_program:
-            try:
-                return None, load_object(self.path, self.key)
-            except FormatError as not_object:
-                raise FormatError(f"{not_program}; as an object: {not_object}") from None
+        return parse_binary(self)
 
     @property
     def image(self) -> BinaryImage | None:

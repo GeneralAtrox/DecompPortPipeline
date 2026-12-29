@@ -7,10 +7,11 @@ from collections.abc import Mapping
 
 from core.cxx.symbol_types import Type, symbol_signature
 from matching.code_aside import masked, restored
+from matching.starter.itanium_cw import itanium
 from symbols.neutral_names import CONVERSION, neutral_name, written_name
 
 _PLACE = re.compile(
-    r"(?<![A-Za-z0-9])(?:FUN_|SUB_|sub_|LAB_|_?DAT_|func_0x)0*([0-9a-fA-F]{5,8})\b"
+    r"(?<![A-Za-z0-9])(?:FUN_|SUB_|sub_|LAB_|_?DAT_|func_0x)0*([0-9a-fA-F]{5,16})\b"
 )
 # CodeWarrior names as Ghidra shows them. Those that begin with `__` are of operators and the like.
 _PPC_CALL = re.compile(r"(?<![\w.>])(?:_([A-Za-z]\w*__\w+)|_?(__[a-z]\w*?__[FQ\d]\w*))(?=\()")
@@ -40,6 +41,8 @@ MAX_LISTED = 12
 def pretty_name(symbol: str) -> str:
     """`Class::method` for a mangled name, `Class::operator new` for that of an operator. A name that
     cannot be read, or a conversion to a type for which there are no words, is made an identifier."""
+    if decoded := itanium(symbol):
+        return decoded.name
     name = neutral_name(symbol)
     scope, _, method = (name or "").rpartition("::")
     if method in ("{ctor}", "{dtor}") and scope:

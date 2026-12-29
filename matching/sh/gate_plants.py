@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Callable, Mapping
 
+from arch import get_adapter
 from arch.sh_code import sweep
 from formats.elf import parse_elf_object
 from formats.sh_coff import parse_sh_coff_object
@@ -224,15 +225,30 @@ def _bound_errors() -> list[str]:
     return found
 
 
+def _padding_faults() -> list[Outcome]:
+    found = []
+    for arch, order in (("sh4_le", "little"), ("sh2_be", "big")):
+        for label, insns in (("delay", (11, 9)), ("target", (0x8901, 11, 9, 9))):
+            raw = b"".join(word.to_bytes(2, order) for word in insns)
+            trimmed = get_adapter(arch).trailing_padding(raw, nops_only=True)
+            found.append(Outcome(f"{arch} {label}", () if trimmed else ("live nop",)))
+    return found
+
+
+def _padding_controls() -> list[str]:
+    return [arch for arch, raw in (("sh4_le", "4360 0B00 0170 0900"), ("sh2_be", "6043 000B 7001 0009"))
+            if get_adapter(arch).trailing_padding(words(raw), nops_only=True) != 2]
+
+
 GATE_FAULTS: dict[str, Callable[[], list[Outcome]]] = {
     "common_symbol_storage": _common_storage,
     "undeclared_common_symbol": _undeclared_common,
     "definition_in_another_branch": _other_branch,
     "declaration_in_statement_value": _statement_values,
-    "switch_size_from_elsewhere": _foreign_bounds,
+    "branch_targets_and_switch_bounds": lambda: [*_foreign_bounds(), *_padding_faults()],
 }
 GATE_CONTROLS: dict[str, Callable[[], list[str]]] = {
     "common_symbol_storage": _storage_errors,
     "conditional_c": _c_errors,
-    "switch_size_behind_branch": _bound_errors,
+    "branch_padding_and_switch_bounds": lambda: [*_bound_errors(), *_padding_controls()],
 }

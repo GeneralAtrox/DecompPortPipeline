@@ -218,6 +218,10 @@ def _implicit_pdb_flag(job: CompileJob) -> tuple[str, ...]:
 
 def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     """Compile inside `folder`, a short temp folder, and return the object's path."""
+    if Path(job.toolchain.command[-1]).name.lower() == "shc.exe":
+        from compilers.sh2.multi_ver_bridge import run_shc_job
+
+        return run_shc_job(job, source, folder)
     token = getattr(job, "source_token", None)
     try:
         source_path, run_dir, src_arg, extra_env = stage_compile_source(job, folder, source)

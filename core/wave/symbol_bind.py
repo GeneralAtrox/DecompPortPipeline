@@ -80,7 +80,13 @@ def is_placeholder_data_symbol(name: str) -> bool:
     return bare.startswith(_PLACEHOLDER_PREFIXES)
 
 
-def parse_dtk_symbols_txt(path: str | Path) -> dict[str, set[int]]:
+def _underscore(arch: str, family: str) -> bool:
+    if arch:
+        return arch == "x86_32" or arch.startswith(("sh2", "sh4")) and family in ("", "shc")
+    return family in ("", "msvc", "icl", "shc")
+
+
+def parse_dtk_symbols_txt(path: str | Path, *, arch: str = "", family: str = "") -> dict[str, set[int]]:
     """Parse a clean-room `dtk` `symbols.txt` into `{symbol_name: {va, ...}}`."""
     resolved = assert_clean_room_path(Path(path))
     require(resolved.is_file(), f"symbols_txt does not exist: {resolved}")
@@ -95,8 +101,8 @@ def parse_dtk_symbols_txt(path: str | Path) -> dict[str, set[int]]:
         ):
             continue
         out.setdefault(name, set()).add(va)
-        # Provide C __cdecl leading-underscore alias for undecorated names.
-        if not name.startswith(("?", "_", "@")):
+        # Keep the original spelling alongside an ABI-specific C alias.
+        if _underscore(arch, family) and not name.startswith(("?", "_", "@")):
             out.setdefault("_" + name, set()).add(va)
     return out
 
@@ -106,6 +112,7 @@ def merge_cleanroom_symbols(
     *,
     symbols_txt: Sequence[str | Path] = (),
     pe_tables=None,
+    arch: str = "", family: str = "",
 ) -> dict[str, tuple[int, ...]]:
     """Merge base program symbols, `dtk` `symbols.txt`, and non-placeholder `PeTables` globals."""
     merged: dict[str, set[int]] = {}
@@ -115,7 +122,7 @@ def merge_cleanroom_symbols(
         merged.setdefault(name, set()).update(vas)
 
     for path in symbols_txt:
-        for name, vas in parse_dtk_symbols_txt(path).items():
+        for name, vas in parse_dtk_symbols_txt(path, arch=arch, family=family).items():
             merged.setdefault(name, set()).update(vas)
 
     if pe_tables is not None:
@@ -129,7 +136,7 @@ def merge_cleanroom_symbols(
             if not prop or is_placeholder_data_symbol(prop) or owner or scope in _NON_GLOBAL_SCOPES:
                 continue
             merged.setdefault(prop, set()).add(va)
-            if not prop.startswith(("?", "_", "@")):
+            if _underscore(arch, family) and not prop.startswith(("?", "_", "@")):
                 merged.setdefault("_" + prop, set()).add(va)
         for typed_key, vas in qualified_cpp_symbols(pe_tables).items():
             merged.setdefault(typed_key, set()).update(vas)
@@ -151,7 +158,7 @@ def shared_include_flags(include_dirs: Sequence[str | Path], family: str) -> tup
 _SAFE_IDENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
-def _global_ctype(hint: str, size: int) -> str:
+def _global_ctype(hint: str, size: int, ms: bool) -> str:
     h = (hint or "").lower()
     if "float" in h:
         return "float"
@@ -164,7 +171,7 @@ def _global_ctype(hint: str, size: int) -> str:
     if size == 2:
         return "unsigned short"
     if size == 8:
-        return "unsigned __int64"
+        return "unsigned __int64" if ms else "unsigned long long"
     return "unsigned int"
 
 
@@ -173,12 +180,17 @@ def emit_shared_headers(
     *,
     pe_tables=None,
     symbols_txt: Sequence[str | Path] = (),
+    family: str = "", arch: str = "",
 ) -> Path:
     """Emit minimal clean-room C++03 shared header stubs from PeTables and dtk symbols.txt.
 
     Generated headers keep `extern` declarations out of `.cpp` implementations and provide
     forward/global declarations backed by clean-room tables (excluding withdrawn ABI rows).
     """
+    if not family and arch.startswith(("sh2", "sh4")):
+        family = "shc"
+    ms = family in ("msvc", "icl") or not family and arch in ("", "x86_32")
+    cc = "__cdecl " if ms and arch in ("", "x86_32") else ""
     root = assert_clean_room_path(Path(out_dir))
     root.mkdir(parents=True, exist_ok=True)
     withdrawn = getattr(pe_tables, "withdrawn_vas", frozenset()) if pe_tables else frozenset()
@@ -213,7 +225,11 @@ def emit_shared_headers(
             if prop in seen_globs:
                 continue
             seen_globs.add(prop)
-            glob_lines.append(f'extern "C" {_global_ctype(hint, size)} {prop};')
+            kind = _global_ctype(hint, size, ms)
+            decl = f"{kind} {prop}"
+            if family == "shc" and kind == "unsigned long long":
+                decl = f"unsigned char {prop}[8]"
+            glob_lines += ["#ifdef __cplusplus", f'extern "C" {decl};', "#else", f"extern {decl};", "#endif"]
     glob_lines += ["", "#endif /* CLEANROOM_GLOBALS_INCLUDED_H */", ""]
     (root / "cleanroom_globals.h").write_text("\n".join(glob_lines), encoding="utf-8")
 
@@ -238,7 +254,10 @@ def emit_shared_headers(
             if name in seen_fns or name in seen_globs:
                 continue
             seen_fns.add(name)
-            fn_lines.append(f'#ifndef DP_DEFINE_{name}\nextern "C" int __cdecl {name}(...);\n#endif')
+            fn_lines += [
+                f"#ifndef DP_DEFINE_{name}", "#ifdef __cplusplus", f'extern "C" int {cc}{name}(...);',
+                "#else", f"extern int {cc}{name}();", "#endif", "#endif",
+            ]
     fn_lines += ["", "#endif /* CLEANROOM_FUNCS_INCLUDED_H */", ""]
     (root / "cleanroom_funcs.h").write_text("\n".join(fn_lines), encoding="utf-8")
 
