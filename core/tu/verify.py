@@ -25,6 +25,7 @@ from matching.linked_target import LinkedTarget
 from matching.msvc_sym import lookup_symbol_vas, msvc_cpp_keys
 from matching.multi_ver import CompileError, CompileJob
 
+from .win64 import check_unwind
 from .model import ProvenanceError, ProvenTu, TuFunction
 
 
@@ -162,6 +163,9 @@ def _audit(tu, unit, bound, linked, checked):
             continue
         if re.fullmatch(r"_\$E\d+", sym.name):
             allowed = sym.name in thunks
+        elif section.name in (".pdata", ".xdata") and section.index in checked and unit.arch == "x86_64":
+            prefix = "$pdata$" if section.name == ".pdata" else "$unwind$"
+            allowed = sym.storage_class == "static" and sym.name.startswith(prefix) and not sym.is_function
         elif _startup(section.name):
             allowed = section.index in checked and not any(i.section == section.name for i in tu.data_items)
         elif section.name in (".text$x", ".text$y"):
@@ -322,7 +326,12 @@ def verify_tu_object(
     reasons = []
     linked, bound = _bind(tu, linked_target, unit, reasons)
     by_item = {entry[0]: entry for entry in bound.values()}
-    checked = _totals(tu, unit, linked, bound, reasons)
+    try:
+        storage, unwind = check_unwind(tu, linked.image, unit, bound)
+    except (ValueError, KeyError, IndexError) as error:
+        reasons.append(f"Win64 unwind mismatch: {error}")
+        storage, unwind = tu, set()
+    checked = _totals(storage, unit, linked, bound, reasons) | unwind
     extras = _audit(tu, unit, bound, linked, checked)
     missing = tuple(i.name for i in (*tu.functions, *tu.data_items) if i not in by_item)
     if extras:

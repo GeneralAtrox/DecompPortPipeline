@@ -5,6 +5,7 @@ import re
 import struct
 from bisect import bisect_right
 from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 from core.cleanroom import assert_clean_room_path
@@ -199,7 +200,7 @@ def load_map_tus(map_path: Path, *, arch: str, image_base: int = 0) -> dict[str,
 _SC_WIDTH = {0xEFFE0000 + 19970605: 28, 0xEFFE0000 + 20140516: 32}
 
 
-def _contributions(msf, base):
+def _contributions(msf, base, win64=False):
     dbi = msf.stream(3)
     records, count, layout, _, debug = _old_or_new_dbi(dbi)
     start, fixed, length = layout[:3]
@@ -220,6 +221,7 @@ def _contributions(msf, base):
     if not width or (len(sc) - 4) % width:
         raise ProvenanceError("missing or invalid DBI contributions")
     groups = defaultdict(list)
+    comdats = {}
     for at in range(4, len(sc), width):
         segment, offset, size, flags, module = struct.unpack_from("<H2xiiIH", sc, at)
         if not size:
@@ -230,11 +232,17 @@ def _contributions(msf, base):
         if min(offset, size) < 0 or offset + size > extent:
             raise ProvenanceError("DBI contribution outside image section")
         va = base + rva + offset
-        groups[module].append(_span(section, va, va + size, flags))
+        span = _span(section, va, va + size, flags)
+        groups[module].append(span)
+        if win64 and span.executable and flags & 0x1000:
+            comdats[segment, offset] = size
     contributions, groups = groups, {}
     names = Counter(modules[i][0] for i in contributions)
     types = TypeTable(msf.stream(2))
     joined = _Symbols(types)
+    folded = []
+    pooled = [p for i, spans in contributions.items() if win64 and modules[i][0] in ("* CIL *", "* Linker *")
+              for p in spans if not p.executable]
     for i, spans in contributions.items():
         name, stream, size, obj = modules[i]
         if names[name] > 1:
@@ -250,8 +258,6 @@ def _contributions(msf, base):
             # before that join can hide a second claimant at the same address.
             symbols = _Symbols(types)
             symbols.read(msf.stream(stream)[:size], 4, name)
-            joined.procs.update(symbols.procs)
-            joined.data.update(symbols.data)
             joined.publics.update(symbols.publics)
             for segment, offset in symbols.procs.keys() | symbols.data.keys():
                 if not 1 <= segment <= len(headers):
@@ -260,17 +266,45 @@ def _contributions(msf, base):
                 va = base + rva + offset
                 if not any(p.section == section and p.start_va <= va < p.end_va
                            for p in groups[name]):
+                    key = segment, offset
+                    if key in comdats and key in symbols.procs and key not in symbols.data:
+                        folded.append((key, symbols.procs.pop(key)))
+                        continue
+                    if key in symbols.data and key not in symbols.procs:
+                        label, length, _ = symbols.data[key]
+                        if any(p.section == section and p.start_va <= va < p.end_va
+                               and va + length <= p.end_va for p in pooled):
+                            symbols.data[key] = (label, length, "")
+                            continue
                     raise ProvenanceError(f"symbol outside DBI contribution of {name}")
+            joined.procs.update(symbols.procs)
+            joined.data.update(symbols.data)
+    # ICF aliases require a real claimant of exactly the same extent.
+    for key, alias in folded:
+        if key not in joined.procs or not joined.procs[key].size == alias.size == comdats[key]:
+            raise ProvenanceError(f"{alias.name} outside DBI contribution of {alias.unit}")
     if records < len(msf):
         joined.read(msf.stream(records), 0, "")
     index = _index(groups)
+    # The PE linker merges uninitialized input sections into .data.
+    bss = {p.start_va for spans in groups.values() for p in spans if win64 and p.bss}
+    if bss:
+        groups = {name: [replace(p, section=".bss") if p.bss and p.section == ".data" else p
+                         for p in spans] for name, spans in groups.items()}
     items, covered = defaultdict(list), set()
     # Public-only records have no size. Bound the reader's next-address
     # estimate by the contribution, never truncate a typed data or procedure record.
     public_only = {(headers[seg-1][0], base + headers[seg-1][1] + offset)
                    for seg, offset in joined.publics.keys() - joined.procs.keys() - joined.data.keys()
                    if 1 <= seg <= len(headers)}
+    # Anonymous, unsized inline tables cannot bind a COFF definition. Do not
+    # let the next-symbol heuristic invent an extent across a COMDAT boundary.
+    anonymous = {base + headers[seg-1][1] + off
+                 for (seg, off), (name, size, unit) in joined.data.items()
+                 if win64 and unit and not name and not size and headers[seg-1][0] == ".text"}
     for s in _join(joined, headers):
+        if not s.name and s.kind == "data" and base + s.va in anonymous:
+            continue
         va = base + s.va
         entries = index[s.section]
         at = bisect_right(entries, va, key=lambda row: row[0]) - 1
@@ -282,7 +316,8 @@ def _contributions(msf, base):
         size = min(s.size, end-va) if (s.section, va) in public_only else s.size
         if (s.unit and s.unit != owner) or va + size > end:
             raise ProvenanceError(f"{s.name} outside DBI contribution of {owner}")
-        items[owner].append(_item(s.name, va, size, s.section, s.kind == "func"))
+        section = ".bss" if s.section == ".data" and start in bss else s.section
+        items[owner].append(_item(s.name, va, size, section, s.kind == "func"))
         if s.kind == "func":
             covered.add((owner, s.section, start))
     for owner, spans in groups.items():
@@ -295,7 +330,7 @@ def _contributions(msf, base):
 def load_pdb_tus(pdb_path: Path, *, arch: str, image_base: int) -> dict[str, ProvenTu]:
     path = assert_clean_room_path(pdb_path)
     try:
-        groups, items = _contributions(MsfFile(path.read_bytes()), image_base)
+        groups, items = _contributions(MsfFile(path.read_bytes()), image_base, arch == "x86_64")
     except (FormatError, struct.error, IndexError) as error:
         raise ProvenanceError(str(error)) from error
     return _make(groups, items, "pdb_dbi", path, arch, image_base)
