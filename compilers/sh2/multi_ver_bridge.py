@@ -19,7 +19,14 @@ class _JobStage(Stage):
         return env
 
 
-def run_shc_job(job: CompileJob, source: bytes, folder: Path) -> Path:
+def preprocess_shc(job: CompileJob, source: bytes, folder: Path) -> bytes:
+    """Use the same staged inputs without removing the object being audited."""
+    with short_temp_dir("shc-preprocess", folder.parent) as work:
+        output = run_shc_job(job, source, work, preprocess=True)
+        return output.read_bytes()
+
+
+def run_shc_job(job: CompileJob, source: bytes, folder: Path, *, preprocess=False) -> Path:
     if getattr(job, "source_token", None) or getattr(job, "cl_dir", None) or len(job.toolchain.command) != 1:
         raise CompileError("SHC needs a native compiler and a relative work.c source")
     files = tuple(map(Path, job.toolchain.binaries))
@@ -42,7 +49,10 @@ def run_shc_job(job: CompileJob, source: bytes, folder: Path) -> Path:
         else:
             flags.append(flag.replace("{tmp}", "."))
     if not batch:
-        return _compile(job, source, _JobStage(compiler, folder, job.timeout_s, installation), flags, includes)
+        stage = _JobStage(compiler, folder, job.timeout_s, installation)
+        return _compile(job, source, stage, flags, includes, preprocess)
+    if preprocess:
+        raise CompileError("cannot preprocess a batch of SHC variants")
     # SHC accepts one output at a time. Keep successful objects even if a sibling fails.
     failure = None
     for index, path in enumerate(batch):
@@ -60,7 +70,7 @@ def run_shc_job(job: CompileJob, source: bytes, folder: Path) -> Path:
     return batch[0].with_suffix(".obj")
 
 
-def _compile(job, source, stage, flags, includes):
+def _compile(job, source, stage, flags, includes, preprocess=False):
     folder = stage.folder
     stage._write(source, {})
     for path in job.support_files:
@@ -77,15 +87,22 @@ def _compile(job, source, stage, flags, includes):
         for path in includes if path not in (".", "{tmp}")
     )
     staged = SealedText.of("work.c", stage._text(source))
+    command = stage._command(flags)
+    if preprocess:
+        command[-1] = "-preprocessor=work.i"
     try:
-        code, log = stage._run(stage._command(flags))
+        code, log = stage._run(command)
     finally:
         staged.verify(folder)
         for text in sealed:
             text.verify(folder)
+        # Wave audits the original seals again after SHC's CRLF copies pass.
+        for original, copy in zip(job.sealed_files, sealed):
+            if original.data != copy.data:
+                original.write(folder)
     if is_crash(code):
         raise CompilerUnavailable(f"SHC crashed: exit code {code:#x}")
-    obj = folder / "work.obj"
+    obj = folder / ("work.i" if preprocess else "work.obj")
     if code or not obj.is_file():
         raise CompileError(f"SHC exit code {code}: {log}", log)
     return obj

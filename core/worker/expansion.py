@@ -55,6 +55,9 @@ class _Places:
     def __init__(self, job, folder: Path, headers: Sequence[Path]) -> None:
         self.is_wibo = is_wibo_toolchain(getattr(job, "toolchain", None))
         source_path, run_dir, _src_arg, extra_env = planned_source_layout(job, folder)
+        if Path(job.toolchain.command[-1]).name.lower() == "shc.exe":
+            # The SHC bridge stages work.c even for a generic work.cpp job.
+            source_path = folder / "work.c"
         self.base = run_dir
         self.env = compiler_environment(job, folder, extra_env)
         self.shown = shown_folders(self.env)
@@ -171,7 +174,12 @@ def _expanded(job, source: bytes, folder: Path, places: _Places, plain: bytes = 
     source without the `#line` of `aligned`, for which CodeWarrior would list it as a header."""
     name = Path(job.toolchain.command[-1]).name.lower()
     is_mwcc = name in ("mwcceppc.exe", "mwccps2.exe", "mwccmips.exe")
-    written, error = preprocessed(job, source, folder, PREPROCESS[name])
+    if name == "shc.exe":
+        from compilers.sh2.multi_ver_bridge import preprocess_shc
+
+        written, error = preprocess_shc(job, source, folder), ""
+    else:
+        written, error = preprocessed(job, source, folder, PREPROCESS[name])
     if is_mwcc and not error:
         listed, error = preprocessed(job, plain or source, folder, "-M")
         _check_reads(listed, places)
@@ -253,7 +261,12 @@ def expansion_refusal(
     object of that, compiled as `aligned` with the source. Only what differs from them is judged,
     and all else that they declare has to stay. `is_proven` is for `extra_definition`."""
     name = Path(job.toolchain.command[-1]).name.lower()
-    if name not in PREPROCESS:
+    if name == "shc.exe":
+        from compilers.sh2.drivers import dreamcast_profile
+
+        if not dreamcast_profile("shc", job.flags):
+            return f"{name} cannot show what the macros become"
+    elif name not in PREPROCESS:
         return f"{name} cannot show what the macros become"
     if why := place_refusal(source, baseline_source):
         return why

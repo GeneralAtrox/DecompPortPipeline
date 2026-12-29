@@ -290,8 +290,10 @@ def _source_audit(source, job, policy, headers, root, unit, bound):
     if why := source_escape(source) or policy_refusal(source, policy):
         return why
     if Path(job.toolchain.command[-1]).name.lower() == "shc.exe":
-        # Legacy SHC versions lack a standalone macro listing. Audit the supplied text directly.
-        return own_definition(unit, "", [(True, source)], targets=bound)
+        from compilers.sh2.drivers import dreamcast_profile
+
+        if not dreamcast_profile("shc", job.flags):
+            return own_definition(unit, "", [(True, source)], targets=bound)
     with short_temp_dir("tu", root) as folder:
         for path in job.support_files:
             shutil.copyfile(assert_clean_room_path(path), folder / path.name)

@@ -139,6 +139,15 @@ def test_real_shc(version):
         assert re.fullmatch("dp-[0-9a-f]{8}", folder.name)
         src = b'#include "lean_context.h"\nint foo(int x) { return x + STEP; }\n'
         made = load_object(run_compiler(job, src, folder)).slice_symbol("foo")
+        header.verify(folder)
+        if made.arch == "sh4_le":
+            from core.worker.expansion import expansion_refusal
+
+            assert expansion_refusal(job, src, folder) is None
+            hidden = SealedText.of("lean_context.h", "#define STEP __asm\n")
+            bad = replace(job, sealed_files=(hidden,))
+            assert "inline assembler" in expansion_refusal(bad, src, folder)
+            header.verify(folder)
         nop = bytes.fromhex("0900" if made.arch == "sh4_le" else "0009")
         raw = made.raw_bytes + nop
         trim = get_adapter(made.arch).trailing_padding(raw, nops_only=True)
@@ -151,6 +160,52 @@ def test_real_shc(version):
     assert backend.compile_one(variants[0]).slice_symbol("foo").raw_bytes == made.raw_bytes
     first, second = backend.compile_each(variants)
     assert first.slice_symbol("foo").raw_bytes != second.slice_symbol("foo").raw_bytes
+
+
+def test_sh4_manifest_pool_and_delay_slot(tmp_path):
+    from core.tu import load_sh_manifest_tus, verify_tu_object
+    from formats import load_flat_image
+    from matching.linked_target import LinkedTarget
+
+    cc, reason = drivers.find_compiler("shc_5.1_r04")
+    if not cc:
+        pytest.skip(reason)
+    flags = cc.dreamcast_flags()
+    job = CompileJob(Toolchain(cc.files), compile_flags(flags, "shc"), "", None)
+    src = (b"void quiet(void){}\nconst int mark=23; int seed=17; int spare;\n"
+           b"int value(void){return 0x12345678;}\n")
+    with short_temp_dir("sh4-unit") as folder:
+        obj = load_object(run_compiler(job, src, folder))
+    base = 0x8C010000
+    image = tmp_path / "image.bin"
+    raw = bytes.fromhex("0b000900 01d00b00 09000900 78563412 17000000 11000000 00000000")
+    image.write_bytes(raw)
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/group.c").write_bytes(src)
+    (tmp_path / "include").mkdir()
+    unit = dict(source="group.c", va_start=base, va_end=base+16,
+                functions=[dict(name="quiet", va=base, size=4), dict(name="value", va=base+4, size=12)],
+                rodata_va=base+16, rodata_size=4, data_va=base+20, data_size=4, bss_va=base+24, bss_size=4)
+    symbols = dict(mark=base+16, seed=base+20, spare=base+24)
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps(dict(arch="sh4_le", image=image.name, base_va=base, symbols=symbols,
+                                    compiler=dict(id=cc.compiler_id, flags=flags), units=[unit])))
+    tu = load_sh_manifest_tus(path)["group.c"]
+
+    def verify(source=src, compiler=job):
+        linked = LinkedTarget(load_flat_image(image, base, arch="sh4_le"), symbols)
+        return verify_tu_object(tu, linked, obj, source=source, job=compiler)
+
+    assert verify().verified
+    header = SealedText.of("lean_context.h", "#define WORD __asm\n")
+    bad = b'#include "lean_context.h"\n' + src.replace(b"0x12345678", b"WORD")
+    assert "inline assembler" in verify(bad, replace(job, sealed_files=(header,))).policy_reason
+    for offset in (2, 12):
+        fault = bytearray(raw)
+        fault[offset] ^= 1
+        image.write_bytes(fault)
+        report = verify()
+        assert not report.verified and any("byte mismatch" in why for why in report.reasons)
 
 
 @pytest.mark.parametrize("changed", ["lean_context.h", "work.c"])
