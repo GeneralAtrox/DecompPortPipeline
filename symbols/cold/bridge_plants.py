@@ -19,7 +19,7 @@ from core.worker.sandbox import CheckResult
 from symbols.cold.bridge import _eligible, _guarded, cold_header_requests, seed_cold_headers
 from symbols.cold.emit import emit_cold_header
 from symbols.plant_report import PlantReport, judge_plants
-from symbols.readers.debug_fixtures import DATA_VA, image, msvc_rtti_program
+from symbols.readers.debug_fixtures import CODE_VA, DATA_VA, image, msvc_rtti_program
 
 
 def target():
@@ -54,7 +54,7 @@ class _Scores(WaveProof):
     """Inject compile outcomes only. Keep the real candidate selection and decision."""
     def _trial(self, caller, trial, snapshot, types, deadline):
         return {b"broken": CheckResult(0), b"exact": CheckResult(1, verified=True),
-                b"better": CheckResult(.8, compared=True)}[caller.source]
+                b"better": CheckResult(.8, compared=True)}[caller.source.split(b"(")[0]]
 
 
 def _trial_plants(root, faults, controls):
@@ -74,11 +74,12 @@ def _trial_plants(root, faults, controls):
         faults["packed offset"] = True
 
     ref = "C", 8, "int", 4
-    callers = tuple(Caller(n, b"better", (), .5, references=(ref,)) for n in ("a", "b"))
+    body = b"(C *p) { return p->magic; }"
+    callers = tuple(Caller(n, b"better" + body, (), .5, references=(ref,)) for n in ("a", "b"))
 
     def takes(candidate, others):
         proof = _Scores(lambda *_: None, others, specs={"fetch": _Packet()}, defines={},
-                        parent=parent, pending={("fetch", "C", 8): candidate})
+                        parent=parent, members={ref: "magic"}, pending={("fetch", "C", 8): candidate + body})
         try:
             proof.corroborate(parent, [("fetch", ref)], perf_counter() + 10)
         except ChangeRefused:
@@ -114,7 +115,8 @@ def run_cold_bridge_plants() -> PlantReport:
         controls["editable seed"] = (one.has_rtti and one.size_source == "alloc" and one.size == 16
                                      and "pad_0x04[4]" in header and "field_0x08;" in header
                                      and "#pragma pack" not in header and "magic;" in edited.text
-                                     and edited.removed == "field_0x08" and len(change.evidence) == 2)
+                                     and edited.removed == "field_0x08" and len(change.evidence) == 1
+                                     and int(change.evidence[0].va, 16) == CODE_VA)
 
         def render(cls):
             return emit_cold_header([replace(cls, fields=_guarded(cls, 2))], placeholder_compatible=True)
@@ -129,8 +131,19 @@ def run_cold_bridge_plants() -> PlantReport:
         dominant = replace(field, seen=6)
         clear = replace(one, observations=(dominant, replace(field, size=2, type_name="uint16_t")))
         controls["dominant access"] = bool(requests(clear)) and "field_0x08" in render(clear)
-        lower = render(replace(one, size_source="access"))
-        faults["access tail"] = "pad_0x0c" in lower or "sizeof" in lower
+        # Two virtual methods load [ecx+8], then dereference [eax+4]. No allocation.
+        method = bytes.fromhex("8b4108 8b5004 c3")
+        data = bytearray(binary.sections[1].data)
+        data[0x84:0x88] = (CODE_VA + len(method)).to_bytes(4, "little")
+        lower = seed_cold_headers(image(method * 2, bytes(data)), root / "lower", build_id="V1")
+        cls, = lower.program.classes
+        text = lower.path.read_text()
+        faults["access closes class"] = _eligible(cls, binary) or "struct Foo {" in text
+        controls["forward declaration"] = cls.size_source == "access" and "struct Foo;" in text
+        controls["dereferenced pointer"] = (
+            [(f.offset, f.size, f.type_name, len(f.witnesses)) for f in _guarded(cls, 2)]
+            == [(8, 4, "void*", 2)]
+        )
         table, = one.tables
         ambiguous = replace(one, has_rtti=False, tables=(table, replace(table, va=table.va + 4)))
         faults["unproved table merge"] = _eligible(ambiguous, binary)

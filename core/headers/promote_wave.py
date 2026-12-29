@@ -7,13 +7,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from compilers.registry import load_registry
-from core.cxx.c_phases import plain_text
+from core.cxx.c_phases import code_readings
 from core.cleanroom import assert_clean_room_path
 from core.codec import decode_b64, require
 from core.filelock import FileLock, atomic_write_bytes, read_json, write_json
 from core.headers.access_decode import instruction
 from core.headers.compile import flag_defines, redirect
 from core.headers.declaration import ChangeRefused
+from core.headers.parse import Macro, preprocess
 from core.headers.promotion import Caller, PromotionProof
 from core.headers.requests import BatchResult, apply_batch_canary, list_requests
 from core.headers.snapshot import assert_intact, frozen, load_snapshot, snapshot_root
@@ -84,6 +85,62 @@ def harvest_callers(root, specs):
         yield Caller(name, source, tuple(b.job for b in spec.sealed_builds()), ratio, closed)
 
 
+_UNEVALUATED = re.compile(r"\b(?:sizeof|(?:__builtin_)?offsetof|decltype|alignof|__alignof|noexcept|typeid)\b")
+
+
+def _evaluated(text):
+    """Blank balanced unevaluated operands, including nested casts and calls."""
+    parts, start = [], 0
+    for match in _UNEVALUATED.finditer(text):
+        if match.start() < start:
+            continue
+        parts.append(text[start:match.start()])
+        start = match.end()
+        while start < len(text) and text[start].isspace():
+            start += 1
+        if text[start:start + 1] != "(":
+            # Unparenthesized sizeof can consume an entire postfix expression.
+            end = text.find(";", start)
+            start = len(text) if end == -1 else end
+            continue
+        depth = 1
+        start += 1
+        while depth and start < len(text):
+            depth += (text[start] == "(") - (text[start] == ")")
+            start += 1
+    return " 0 ".join([*parts, text[start:]])
+
+
+def _uses_member(source, owner, member, defines):
+    """Require a direct access on a typed receiver in every lexical reading."""
+    if member.encode() not in source and b"\\" not in source and b"??/" not in source:
+        return False
+    target = re.escape(owner)
+    declaration = re.compile(rf"\b{target}\b(?:\s*(?:const\b|volatile\b|[*&]))*\s*([A-Za-z_]\w*)")
+    access = re.compile(rf"\b(\w+)\s*(?:->|\.)\s*{re.escape(member)}\b")
+    for text in code_readings(source):
+        if "#" in text:
+            macros = {name: Macro(name, None, value) for name, value in defines.items()}
+            active = preprocess(text, macros, lambda _: None)
+            if member in active.macros or member in macros:
+                return False
+            text = active.code
+        text = _evaluated(text)
+        receivers = {m[1] for m in declaration.finditer(text)}
+        if re.search(rf"\b{target}\s*::\s*\w+\s*\(", text):
+            receivers.add("this")
+        for match in access.finditer(text):
+            if match[1] not in receivers:
+                continue
+            prefix = text[:match.start()].rstrip()
+            if prefix.endswith((".", "->", "::")) or re.search(r"(?:&|\(\s*void\s*\))[\s(]*$", prefix):
+                continue
+            break
+        else:
+            return False
+    return bool(source)
+
+
 @dataclass(frozen=True, kw_only=True)
 class WaveProof(PromotionProof):
     """Use the linked-image verifier and sealed context used by the next wave."""
@@ -94,17 +151,37 @@ class WaveProof(PromotionProof):
     members: dict = field(default_factory=dict)
 
     def evidence(self, request, edit, values):
+        spec = self.specs.get(request.function)
+        if spec is None:
+            raise ChangeRefused(f"missing packet for {request.function}")
+        for entry in request.evidence:
+            va = int(entry.va, 16)
+            if not any(b.job.build_id.split("/")[0] == entry.build_id
+                       and b.va <= va < b.va + b.size for b in spec.builds):
+                raise ChangeRefused(f"evidence outside {request.function} at {entry.build_id}:{entry.va}")
         ref = super().evidence(request, edit, values)
+        # edit_header already parsed the proposed declarator, including arrays
+        # and function pointers. Never guess the name from the final token.
         self.members[ref] = next(iter(edit.fields))
         return ref
 
+    def _uses(self, source, ref):
+        member = self.members.get(ref)
+        return bool(member and _uses_member(source, ref[0], member, self.defines))
+
     def _candidates(self, wanted):
         # Always recheck published sources, even if their function has a pending edit.
-        yield from ((c, (), False) for c in self.callers if c.matched)
+        for caller in self.callers:
+            if caller.matched:
+                refs = {ref for name, ref in wanted if name == caller.function
+                        and (name, *ref[:2]) not in self.pending and self._uses(caller.source, ref)}
+                yield caller, refs, False
         best = {c.function: c for c in self.callers}
         for name, ref in wanted:
             key = name, *ref[:2]
             if key in self.pending:
+                if not self._uses(self.pending[key], ref):
+                    raise ChangeRefused(f"invalid member access for {name}")
                 spec = self.specs.get(name)
                 if not spec:
                     raise ChangeRefused(f"missing packet for {name}")
@@ -118,14 +195,8 @@ class WaveProof(PromotionProof):
             for name, ref in wanted:
                 if (caller.function, *ref[:2]) in self.pending:
                     continue
-                if caller.function == name or ref in caller.references:
+                if self._uses(caller.source, ref):
                     refs.add(ref)
-                elif member := self.members.get(ref):
-                    # Limit secondary compiles to ledger sources using this type and member.
-                    text = plain_text(caller.source.decode("utf-8", "replace"))
-                    if (re.search(r"\b" + re.escape(ref[0]) + r"\b", text)
-                            and re.search(r"(?:->|\.)\s*" + re.escape(member) + r"\b", text)):
-                        refs.add(ref)
             if refs:
                 yield caller, refs, False
 
@@ -163,9 +234,6 @@ class WaveProof(PromotionProof):
                 not result.compared or result.match_ratio < caller.ratio or result.lint_rejected
             ):
                 raise ChangeRefused(f"pending caller failed or regressed: {name}")
-            if caller.matched:
-                needed -= {(fn, ref) for fn, ref in needed if fn == name
-                           and (fn, *ref[:2]) not in self.pending}
             if result.verified:
                 needed.difference_update((name, ref) for ref in refs)
             if result.match_ratio > caller.ratio and not result.lint_rejected:

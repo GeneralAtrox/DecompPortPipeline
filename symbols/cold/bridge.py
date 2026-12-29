@@ -26,7 +26,7 @@ class ColdSeedResult:
 
 
 def _eligible(one, image):
-    if not one.size or not (one.has_rtti or one.size_source == "alloc"):
+    if not one.size or one.size_source != "alloc":
         return False
     if any(at < 0 or at % 4 or at + 4 > one.size for at in one.vptrs):
         return False
@@ -112,14 +112,15 @@ def seed_cold_headers(image, out_dir, *, build_id, min_callers=2, header_roots=(
     kept = []
     for one in program.classes:
         name = names[one.name]
-        if not _eligible(one, image) or not name.isascii():
+        if not name.isascii():
             continue
         if any(Path(d.file) != path for d in existing.types.get(name, ())):
             continue
         # A flat declaration cannot silently merge vtables or impose an inferred base size.
-        fields = _guarded(one, min_callers)
-        if fields or one.tables or one.size_source == "alloc":
-            kept.append(replace(one, name=name, bases=(), fields=fields))
+        if _eligible(one, image):
+            kept.append(replace(one, name=name, bases=(), fields=_guarded(one, min_callers)))
+        elif one.has_rtti and one.size_source == "access":
+            kept.append(replace(one, name=name, bases=(), fields=()))
     if not kept:
         return ColdSeedResult(program=program)
     header = emit_cold_header(kept, placeholder_compatible=True)
@@ -160,6 +161,6 @@ def cold_header_requests(program, image, *, build_id, existing_types: HeaderTree
             requests.append(HeaderChangeRequest(
                 f"cold-{build_id}-{wave_id}-{name}-{offset}", Path(decl.file).stem,
                 function, "add_struct_field", name, proposed,
-                tuple(entry for _, entry in evidence.values()), offset,
+                tuple(entry for owner, entry in evidence.values() if owner == fn), offset,
             ))
     return requests

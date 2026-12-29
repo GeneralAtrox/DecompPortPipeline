@@ -160,6 +160,10 @@ def _placeholders(classes: Sequence[ColdClass]) -> str:
     names = identifiers(classes)
     lines = [PRELUDE]
     for one in classes:
+        if one.size_source != "alloc":
+            if one.has_rtti:
+                lines.append(f"struct {names[one.name]};")
+            continue
         lines.append(f"struct {names[one.name]} {{")
         at = 0
 
@@ -176,14 +180,12 @@ def _placeholders(classes: Sequence[ColdClass]) -> str:
                 continue
             pad(pos)
             at = pos
-            if (field.type_name == "object" or pos % field.size
-                    or one.size_source == "alloc" and one.size % field.size):
+            if field.type_name == "object" or pos % field.size or one.size % field.size:
                 pad(field.end)
             else:
                 lines.append(f"    {field.type_name} field_0x{pos:02x}; /* 0x{pos:02x} */")
             at = field.end
-        if one.size_source == "alloc":
-            pad(one.size)
+        pad(one.size)
         lines.extend(["};", ""])
     return "\n".join(lines)
 
@@ -194,9 +196,9 @@ def emit_cold_header(
 ) -> str:
     """Declarations of `classes`, bases first. Classes that nothing is known of are left out.
     The members are packed, since a `double` may lie where Visual C++ would not put one."""
-    kept = [one for one in ordered(classes) if one.size]
     if placeholder_compatible:
-        return _placeholders(kept)
+        return _placeholders(ordered(classes))
+    kept = [one for one in ordered(classes) if one.size]
     by_name, names = classes_by(kept), identifiers(kept)
     lines = [PRELUDE, "#pragma pack(push, 1)", ""]
     for one in kept:

@@ -76,7 +76,8 @@ class Draft:
 
     def observations(self):
         for (at, kind), count in self.evidence.items():
-            yield ColdField(at, WIDTHS[kind], _TYPES[kind], count, at in self.indexed,
+            pointer = kind == "i4" and at % 4 == 0 and at in self.pointers
+            yield ColdField(at, WIDTHS[kind], "void*" if pointer else _TYPES[kind], count, at in self.indexed,
                             self.witnesses.get((at, kind), ()))
 
     def resolved(self, field):

@@ -95,7 +95,8 @@ def test_real_staged_worker(work, capsys, broken):
     result = promote_wave(path)
     assert verify_snapshot_intact(spec.snapshot)
     if broken:
-        assert not result.passed and "pending caller failed" in result.staged["magic"], result
+        assert not result.passed and "pending caller failed" in result.rejected["magic"], result
+        assert list_requests(work)[0].status == "rejected"
         assert not (spec.snapshot.parent / "wave-002").exists()
     else:
         assert result.passed and result.snapshot.name == "wave-002", result

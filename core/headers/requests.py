@@ -245,10 +245,15 @@ def apply_batch_canary(
                 if key in applied or key in conflicts:
                     del staged[key]
                 elif key in rejected:
-                    if rejected[key].startswith("matched caller regressed:"):
-                        del staged[key]
-                    else:
+                    reason = rejected[key]
+                    # A standalone decoder trial without a submitted source can be
+                    # retried with new proof. Host wave evidence is authoritative.
+                    provisional = (type(proof) is PromotionProof and known[key].pending_source_b64 is None
+                                   and reason.startswith("unverified field access"))
+                    if provisional or reason.startswith(("caller proof missing", "awaiting binary and caller proof")):
                         staged[key] = rejected.pop(key)
+                    else:
+                        del staged[key]
         except Exception:
             _refuse_damaged(folder, before.result(), made)  # this tells more
             raise

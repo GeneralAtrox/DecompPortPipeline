@@ -238,3 +238,83 @@ def test_console_hidden_slot_and_size(work, kind, decl, offset):
     assert not result.passed and result.rejected
     if decl == "double wide":
         assert "sizeof(P)" in result.rejected["bad"]
+
+
+def test_staged_member_proof_and_retry(work, monkeypatch):
+    from types import SimpleNamespace
+
+    from core.headers.mock import mock_compiler
+    from core.headers.promote_wave import WaveProof
+    from core.headers.requests import apply_batch_canary
+    from core.headers.snapshot import PchSource
+    from core.worker.sandbox import CheckResult
+
+    inc = work / "inc"
+    inc.mkdir()
+    (inc / "Item.h").write_text("struct Item { int a; int field_0x04; };\n")
+    sources = [PchSource(mock_compiler(work, "V1", inc, "Item.h"), "mock")]
+    parent = create_snapshot(work, "wave-001", [inc], sources)
+    read = instruction({"V1": image("x86_32", "8b4104c3 8b4104c3")})
+    build = SimpleNamespace(job=SimpleNamespace(build_id="V1"), va=0x1000, size=4)
+    spec = SimpleNamespace(builds=(build,), sealed_builds=lambda: (build,))
+    evidence = ChangeEvidence("V1", "0x1000", read("V1", 0x1000).insn)
+
+    def verify(self, caller, *args):
+        if b"missing" in caller.source:
+            return CheckResult(0)
+        return CheckResult(1, verified=True)
+
+    monkeypatch.setattr(WaveProof, "_trial", verify)
+
+    def submit(key, body, *, entries=(evidence,), function="fetch"):
+        decl = "int magic" if key == "good" else "float wrong_float"
+        change = replace(request(key, decl, "0x4", "Item"), function=function, evidence=entries)
+        source = f"int fetch(Item *p) {{ {body} }}".encode()
+        enqueue_request(work, change, pending_source=source)
+        pending = {(function, "Item", 4): source}
+        proof = WaveProof(read, specs={"fetch": spec}, parent=parent, defines={}, pending=pending)
+        return apply_batch_canary(work, parent, sources, proof=proof)
+
+    fake = "(void)sizeof(((Item*)0)->wrong_float); return 0;"
+    outside = replace(evidence, va="0x1004")
+    assert "outside" in submit("foreign", fake, entries=(evidence, outside)).rejected["foreign"]
+    assert "missing packet" in submit("unknown", fake, function="unknown").rejected["unknown"]
+    forged = replace(evidence, insn="different")
+    assert "unverified field access" in submit("forged", fake, entries=(forged,)).rejected["forged"]
+    for key, body in (("size", fake), ("raw", "return *(unsigned*)((char*)p + 4);"),
+                      ("offset", "return offsetof(Item, wrong_float);"),
+                      ("nested", "return sizeof((p->wrong_float));"),
+                      ("disabled", "\n#if 0\nreturn p->wrong_float;\n#endif\nreturn 0;"),
+                      ("discard", "(void)p->wrong_float; return 0;"),
+                      ("literal", '/* p->wrong_float */ return !!"p->wrong_float";'),
+                      ("cast", "return *(unsigned*)&p->wrong_float;"),
+                      ("other", "Other *q; return q->wrong_float;")):
+        assert "invalid member access" in submit(key, body).rejected[key]
+    result = submit("bad", "return p->wrong_float + p->missing;")
+    assert "pending caller failed or regressed" in result.rejected["bad"]
+    assert all(item.status == "rejected" for item in list_requests(work))
+    result = submit("good", "return p->magic;")
+    assert result.applied == ("good",) and not result.conflicts
+    assert "int magic;" in (result.snapshot / "headers/inc/Item.h").read_text()
+
+
+def test_matched_caller_must_use_proposed_member(work, monkeypatch):
+    from core.headers.declaration import ChangeRefused
+    from core.headers.promote_wave import WaveProof
+    from core.headers.promotion import Caller
+    from core.worker.sandbox import CheckResult
+
+    inc = work / "inc"
+    inc.mkdir()
+    (inc / "Item.h").write_text("struct Item { int magic; };")
+    parent = create_snapshot(work, "wave-001", [inc], [])
+    ref = ("Item", 0, "int", 4)
+    monkeypatch.setattr(WaveProof, "_trial", lambda *_: CheckResult(1, verified=True))
+    for expr in ("sizeof(p->magic)", "*(int*)p", "p->magic"):
+        caller = Caller("fetch", f"int fetch(Item *p) {{ return {expr}; }}".encode(), (), 1, matched=True)
+        proof = WaveProof(None, (caller,), specs={}, parent=parent, defines={}, members={ref: "magic"})
+        if expr == "p->magic":
+            proof.corroborate(parent, [("fetch", ref)], float("inf"))
+        else:
+            with pytest.raises(ChangeRefused, match="caller proof missing"):
+                proof.corroborate(parent, [("fetch", ref)], float("inf"))
