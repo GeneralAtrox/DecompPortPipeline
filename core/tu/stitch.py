@@ -22,6 +22,7 @@ from matching.linked_target import LinkedTarget
 from matching.msvc_sym import msvc_cpp_keys
 from matching.multi_ver import CompileError, CompileJob, run_compiler
 
+from .inputs import check_inputs
 from .model import ProvenTu
 from .preamble import StitchConflictError, StitchInput, assemble_tu_source
 from .verify import TuVerifyReport, verify_tu_object
@@ -177,12 +178,13 @@ def stitch_proven_tu(
         if review_lint and (hits := check_source_lint(text)):
             return replace(report, reasons=(f"review lint: {len(hits)} hits",))
     try:
+        check_inputs(job, source, headers)
         with short_temp_dir("stitch", temp_root) as folder:
             unit = load_object(run_compiler(job, source, folder), job.build_id)
         verified = verify_tu_object(tu, linked_target, unit, source=source, job=job,
                                     policy=policy, headers=headers, temp_root=temp_root,
                                     indexed=indexed, review_lint=review_lint)
-    except (CompileError, FormatError) as error:
+    except (CompileError, FormatError, OSError, ValueError) as error:
         detail = getattr(error, "output", "") or str(error)
         return replace(report, reasons=(f"{type(error).__name__}: {detail}",))
     if verified.verified and output_path is not None:

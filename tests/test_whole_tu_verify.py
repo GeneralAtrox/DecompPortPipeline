@@ -111,7 +111,12 @@ def test_map_va_is_already_absolute(work):
     path.write_text(path.read_text() + " Static symbols\n 0001:00000002 _s 00401002 f a.obj\n")
     tu = load_map_tus(path, arch="x86_32", image_base=0x400000)["a.obj"]
     assert tu.functions[0] == TuFunction("_f", 0x401000, 2)
-    path.write_text(path.read_text() + " 0001:00000002 _other 00401002 f\n")
+    valid = path.read_text()
+    for kind in (".text CODE", ".data DATA", ".bss BSS"):
+        path.write_text(valid + f" 0002:00000000 00000004H {kind}\n")
+        with pytest.raises(ProvenanceError):
+            load_map_tus(path, arch="x86_32")
+    path.write_text(valid + " 0001:00000002 _other 00401002 f\n")
     with pytest.raises(ProvenanceError):
         load_map_tus(path, arch="x86_32")
 
@@ -305,6 +310,12 @@ def test_msvc_coff_and_expansion(work):
     linked = LinkedTarget(image)
     report = verify_tu_object(tu, linked, obj, source=source, job=job)
     assert report.verified, report.reasons
+    from core.worker.policy import SourcePolicy
+    permissive = SourcePolicy(allow_tu_local_inline=True)
+    helper = b"static __inline int local(void){return 1;}\n"
+    assert verify_tu_object(tu, linked, obj, source=source+helper, job=job).policy_reason
+    assert verify_tu_object(tu, linked, obj, source=source+helper, job=job, policy=permissive).verified
+    assert verify_tu_object(tu, linked, obj, source=source+helper[7:], job=job, policy=permissive).policy_reason
     padded = source.replace(b"int count=3;", b"char g_char=2; int g_global=42;")
     compiled = load_object(run_compiler(job, padded, work))
     data = replace(image.sections[1], data=struct.pack("<II", 2, 42), size=8)
@@ -375,6 +386,8 @@ def test_source_drivers(work, monkeypatch):
         return type("Result", (), {"returncode": 0})
 
     monkeypatch.setattr(SandboxExec, "run", preprocess)
+    monkeypatch.setattr("compilers.sh2.multi_ver_bridge.preprocess_shc",
+                        lambda job, source, folder: b'#line 1 "work.c"\n' + source)
     for driver in ("gcc.exe", "shc.exe"):
         job = CompileJob(Toolchain((work / driver,)), ("-c", "{src}", "-o", "{obj}"), "",
                          target.image.slice_va(4096, 4, "first"), source_name="work.c")

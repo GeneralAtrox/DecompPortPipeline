@@ -160,6 +160,20 @@ def _check_map(lines, symbols):
                 starts.add(candidates[0])
     if not seen or starts != owners.keys() or any(len(names) != 1 for names in owners.values()):
         raise ProvenanceError("need static symbols and per-object contribution bounds")
+    for seg, start, end, section in chunks:
+        if start == end or section.startswith((".debug", ".stab", ".zdebug")):
+            continue
+        if (seg, start, end, section) not in owners:
+            raise ProvenanceError(f"unattributed map chunk {section}")
+        base = bases[seg]
+        cursor = base + start
+        for row in sorted((s for s in symbols if s.section == section and
+                           cursor <= s.va < base + end), key=lambda s: s.va):
+            if row.va != cursor:
+                raise ProvenanceError(f"ambiguous map coverage in {section}")
+            cursor += row.size
+        if cursor != base + end:
+            raise ProvenanceError(f"incomplete map coverage in {section}")
     for s in symbols:
         if not any(s.unit in names and s.section == section and
                    bases[seg] + start <= s.va < s.va + s.size <= bases[seg] + end
@@ -200,7 +214,7 @@ def load_map_tus(map_path: Path, *, arch: str, image_base: int = 0) -> dict[str,
 _SC_WIDTH = {0xEFFE0000 + 19970605: 28, 0xEFFE0000 + 20140516: 32}
 
 
-def _contributions(msf, base, win64=False):
+def _contributions(msf, base):
     dbi = msf.stream(3)
     records, count, layout, _, debug = _old_or_new_dbi(dbi)
     start, fixed, length = layout[:3]
@@ -234,14 +248,14 @@ def _contributions(msf, base, win64=False):
         va = base + rva + offset
         span = _span(section, va, va + size, flags)
         groups[module].append(span)
-        if win64 and span.executable and flags & 0x1000:
+        if span.executable and flags & 0x1000:
             comdats[segment, offset] = size
     contributions, groups = groups, {}
     names = Counter(modules[i][0] for i in contributions)
     types = TypeTable(msf.stream(2))
     joined = _Symbols(types)
     folded = []
-    pooled = [p for i, spans in contributions.items() if win64 and modules[i][0] in ("* CIL *", "* Linker *")
+    pooled = [p for i, spans in contributions.items() if modules[i][0] in ("* CIL *", "* Linker *")
               for p in spans if not p.executable]
     for i, spans in contributions.items():
         name, stream, size, obj = modules[i]
@@ -287,7 +301,7 @@ def _contributions(msf, base, win64=False):
         joined.read(msf.stream(records), 0, "")
     index = _index(groups)
     # The PE linker merges uninitialized input sections into .data.
-    bss = {p.start_va for spans in groups.values() for p in spans if win64 and p.bss}
+    bss = {p.start_va for spans in groups.values() for p in spans if p.bss}
     if bss:
         groups = {name: [replace(p, section=".bss") if p.bss and p.section == ".data" else p
                          for p in spans] for name, spans in groups.items()}
@@ -301,7 +315,7 @@ def _contributions(msf, base, win64=False):
     # let the next-symbol heuristic invent an extent across a COMDAT boundary.
     anonymous = {base + headers[seg-1][1] + off
                  for (seg, off), (name, size, unit) in joined.data.items()
-                 if win64 and unit and not name and not size and headers[seg-1][0] == ".text"}
+                 if unit and not name and not size and headers[seg-1][0] == ".text"}
     for s in _join(joined, headers):
         if not s.name and s.kind == "data" and base + s.va in anonymous:
             continue
@@ -323,6 +337,10 @@ def _contributions(msf, base, win64=False):
     for owner, spans in groups.items():
         for span in spans:
             if span.executable and (owner, span.section, span.start_va) not in covered:
+                if owner == "* Linker *" or span.section in (".text$x", ".text$y"):
+                    # Never offer a partially attributed module to the stitcher.
+                    items.pop(owner, None)
+                    break
                 raise ProvenanceError(f"no attributed function in DBI contribution of {owner}")
     return groups, items
 
@@ -330,7 +348,7 @@ def _contributions(msf, base, win64=False):
 def load_pdb_tus(pdb_path: Path, *, arch: str, image_base: int) -> dict[str, ProvenTu]:
     path = assert_clean_room_path(pdb_path)
     try:
-        groups, items = _contributions(MsfFile(path.read_bytes()), image_base, arch == "x86_64")
+        groups, items = _contributions(MsfFile(path.read_bytes()), image_base)
     except (FormatError, struct.error, IndexError) as error:
         raise ProvenanceError(str(error)) from error
     return _make(groups, items, "pdb_dbi", path, arch, image_base)

@@ -21,7 +21,7 @@ def _data(name, segment, offset):
     return pack("<HH", 2 + len(body), 0x110C) + body
 
 
-def _linked_pdb(path, fault):
+def _linked_pdb(path, fault, arch="x86_64"):
     msf = MsfFile(_pdb(False))
     streams = [msf.stream(i) for i in range(len(msf))]
     dbi = bytearray(streams[3])
@@ -49,18 +49,19 @@ def _linked_pdb(path, fault):
         dbi[-12:-12] = pack("<H2xiiIH2xII", 2, offset, size, flags, owner, 0, 0)
     streams[3] = bytes(dbi)
     path.write_bytes(build_msf(streams, True))
-    return load_pdb_tus(path, arch="x86_64", image_base=BASE)
+    return load_pdb_tus(path, arch=arch, image_base=BASE)
 
 
-def test_folded_procedure_pooled_storage_and_anonymous_table(work):
+@pytest.mark.parametrize("arch", ["x86_32", "x86_64"])
+def test_folded_procedure_pooled_storage_and_anonymous_table(work, arch):
     path = work / "linked.pdb"
-    units = _linked_pdb(path, None)
+    units = _linked_pdb(path, None, arch)
     assert list(units) == ["a.obj"]
     assert units["a.obj"].functions == (TuFunction("add", TEXT+16, 32),)
     assert units["a.obj"].data_items == (TuDataItem("counter", BASE+0x2004, 4, ".bss", bss=True),)
     for fault in ("extent", "pool", "table", "comdat", "bss"):
         with pytest.raises(ProvenanceError, match="outside DBI"):
-            _linked_pdb(path, fault)
+            _linked_pdb(path, fault, arch)
 
 
 def test_whole_unwind_and_addr32nb(work):
@@ -76,7 +77,16 @@ def test_whole_unwind_and_addr32nb(work):
                   (TuFunction("f", TEXT, 3),), image_base=BASE)
     target = LinkedTarget(pe(rows=pack("<III", 0x1000, 0x1003, 0x3000)))
     assert verify_tu_object(tu, target, obj).verified
-    _, pdata, xdata = obj.sections
+    code, pdata, xdata = obj.sections
+    grouped = (replace(code, name=".text$mn"), replace(pdata, name=".pdata$f", associated_with=code.index),
+               replace(xdata, name=".xdata$f", associated_with=code.index))
+    assert verify_tu_object(tu, target, replace(obj, sections=grouped)).verified
+    directory = TuSectionSpan(".pdata", BASE+0x2000, BASE+0x200c, readonly=True)
+    assert verify_tu_object(replace(tu, sections=(*spans, directory)), target, obj).verified
+    short = replace(directory, end_va=directory.end_va-4)
+    assert not verify_tu_object(replace(tu, sections=(*spans, short)), target, obj).verified
+    broken = (*grouped[:2], replace(grouped[2], associated_with=pdata.index))
+    assert not verify_tu_object(tu, target, replace(obj, sections=broken)).verified
     for altered in (replace(xdata, data=pack("<I", 2)), replace(pdata, data=pack("<III", 0, 2, 0))):
         sections = tuple(altered if s.index == altered.index else s for s in obj.sections)
         assert not verify_tu_object(tu, target, replace(obj, sections=sections)).verified

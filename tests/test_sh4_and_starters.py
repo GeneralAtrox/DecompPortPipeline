@@ -3,6 +3,7 @@ import base64
 import json
 import re
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -200,6 +201,25 @@ def test_sh4_manifest_pool_and_delay_slot(tmp_path):
     header = SealedText.of("lean_context.h", "#define WORD __asm\n")
     bad = b'#include "lean_context.h"\n' + src.replace(b"0x12345678", b"WORD")
     assert "inline assembler" in verify(bad, replace(job, sealed_files=(header,))).policy_reason
+    for addition, reason in (
+        (b'_builtin_asm("nop");\n', "inline assembler"),
+        (b'#define PASTE(a,b) a##b\nPASTE(_a,sm)("nop");\n', "inline assembler"),
+        (b"#define HIDE static int evil(int x){return x+99;}\nHIDE\n", "another function"),
+    ):
+        assert reason in verify(addition + src).policy_reason
+    from tempfile import TemporaryDirectory
+    from core.short_root import DEFAULT_SHORT_ROOT
+
+    # This generation of SHC cannot read a dash in a literal include name.
+    with TemporaryDirectory(dir=DEFAULT_SHORT_ROOT, prefix="shc") as home:
+        outside = Path(home) / "unhashed.h"
+        outside.write_text("int unseen;\n")
+        indirect = SealedText.of("lean_context.h", f'#include "{outside.as_posix()}"\n')
+        indirect_job = replace(job, sealed_files=(indirect,))
+        indirect_src = b'#include "lean_context.h"\n' + src
+        assert "no folder" in verify(indirect_src, indirect_job).policy_reason
+        hashed = replace(indirect_job, flags=(*job.flags, "-include=" + home))
+        assert verify(indirect_src, hashed).verified
     for offset in (2, 12):
         fault = bytearray(raw)
         fault[offset] ^= 1

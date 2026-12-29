@@ -41,7 +41,7 @@ STRICT_CPP_BANNED_PRAGMAS = frozenset(
 TUNING_PRAGMAS = frozenset(
     "push pop unused peephole schedule scheduling dont_inline opt_propagation".split()
 )
-_ASM = re.compile(r"\b(?:asm|_asm|__asm|__asm__|_emit|__emit|__emit__)\b")
+_ASM = re.compile(r"\b_*(?:builtin_+)?(?:asm|emit)_*\b")
 _INSIDE = r"\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?"
 _NAKED = re.compile(rf"\b(?:__declspec|_declspec|__attribute__|__attribute){_INSIDE}\b_*naked_*\b")
 _PLACED = re.compile(

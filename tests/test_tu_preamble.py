@@ -64,8 +64,15 @@ def test_typedef_after_tag_body():
 def test_forward_both_ways(tag):
     forward, full = f"{tag} X;", f"{tag} X {{}};"
     assert stitch(forward, forward).hoisted_decls == (forward,)
-    for pair in [(forward, full), (full, forward)]:
-        assert stitch(*pair, full).hoisted_decls == (full,)
+    assert stitch(forward, full, full).hoisted_decls == (forward, full)
+    assert stitch(full, forward, full).hoisted_decls == (full,)
+
+
+def test_dependent_forward_order():
+    decls = ("struct Foo;", "struct Bar { int x; };", "struct Foo { struct Bar b; };")
+    assert stitch(*decls).hoisted_decls == decls
+    with pytest.raises(StitchConflictError):
+        stitch(*decls, "struct Foo { int y; };")
 
 
 def test_comments_and_layout():

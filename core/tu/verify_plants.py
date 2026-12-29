@@ -100,9 +100,8 @@ def _call_case(destination):
     return verify_tu_object(tu, LinkedTarget(image, {"first": {4096, 0x5000}}), unit).verified
 
 
-def _chain(executable=True, va=None):
+def _chain(executable=True, va=None, names=("_$E4", "_$E1", "_$E3", "_$E2")):
     tu, linked, unit = pointer_case(".CRT$XCU")
-    names = ("_$E4", "_$E1", "_$E3", "_$E2")
     section = SectionView(5, ".text$yc", 0, 16, 0, bytes(16), executable=executable)
     syms = tuple(SymbolDef(n, section.name, 5, i*4, i*4, 4, "static", True) for i, n in enumerate(names))
     site = unit.relocs_by_section[2][0]
@@ -113,7 +112,10 @@ def _chain(executable=True, va=None):
     startup = replace(linked.image.sections[1], data=pack("<I", 0x6000))
     body = replace(section, va=0x6000, data=pack("<4I", 0x6004, 0x6008, 0x600c, 0))
     image = replace(linked.image, sections=(linked.image.sections[0], startup, *linked.image.sections[2:], body))
-    target = LinkedTarget(image, {names[-1]: va} if va else {})
+    addresses = {name: 0x6000 + 4*i for i, name in enumerate(names) if name.startswith("?")}
+    if va:
+        addresses[names[-1]] = va
+    target = LinkedTarget(image, addresses)
     return verify_tu_object(tu, target, unit).verified
 
 
@@ -124,6 +126,9 @@ def run_tu_verify_plants() -> PlantReport:
     controls["local call"] = _call_case(4096)
     faults["same name other unit"] = _call_case(0x5000)
     controls["initializer chain"] = _chain()
+    dynamic = ("??__Eglobal@@YAXXZ", "??__Fglobal@@YAXXZ")
+    controls["dynamic initialization"] = _chain(names=dynamic)
+    faults["foreign terminator"] = _chain(va=0x5000, names=dynamic)
     faults["data thunk"] = _chain(False)
     faults["other unit thunk"] = _chain(va=0x5000)
     for tag in ("heuristic_class", "va_cluster", ""):
@@ -153,6 +158,40 @@ def run_tu_verify_plants() -> PlantReport:
     def verify(candidate, **kw):
         return verify_tu_object(tu, target, candidate, **kw).verified
 
+    for index in (1, 3):
+        section = unit.sections[index]
+        half = section.size // 2
+        item, symbol = tu.data_items[index-1], unit.symbols[index+2]
+        pair = (replace(item, size=half), replace(item, name="other", va=item.va+half, size=half))
+        proof = replace(tu, data_items=(*tu.data_items[:index-1], *pair, *tu.data_items[index:]))
+        for swap in (False, True):
+            # Move the bytes along with the names so both individual matches remain exact.
+            data = section.data[half:] + section.data[:half] if swap else section.data
+            sections = tuple(replace(s, data=data) if s == section else s for s in unit.sections)
+            syms = tuple(replace(symbol, name=i.name, size=half, offset=(j ^ swap)*half)
+                         for j, i in enumerate(pair))
+            obj = replace(unit, sections=sections, symbols=(*unit.symbols[:index+2], *syms,
+                                                            *unit.symbols[index+3:]))
+            (faults if swap else controls)["layout " + section.name] = verify_tu_object(proof, target, obj).verified
+    text = unit.sections[0]
+    a, b, c = unit.symbols[:3]
+    faults["swapped text"] = verify(replace(unit, symbols=(replace(a, offset=3), replace(b, offset=0),
+                                                          *unit.symbols[2:])))
+    padded = replace(text, size=12, data=text.data[:3]+bytes(3)+text.data[3:])
+    faults["padded text"] = verify(replace(unit, sections=(padded, *unit.sections[1:]),
+                                          symbols=(a, replace(b, offset=6), replace(c, offset=9),
+                                                   *unit.symbols[3:])))
+    tail = replace(text, size=10, data=text.data+b"!")
+    faults["text tail"] = verify_tu_object(replace(tu, provenance="pdb_dbi"), target,
+                                          replace(unit, sections=(tail, *unit.sections[1:]))).verified
+    stray = replace(text, index=5, name=".mycode")
+    label = replace(a, name="L", section=stray.name, section_index=5, storage_class="label")
+    faults["unclaimed code"] = verify(replace(unit, sections=(*unit.sections, stray),
+                                              symbols=(*unit.symbols, label)))
+    for name in (".pdata$u", ".xdata$u", ".text$x", ".text$y"):
+        eh = replace(stray, name=name, executable=name.startswith(".text"), associated_with=1)
+        controls[name] = verify(replace(unit, sections=(*unit.sections, eh)))
+        faults["orphan " + name] = verify(replace(unit, sections=(*unit.sections, replace(eh, associated_with=2))))
     bare = replace(tu, sections=tu.sections[:-1], data_items=tu.data_items[:-1])
     for name in (".bss", ".sbss", ".sbss2", ".tls$A", ".tbss", ".tdata"):
         section = replace(unit.sections[-1], name=name, size=16, bss=name.endswith("bss"))

@@ -10,13 +10,12 @@ from pathlib import Path
 from typing import Sequence
 
 from core.cleanroom import assert_clean_room_path
-from core.cxx.source_definitions import own_definition
 from core.worker.sandbox_guard import source_escape
 from symbols.win32_vtable import Win32Tables
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
 from core.wave.lint_gate import check_source_lint
-from core.worker.expansion import _expanded, _Places, expansion_refusal
+from core.worker.expansion import expansion_refusal
 from core.worker.policy import STRICT, SourcePolicy, policy_refusal
 from formats import ObjectUnit
 from formats.base import SymbolDef
@@ -25,6 +24,8 @@ from matching.linked_target import LinkedTarget
 from matching.msvc_sym import lookup_symbol_vas, msvc_cpp_keys
 from matching.multi_ver import CompileError, CompileJob
 
+from .inputs import check_inputs
+from .layout import associated, check_layout, metadata, output_name, storage_pairs
 from .win64 import check_unwind
 from .model import ProvenanceError, ProvenTu, TuFunction
 
@@ -57,6 +58,7 @@ class TuVerifyReport:
     reasons: tuple[str, ...] = ()
 
 
+_THUNK = re.compile(r"(?:_\$E\d+|\?\?__[EF].+)")
 _BSS = {".bss", ".sbss", ".sbss2"}
 _STARTUP = (".crt$x", ".ctors", ".dtors", ".init_array", ".fini_array", ".preinit_array")
 _LITERAL = re.compile(r"^(?:\$SG|__real@|__xmm@|\?\?_C@|\.L|@\d+$)")
@@ -127,8 +129,14 @@ def _refs(unit, sym, size):
 def _thunk_owned(tu, unit, linked, roots):
     thunks = {}
     for sym, section in _definitions(unit):
-        if (sym.storage_class == "static" and section.executable and re.fullmatch(r"_\$E\d+", sym.name)
-                and all(tu.owns_va(va) for va in lookup_symbol_vas(linked._vas_of, sym.name))):
+        if sym.storage_class != "static" or not section.executable or not _THUNK.fullmatch(sym.name):
+            continue
+        vas = lookup_symbol_vas(linked._vas_of, sym.name)
+        if not vas:
+            spans = [s for s in tu.sections if s.section == section.name]
+            if len(spans) == 1 and spans[0].end_va - spans[0].start_va == section.size:
+                vas = (spans[0].start_va + sym.offset,)
+        if vas and all(tu.owns_va(va) for va in vas):
             thunks[sym.name] = sym
     reached, todo = set(), list(roots & thunks.keys())
     while todo:
@@ -158,19 +166,30 @@ def _audit(tu, unit, bound, linked, checked):
             else:
                 roots.update(r.target_name for r in unit.relocs_by_section.get(s.index, ()))
     thunks = _thunk_owned(tu, unit, linked, roots)
+    for section in unit.sections:
+        if associated(unit, section, code):
+            checked.add(section.index)
     for sym, section in _definitions(unit):
         if sym.name in bound:
             continue
-        if re.fullmatch(r"_\$E\d+", sym.name):
+        if _THUNK.fullmatch(sym.name):
             allowed = sym.name in thunks
-        elif section.name in (".pdata", ".xdata") and section.index in checked and unit.arch == "x86_64":
-            prefix = "$pdata$" if section.name == ".pdata" else "$unwind$"
+            if allowed:
+                checked.add(section.index)
+        elif metadata(unit, section):
+            allowed = not sym.is_function
+        elif associated(unit, section, code):
+            allowed = sym.storage_class == "static"
+        elif section.name.startswith((".pdata", ".xdata")) and section.index in checked and unit.arch == "x86_64":
+            prefix = "$pdata$" if section.name.startswith(".pdata") else "$unwind$"
             allowed = sym.storage_class == "static" and sym.name.startswith(prefix) and not sym.is_function
         elif _startup(section.name):
             allowed = section.index in checked and not any(i.section == section.name for i in tu.data_items)
         elif section.name in (".text$x", ".text$y"):
             allowed = (sym.storage_class == "static" and section.executable and
                        (section.associated_with in code or sym.name in calls))
+            if allowed:
+                checked.add(section.index)
         elif _LITERAL.match(sym.name):
             allowed = (not sym.is_function and not section.executable and
                        (sym.name in refs or section.index in checked and
@@ -182,17 +201,18 @@ def _audit(tu, unit, bound, linked, checked):
     return tuple(sorted(extras))
 
 
-def _totals(tu, unit, linked, bound, reasons):
+def _totals(tu, unit, linked, bound, reasons, unwind):
     """Check anonymous storage as well as named items. Only verified spans can own helpers."""
-    checked = set()
+    checked = set(unwind)
     placed = {sym.section_index for _, sym, _ in bound.values()}
     code = {f.section for f in tu.functions}
-    names = {s.section for s in tu.sections} | {s.name for s in unit.sections} | {".bss"}
+    names = {s.section for s in tu.sections} | {output_name(tu, s.name) for s in unit.sections} | {".bss"}
     for name in sorted(names):
         spans = [s for s in tu.sections if s.section == name and s.start_va < s.end_va]
-        sections = [s for s in unit.sections if s.name == name and s.size]
+        sections = [s for s in unit.sections if output_name(tu, s.name) == name and s.size
+                    and s.index not in unwind]
         bss = name in _BSS or name.startswith(".tbss") or any(s.bss for s in spans)
-        strict = bss or _startup(name) or name.startswith((".tls", ".tdata"))
+        strict = bss or any(_startup(s.name) for s in sections) or _startup(name) or name.startswith((".tls", ".tdata"))
         if not strict:
             if tu.provenance == "linker_map" or name in code or any(s.executable for s in spans):
                 continue
@@ -212,21 +232,24 @@ def _totals(tu, unit, linked, bound, reasons):
             continue
         if not actual or bss:
             continue
-        if len(spans) != 1 or len(sections) != 1:
+        pairs = storage_pairs(sections, spans, bound)
+        if not pairs:
             if sum(i.size for i in tu.data_items if i.section == name) != actual:
                 reasons.append(f"ambiguous placement in {name}")
             continue
-        span, section = spans[0], sections[0]
-        symbol = SymbolDef(f"<span:{section.index}>", name, section.index, 0, 0, actual, "static")
-        candidate = replace(unit, symbols=(*unit.symbols, symbol))
-        try:
-            report = verify_object_against_target(linked, candidate, symbol.name, va=span.start_va, size=actual)
-            if not report.verified or report.target_size != actual:
-                reasons.append(f"bytes or relocations differ in {name}")
-            else:
-                checked.add(section.index)
-        except (ValueError, KeyError, IndexError) as error:
-            reasons.append(f"{name}: {error}")
+        for section, span in pairs:
+            symbol = SymbolDef(f"<span:{section.index}>", name, section.index, 0, 0, section.size, "static")
+            candidate = replace(unit, symbols=(*unit.symbols, symbol))
+            try:
+                report = verify_object_against_target(
+                    linked, candidate, symbol.name, va=span.start_va, size=section.size,
+                )
+                if not report.verified or report.target_size != section.size:
+                    reasons.append(f"bytes or relocations differ in {name}")
+                else:
+                    checked.add(section.index)
+            except (ValueError, KeyError, IndexError) as error:
+                reasons.append(f"{name}: {error}")
     return checked
 
 
@@ -244,7 +267,7 @@ def _padded(unit, sym, section, size):
             and not any(start <= r.offset < end for r in unit.relocs_by_section.get(section.index, ())))
 
 
-def _judge(item, binding, linked, unit, sides):
+def _judge(tu, item, binding, linked, unit, sides):
     function = isinstance(item, TuFunction)
     bss = not function and (item.bss or item.section in _BSS or item.section.startswith(".tbss"))
     key = item.name, "function" if function else "data", item.va, item.size
@@ -261,7 +284,7 @@ def _judge(item, binding, linked, unit, sides):
         return TuSymbolVerdict(*key, True, True, True, 1.)
     if section.executable != function or (not function and sym.is_function):
         return fail("wrong symbol kind")
-    if not function and (section.bss != bss or section.name != item.section):
+    if not function and (section.bss != bss or output_name(tu, section.name) != item.section):
         return fail("wrong data section")
     if not function and not bss and sym.size > item.size and _padded(unit, sym, section, item.size):
         unit = replace(unit, symbols=tuple(replace(s, size=item.size) if s is sym else s for s in unit.symbols))
@@ -289,20 +312,14 @@ def _judge(item, binding, linked, unit, sides):
 def _source_audit(source, job, policy, headers, root, unit, bound):
     if why := source_escape(source) or policy_refusal(source, policy):
         return why
-    if Path(job.toolchain.command[-1]).name.lower() == "shc.exe":
-        from compilers.sh2.drivers import dreamcast_profile
-
-        if not dreamcast_profile("shc", job.flags):
-            return own_definition(unit, "", [(True, source)], targets=bound)
+    check_inputs(job, source, headers)
     with short_temp_dir("tu", root) as folder:
         for path in job.support_files:
             shutil.copyfile(assert_clean_room_path(path), folder / path.name)
         for text in job.sealed_files:
             text.write(folder)
-        if why := expansion_refusal(job, source, folder, policy, headers=headers):
-            return why
-        parts = _expanded(job, source, folder, _Places(job, folder, headers))
-        return own_definition(unit, "", parts, targets=bound)
+        return expansion_refusal(job, source, folder, policy, headers=headers,
+                                 unit=unit, targets=tuple(bound))
 
 
 def verify_tu_object(
@@ -333,15 +350,16 @@ def verify_tu_object(
     except (ValueError, KeyError, IndexError) as error:
         reasons.append(f"Win64 unwind mismatch: {error}")
         storage, unwind = tu, set()
-    checked = _totals(storage, unit, linked, bound, reasons) | unwind
+    checked = _totals(storage, unit, linked, bound, reasons, unwind)
     extras = _audit(tu, unit, bound, linked, checked)
+    check_layout(storage, unit, bound, checked, reasons)
     missing = tuple(i.name for i in (*tu.functions, *tu.data_items) if i not in by_item)
     if extras:
         reasons.append("unmapped definitions: " + ", ".join(extras))
     sides = {} if indexed else None
 
     def judge(items):
-        return tuple(_judge(i, by_item.get(i), linked, unit, sides) for i in items)
+        return tuple(_judge(tu, i, by_item.get(i), linked, unit, sides) for i in items)
 
     functions, data = judge(tu.ordered_functions), judge(tu.data_items)
     reasons.extend(f"{v.name}: {v.reason}" for v in (*functions, *data) if not v.verified)

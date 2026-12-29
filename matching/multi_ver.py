@@ -52,7 +52,7 @@ _JUDGES = (
     "cxx/written_parts", "cxx/written_places", "cxx/special_types", "cxx/tied_types",
     "wave/lint_gate", "wave/symbol_bind", "worker/wibo_paths", "headers/access_decode",
     "headers/promote_wave", "wave/project_headers", "onboard/flat_binary",
-    "tu/model", "tu/loaders", "tu/verify", "tu/win64", "tu/preamble", "tu/preamble_scan", "tu/stitch",
+    "tu/model", "tu/loaders", "tu/verify", "tu/win64", "tu/layout", "tu/inputs", "tu/preamble", "tu/preamble_scan", "tu/stitch",
 )  # fmt: skip
 
 

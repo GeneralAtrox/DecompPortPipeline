@@ -318,6 +318,7 @@ def test_direct_paths(work, monkeypatch, key):
 
 
 @pytest.mark.parametrize("flag", [
+    "-SubCommand=x", "-sub=x", "-object=x", "-OB=x", "-listfile=x",
     "/link", "/Fefoo", "/LD", "-dll", "/DLL", "-o", "-ofoo", "@foo", "-Wl,@file",
     "-shared", "-Xlinker", "-Wl,-r", "-fuse-ld=lld",
     "/I{bad}", "/FI{bad}", "-include={bad}", "/DTEST /link",
@@ -343,7 +344,7 @@ def test_binary_includes(work, monkeypatch, family):
     monkeypatch.setattr("compilers.registry.load_registry",
                         lambda root: SimpleNamespace(resolve=lambda name: compiler))
     monkeypatch.setattr("formats.load_binary", lambda p: target.image)
-    extra = ["-optimize=1"] if family == "shc" else []
+    extra = {"shc": ["-optimize=1"], "mwcc": ["-once", "-opt", "-off", "-on", "-oko"]}.get(family, [])
     args = SimpleNamespace(binary=work / "image", compiler="local", workspace=work, output=None,
                            include_dir=[work], symbols_txt=[], flag=extra, strict_pragmas=False, review_lint=False)
     flags = _binary(args, tu)[1].flags

@@ -60,7 +60,7 @@ def run_preamble_plants() -> PlantReport:
             and r.ordered_fn_ids == ("f0", "f1", "f2")
             and r.text.index("f0()") < r.text.index("f1()") < r.text.index("f2()")),
         "forward": accepts(["struct Obj;", "struct Obj;", "struct Obj { int x; };"],
-                           lambda r: r.hoisted_decls == ("struct Obj { int x; };",)),
+                           lambda r: r.hoisted_decls == ("struct Obj;", "struct Obj { int x; };")),
         "duplicates": accepts([declarations] * 2,
                               lambda r: r.hoisted_decls == tuple(declarations.splitlines())),
         "masked": accepts([masked], lambda r: masked in r.text and not r.hoisted_decls),

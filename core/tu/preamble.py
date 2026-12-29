@@ -217,14 +217,15 @@ def _merge(fragments, language, *, check=False):
         for decl in records:
             kind = "define" if decl.kind == "undef" else decl.kind
             group = seen.setdefault((kind, decl.name), [])
-            for index in group:
+            for position, index in enumerate(group):
                 old, owner = ordered[index]
                 a, b = old.normalized, decl.normalized
                 if a == b:
                     break
                 if decl.kind == "type" and _compatible_forward(a, b):
                     if "{" in b:
-                        ordered[index] = decl, fragment.fn_id
+                        group[position] = len(ordered)
+                        ordered.append((decl, fragment.fn_id))
                     break
                 if decl.kind == "extern" and language != "c" and _overloads(a, b):
                     continue

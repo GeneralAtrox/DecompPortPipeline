@@ -86,21 +86,25 @@ def _binary(args, tu):
     for path in (args.output, *args.symbols_txt, *flag_paths(args.flag)):
         if path is not None:
             assert_clean_room_path(path)
-    shc_optimization = False
+    shc_optimization = mwcc_option = False
     for flag in args.flag:
         for word in re.split(r"[\s,]+", flag.replace('"', '').replace("'", "")):
+            if word in {"-once", "-opt", "-off", "-on", "-oko"}:
+                mwcc_option = True
+                continue
             if word.startswith("-optimize="):
                 shc_optimization = True
                 continue
             if (re.match(r"(?i)(?:[-/](?:link|fe|ld|dll|clang:)|-Xlinker|--output|/fo|@)", word)
                     or word in {"-Wl", "-shared", "--shared", "-static", "-pie", "-rdynamic"}
+                    or re.match(r"(?i)-(?:subcommand|sub|object|ob|listfile)=", word)
                     or word.startswith(("-Fo", "-o", "-fuse-ld=")) or "{obj}" in word):
                 raise ValueError(f"link, response or output flag is not allowed: {flag}")
     compiler = load_registry(workspace).resolve(args.compiler)
     if not compiler.toolchain or compiler.kind != "local":
         raise ValueError(f"need local compiler {args.compiler}: {compiler.reason}")
     family = compiler.spec.family
-    if shc_optimization and family != "shc":
+    if (shc_optimization and family != "shc") or (mwcc_option and family != "mwcc"):
         raise ValueError("unexpected -o output flag")
     flags = compile_flags((*args.flag, *include_flags(headers, family)), family)
     image = load_binary(binary)

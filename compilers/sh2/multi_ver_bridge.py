@@ -23,7 +23,9 @@ def preprocess_shc(job: CompileJob, source: bytes, folder: Path) -> bytes:
     """Use the same staged inputs without removing the object being audited."""
     with short_temp_dir("shc-preprocess", folder.parent) as work:
         output = run_shc_job(job, source, work, preprocess=True)
-        return output.read_bytes()
+        # SHC emits literal backslashes. Normalize only marker paths for the CL reader.
+        return re.sub(rb'(?m)^#line \d+ "[^"\r\n]*"',
+                      lambda m: m[0].replace(b"\\", b"\\\\"), output.read_bytes())
 
 
 def run_shc_job(job: CompileJob, source: bytes, folder: Path, *, preprocess=False) -> Path:
@@ -74,7 +76,7 @@ def _compile(job, source, stage, flags, includes, preprocess=False):
     folder = stage.folder
     stage._write(source, {})
     for path in job.support_files:
-        shutil.copyfile(path, folder / path.name)
+        shutil.copyfile(assert_clean_room_path(path), folder / path.name)
     sealed = []
     for text in job.sealed_files:
         text.check(text.data, "before the compile")

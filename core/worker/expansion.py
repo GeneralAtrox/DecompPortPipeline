@@ -18,6 +18,7 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future
 from pathlib import Path
 
+from core.cleanroom import assert_clean_room_path
 from core.cxx.c_phases import joined_text
 from core.headers.escape import include_folders, shown_folders
 from core.headers.opened import PREPROCESS, marked_path, preprocessed
@@ -55,7 +56,9 @@ class _Places:
     def __init__(self, job, folder: Path, headers: Sequence[Path]) -> None:
         self.is_wibo = is_wibo_toolchain(getattr(job, "toolchain", None))
         source_path, run_dir, _src_arg, extra_env = planned_source_layout(job, folder)
-        if Path(job.toolchain.command[-1]).name.lower() == "shc.exe":
+        self.shc = Path(job.toolchain.command[-1]).name.lower() == "shc.exe"
+        if self.shc:
+            run_dir = folder
             # The SHC bridge stages work.c even for a generic work.cpp job.
             source_path = folder / "work.c"
         self.base = run_dir
@@ -74,6 +77,11 @@ class _Places:
         ]
         named = [text.replace("{tmp}", str(folder)) for text in (*include_folders(job.flags), *env_inc)]
         self.roots = [Path(place) for text in named for place in self._places(text, from_compiler=False)]
+        if self.shc:
+            base = job.working_dir or Path.cwd()
+            self.roots.extend(Path(self._place(str(base / path))) for path in
+                              (*include_folders(job.flags), *(f[9:] for f in job.flags if f.startswith("-include=")))
+                              if path not in (".", "{tmp}"))
         self.roots += [Path(self._place(str(path))) for path in headers]
 
     def _place(self, text: str) -> str:
@@ -122,11 +130,12 @@ class _Places:
             return False
         if not names_stream(text) and all(map(self._is_vouched, places)):
             return True
-        if any(os.path.exists(resolve_posix_ci(p)) for p in places):
+        if self.shc or any(os.path.exists(resolve_posix_ci(p)) for p in places):
             raise UnsealedRead(f"it reads {text}, which is in no folder of headers that is hashed")
         return False
 
     def _is_vouched(self, place: str) -> bool:
+        assert_clean_room_path(resolve_posix_ci(place))
         if place in self.copied:
             return True
         is_beside = os.path.dirname(place) == self.temp
@@ -250,7 +259,7 @@ def expansion_refusal(
     job, source: bytes, folder: Path, policy: SourcePolicy = STRICT, *,
     headers: Sequence[Path] = (), unit: ObjectUnit | None = None, symbol: str = "",
     baseline_source: bytes | None = None, baseline_unit: ObjectUnit | None = None,
-    is_proven: Callable[[str], bool] = lambda name: False,
+    is_proven: Callable[[str], bool] = lambda name: False, targets: Sequence[str] | None = None,
 ) -> str | None:  # fmt: skip
     """Why the expanded source may not count as a match, or None. `folder` is that of the compile,
     with every file in it that the source includes. `headers` are the files and folders that are
@@ -261,12 +270,7 @@ def expansion_refusal(
     object of that, compiled as `aligned` with the source. Only what differs from them is judged,
     and all else that they declare has to stay. `is_proven` is for `extra_definition`."""
     name = Path(job.toolchain.command[-1]).name.lower()
-    if name == "shc.exe":
-        from compilers.sh2.drivers import dreamcast_profile
-
-        if not dreamcast_profile("shc", job.flags):
-            return f"{name} cannot show what the macros become"
-    elif name not in PREPROCESS:
+    if name != "shc.exe" and name not in PREPROCESS:
         return f"{name} cannot show what the macros become"
     if why := place_refusal(source, baseline_source):
         return why
@@ -304,7 +308,7 @@ def expansion_refusal(
     extra = baseline_unit and extra_definition(unit, symbol, baseline_unit, left_out, is_proven)
     extra = extra or own_definition(
         unit, symbol, parts, allow_tu_local_inline=policy.allow_tu_local_inline,
-        baseline_parts=before,
+        baseline_parts=before, targets=targets,
     )  # fmt: skip
     if extra:
         return f"the source also defines {extra}"
