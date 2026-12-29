@@ -166,7 +166,8 @@ class CompilerBackend:
 
     def __post_init__(self) -> None:
         is_mapped = any("{src}" in value for value in self.env.values())
-        if not {"/c", "-c"} & set(self.flags) or not ("{src}" in self.flags or is_mapped):
+        is_shc = Path(self.toolchain.command[-1]).name.lower() == "shc.exe"
+        if (not is_shc and not {"/c", "-c"} & set(self.flags)) or not ("{src}" in self.flags or is_mapped):
             raise ValueError("the flags must compile only (/c or -c), and they or env name {src}")
         if linking := [flag for flag in self.flags if _LINKS.match(flag)]:
             raise ValueError(f"{linking[0]} would link; variants are never linked or run")
@@ -200,7 +201,8 @@ class CompilerBackend:
         another, and a source that does not compile leaves the others alone."""
         for source in sources:
             check_source(source)
-        if "{src}" not in self.flags:  # the variable shows one file, so each has a run of its own
+        is_shc = Path(self.toolchain.command[-1]).name.lower() == "shc.exe"
+        if "{src}" not in self.flags or is_shc:  # one file per run
             return FunctionBackend(self.compile_one).compile_each(sources)
         suffix = Path(self.source_name).suffix
         names = [self.source_name, *(f"u{i:03}{suffix}" for i in range(1, len(sources)))]

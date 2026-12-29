@@ -167,3 +167,41 @@ def test_tamper(tmp_path, monkeypatch, changed):
                      sealed_files=(SealedText.of("lean_context.h", "int x;\n"),))
     with pytest.raises(TamperError):
         run_compiler(job, b"int x;\n", tmp_path)
+
+
+def test_overlay_program_preserves_base_va_gaps_and_judges_stamp(tmp_path):
+    from core.wave.check import Build, Program
+    from core.wave.symbol_bind import merge_cleanroom_symbols
+    from matching.multi_ver import CompileJob, _JUDGES, verifier_stamp
+    from formats.base import SectionView, make_slice
+
+    for mod in ("headers/access_decode", "headers/promote_wave", "wave/project_headers", "onboard/flat_binary"):
+        assert mod in _JUDGES
+    assert len(verifier_stamp()) == 64
+
+    ovl = tmp_path / "OVL.BIN"
+    ovl.write_bytes(bytes.fromhex("0b000900" + "0000" * 6))
+    prog = Program(
+        ovl, "flat", {"ovl_fn": (0x8C200000,)}, "dc/ovl",
+        base_va=0x8C200000, gaps=("8C200008-8C20000C",), arch="sh4_le",
+    )
+    lt = prog.target()
+    assert lt.image.sections[0].va == 0x8C200000
+    assert lt.image.read_va(0x8C200000, 4) == bytes.fromhex("0b000900")
+    assert lt.image.entry_point == 0x8C200000
+
+    cl_stub = tmp_path / "cl.exe"
+    cl_stub.write_bytes(b"MZ")
+    slc = make_slice("sh4_le", lt.image.sections[0], bytes.fromhex("0b000900"), 0x8C200000, "ovl_fn", (), "dc", "ovl", linked=True)
+    bld = Build(CompileJob(Toolchain((cl_stub,)), ("/c",), "h", slc), prog, 0x8C200000, 4)
+    restored = Build.from_json(bld.to_json(), prog.symbols, tmp_path)
+    assert restored.program.base_va == 0x8C200000
+    assert restored.program.gaps == ("8C200008-8C20000C",)
+    assert restored.program.target().image.sections[0].va == 0x8C200000
+
+    sym = tmp_path / "symbols.txt"
+    sym.write_text("CalcSum = .text:0x140001000; // type:function size:0x10\n", encoding="utf-8")
+    x64_syms = merge_cleanroom_symbols({}, symbols_txt=(sym,), arch="x86_64", family="msvc")
+    assert "CalcSum" in x64_syms and "_CalcSum" not in x64_syms
+    x86_syms = merge_cleanroom_symbols({}, symbols_txt=(sym,), arch="x86_32", family="msvc")
+    assert "CalcSum" in x86_syms and "_CalcSum" in x86_syms

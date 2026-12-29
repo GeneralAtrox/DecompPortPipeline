@@ -20,7 +20,7 @@ from arch import ArchError
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
 from core.headers.snapshot import assert_intact
 from core.worker.object_audit import extra_definition
-from core.onboard.onboard import DREAMCAST_BASE
+from core.onboard.flat_binary import load_flat_program
 from core.worker.sandbox import CheckResult
 from core.worker.sandbox_guard import source_escape
 from core.schema import SliceRecord
@@ -41,7 +41,6 @@ from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileError, CompileJob, CompilerUnavailable, Toolchain, run_compiler
 from matching.doctor.subtier_6d import BuildInput
 from matching.variant_compile import CompilerBackend, MatchGoal, check_source
-from symbols.function_starts import flat_image
 
 CHECK_SPEC = "check_spec.json"
 _DETAIL_BYTES = 5600  # of all builds together, so that a worker's 6,000 characters hold it
@@ -65,6 +64,9 @@ class Program:
     indexed: bool = False
     part: str = ""
     originals: tuple[tuple[str, str], ...] = ()
+    base_va: int | None = None
+    gaps: tuple[str, ...] = ()
+    arch: str = "sh4_le"
 
     def target(self) -> LinkedTarget:
         return self._linked
@@ -74,7 +76,7 @@ class Program:
         assert_clean_room_path(self.path)
         image: BinaryImage
         if self.format == "flat":
-            image = flat_image(self.path.read_bytes(), DREAMCAST_BASE, "sh4_le", self.key)
+            image = load_flat_program(self.path, self.key, self.base_va, self.gaps, self.arch)
         else:
             image = load_binary(self.path, self.key)
         return LinkedTarget(image, {name: set(vas) for name, vas in self.symbols.items()})
@@ -174,11 +176,9 @@ class Build:
             "policy": self.policy.to_json(),
             "headers": [str(path) for path in self.headers],
             "baseline": None if self.baseline is None else self.baseline.decode("utf-8", "surrogateescape"),
-            "program": str(self.program.path),
-            "format": self.program.format,
-            "key": self.program.key,
-            "va": self.va,
-            "size": self.size,
+            "program": str(self.program.path), "format": self.program.format, "key": self.program.key,
+            "base_va": self.program.base_va, "gaps": list(self.program.gaps), "arch": self.program.arch,
+            "va": self.va, "size": self.size,
         }
 
     @classmethod
@@ -199,8 +199,11 @@ class Build:
             source_token=data.get("source_token"), cl_dir=data.get("cl_dir"),
         )
         policy = SourcePolicy.from_json(data["policy"])
-        program = Program(Path(data["program"]), data["format"], symbols, data["key"],
-                          data.get("indexed", False), data.get("part", ""), tuple(map(tuple, data.get("originals", ()))))
+        program = Program(
+            Path(data["program"]), data["format"], symbols, data["key"],
+            data.get("indexed", False), data.get("part", ""), tuple(map(tuple, data.get("originals", ()))),
+            data.get("base_va"), tuple(data.get("gaps", ())), data.get("arch", "sh4_le"),
+        )
         before = data["baseline"]
         return cls(
             job, program, data["va"], data["size"], policy, tuple(map(Path, data["headers"])),

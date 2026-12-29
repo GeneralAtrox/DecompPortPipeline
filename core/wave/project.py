@@ -291,7 +291,12 @@ def load_wave(
             for va, name in owner.names.items():
                 names.setdefault(name, set()).add(va)
         binary = program.binary
-        symbols = merge_cleanroom_symbols(names, symbols_txt=all_syms_txt, pe_tables=getattr(binary, "pe_tables", None))
+        compiler_id = binary.build.default_compiler or ""
+        sym_family = CATALOGUE[compiler_id].family if compiler_id in CATALOGUE else ""
+        symbols = merge_cleanroom_symbols(
+            names, symbols_txt=all_syms_txt, pe_tables=getattr(binary, "pe_tables", None),
+            arch=binary.build.arch, family=sym_family,
+        )
         key = binary.key
         by_caller: dict[str, set[str]] = {}
         for va, callers in program.callers.items():
@@ -304,9 +309,14 @@ def load_wave(
         if binary.part:
             from core.onboard.indexed_inputs import original_files
             originals = original_files(workspace.root, binary.build)
+        base_va = binary.spec.base_va
+        base_va = int(base_va, 0) if isinstance(base_va, str) else base_va
         linked[key] = Program(binary.path, binary.build.format, symbols, key,
-                              binary.indexed is not None, binary.part, originals)
+                              binary.indexed is not None, binary.part, originals,
+                              base_va, binary.spec.gaps, binary.build.arch)
         stamps[key] = f"{hashlib.sha256(binary.data).hexdigest()} {names_digest(symbols)}"
+        if binary.build.format == "flat":
+            stamps[key] += f" flat:{base_va}:{','.join(binary.spec.gaps)}"
         if originals:
             stamps[key] += f" {binary.part} " + " ".join(digest for _, digest in originals)
     unknown = sorted(set(allow_asm) - names_in_wave)
