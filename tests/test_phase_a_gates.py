@@ -155,18 +155,19 @@ def test_p11_emit_shared_headers_skips_type_object(tmp_path):
 
 
 def test_p03_pe_indexed_build_does_not_call_ps2_check_indexed_source(monkeypatch, tmp_path):
-    """P0.3: PE indexed build (program.indexed=True, program.part='') must skip PS2 check_indexed_source."""
+    """P0.3: PE indexed build skips PS2 check_indexed_source when review_lint handles lint,
+    while preserving address-in-source enforcement when review_lint is off."""
     from core.wave import check as wave_check
+    from core.worker.policy import SourcePolicy
     from formats.base import SectionView
     from matching.fast_verify import VerifyReport
 
-    called = {"ps2_check": False}
+    calls = {"ps2_check": 0}
 
-    def fail_if_called(*_a, **_kw):
-        called["ps2_check"] = True
-        raise AssertionError("PS2 check_indexed_source must not run on PE indexed builds")
+    def track_call(*_a, **_kw):
+        calls["ps2_check"] += 1
 
-    monkeypatch.setattr("core.onboard.indexed_inputs.check_indexed_source", fail_if_called)
+    monkeypatch.setattr("core.onboard.indexed_inputs.check_indexed_source", track_call)
     monkeypatch.setattr(wave_check, "run_compiler", lambda _job, _src, folder: folder / "work.obj")
     monkeypatch.setattr(wave_check, "load_object", lambda _p, _bid: object())
     monkeypatch.setattr(
@@ -191,11 +192,17 @@ def test_p03_pe_indexed_build_does_not_call_ps2_check_indexed_source(monkeypatch
         toolchain=type("TC", (), {"stamp": "st", "command": ("cl.exe",)})(),
         flags=("/c",), header_stamp="hs", target=slc,
     )
-    bld = wave_check.Build(job, prog, 0x401000, 1)
-
-    _k, rep, err, _tr = wave_check._one(bld, b"void fn() {}\n", DEFAULT_SHORT_ROOT)
+    # With review_lint=True: apply_lint_gate handles lint without zeroing match_ratio
+    bld_lint = wave_check.Build(job, prog, 0x401000, 1, policy=SourcePolicy(review_lint=True))
+    _k, rep, err, _tr = wave_check._one(bld_lint, b"void fn() {}\n", DEFAULT_SHORT_ROOT)
     assert err == "" and rep is not None and rep.verified
-    assert not called["ps2_check"]
+    assert calls["ps2_check"] == 0
+
+    # With review_lint=False: indexed PE still enforces check_indexed_source (map-functions --plant)
+    bld_plain = wave_check.Build(job, prog, 0x401000, 1, policy=SourcePolicy(review_lint=False))
+    _k, rep2, err2, _tr = wave_check._one(bld_plain, b"void fn() {}\n", DEFAULT_SHORT_ROOT)
+    assert err2 == "" and rep2 is not None and rep2.verified
+    assert calls["ps2_check"] == 1
 
 
 def test_p11_types_header_id_non_empty_with_shared_include_dir(tmp_path):
