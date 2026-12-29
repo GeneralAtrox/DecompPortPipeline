@@ -65,6 +65,13 @@ class IndexedNames(dict):
         if not match or not body or not match[1].strip():
             return source
         result = match[1].strip()
+        if not win and self.image.arch != "mips_32_le":
+            name = pretty_name(row["name"])
+            if not name.isidentifier():
+                return source
+            listed = ", ".join(one.text for one in params)
+            stub = f"{result} {name}({listed}) {body}"
+            return restored(_widths(comments + _clean(stub), False), aside)
         targets = dict.fromkeys(get_adapter(self.image.arch).extract_outgoing_refs(raw, va))
         calls = {at: self.rows[at] for at in targets if at in self.rows}
         def alias(m):

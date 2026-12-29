@@ -278,12 +278,13 @@ class ShAdapter(ArchAdapter):
         self, code: bytes, relocated: Sequence[int] = (), *, nops_only: bool = False
     ) -> int:
         """`nop`s (SHC, and GNU as in code) or zeros (GNU as) behind the last jump or pool."""
-        if nops_only or len(code) % 2:
+        if len(code) % 2:
             return 0
         found = sweep(code, 0, self.endian, relocated)
         fields = found.data | {offset & ~1 for offset in relocated}
         words, end = halfwords(code, self.endian), len(code)
-        while end and words[end // 2 - 1] in (NOP, 0) and end - 2 not in fields:
+        fill = (NOP,) if nops_only else (NOP, 0)
+        while end and words[end // 2 - 1] in fill and end - 2 not in fields:
             end -= 2
         if end >= 2 and end < len(code) and end - 2 not in fields:
             branch = branch_of(words[end // 2 - 1], 0)

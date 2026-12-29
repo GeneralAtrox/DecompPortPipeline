@@ -169,6 +169,16 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
         code = f"int sub_1000({listed}) {{ return g({', '.join(names.split())}); }}"
         return synthesize_starter(symbol, 0x1000, zword_code=code, header=[header] if header else [], arch=arch).source_code
 
+    for symbol in ("Mix__3HutFi", "_ZN3Hut3MixEi"):
+        controls[f"{symbol}: typed without headers"] = _head(symbol) == "int Hut::Mix(int)"
+    for arch, regs in (("sh4_le", "fr4 fr5 fr6 fr7"), ("ppc_32_be", "f1 f2 f3 f4"),
+                       ("x86_64", "xmm0 xmm1 xmm2 xmm3")):
+        header = "int Mix(float a, float b, float c, float d);"
+        code = starter(arch, regs, header, "Mix", "float")
+        controls[f"{arch}: float bank"] = "g(a, b, c, d)" in code
+        faults[f"{arch}: float bank reversed"] = "g(a, b, c, d)" in starter(
+            arch, " ".join(reversed(regs.split())), header, "Mix", "float"
+        )
     member = "struct Hut { int Mix(int a, int b); };"
     static = "struct Hut { static int Mix(int a, int b); };"
     for arch, names in (
@@ -199,7 +209,9 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
         controls[f"{label}: a declared member"] = re.search(r"g\((?:\(int32_t\))?this, a, b\)", code) is not None
         bare = starter(arch, names)
         faults[f"{label}: a receiver stays in the draft's head"] = len(bare.partition(")")[0].split(",")) != 2
-        controls[f"{label}: a member without a declaration"] = "g((int32_t)this, value, value2)" in bare
+        controls[f"{label}: a member without a declaration"] = re.search(
+            r"g\((?:\(int32_t\))?this, value, value2\)", bare
+        ) is not None
         later = names.split(" ", 1)[1]
         faults[f"{label}: a later argument becomes this"] = "this" in starter(arch, later, member)
         free = starter(arch, names.rsplit(" ", 1)[0], static)
@@ -218,7 +230,7 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
             code = starter(arch, names, header)
             faults[f"{label}: a non-argument reaches a {kind} parameter"] = "g(value, value2)" not in code
         wanted = f"g({names.replace(' ', ', ')})"
-        controls[f"{label}: both names survive without a prototype"] = wanted in starter(arch, names)
+        controls[f"{label}: both names survive without a prototype"] = wanted in starter(arch, names, symbol="Mix__3HutFZ")
         draft = "int f(" + ", ".join(f"int {name}" for name in names.split()) + ") {}"
         given = {name: (i, 0) for i, name in enumerate(names.split())}
         faults[f"{label}: foreign names are overwritten"] = name_parameters(draft, ("a", "b"), (), {}, given, arch) != draft
@@ -233,7 +245,7 @@ def _register_plants(faults: Checks, controls: Checks) -> None:
         faults[f"{arch} ({names}): misplaced argument"] = f"g({wanted})" not in starter(arch, names, member)
     controls["a static argument keeps its slot"] = "g(b, a)" in starter("arm", "r1 r0", static)
     controls["a later receiver without a prototype"] = "g(arm_sp, (int32_t)this, value)" in starter(
-        "arm", "arm_sp arm_r0 arm_r1"
+        "arm", "arm_sp arm_r0 arm_r1", symbol="Mix__3HutFZ"
     )
     for arch, names in (
         ("ppc_32", "r3 r4 r5 r6 r7 r8 r9 r10 stack_8"), ("mips64", "a0 a1 a2 a3 r8 r9 r10 r11 stack_0"),

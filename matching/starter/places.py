@@ -180,6 +180,12 @@ _SH = _slots("sh_ sh2_ sh4_", _regs("r", 4, 4))
 _MIPS = _slots("mips_ mips32_ mips64_ r5900_", _regs("r", 4, 4), _regs("a", 0, 4))
 _MIPS64 = _slots("mips_ mips32_ mips64_ r5900_", _regs("r", 4, 8), _regs("a", 0, 8))
 _WIN64 = _slots("x86_64_ amd64_ x64_", "rcx rdx r8 r9".split())
+_FP_PPC = _slots("ppc_ ppc32_ ppc64_ ppu_", _regs("f", 1, 13))
+_FP_SH = _slots("sh_ sh4_", _regs("fr", 4, 8))
+_FP_WIN = _slots("x86_64_ amd64_ x64_", _regs("xmm", 0, 4))
+_PPC |= _FP_PPC
+_SH4 = _SH | _FP_SH
+_WIN64 |= _FP_WIN
 _SYSV = _slots("x86_64_ amd64_ x64_", "rdi rsi rdx rcx r8 r9".split())
 
 
@@ -189,7 +195,7 @@ def argument_slots(arch: str, names: Sequence[str]) -> dict[str, int]:
     if arch.startswith(("ppc", "powerpc", "ppu", "cell_ppu", "xenon")):
         return _PPC
     if arch.startswith(("sh2", "sh4")) or arch == "sh":
-        return _SH
+        return _SH4 if arch.startswith("sh4") else _SH
     if arch.startswith(("arm_64", "arm64", "aarch64")):
         return _ARM64
     if arch.startswith("arm"):
@@ -209,18 +215,33 @@ def argument_slots(arch: str, names: Sequence[str]) -> dict[str, int]:
 def _register_places(names: Sequence[str], laid: Laid, slots: dict[str, int]) -> list[Place]:
     """Missing registers leave holes. Stack arguments follow the entire register bank."""
     items = [THIS] * laid.is_member + [at for at, one in enumerate(laid.parameters) if one.before != "..."]
-    spill = max(slots.values()) + 1
+    fp = _FP_WIN if slots is _WIN64 else _FP_PPC if slots is _PPC else _FP_SH if slots is _SH4 else {}
+    if slots is _WIN64 and laid.gives_object:
+        items.insert(int(laid.is_member), RESULT)
+    floats = [at for at in items if at >= 0 and (
+        plain(laid.parameters[at].kind) in _FLOATS or laid.parameters[at].before.strip() in _FLOATS
+    )]
+    ints = [at for at in items if at not in floats] if fp and slots is not _WIN64 else items
+    spill = max(slot for name, slot in slots.items() if name not in fp) + 1
     found = []
     for name in names:
+        bank = ints
         slot = slots.get(name.lower())
+        if name.lower() in fp:
+            bank = floats if slots is not _WIN64 else items
+            if slots is _WIN64 and (slot >= len(items) or items[slot] not in floats):
+                slot = None
+        elif slots is _WIN64 and slot is not None and slot < len(items) and items[slot] in floats:
+            slot = None
         if name == "this":
             slot = 0
         elif match := _NUMBERED.fullmatch(name):
+            bank = items
             slot = int(match[1]) - 1
         elif _STACK.fullmatch(name):
             slot = spill
             spill += 1
-        at = items[slot] if slot is not None and 0 <= slot < len(items) else NOTHING
+        at = bank[slot] if slot is not None and 0 <= slot < len(bank) else NOTHING
         found.append((at, 0))
     return found
 

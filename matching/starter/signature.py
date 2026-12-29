@@ -21,6 +21,7 @@ from core.cxx.symbol_scopes import _Unreadable
 from core.cxx.symbol_types import Signature, Type, _Typed, symbol_signature
 from core.cxx.unit_text import Body, bodies, marked, readable, words
 from matching.starter.declarator import Parameter, is_conversion, parameter_list, read_head, read_parameter
+from matching.starter.itanium_cw import inferred_prototype
 from matching.starter.names import convention_in, is_mangled_operator, spelled
 from symbols.neutral_names import CONVERSION, neutral_name, split_name, written_name
 
@@ -254,6 +255,8 @@ def shape_of(symbol: str) -> Shape | None:
         if is_member:
             reader._skip_wide()
             reader._qualifiers()
+        if not is_member and symbol.startswith("EA", reader.at):
+            reader.at += 1  # __ptr64 before the Win64 calling convention
         code, start = symbol[reader.at : reader.at + 1], reader.at
     except (_Unreadable, RecursionError):
         return None
@@ -312,4 +315,6 @@ def prototype_of(symbol: str, display: str, lines: Sequence[str] = ()) -> Protot
         return Prototype("", display, (), "", True, origin="the symbol")
     if lines and (found := _declared(symbol, display, lines)):
         return found
-    return _of_symbol(symbol, display) if symbol.startswith("?") else None
+    if symbol.startswith("?"):
+        return _of_symbol(symbol, display)
+    return inferred_prototype(symbol, display) if not lines or not any(line.strip() for line in lines) else None
