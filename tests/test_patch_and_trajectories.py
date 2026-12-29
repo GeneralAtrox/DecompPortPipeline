@@ -123,3 +123,125 @@ def test_locked_json_lines(work):
         assert all(pool.map(lambda i: recorder.record(**(FIELDS | dict(code_bytes=i))), range(1, 13)))
     rows = [TrajectoryRecord.from_json(json.loads(line)) for line in output.read_bytes().splitlines()]
     assert sorted(row.code_bytes for row in rows) == list(range(1, 13))
+
+
+def test_parent_project_and_marked_inputs(work):
+    from core.schema import load_project
+    from tests.test_schema import project_json
+
+    manifest = work / "project.json"
+    child = work / ".work"
+    child.mkdir()
+    recorder = TrajectoryRecorder(child / "rows", workspace=child)
+    project = project_json("libs")
+    manifest.write_text(json.dumps(project | dict(cleanroom_eval_only=True)))
+    assert load_project(manifest).cleanroom_eval_only
+    assert not recorder.record(**FIELDS)
+    manifest.write_text(json.dumps(project))
+    assert recorder.record(**FIELDS)
+    (work / "libs").mkdir()
+    (work / "libs/CLEANROOM.md").touch()
+    assert not recorder.record(**FIELDS)
+
+
+@pytest.mark.parametrize("field", ["source_before", "source_after"])
+@pytest.mark.parametrize("bad", ["__asm { nop }", "#pragma pack(1)", '#pragma optimize("", off)',
+                                 '#include "../secret.h"', '.incbin "data"'])
+def test_trajectory_source_guards(work, field, bad):
+    recorder = TrajectoryRecorder(work / "rows", workspace=work)
+    assert not recorder.record(**(FIELDS | {field: bad + "\n" + GOOD}))
+    assert not recorder.output_path.exists()
+
+
+def test_marked_path_spellings(work):
+    child = work / "sub"
+    child.mkdir()
+    marked = work / "Clean Room"
+    marked.mkdir()
+    (marked / "CLEANROOM.md").touch()
+    recorder = TrajectoryRecorder(work / "rows", workspace=child)
+    file = (marked / "f.c").as_posix()
+    for path in (file, "../Clean Room/f.c", "//?/" + file, ("//?/" + file).replace("/", "\\")):
+        for quote in ("'", '"'):
+            assert not recorder.record(**(FIELDS | dict(target_asm=quote + path + quote)))
+    (work / "marked").mkdir()
+    (work / "marked/CLEANROOM.md").touch()
+    assert not recorder.record(**(FIELDS | dict(target_asm="../marked/f.c")))
+    for name in ("marked/f.c", work.drive + "marked/f.c"):
+        local = TrajectoryRecorder(work / "rows", workspace=work)
+        assert not local.record(**(FIELDS | dict(target_asm=name)))
+    assert not recorder.record(**(FIELDS | dict(lean_context='#include "External/melee/x.h"')))
+
+
+@pytest.mark.plant
+def test_nested_plant_scope(monkeypatch):
+    import os
+    from core.run_scope import TEMP_SCOPE, COMPILER_TIMEOUT, is_plant_run
+    from core.worker import patch_trajectories_plants as plants
+
+    def scoped():
+        assert is_plant_run() and os.environ[TEMP_SCOPE] and os.environ[COMPILER_TIMEOUT]
+        return True
+
+    monkeypatch.setattr(plants, "msvc_control", scoped)
+    monkeypatch.setattr(plants, "_http_controls", lambda: {})
+    for nested in (False, True):
+        if nested:
+            with plant_run():
+                report = run_patch_trajectory_plants()
+                assert is_plant_run()
+        else:
+            report = run_patch_trajectory_plants()
+        assert report.passed and report.rejected == 23 and report.controls == 2, report
+
+
+def test_policy_and_direct_call():
+    from core.worker.policy import SourcePolicy
+    from core.worker.patch_mode import make_batch_compiler_judge
+
+    policy = SourcePolicy(strict_pragmas=True, review_lint=True)
+    judge = make_batch_compiler_judge(None, None, policy=policy)
+    for bad in ("#pragma pack(1)\n", "// MSVC6 quirk\n", '#include "../secret.h"\n'):
+        result = evaluate_patch_candidates(STARTER, [{"source": bad + GOOD}], policy=policy,
+                                           judge_batch=lambda _: pytest.fail())
+        assert result.rejected_patches == 1
+        with pytest.raises((ValueError, OSError)):
+            judge([STARTER.encode(), (bad + GOOD).encode()])
+
+
+@pytest.mark.plant
+def test_standalone_object_audit():
+    from core.worker.patch_mode import make_batch_compiler_judge
+    from matching.doctor.doctor_fixtures import goal_of, msvc
+
+    with plant_run():
+        backend = msvc()
+        judge = make_batch_compiler_judge(goal_of(backend.compile_one(GOOD), "f"), backend)
+        for extra in ("int extra = 1;", "int helper() { return 2; }"):
+            result = evaluate_patch_candidates(STARTER, [{"source": GOOD + extra}], judge_batch=judge)
+            assert not result.verified and result.evaluated == 1
+            assert ("helper" if "helper" in extra else "extra") in result.detail.lower()
+
+
+def test_header_only_survives_policy_rejected_sibling():
+    from core.worker.local import CompletionRunner, Reply
+    from core.worker.policy import SourcePolicy
+    from core.headers.header_plants import request
+
+    header = request("field", "unsigned int field_0x10", "0x10", "Item")
+    runner = CompletionRunner(None, 1, lambda _: pytest.fail(), SourcePolicy(strict_pragmas=True))
+    reply = Reply(json.dumps({"source": "#pragma pack(1)\n" + GOOD}), 1,
+                  alternatives=(json.dumps({"header_request": header.to_json()}),))
+    selected = runner._select(reply, STARTER)
+    assert selected.header == header and not selected.reason and not selected.source
+
+
+@pytest.mark.parametrize("prefix", [r"\\host\share", r"\\?\UNC\host\share", "//?/UNC/host/share"])
+def test_unc_marker_check_without_network(monkeypatch, prefix):
+    from pathlib import Path
+    from core.worker import local
+
+    seen = []
+    monkeypatch.setattr(local, "assert_clean_room_path", seen.append)
+    local.refuse_clean_room_text(f'"{prefix}/Clean Room/f.c"')
+    assert Path("//host/share/Clean Room/f.c") in seen

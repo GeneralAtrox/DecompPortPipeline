@@ -18,6 +18,7 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 
 from core.cleanroom import FORBIDDEN_REPOS, MARKER, CleanRoomViolation
 from core.cleanroom import assert_clean_room_path, refuse_forbidden_names
@@ -26,6 +27,7 @@ from core.worker.patch_mode import BatchJudge, apply_edits, evaluate_patch_candi
 from core.schema import HeaderChangeRequest
 from core.wave.orch_support import RateLimitError
 from core.wave.orch_types import FunctionTask
+from core.worker.policy import STRICT, SourcePolicy
 from core.worker.sandbox import WorkerRequest, WorkerTurn
 from core.worker.sandbox_guard import WORK_FILE
 from core.worker.local_http import (
@@ -183,20 +185,28 @@ def _payload(text: str, *, base_source: str = "") -> _Edit:
 
 _WORDS = FORBIDDEN_REPOS - {"melee", "tp"}  # those two are ordinary names in a game's code
 _BARE = re.compile(rf"\b(?:{'|'.join(map(re.escape, sorted(_WORDS)))}|{re.escape(MARKER)})\b", re.I)
-_TOKEN = re.compile(r"[^\s\"'`<>|()\[\]{},;=*?]+")
+_TOKEN = re.compile(r"[^\s\"'`<>|()\[\]{},;=*]+")
 
 
-def refuse_clean_room_text(text: str) -> None:
+def refuse_clean_room_text(text: str, workspace: Path | None = None) -> None:
     """Raise if a text names a repository that is test truth only, or a path that leads into one."""
     if found := _BARE.search(text):
         raise CleanRoomViolation(f"the text names clean-room repository {found[0]!r}")
-    for token in set(_TOKEN.findall(text)):
-        path = token.lstrip("\\/")  # `//melee` is a comment
-        if "/" not in path and "\\" not in path:
-            continue
-        refuse_forbidden_names(path)
-        if re.match(r"[A-Za-z]:[\\/]|/[^/]", token) and "\0" not in token:
-            assert_clean_room_path(token)
+    bases = (Path.cwd(), workspace) if workspace is not None else (Path.cwd(),)
+    quoted = {m[2] for m in re.finditer(r"""(["'])([^\r\n]*?)\1""", text)}
+    for token in quoted | set(_TOKEN.findall(text)):
+        token = token.replace("\\", "/")
+        if token.startswith("//?/"):
+            token = token[4:]
+            if token[:4].casefold() == "unc/":
+                token = "//" + token[4:]
+        if "/" not in token.lstrip("/") and not re.match(r"^[A-Za-z]:", token):
+            continue  # e.g. //melee in a comment
+        refuse_forbidden_names(token)
+        if "\0" in token:
+            raise CleanRoomViolation("invalid path")
+        for base in bases:
+            assert_clean_room_path(base / token)
 
 
 _OMITTED = f"omitted; full listing in {TARGET_LISTING}"
@@ -234,7 +244,8 @@ class CompletionRunner:
     """One request per turn. Retry feedback belongs to the session, never to the wave."""
 
     def __init__(self, complete: Callable[[str, int], Reply], max_turns: int,
-                 judge_batch: BatchJudge | None = None) -> None:
+                 judge_batch: BatchJudge | None = None, policy: SourcePolicy = STRICT) -> None:
+        self._policy = policy
         self._judge_batch = judge_batch
         self._complete, self._max_turns = complete, max_turns
 
@@ -273,10 +284,10 @@ class CompletionRunner:
         candidates = [edit for edit in edits if edit.source]
         if candidates and self._judge_batch:
             result = evaluate_patch_candidates(base, [{"source": e.source} for e in candidates],
-                                               judge_batch=self._judge_batch)
+                                               judge_batch=self._judge_batch, policy=self._policy)
             if result.winning_index is not None:
                 return candidates[result.winning_index]
-            return _Edit(reason=result.detail)
+            return next((e for e in edits if not e.reason and not e.source), _Edit(reason=result.detail))
         return next((edit for edit in edits if not edit.reason), edits[0])
 
     def _question(self, tools: WorkerTools, context: TurnContext, base: str) -> str:
@@ -318,11 +329,10 @@ def make_local_worker(
 def completion_worker(complete: Callable[[str, int], Reply], turns: int, tokens: int,
                       *, judge_batch: BatchJudge | None = None):
     """Share the prompt, answer policy and session accounting across transports."""
-    worker = SandboxedWorker(CompletionRunner(complete, turns, judge_batch), max_output_tokens=tokens)
-
     def turn(task: FunctionTask, request: WorkerRequest) -> WorkerTurn:
         try:
-            return worker(task, request)
+            runner = CompletionRunner(complete, turns, judge_batch, task.policy)
+            return SandboxedWorker(runner, max_output_tokens=tokens)(task, request)
         except LocalServerError as error:
             if error.kind != "too_large":
                 raise

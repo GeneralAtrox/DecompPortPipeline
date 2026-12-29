@@ -4,10 +4,11 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from core.cleanroom import FORBIDDEN_REPOS, CleanRoomViolation
-from core.worker.policy import policy_refusal
+from core.worker.policy import STRICT, SourcePolicy, policy_refusal
 from core.worker.sandbox_guard import source_escape
 
 if TYPE_CHECKING:
@@ -46,11 +47,11 @@ def parse_edits(payload: Mapping[str, object]) -> tuple[PatchEdit, ...]:
     return tuple(edits)
 
 
-def check_candidate_text(text: str) -> None:
+def check_candidate_text(text: str, workspace: Path | None = None) -> None:
     """For edits and training, even a bare ambiguous repository name is excluded."""
     from core.worker.local import refuse_clean_room_text
 
-    refuse_clean_room_text(text)
+    refuse_clean_room_text(text, workspace)
     if _NAMES.search(text):
         raise CleanRoomViolation("clean-room name in candidate")
 
@@ -79,7 +80,10 @@ class BatchPatchOutcome:
     detail: str
 
 
-def _candidate(base: str, payload: Mapping[str, object]) -> bytes:
+def _candidate(base: str, payload: Mapping[str, object], policy: SourcePolicy = STRICT) -> bytes:
+    from matching.variant_compile import check_source
+    from core.wave.lint_gate import check_source_lint
+
     if isinstance(payload, Mapping) and set(payload) == {"source"}:
         source = payload["source"]
         if not isinstance(source, str):
@@ -90,7 +94,10 @@ def _candidate(base: str, payload: Mapping[str, object]) -> bytes:
     if not source.strip():
         raise PatchError("empty source")
     data = source.encode()
-    if why := source_escape(data) or policy_refusal(data):
+    check_source(source)
+    if policy.review_lint and (hits := check_source_lint(source)):
+        raise PatchError(f"review lint: {hits[0]}")
+    if why := source_escape(data) or policy_refusal(data, policy):
         raise PatchError(why)
     return data
 
@@ -98,13 +105,14 @@ def _candidate(base: str, payload: Mapping[str, object]) -> bytes:
 def evaluate_patch_candidates(
     base_source: str, candidate_payloads: Sequence[Mapping[str, object]], *,
     judge_batch: BatchJudge | None = None, judge_one: Callable[[bytes], Verdict] | None = None,
+    policy: SourcePolicy = STRICT,
 ) -> BatchPatchOutcome:
     """Count valid replies before deduplication. Indices always refer to the original replies."""
     unique: dict[bytes, int] = {}
     rejected = 0
     for index, payload in enumerate(candidate_payloads):
         try:
-            unique.setdefault(_candidate(base_source, payload), index)
+            unique.setdefault(_candidate(base_source, payload, policy), index)
         except (ValueError, OSError):
             rejected += 1
     sources = list(unique)
@@ -128,10 +136,27 @@ def evaluate_patch_candidates(
 
 
 @dataclass(frozen=True)
+class _AuditedGoal:
+    """Batch copies deliberately define siblings. Only standalone objects may prove a match."""
+    goal: MatchGoal
+
+    def verify(self, unit, compiled_symbol=None):
+        from core.worker.object_audit import extra_definition
+        from formats import FormatError
+
+        if compiled_symbol is None:
+            reason = extra_definition(unit, self.goal.compiled_name(unit))
+            if reason is not None:
+                raise FormatError(reason)
+        return self.goal.verify(unit, compiled_symbol)
+
+
+@dataclass(frozen=True)
 class _CompilerJudge:
     goal: MatchGoal
     backend: Backend
     batch_size: int
+    policy: SourcePolicy = STRICT
 
     def __call__(self, sources: Sequence[bytes], *, base: str | None = None) -> list[Verdict]:
         from matching.doctor.permuter_batch import BatchCompiler
@@ -140,11 +165,14 @@ class _CompilerJudge:
             return []
         texts = [source.decode() for source in sources]
         baseline = texts[0] if base is None else base
-        _candidate("", {"source": baseline})
+        for text in dict.fromkeys([baseline, *texts]):
+            _candidate("", {"source": text}, self.policy)
         batch = BatchCompiler(self.backend, self.goal, baseline, self.batch_size)
+        batch.goal = _AuditedGoal(self.goal)
         return [(r.verified, r.ratio, r.error or r.how) for r in batch.judge(texts)]
 
 
-def make_batch_compiler_judge(goal: MatchGoal, backend: Backend, *, batch_size: int = 16) -> BatchJudge:
+def make_batch_compiler_judge(goal: MatchGoal, backend: Backend, *, batch_size: int = 16,
+                              policy: SourcePolicy = STRICT) -> BatchJudge:
     """Use the original starter as the control when called through evaluate_patch_candidates."""
-    return _CompilerJudge(goal, backend, batch_size)
+    return _CompilerJudge(goal, backend, batch_size, policy)

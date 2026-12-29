@@ -11,7 +11,8 @@ from core.cleanroom import assert_clean_room_path
 from core.filelock import atomic_write_bytes
 from core.ram_brake import RamBrake, RamBrakeTimeoutError
 from core.stamp import short_temp_dir
-from core.tu.data_synth import synthesize_tu_data
+from core.schema import load_project, project_path
+from core.tu.data_synth import c_mode, synthesize_tu_data
 from core.tu.inputs import check_inputs
 from core.tu.model import ProvenTu
 from core.tu.preamble import StitchInput, _parameters, _prototype, assemble_tu_source, parse_fragment
@@ -89,6 +90,7 @@ class WaveInputs:
     indexed: bool = False
     policy: SourcePolicy = STRICT
     confirm: Callable[[], None] | None = None
+    matched_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -136,7 +138,7 @@ def _judge_repair(previous, text, tu, target, job, policy, headers, indexed):
                      verify_report=None, includes=(), hoisted_decls=())
     try:
         parsed = assemble_tu_source((StitchInput(tu.unit_id, 0, text),),
-                                    language="c" if job.source_name.endswith(".c") else "cpp")
+                                    language="c" if c_mode(job) else "cpp")
         result = replace(result, includes=parsed.includes, hoisted_decls=parsed.hoisted_decls)
         if why := source_escape(source) or policy_refusal(source, policy):
             return replace(result, reasons=(why,))
@@ -164,7 +166,8 @@ def _probe(request):
 
 
 def _finish(report, tu, root, inputs, mapping, cfg, output, worker, brake):
-    parts, reasons = load_matched_ledger_sources(root, tu, fn_id_map=mapping)
+    parts, reasons = load_matched_ledger_sources(root, tu, fn_id_map=mapping,
+                                                 matched_dir=inputs.matched_dir)
     if reasons:
         return replace(report, stopped_reason="open_functions", reasons=tuple(reasons))
     if not cfg.auto_stitch:
@@ -220,6 +223,21 @@ def _finish(report, tu, root, inputs, mapping, cfg, output, worker, brake):
     return CampaignReport(report.waves, result, attempts, verified, stop, result.output_path, result.reasons)
 
 
+def _guard_output(root, output, project, matched_dir=None):
+    if output is None:
+        return
+    destination = assert_clean_room_path(output).resolve()
+    protected = [root / "state", root / "project.json", MatchedSources(root).folder]
+    if matched_dir:
+        protected.append(MatchedSources(root, matched_dir).folder)
+    manifest = project_path(project) if project else assert_clean_room_path(root / "project.json")
+    if manifest.is_file():
+        protected.append(manifest)
+        protected.extend(manifest.parent / name for name in load_project(manifest).header_roots)
+    if any(destination.is_relative_to(path.resolve()) for path in protected):
+        raise ValueError("cannot publish into campaign state, matched sources, headers or project metadata")
+
+
 def run_tu_campaign(proven_tu: ProvenTu, linked_target: LinkedTarget | None = None,
                     job: CompileJob | None = None, *, workspace: Path | None = None,
                     project: Path | None = None, config: CampaignConfig = CampaignConfig(),
@@ -242,11 +260,8 @@ def run_tu_campaign(proven_tu: ProvenTu, linked_target: LinkedTarget | None = No
         if not workspace:
             raise ValueError("workspace required")
         root = assert_clean_room_path(workspace)
-        ledger = assert_clean_room_path(ledger_path(root))
-        if output_path:
-            destination = assert_clean_room_path(output_path).resolve()
-            if destination == ledger.resolve() or destination.is_relative_to(MatchedSources(root).folder.resolve()):
-                raise ValueError("cannot publish into matched sources or the wave ledger")
+        assert_clean_room_path(ledger_path(root))
+        _guard_output(root, output_path, project)
         if not hooks:
             if not linked_target or not job:
                 raise ValueError("provide a project, campaign hooks or target and job")
@@ -263,6 +278,8 @@ def run_tu_campaign(proven_tu: ProvenTu, linked_target: LinkedTarget | None = No
             brake.admit()
             if inputs is None:
                 inputs = hooks.prepare(active, brake)
+                if inputs.matched_dir:
+                    _guard_output(root, output_path, project, inputs.matched_dir)
                 if active and active != inputs.wave_id:
                     raise ValueError("stale header snapshot")
                 active = inputs.wave_id

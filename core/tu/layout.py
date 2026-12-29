@@ -68,24 +68,25 @@ def check_layout(tu, unit, bound, checked, reasons):
         if section.is_comdat:
             continue
         entries.sort(key=lambda pair: (pair[0].va, pair[0].size))
-        origins = {}
+        origin = entries[0][0].va - entries[0][1].offset
+        covered = set()
         last_end = 0
         for item, sym in entries:
             if sym.offset < last_end:
                 reasons.append(f"symbol order in {section.name}: {item.name}")
             last_end = sym.offset + item.size
+            if item.va - sym.offset != origin:
+                reasons.append(f"relative offset in {section.name}: {item.name}")
             span = next((s for s in spans[item.section] if s.start_va <= item.va
                          and item.va + item.size <= s.end_va), None)
             if span is None:
                 if item.size:
                     reasons.append(f"missing contribution for {item.name}")
                 continue
-            origin = item.va - sym.offset
-            if origins.setdefault(span, origin) != origin:
-                reasons.append(f"relative offset in {section.name}: {item.name}")
-        if tu.provenance == "linker_map" or len(origins) != 1:
+            covered.add(span)
+        if tu.provenance == "linker_map" or len(covered) != 1:
             continue
-        span, origin = next(iter(origins.items()))
+        span = next(iter(covered))
         if len(contributors[span]) != 1:
             continue
         if origin != span.start_va:

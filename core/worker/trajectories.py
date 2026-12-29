@@ -12,7 +12,10 @@ from core.cleanroom import assert_clean_room_path
 from core.codec import Record, require
 from core.filelock import FileLock, lock_path_for, read_json
 from core.worker.patch_mode import check_candidate_text
-from core.worker.policy import policy_refusal
+from core.schema import load_project
+from core.worker.policy import SourcePolicy, policy_refusal
+from core.worker.sandbox_guard import source_escape
+from matching.variant_compile import check_source
 
 TRAJECTORY_SCHEMA = "dp-trajectory/1"
 
@@ -78,10 +81,13 @@ class TrajectoryRecorder:
         try:
             workspace = assert_clean_room_path(self.workspace)
             output = assert_clean_room_path(self.output_path)
-            manifest = assert_clean_room_path(workspace / "project.json")
-            project = read_json(manifest, default={})
-            if not isinstance(project, dict) or project.get("cleanroom_eval_only", False) is not False:
-                return False
+            for parent in (workspace, *workspace.parents):
+                manifest = assert_clean_room_path(parent / "project.json")
+                project = read_json(manifest, default={})
+                if not isinstance(project, dict) or project.get("cleanroom_eval_only", False) is not False:
+                    return False
+                if "schema" in project:
+                    load_project(manifest)  # checks every local input relative to this manifest
             if record is not None:
                 if fields or not isinstance(record, TrajectoryRecord):
                     return False
@@ -90,11 +96,15 @@ class TrajectoryRecorder:
             for text in (row.arch, row.compiler_id, *row.flags, row.lean_context, row.target_asm,
                          row.source_before, row.verify_diff_before, row.mismatch_class,
                          row.source_after, row.unified_patch, row.closed_by):
-                check_candidate_text(text)
+                check_candidate_text(text, workspace)
             if not should_record(row.ratio_before, row.ratio_after, row.verified):
                 return False
-            if policy_refusal(row.source_after.encode()) is not None:
-                return False
+            check_source(row.lean_context)
+            for source in (row.source_before, row.source_after):
+                check_source(source)
+                data = source.encode()
+                if source_escape(data) or policy_refusal(data, SourcePolicy(strict_pragmas=True)):
+                    return False
             line = json.dumps(row.to_json(), ensure_ascii=False, allow_nan=False) + "\n"
             with FileLock(assert_clean_room_path(lock_path_for(output))):
                 with output.open("ab") as stream:

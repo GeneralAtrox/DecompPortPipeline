@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 from core.cleanroom import MARKER
-from core.run_scope import own_key, plant_run
+from core.run_scope import TEMP_SCOPE, own_key, plant_run
 from core.stamp import short_temp_dir
 from core.worker.local import _payload
 from core.worker.local_http import chat_completion, chat_completion_choices
@@ -14,6 +16,7 @@ from core.worker.local_plants import GOOD, STARTER, Answer, HostCheck, mock_serv
 from core.worker.patch_mode import (
     PatchEdit, PatchError, apply_edits, evaluate_patch_candidates, make_batch_compiler_judge,
 )
+from core.worker.sandbox_exec import SandboxExec
 from core.worker.trajectories import TRAJECTORY_SCHEMA, TrajectoryRecord, TrajectoryRecorder, is_plant_run
 from matching.doctor.doctor_fixtures import goal_of, msvc
 from symbols.plant_report import PlantReport, judge_plants
@@ -75,7 +78,22 @@ def _record_checks(root: Path, faults: dict[str, bool], controls: dict[str, bool
     with plant_run():
         faults["plant run"] = recorder.record(**FIELDS) or output.exists()
     if is_plant_run():
-        return  # An enclosing plant run forbids even the synthetic positive write.
+        # Exercise the real recorder without disabling the parent's process-wide guard.
+        env = os.environ.copy()
+        env.pop(TEMP_SCOPE, None)
+        child = SandboxExec.run([sys.executable, "-m", __name__], env=env,
+                               cwd=Path(__file__).resolve().parents[2], check=True,
+                               capture_output=True, timeout=60)
+        rejected, accepted = json.loads(child.stdout)
+        faults.update(rejected)
+        controls.update(accepted)
+    else:
+        _dataset_checks(root, faults, controls)
+
+
+def _dataset_checks(root, faults, controls):
+    output = root / "out.jsonl"
+    recorder = TrajectoryRecorder(output, workspace=root)
     restricted = TrajectoryRecorder(output, workspace=root, cleanroom_eval_only=True)
     faults["evaluation only"] = restricted.record(**FIELDS)
     manifest = root / "project.json"
@@ -112,7 +130,15 @@ def run_patch_trajectory_plants() -> PlantReport:
     }.items():
         faults[name] = not _payload(json.dumps(payload), base_source=STARTER).reason
     controls = _http_controls()
-    controls["one MSVC batch with standalone confirmation"] = msvc_control()
+    with plant_run():
+        controls["one MSVC batch with standalone confirmation"] = msvc_control()
     with short_temp_dir(own_key("patch-trajectories")) as root:
         _record_checks(root, faults, controls)
     return judge_plants(faults, controls)
+
+
+if __name__ == "__main__":
+    faults, controls = {}, {}
+    with short_temp_dir(own_key("trajectory-control")) as root:
+        _dataset_checks(root, faults, controls)
+    print(json.dumps([faults, controls]))

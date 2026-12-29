@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from contextlib import redirect_stdout
 from io import StringIO
@@ -46,6 +47,23 @@ def _bind(tu, specs):
     raise ValueError("no unambiguous prepared build covers this TU")
 
 
+def _prefer_scoped_index(prepared, unit):
+    """Break equal timestamps for both the initial check and load_wave's own newest-first read."""
+    from core.cleanroom import assert_clean_room_path
+    from core.onboard.prepare_inputs import unit_manifest
+
+    if not unit:
+        return
+    scoped = assert_clean_room_path(unit_manifest(prepared, unit))
+    full = assert_clean_room_path(prepared / "index.json")
+    if scoped.is_file() and full.is_file():
+        stamp = scoped.stat()
+        if stamp.st_mtime_ns == full.stat().st_mtime_ns:
+            os.utime(scoped, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000))
+            if scoped.stat().st_mtime_ns <= full.stat().st_mtime_ns:
+                raise ValueError("cannot disambiguate prepared unit and full index")
+
+
 def project_hooks(project, workspace, tu, cfg, worker=None):
     from core.cleanroom import assert_clean_room_path
     from core.headers.promote_wave import promote_wave
@@ -68,7 +86,9 @@ def project_hooks(project, workspace, tu, cfg, worker=None):
     def packets(active):
         # Preserve prepared starters on entry. A promotion always regenerates this unit.
         if active is None:
-            index = next(_indexes(assert_clean_room_path(root / OUTPUT), tu.unit_id), None)
+            prepared = assert_clean_room_path(root / OUTPUT)
+            _prefer_scoped_index(prepared, tu.unit_id)
+            index = next(_indexes(prepared, tu.unit_id), None)
             if index:
                 try:
                     loaded = load_wave(project, tu.unit_id, **options)
@@ -83,6 +103,7 @@ def project_hooks(project, workspace, tu, cfg, worker=None):
                                include_dirs=cfg.include_dirs)
         if code:
             raise ValueError(f"prepare failed for {tu.unit_id} (exit {code})")
+        _prefer_scoped_index(assert_clean_room_path(root / OUTPUT), tu.unit_id)
         return load_wave(project, tu.unit_id, active, **options)
 
     def prepare(active, brake):
@@ -114,7 +135,8 @@ def project_hooks(project, workspace, tu, cfg, worker=None):
 
         snapshot = selected[0][0].snapshot
         return WaveInputs(tasks, orch, snapshot.name if snapshot else "", first.program.target(),
-                          job, first.headers, first.program.indexed, policy, confirm)
+                          job, first.headers, first.program.indexed, policy, confirm,
+                          Path(settings.matched_dir) if settings.matched_dir else None)
 
     def promote(active):
         if any(not row.request.synthetic_pad for row in list_requests(root, "queued")):

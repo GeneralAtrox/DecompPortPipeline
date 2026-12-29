@@ -155,3 +155,30 @@ def test_map_chunk_with_short_attributed_extent():
     row.size = 3
     with pytest.raises(ProvenanceError, match="incomplete map coverage"):
         _check_map(lines, [row])
+
+
+def test_map_split_data_requires_one_object_origin():
+    from core.tu.model import TuSectionSpan
+    from matching.linked_target import LinkedTarget
+
+    tu, linked, obj = sample()
+    first = replace(tu.data_items[0], size=1)
+    second = replace(first, name="next", va=0x2004, size=4)
+    spans = (TuSectionSpan(".data", 0x2000, 0x2001), TuSectionSpan(".data", 0x2004, 0x2008))
+    tu = replace(tu, sections=(tu.sections[0], *spans, *tu.sections[2:]),
+                 data_items=(first, second, *tu.data_items[1:]))
+    image = linked.image
+    data = replace(image.sections[1], size=8, data=b"a\0\0\0four")
+    target = LinkedTarget(replace(image, sections=(image.sections[0], data, *image.sections[2:])))
+    for offset in (4, 1):
+        raw = data.data[:offset] + b"four"
+        storage = replace(obj.sections[1], data=raw, size=len(raw))
+        a = replace(obj.symbols[3], size=1)
+        b = replace(obj.symbols[3], name="next", offset=offset, va=offset)
+        unit = replace(obj, sections=(obj.sections[0], storage, *obj.sections[2:]),
+                       symbols=(*obj.symbols[:3], a, b, *obj.symbols[4:]))
+        proof = verify_tu_object(tu, target, unit)
+        assert all(row.verified for row in proof.data_items), proof
+        assert proof.verified == (offset == 4), proof
+        if offset == 1:
+            assert "relative offset in .data: next" in proof.reasons

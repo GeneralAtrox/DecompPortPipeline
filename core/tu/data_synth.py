@@ -37,13 +37,17 @@ class DataSynthResult:
 
     def for_job(self, job):
         """Resolve the portable linkage guard before applying source lint."""
-        c_mode = job.source_name.endswith(".c")
-        for i, flag in enumerate(job.flags):
-            if i and job.flags[i-1] == "-x":
-                flag = "-x" + flag
-            if flag in ("/TC", "-TC", "-xc", "/TP", "-TP", "-xc++"):
-                c_mode = flag in ("/TC", "-TC", "-xc")
-        return self.code.replace(_LINKAGE, "" if c_mode else 'extern "C" ')
+        return self.code.replace(_LINKAGE, "" if c_mode(job) else 'extern "C" ')
+
+
+def c_mode(job):
+    c_mode = job.source_name.endswith(".c")
+    for i, flag in enumerate(job.flags):
+        if i and job.flags[i-1] == "-x":
+            flag = "-x" + flag
+        if flag in ("/TC", "-TC", "-xc", "/TP", "-TP", "-xc++"):
+            c_mode = flag in ("/TC", "-TC", "-xc")
+    return c_mode
 
 
 def _identifier(symbol, coff):
@@ -86,7 +90,7 @@ def _definition(item, name, raw, endian, scalar, arrays):
     prefix = "static " if item.is_static else _LINKAGE
     if readonly:
         prefix += "const "
-    if scalar and item.size in _TYPES and item.va % item.size == 0:
+    if scalar:
         value = int.from_bytes(raw, endian, signed=item.size > 1) if raw else 0
         suffix = "LL" if item.size == 8 else ""
         literal = f"{value}{suffix}"
@@ -112,21 +116,32 @@ def synthesize_tu_data(proven_tu: ProvenTu, linked_target: LinkedTarget, *,
     items = sorted(proven_tu.data_items, key=lambda i: (i.section, i.va, i.name))
     names = Counter(_identifier(i.name, coff) for i in (*items, *proven_tu.functions))
     lines, accepted, refused = [], [], []
-    for item in items:
+    starts = {}
+    for span in proven_tu.sections:
+        if span.end_va > span.start_va:
+            starts[span.section] = min(span.start_va, starts.get(span.section, span.start_va))
+    ends = starts.copy()
+    for index, item in enumerate(items):
+        # No declaration accounts for a gap. A byte array gives no evidence of the
+        # alignment required by subsequent storage in the same compiled section.
+        offset = item.va - starts.get(item.section, item.va)
+        scalar = allow_scalar and item.size in _TYPES and offset % item.size == 0
+        last = index + 1 == len(items) or items[index + 1].section != item.section
         name = _identifier(item.name, coff)
         bss = item.bss or item.section in _BSS
         raw = None
-        if name and names[name] == 1 and item.size:
+        if name and names[name] == 1 and item.size and item.va == ends.get(item.section):
             if (bss and allow_bss) or (not bss and item.section in _DATA):
                 try:
                     raw = _plain_bytes(item, linked_target, proven_tu, bss)
                 except (FormatError, ValueError, OSError):
                     pass
         code = None if raw is None else _definition(
-            item, name, raw, image.endianness, allow_scalar, allow_raw_bytes)
+            item, name, raw, image.endianness, scalar, allow_raw_bytes and last)
         if code:
             lines.append(code + "\n")
             accepted.append(item.name)
+            ends[item.section] = item.va + item.size
         else:
             refused.append(item.name)
     return DataSynthResult("".join(lines), tuple(accepted), tuple(refused))

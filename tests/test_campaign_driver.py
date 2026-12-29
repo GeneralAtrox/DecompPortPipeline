@@ -220,3 +220,77 @@ def test_data_order_flags_and_fail_closed(work):
     bad = replace(tu, data_items=(replace(tu.data_items[0], name="?x"), tu.data_items[1]))
     refused = run_tu_campaign(bad, target, job, workspace=work)
     assert refused.stopped_reason == "data_refused" and not refused.stitch_report
+
+
+@pytest.mark.parametrize("width,offset", [(1, 4), (3, 4), (3, 3), (5, 8)])
+def test_unproven_padding_or_array_alignment(width, offset):
+    tu, target = data_case(b"x" * (offset + 4))
+    a = replace(tu.data_items[0], size=width)
+    b = replace(a, name="_next", va=a.va + offset, size=4)
+    result = synthesize_tu_data(replace(tu, data_items=(a, b)), target)
+    assert b.name in result.refused and "next" not in result.code
+    if width > 1:
+        assert a.name in result.refused
+
+
+def test_long_long_uses_contribution_offset():
+    tu, target = data_case(b"x" * 16)
+    start = 8196
+    span = TuSectionSpan(".data", start, start + 12)
+    a = TuDataItem("_firstValue", start, 4, ".data")
+    b = TuDataItem("_secondValue", start + 4, 8, ".data")
+    tu = replace(tu, sections=(*tu.sections[:-1], span), data_items=(a, b))
+    assert "long long" not in synthesize_tu_data(tu, target).code
+    assert "long long" in synthesize_tu_data(replace(tu, data_items=(replace(b, va=start),)), target).code
+
+
+@pytest.mark.parametrize("flags", [("/TC",), ("-TC",), ("-xc",), ("-x", "c"), ("/TP", "/TC")])
+def test_repair_uses_forced_c_mode(monkeypatch, flags):
+    from core.campaign import driver
+    from core.tu.stitch import TuStitchReport
+    from core.worker.policy import STRICT
+
+    (tu, target, job), _ = carbon_case()
+    previous = TuStitchReport(tu.unit_id, tu.provenance, tu.arch, False, (), (), (), "", "")
+    job = replace(job, source_name="forced.cpp", flags=flags)
+    seen = []
+
+    def parse(parts, *, language):
+        seen.append(language)
+        raise ValueError("stop before compilation")
+
+    monkeypatch.setattr(driver, "assemble_tu_source", parse)
+    driver._judge_repair(previous, "int f();", tu, target, job, STRICT, (), False)
+    assert seen == ["c"]
+
+
+def test_output_guards(work):
+    from tests.test_schema import project_json
+
+    case, _ = carbon_case()
+    tu, target, job = case
+    write_json(work / "project.json", project_json("libs") | dict(header_roots=["inc"]))
+    for path in ("state/sub/file", "project.json", "inc/a.h", ".work/wave/matched/out"):
+        result = run_tu_campaign(*case, workspace=work, output_path=work / path)
+        assert result.stopped_reason == "refused" and "publish" in result.reasons[0]
+    inputs = WaveInputs((), None, "", target, job, matched_dir=work / "custom")
+    hooks = CampaignHooks(lambda *_: inputs, lambda _: None)
+    result = run_tu_campaign(tu, workspace=work, hooks=hooks, output_path=work / "custom/sub/f")
+    assert result.stopped_reason == "refused" and "publish" in result.reasons[0]
+
+
+def test_equal_packet_times_prefer_scoped_starters(work):
+    import os
+    from core.campaign.cli import _prefer_scoped_index
+    from core.onboard.prepare import INDEX_SCHEMA
+    from core.onboard.prepare_inputs import unit_manifest
+    from core.wave.project import _indexes
+
+    scoped, full = unit_manifest(work, "unit"), work / "index.json"
+    for path in (scoped, full):
+        write_json(path, dict(schema=INDEX_SCHEMA, functions=[path.name]))
+    stamp = full.stat().st_mtime_ns
+    os.utime(scoped, ns=(stamp, stamp))
+    assert scoped.stat().st_mtime_ns == stamp
+    _prefer_scoped_index(work, "unit")
+    assert next(_indexes(work, "unit"))["functions"] == [scoped.name]

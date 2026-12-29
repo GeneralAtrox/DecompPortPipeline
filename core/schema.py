@@ -143,6 +143,7 @@ class ProjectConfig(Record):
     symbol_priors: tuple[str, ...] = ()
     header_roots: tuple[str, ...] = ()  # folders of the project's own headers, frozen each wave
     ignored_unit_prefixes: tuple[str, ...] = ()  # units of libraries that nobody has to match
+    cleanroom_eval_only: bool = False
 
     def __post_init__(self) -> None:
         require(self.schema == PROJECT_SCHEMA, f"schema must be {PROJECT_SCHEMA!r}")
