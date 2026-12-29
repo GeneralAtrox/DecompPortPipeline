@@ -150,6 +150,7 @@ def match_function(
         if session.best_check is not None:
             source, check = session.best_source, session.best_check
         if session.outcome == "HEADER_REQUEST":
+            enqueue_request(workspace, session.header_request, pending_source=session.pending_source)
             request, best = session.header_request.request_id, Candidate(source, check)
             return stopped("HEADER_REQUEST", session.best_ratio, request, best=best)
 
@@ -197,5 +198,5 @@ def _worker_session(
     with WorkerSandbox(prepared.sealed_files(), source, key=key, root=root, policy=task.policy) as sandbox:
         return SandboxSession(
             sandbox, worker, lambda data: hooks.check(task, data), limits,
-            check, workspace, dead_ends,
+            check, None, dead_ends,
         ).run()  # fmt: skip

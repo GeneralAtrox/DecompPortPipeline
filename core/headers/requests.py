@@ -6,6 +6,7 @@ that was not asked to, a new snapshot is made. The running wave keeps the old on
 """
 from __future__ import annotations
 
+import base64
 import os
 import time
 from collections.abc import Callable, Sequence
@@ -45,6 +46,7 @@ class QueuedRequest(Record):
     reason: str = ""
     wave_id: str | None = None  # the first wave that has the change
     matched: bool = False
+    pending_source_b64: str | None = None
 
     def __post_init__(self) -> None:
         # Older queues did not distinguish pending guesses from matched changes.
@@ -94,10 +96,12 @@ def _update(workspace: str | os.PathLike[str], change: Callable[[RequestQueue], 
 
 
 def enqueue_request(
-    workspace: str | os.PathLike[str], request: HeaderChangeRequest, *, matched: bool = False
+    workspace: str | os.PathLike[str], request: HeaderChangeRequest, *, matched: bool = False,
+    pending_source: bytes | None = None,
 ) -> bool:
     """Workers stage by default. Only the host may attest that the caller matched."""
     is_new = True
+    encoded = base64.b64encode(pending_source).decode("ascii") if pending_source is not None else None
 
     def add(queue: RequestQueue) -> RequestQueue:
         nonlocal is_new
@@ -106,9 +110,13 @@ def enqueue_request(
                 if item.request != request:
                     raise SchemaError(f"request {request.request_id} exists with other content")
                 is_new = False
+                if item.status == "staged" and encoded is not None:
+                    updated = replace(item, pending_source_b64=encoded)
+                    return replace(queue, items=tuple(updated if i == item else i for i in queue.items))
                 return queue
         status = "queued" if matched or request.synthetic_pad else "staged"
-        return replace(queue, items=(*queue.items, QueuedRequest(request, status, matched=matched)))
+        item = QueuedRequest(request, status, matched=matched, pending_source_b64=encoded)
+        return replace(queue, items=(*queue.items, item))
 
     _update(workspace, add)
     return is_new

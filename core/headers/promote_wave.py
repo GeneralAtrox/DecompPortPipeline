@@ -1,13 +1,15 @@
 """Host-side promotion of a wave's header requests, under the snapshot writer lock."""
 from __future__ import annotations
 
+import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from compilers.registry import load_registry
+from core.cxx.c_phases import plain_text
 from core.cleanroom import assert_clean_room_path
-from core.codec import require
+from core.codec import decode_b64, require
 from core.filelock import FileLock, atomic_write_bytes, read_json, write_json
 from core.headers.access_decode import instruction
 from core.headers.compile import flag_defines, redirect
@@ -20,6 +22,7 @@ from core.onboard.onboard import ingest, open_workspace
 from core.onboard.prepare import OUTPUT
 from core.onboard.prepare_types import Types
 from core.wave.check import check_builds
+from core.worker.sandbox import run_check
 from core.worker.policy import SourcePolicy
 from core.wave.orch_attempts import AttemptLedger
 from core.wave.orch_matched import MatchedSources
@@ -87,37 +90,89 @@ class WaveProof(PromotionProof):
     specs: dict
     defines: dict
     parent: Path
+    pending: dict = field(default_factory=dict)
+    members: dict = field(default_factory=dict)
+
+    def evidence(self, request, edit, values):
+        ref = super().evidence(request, edit, values)
+        self.members[ref] = next(iter(edit.fields))
+        return ref
+
+    def _candidates(self, wanted):
+        # Always recheck published sources, even if their function has a pending edit.
+        yield from ((c, (), False) for c in self.callers if c.matched)
+        best = {c.function: c for c in self.callers}
+        for name, ref in wanted:
+            key = name, *ref[:2]
+            if key in self.pending:
+                spec = self.specs.get(name)
+                if not spec:
+                    raise ChangeRefused(f"missing packet for {name}")
+                jobs = tuple(b.job for b in spec.sealed_builds())
+                baseline = best[name].ratio if name in best else 0.0
+                yield Caller(name, self.pending[key], jobs, baseline), (ref,), True
+        for caller in self.callers:
+            if caller.matched:
+                continue
+            refs = set()
+            for name, ref in wanted:
+                if (caller.function, *ref[:2]) in self.pending:
+                    continue
+                if caller.function == name or ref in caller.references:
+                    refs.add(ref)
+                elif member := self.members.get(ref):
+                    # Limit secondary compiles to ledger sources using this type and member.
+                    text = plain_text(caller.source.decode("utf-8", "replace"))
+                    if (re.search(r"\b" + re.escape(ref[0]) + r"\b", text)
+                            and re.search(r"(?:->|\.)\s*" + re.escape(member) + r"\b", text)):
+                        refs.add(ref)
+            if refs:
+                yield caller, refs, False
+
+    def _trial(self, caller, trial, snapshot, types, deadline):
+        name = caller.function
+        spec = self.specs[name]
+        left = deadline - time.perf_counter()
+        if left <= 0 or not caller.jobs or spec.task.missing_builds:
+            raise ChangeRefused("caller proof incomplete")
+        context = "".join(f"{line}\n" for line in types.of(name)) or "// no types are known\n"
+        builds = []
+        for build in replace(spec, lean_context=context).sealed_builds():
+            if build.symbol != name:
+                raise ChangeRefused("caller does not own the supplied target")
+            job = redirect(build.job, {self.parent: trial})
+            job = frozen(trial, snapshot, job, job.build_id.split("/")[0])
+            job = replace(job, timeout_s=min(job.timeout_s, left))
+            builds.append(replace(build, job=job, headers=(trial / "headers",)))
+        return run_check(lambda data: check_builds(builds, data, snapshot=trial), caller.source)
 
     def corroborate(self, trial, wanted, deadline):
         snapshot = load_snapshot(trial)
         types = Types(snapshot.project_folders(trial), self.defines)
-        needed = {name for name, _ in wanted}
-        for caller in sorted(self.callers, key=lambda c: not c.matched):
+        needed, improved = set(wanted), set()
+        for caller, refs, pending in self._candidates(wanted):
             name = caller.function
-            if not caller.matched and name not in needed:
+            if not caller.matched and not pending and not any(r in refs for _, r in needed):
                 continue
-            spec = self.specs[name]
-            left = deadline - time.perf_counter()
-            if left <= 0 or not caller.jobs or spec.task.missing_builds:
-                raise ChangeRefused("caller proof incomplete")
-            context = "".join(f"{line}\n" for line in types.of(name)) or "// no types are known\n"
-            builds = []
-            for build in replace(spec, lean_context=context).sealed_builds():
-                if build.symbol != name:
-                    raise ChangeRefused("caller does not own the supplied target")
-                job = redirect(build.job, {self.parent: trial})
-                job = frozen(trial, snapshot, job, job.build_id.split("/")[0])
-                job = replace(job, timeout_s=min(job.timeout_s, left))
-                builds.append(replace(build, job=job, headers=(trial / "headers",)))
-            result = check_builds(builds, caller.source, snapshot=trial)
-            if result.has_transient:
+            result = self._trial(caller, trial, snapshot, types, deadline)
+            if not result.is_complete:
                 raise ChangeRefused("caller proof incomplete")
             if caller.matched and not result.verified:
                 raise ChangeRefused(f"matched caller regressed: {name}")
+            if pending and not result.verified and (
+                not result.compared or result.match_ratio < caller.ratio or result.lint_rejected
+            ):
+                raise ChangeRefused(f"pending caller failed or regressed: {name}")
+            if caller.matched:
+                needed -= {(fn, ref) for fn, ref in needed if fn == name
+                           and (fn, *ref[:2]) not in self.pending}
             if result.verified:
-                needed.discard(name)
-        if needed:
-            raise ChangeRefused(f"caller proof missing for {', '.join(sorted(needed))}")
+                needed.difference_update((name, ref) for ref in refs)
+            if result.match_ratio > caller.ratio and not result.lint_rejected:
+                improved.update((name, ref) for ref in refs)
+        for name, ref in sorted(needed):
+            if sum(r == ref for _, r in improved) < 2:
+                raise ChangeRefused(f"caller proof missing for {name}")
         if time.perf_counter() >= deadline:
             raise ChangeRefused("caller proof timed out")
 
@@ -183,8 +238,15 @@ def promote_wave(project, *, wave_id=None, include_dirs=(), apply_live=False, **
             if binary.build.id in targets and binary.image:
                 images.setdefault(binary.build.id, []).append(binary.image)
         primary = next(b for b in workspace.project.builds if b.id == workspace.project.primary_build)
+        pending = {}
+        for item in list_requests(root, "staged"):
+            req = item.request
+            if item.pending_source_b64 is not None and req.byte_offset is not None:
+                key = req.function, req.target_type, int(req.byte_offset, 16)
+                pending[key] = decode_b64(item.pending_source_b64, req.request_id)
         proof = WaveProof(instruction(images), tuple(harvest_callers(root, specs)),
-                          specs=specs, defines=flag_defines(primary.base_cflags), parent=parent)
+                          specs=specs, pending=pending, parent=parent,
+                          defines=flag_defines(primary.base_cflags))
 
         def publish(folder):
             write_active_wave(workspace, parent, known, folder, apply_live)

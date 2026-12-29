@@ -21,7 +21,7 @@ from symbols.cold.flow import Flow
 from symbols.cold.held import checked_callees, settle_entries, unsure_entries
 from symbols.cold.layout import extent, resolve_fields
 from symbols.cold.lineage import Lineage
-from symbols.cold.model import ColdClass, ColdProgram, Draft, classes_by
+from symbols.cold.model import ColdClass, ColdProgram, Draft, classes_by, samples
 from symbols.cold.receivers import Receivers
 from symbols.cold.sigs import is_unoptimised, live_registers, recover_signatures, resolve_pops
 from symbols.cold.stack import leaves_all, takes_none
@@ -250,7 +250,10 @@ class _Recovery(Lineage):
         onward = []
         for (its_root, offset, kind), count in summary.accesses.items():
             if its_root == root:
-                draft.evidence[offset + shift, kind] += count
+                key = offset + shift, kind
+                draft.evidence[key] += count
+                proof = getattr(summary, "witnesses", {}).get((root, offset, kind), ())
+                draft.witnesses[key] = samples(draft.witnesses.get(key, ()), proof)
         pointers = {at + shift for its_root, at in summary.pointers if its_root == root}
         draft.pointers |= pointers
         if not shift:  # for a part of the object the offsets are less certain
@@ -329,9 +332,9 @@ def _layout(draft: Draft, limit: int | None) -> ColdClass:
     )
     return ColdClass(
         draft.name, tuple(sorted(draft.tables, key=lambda t: (t.offset, t.va))),
-        tuple(draft.bases), fields, limit or extent(fields, vptrs),
+        tuple(draft.bases), tuple(map(draft.resolved, fields)), limit or extent(fields, vptrs),
         "alloc" if limit else "access", tuple(sorted(draft.methods)), tuple(sorted(vptrs)),
-        draft.has_rtti,
+        draft.has_rtti, tuple(draft.observations()),
     )  # fmt: skip
 
 

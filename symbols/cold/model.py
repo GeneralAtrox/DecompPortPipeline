@@ -5,9 +5,23 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
-from symbols.cold.layout import ColdField
+from symbols.cold.layout import WIDTHS, _TYPES, ColdField as LayoutField
 from symbols.cold.sigs import ColdSignature
 from symbols.readers.rtti import VTable
+
+
+@dataclass(frozen=True, slots=True)
+class ColdField(LayoutField):
+    witnesses: tuple[tuple[int, int], ...] = ()
+
+
+def samples(previous, incoming):
+    """Keep distinct functions represented even when the first one is very busy."""
+    pairs = dict.fromkeys((*previous, *incoming))
+    first = {}
+    for fn, va in pairs:
+        first.setdefault(fn, (fn, va))
+    return tuple(dict.fromkeys((*first.values(), *pairs)))[:4]
 
 
 @dataclass(frozen=True)
@@ -24,6 +38,7 @@ class ColdClass:
     methods: tuple[int, ...] = ()  # that get the object itself in `ecx`
     vptrs: tuple[int, ...] = ()
     has_rtti: bool = False
+    observations: tuple[ColdField, ...] = ()  # before overlaps were resolved
 
     @property
     def slots(self) -> tuple[int, ...]:
@@ -47,6 +62,7 @@ class Draft:
     bases: dict[tuple[str, int], None] = field(default_factory=dict)
     has_rtti: bool = False
     seeds: set[tuple[int, int]] = field(default_factory=set)  # (function, offset it gets)
+    witnesses: dict = field(default_factory=dict)
     evidence: Counter = field(default_factory=Counter)
     pointers: set[int] = field(default_factory=set)
     addressed: set[int] = field(default_factory=set)  # pointers that code reads or writes through
@@ -58,6 +74,24 @@ class Draft:
     holds: set[tuple[int, str]] = field(default_factory=set)  # field: class of what it points to
     receivers: set[tuple[int, int]] = field(default_factory=set)  # field: function it is passed to
 
+    def observations(self):
+        for (at, kind), count in self.evidence.items():
+            yield ColdField(at, WIDTHS[kind], _TYPES[kind], count, at in self.indexed,
+                            self.witnesses.get((at, kind), ()))
+
+    def resolved(self, field):
+        pairs = ()
+        for kind, width in WIDTHS.items():
+            if width != field.size or _TYPES[kind] != field.type_name:
+                continue
+            if witnesses := self.witnesses.get((field.offset, kind)):
+                pairs = samples(pairs, witnesses)
+        if not pairs:  # e.g. an integer load subsequently used as a pointer
+            for kind, width in WIDTHS.items():
+                if width == field.size and (seen := self.witnesses.get((field.offset, kind))):
+                    pairs = samples(pairs, seen)
+        return ColdField(field.offset, field.size, field.type_name, field.seen, field.indexed, pairs)
+
     def absorb(self, other: Draft, shift: int, low: int = 0, high: int = 1 << 30) -> None:
         """Take over what is known of the bytes `low` to `high` of another class, moved."""
         def moved(places: Iterable[int]) -> set[int]:
@@ -65,6 +99,9 @@ class Draft:
 
         for (at, kind), count in list(other.evidence.items()):
             if low <= at < high:
+                key = at + shift, kind
+                self.witnesses[key] = samples(self.witnesses.get(key, ()),
+                                              other.witnesses.get((at, kind), ()))
                 self.evidence[at + shift, kind] = max(self.evidence[at + shift, kind], count)
         self.pointers |= moved(other.pointers)
         self.addressed |= moved(other.addressed)

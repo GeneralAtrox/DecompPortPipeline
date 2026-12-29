@@ -1,7 +1,4 @@
-"""Subtier 6C: worker in a sealed folder with stall cutoff and output-token cap.
-
-The host reads `work.cpp`, checks it with `check_fn`, and accepts it only if the seal holds.
-"""
+"""Subtier 6C checks worker submissions in a sealed folder under stall and token caps."""
 from __future__ import annotations
 
 import hashlib
@@ -261,6 +258,7 @@ class SessionResult:
     history: tuple[float, ...] = ()
     tried: tuple[str, ...] = ()
     has_transient: bool = False
+    pending_source: bytes | None = None
 
     @property
     def accepted(self) -> bool:
@@ -369,6 +367,7 @@ class SandboxSession:
                 )
             else:
                 source, check = self._submission(seen)
+            pending = source if turn.header_request and source and source != self.best_source else None
             self.has_transient |= turn.has_transient or not check.is_complete
             detail = check.detail
             self.sandbox.verify_integrity()  # again, before anything is accepted
@@ -389,8 +388,8 @@ class SandboxSession:
                 return self._result("MATCHED", source=source, check=check)
             if turn.header_request is not None:
                 if self.workspace is not None:
-                    enqueue_request(self.workspace, turn.header_request)
-                return self._result("HEADER_REQUEST", header_request=turn.header_request)
+                    enqueue_request(self.workspace, turn.header_request, pending_source=pending)
+                return self._result("HEADER_REQUEST", header_request=turn.header_request, pending_source=pending)
             if stalls >= self.limits.max_stalls:
                 return self._result("STALL_CUTOFF")
             if self.tokens >= self.limits.output_token_cap:

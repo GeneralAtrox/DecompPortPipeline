@@ -110,7 +110,15 @@ class Places:
 
     def _touch(self, at: tuple | None, kind: str) -> None:
         if at and at[0] == "P":
-            self.out.accesses[at[1], at[2], kind] += 1
+            key = at[1], at[2], kind
+            self.out.accesses[key] += 1
+            # Flow sets _after to the instruction immediately following this one.
+            block, following = self._after
+            if not hasattr(self.out, "witnesses"):
+                self.out.witnesses = {}
+            seen = self.out.witnesses.setdefault(key, {})
+            if len(seen) < 4:
+                seen.setdefault((self.out.va, block.insns[following - 1].va))
         elif at and at[0] == "S" and 4 <= at[1] < 0x400:
             size = {"f8": 8, "i8": 8}.get(kind, 4)
             self.out.argument_bytes = max(self.out.argument_bytes, (at[1] - 4 & ~3) + size)

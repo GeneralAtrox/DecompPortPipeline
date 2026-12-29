@@ -352,7 +352,7 @@ def _print_ingest(content: dict, reused: bool) -> None:
     print(f"ingest.json {state}: {len(content['gaps'])} compiler gaps")
 
 
-def run_onboard(project: str, until: str, as_json: bool) -> int:
+def run_onboard(project: str, until: str, as_json: bool, *, cold_headers: bool = False) -> int:
     """0 when the stage is done, 2 when the project or one of its files cannot be used."""
     from core.headers.snapshot import SnapshotError
     from core.onboard.headers import freeze_headers, print_headers
@@ -365,6 +365,16 @@ def run_onboard(project: str, until: str, as_json: bool) -> int:
         content, reused = ingest(workspace)
         symbols = unify(workspace, content["key"]) if until != "ingest" else None
         if until == "headers":
+            if cold_headers and not (workspace.output / "headers.json").exists():
+                from core.onboard.headers import header_roots
+                from symbols.cold.bridge import seed_cold_headers
+
+                roots = header_roots(workspace)
+                primary = workspace.project.primary_build
+                image = next((b.image for b in workspace.binaries
+                              if b.primary and b.build.id == primary), None)
+                if image and roots:
+                    seed_cold_headers(image, roots[0], build_id=primary, header_roots=roots)
             headers, kept = freeze_headers(workspace, content["key"])
     except (OSError, ValueError, ArchError, SnapshotError, CompileError) as error:
         print(f"onboard: {error}", file=sys.stderr)
