@@ -47,8 +47,11 @@ def _apply(base: SessionLimits, changes: dict) -> SessionLimits:
     defaults = asdict(base)
     limit_keys = {}
     for key, value in changes.items():
-        if key == "strict_pragmas":
-            require(type(value) is bool, "bad wave limit 'strict_pragmas'")
+        if key in ("strict_pragmas", "review_lint"):
+            require(type(value) is bool, f"bad wave limit {key!r}")
+            continue
+        if key in ("shared_include_dirs", "symbols_txt"):
+            require(isinstance(value, list) and all(isinstance(v, str) for v in value), f"bad wave limit {key!r}")
             continue
         require(key in defaults, f"unknown wave limit {key!r}")
         kind = type(defaults[key])
@@ -99,6 +102,9 @@ class WaveProfile:
     settings: OrchSettings
     mode: str
     strict_pragmas: bool = False
+    review_lint: bool = False
+    shared_include_dirs: tuple[str, ...] = ()
+    symbols_txt: tuple[str, ...] = ()
 
     def metadata(self) -> dict:
         return {
@@ -106,7 +112,7 @@ class WaveProfile:
                          "cache": "verified-only", "worker_modes": ["mode_a"]},
             "console": {"id": self.console, "overrides": self.console_limits},
             "game": {"adapter": self.adapter, "overrides": self.game_limits, "mode": self.mode,
-                     "strict_pragmas": self.strict_pragmas},
+                     "strict_pragmas": self.strict_pragmas, "review_lint": self.review_lint},
             "resolved": asdict(self.settings.limits),
         }
 
@@ -129,5 +135,8 @@ def resolve_profile(config: PipelineConfig, project: ProjectConfig) -> WaveProfi
         game = {}
     resolved = replace(settings, limits=_apply(limits, game))
     strict = bool(game.get("strict_pragmas", False))
+    lint = bool(game.get("review_lint", False))
+    inc_dirs = tuple(game.get("shared_include_dirs", ()))
+    sym_txts = tuple(game.get("symbols_txt", ()))
     return WaveProfile(settings.limits, console, overrides, project.adapter, game, resolved,
-                       project.default_mode, strict)
+                       project.default_mode, strict, lint, inc_dirs, sym_txts)

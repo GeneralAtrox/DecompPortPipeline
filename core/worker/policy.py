@@ -77,6 +77,7 @@ class SourcePolicy(Record):
     allow_tuning: bool = False
     allow_tu_local_inline: bool = False
     strict_pragmas: bool = False
+    review_lint: bool = False
 
     @property
     def stamp(self) -> str:

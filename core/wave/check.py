@@ -28,6 +28,7 @@ from core.worker.sealed_text import SealedText, TamperError
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
 from core.cxx.unit_lines import aligned_to_compile
+from core.wave.lint_gate import apply_lint_gate
 from core.wave.stamp import stamped_hash
 from core.worker.expansion import expansion_refusal, left_out_before
 from core.worker.policy import STRICT, SourcePolicy, policy_refusal
@@ -357,23 +358,19 @@ def check_builds(
     detail = describe([
         (build.job.build_id, report, error) for build, (_, report, error, _) in zip(builds, found)
     ])  # fmt: skip
-    return CheckResult(
+    result = CheckResult(
         min(1.0 if r and r.verified else r.match_ratio if r else 0.0 for r in reports),
         verified,
-        all(
-            r is not None and r.compiled_size == r.target_size
-            and (r.verified or Evidence(r).same_opcodes)
-            for r in reports
-        ),  # fmt: skip
+        all(r is not None and r.compiled_size == r.target_size and (r.verified or Evidence(r).same_opcodes) for r in reports),
         tuple(build.job.build_id for build in builds),
         tuple((key, report) for key, report, _, _ in found) if verified else (),
         detail,
-        # One build that was compiled and differs is an answer, whatever became of the others.
         not verified and all(is_transient or r and r.verified for _, r, _, is_transient in found),
         any(is_transient for *_, is_transient in found),
         mismatch_class=worst.mismatch_class if worst else None,
         sem_excess=worst.sem_excess if worst else 0, compared=all(reports),
     )
+    return apply_lint_gate(result, source, work_symbol=builds[0].symbol) if any(b.policy.review_lint for b in builds) else result
 
 
 def names_digest(symbols: dict[str, tuple[int, ...]]) -> str:

@@ -152,6 +152,7 @@ class LedgerEntry(Record):
     allow_tuning: bool = False
     allow_tu_local_inline: bool = False
     strict_pragmas: bool = False
+    review_lint: bool = False
     mismatch_class: MismatchClass | None = None
     sem_excess: int = 0
 

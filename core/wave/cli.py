@@ -60,6 +60,18 @@ def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentP
         "--strict-pragmas", action="store_true",
         help="exclude intrinsic/function/pack/vtordisp/pointers_to_members pragmas in worker sources",
     )  # fmt: skip
+    parser.add_argument(
+        "--review-lint", action="store_true",
+        help="reject byte-exact matches that fail charter review-lint (casts, placeholders, extern, comments)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--include-dir", action="append", default=[], metavar="DIR",
+        help="clean-room shared header directory passed to compilers and hashed into verdicts",
+    )  # fmt: skip
+    parser.add_argument(
+        "--symbols-txt", action="append", default=[], metavar="FILE",
+        help="clean-room dtk symbols.txt bound into LinkedTarget (placeholder data labels filtered)",
+    )  # fmt: skip
     local = parser.add_argument_group("a model on this machine as the worker of Subtier 6C")
     local.add_argument("--local-provider", choices=LOCAL_PROVIDERS, help="the server that runs it")
     local.add_argument("--local-model", metavar="MODEL", help="its name there")
@@ -286,7 +298,8 @@ def _wave(args: argparse.Namespace) -> int:
     root, specs, warnings = load_wave(
         args.project, args.unit, args.wave, allow_asm=args.allow_asm,
         allow_tuning=args.allow_tuning_pragmas, allow_tu_local_inline=args.allow_tu_local_inline,
-        strict_pragmas=args.strict_pragmas,
+        strict_pragmas=args.strict_pragmas, review_lint=args.review_lint,
+        include_dirs=args.include_dir, symbols_txt=args.symbols_txt,
     )  # fmt: skip
     metrics = {}
     hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics)

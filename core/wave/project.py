@@ -35,6 +35,7 @@ from core.worker.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.wave.check import CHECK_SPEC, Build, Program, check_builds, names_digest, spec_text
 from core.wave.headers import Hashed, HeaderWatch, WaveHeaders, assert_unchanged
+from core.wave.symbol_bind import merge_cleanroom_symbols, shared_include_flags
 from core.worker.policy import SourcePolicy
 from matching.dossier import full_listing
 from matching.multi_ver import CompileError, CompileJob, Toolchain
@@ -263,7 +264,8 @@ def _indexes(prepared: Path, unit: str | None) -> Iterator[dict]:
 def load_wave(
     project_json: str | Path, unit: str | None = None, wave_id: str | None = None, *,
     allow_asm: Collection[str] = (), allow_tuning: bool = False, allow_tu_local_inline: bool = False,
-    strict_pragmas: bool = False,
+    strict_pragmas: bool = False, review_lint: bool = False,
+    include_dirs: Collection[str | Path] = (), symbols_txt: Collection[str | Path] = (),
 ) -> tuple[Path, WaveSpecs, list[str]]:  # fmt: skip
     """Return workspace, wave specs and warnings for the requested unit or project."""
     workspace = open_workspace(project_json)
@@ -295,6 +297,9 @@ def load_wave(
     targets = [p for p in programs if p.binary.build.role == "target"]
     targets.sort(key=lambda p: p.binary.build.id != workspace.project.primary_build)
     linked, stamps, outgoing, tools = {}, {}, {}, {}
+    specs = WaveSpecs(resolve_profile(load_config(REPO / "config.json"), workspace.project))
+    all_syms_txt = (*specs.profile.symbols_txt, *symbols_txt)
+    all_inc_dirs = (*specs.profile.shared_include_dirs, *include_dirs)
     for program in targets:
         names: dict[str, set[int]] = {}
         visible = [program]
@@ -303,10 +308,9 @@ def load_wave(
         for owner in visible:
             for va, name in owner.names.items():
                 names.setdefault(name, set()).add(va)
-        symbols = {name: tuple(sorted(vas)) for name, vas in names.items()}
-        key = program.binary.key
         binary = program.binary
-        # An overlay sees the main image of its own build. Local names win at shared addresses.
+        symbols = merge_cleanroom_symbols(names, symbols_txt=all_syms_txt, pe_tables=getattr(binary, "pe_tables", None))
+        key = binary.key
         by_caller: dict[str, set[str]] = {}
         for va, callers in program.callers.items():
             callee = next((p.names[va] for p in visible if va in p.names), None)
@@ -326,12 +330,9 @@ def load_wave(
     headers = WaveHeaders(workspace, snapshot)
     primary = next(b for b in workspace.project.builds if b.id == workspace.project.primary_build)
     types = Types(roots, flag_defines(primary.base_cflags))
-    # Without `--wave` the types may be a frozen wave's, but the compilers read the live headers.
-    is_live = frozen_wave and not snapshot
-    header_id = live_header_id(workspace) if is_live else types.header_id
+    header_id = live_header_id(workspace) if (frozen_wave and not snapshot) else types.header_id
     unknown = sorted(set(allow_asm) - names_in_wave)
     require(not unknown, f"no such function to allow assembler in: {', '.join(unknown)}")
-    specs = WaveSpecs(resolve_profile(load_config(REPO / "config.json"), workspace.project))
     technique = specs.profile.technique
     for position, row in enumerate(rows):
         name = row["name"]
@@ -358,10 +359,10 @@ def load_wave(
                 warnings.append(f"{build.id}: no compiler {compiler} here for {name}")
                 missing.append(build.id)
                 continue
+            extra_inc = shared_include_flags(all_inc_dirs, family) if all_inc_dirs else ()
             job = CompileJob(
-                toolchain, compile_flags(headers.flags_of(build, toolchain), family),
-                "not sealed yet", function.record,
-                working_dir=workspace.root,
+                toolchain, compile_flags((*headers.flags_of(build, toolchain), *extra_inc), family),
+                "not sealed yet", function.record, working_dir=workspace.root,
             )  # fmt: skip
             job, live = headers.seal(job, stamps[program.binary.key], build.id)
             hashed |= dict(live)
@@ -373,13 +374,14 @@ def load_wave(
         caps.add(specs.profile.mode)
         code_bytes = len(shown[0].raw_bytes) if shown else 0
         use_strict = strict_pragmas or specs.profile.strict_pragmas
+        use_lint = review_lint or specs.profile.review_lint
         task = FunctionTask(
             name, tuple(sorted(n for n in callees if n in names_in_wave and n != name)),
             mode_cap=next((m for m in ("mode_c", "mode_b") if m in caps), None), unit=row["unit"],
             missing_builds=tuple(missing), header_wave_id=header_id, technique_stamp=technique,
             prepare_rank=position if index.get("ordering") == "function-map/1" else None,
             code_bytes=code_bytes,
-            policy=SourcePolicy(name in allow_asm, allow_tuning, allow_tu_local_inline, use_strict),
+            policy=SourcePolicy(name in allow_asm, allow_tuning, allow_tu_local_inline, use_strict, use_lint),
         )  # fmt: skip
         arch, compiler = compilers[0] if compilers else ("", "")
         specs[name] = _DiskSpec(

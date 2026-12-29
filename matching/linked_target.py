@@ -22,14 +22,11 @@ from matching.linked_addrs import (
     gp_evidence, HIGH_HALF as _HIGH, SMALL_DATA_KIND, SMALL_DATA_REGISTERS, join_halves as _join_halves,
     signed16 as _signed16, small_data_bases as _small_data_bases, small_data_register,
 )
-from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
+from matching.reloc_compare import is_named, is_real_name, msvc_qualified_name, stated_address, without_local_index
 from symbols.win32_vtable import Win32Tables
 
-_LOW = "R_PPC_ADDR16_LO"
-_UNKNOWN = "unresolved"
-# The sections that a linker reaches through each register of small data.
+_LOW, _UNKNOWN = "R_PPC_ADDR16_LO", "unresolved"
 _SMALL_DATA_BANKS = {2: frozenset({".sdata2", ".sbss2"}), 13: frozenset({".sdata", ".sbss"})}
-# Offsets in the thread's block, defined by the C run-time.
 _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
 
 
@@ -381,12 +378,19 @@ class LinkedTarget:
         plain = address_site(0, "", address).target_name
         name = without_local_index(wanted)
         known = self._vas_of.get(name, ())
+        if not known and name.startswith("?") and (qname := msvc_qualified_name(name)):
+            known = self._vas_of.get(f"cpp::{qname}", ())
         if address in known:
             if len(known) == 1:
                 return name
             return plain if by_content else f"{name}#{address}"
         found = self._name_at.get(address)
         if found is None or stated_address(wanted) is not None:
+            return plain
+        if (not is_real_name(name) or name.startswith(("??_C@", "__real@", "__xmm@", "__vmx@"))) and (
+            stated_address(found) is not None
+            or found.lstrip("_").startswith(("str_", "lbl_", "flt_", "dbl_", "unk_", "dat_", "g_0x"))
+        ):
             return plain
         if len(self._vas_of.get(found, ())) == 1:
             return found

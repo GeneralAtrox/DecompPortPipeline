@@ -32,6 +32,32 @@ _STATES_ADDRESS = re.compile(
 _INIT = re.compile(r"(_\$[ES]|\$L)(\d+|_[0-9a-fA-F]{8})")
 _UNNAMED = re.compile(r"@\d+|\.\w+\+0x[0-9a-f]+")
 _LOCAL_INDEX = re.compile(r"#\d+$")  # added by the loaders to local symbols that share a name
+_IDENT_PART = re.compile(r"^[A-Za-z_~][A-Za-z0-9_]*$")
+
+
+def msvc_qualified_name(name: str) -> str | None:
+    """Extract the non-templated C++ qualified name from an MSVC decorated symbol, or None."""
+    if not name.startswith("?"):
+        return None
+    special = None
+    if name.startswith("??0"):
+        special, rest = "ctor", name[3:]
+    elif name.startswith("??1"):
+        special, rest = "dtor", name[3:]
+    elif name.startswith("??"):
+        return None
+    else:
+        rest = name[1:]
+    head, sep, _ = rest.partition("@@")
+    if not sep or not head:
+        return None
+    parts = head.split("@")
+    if any(not p or p.startswith("?") or not _IDENT_PART.match(p) for p in parts):
+        return None
+    if special is not None:
+        cls = parts[0]
+        parts = [cls if special == "ctor" else f"~{cls}", *parts]
+    return "::".join(reversed(parts))
 
 # Kinds that write the same PC-relative field. The loaders give all of them the same addend: the
 # distance from the symbol.

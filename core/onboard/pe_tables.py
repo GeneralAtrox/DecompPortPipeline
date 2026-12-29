@@ -12,7 +12,7 @@ from core.filelock import read_json
 PE_TABLE_KEYS = frozenset({
     "starts", "signatures", "returns", "inventory",
     "abi_reconciliation", "rtti_classes", "vtable_slots",
-    "globals", "function_signatures", "section_map",
+    "globals", "function_signatures", "section_map", "symbols_txt",
 })
 _ADDR_RE = re.compile(r"^0x[0-9a-fA-F]+$|^\d+$")
 
@@ -27,6 +27,8 @@ class PeTables:
     vtable_slots: dict[tuple[str, int], str] = field(default_factory=dict)
     globals_by_va: dict[int, tuple[str, str, int]] = field(default_factory=dict)
     fn_sigs_by_va: dict[int, tuple[str, str, int, str, str]] = field(default_factory=dict)
+    global_owners: dict[int, tuple[str, str]] = field(default_factory=dict)
+    fn_names_by_va: dict[int, str] = field(default_factory=dict)
 
 
 def _tsv_rows(path: Path):
@@ -108,8 +110,9 @@ def _load_vtable_slots(path: Path, rtti_map: dict[str, str]) -> dict[tuple[str, 
     return slots
 
 
-def _load_globals(path: Path) -> dict[int, tuple[str, str, int]]:
+def _load_globals(path: Path) -> tuple[dict[int, tuple[str, str, int]], dict[int, tuple[str, str]]]:
     out: dict[int, tuple[str, str, int]] = {}
+    owners: dict[int, tuple[str, str]] = {}
     for row in _tsv_rows(path):
         va = _int(row.get("global_va"))
         if va is None:
@@ -118,6 +121,19 @@ def _load_globals(path: Path) -> dict[int, tuple[str, str, int]]:
         hint = (row.get("cpp_type_hint") or "").strip()
         size = _int(row.get("size")) or 4
         out[va] = (name, hint, size)
+        owners[va] = ((row.get("owner_class_or_ns") or "").strip(), (row.get("scope_kind") or "").strip())
+    return out, owners
+
+
+def _load_fn_names(path: Path, withdrawn: frozenset[int]) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for row in _tsv_rows(path):
+        va = _int(row.get("address"))
+        if va is None or va in withdrawn:
+            continue
+        dem = (row.get("demangled") or "").strip()
+        if dem and ";" not in dem:
+            out[va] = dem
     return out
 
 
@@ -147,9 +163,10 @@ def load_pe_context(files: dict[str, Path]) -> PeTables:
             if row.get("rtti_name") and row.get("cpp_name"):
                 rtti_map[row["rtti_name"].strip()] = row["cpp_name"].strip()
     vslots = _load_vtable_slots(files["vtable_slots"], rtti_map) if "vtable_slots" in files else {}
-    globs = _load_globals(files["globals"]) if "globals" in files else {}
+    globs, owners = _load_globals(files["globals"]) if "globals" in files else ({}, {})
     fsigs = _load_fn_sigs(files["function_signatures"]) if "function_signatures" in files else {}
-    return PeTables(withdrawn, rtti_sizes, rtti_bases, vslots, globs, fsigs)
+    fnames = _load_fn_names(files["signatures"], withdrawn) if "signatures" in files else {}
+    return PeTables(withdrawn, rtti_sizes, rtti_bases, vslots, globs, fsigs, owners, fnames)
 
 
 def _image_base(image) -> int:
