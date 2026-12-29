@@ -22,20 +22,18 @@ from core.config import load_config
 from core.wave.failure_reason import NO_BUILD
 from core.wave.profile import WaveProfile, resolve_profile
 from core.filelock import read_json
-from core.headers.compile import flag_defines
-from core.headers.snapshot import assert_intact, snapshot_root
 from core.onboard.onboard import ingest, open_workspace
 from core.wave.orch_types import Candidate, FunctionTask, Hooks, Prepared
 from core.onboard.prepare import INDEX_SCHEMA, OUTPUT, _verdict
 from core.onboard.prepare_inputs import current_symbols, load_programs, matches_unit, unit_manifest
-from core.onboard.prepare_types import Types, live_header_id, type_roots
+from core.wave.project_headers import compile_flags, resolve_headers
 from core.worker.sandbox import CheckResult
 from core.schema import SliceRecord
 from core.worker.sealed_text import SealedText
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.wave.check import CHECK_SPEC, Build, Program, check_builds, names_digest, spec_text
-from core.wave.headers import Hashed, HeaderWatch, WaveHeaders, assert_unchanged
-from core.wave.symbol_bind import merge_cleanroom_symbols, shared_include_flags
+from core.wave.headers import Hashed, HeaderWatch, assert_unchanged
+from core.wave.symbol_bind import merge_cleanroom_symbols
 from core.worker.policy import SourcePolicy
 from matching.dossier import full_listing
 from matching.multi_ver import CompileError, CompileJob, Toolchain
@@ -220,19 +218,6 @@ def wave_hooks(
     )  # fmt: skip
 
 
-def compile_flags(flags: tuple[str, ...], family: str) -> tuple[str, ...]:
-    """The build's flags with what makes them compile one source to one object, and no more."""
-    found = list(flags)
-    compile_only, out = ("-c", ["-o", "{obj}"]) if family in ("mwcc", "mwcc_ps2") else ("/c", ["/Fo{obj}"])
-    if not {"/c", "-c"} & set(found):
-        found.append(compile_only)
-    if "{src}" not in found:
-        found.append("{src}")
-    if not any("{obj}" in flag for flag in found):
-        found += out
-    return tuple(found)
-
-
 def toolchain_of(registry: CompilerRegistry, compiler: str) -> Toolchain | None:
     """A compiler of this machine for an id or a family such as `mwcc_2.4.x`."""
     for name in CATALOGUE:
@@ -291,16 +276,12 @@ def load_wave(
     names_in_wave = {row["name"] for row in rows}
     programs = load_programs(workspace, symbols, warnings, targets=names_in_wave)
     registry = load_registry(workspace.root)
-    roots, frozen_wave = type_roots(workspace, wave_id, warnings)
-    snapshot = snapshot_root(workspace.root) / wave_id if wave_id else None
-    if snapshot:
-        assert_intact(snapshot, "before the wave")
     targets = [p for p in programs if p.binary.build.role == "target"]
     targets.sort(key=lambda p: p.binary.build.id != workspace.project.primary_build)
     linked, stamps, outgoing, tools = {}, {}, {}, {}
     specs = WaveSpecs(resolve_profile(load_config(REPO / "config.json"), workspace.project))
     all_syms_txt = (*specs.profile.symbols_txt, *symbols_txt)
-    all_inc_dirs = (*specs.profile.shared_include_dirs, *include_dirs)
+    headers, snapshot, types = resolve_headers(workspace, wave_id, warnings, include_dirs)
     for program in targets:
         names: dict[str, set[int]] = {}
         visible = [program]
@@ -328,11 +309,6 @@ def load_wave(
         stamps[key] = f"{hashlib.sha256(binary.data).hexdigest()} {names_digest(symbols)}"
         if originals:
             stamps[key] += f" {binary.part} " + " ".join(digest for _, digest in originals)
-    headers = WaveHeaders(workspace, snapshot)
-    primary = next(b for b in workspace.project.builds if b.id == workspace.project.primary_build)
-    type_dirs = tuple(dict.fromkeys((*roots, *(Path(d).resolve() for d in all_inc_dirs))))
-    types = Types(type_dirs, flag_defines(primary.base_cflags))
-    header_id = (live_header_id(workspace) if (frozen_wave and not snapshot) else "") or types.header_id
     unknown = sorted(set(allow_asm) - names_in_wave)
     require(not unknown, f"no such function to allow assembler in: {', '.join(unknown)}")
     technique = specs.profile.technique
@@ -361,9 +337,8 @@ def load_wave(
                 warnings.append(f"{build.id}: no compiler {compiler} here for {name}")
                 missing.append(build.id)
                 continue
-            extra_inc = shared_include_flags(all_inc_dirs, family) if all_inc_dirs else ()
             job = CompileJob(
-                toolchain, compile_flags((*headers.flags_of(build, toolchain), *extra_inc), family),
+                toolchain, compile_flags(headers.flags_for(build, toolchain, family), family),
                 "not sealed yet", function.record, working_dir=workspace.root,
                 source_token=source_token or row.get("source_token"),
                 cl_dir=cl_dir if cl_dir is not None else row.get("cl_dir"),
@@ -382,7 +357,7 @@ def load_wave(
         task = FunctionTask(
             name, tuple(sorted(n for n in callees if n in names_in_wave and n != name)),
             mode_cap=next((m for m in ("mode_c", "mode_b") if m in caps), None), unit=row["unit"],
-            missing_builds=tuple(missing), header_wave_id=header_id, technique_stamp=technique,
+            missing_builds=tuple(missing), header_wave_id=types.header_id, technique_stamp=technique,
             prepare_rank=position if index.get("ordering") == "function-map/1" else None,
             code_bytes=code_bytes,
             policy=SourcePolicy(name in allow_asm, allow_tuning, allow_tu_local_inline, use_strict, use_lint),
@@ -395,6 +370,4 @@ def load_wave(
             arch, compiler, snapshot, tuple(hashed.items()), shown,
             prepared / row["reference"] if row.get("reference") else "",
         )  # fmt: skip
-    if frozen_wave and not wave_id:
-        warnings.append(f"types from {frozen_wave}; give --wave to compile against it")
     return workspace.root, specs, list(dict.fromkeys(warnings))

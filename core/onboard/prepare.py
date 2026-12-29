@@ -30,7 +30,8 @@ from core.onboard.prepare_inputs import (
     Function, Program, Reference, current_symbols, load_programs, matches_unit, unit_manifest,
 )
 from core.onboard.prepare_neighbors import Neighbors, evidence, open_index
-from core.onboard.prepare_types import Types, frozen_wave, type_roots
+from core.onboard.prepare_types import Types
+from core.wave.project_headers import frozen_wave, prepare_headers
 from core.project_files import require_files
 from core.ram_brake import RamBrakeTimeoutError
 from core.schema import load_project, project_path
@@ -177,7 +178,7 @@ def prepare(
     wave_id: str | None = None,
     *,
     ghidra: bool = True, bounds: tuple[int, int, int] | None = None,
-    runtime_evidence: str | Path | None = None,
+    include_dirs=(), runtime_evidence: str | Path | None = None,
     broker_factory: BrokerFactory = open_broker,
 ) -> dict[str, Any]:
     """Write the clusters and the packets; returns a summary of the run. To read the programs takes
@@ -198,7 +199,7 @@ def prepare(
         indexed = any(b.indexed is not None and b.primary and b.build.id == project.primary_build
                       for b in workspace.binaries)
         target = Target.bind(workspace, runtime_evidence) if indexed or runtime_evidence is not None or bounds else None
-        return _prepare(workspace, unit, wave_id, broker, ghidra, target, bounds)
+        return _prepare(workspace, unit, wave_id, broker, ghidra, target, bounds, include_dirs)
     finally:
         if broker is not None:
             broker.close()
@@ -206,13 +207,13 @@ def prepare(
 
 def _prepare(
     workspace: Workspace, unit: str | None, wave_id: str | None, broker: AnalysisBroker | None,
-    ghidra: bool, target: Target | None = None, bounds=None,
+    ghidra: bool, target: Target | None = None, bounds=None, include_dirs=(),
 ) -> dict[str, Any]:  # fmt: skip
     project = workspace.project
     folder = assert_clean_room_path(workspace.root / OUTPUT)
     warnings: list[str] = []
-    roots, used_wave = type_roots(workspace, wave_id, warnings)
     ingested, _ = ingest(workspace)
+    roots, used_wave = prepare_headers(workspace, wave_id, warnings, include_dirs, ingested["key"])
     symbols = current_symbols(workspace, ingested["key"])
     programs = load_programs(workspace, symbols, warnings, unit=unit)
     primary = project.primary_build
@@ -364,13 +365,13 @@ def _write_packets(folder: Path, packets: Iterable[tuple]) -> tuple[list[dict], 
 def run_prepare(
     project: str, unit: str | None, wave_id: str | None, as_json: bool, *, ghidra: bool = True,
     broker_factory: BrokerFactory = open_broker,
-    runtime_evidence: str | Path | None = None, bounds=None,
+    include_dirs=(), runtime_evidence: str | Path | None = None, bounds=None,
 ) -> int:  # fmt: skip
     """0 when the packets are written, 2 when the project cannot be used, 4 when the host stays
     above the RAM brake."""
     try:
         summary = prepare(project, unit, wave_id, ghidra=ghidra, broker_factory=broker_factory,
-                          runtime_evidence=runtime_evidence, bounds=bounds)
+                          runtime_evidence=runtime_evidence, bounds=bounds, include_dirs=include_dirs)
     except RamBrakeTimeoutError as error:
         print(f"prepare: {error}", file=sys.stderr)
         return _EXIT_NO_VERDICT

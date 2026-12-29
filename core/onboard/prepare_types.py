@@ -12,20 +12,16 @@ from functools import cached_property
 from pathlib import Path
 
 from arch.base import InsnView
-from core.cleanroom import assert_clean_room_path
-from core.codec import SchemaError, require
 from core.headers.free_declarations import (
     TextCache, capped, declarations_of, expanded_specifiers, named_types, specifiers_among,
 )  # fmt: skip
 from core.headers.index import HeaderTree
 from core.headers.members import KEYWORDS, type_refs
 from core.headers.parse import UNREAD, Decl, Macro, declarator_names
-from core.headers.snapshot import load_snapshot, snapshot_root, verify_snapshot_intact
 from core.headers.sources import HeaderSources
 from core.wave.idiom_index import Features
 from core.headers.lean_select import UnitNotFound, project_classes
-from core.onboard.onboard import Workspace
-from core.onboard.headers import current_wave, header_roots
+from core.wave.project_headers import live_header_id as live_header_id
 from core.onboard.prepare_inputs import scope_of
 from matching.dossier import MAX_HINT_BYTES, InlineFunction, inline_functions, inline_hint, macro_hint
 from matching.starter.starter import codewarrior_parameters, pretty_name
@@ -41,7 +37,6 @@ MAX_NAMED_TYPES = 2
 MAX_UNCUT_LINES, MAX_UNCUT_BYTES = 8000, 512 * 1024  # of one class with what it needs
 _HUB_FILES, _HUBS = 20, 3  # a type that so many headers name is used everywhere
 _ASIDE = ("//", "#i")  # comments and includes say nothing about the class
-_WAVE_ID = re.compile(r"[A-Za-z0-9][\w.-]*")
 _WORD = re.compile(r"[A-Za-z_]\w*")
 _MSVC_TYPE = re.compile(r"(?:[UVT]|W4)([A-Za-z_]\w*)@")
 _X86_PLACE = re.compile(r"\[(?!esp|ebp|rsp|rbp)[a-z]\w+(?: \+ [a-z]\w+(?:\*\d)?)?(?: \+ (0x[0-9a-f]+|\d+))?\]")
@@ -147,15 +142,6 @@ def _header_id(sources: HeaderSources) -> str:
     for name, text in sorted((sources.relative(path), text) for path, text in sources.texts.items()):
         digest.update(f"{name}\0{hashlib.sha256(text.encode('utf-8')).hexdigest()}\n".encode())
     return digest.hexdigest()
-
-
-def live_header_id(workspace: Workspace) -> str:
-    """`Types.header_id` of the project's own headers as they are now, whatever wave is frozen."""
-    try:
-        roots = header_roots(workspace)
-    except SchemaError:  # `type_roots` warns of it
-        return ""
-    return _header_id(HeaderSources(roots)) if roots else ""
 
 
 class Types:
@@ -368,33 +354,3 @@ class Types:
         value += 3.0 * bool(words & _ALLOCATION & seen.words)
         near = [one.nearness(macro.body, seen, shift) for shift, one in classes if one.decl.file == file]
         return value + max(near, default=0)
-
-
-def frozen_wave(root: Path, wave_id: str) -> Path:
-    """The folder of a wave that is asked for, which has to be intact."""
-    require(bool(_WAVE_ID.fullmatch(wave_id)), f"wave {wave_id!r} is no plain name")
-    folder = assert_clean_room_path(snapshot_root(root) / wave_id)
-    problems = verify_snapshot_intact(folder).problems
-    require(not problems, f"wave {wave_id}: {'; '.join(problems[:3])}")
-    return folder
-
-
-def type_roots(
-    workspace: Workspace, wave_id: str | None, warnings: list[str]
-) -> tuple[list[Path], str | None]:
-    """The folders to read types from, and the wave they are frozen in. A wave that is asked for
-    has to be intact. Without one the last frozen wave is taken, else the project's own headers."""
-    if wave_id is not None:
-        folder = frozen_wave(workspace.root, wave_id)
-    else:
-        folder, known = current_wave(workspace)
-        if folder is None:
-            if known:
-                warnings.append("the wave that headers.json names is damaged; read the live headers")
-            try:
-                return header_roots(workspace), None
-            except SchemaError as error:  # types are an extra; a clean-room refusal still raises
-                warnings.append(f"no types: {error}")
-                return [], None
-    snapshot = load_snapshot(folder)
-    return snapshot.project_folders(folder), snapshot.wave_id

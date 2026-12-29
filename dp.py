@@ -273,6 +273,7 @@ def add_prepare_command(commands: argparse._SubParsersAction) -> argparse.Argume
     parser = commands.add_parser("prepare", help="cluster twins and write starters and dossiers")
     parser.add_argument("--project", help="the workspace's project.json")
     parser.add_argument("--unit", help="only the functions of this unit or class")
+    parser.add_argument("--include-dir", action="append", default=[], metavar="DIR")
     parser.add_argument("--wave", help="take the types from this frozen wave")
     parser.add_argument("--runtime-evidence", help="primary PE observer JSON for ordering and dossiers")
     parser.add_argument("--limit", type=int, help="take up to N open functions in map order")
@@ -299,7 +300,7 @@ def run_prepare(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
         parser.error("give --limit with size bounds")
     bounds = None if args.limit is None else (args.limit, args.min_size, args.max_size)
     return prepare(args.project, args.unit, args.wave, args.json, ghidra=not args.no_ghidra,
-                   runtime_evidence=args.runtime_evidence, bounds=bounds)
+                   runtime_evidence=args.runtime_evidence, bounds=bounds, include_dirs=args.include_dir)
 
 
 def main(argv: list[str] | None = None) -> int:

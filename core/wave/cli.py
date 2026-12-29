@@ -41,6 +41,10 @@ def add_permute_command(commands: argparse._SubParsersAction) -> argparse.Argume
 def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentParser:
     parser = commands.add_parser("wave", help="run a matching wave")
     parser.add_argument("--project", help="the workspace's project.json")
+    promote = parser.add_mutually_exclusive_group()
+    promote.add_argument("--promote-headers", action="store_true", help="try header requests after matching")
+    promote.add_argument("--promote-only", action="store_true", help="try pending requests without matching")
+    parser.add_argument("--apply-live", action="store_true", help="also update project headers on promotion")
     parser.add_argument("--skip-calibrate", action="store_true", help="omit live pre-wave control compiles")
     parser.add_argument("--unit", help="only the functions of this unit or file")
     parser.add_argument("--wave", help="compile against this frozen wave of headers")
@@ -114,6 +118,8 @@ def run_permute(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
 def run_wave(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if not (args.plant or args.project):
         parser.error("give --project, or --plant")
+    if args.apply_live and not (args.promote_headers or args.promote_only):
+        parser.error("--apply-live requires --promote-headers or --promote-only")
     if bool(args.local_provider) != bool(args.local_model) or args.local_url and not args.local_model:
         parser.error("a local model needs --local-provider and --local-model")
     try:
@@ -301,15 +307,33 @@ def _wave(args: argparse.Namespace) -> int:
     from core.wave.orch_types import OrchSettings
     from core.wave.project import load_wave, wave_hooks
 
-    worker = _local_worker(args)
-    config = load_config(REPO / "config.json")
-    root, specs, warnings = load_wave(
-        args.project, args.unit, args.wave, allow_asm=args.allow_asm,
+    options = dict(
+        allow_asm=args.allow_asm,
         allow_tuning=args.allow_tuning_pragmas, allow_tu_local_inline=args.allow_tu_local_inline,
         strict_pragmas=args.strict_pragmas, review_lint=args.review_lint,
         include_dirs=args.include_dir, symbols_txt=args.symbols_txt,
         source_token=args.source_token, cl_dir=args.cl_dir,
     )  # fmt: skip
+
+    def promote():
+        from core.headers.promote_wave import promote_wave
+
+        result = promote_wave(args.project, wave_id=args.wave, apply_live=args.apply_live, **options)
+        data = asdict(result)
+        data["snapshot"] = result.snapshot.name if result.snapshot else None
+        if not args.json:
+            print(f"headers: {data['snapshot'] or 'unchanged'}, {len(result.applied)} applied, "
+                  f"{len(result.rejected or {})} rejected, {len(result.staged or {})} staged")
+        return data
+
+    if args.promote_only:
+        data = promote()
+        if args.json:
+            print(json.dumps(data, indent=2))
+        return int(bool(data["rejected"] or data["conflicts"]))
+    worker = _local_worker(args)
+    config = load_config(REPO / "config.json")
+    root, specs, warnings = load_wave(args.project, args.unit, args.wave, **options)
     metrics = {}
     hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics)
     if args.enable_mode_c:
@@ -339,8 +363,10 @@ def _wave(args: argparse.Namespace) -> int:
     matched = sum(e.outcome.startswith("MATCHED") for e in report.entries.values())
     mode_c_accepted = sum(e.outcome == "MODE_C_ACCEPTED" for e in report.entries.values())
     tampered = any(e.outcome == "TAMPER" for e in report.entries.values())
+    promotion = promote() if args.promote_headers and not tampered and not report.stopped else None
     if args.json:
         print(json.dumps({
+            **({"promotion": promotion} if promotion else {}),
             "functions": entries, "order": report.order, "stopped": report.stopped,
             "reused": report.reused, "profile": profile.metadata() if profile else None,
             "matched": matched, "mode_c_accepted": mode_c_accepted, "warnings": warnings, "metrics": metrics,
@@ -364,4 +390,4 @@ def _wave(args: argparse.Namespace) -> int:
     is_open = any(e.outcome == "RETRY" for e in report.entries.values())
     if report.stopped or is_open:
         return _NO_VERDICT
-    return int(bool(report.order) and matched == 0)
+    return int(bool(report.order) and matched == 0 and not (promotion and promotion["applied"]))
