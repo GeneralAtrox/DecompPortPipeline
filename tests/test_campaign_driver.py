@@ -32,9 +32,11 @@ def cli(*args):
 def test_real_compiler_plants(capsys):
     assert cli("--plant", "--json") == 0
     report = json.loads(capsys.readouterr().out)
-    group, = report["groups"]
+    groups = {row["group"]: row for row in report["groups"]}
+    group = groups["campaign"]
     assert report["passed"] and group["planted"] == group["rejected"] >= 10
     assert group["controls"] >= 7 and not group["refused_controls"]
+    assert groups["patch/traj"]["planted"] == groups["patch/traj"]["rejected"] >= 23
 
 
 def test_promote_refresh_then_resume_from_real_project(work, capsys):

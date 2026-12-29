@@ -129,11 +129,13 @@ def run_campaign(args, parser):
         if args.plant:
             from core.run_scope import plant_run
             from core.wave.cli import _rows, _show_plants
+            from core.worker.patch_trajectories_plants import run_patch_trajectory_plants
             from .campaign_plants import run_campaign_plants
 
+            patch_report = run_patch_trajectory_plants()
             with plant_run():
                 report = run_campaign_plants()
-            return _show_plants("campaign", _rows({"campaign": report}), args.json)
+            return _show_plants("campaign", _rows({"campaign": report, "patch/traj": patch_report}), args.json)
         from core.tu.cli import _unit
         from .driver import CampaignConfig, run_tu_campaign
 

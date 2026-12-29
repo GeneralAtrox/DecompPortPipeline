@@ -16,6 +16,12 @@ TEMP_SCOPE = "DP_TEMP_SCOPE"  # goes into the key of every temp folder of a run 
 COMPILER_TIMEOUT = "DP_COMPILER_TIMEOUT_S"  # the least that a compiler is given where a job says nothing
 PLANT_TIMEOUT_S = 180.0
 MAX_COMPILER_TIMEOUT_S = 86400.0  # subprocess waits in milliseconds on Windows
+_PLANT_DEPTH = 0
+
+
+def is_plant_run() -> bool:
+    """True inside `plant_run()` or a child process launched under a `plants:` temp scope."""
+    return _PLANT_DEPTH > 0 or os.environ.get(TEMP_SCOPE, "").startswith("plants:")
 
 
 def own_key(name: str) -> str:
@@ -38,11 +44,14 @@ def compiler_timeout(usual_s: float = 60.0) -> float:
 def plant_run() -> Iterator[None]:
     """Around a `--plant` command: its temp folders are its own, and its compilers may be slow. What
     the caller has set already stays."""
+    global _PLANT_DEPTH
     given = {TEMP_SCOPE: own_key("plants"), COMPILER_TIMEOUT: f"{PLANT_TIMEOUT_S:g}"}
     added = {name: value for name, value in given.items() if not os.environ.get(name)}
     os.environ.update(added)
+    _PLANT_DEPTH += 1
     try:
         yield
     finally:
+        _PLANT_DEPTH -= 1
         for name in added:
             os.environ.pop(name, None)

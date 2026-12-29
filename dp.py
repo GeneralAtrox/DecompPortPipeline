@@ -12,6 +12,7 @@ from typing import Callable, Iterator
 
 from capture.cli import add_capture_commands, run_capture
 from core.audit import add_audit_command, run_audit
+from core.campaign.cli import add_campaign_command, run_campaign
 from core.config import load_config
 from core.gate import add_gate_command, run_gate
 from core.run_scope import plant_run
@@ -253,6 +254,7 @@ def add_onboard_command(commands: argparse._SubParsersAction) -> argparse.Argume
         "--until", choices=("ingest", "symbols", "headers"), default="symbols",
         help="the last stage to run",
     )  # fmt: skip
+    parser.add_argument("--cold-headers", action="store_true", help="seed conservative x86 cold headers")
     parser.add_argument("--plant", action="store_true", help="check that known faults are rejected")
     parser.add_argument("--json", action="store_true", help="print the result as JSON")
     return parser
@@ -267,7 +269,7 @@ def run_onboard(args: argparse.Namespace, parser: argparse.ArgumentParser) -> in
         parser.error("give --project, or --plant")
     from core.onboard.onboard import run_onboard as onboard
 
-    return onboard(args.project, args.until, args.json)
+    return onboard(args.project, args.until, args.json, cold_headers=args.cold_headers)
 
 
 def add_prepare_command(commands: argparse._SubParsersAction) -> argparse.ArgumentParser:
@@ -320,6 +322,7 @@ def main(argv: list[str] | None = None) -> int:
     permute = add_permute_command(commands)
     wave = add_wave_command(commands)
     stitch = add_stitch_command(commands)
+    campaign = add_campaign_command(commands)
     audit = add_audit_command(commands)
     serve = add_serve_command(commands)
     sh2 = add_sh2_commands(commands)
@@ -362,11 +365,11 @@ def main(argv: list[str] | None = None) -> int:
         return run_map_functions(args.project, args.runtime_evidence)
     for names, handler in (
         (("permute",), lambda: run_permute(args, permute)), (("wave",), lambda: run_wave(args, wave)),
-        (("stitch",), lambda: run_stitch(args, stitch)), (("audit",), lambda: run_audit(args, audit)),
-        (("serve",), lambda: run_serve(args, serve)), (m68k, lambda: run_m68k(args, m68k)),
-        (sh2, lambda: run_sh2(args, sh2)), (x360, lambda: run_x360(args, x360)),
-        (ps2, lambda: run_ps2(args, ps2)), (bw1, lambda: run_bw1(args)),
-        (capture, lambda: run_capture(args)),
+        (("stitch",), lambda: run_stitch(args, stitch)), (("campaign",), lambda: run_campaign(args, campaign)),
+        (("audit",), lambda: run_audit(args, audit)), (("serve",), lambda: run_serve(args, serve)),
+        (m68k, lambda: run_m68k(args, m68k)), (sh2, lambda: run_sh2(args, sh2)),
+        (x360, lambda: run_x360(args, x360)), (ps2, lambda: run_ps2(args, ps2)),
+        (bw1, lambda: run_bw1(args)), (capture, lambda: run_capture(args)),
     ):
         if args.command in names:
             return handler()

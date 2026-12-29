@@ -6,6 +6,7 @@ import sys
 
 from compilers.plants import run_compiler_plants
 from core.run_scope import plant_run
+from symbols.cold.bridge_plants import run_cold_bridge_plants
 from symbols.cold.plants import run_cold_plants
 from symbols.cross_build import run_cross_build_plants
 from symbols.cross_game import run_cross_game_plants
@@ -36,6 +37,7 @@ SUITES = {
     "cross-game transplant": run_cross_game_plants,
     "symbol library": run_library_plants,
     "cold Win32 synthesizer": run_cold_plants,
+    "cold header bridge": run_cold_bridge_plants,
 }
 
 
