@@ -22,6 +22,7 @@ from core.onboard.onboard import Workspace
 from core.onboard.headers import compile_flags, header_roots, outermost, refuse_whole_workspace
 from core.schema import BuildSpec
 from core.worker.sealed_text import TamperError
+from core.worker.wibo_paths import pdb_flag_for
 from core.headers.snapshot_model import SnapshotError
 from core.stamp import tree_digest, tree_files
 from core.wave.stamp import stamped_hash
@@ -156,7 +157,7 @@ class WaveHeaders:
         if pdb == "work.pdb" and is_vc71:
             pdb = "vc71.pdb"
         if ({"/Zi", "/ZI"} & set(flags) or is_vc71) and not any(f.startswith(("/Fd", "-Fd")) for f in flags):
-            flags = (*flags, rf"/Fd{{tmp}}\{pdb}")
+            flags = (*flags, pdb_flag_for(toolchain, pdb))
         return flags
 
     def _live(self, flags: Sequence[str]) -> list[Path]:

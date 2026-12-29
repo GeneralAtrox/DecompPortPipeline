@@ -266,6 +266,7 @@ def load_wave(
     allow_asm: Collection[str] = (), allow_tuning: bool = False, allow_tu_local_inline: bool = False,
     strict_pragmas: bool = False, review_lint: bool = False,
     include_dirs: Collection[str | Path] = (), symbols_txt: Collection[str | Path] = (),
+    source_token: str | None = None, cl_dir: str | None = None,
 ) -> tuple[Path, WaveSpecs, list[str]]:  # fmt: skip
     """Return workspace, wave specs and warnings for the requested unit or project."""
     workspace = open_workspace(project_json)
@@ -364,6 +365,8 @@ def load_wave(
             job = CompileJob(
                 toolchain, compile_flags((*headers.flags_of(build, toolchain), *extra_inc), family),
                 "not sealed yet", function.record, working_dir=workspace.root,
+                source_token=source_token or row.get("source_token"),
+                cl_dir=cl_dir if cl_dir is not None else row.get("cl_dir"),
             )  # fmt: skip
             job, live = headers.seal(job, stamps[program.binary.key], build.id)
             hashed |= dict(live)

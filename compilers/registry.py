@@ -22,6 +22,7 @@ from core.cleanroom import (
 )
 from core.codec import Record, load_json_file, require
 from core.remote_command import DEFAULT_PYTHON, check_python_command, check_ssh_alias
+from core.worker.wibo_paths import resolve_case_insensitive
 from matching.multi_ver import WRAPPERS, Toolchain
 
 REPO = Path(__file__).resolve().parent.parent
@@ -109,12 +110,19 @@ class CompilerRegistry:
         spec = CATALOGUE[compiler_id]
         reasons = []
         for folder, files in self._folders(spec):
-            missing = [name for name in files if not (folder / name).is_file()]
+            resolved: list[Path] = []
+            missing: list[str] = []
+            for idx, name in enumerate(files):
+                hit = resolve_case_insensitive(folder, name, allow_parent_dll=idx > 0)
+                if hit is None:
+                    missing.append(name)
+                else:
+                    resolved.append(hit)
             if missing:
                 reasons.append(f"{folder} lacks {', '.join(missing)}")
                 continue
             try:
-                toolchain = self._toolchain(files, folder)
+                toolchain = self._toolchain(tuple(resolved), folder)
             except (ValueError, CleanRoomViolation) as error:
                 reasons.append(str(error))
                 continue
@@ -136,20 +144,22 @@ class CompilerRegistry:
         """Each folder that may have the compiler, and the files that it must have there."""
         own = self.compilers.get(spec.compiler_id)
         found = [(Path(own), spec.binaries)] if own else []
+        if own and (Path(own) / "bin").is_dir():
+            found.append((Path(own) / "bin", spec.binaries))
         found += [
             (Path(root) / place, spec.files_in(place)) for root in self.roots for place in spec.places
         ]
         return found
 
-    def _toolchain(self, files: tuple[str, ...], folder: Path) -> Toolchain:
+    def _toolchain(self, files: tuple[Path, ...], folder: Path) -> Toolchain:
         assert_clean_room_path(folder)
         if os.name != "nt" and self.wrapper is None:
-            raise ValueError(f"{files[0]} needs wibo or wine on this system")
+            raise ValueError(f"{files[0].name} needs wibo or wine on this system")
         if self.wrapper is not None and not Path(self.wrapper).is_file():
             raise ValueError(f"the wrapper {self.wrapper} does not exist")
         wrapper = (Path(self.wrapper),) if self.wrapper else ()
-        license_file = self.ps2_license_file if files[0] in ("mwccps2.exe", "mwccmips.exe") else None
-        return Toolchain(wrapper + tuple(folder / name for name in files), ps2_license_file=license_file)
+        license_file = self.ps2_license_file if files[0].name.lower() in ("mwccps2.exe", "mwccmips.exe") else None
+        return Toolchain(wrapper + files, ps2_license_file=license_file)
 
 
 @dataclass(frozen=True)

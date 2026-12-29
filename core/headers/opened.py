@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from core.worker.sandbox_exec import SandboxExec
+from core.worker.wibo_paths import planned_source_layout, stage_compile_source
 from core.headers.escape import EscapeError, Reach
 from core.stamp import short_temp_dir
 from matching.multi_ver import (
@@ -21,7 +22,6 @@ from matching.multi_ver import (
     CompilerUnavailable,
     compiler_environment,
     is_crash,
-    stage_source,
 )
 
 _OPENED = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"', re.MULTILINE)
@@ -49,18 +49,25 @@ def refuse_opened(job, source: bytes, folder: Path, copies: Sequence[Path]) -> s
     with short_temp_dir(key) as temp:
         names, error = _opened(job, source, temp)
         said = {text for name in _SAID.findall(source) for text in (marked_path(name), _decoded(name))}
-        Reach.of(job, folder, copies, temp).refuse_opened(names, said)
-        opened = {(job.working_dir or temp) / name for name in names}
-        if not error and temp / job.source_name not in opened:
+        reach = Reach.of(job, folder, copies, temp)
+        reach.refuse_opened(names, said)
+        source_path, _run_dir, _src_arg, _extra = planned_source_layout(job, temp)
+        if not error and not reach.names_path(names, source_path):
             raise EscapeError(f"the compiler of {job.build_id} does not tell what it reads")
     return error
 
 
 def preprocessed(job, source: bytes, temp: Path, option: str = "/E") -> tuple[bytes, str]:
     """What the job's compiler makes of the source before it compiles, and what stopped it."""
-    path = stage_source(temp, job.source_name, source)
-    places = {"{src}": path, "{obj}": temp / "work.obj", "{tmp}": temp}
+    try:
+        source_path, run_dir, src_arg, extra_env = stage_compile_source(job, temp, source)
+    except ValueError as error:
+        raise CompileError(str(error)) from error
+    places = {"{src}": src_arg, "{obj}": temp / "work.obj", "{tmp}": temp}
     command = [*job.toolchain.command, option]
+    if getattr(job, "source_token", None) is not None and getattr(job, "sealed_files", ()) and source_path.parent != temp:
+        is_msvc = Path(job.toolchain.command[-1]).name.lower() in ("cl.exe", "icl.exe")
+        command.append(f"{'/I' if is_msvc else '-I'}{temp}")
     for flag, before in zip(job.flags, ("", *job.flags)):
         if not _COMPILES.fullmatch(flag) and before != "-o":
             for mark, path in places.items():
@@ -71,7 +78,7 @@ def preprocessed(job, source: bytes, temp: Path, option: str = "/E") -> tuple[by
     with open(text, "wb") as output, open(log, "wb") as errors:
         try:
             result = SandboxExec.run(
-                command, cwd=job.working_dir or temp, env=compiler_environment(job, temp),
+                command, cwd=run_dir, env=compiler_environment(job, temp, extra_env),
                 stdin=subprocess.DEVNULL, stdout=output, stderr=errors, timeout=job.timeout_s,
             )  # fmt: skip
         except subprocess.TimeoutExpired:

@@ -15,6 +15,13 @@ from pathlib import Path
 
 from core.cxx.c_phases import Reading, is_risky, risky_readings
 from core.short_root import DEFAULT_SHORT_ROOT
+from core.worker.wibo_paths import (
+    is_wibo_toolchain,
+    is_windows_drive_path,
+    planned_source_layout,
+    resolve_posix_ci,
+    unmap_wibo_paths,
+)
 
 _JOINED = re.compile(r"([-/]I|[-/]external:I|[-/]imsvc|-isystem|-iquote|-idirafter)[ =]*(.*)", re.DOTALL)
 _SPACED = re.compile(r"(-ir?)(?: +(.*))?", re.DOTALL)  # CodeWarrior's; `-inline` is something else
@@ -95,44 +102,73 @@ class Reach:
     shown: tuple[tuple[str, str], ...] = ()
     working_dir: Path | None = None
     temp: Path = ANY_TEMP  # where the source is
+    wibo: bool = False
+    wibo_env: tuple[tuple[str, str], ...] = ()
 
     @classmethod
     def of(cls, job, folder: Path, copies: Sequence[Path], temp: Path = ANY_TEMP) -> Reach:
         """`job` is a `HeaderCompiler` or a `CompileJob`."""
-        env = {name.upper(): value for name, value in job.env.items()}
+        wibo = is_wibo_toolchain(getattr(job, "toolchain", None))
+        try:
+            _src, run_dir, _arg, extra_env = planned_source_layout(job, temp)
+        except ValueError:
+            run_dir, extra_env = job.working_dir or temp, {}
+        env = {name.upper(): value for name, value in {**job.env, **extra_env}.items()}
         searched = [part.strip(' "') for name in _SEARCHED for part in env.get(name, "").split(";")]
         named = [text.replace("{tmp}", str(temp)) for text in [*include_folders(job.flags), *searched]]
-        home = job.working_dir or temp
+        home = run_dir
+        wibo_env = tuple(sorted((k, v) for k, v in env.items() if k.startswith("WIBO_DRIVE_")))
         return cls(
             folder, tuple(copies), tuple(os.path.join(home, text) for text in named if text),
             tuple(m[1].strip(' "') for flag in job.flags if (m := _FORCED.fullmatch(flag))),
-            shown_folders(job.env), job.working_dir, temp,
+            shown_folders(job.env), home if getattr(job, "source_token", None) is not None else job.working_dir, temp, wibo, wibo_env,
         )  # fmt: skip
 
     @property
     def starts(self) -> list[str]:
         return [str(self.temp), *self.folders, *map(str, self.copies)]
 
-    def _real(self, path: str) -> Iterator[tuple[str, bool]]:
+    def _real(self, path: str, *, from_compiler: bool = True) -> Iterator[tuple[str, bool]]:
         """What the compiler opens for a path, and whether that is another one. Of the entries
         that fit, the first counts. `..` may be resolved before or after that."""
+        if self.wibo or self.wibo_env:
+            env = dict(self.wibo_env)
+            mapped = unmap_wibo_paths(path, env, wibo=self.wibo)
+            if mapped:
+                for item in mapped:
+                    yield resolve_posix_ci(item), item != path
+                if is_windows_drive_path(path):
+                    return
+            elif from_compiler:
+                return
         for text in dict.fromkeys((path.replace("/", "\\"), ntpath.normpath(path))):
             for shown, real in self.shown:
                 if re.match(rf"{re.escape(shown)}(?=\\|$)", text, re.IGNORECASE):
                     yield real + text[len(shown) :], True
                     break
             else:
-                yield path, False
+                yield resolve_posix_ci(path), False
 
     def _is_outside(self, path: str) -> bool:
         real = os.path.realpath(path)
         return not Path(real).is_relative_to(os.path.realpath(self.folder))
 
+    def names_path(self, names: Iterable[str], target: Path) -> bool:
+        """Whether any compiler-reported name resolves to `target` (accounting for wibo drives)."""
+        wanted = os.path.realpath(target).casefold()
+        base = self.working_dir or self.temp
+        for name in names:
+            raw = name if (self.wibo and is_windows_drive_path(name)) else os.path.join(base, name)
+            for real, _ in self._real(raw):
+                if os.path.realpath(real).casefold() == wanted:
+                    return True
+        return False
+
     def refuse_flags(self) -> None:
         """Every include folder has to lie in the snapshot, and one that is shown under another
         path even if it is not there."""
         for value in self.folders:
-            for path, is_shown in self._real(value):
+            for path, is_shown in self._real(value, from_compiler=False):
                 is_there = is_shown or os.path.exists(path)
                 if is_there and not self._is_temp(path) and self._is_outside(path):
                     what = f"{value}, that is {path}," if is_shown else f"{value},"
@@ -150,8 +186,8 @@ class Reach:
         be in the snapshot, or beside the source. `said` are names that a `#line` of the source
         gives: one of those need not be a file."""
         for name in names:
-            path = os.path.join(self.working_dir or self.temp, name)
-            found = [real for real, _ in self._real(path) if os.path.exists(real)]
+            raw = name if ((self.wibo or self.wibo_env) and is_windows_drive_path(name)) else os.path.join(self.working_dir or self.temp, name)
+            found = [real for real, _ in self._real(raw) if os.path.exists(real)]
             if not found and name not in said:
                 raise EscapeError(f"the compiler opened {name}, and it can't be told what that is")
             for real in found:

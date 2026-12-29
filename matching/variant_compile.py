@@ -6,6 +6,7 @@ a flag, a variable, a support file or an `#include` in the source itself.
 """
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -24,6 +25,7 @@ from core.cleanroom import (
 from core.run_scope import compiler_timeout
 from core.schema import SliceRecord
 from core.worker.sealed_text import SealedText
+from core.worker.wibo_paths import is_wibo_toolchain
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import hash_file, short_temp_dir
 from formats import BinaryImage, FormatError, ObjectUnit, load_object
@@ -206,11 +208,12 @@ class CompilerBackend:
         # mwcceppc gives up at the first file that fails unless it is told to go on.
         is_mwcc = Path(self.toolchain.command[-1]).name.lower() in ("mwcceppc.exe", "mwccps2.exe", "mwccmips.exe")
         flags = ["-nofail"] if is_mwcc else []
+        tmp_dir = "{tmp}/" if (os.name != "nt" or is_wibo_toolchain(self.toolchain)) else "{tmp}\\"
         for flag in self.flags:
             if flag == "{src}":
                 flags += files
             else:
-                flags.append("{tmp}" if flag == "{obj}" else flag.replace("{obj}", "{tmp}\\"))
+                flags.append("{tmp}" if flag == "{obj}" else flag.replace("{obj}", tmp_dir))
         many = _Many(self, tuple(flags))
         with short_temp_dir(self._key(sources), self.temp_root) as folder:
             texts = [source.encode("utf-8", "surrogateescape") for source in sources]

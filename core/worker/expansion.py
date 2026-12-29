@@ -26,6 +26,13 @@ from core.cxx.source_definitions import is_public, own_definition
 from core.cxx.unit_lines import aligned
 from core.wave.unit_lock import Parts, changed_unit, was_left_out
 from core.worker.windows_names import names_stream, usual_path
+from core.worker.wibo_paths import (
+    is_wibo_toolchain,
+    is_windows_drive_path,
+    planned_source_layout,
+    resolve_posix_ci,
+    unmap_wibo_paths,
+)
 from core.worker.policy import STRICT, SourcePolicy, expanded_refusal, named_places, place_refusal
 from formats import ObjectUnit
 from formats.base import SymbolDef
@@ -46,18 +53,30 @@ class _Places:
     """Which files of a compile in `folder` are the headers that somebody vouches for."""
 
     def __init__(self, job, folder: Path, headers: Sequence[Path]) -> None:
-        self.base = job.working_dir or folder
-        self.shown = shown_folders(compiler_environment(job, folder))
-        self.source = self._place(str(folder / job.source_name))
+        self.is_wibo = is_wibo_toolchain(getattr(job, "toolchain", None))
+        source_path, run_dir, _src_arg, extra_env = planned_source_layout(job, folder)
+        self.base = run_dir
+        self.env = compiler_environment(job, folder, extra_env)
+        self.shown = shown_folders(self.env)
+        self.source = self._place(str(source_path))
         copied = [*(text.name for text in job.sealed_files), *(p.name for p in job.support_files)]
         self.copied = {self._place(str(folder / name)) for name in copied}
         self.temp = self._place(str(folder))
-        named = [text.replace("{tmp}", str(folder)) for text in include_folders(job.flags)]
-        self.roots = [Path(place) for text in named for place in self._places(text)]
+        env_upper = {k.upper(): v for k, v in job.env.items()}
+        env_inc = [
+            part.strip(' "')
+            for key in ("INCLUDE", "EXTERNAL_INCLUDE", "MWCINCLUDES")
+            for part in env_upper.get(key, "").split(";")
+            if part.strip(' "')
+        ]
+        named = [text.replace("{tmp}", str(folder)) for text in (*include_folders(job.flags), *env_inc)]
+        self.roots = [Path(place) for text in named for place in self._places(text, from_compiler=False)]
         self.roots += [Path(self._place(str(path))) for path in headers]
 
     def _place(self, text: str) -> str:
-        return os.path.realpath(usual_path(text)).casefold()
+        if os.name == "nt":
+            return os.path.realpath(usual_path(text)).casefold()
+        return os.path.realpath(resolve_posix_ci(text)).casefold()
 
     def _unmap(self, path: str) -> str:
         """What the compiler opens for a path: of the entries of `CL6_MAP` that fit, the first."""
@@ -66,25 +85,41 @@ class _Places:
                 return os.path.join(self.base, real) + path[len(shown) :]
         return path
 
-    def _places(self, text: str) -> list[str]:
+    def _places(self, text: str, *, from_compiler: bool = True) -> list[str]:
         """The files that a path of the compiler may stand for. A `..` may be resolved before
         `CL6_MAP` is asked or after that, and so may the other names that Windows has for a file."""
-        path = os.path.join(self.base, text)
-        if not self.shown:
-            return [self._place(path)]
-        path = path.replace("/", "\\")
-        readings = (path, ntpath.normpath(path), usual_path(path))
-        return list(dict.fromkeys(self._place(self._unmap(one)) for one in readings))
+        if self.is_wibo or any(k.upper().startswith("WIBO_DRIVE_") for k in self.env):
+            mapped = unmap_wibo_paths(text, self.env, wibo=self.is_wibo)
+            if not mapped:
+                if from_compiler:
+                    return []
+                mapped = (text,)
+        else:
+            mapped = (text,)
+        found: list[str] = []
+        for item in mapped:
+            path = item if item.startswith("/") else os.path.join(self.base, item)
+            if not self.shown:
+                found.append(self._place(path))
+            else:
+                win = path.replace("/", "\\")
+                readings = (win, ntpath.normpath(win), usual_path(win))
+                found.extend(self._place(self._unmap(one)) for one in readings)
+        return list(dict.fromkeys(found))
 
     def is_header(self, text: str) -> bool:
         """False for the source itself, and for a name that is that of no file, as a `#line` of a
         header may give one."""
         places = self._places(text)
+        if not places:
+            if self.is_wibo and is_windows_drive_path(text):
+                raise UnsealedRead(f"it reads {text}, whose drive is not mapped")
+            return False
         if self.source in places:
             return False
         if not names_stream(text) and all(map(self._is_vouched, places)):
             return True
-        if any(map(os.path.exists, places)):
+        if any(os.path.exists(resolve_posix_ci(p)) for p in places):
             raise UnsealedRead(f"it reads {text}, which is in no folder of headers that is hashed")
         return False
 
@@ -143,7 +178,10 @@ def _expanded(job, source: bytes, folder: Path, places: _Places, plain: bytes = 
     written = written.replace(b"\r\r\n", b"\r\n")  # MSVC's end of a line behind a `\\` that it keeps
     found = _parts_of_mwcc(written, job.source_name) if is_mwcc else _parts_of_cl(written, places)
     shown = str(folder).encode()  # in what `__FILE__` becomes, and another one for every compile
-    spelled = shown.replace(b"\\", b"\\\\"), shown
+    spelled: list[bytes] = [shown.replace(b"\\", b"\\\\"), shown]
+    if places.is_wibo and str(folder).startswith("/"):
+        z_shown = ("Z:" + str(folder).replace("/", "\\")).encode()
+        spelled.extend((z_shown.replace(b"\\", b"\\\\"), z_shown, z_shown.lower().replace(b"\\", b"\\\\"), z_shown.lower()))
     parts = tuple((is_own, _with_any_folder(text, spelled)) for is_own, text in found)
     if error:
         raise CompileError(f"it could not be shown what the macros become: {error}")

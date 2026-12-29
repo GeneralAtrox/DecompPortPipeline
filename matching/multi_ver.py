@@ -25,6 +25,7 @@ from core.worker.object_audit import extra_definition
 from core.run_scope import compiler_timeout
 from core.schema import SliceRecord
 from core.worker.sealed_text import SealedText, TamperError
+from core.worker.wibo_paths import pdb_flag_for, stage_compile_source
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import compiler_identity_stamp, hash_file, short_temp_dir, verdict_key
 from core.wave.verdict_memo import VerdictMemo
@@ -49,7 +50,7 @@ _JUDGES = (
     "headers/opened", "cxx/overloads", "cxx/open_types", "cxx/symbol_types", "cxx/written_types",
     "cxx/written_scopes", "cxx/written_names", "cxx/written_heads", "cxx/written_numbers",
     "cxx/written_parts", "cxx/written_places", "cxx/special_types", "cxx/tied_types",
-    "wave/lint_gate", "wave/symbol_bind",
+    "wave/lint_gate", "wave/symbol_bind", "worker/wibo_paths",
 )  # fmt: skip
 
 
@@ -167,20 +168,25 @@ def verifier_stamp() -> str:
     return digest.hexdigest()
 
 
-def compiler_environment(job: CompileJob, folder: Path) -> dict[str, str]:
+def compiler_environment(
+    job: CompileJob, folder: Path, extra_env: Mapping[str, str] | None = None
+) -> dict[str, str]:
     """The host's environment without what could change the compiler's flags or include paths.
 
     The job's own variables are in its key, so those may. `{src}` and `{tmp}` in them stand for the
     same as in the flags, so that a key does not depend on where the job happens to run.
     """
-    kept = {k: v for k, v in os.environ.items() if k.upper() not in _COMPILER_VARIABLES}
+    kept = {
+        k: v for k, v in os.environ.items()
+        if k.upper() not in _COMPILER_VARIABLES and not k.upper().startswith("WIBO_DRIVE_")
+    }
     own = {
         name: value.replace("{src}", str(folder / job.source_name)).replace("{tmp}", str(folder))
         for name, value in job.env.items()
     }
     if job.toolchain.ps2_license_file:
         kept.setdefault("LM_LICENSE_FILE", job.toolchain.ps2_license_file)
-    return {**kept, **own, "TMP": str(folder), "TEMP": str(folder)}
+    return {**kept, **own, **(extra_env or {}), "TMP": str(folder), "TEMP": str(folder)}
 
 
 def is_crash(code: int) -> bool:
@@ -206,44 +212,17 @@ def _implicit_pdb_flag(job: CompileJob) -> tuple[str, ...]:
     bins = getattr(getattr(job, "toolchain", None), "binaries", ())
     if (any(p.name.lower() == "mspdb71.dll" for p in bins)
             and not any(f.startswith(("/Fd", "-Fd")) for f in job.flags)):
-        return (r"/Fd{tmp}\vc71.pdb",)
+        return (pdb_flag_for(job.toolchain, "vc71.pdb"),)
     return ()
-
-
-def _stage_literal(folder: Path, token: str, cl_dir: str | None, source: bytes) -> tuple[Path, Path]:
-    """Stage `source` inside `folder` so `cwd = run_dir` compiles literal `token` without `/FC`."""
-    if not token or ":" in token or token.startswith(("/", "\\")):
-        raise CompileError(f"source_token must be a relative path: {token!r}")
-    if cl_dir is not None and (":" in cl_dir or cl_dir.startswith(("/", "\\"))):
-        raise CompileError(f"cl_dir must be a relative path: {cl_dir!r}")
-    root = folder.resolve()
-    if cl_dir is not None:
-        run_dir = folder / cl_dir
-    else:
-        up = sum(1 for part in token.replace("\\", "/").split("/") if part == "..")
-        run_dir = folder.joinpath(*(f"d{i}" for i in range(up))) if up else folder
-    if not run_dir.resolve().is_relative_to(root):
-        raise CompileError(f"cl_dir escapes staging folder: {cl_dir!r}")
-    run_dir.mkdir(parents=True, exist_ok=True)
-    path = run_dir / token
-    if not path.resolve().is_relative_to(root):
-        raise CompileError(f"source_token escapes staging folder: {token!r}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(source)
-    return path, run_dir
 
 
 def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
     """Compile inside `folder`, a short temp folder, and return the object's path."""
     token = getattr(job, "source_token", None)
-    if token is not None:
-        if any(f.upper() in ("/FC", "-FC") for f in job.flags):
-            raise CompileError("/FC cannot be combined with literal source_token")
-        source_path, run_dir = _stage_literal(folder, token, getattr(job, "cl_dir", None), source)
-        src_arg: str | Path = token
-    else:
-        source_path, run_dir = stage_source(folder, job.source_name, source), job.working_dir or folder
-        src_arg = source_path
+    try:
+        source_path, run_dir, src_arg, extra_env = stage_compile_source(job, folder, source)
+    except ValueError as error:
+        raise CompileError(str(error)) from error
     object_path = folder / "work.obj"
     for path in job.support_files:
         shutil.copyfile(path, folder / path.name)
@@ -266,7 +245,7 @@ def run_compiler(job: CompileJob, source: bytes, folder: Path) -> Path:
             result = SandboxExec.run(
                 command,
                 cwd=run_dir,
-                env=compiler_environment(job, folder),
+                env=compiler_environment(job, folder, extra_env),
                 stdin=subprocess.DEVNULL,
                 stdout=output,
                 stderr=subprocess.STDOUT,

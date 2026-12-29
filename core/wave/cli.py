@@ -72,6 +72,14 @@ def add_wave_command(commands: argparse._SubParsersAction) -> argparse.ArgumentP
         "--symbols-txt", action="append", default=[], metavar="FILE",
         help="clean-room dtk symbols.txt bound into LinkedTarget (placeholder data labels filtered)",
     )  # fmt: skip
+    parser.add_argument(
+        "--source-token", metavar="PATH",
+        help="literal compiler source path token for exact __FILE__ (supports E:\\... under wibo)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--cl-dir", metavar="DIR",
+        help="relative staging working directory inside {tmp} for --source-token",
+    )  # fmt: skip
     local = parser.add_argument_group("a model on this machine as the worker of Subtier 6C")
     local.add_argument("--local-provider", choices=LOCAL_PROVIDERS, help="the server that runs it")
     local.add_argument("--local-model", metavar="MODEL", help="its name there")
@@ -300,6 +308,7 @@ def _wave(args: argparse.Namespace) -> int:
         allow_tuning=args.allow_tuning_pragmas, allow_tu_local_inline=args.allow_tu_local_inline,
         strict_pragmas=args.strict_pragmas, review_lint=args.review_lint,
         include_dirs=args.include_dir, symbols_txt=args.symbols_txt,
+        source_token=args.source_token, cl_dir=args.cl_dir,
     )  # fmt: skip
     metrics = {}
     hooks = wave_hooks(specs, temp_root=config.short_tmp_root, worker=worker, metrics=metrics)
