@@ -11,6 +11,8 @@ from core.filelock import read_json, write_json
 from core.tu.cli import add_stitch_command, run_stitch
 from core.tu.stitch import load_matched_ledger_sources, stitch_proven_tu
 from core.tu.stitch_plants import carbon_case, ledger_fixture, save_sources
+from core.wave.check import Build
+from core.wave.project import FunctionSpec
 from core.wave.orch_support import ledger_path
 from core.worker.policy import STRICT
 from formats import FormatError, load_object
@@ -197,17 +199,49 @@ def test_cli_binary(work, monkeypatch, capsys):
     assert not json.loads(capsys.readouterr().out)["stitched_verified"]
 
 
-def test_cli_project(work, monkeypatch):
+@pytest.mark.parametrize("fault", ["", "flags", "toolchain", "context", "snapshot", "policy"])
+def test_cli_project(work, monkeypatch, fault):
     (tu, target, job), sources = ledger_fixture(work)
     path = work / "tu.json"
     write_json(path, tu.to_json())
     program = SimpleNamespace(key="primary", target=lambda: target, indexed=False)
     specs = {}
+    checked = []
+
+    def check(spec):
+        checked.append(spec)
+        if fault == "snapshot" and len(checked) == 3:
+            raise PermissionError("header changed")
+
+    monkeypatch.setattr(FunctionSpec, "assert_headers", check)
     for fn, name in zip(tu.ordered_functions, sources):
-        build = SimpleNamespace(job=job, va=fn.va, headers=(work,), program=program)
-        specs[name] = SimpleNamespace(task=SimpleNamespace(policy=STRICT), builds=[build])
+        current, lean = job, "typedef int Value;\n"
+        policy = replace(STRICT, allow_asm=True, allow_tuning=True, allow_tu_local_inline=True)
+        if name == "third":
+            if fault == "flags":
+                current = replace(job, flags=job.flags + ("/O2",))
+            if fault == "toolchain":
+                current = replace(job, toolchain=SimpleNamespace(stamp="other"))
+            if fault == "context":
+                lean = "typedef float Value;\n"
+            if fault == "policy":
+                policy = replace(STRICT, review_lint=True, strict_pragmas=True)
+        sources[name] = sources[name].replace("shared.h", "lean_context.h")
+        build = Build(current, program, fn.va, fn.size, headers=(work,))
+        specs[name] = FunctionSpec(SimpleNamespace(policy=policy), (build,), "", "", lean, tu.arch, "")
+    save_sources(work, sources)
     monkeypatch.setattr("core.wave.project.load_wave", lambda *a, **kw: (work, specs, []))
-    assert cli("--proven-tu", path, "--project", work / "project.json") == 0
+    if fault == "policy":
+        def observe(*args, **kwargs):
+            assert kwargs["policy"] == replace(STRICT, review_lint=True, strict_pragmas=True)
+            assert kwargs["review_lint"]
+            return SimpleNamespace(stitched_verified=True, reasons=(), stitched_sha256="digest")
+        monkeypatch.setattr("core.tu.stitch.stitch_proven_tu", observe)
+    elif fault:
+        monkeypatch.setattr("core.tu.stitch.run_compiler", lambda *a: pytest.fail("reached compiler"))
+    expected = 0 if fault in ("", "policy") else 2
+    assert cli("--proven-tu", path, "--project", work / "project.json") == expected
+    assert checked == list(specs.values())
 
 
 def test_cli_inputs(work):
@@ -244,3 +278,92 @@ def test_ledger_conflict_precedes_compile(work, monkeypatch, fault):
     report = stitch_proven_tu(*case, workspace=work)
     assert not report.stitched_source and not report.stitched_sha256
     assert ("pragma_bleed" if fault == "pragma" else "Pair") in report.reasons[0]
+
+
+@pytest.mark.parametrize("bad", ["../secret", "a/../../secret", "C:/secret", r"C:secret", "other/f.cpp"])
+def test_ledger_paths(work, bad):
+    (tu, _, _), _ = ledger_fixture(work)
+    path = ledger_path(work)
+    ledger = read_json(path)
+    ledger["functions"]["first"]["matched_source_path"] = bad
+    write_json(path, ledger)
+    _, reasons = load_matched_ledger_sources(work, tu)
+    assert "unsafe" in reasons[0] or "outside" in reasons[0]
+
+
+@pytest.mark.parametrize("text", [
+    'asm(".incbin secrets");', '#include "../../secret"', '#pragma pack(push,1)\n#pragma pack(pop)',
+    "// TODO: fix this", "int f(int);\nint f(float);",
+])
+def test_precompile_refusal(work, monkeypatch, text):
+    case, fragments = carbon_case()
+    monkeypatch.setattr("core.tu.stitch.run_compiler", lambda *a: pytest.fail("reached compiler"))
+    inputs = (replace(fragments[0], source=text), fragments[1])
+    report = stitch_proven_tu(*case, fragments=inputs, review_lint=text.startswith("//"),
+                              policy=replace(STRICT, strict_pragmas=True))
+    assert report.reasons and report.verify_report is None
+
+
+@pytest.mark.parametrize("key", ["workspace", "output_path", "headers"])
+def test_direct_paths(work, monkeypatch, key):
+    from core.cleanroom import CleanRoomViolation
+
+    case, fragments = carbon_case()
+    blocked = work / "forbidden"
+    blocked.mkdir()
+    (blocked / "CLEANROOM.md").touch()
+    monkeypatch.setattr("core.tu.stitch.run_compiler", lambda *a: pytest.fail("reached compiler"))
+    with pytest.raises(CleanRoomViolation):
+        stitch_proven_tu(*case, fragments=fragments, **{key: (blocked,) if key == "headers" else blocked})
+
+
+@pytest.mark.parametrize("flag", [
+    "/link", "/Fefoo", "/LD", "-dll", "/DLL", "-o", "-ofoo", "@foo", "-Wl,@file",
+    "-shared", "-Xlinker", "-Wl,-r", "-fuse-ld=lld",
+    "/I{bad}", "/FI{bad}", "-include={bad}", "/DTEST /link",
+])
+def test_binary_bad_flags(work, monkeypatch, flag):
+    (tu, _, _), _ = ledger_fixture(work)
+    path = work / "tu.json"
+    write_json(path, tu.to_json())
+    (work / "bad").mkdir()
+    (work / "bad" / "CLEANROOM.md").touch()
+    monkeypatch.setattr("compilers.registry.load_registry", lambda *a: pytest.fail("reached registry"))
+    assert cli("--proven-tu", path, "--workspace", work, "--binary", work / "synthetic",
+               "--compiler", "local", "--flag=" + flag.format(bad=work / "bad")) == 2
+
+
+@pytest.mark.parametrize("family", ["shc", "msvc", "gcc", "mwcc"])
+def test_binary_includes(work, monkeypatch, family):
+    from core.tu.cli import _binary
+    from core.wave.project_headers import include_flags
+
+    (tu, target, job), _ = ledger_fixture(work)
+    compiler = SimpleNamespace(toolchain=job.toolchain, spec=SimpleNamespace(family=family), kind="local")
+    monkeypatch.setattr("compilers.registry.load_registry",
+                        lambda root: SimpleNamespace(resolve=lambda name: compiler))
+    monkeypatch.setattr("formats.load_binary", lambda p: target.image)
+    extra = ["-optimize=1"] if family == "shc" else []
+    args = SimpleNamespace(binary=work / "image", compiler="local", workspace=work, output=None,
+                           include_dir=[work], symbols_txt=[], flag=extra, strict_pragmas=False, review_lint=False)
+    flags = _binary(args, tu)[1].flags
+    expected = (*extra, *include_flags([work], family))
+    assert flags[:len(expected)] == expected
+    if family == "shc":
+        assert flags[1] == f"-include={work}"
+
+
+@pytest.mark.parametrize("key", ["workspace", "output", "binary", "include_dir", "symbols_txt"])
+def test_cli_clean_room_inputs(work, monkeypatch, key):
+    from core.cleanroom import CleanRoomViolation
+    from core.tu.cli import _binary
+
+    blocked = work / "blocked"
+    blocked.mkdir()
+    (blocked / "CLEANROOM.md").touch()
+    args = SimpleNamespace(binary=work / "image", compiler="local", workspace=work, output=None,
+                           include_dir=[], symbols_txt=[], flag=[])
+    setattr(args, key, [blocked] if key in ("include_dir", "symbols_txt") else blocked)
+    monkeypatch.setattr("compilers.registry.load_registry", lambda *a: pytest.fail("reached registry"))
+    with pytest.raises(CleanRoomViolation):
+        _binary(args, None)

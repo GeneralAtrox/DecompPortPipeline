@@ -154,8 +154,8 @@ def run_tu_stitch_plants() -> PlantReport:
             if name == "extra":
                 controls["extra detected"] = bool(proof and "_surprise" in proof.extra_symbols)
             elif name == "lint":
-                controls["exact before lint"] = bool(proof and proof.lint_hits
-                                                     and all(v.verified for v in proof.functions))
+                controls["lint before compile"] = proof is None and any(
+                    reason.startswith("review lint:") for reason in report.reasons)
             else:
                 faults[name + " reached compile"] = bool(report.stitched_source)
         faults["overwritten refused output"] = output.read_bytes() != b"previous"

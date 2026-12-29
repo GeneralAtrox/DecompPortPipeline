@@ -12,7 +12,7 @@ def stitch(*sources, **kwargs):
 def test_plants():
     report = run_preamble_plants()
     assert report.passed, report
-    assert (report.rejected, report.controls) == (13, 7)
+    assert (report.rejected, report.controls) == (18, 8)
 
 
 @pytest.mark.parametrize("kind,left,right", [
@@ -170,3 +170,57 @@ def test_invalid_inputs():
         stitch(" \t\n")
     with pytest.raises(StitchConflictError, match="duplicate_va"):
         assemble_tu_source([StitchInput(name, 0, "void f();") for name in "ab"])
+
+
+@pytest.mark.parametrize("wrapper", [
+    "#pragma pack(push)\n#pragma pack(2)\n%s\n#pragma pack(pop)",
+    "#pragma warning(push)\n#pragma warning(disable: 4786)\n%s\n#pragma warning(pop)",
+    "#if A\n%s\n#endif", "void f(){\n%s\n}",
+    "__pragma(pack(push,1))\n%s\n__pragma(pack(pop))",
+])
+@pytest.mark.parametrize("left,right,kind", [
+    ("#define M 1", "#define M 2", "macro_conflict"),
+    ("#undef M", "#define M 2", "macro_conflict"),
+    ("struct M {int x;};", "struct M {short x;};", "odr_type"),
+    ("typedef int M;", "typedef long M;", "odr_typedef"),
+])
+def test_in_place_conflicts(wrapper, left, right, kind):
+    original = wrapper % left
+    assert stitch(original).text.strip() == original
+    with pytest.raises(StitchConflictError, match=kind):
+        stitch(original, right)
+
+
+def test_undef_after_hoist():
+    with pytest.raises(StitchConflictError, match="macro_conflict"):
+        stitch("#define M 1\n#undef M")
+
+
+def test_conditional_braces():
+    body = "void f(){\n#if A\nif(x){\n#elif B\nif(y){\n#else\nif(z){\n#endif\n}\n}"
+    result = stitch(body + "\nextern int g;")
+    assert result.hoisted_decls == ("extern int g;",) and body in result.text
+    with pytest.raises(StitchConflictError, match="unbalanced_pp"):
+        stitch("#if A\n{\n#endif\n}")
+
+
+@pytest.mark.parametrize("left", ["typedef struct T { int x; } Alias;", "struct T { int x; } g;"])
+def test_embedded_tag(left):
+    with pytest.raises(StitchConflictError, match="odr_type T"):
+        stitch(left, "struct T { float x; };")
+
+
+@pytest.mark.parametrize("a,b", [
+    ("unsigned", "unsigned int"), ("signed", "int"), ("signed int", "int"),
+    ("short int", "short"), ("long int", "long"), ("unsigned short int", "unsigned short"),
+    ("int (*cb)(float)", "int (*other)(float)"),
+])
+def test_equivalent_parameters(a, b):
+    with pytest.raises(StitchConflictError, match="odr_extern f"):
+        stitch(f"extern void f({a});", f"int f({b});")
+
+
+def test_callback_and_c_overloads():
+    assert parse_fragment("f", 0, "extern void f(int (*cb)(float));").preamble_decls[0].name == "f"
+    with pytest.raises(StitchConflictError, match="odr_extern f"):
+        stitch("int f(int);", "int f(float);", language="c")

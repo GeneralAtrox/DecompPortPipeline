@@ -28,6 +28,11 @@ def run_preamble_plants() -> PlantReport:
         ("pragma_bleed", "__pragma(pack(1))"),
         ("pragma_bleed", "#if 1\n#pragma optimize\n#endif"),
         ("unbalanced_pp", "#ifdef FOO\nint f() {}"),
+        ("macro_conflict", "#undef SCALE", "#define SCALE 2"),
+        ("macro_conflict", "void f(){\n#define M 1\n}", "#define M 2"),
+        ("odr_type", "#if A\nstruct T {int i;};\n#endif", "struct T {float i;};"),
+        ("odr_extern", "int f(unsigned);", "void f(unsigned int);"),
+        ("unbalanced_pp", "#if A\n{\n#else\n#endif"),
         ("empty_source", "  \n"),
     ]
     faults = {kind + " " + args[0]: _escaped(kind, _inputs(*args)) for kind, *args in cases}
@@ -59,6 +64,8 @@ def run_preamble_plants() -> PlantReport:
         "duplicates": accepts([declarations] * 2,
                               lambda r: r.hoisted_decls == tuple(declarations.splitlines())),
         "masked": accepts([masked], lambda r: masked in r.text and not r.hoisted_decls),
+        "scoped warning": accepts(["#pragma warning(push)\n#pragma warning(disable: 4786)\n"
+                                    "#pragma warning(pop)"], lambda r: "4786" in r.text),
         "packed": accepts([packed], lambda r: packed in r.text),
         "labels": accepts([label + "\nvoid f() {}", "void g() {}"],
                           lambda r: r.text.count(label) == 1 and "// BUILD1 00401010\nvoid g" in r.text),

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -69,9 +70,9 @@ def _unit(args):
 
 def _binary(args, tu):
     from compilers.registry import load_registry
-    from core.cleanroom import assert_clean_room_path
-    from core.wave.project_headers import compile_flags
-    from core.wave.symbol_bind import merge_cleanroom_symbols, shared_include_flags
+    from core.cleanroom import assert_clean_room_path, flag_paths
+    from core.wave.project_headers import compile_flags, include_flags
+    from core.wave.symbol_bind import merge_cleanroom_symbols
     from core.worker.policy import SourcePolicy
     from formats import load_binary
     from matching.linked_target import LinkedTarget
@@ -79,18 +80,35 @@ def _binary(args, tu):
 
     if not (args.workspace and args.binary and args.compiler):
         raise ValueError("give --project or --workspace with --binary and --compiler")
-    compiler = load_registry(args.workspace).resolve(args.compiler)
+    workspace = assert_clean_room_path(args.workspace)
+    binary = assert_clean_room_path(args.binary)
+    headers = tuple(assert_clean_room_path(p) for p in args.include_dir)
+    for path in (args.output, *args.symbols_txt, *flag_paths(args.flag)):
+        if path is not None:
+            assert_clean_room_path(path)
+    shc_optimization = False
+    for flag in args.flag:
+        for word in re.split(r"[\s,]+", flag.replace('"', '').replace("'", "")):
+            if word.startswith("-optimize="):
+                shc_optimization = True
+                continue
+            if (re.match(r"(?i)(?:[-/](?:link|fe|ld|dll|clang:)|-Xlinker|--output|/fo|@)", word)
+                    or word in {"-Wl", "-shared", "--shared", "-static", "-pie", "-rdynamic"}
+                    or word.startswith(("-Fo", "-o", "-fuse-ld=")) or "{obj}" in word):
+                raise ValueError(f"link, response or output flag is not allowed: {flag}")
+    compiler = load_registry(workspace).resolve(args.compiler)
     if not compiler.toolchain or compiler.kind != "local":
         raise ValueError(f"need local compiler {args.compiler}: {compiler.reason}")
     family = compiler.spec.family
-    headers = tuple(assert_clean_room_path(p) for p in args.include_dir)
-    flags = compile_flags((*args.flag, *shared_include_flags(headers, family)), family)
-    image = load_binary(assert_clean_room_path(args.binary))
+    if shc_optimization and family != "shc":
+        raise ValueError("unexpected -o output flag")
+    flags = compile_flags((*args.flag, *include_flags(headers, family)), family)
+    image = load_binary(binary)
     symbols = merge_cleanroom_symbols({}, symbols_txt=args.symbols_txt, arch=tu.arch, family=family)
     fn = tu.ordered_functions[0]
     job = CompileJob(compiler.toolchain, flags, "", image.slice_va(fn.va, fn.size, fn.name))
     return LinkedTarget(image, symbols), job, dict(
-        workspace=args.workspace, headers=headers, policy=SourcePolicy(strict_pragmas=args.strict_pragmas),
+        workspace=workspace, headers=headers, policy=SourcePolicy(strict_pragmas=args.strict_pragmas),
         review_lint=args.review_lint,
     )
 
@@ -98,6 +116,7 @@ def _binary(args, tu):
 def _project(args, tu):
     from core.cleanroom import assert_clean_room_path
     from core.wave.project import load_wave
+    from core.worker.policy import SourcePolicy
 
     if args.compiler or args.flag:
         raise ValueError("--compiler and --flag require --binary")
@@ -110,16 +129,33 @@ def _project(args, tu):
     by_program = {}
     addresses = {f.va for f in tu.functions}
     for name, spec in specs.items():
-        for build in spec.builds:
+        for index, build in enumerate(spec.builds):
             if build.va in addresses and build.job.target.arch == tu.arch:
                 candidates = by_program.setdefault(build.program.key, {})
-                candidates.setdefault(build.va, []).append((name, spec, build))
+                candidates.setdefault(build.va, []).append((name, spec, index))
     for candidates in by_program.values():
         if candidates.keys() != addresses or any(len(v) != 1 for v in candidates.values()):
             continue
         mapping = {fn.name: candidates[fn.va][0][0] for fn in tu.functions}
-        _, spec, build = candidates[tu.ordered_functions[0].va][0]
-        policy = spec.task.policy
+        builds, policies = [], []
+        for fn in tu.ordered_functions:
+            _, spec, index = candidates[fn.va][0]
+            spec.assert_headers()
+            builds.append(spec.sealed_builds()[index])
+            policies.append(spec.task.policy)
+        build = builds[0]
+        for other in builds[1:]:
+            if (other.job.toolchain.stamp, other.job.flags) != (build.job.toolchain.stamp, build.job.flags):
+                raise ValueError("inconsistent TU compiler or flags")
+            if other.job.sealed_files != build.job.sealed_files:
+                raise ValueError("inconsistent TU lean_context.h")
+        policy = SourcePolicy(
+            allow_asm=all(p.allow_asm for p in policies),
+            allow_tuning=all(p.allow_tuning for p in policies),
+            allow_tu_local_inline=all(p.allow_tu_local_inline for p in policies),
+            strict_pragmas=args.strict_pragmas or any(p.strict_pragmas for p in policies),
+            review_lint=args.review_lint or any(p.review_lint for p in policies),
+        )
         return build.program.target(), build.job, dict(
             workspace=args.workspace or root, headers=build.headers, policy=policy,
             review_lint=args.review_lint or policy.review_lint, indexed=build.program.indexed,
