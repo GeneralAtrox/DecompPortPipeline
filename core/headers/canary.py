@@ -134,7 +134,7 @@ class Canary:
         root = DEFAULT_SHORT_ROOT
         if drive := self.workspace.absolute().drive:
             root = Path(drive + "/tmp")
-        scratch = short_temp_dir(f"proof {wave_id}", root) if pending else nullcontext(self.workspace)
+        scratch = short_temp_dir(f"proof {wave_id}", root) if self.proof else nullcontext(self.workspace)
         with scratch as home, ThreadPoolExecutor(len(self.compilers) + 1) as pool:
             self._refuse_lean(trees, layouts)
             folder = self._create(Path(home), wave_id, texts)
@@ -157,17 +157,19 @@ class Canary:
                 if self.proof:
                     wanted = []
                     for request, edit in edits:
+                        if request.kind == "decl_count_window" and request.request_id not in pending:
+                            continue
                         ref = self.proof.evidence(request, edit, values)
                         if request.request_id in pending:
                             wanted.append((request.function, ref))
-                    if wanted:
+                    if wanted or any(c.matched for c in self.proof.callers):
                         self.proof.corroborate(folder, wanted, self.deadline)
-                        dest = snapshot_root(self.workspace) / wave_id
-                        with FileLock(dest.with_name(f"{wave_id}.lock")):
-                            if dest.exists():
-                                raise SnapshotError(f"wave {wave_id} already exists")
-                            folder.rename(dest)
-                            folder = dest
+                    dest = snapshot_root(self.workspace) / wave_id
+                    with FileLock(dest.with_name(f"{wave_id}.lock")):
+                        if dest.exists():
+                            raise SnapshotError(f"wave {wave_id} already exists")
+                        folder.rename(dest)
+                        folder = dest
             except BaseException:
                 discard_snapshot(folder)
                 raise
@@ -309,6 +311,11 @@ class Canary:
                 raise ChangeRefused("the evidence is from none of the snapshot's builds")
             seen = layouts[home].types.of(request.target_type)
             edit = edit_header(request, trees[home], layouts[home])
+            for build, compiler in self.compilers.items():
+                if not compiler.codeview:
+                    from core.headers.portable import require_public_edit
+
+                    require_public_edit(trees[build], edit)
             edits.append((request, edit))
             for build, layout in layouts.items():
                 is_same = layout.types.of(request.target_type) == seen
@@ -370,7 +377,7 @@ class Canary:
         system = [root for root, r in zip(self.roots, self.snapshot.header_roots) if r.is_system]
         fresh = [
             replace(s, prebuilt=None, companions=(), compiler=self.in_time(s.compiler))
-            for s in self.pch_sources if s.compiler.codeview
+            for s in self.pch_sources if s.compiler.pch_header
         ]
         return create_snapshot(
             workspace, wave_id, self.roots, fresh, changed=texts, origins=origins,

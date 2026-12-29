@@ -1,0 +1,240 @@
+"""Two real compiler waves over small generated programs. Nothing linked is run."""
+from __future__ import annotations
+
+import json
+import shutil
+from dataclasses import replace
+
+import pytest
+
+import dp
+from core.headers.access_decode import decode_access, instruction
+from core.headers.escape import EscapeError
+from core.headers.header_plants import request
+from core.headers.requests import enqueue_request, list_requests, resolve_window
+from core.headers.snapshot import create_snapshot, load_snapshot, verify_snapshot_intact
+from core.onboard.headers import current_wave
+from core.onboard.onboard import open_workspace
+from core.schema import ChangeEvidence
+from core.wave.project import load_wave
+from formats.base import BinaryImage, SectionView
+from matching.doctor.doctor_fixtures import MSVC_FLAGS, MSVC_ROOT, MWCC_FLAGS, find_mwcc
+from matching.doctor.subtier_6d import Proposal
+from matching.doctor.tiebreak_solver import PaddingSite, solve_decl_window
+from matching.multi_ver import Toolchain
+from matching.variant_compile import CompilerBackend
+from tests.binary_fixtures import COFF_TEXT, Sec, dol_file, pe_file
+
+
+def image(arch, raw):
+    data = bytes.fromhex(raw)
+    section = SectionView(1, ".text", 0x1000, len(data), 0, data, True)
+    return BinaryImage("fixture", arch, "big" if arch.startswith("ppc") else "little", (section,))
+
+
+@pytest.mark.parametrize("arch,raw,width", [
+    ("x86_32", "8b4110", 4), ("x86_64", "488b4110", 8), ("ppc_gekko_be", "80640010", 4),
+    ("mips_32_le", "1000828c", 4), ("sh4_le", "1452", 4), ("arm_32_le", "100091e5", 4),
+    ("arm_64_le", "201040b9", 4), ("arm_64_le", "200840f9", 8), ("thumb_32_le", "0869", 4),
+])
+def test_read_only_decoder(arch, raw, width):
+    target = image(arch, raw)
+    read = instruction({"one": target, "two": (target, target)})
+    access = read("one", 0x1000)
+    assert access and access.displacement == 16 and access.width == width
+    assert not read("two", 0x1000) and not read("wrong", 0x1000) and not read("one", 0x2000)
+
+
+@pytest.mark.parametrize("raw", ["8d4110", "8b440110", "8b41", "8b0510000000"])
+def test_no_address_calculation_or_truncated_operand(raw):
+    assert not decode_access(image("x86_32", raw), 0x1000)
+
+
+def test_include_escape(work):
+    roots = [work / "inc", work / "shared"]
+    for root in roots:
+        root.mkdir()
+    outside = work / "outside.h"
+    outside.write_text("int outside;\n")
+    header = roots[0] / "p.h"
+    header.write_text('#include "other.h"\n')
+    (roots[1] / "other.h").write_text("struct Point {};\n")
+    with pytest.raises(EscapeError):
+        create_snapshot(work, "wave-001", roots, [], changed={header: f'#include "{outside.as_posix()}"\n'})
+
+
+HEADER = """#ifndef ITEM_H
+#define ITEM_H
+struct Item {
+    virtual void tick();
+    int a;
+    int b;
+    int c;
+    int field_0x10;
+};
+struct Derived : public Item { int next; };
+#endif
+"""
+BODY = 'extern "C" int fetch(Item *p) { return (p->field_0x10 >> 3) + p->a; }\n'
+SOURCE = '#include "Item.h"\n' + BODY
+
+
+def fixture(work, console, pch, regression):
+    inc, extra = work / "include", work / "shared"
+    inc.mkdir()
+    extra.mkdir()
+    (inc / "Item.h").write_text(HEADER)
+    (extra / "stddef.h").write_text("#define offsetof(t,f) ((unsigned int)&(((t*)0)->f))\n")
+    tools = work / "build/compilers"
+    if console:
+        if not (driver := find_mwcc()):
+            pytest.skip("no GameCube compiler")
+        home = tools / "GC/2.6"
+        home.mkdir(parents=True)
+        shutil.copyfile(driver, home / driver.name)
+        if (driver.parent / "lmgr326b.dll").exists():
+            shutil.copyfile(driver.parent / "lmgr326b.dll", home / "lmgr326b.dll")
+        compiler = "mwcc_2.4.7"
+        flags, va, arch, fmt = MWCC_FLAGS, 0x80003100, "ppc_gekko_be", "dol"
+        chain = Toolchain((home / driver.name,))
+    else:
+        if not (MSVC_ROOT / "6.5/cl.exe").is_file():
+            pytest.skip("no MSVC 6.5")
+        home = tools / "MSVC/6.5"
+        home.mkdir(parents=True)
+        for name in ("cl.exe", "c1.dll", "c1xx.dll", "c2.dll", "mspdb60.dll"):
+            shutil.copyfile(MSVC_ROOT / "6.5" / name, home / name)
+        compiler = "msvc6.5_sp5"
+        flags, va, arch, fmt = MSVC_FLAGS, 0x401000, "x86_32", "pe_coff"
+        chain = Toolchain(tuple(home / n for n in ("cl.exe", "c1xx.dll", "c2.dll")))
+    backend = CompilerBackend(chain, flags)
+    obj = backend.compile_one(HEADER.replace("int field_", "unsigned int field_") + BODY)
+    symbol = "fetch" if console else "_fetch"
+    raw = obj.slice_symbol(symbol).raw_bytes
+    read = "p->field_0x10 >> 2" if regression else "p->a"
+    other = 'extern "C" int prior(Item *p) { return ' + read + '; }\n'
+    prior = "prior" if console else "_prior"
+    previous = backend.compile_one(HEADER + other).slice_symbol(prior).raw_bytes
+    size = len(raw)
+    raw += previous
+    binary = dol_file(raw, b"\0"*4) if console else pe_file([Sec(".text", raw, COFF_TEXT, va=va)])
+    (work / "sample.bin").write_bytes(binary)
+    (work / "symbols.txt").write_text(f"{symbol} = .text:0x{va:X}; // type:function size:0x{size:X}\n"
+                                      f"{prior} = .text:0x{va+size:X}; // type:function size:0x{len(previous):X}\n")
+    base = [f for f in flags if f not in ("-o", "{obj}", "{src}", "/Fo{obj}")]
+    build = dict(id="V1", role="target", format=fmt, arch=arch, default_compiler=compiler,
+                 base_cflags=base, binaries=[dict(name="sample.bin", path="sample.bin")],
+                 symbols_hint="symbols.txt")
+    if pch:
+        build["pch"] = dict(header="Item.h", pch_name="Item.pch")
+    path = work / "project.json"
+    path.write_text(json.dumps(dict(schema="decompile-pipeline-project/1", name="fixture",
+                                    adapter="fixture", primary_build="V1", builds=[build],
+                                    header_roots=["include"])))
+    target = open_workspace(path).binaries[0].image
+    for at in range(va, va + size):
+        if (access := decode_access(target, at)) and access.displacement == 16:
+            return path, symbol, ChangeEvidence("V1", hex(at), access.insn), prior, other
+    pytest.fail(raw.hex())
+
+
+def cli(capsys, path, *args, code=0):
+    result = dp.main([*args, "--project", str(path), "--json"])
+    output = capsys.readouterr()
+    assert result == code, output.err + output.out
+    return json.loads(output.out)
+
+
+def first_wave(work, capsys, monkeypatch, console=False, pch=True, regression=False):
+    path, name, evidence, prior, other = fixture(work, console, pch, regression)
+    summary = cli(capsys, path, "prepare", "--no-ghidra", "--include-dir", str(work / "shared"))
+    assert summary["wave_id"] == "wave-001"
+    packets = work / ".work/prepare"
+    rows = json.loads((packets / "index.json").read_bytes())["functions"]
+    row = next(r for r in rows if r["name"] == name)
+    (packets / row["starter"]).write_text(SOURCE)
+    old = next(r for r in rows if r["name"] == prior)
+    (packets / old["starter"]).write_text('#include "Item.h"\n' + other)
+    site = PaddingSite(row["unit"], name, "Item", (evidence,))
+    window = solve_decl_window({"V1": 0}, {"V1": {1}}, site=site).request
+    with monkeypatch.context() as patch:
+        patch.setattr("core.wave.project.proposals", lambda *a, **kw: [Proposal(SOURCE, "decl_count_window", 1, window)])
+        report = cli(capsys, path, "wave", "--skip-calibrate")
+    assert report["functions"][prior]["outcome"] == "MATCHED_6A", report
+    assert report["functions"][name]["outcome"] == "HEADER_REQUEST"
+    assert list_requests(work)[0].status == "queued"
+    resolve_window(work, window.request_id, "class Descriptor;")
+    field = replace(request("field", "unsigned int field_0x10", "0x10", "Item"),
+                    function=name, evidence=(evidence,))
+    enqueue_request(work, field)
+    assert list_requests(work)[1].status == "staged"
+    return path, name
+
+
+@pytest.mark.parametrize("console,pch", [(False, True), (False, False), (True, False)])
+def test_two_waves(work, capsys, monkeypatch, console, pch):
+    path, name = first_wave(work, capsys, monkeypatch, console, pch)
+    live = work / "include/Item.h"
+    mirror = not console and not pch
+    args = ["--apply-live"] if mirror else []
+    result = cli(capsys, path, "wave", "--promote-only", *args)
+    assert result["snapshot"] == "wave-002" and len(result["applied"]) == 2, result
+    assert ("unsigned int" in live.read_text()) == mirror
+    active, known = current_wave(open_workspace(path))
+    assert active.name == known["wave_id"] == "wave-002"
+    assert bool(load_snapshot(active).pch) == pch
+    assert verify_snapshot_intact(active.parent / "wave-001")
+    assert "class Descriptor;" in (active / "headers/include/Item.h").read_text()
+    assert cli(capsys, path, "prepare", "--no-ghidra")["wave_id"] == "wave-002"
+    spec = load_wave(path)[1][name]
+    assert spec.snapshot == active
+    assert any(str(active / "headers/shared") in f for f in spec.builds[0].job.flags)
+    report = cli(capsys, path, "wave", "--skip-calibrate")
+    assert report["functions"][name]["outcome"] == "MATCHED_6A", report
+
+
+def test_matched_regression_isolated(work, capsys, monkeypatch):
+    path, _ = first_wave(work, capsys, monkeypatch, regression=True)
+    result = cli(capsys, path, "wave", "--promote-only", code=1)
+    assert result["rejected"] == {"field": "matched caller regressed: _prior"}, result
+    assert [r.status for r in list_requests(work)] == ["queued", "rejected"]
+    parent, _ = current_wave(open_workspace(path))
+    assert parent.name == "wave-001" and verify_snapshot_intact(parent)
+    assert not (parent.parent / "wave-002").exists()
+    assert "unsigned int" not in (work / "include/Item.h").read_text()
+
+
+def test_live_divergence_aborts_publication(work, capsys, monkeypatch):
+    path, _ = first_wave(work, capsys, monkeypatch)
+    live = work / "include/Item.h"
+    live.write_text("// local edit" + HEADER)
+    assert dp.main(["wave", "--promote-only", "--project", str(path), "--apply-live"]) == 2
+    assert "live header differs" in capsys.readouterr().err
+    assert live.read_text() == "// local edit" + HEADER
+    parent, _ = current_wave(open_workspace(path))
+    assert parent.name == "wave-001" and not (parent.parent / "wave-002").exists()
+    assert [r.status for r in list_requests(work)] == ["queued", "staged"]
+
+
+@pytest.mark.parametrize("kind,decl,offset", [
+    ("fix_vtable_slot", "virtual void other()", "0x0"),
+    ("add_struct_field", "int exposed", "0x4"),
+    ("add_struct_field", "double wide", "0x8"),
+])
+def test_console_hidden_slot_and_size(work, kind, decl, offset):
+    from core.headers.mock import mock_compiler
+    from core.headers.requests import apply_batch_canary
+    from core.headers.snapshot import PchSource
+
+    inc = work / "inc"
+    inc.mkdir()
+    (inc / "P.h").write_text("class P { int field_0x4; public: virtual void f(); int field_0x8; };")
+    compiler = mock_compiler(work, "V1", inc, "P.h").without_pch()
+    binary = work / "mwcceppc.exe"
+    binary.write_bytes(b"mock")
+    source = PchSource(replace(compiler, toolchain=Toolchain((binary,))), "mock")
+    parent = create_snapshot(work, "wave-001", [inc], [])
+    result = apply_batch_canary(work, parent, [source], [request("bad", decl, offset, "P", kind)])
+    assert not result.passed and result.rejected
+    if decl == "double wide":
+        assert "sizeof(P)" in result.rejected["bad"]

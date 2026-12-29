@@ -114,6 +114,24 @@ def enqueue_request(
     return is_new
 
 
+def resolve_window(workspace, request_id: str, declarations: str) -> None:
+    """Host supplies real declarations for the count diagnosed by 6D."""
+    from core.headers.declaration import declaration_text
+
+    def resolve(queue):
+        item = next((i for i in queue.items if i.request.request_id == request_id), None)
+        require(item and item.status == "queued" and item.request.synthetic_pad
+                and item.request.kind == "decl_count_window", "no queued declaration window")
+        count = item.request.proposed_c_decl.count(PAD_NAME)
+        real = declaration_text(declarations)
+        require(count == len([d for d in real.split(";") if d.strip()]), "wrong declaration count")
+        change = replace(item.request, synthetic_pad=False, proposed_c_decl=real)
+        ready = replace(item, request=change, matched=True)
+        return replace(queue, items=tuple(ready if i == item else i for i in queue.items))
+
+    _update(workspace, resolve)
+
+
 def list_requests(
     workspace: str | os.PathLike[str], status: Status | None = None
 ) -> tuple[QueuedRequest, ...]:
@@ -162,7 +180,7 @@ def apply_batch_canary(
     workspace: str | os.PathLike[str], snapshot_dir: str | os.PathLike[str],
     pch_sources: Sequence[PchSource], requests: Sequence[HeaderChangeRequest] | None = None, *,
     limit_s: float = CANARY_LIMIT_S, allow_synthetic: bool = False,
-    proof: PromotionProof | None = None,
+    proof: PromotionProof | None = None, publish: Callable[[Path], None] | None = None,
 ) -> BatchResult:  # fmt: skip
     """Try pending requests under one deadline. Explicit unqueued changes are host
     layout trials. Passing a pending worker request explicitly keeps its proof gate.
@@ -219,7 +237,10 @@ def apply_batch_canary(
                 if key in applied or key in conflicts:
                     del staged[key]
                 elif key in rejected:
-                    staged[key] = rejected.pop(key)
+                    if rejected[key].startswith("matched caller regressed:"):
+                        del staged[key]
+                    else:
+                        staged[key] = rejected.pop(key)
         except Exception:
             _refuse_damaged(folder, before.result(), made)  # this tells more
             raise
@@ -231,6 +252,12 @@ def apply_batch_canary(
         seconds = time.perf_counter() - started
         result = BatchResult(made[0] if made else None, applied, rejected, canary.checks, seconds,
                              staged, conflicts)
+        if publish and result.snapshot:
+            try:
+                publish(result.snapshot)
+            except BaseException:
+                discard_snapshot(result.snapshot)
+                raise
         _record(workspace, result)
     return result
 
@@ -281,6 +308,23 @@ def _offenders(
         discard_snapshot(canary.attempt(group, trial))
 
     found: dict[str, str] = {}
+    # Bisect a regression before trying individual compiles. Passing halves
+    # need no further work unless the failure requires their interaction.
+    def isolate(group, why):
+        if canary.is_late:
+            return
+        if len(group) == 1:
+            found[group[0].request_id] = why
+            return
+        mid = len(group) // 2
+        for half in (group[:mid], group[mid:]):
+            if problem := _refusal(lambda: whole(half)):
+                isolate(half, problem)
+
+    if reason.startswith("matched caller regressed:"):
+        isolate(requests, reason)
+        if found or canary.is_late:
+            return found
     for check in (canary.check_alone, whole):
         for request in requests:
             if request.request_id not in found:

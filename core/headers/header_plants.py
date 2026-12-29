@@ -262,6 +262,9 @@ def run_header_plants(folder: Path | None = None) -> PlantReport:
     faults |= {name: check(hidden) for name, check in HIDDEN_FAULTS.items()}
     controls |= {name: check(hidden) for name, check in HIDDEN_CONTROLS.items()}
     faults |= _quarantine(project)
+    faults |= _promotion_faults(project)
+    faults["polymorphic sizeof drift"] = console_probe(folder, "wide", "double Named", True)
+    controls["polymorphic public field"] = console_probe(folder, "poly", "int Named", True)
     for name in ("mwccps2", "mwcceppc", "shc", "gcc"):
         controls[f"{name} measures fields without CodeView"] = console_probe(folder, name)
     return judge_plants(faults, controls)
@@ -291,15 +294,17 @@ def _quarantine(project: _Project) -> dict[str, bool]:
     return faults
 
 
-def console_probe(folder: Path, name: str, decl: str = "char Named") -> bool:
+def console_probe(folder: Path, name: str, decl: str = "char Named", poly=False) -> bool:
     from matching.multi_ver import Toolchain
 
     home = folder / name
     headers = home / "src"
     headers.mkdir(parents=True)
-    (headers / "P.h").write_text("struct P { char A; int B; };\n", encoding="utf-8")
+    text = ("struct P { virtual void f(); int field_0x4; };\n"
+            "class Child : public P { int hidden; };\n" if poly else "struct P { char A; int B; };\n")
+    (headers / "P.h").write_text(text, encoding="utf-8")
     master = mock_compiler(home, "V1", headers, "P.h").without_pch()
-    binary = home / (name + ".exe")
+    binary = home / ("mwcceppc.exe" if poly else name + ".exe")
     binary.write_bytes(b"mock profile only")
     seen = []
 
@@ -309,7 +314,53 @@ def console_probe(folder: Path, name: str, decl: str = "char Named") -> bool:
 
     compiler = replace(master, toolchain=Toolchain((binary,)), runner=run)
     snapshot = create_snapshot(home, "wave-01", [headers], [])
-    change = request("console", decl, "0x1", "P")
+    change = request("console", decl, "0x4" if poly else "0x1", "P")
     result = apply_batch_canary(home, snapshot, [PchSource(compiler, name)], [change])
     assert seen and all("/Z7" not in flags and b"offsetof(P," in src for flags, src in seen)
     return result.passed
+
+
+def _promotion_faults(project):
+    from core.headers.access_decode import instruction
+    from core.headers.escape import EscapeError
+    from formats.base import BinaryImage, SectionView
+
+    home = project.folder / "loop"
+    home.mkdir()
+    src = home / "src"
+    src.mkdir()
+    header = src / "Item.h"
+    header.write_text("struct Item { int a; int b; int c; int d; int field_0x10; };\n")
+    shared = home / "shared"
+    shared.mkdir()
+    (shared / "types.h").write_text("struct Other {};\n")
+    outside = home / "escaped.h"
+    outside.write_text("int escaped;\n")
+    faults = {}
+    try:
+        create_snapshot(home, "escape", [src, shared], [],
+                        changed={header: f'#include "{outside.as_posix()}"\n'})
+    except EscapeError:
+        faults["edit includes outside frozen roots"] = False
+    else:
+        faults["edit includes outside frozen roots"] = True
+
+    compiler = mock_compiler(home, "V1", src, "Item.h")
+    sources = [PchSource(compiler, "mock")]
+    parent = create_snapshot(home, "wave-001", [src, shared], sources)
+    evidence = ChangeEvidence("V1", "0x401000", "mov eax, dword ptr [ecx + 0x10]")
+    change = replace(request("access", "int value", "0x10", "Item"), evidence=(evidence,))
+    enqueue_request(home, change)
+
+    def attempt(raw):
+        section = SectionView(1, ".text", 0x401000, 3, 0, bytes.fromhex(raw), True)
+        target = BinaryImage("fixture", "x86_32", "little", (section,))
+        proof = PromotionProof(instruction({"V1": target}))
+        return apply_batch_canary(home, parent, sources, proof=proof)
+
+    bad = attempt("8b4114")
+    faults["forged instruction text at target VA"] = (
+        bad.passed or "unverified field access" not in (bad.staged or {}).get("access", "")
+        or list_requests(home)[0].status != "staged"
+    )
+    return faults

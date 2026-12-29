@@ -13,6 +13,7 @@ import json
 import os
 import re
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -22,7 +23,7 @@ from core.cleanroom import assert_clean_room_input, assert_clean_room_path
 from core.codec import require
 from core.filelock import FileLock, read_json
 from core.headers.compile import HeaderCompiler
-from core.headers.escape import change_folders, include_folders
+from core.headers.escape import absolute_folders, change_folders, include_folders
 from core.headers.snapshot import (
     PchSource,
     create_snapshot,
@@ -75,11 +76,14 @@ def outermost(folders: list[Path]) -> list[Path]:
 
 
 def included_roots(workspace: Workspace, roots: list[Path]) -> list[Path]:
-    """The project's own folders of headers, and all others that the flags of a build with a PCH
+    """The project's own folders of headers, and all others that the flags of a build
     name and that exist."""
     found = list(roots)
     for build in workspace.project.builds:
-        for text in include_folders(build.base_cflags) if build.pch else ():
+        folders = include_folders(build.base_cflags)
+        if build.default_compiler and build.default_compiler.startswith("shc_"):
+            folders += [f.split("=", 1)[1] for f in build.base_cflags if f.startswith("-include=")]
+        for text in folders:
             if not (workspace.root / text).is_dir():
                 continue
             root = assert_clean_room_input(workspace.root, os.fspath(workspace.root / text))
@@ -120,6 +124,13 @@ def compile_flags(workspace: Workspace, build: BuildSpec, roots: list[Path]) -> 
         path = assert_clean_room_path(workspace.root / text)
         return str(path) if path.is_dir() else None
 
+    if not build.pch:
+        from core.wave.project_headers import compile_flags as for_object, include_flags
+
+        family = CATALOGUE[build.default_compiler].family
+        flags = absolute_folders(build.base_cflags, workspace.root)
+        return for_object((*flags, *include_flags(roots, family)), family)
+
     flags = list(change_folders(build.base_cflags, full))
     header = pch_header(workspace, build, roots)
     for folder in dict.fromkeys((header.parent, *roots)):
@@ -138,12 +149,12 @@ def pch_sources(
     workspace: Workspace,
     roots: list[Path],
     registry: CompilerRegistry,
-    runner: Callable[..., Path] = run_compiler,
+    runner: Callable[..., Path] = run_compiler, include_dirs=(),
 ) -> tuple[list[tuple[str, PchSource]], list[dict[str, str]]]:
-    """A source for each build's PCH, with its compiler's name, and the builds that get none."""
+    """One header compiler per target, plus any reference PCH needed by the workspace."""
     sources, skipped = [], []
     for build in workspace.project.builds:
-        if build.pch is None:
+        if not build.pch and (build.role != "target" or not build.default_compiler):
             continue
         compiler = build.default_compiler
         reason = found = None
@@ -156,6 +167,11 @@ def pch_sources(
         if reason:
             skipped.append({"build_id": build.id, "reason": reason})
             continue
+        if include_dirs:
+            from core.wave.project_headers import include_flags
+
+            flags = include_flags(include_dirs, CATALOGUE[compiler].family)
+            build = replace(build, base_cflags=(*build.base_cflags, *flags))
         header = HeaderCompiler(
             build.id, found.toolchain, compile_flags(workspace, build, roots),
             timeout_s=PCH_TIMEOUT_S, runner=runner,
@@ -211,15 +227,15 @@ def freeze_headers(
     workspace: Workspace,
     ingest_key: str,
     *,
-    registry: CompilerRegistry | None = None,
+    registry: CompilerRegistry | None = None, include_dirs=(),
     runner: Callable[..., Path] = run_compiler,
 ) -> tuple[dict[str, Any], bool]:
     """Returns `headers.json`'s content, and whether its wave was there already."""
     roots = header_roots(workspace)
-    require(bool(roots), "the project names no header_roots and no pch header: nothing to freeze")
+    require(bool(roots or include_dirs), "the project names no header_roots and no pch header: nothing to freeze")
     registry = registry or load_registry(workspace.root)
-    sources, skipped = pch_sources(workspace, roots, registry, runner)
-    every = included_roots(workspace, roots)
+    sources, skipped = pch_sources(workspace, roots, registry, runner, include_dirs)
+    every = included_roots(workspace, list(dict.fromkeys([*roots, *include_dirs])))
     system = [root for root in every if _is_system(root, roots)]
     assert_clean_room_path(workspace.output)
     with FileLock(snapshot_root(workspace.root) / "headers.lock"):
@@ -240,6 +256,7 @@ def freeze_headers(
             "wave_id": wave_id,
             "header_roots": [_shown(workspace, root) for root in roots],
             "include_roots": [_shown(workspace, root) for root in every if root not in roots],
+            "shared_include_dirs": list(map(str, include_dirs)),
             "header_count": snapshot.header_count,
             "header_tree_sha256": snapshot.header_tree_sha256,
             "pch": [

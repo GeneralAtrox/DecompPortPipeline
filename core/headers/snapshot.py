@@ -66,6 +66,10 @@ def snapshot_root(workspace: str | os.PathLike[str]) -> Path:
     return Path(workspace) / "state" / "snapshots"
 
 
+class SnapshotEscape(SnapshotError, EscapeError):
+    """An include escapes the frozen roots."""
+
+
 def create_snapshot(
     workspace: str | os.PathLike[str], wave_id: str, header_roots: Sequence[Path],
     pch_sources: Sequence[PchSource], *, changed: Mapping[Path, str] | None = None,
@@ -94,7 +98,7 @@ def create_snapshot(
             os.chmod(folder / MANIFEST, 0o444)
         except EscapeError as error:
             discard_snapshot(folder)
-            raise SnapshotError(f"{wave_id}: {error}") from error
+            raise SnapshotEscape(f"{wave_id}: {error}") from error
         except BaseException:
             discard_snapshot(folder)
             raise
@@ -161,7 +165,8 @@ def _fill(
     places = {Path(r.origin): folder / "headers" / r.name for r in kept}
     RamBrake().admit()
     with ThreadPoolExecutor(_WORKERS) as pool:
-        entries = tuple(pool.map(lambda source: _freeze_pch(folder, source, places), pch_sources))
+        pchs = (s for s in pch_sources if s.compiler.pch_header)
+        entries = tuple(pool.map(lambda source: _freeze_pch(folder, source, places), pchs))
     created = datetime.now(timezone.utc).isoformat(timespec="seconds")
     draft = Snapshot(
         "header-snapshot/1", wave_id, "", tuple(kept), len(hashes), tree_digest(hashes),
@@ -172,8 +177,6 @@ def _fill(
 
 def _freeze_pch(folder: Path, source: PchSource, places: Mapping[Path, Path]) -> FrozenPch:
     compiler = source.compiler
-    if not compiler.pch_header:
-        raise SnapshotError(f"the flags of {compiler.build_id} use no PCH (`/Yu`)")
     home = folder / "pch" / compiler.build_id / source.profile
     home.mkdir(parents=True)
 
