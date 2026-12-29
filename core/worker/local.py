@@ -21,6 +21,8 @@ from dataclasses import dataclass
 
 from core.cleanroom import FORBIDDEN_REPOS, MARKER, CleanRoomViolation
 from core.cleanroom import assert_clean_room_path, refuse_forbidden_names
+from core.codec import loads_json
+from core.worker.patch_mode import BatchJudge, apply_edits, evaluate_patch_candidates, parse_edits
 from core.schema import HeaderChangeRequest
 from core.wave.orch_support import RateLimitError
 from core.wave.orch_types import FunctionTask
@@ -33,7 +35,7 @@ from core.worker.local_http import (
     LocalModelConfig,
     LocalServerError,
     LocalServerStatus as LocalServerStatus,
-    _request,
+    _completion_data,
     _require_loopback as _require_loopback,
     check_ollama_runtime as check_ollama_runtime,
     list_local_models as list_local_models,
@@ -46,15 +48,15 @@ from projects.worker_adapter import TARGET_LISTING, SandboxedWorker, TurnContext
 MAX_FEEDBACK = 6000  # characters of what the check said
 MAX_LISTING = 1500  # bytes of `target.asm` around what differs
 _LISTING_MARGIN = 0x20
-_ENVELOPE_BYTES = 64 * 1024  # a reply's JSON around the text
-_BYTES_PER_TOKEN = 16  # far more than any text has, JSON's escapes included
 _BLOCKS = frozenset({"", "c", "cc", "cpp", "c++", "cxx", "json"})
 
 SYSTEM_PROMPT = f"""\
 You write C++ that has to compile to exactly the bytes of one function of an old program.
 Reply with ONLY the whole new content of {WORK_FILE} in one ```cpp block: its #include lines as they \
 are, and the implementation of the requested function. No explanation.
-Alternatively return JSON {{"source": "..."}}. If a shared header needs changing, return
+Alternatively return JSON {{"source": "..."}}. For a small change, return
+{{"edits":[{{"find":"exact unique text","replace":"new text"}}]}} in application order.
+If a shared header needs changing, return
 {{"header_request": {{"request_id":"...", "unit":"...", "function":"...", "kind":"add_struct_field",
 "target_type":"...", "proposed_c_decl":"...", "byte_offset":"0x...", "evidence":[{{"build_id":"...",
 "va":"0x...", "insn":"..."}}]}}}}. Use actual evidence. Other kinds: fix_vtable_slot, decl_count_window.
@@ -75,30 +77,27 @@ class Reply:
     text: str
     tokens: int  # thinking included
     is_cut: bool = False  # it ended at `max_tokens`
+    alternatives: tuple[str, ...] = ()
 
 
 def chat(config: LocalModelConfig, question: str, max_tokens: int) -> Reply:
-    """One completion of at most `max_tokens`, whatever the server makes of that number."""
+    """Share the turn budget across samples and charge once for all reasoning and output."""
     messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": question}]
-    body = json.dumps({
-        "model": config.model, "messages": messages, "temperature": config.temperature,
-        "max_tokens": max_tokens, "stream": False,
-    }).encode("utf-8")  # fmt: skip
-    max_bytes = _ENVELOPE_BYTES + _BYTES_PER_TOKEN * max_tokens
-    data = _request(config, "/chat/completions", body, max_bytes, config.timeout_s)
+    n = min(config.n_candidates, max_tokens)
+    texts, reported, choices = _completion_data(config, messages, max_tokens // n, n)
+    size = 0
     try:
-        choice = data["choices"][0]
-        message = choice["message"]
-        text = (message.get("content") or "").encode("utf-8", "replace")
-        hidden = message.get("reasoning_content") or message.get("reasoning") or ""
-        size = len(text) + len(hidden.encode("utf-8", "replace"))
-        reported = (data.get("usage") or {}).get("completion_tokens")
-    except (LookupError, TypeError, AttributeError) as error:
+        for text, choice in zip(texts, choices):
+            message = choice["message"]
+            hidden = message.get("reasoning_content") or message.get("reasoning") or ""
+            size += len(text.encode("utf-8", "replace")) + len(hidden.encode("utf-8", "replace"))
+    except AttributeError as error:
         raise LocalServerError("protocol", "the answer is no chat completion") from error
     tokens = _count_tokens(reported, size, max_tokens)
     if tokens > max_tokens:
         raise LocalServerError("too_large", f"{tokens} tokens, over {max_tokens}", tokens=tokens)
-    return Reply(text.decode("utf-8"), tokens, choice.get("finish_reason") == "length")
+    texts = [text.encode("utf-8", "replace").decode() for text in texts]
+    return Reply(texts[0], tokens, choices[0].get("finish_reason") == "length", tuple(texts[1:]))
 
 
 def _count_tokens(reported: object, size: int, allowed: int) -> int:
@@ -131,10 +130,10 @@ def extract_source(text: str) -> tuple[str | None, str]:
     return edit.source, edit.reason or ("" if edit.source else "header request only")
 
 
-def _extract(text: str) -> _Edit:
+def _extract(text: str, *, base_source: str = "") -> _Edit:
     text = strip_thinking(text).replace("\r\n", "\n").strip()
     if text.startswith("{"):
-        return _payload(text)
+        return _payload(text, base_source=base_source)
     label, lines, found = None, [], ("", "")
     for line in text.split("\n"):
         mark = line.strip()
@@ -151,18 +150,25 @@ def _extract(text: str) -> _Edit:
         return _Edit(reason="its last code block was not closed", truncated=True)
     if not found[1].strip():
         return _Edit(reason="it held no ```cpp block")
-    return _payload(found[1]) if found[0] == "json" else _Edit(found[1] + "\n")
+    return _payload(found[1], base_source=base_source) if found[0] == "json" else _Edit(found[1] + "\n")
 
 
-def _payload(text: str) -> _Edit:
+def _payload(text: str, *, base_source: str = "") -> _Edit:
     try:
-        data = json.loads(text)
+        data = loads_json(text.encode())
     except (ValueError, RecursionError):
         return _Edit(reason="its JSON can't be read", truncated=not text.rstrip().endswith("}"))
-    if not isinstance(data, dict) or not data or data.keys() - {"source", "header_request"}:
-        return _Edit(reason="only source and header_request are allowed")
+    if not isinstance(data, dict) or not data or data.keys() - {"source", "edits", "header_request"}:
+        return _Edit(reason="only source, edits and header_request are allowed")
     source = data.get("source")
-    if "source" in data and (not isinstance(source, str) or not source.strip()):
+    if "edits" in data:
+        if "source" in data:
+            return _Edit(reason="choose source or edits")
+        try:
+            source = apply_edits(base_source, parse_edits({"edits": data["edits"]}))
+        except (ValueError, OSError):
+            return _Edit(reason="invalid edits")
+    if ("source" in data or "edits" in data) and (not isinstance(source, str) or not source.strip()):
         return _Edit(reason="invalid source")
     try:
         header = HeaderChangeRequest.from_json(data["header_request"]) if "header_request" in data else None
@@ -227,13 +233,16 @@ def listing_window(listing: str, feedback: str, limit: int = MAX_LISTING) -> str
 class CompletionRunner:
     """One request per turn. Retry feedback belongs to the session, never to the wave."""
 
-    def __init__(self, complete: Callable[[str, int], Reply], max_turns: int) -> None:
+    def __init__(self, complete: Callable[[str, int], Reply], max_turns: int,
+                 judge_batch: BatchJudge | None = None) -> None:
+        self._judge_batch = judge_batch
         self._complete, self._max_turns = complete, max_turns
 
     def __call__(self, tools: WorkerTools, context: TurnContext) -> int | WorkerTurn:
         if context.attempt > self._max_turns:
             return WorkerTurn(0, unused_reason="turn limit reached")
-        question = self._question(tools, context)
+        base = tools.read_text(WORK_FILE)
+        question = self._question(tools, context, base)
         refuse_clean_room_text(question)
         try:
             reply = self._complete(question, context.max_output_tokens)
@@ -243,7 +252,7 @@ class CompletionRunner:
             if error.kind != "timeout":
                 raise
             return WorkerTurn(0, unused_reason="it took too long", has_transient=True)
-        edit = _extract(reply.text)
+        edit = self._select(reply, base)
         if edit.reason:
             reason = edit.reason + (" (cut at the token limit)" if reply.is_cut else "")
             return WorkerTurn(reply.tokens, unused_reason=reason, has_transient=reply.is_cut or edit.truncated)
@@ -257,12 +266,25 @@ class CompletionRunner:
             tools.request_header_change(edit.header)
         return reply.tokens
 
-    def _question(self, tools: WorkerTools, context: TurnContext) -> str:
+    def _select(self, reply: Reply, base: str) -> _Edit:
+        edits = [_extract(text, base_source=base) for text in (reply.text, *reply.alternatives)]
+        if not reply.alternatives:
+            return edits[0]
+        candidates = [edit for edit in edits if edit.source]
+        if candidates and self._judge_batch:
+            result = evaluate_patch_candidates(base, [{"source": e.source} for e in candidates],
+                                               judge_batch=self._judge_batch)
+            if result.winning_index is not None:
+                return candidates[result.winning_index]
+            return _Edit(reason=result.detail)
+        return next((edit for edit in edits if not edit.reason), edits[0])
+
+    def _question(self, tools: WorkerTools, context: TurnContext, base: str) -> str:
         dossier = tools.read_text("dossier.md")
         parts = [
             f"Function: {context.fn_id}",
             dossier.encode("utf-8")[:MAX_DOSSIER_BYTES].decode("utf-8", "ignore"),
-            f"{WORK_FILE} as it stands:\n```cpp\n{tools.read_text(WORK_FILE)}\n```",
+            f"{WORK_FILE} as it stands:\n```cpp\n{base}\n```",
         ]
         for name, language in (("lean_context.h", "cpp"), ("reference.asm", "asm")):
             if name in context.sealed_files:
@@ -282,17 +304,21 @@ class CompletionRunner:
         return "\n\n".join(parts)
 
 
-def make_local_worker(config: LocalModelConfig) -> Callable[[FunctionTask, WorkerRequest], WorkerTurn]:
+def make_local_worker(
+    config: LocalModelConfig, *, judge_batch: BatchJudge | None = None,
+) -> Callable[[FunctionTask, WorkerRequest], WorkerTurn]:
     """`Hooks.worker` on a local model. The session's own check answers each turn."""
     if not config.model.strip():
         raise ValueError("a worker needs the name of a model")
     refuse_clean_room_text(config.model)
-    return completion_worker(lambda question, limit: chat(config, question, limit), config.max_turns, config.max_tokens)
+    return completion_worker(lambda question, limit: chat(config, question, limit), config.max_turns,
+                             config.max_tokens, judge_batch=judge_batch)
 
 
-def completion_worker(complete: Callable[[str, int], Reply], turns: int, tokens: int):
+def completion_worker(complete: Callable[[str, int], Reply], turns: int, tokens: int,
+                      *, judge_batch: BatchJudge | None = None):
     """Share the prompt, answer policy and session accounting across transports."""
-    worker = SandboxedWorker(CompletionRunner(complete, turns), max_output_tokens=tokens)
+    worker = SandboxedWorker(CompletionRunner(complete, turns, judge_batch), max_output_tokens=tokens)
 
     def turn(task: FunctionTask, request: WorkerRequest) -> WorkerTurn:
         try:

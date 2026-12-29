@@ -27,6 +27,8 @@ PRESETS: dict[str, str] = {
     "llama-server": "http://127.0.0.1:8080/v1",
 }
 LOOPBACK = frozenset({"127.0.0.1", "localhost", "::1"})
+_ENVELOPE_BYTES = 64 * 1024  # a reply's JSON around the text
+_BYTES_PER_TOKEN = 16  # far more than any text has, JSON's escapes included
 PROBE_S = 3.0
 MAX_TIMEOUT_S = 3600.0
 MAX_LIST_BYTES = 1024 * 1024
@@ -84,8 +86,10 @@ class LocalModelConfig(Record):
     max_turns: int = SessionLimits.max_attempts
     allow_hosts: tuple[str, ...] = ()
     provider: str = "custom"
+    n_candidates: int = 1
 
     def __post_init__(self) -> None:
+        _validate_n(self.n_candidates)
         hosts = tuple(host.casefold() for host in self.allow_hosts)
         object.__setattr__(self, "allow_hosts", hosts)
         object.__setattr__(self, "base_url", _checked_url(self.base_url, hosts))
@@ -251,3 +255,41 @@ def _runtime_warnings(model: str, row: dict[str, Any]) -> tuple[str, ...]:
 
 def _amount(size: int) -> str:
     return f"{size / 2**30:.2f} GiB" if size >= 2**30 else f"{size / 2**20:.1f} MiB"
+
+
+def _validate_n(n: int) -> None:
+    if type(n) is not int or not 1 <= n <= 16:
+        raise ValueError("n must be within 1..16")
+
+
+def _completion_data(config: LocalModelConfig, messages: Sequence[dict[str, str]], max_tokens: int, n: int):
+    _validate_n(n)
+    request = dict(model=config.model, messages=messages, temperature=config.temperature,
+                   max_tokens=max_tokens, stream=False)
+    if n > 1:
+        request["n"] = n
+    limit = _ENVELOPE_BYTES + _BYTES_PER_TOKEN * max_tokens * n
+    data = _request(config, "/chat/completions", json.dumps(request).encode(), limit, config.timeout_s)
+    try:
+        choices = data["choices"]
+        if not isinstance(choices, list) or not 1 <= len(choices) <= n:
+            raise ValueError
+        texts = [choice["message"].get("content") or "" for choice in choices]
+        if not all(isinstance(text, str) for text in texts):
+            raise ValueError
+        tokens = (data.get("usage") or {}).get("completion_tokens")
+        return texts, tokens, choices
+    except (LookupError, ValueError, TypeError, AttributeError) as error:
+        raise LocalServerError("protocol", "the answer is no chat completion") from error
+
+
+def chat_completion_choices(config: LocalModelConfig, messages: Sequence[dict[str, str]],
+                            max_tokens: int | None = None, *, n: int = 1) -> tuple[list[str], int]:
+    texts, tokens, _ = _completion_data(config, messages, max_tokens or config.max_tokens, n)
+    return texts, tokens if type(tokens) is int and tokens >= 0 else 0
+
+
+def chat_completion(config: LocalModelConfig, messages: Sequence[dict[str, str]],
+                    max_tokens: int | None = None) -> tuple[str, int]:
+    texts, tokens = chat_completion_choices(config, messages, max_tokens)
+    return texts[0], tokens
