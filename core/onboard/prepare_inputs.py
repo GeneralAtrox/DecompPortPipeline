@@ -74,7 +74,8 @@ def current_symbols(workspace: Workspace, ingest_key: str) -> dict[str, Any]:
 
 def matches_unit(name: str, unit: str, wanted: str) -> bool:
     scope = scope_of(name)
-    labels = (unit, PureWindowsPath(unit).stem, scope, scope.rpartition("::")[2])
+    path = PureWindowsPath(unit)
+    labels = (unit, path.name, path.stem, scope, scope.rpartition("::")[2])
     return any(label and wanted.casefold() == label.casefold() for label in labels)
 
 

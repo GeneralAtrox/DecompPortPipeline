@@ -343,3 +343,20 @@ def test_neighbor_fallback_requires_active_headers(work):
     edit_ledger(lambda rows: rows[FIRST].update(header_wave_id="old"))(root)
     assert not Neighbors(root, units, header_wave_id="new").of(SECOND)
     assert Neighbors(root, units, header_wave_id="old").of(SECOND)
+
+
+def test_free_c_types_header_include_and_unit_filename(work):
+    from core.onboard.prepare_inputs import matches_unit
+    from core.onboard.prepare_types import Types
+
+    inc = work / "inc"
+    inc.mkdir()
+    (inc / "stream.h").write_text(
+        "struct Stream { int pos; short active; };\n"
+        "int stream_tell(struct Stream *s);\n"
+    )
+    types = Types([inc], {})
+    lines = "\n".join(types.of("stream_tell"))
+    assert "struct Stream" in lines and "int stream_tell(struct Stream *s);" in lines
+    assert types.header_include("stream_tell") == "stream.h"
+    assert matches_unit("S_VORBIS_CodecOpenStream", r"D:\a\vkQuake\x64\Release\vorbis.obj", "vorbis.obj")

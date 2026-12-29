@@ -318,3 +318,28 @@ def test_matched_caller_must_use_proposed_member(work, monkeypatch):
         else:
             with pytest.raises(ChangeRefused, match="caller proof missing"):
                 proof.corroborate(parent, [("fetch", ref)], float("inf"))
+
+
+def test_plain_c_canary_probe_source_and_c_mode(work):
+    from core.headers.canary import _project
+    from core.headers.compile import HeaderCompiler
+    from core.headers.index import HeaderTree
+    from core.headers.portable import _c_probe_source
+    from core.headers.sources import HeaderSources
+    from matching.multi_ver import Toolchain
+
+    inc = work / "inc"
+    inc.mkdir()
+    (inc / "node.h").write_text("struct Node { int a; unsigned char pad_0x04[4]; };\n")
+    cl_c = HeaderCompiler("win64", Toolchain((work / "cl.exe",)), ("/c", "/TC", "{src}", "/Fo{obj}"))
+    cl_cpp = HeaderCompiler("win64", Toolchain((work / "cl.exe",)), ("/c", "{src}", "/Fo{obj}"))
+    shc_c = HeaderCompiler("dc", Toolchain((work / "shc.exe",)), ("-cpu=sh4", "{src}", "-object={obj}"))
+    assert cl_c.c_mode and not cl_c.codeview
+    assert not cl_cpp.c_mode and cl_cpp.codeview
+    assert shc_c.c_mode and not shc_c.codeview and shc_c.with_type_records().source_name == "probe.c"
+    sources = HeaderSources([inc])
+    tree = HeaderTree(sources, {})
+    ctx, asked = _project(tree, ["Node"])
+    probe = _c_probe_source(ctx, asked, sources)
+    assert 'extern "C"' not in probe and ": public" not in probe
+    assert "sizeof(struct Node)" in probe and "offsetof(struct Node, pad_0x04)" in probe

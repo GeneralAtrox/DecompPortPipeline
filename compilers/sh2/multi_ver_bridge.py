@@ -78,7 +78,7 @@ def _compile(job, source, stage, flags, includes, preprocess=False):
     for path in job.support_files:
         shutil.copyfile(assert_clean_room_path(path), folder / path.name)
     sealed = []
-    for text in job.sealed_files:
+    for text in getattr(job, "sealed_files", ()):
         text.check(text.data, "before the compile")
         copy = SealedText.of(text.name, stage._text(text.data))
         copy.write(folder)
@@ -99,7 +99,7 @@ def _compile(job, source, stage, flags, includes, preprocess=False):
         for text in sealed:
             text.verify(folder)
         # Wave audits the original seals again after SHC's CRLF copies pass.
-        for original, copy in zip(job.sealed_files, sealed):
+        for original, copy in zip(getattr(job, "sealed_files", ()), sealed):
             if original.data != copy.data:
                 original.write(folder)
     if is_crash(code):

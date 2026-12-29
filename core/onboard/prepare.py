@@ -129,7 +129,7 @@ def _analyse(broker: AnalysisBroker | None, function: Function, ref: Function | 
 
 def _packet(
     broker: AnalysisBroker | None, program: Program, function: Function, reference: Reference | None,
-    facts: dict[str, object], vas: dict[str, int], header: tuple[str, ...], names=None,
+    facts: dict[str, object], vas: dict[str, int], header: tuple[str, ...], names=None, include: str = "",
 ) -> tuple[str, str, tuple[str, ...], str]:  # fmt: skip
     """The dossier, the starter and what the analysis could not do."""
     ref = reference.find(function.name) if reference else None
@@ -150,7 +150,8 @@ def _packet(
         vas=vas, facts=facts, header=header,
     )  # fmt: skip
     listing = full_listing(ref.record.arch, ref.record.raw_bytes, ref.va, owner.names) if ref else ""
-    return dossier.markdown, starter.source_code, analysis.notes, listing
+    code = f'#include "{include}"\n{starter.source_code}' if include and f'#include "{include}"' not in starter.source_code else starter.source_code
+    return dossier.markdown, code, analysis.notes, listing
 
 
 def _rewrites(index: IdiomIndex | None, compiler: str, tags: tuple[str, ...]) -> list[str]:
@@ -270,7 +271,10 @@ def _prepare(
             facts["hints"] = (program.binary.indexed[function.va]["hint"], *facts["hints"])
         if target and (summary := target.summary(function)):
             facts["runtime_summary"] = summary
-        return program, function, facts, vas, types.header_of(function.name), visible[program.binary.key]
+        return (
+            program, function, facts, vas, types.header_of(function.name),
+            visible[program.binary.key], types.header_include(function.name),
+        )
 
     if broker is None:
         warnings.append("Zword is not installed: drafts come from the disassembly")

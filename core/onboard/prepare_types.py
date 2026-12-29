@@ -162,7 +162,32 @@ class Types:
     def of(self, name: str) -> tuple[str, ...]:
         """A lean header has no bodies, and a long one is cut. So the class's own inline functions
         follow with theirs, wherever in the class they stand."""
-        return self._lines(scope_of(name))
+        if scope := scope_of(name):
+            return self._lines(scope)
+        if self._tree is None:
+            return ()
+        decls = self._declarations(pretty_name(name))
+        if not decls:
+            return ()
+        seen: list[str] = []
+        for word in dict.fromkeys(_WORD.findall(" ".join(decls))):
+            if word not in KEYWORDS and self._tree.find_type(word) is not None:
+                seen.extend(self._lines(word))
+        return tuple(dict.fromkeys([*seen[:MAX_TYPE_LINES], *decls]))
+
+    def header_include(self, name: str) -> str:
+        """Relative project header path that declares a free function `name`, if unique."""
+        if self._tree is None or scope_of(name):
+            return ""
+        own = pretty_name(name)
+        word, named = ("operator" if is_operator(own) else own), re.compile(name_pattern(own))
+        hits = [
+            self._tree.sources.relative(path)
+            for path, words in self._tree.sources.words.items()
+            if word in words and named.search(self._tree.files[path].code)
+            and declarations_of(self._tree.files[path].code.replace(UNREAD, " "), named)
+        ]
+        return min(hits, key=len) if len(set(hits)) == 1 else ""
 
     def header_of(self, name: str) -> tuple[str, ...]:
         """The same header as long as it is, or the declarations of a function without a class. That is

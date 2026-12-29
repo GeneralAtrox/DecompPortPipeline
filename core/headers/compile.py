@@ -68,8 +68,19 @@ class HeaderCompiler:
         return next((flag[3:] for flag in self.flags if flag.startswith("/Yu")), None)
 
     @property
+    def c_mode(self) -> bool:
+        driver = Path(self.toolchain.command[-1]).name.lower()
+        flags = {f.lower() for f in self.flags}
+        if driver in {"cl.exe", "icl.exe"}:
+            return bool(flags & {"/tc", "-tc"})
+        if driver == "shc.exe":
+            return (any(f.startswith(("-cpu=", "-cp=")) for f in flags)
+                    and not any(f.startswith("-lang=cpp") for f in flags))
+        return self.source_name.lower().endswith(".c")
+
+    @property
     def codeview(self) -> bool:
-        return Path(self.toolchain.command[-1]).name.lower() in {"cl.exe", "icl.exe"}
+        return not self.c_mode and Path(self.toolchain.command[-1]).name.lower() in {"cl.exe", "icl.exe"}
 
     def without_pch(self) -> HeaderCompiler:
         """For a text that brings its own declarations."""
@@ -90,7 +101,7 @@ class HeaderCompiler:
                 elif not flag.startswith(("-include-pch=", "-precompile=", "/Yu", "/Yc", "/Fp", "/YX")):
                     if not _DEBUG_FLAG.fullmatch(flag):
                         flags.append(flag)
-            return replace(self, flags=tuple(flags))
+            return replace(self, flags=tuple(flags), source_name="probe.c" if self.c_mode else self.source_name)
         flags = [f for f in self.flags if not f.startswith(("/Yu", "/Yc", "/Fp", "/YX"))]
         flags = ["/Z7", *(flag for flag in flags if not _DEBUG_FLAG.fullmatch(flag))]
         return replace(self, flags=tuple(flags), support_files=())
