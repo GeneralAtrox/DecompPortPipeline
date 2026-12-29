@@ -76,6 +76,7 @@ python dp.py onboard --project <workspace>/project.json --until headers
 python dp.py map-functions --project <workspace>/project.json
 python dp.py prepare --project <workspace>/project.json --wave wave-001
 python dp.py wave --project <workspace>/project.json --wave wave-001
+python dp.py stitch --workspace <workspace> --proven-tu <tu.json> --project <workspace>/project.json
 python dp.py audit --project <workspace>/project.json
 python dp.py serve --project <workspace>/project.json
 
@@ -97,6 +98,7 @@ python dp.py m68k-verify ...      # Mega Drive 68k verifier
 python dp.py verify --plant
 python dp.py map-functions --plant
 python dp.py mode-c --plant
+python dp.py stitch --plant
 python dp.py wave --plant
 python dp.py audit --plant
 ```

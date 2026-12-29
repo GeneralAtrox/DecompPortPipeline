@@ -17,6 +17,7 @@ from core.gate import add_gate_command, run_gate
 from core.run_scope import plant_run
 from core.serve import add_serve_command, run_serve
 from core.stamp import short_temp_dir
+from core.tu.cli import add_stitch_command, run_stitch
 from core.wave.cli import add_permute_command, add_wave_command, run_permute, run_wave
 from games.bw1.cli import add_bw1_commands, run_bw1
 from projects.m68k.cli import add_m68k_commands, run_m68k
@@ -318,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
     mapping.add_argument("--runtime-evidence", help="build-bound observer JSON")
     permute = add_permute_command(commands)
     wave = add_wave_command(commands)
+    stitch = add_stitch_command(commands)
     audit = add_audit_command(commands)
     serve = add_serve_command(commands)
     sh2 = add_sh2_commands(commands)
@@ -358,26 +360,16 @@ def main(argv: list[str] | None = None) -> int:
         if not args.project:
             mapping.error("give --project or --plant")
         return run_map_functions(args.project, args.runtime_evidence)
-    if args.command == "permute":
-        return run_permute(args, permute)
-    if args.command == "wave":
-        return run_wave(args, wave)
-    if args.command == "audit":
-        return run_audit(args, audit)
-    if args.command == "serve":
-        return run_serve(args, serve)
-    if args.command in m68k:
-        return run_m68k(args, m68k)
-    if args.command in sh2:
-        return run_sh2(args, sh2)
-    if args.command in x360:
-        return run_x360(args, x360)
-    if args.command in ps2:
-        return run_ps2(args, ps2)
-    if args.command in bw1:
-        return run_bw1(args)
-    if args.command in capture:
-        return run_capture(args)
+    for names, handler in (
+        (("permute",), lambda: run_permute(args, permute)), (("wave",), lambda: run_wave(args, wave)),
+        (("stitch",), lambda: run_stitch(args, stitch)), (("audit",), lambda: run_audit(args, audit)),
+        (("serve",), lambda: run_serve(args, serve)), (m68k, lambda: run_m68k(args, m68k)),
+        (sh2, lambda: run_sh2(args, sh2)), (x360, lambda: run_x360(args, x360)),
+        (ps2, lambda: run_ps2(args, ps2)), (bw1, lambda: run_bw1(args)),
+        (capture, lambda: run_capture(args)),
+    ):
+        if args.command in names:
+            return handler()
     if args.command == "mode-c":
         from modes.mode_c.cli import run_mode_c
 
