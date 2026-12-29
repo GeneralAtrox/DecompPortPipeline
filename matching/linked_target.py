@@ -22,7 +22,8 @@ from matching.linked_addrs import (
     gp_evidence, HIGH_HALF as _HIGH, SMALL_DATA_KIND, SMALL_DATA_REGISTERS, join_halves as _join_halves,
     signed16 as _signed16, small_data_bases as _small_data_bases, small_data_register,
 )
-from matching.reloc_compare import is_named, is_real_name, msvc_qualified_name, stated_address, without_local_index
+from matching.msvc_sym import lookup_symbol_vas
+from matching.reloc_compare import is_named, is_real_name, stated_address, without_local_index
 from symbols.win32_vtable import Win32Tables
 
 _LOW, _UNKNOWN = "R_PPC_ADDR16_LO", "unresolved"
@@ -31,19 +32,7 @@ _THREAD_BLOCK = {"__except_list": 0, "__tls_array": 0x2C}
 
 
 class LinkedTarget:
-    """A linked image prepared once, from which any number of target slices are taken.
-
-    `symbols` gives the addresses of known names, beside those in the image itself: all of them
-    for a constant that a header puts into many files, or a match may be refused. `sections`
-    gives (address, size) of sections by their original names, such as `.rodata`. A .dol or .rel
-    does not say which of its data is read-only, so without them a constant there is unproven,
-    unless it is reached through r2 or its name has a known address.
-
-    `inferred` are the names whose address is only concluded from that of others, with the size of
-    each: see `_strays`. `outside` gives the offsets of the sites that lead out of the variable that they
-    name. It is told the linked bytes, the sites in them, and the function's name, or None of data.
-    `sizes` are (address, name, size) of what a list of symbols knows beside the image itself.
-    """
+    """Linked image prepared once for target slicing (`symbols`, `sections`, `inferred`, `outside`, `sizes`)."""
 
     def __init__(
         self, image: BinaryImage,
@@ -271,6 +260,9 @@ class LinkedTarget:
             problem = eh_extent_problem(wanted, length, sizes) if in_eh else None
             if not problem and site.target_kind in ("const", "data"):
                 problem = self._tables.problem(base, wanted, length, sizes)
+            if not problem and site.is_local and site.target_kind == "code" and length > 0:
+                if any(0 < sym_sz < length for _, sym_sz in sizes):
+                    problem = f"local code thunk {wanted} exceeds target symbol at {base:#x}"
             if problem:
                 return RelocSite(site.offset, site.kind, "invalid", problem)
         bank, held_by = _SMALL_DATA_BANKS.get(register), self._section_name(base, section)
@@ -366,7 +358,8 @@ class LinkedTarget:
     def _is_elsewhere(self, wanted: str, address: int) -> bool:
         """Whether the image is known to have `wanted` at other addresses only."""
         name = without_local_index(wanted)
-        return is_real_name(name) and address not in self._vas_of.get(name, {address})
+        known = lookup_symbol_vas(self._vas_of, name)
+        return is_real_name(name) and bool(known) and address not in known
 
     def _has_vector_twin(self, name: str, address: int) -> bool:
         """Whether the class has a vector deleting destructor of its own, elsewhere than here."""
@@ -377,9 +370,7 @@ class LinkedTarget:
         """The name to show for an address; disambiguate multi-address names with `#va` or address."""
         plain = address_site(0, "", address).target_name
         name = without_local_index(wanted)
-        known = self._vas_of.get(name, ())
-        if not known and name.startswith("?") and (qname := msvc_qualified_name(name)):
-            known = self._vas_of.get(f"cpp::{qname}", ())
+        known = lookup_symbol_vas(self._vas_of, name)
         if address in known:
             if len(known) == 1:
                 return name

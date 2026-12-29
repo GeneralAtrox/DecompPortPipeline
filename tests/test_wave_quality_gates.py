@@ -77,7 +77,7 @@ def test_review_lint_rejects_all_planted_faults(label, code):
 
 def test_review_lint_accepts_clean_cpp03_and_valid_comments_and_strings():
     clean = """\
-// BW2W120 004334E0 BW2M101 001a2b40
+// BW2W120 004334e0 BW2M101 001a2b40
 // clang-format off
 static const int TableRows[] = {
     2, //
@@ -243,10 +243,10 @@ def test_emit_shared_headers_and_linked_target_real_vc71_placeholder_and_reloc_p
     ver14 = MatchGoal(lt14_ok, "WinBody_004334E0", 0x004334E0, 57, True).verify(unit14)
     assert ver14.verified and ver14.exact_bytes and ver14.exact_relocs
 
-    # 3. Clean-room PeTables qualified C++ binding (no hand-mangled name needed!):
+    # 3. Clean-room PeTables typed qualified C++ binding (no hand-mangled name needed!):
     pe_ok = PeTables(fn_names_by_va={call_va: "GRand::DebugGameRand(long, char*, long)"})
     syms_q = merge_cleanroom_symbols({"str_0x00c1b484": {0x00C1B484}}, pe_tables=pe_ok)
-    assert "cpp::GRand::DebugGameRand" in syms_q
+    assert "cpp:fn:any:nc:ipi::GRand::DebugGameRand" in syms_q
     ver_q = MatchGoal(LinkedTarget(exe_img, syms_q), "WinBody_004334E0", 0x004334E0, 57, True).verify(unit14)
     assert ver_q.verified and ver_q.exact_bytes and ver_q.exact_relocs
 
@@ -258,9 +258,9 @@ def test_emit_shared_headers_and_linked_target_real_vc71_placeholder_and_reloc_p
         call_va: "GRand::DebugGameRand(long, char*, long)",
         call_va + 0x20: "GRand::DebugGameRand(int, char*, int)",
     })
-    assert "cpp::GRand::DebugGameRand" not in merge_cleanroom_symbols({}, pe_tables=pe_ambig)
+    assert not any(k.endswith("::GRand::DebugGameRand") for k in merge_cleanroom_symbols({}, pe_tables=pe_ambig))
     pe_withdrawn = PeTables(
         withdrawn_vas=frozenset({call_va}),
         fn_names_by_va={call_va: "GRand::DebugGameRand(long, char*, long)"},
     )
-    assert "cpp::GRand::DebugGameRand" not in merge_cleanroom_symbols({}, pe_tables=pe_withdrawn)
+    assert not any(k.endswith("::GRand::DebugGameRand") for k in merge_cleanroom_symbols({}, pe_tables=pe_withdrawn))

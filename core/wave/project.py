@@ -329,8 +329,9 @@ def load_wave(
             stamps[key] += f" {binary.part} " + " ".join(digest for _, digest in originals)
     headers = WaveHeaders(workspace, snapshot)
     primary = next(b for b in workspace.project.builds if b.id == workspace.project.primary_build)
-    types = Types(roots, flag_defines(primary.base_cflags))
-    header_id = live_header_id(workspace) if (frozen_wave and not snapshot) else types.header_id
+    type_dirs = tuple(dict.fromkeys((*roots, *(Path(d).resolve() for d in all_inc_dirs))))
+    types = Types(type_dirs, flag_defines(primary.base_cflags))
+    header_id = (live_header_id(workspace) if (frozen_wave and not snapshot) else "") or types.header_id
     unknown = sorted(set(allow_asm) - names_in_wave)
     require(not unknown, f"no such function to allow assembler in: {', '.join(unknown)}")
     technique = specs.profile.technique

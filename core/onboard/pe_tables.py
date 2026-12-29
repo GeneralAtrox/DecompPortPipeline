@@ -125,11 +125,11 @@ def _load_globals(path: Path) -> tuple[dict[int, tuple[str, str, int]], dict[int
     return out, owners
 
 
-def _load_fn_names(path: Path, withdrawn: frozenset[int]) -> dict[int, str]:
+def _load_fn_names(path: Path) -> dict[int, str]:
     out: dict[int, str] = {}
     for row in _tsv_rows(path):
         va = _int(row.get("address"))
-        if va is None or va in withdrawn:
+        if va is None:
             continue
         dem = (row.get("demangled") or "").strip()
         if dem and ";" not in dem:
@@ -165,7 +165,7 @@ def load_pe_context(files: dict[str, Path]) -> PeTables:
     vslots = _load_vtable_slots(files["vtable_slots"], rtti_map) if "vtable_slots" in files else {}
     globs, owners = _load_globals(files["globals"]) if "globals" in files else ({}, {})
     fsigs = _load_fn_sigs(files["function_signatures"]) if "function_signatures" in files else {}
-    fnames = _load_fn_names(files["signatures"], withdrawn) if "signatures" in files else {}
+    fnames = _load_fn_names(files["signatures"]) if "signatures" in files else {}
     return PeTables(withdrawn, rtti_sizes, rtti_bases, vslots, globs, fsigs, owners, fnames)
 
 

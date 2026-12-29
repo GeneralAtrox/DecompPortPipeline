@@ -12,54 +12,66 @@ from pathlib import Path
 
 from core.cleanroom import assert_clean_room_path
 from core.codec import require
+from matching.msvc_sym import demangled_cpp_key
 from matching.reloc_compare import stated_address
 
-_DTK_SYM = re.compile(r"^(\S+)\s*=\s*([^:]+):(0x[0-9a-fA-F]+);")
+_DTK_SYM = re.compile(r"^(\S+)\s*=\s*([^:]+):(0x[0-9a-fA-F]+);(.*)$")
 _PLACEHOLDER_PREFIXES = ("str_", "lbl_", "flt_", "dbl_", "unk_", "dat_", "g_0x")
 _RODATA_SECTIONS = frozenset({".rdata", ".rodata", ".sdata2", ".rodata.str1.1", ".rodata.str1.4"})
-_QUAL_NAME_RE = re.compile(r"([A-Za-z_~][A-Za-z0-9_]*(?:::[A-Za-z_~][A-Za-z0-9_]*)*)\s*$")
 _NON_GLOBAL_SCOPES = frozenset({"local_static_guard", "func_local_static", "tu_static"})
 
 
-def normalize_qualified_cpp(signature: str) -> str | None:
-    """Extract a non-templated C++ qualified name from a clean-room demangled signature."""
-    head = signature.partition("(")[0].strip()
-    if not head or "<" in head or ">" in head or "[" in head or ";" in head:
-        return None
-    m = _QUAL_NAME_RE.search(head)
-    if not m:
-        return None
-    qname = m[1]
-    if stated_address(qname) is not None or is_placeholder_data_symbol(qname):
-        return None
-    return qname
-
-
 def qualified_cpp_symbols(pe_tables) -> dict[str, tuple[int, ...]]:
-    """Map clean-room non-templated C++ qualified names to unique VAs (excluding withdrawn rows)."""
+    """Map clean-room typed C++ keys to unique non-withdrawn VAs (counting withdrawn collisions)."""
     if pe_tables is None:
         return {}
     withdrawn = getattr(pe_tables, "withdrawn_vas", frozenset())
-    found: dict[str, set[int]] = {}
-    for va, dem in getattr(pe_tables, "fn_names_by_va", {}).items():
-        if va not in withdrawn and (q := normalize_qualified_cpp(dem)):
-            found.setdefault(q, set()).add(va)
-    for va, info in getattr(pe_tables, "fn_sigs_by_va", {}).items():
-        if va not in withdrawn and info and len(info) >= 5 and (q := normalize_qualified_cpp(info[4])):
-            found.setdefault(q, set()).add(va)
+    fn_sigs = getattr(pe_tables, "fn_sigs_by_va", {})
+    fn_names = getattr(pe_tables, "fn_names_by_va", {})
+    # Count ALL VAs per qualified name (including withdrawn rows) so withdrawn overloads
+    # never collapse a multi-overload name to false uniqueness.
+    qname_vas: dict[str, set[int]] = {}
+    key_candidates: list[tuple[str, str, int]] = []
+
+    all_fn_vas = set(fn_names) | set(fn_sigs)
+    for va in all_fn_vas:
+        dem = fn_names.get(va, "")
+        sig = fn_sigs.get(va)
+        cc, is_free, proto = (sig[0], sig[1], sig[4]) if sig and len(sig) >= 5 else ("", "", "")
+        parsed = demangled_cpp_key(dem, cc=cc, is_free=is_free) if dem else None
+        if parsed is None and proto:
+            parsed = demangled_cpp_key(proto, cc=cc, is_free=is_free)
+        if parsed is None:
+            continue
+        qname, typed_key = parsed
+        if stated_address(qname) is not None or is_placeholder_data_symbol(qname):
+            continue
+        qname_vas.setdefault(qname, set()).add(va)
+        key_candidates.append((qname, typed_key, va))
+
+    out: dict[str, tuple[int, ...]] = {}
+    for qname, typed_key, va in key_candidates:
+        vas = qname_vas[qname]
+        if len(vas) == 1 and va not in withdrawn:
+            out[typed_key] = (va,)
+
+    data_vas: dict[str, set[int]] = {}
     owners = getattr(pe_tables, "global_owners", {})
     for va, info in getattr(pe_tables, "globals_by_va", {}).items():
-        if va in withdrawn or not info:
+        if not info:
             continue
         prop = (info[0] or "").strip()
         owner, scope = owners.get(va, ("", ""))
         if not prop or is_placeholder_data_symbol(prop) or scope in _NON_GLOBAL_SCOPES:
             continue
         if owner and "<" not in owner and _SAFE_IDENT.match(prop):
-            found.setdefault(f"{owner}::{prop}", set()).add(va)
+            data_vas.setdefault(f"{owner}::{prop}", set()).add(va)
         elif not owner and _SAFE_IDENT.match(prop):
-            found.setdefault(prop, set()).add(va)
-    return {name: (next(iter(vas)),) for name, vas in found.items() if len(vas) == 1}
+            data_vas.setdefault(prop, set()).add(va)
+    for qname, vas in data_vas.items():
+        if len(vas) == 1 and vas.isdisjoint(withdrawn):
+            out[f"cpp:data::{qname}"] = (next(iter(vas)),)
+    return out
 
 
 def is_placeholder_data_symbol(name: str) -> bool:
@@ -119,8 +131,8 @@ def merge_cleanroom_symbols(
             merged.setdefault(prop, set()).add(va)
             if not prop.startswith(("?", "_", "@")):
                 merged.setdefault("_" + prop, set()).add(va)
-        for qname, vas in qualified_cpp_symbols(pe_tables).items():
-            merged.setdefault(f"cpp::{qname}", set()).update(vas)
+        for typed_key, vas in qualified_cpp_symbols(pe_tables).items():
+            merged.setdefault(typed_key, set()).update(vas)
 
     return {name: tuple(sorted(vas)) for name, vas in merged.items()}
 
@@ -212,8 +224,14 @@ def emit_shared_headers(
     ]
     seen_fns: set[str] = set()
     for path in symbols_txt:
-        for name, vas in sorted(parse_dtk_symbols_txt(path).items()):
-            if any(va in withdrawn for va in vas):
+        resolved = assert_clean_room_path(Path(path))
+        require(resolved.is_file(), f"symbols_txt does not exist: {resolved}")
+        for line in resolved.read_text(encoding="utf-8", errors="replace").splitlines():
+            m = _DTK_SYM.match(line.strip())
+            if not m:
+                continue
+            name, va, tail = m[1], int(m[3], 16), m[4]
+            if "type:object" in tail or "type:label" in tail or va in withdrawn:
                 continue
             if name.startswith(("?", "_", "@")) or stated_address(name) is not None or not _SAFE_IDENT.match(name):
                 continue

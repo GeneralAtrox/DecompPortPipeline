@@ -32,32 +32,6 @@ _STATES_ADDRESS = re.compile(
 _INIT = re.compile(r"(_\$[ES]|\$L)(\d+|_[0-9a-fA-F]{8})")
 _UNNAMED = re.compile(r"@\d+|\.\w+\+0x[0-9a-f]+")
 _LOCAL_INDEX = re.compile(r"#\d+$")  # added by the loaders to local symbols that share a name
-_IDENT_PART = re.compile(r"^[A-Za-z_~][A-Za-z0-9_]*$")
-
-
-def msvc_qualified_name(name: str) -> str | None:
-    """Extract the non-templated C++ qualified name from an MSVC decorated symbol, or None."""
-    if not name.startswith("?"):
-        return None
-    special = None
-    if name.startswith("??0"):
-        special, rest = "ctor", name[3:]
-    elif name.startswith("??1"):
-        special, rest = "dtor", name[3:]
-    elif name.startswith("??"):
-        return None
-    else:
-        rest = name[1:]
-    head, sep, _ = rest.partition("@@")
-    if not sep or not head:
-        return None
-    parts = head.split("@")
-    if any(not p or p.startswith("?") or not _IDENT_PART.match(p) for p in parts):
-        return None
-    if special is not None:
-        cls = parts[0]
-        parts = [cls if special == "ctor" else f"~{cls}", *parts]
-    return "::".join(reversed(parts))
 
 # Kinds that write the same PC-relative field. The loaders give all of them the same addend: the
 # distance from the symbol.
@@ -262,24 +236,40 @@ class RelocComparer:
         if (left or right) and not linked_address and "unexpanded" in kinds:
             return "unproven: " + wrong
         numbered_code = "code" in kinds and (left or right)
+        linked_target = bool(self._functions and self._functions[0].linked and not self._functions[1].linked)
         if (left or right) and not linked_address and (
             numbered_code or any(n.startswith(("_$S", "_$E")) for n in (t_name, c_name))
         ):
-            # The loader expands local bodies and slots. Numbering alone proves
-            # nothing, and equal writable variables are not initializer slots.
-            if not (left and right and left[1] == right[1] and target.is_local and compiled.is_local
-                    and target.target_section == compiled.target_section
-                    and target.target_kind == compiled.target_kind and target.addend == compiled.addend
+            # Linked images fold `.text$yc`/`.text$yd` local `_$E*` atexit thunks into `.text`
+            # under an address-only target name; prove exact masked thunk body & nested relocs.
+            if linked_target and left is None and right is not None and right[1] == "_$E":
+                if not (
+                    t_address is not None and compiled.is_local
+                    and target.target_kind == "code" and compiled.target_kind == "code"
+                    and target.addend == 0 and compiled.addend == 0
+                    and (compiled.target_section or "") in (".text", ".text$yc", ".text$yd")
                     and _proven_extent(target, self._target_adapter)
                     and _proven_extent(compiled, self._compiled_adapter)
-                    and (t_address is None or c_address is None or t_address == c_address)):
-                return "unproven: " + wrong
-            slot = left[1] == "_$S"
-            if slot and (target.target_kind not in ("const", "data") or target.target_section != ".CRT$XCU" or not target.target_relocs):
-                return "unproven: " + wrong
-            if not slot and (target.target_kind != "code" or not (target.target_section or "").startswith(".text")):
-                return "unproven: " + wrong
-            proven = True
+                    and bool(target.target_const_bytes) and bool(compiled.target_const_bytes)
+                ):
+                    return "unproven: " + wrong
+                proven = True
+            else:
+                # The loader expands local bodies and slots. Numbering alone proves
+                # nothing, and equal writable variables are not initializer slots.
+                if not (left and right and left[1] == right[1] and target.is_local and compiled.is_local
+                        and target.target_section == compiled.target_section
+                        and target.target_kind == compiled.target_kind and target.addend == compiled.addend
+                        and _proven_extent(target, self._target_adapter)
+                        and _proven_extent(compiled, self._compiled_adapter)
+                        and (t_address is None or c_address is None or t_address == c_address)):
+                    return "unproven: " + wrong
+                slot = left[1] == "_$S"
+                if slot and (target.target_kind not in ("const", "data") or target.target_section != ".CRT$XCU" or not target.target_relocs):
+                    return "unproven: " + wrong
+                if not slot and (target.target_kind != "code" or not (target.target_section or "").startswith(".text")):
+                    return "unproven: " + wrong
+                proven = True
         elif t_address is not None and c_address is not None:
             distance = t_address + target.addend - c_address - compiled.addend
             wide = max(t_address, c_address) > 0xFFFFFFFF

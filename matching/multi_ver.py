@@ -49,6 +49,7 @@ _JUDGES = (
     "headers/opened", "cxx/overloads", "cxx/open_types", "cxx/symbol_types", "cxx/written_types",
     "cxx/written_scopes", "cxx/written_names", "cxx/written_heads", "cxx/written_numbers",
     "cxx/written_parts", "cxx/written_places", "cxx/special_types", "cxx/tied_types",
+    "wave/lint_gate", "wave/symbol_bind",
 )  # fmt: skip
 
 

@@ -253,7 +253,7 @@ def _one(
             if extra := build.extra(unit, before, left_out, temp_root):
                 raise CompileError(f"the source also defines {extra}")
             if report.verified:
-                if build.program.indexed:
+                if build.program.part:
                     from core.onboard.indexed_inputs import check_indexed_source
                     check_indexed_source(build, source)
                 if hidden := expansion_refusal(

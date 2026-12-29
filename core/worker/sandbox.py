@@ -1,9 +1,6 @@
-"""Subtier 6C: a worker in a sealed folder, with a stall cutoff and an output-token cap.
+"""Subtier 6C: worker in a sealed folder with stall cutoff and output-token cap.
 
-The verdict never comes from the sandbox. The host reads `work.cpp`, checks it with its own
-`check_fn` and accepts it only if the seal holds before and after. `check.py` is for the worker's
-own use; it must build in another folder, since a new file in the sandbox counts as tampering.
-Nothing here records a verdict: the caller does that, and only for `MATCHED`.
+The host reads `work.cpp`, checks it with `check_fn`, and accepts it only if the seal holds.
 """
 from __future__ import annotations
 
@@ -18,8 +15,9 @@ from core.headers.requests import enqueue_request
 from core.schema import FastVerifyResult, HeaderChangeRequest
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
-from core.worker.sandbox_guard import MAX_WORK_BYTES, WORK_FILE, SealManifest, TamperError
-from core.worker.sandbox_guard import check_seal, resolve_inside, seal, source_doubt, source_escape
+from core.worker.sandbox_guard import (
+    MAX_WORK_BYTES, WORK_FILE, SealManifest, TamperError, check_seal, resolve_inside, seal, source_doubt, source_escape,
+)
 from core.worker.policy import STRICT, SourcePolicy
 from matching.mismatch import MismatchClass
 from matching.multi_ver import CompileError, CompilerUnavailable
@@ -56,6 +54,7 @@ class CheckResult:
     mismatch_class: MismatchClass | None = None
     sem_excess: int = 0
     compared: bool = False
+    lint_rejected: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.match_ratio <= 1.0:
@@ -344,9 +343,11 @@ class SandboxSession:
                 self.tried.append(digest.hex())
         return source, seen[digest]
 
-    def _is_plateau(self, start: float, stalls: int) -> bool:
+    def _is_plateau(self, start: float, stalls: int, check: CheckResult | None = None) -> bool:
         level = self.limits.plateau_threshold
         if not self.limits.handoff_on_plateau or self.best < level:
+            return False
+        if (check and check.lint_rejected) or (self.best_check and self.best_check.lint_rejected):
             return False
         return start < level or stalls > 0 and self._is_progress(self.best - start)
 
@@ -394,6 +395,6 @@ class SandboxSession:
                 return self._result("STALL_CUTOFF")
             if self.tokens >= self.limits.output_token_cap:
                 return self._result("TOKEN_CAP")
-            if self._is_plateau(start, stalls):
+            if self._is_plateau(start, stalls, check):
                 return self._result("NEAR_MISS_PLATEAU")
         return self._result("ATTEMPT_CAP")

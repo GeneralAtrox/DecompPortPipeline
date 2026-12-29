@@ -12,10 +12,11 @@ import re
 from dataclasses import dataclass
 
 from core.worker.sandbox import CheckResult
+from matching.reloc_compare import stated_address
 
 _ADDR_COMMENT = re.compile(
-    r"^//[ \t]+[A-Z][A-Z0-9_]+[ \t]+(?:[0-9a-fA-F]{6,16}|null|inlined|purecall)"
-    r"(?:[ \t]+\([^)]+\))?(?:[ \t]+[A-Z][A-Z0-9_]+[ \t]+(?:[0-9a-fA-F]{6,16}|null|inlined|purecall))*$"
+    r"^//[ \t]+[A-Z]{2,}[A-Z0-9_]*\d[A-Z0-9_]*[ \t]+(?:[0-9a-f]{8}|null|inlined|purecall)"
+    r"(?:[ \t]+\([^)]+\))?(?:[ \t]+[A-Z]{2,}[A-Z0-9_]*\d[A-Z0-9_]*[ \t]+(?:[0-9a-f]{8}|null|inlined|purecall))*$"
 )
 _ENDIF_GUARD = re.compile(r"^#endif[ \t]+/\*[ \t]*[A-Z0-9_]+_H[ \t]*\*/$")
 _CAST_TYPES = (
@@ -73,74 +74,104 @@ class _Lexed:
     code: str
     lines: tuple[str, ...]
     comments: tuple[tuple[int, int, str], ...]
+    line_at: tuple[int, ...] = ()
 
     def line_of(self, offset: int) -> int:
-        return self.code.count("\n", 0, offset) + 1
+        if not self.line_at:
+            return self.code.count("\n", 0, offset) + 1
+        return self.line_at[min(offset, len(self.line_at) - 1)]
+
+
+def _splice_lines(text: str) -> tuple[str, tuple[int, ...]]:
+    """Join C++ Phase-2 `\\\\\\n` continuations while keeping each char's physical line number."""
+    out: list[str] = []
+    line_at: list[int] = []
+    n, i, line = len(text), 0, 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\" and i + 1 < n and text[i + 1] == "\n":
+            line += 1
+            i += 2
+            continue
+        if ch == "\\" and i + 2 < n and text[i + 1] == "\r" and text[i + 2] == "\n":
+            line += 1
+            i += 3
+            continue
+        out.append(ch)
+        line_at.append(line)
+        if ch == "\n":
+            line += 1
+        i += 1
+    return "".join(out), tuple(line_at)
 
 
 def _lex(text: str) -> _Lexed:
-    """Mask strings, char literals, and comments while preserving exact line numbers."""
-    n = len(text)
+    """Mask strings/char literals with `@` and strip comments, preserving physical line numbers."""
+    raw_lines = tuple(text.splitlines())
+    spliced, line_at = _splice_lines(text)
+    n = len(spliced)
     out: list[str] = []
     comments: list[tuple[int, int, str]] = []
     i = 0
-    line = 1
     while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
+        ch = spliced[i]
+        nxt = spliced[i + 1] if i + 1 < n else ""
         if ch == "/" and nxt == "/":
-            start_line = line
-            end = text.find("\n", i)
+            start_line = line_at[i]
+            end = spliced.find("\n", i)
             if end < 0:
                 end = n
-            tok = text[i:end]
-            comments.append((start_line, start_line, tok))
+            tok = spliced[i:end]
+            comments.append((start_line, line_at[end - 1], tok))
             out.append(" " * len(tok))
             i = end
             continue
         if ch == "/" and nxt == "*":
-            start_line = line
-            end = text.find("*/", i + 2)
+            start_line = line_at[i]
+            end = spliced.find("*/", i + 2)
             end = n if end < 0 else end + 2
-            tok = text[i:end]
-            nl = tok.count("\n")
-            comments.append((start_line, start_line + nl, tok))
+            tok = spliced[i:end]
+            comments.append((start_line, line_at[end - 1], tok))
             out.append("".join("\n" if c == "\n" else " " for c in tok))
-            line += nl
             i = end
             continue
         if ch in ('"', "'"):
             quote = ch
             j = i + 1
             while j < n:
-                if text[j] == "\\" and j + 1 < n:
-                    if text[j + 1] == "\n":
-                        line += 1
+                if spliced[j] == "\\" and j + 1 < n:
                     j += 2
                     continue
-                if text[j] == quote:
+                if spliced[j] == quote:
                     j += 1
                     break
-                if text[j] == "\n":
-                    line += 1
+                if spliced[j] == "\n":
                     break
                 j += 1
-            tok = text[i:j]
-            out.append("".join("\n" if c == "\n" else " " for c in tok))
+            tok = spliced[i:j]
+            out.append("@" + "".join("\n" if c == "\n" else " " for c in tok[1:]))
             i = j
             continue
-        if ch == "\n":
-            line += 1
         out.append(ch)
         i += 1
-    return _Lexed("".join(out), tuple(text.splitlines()), tuple(comments))
+    return _Lexed("".join(out), raw_lines, tuple(comments), line_at)
+
+
+def _is_synthetic_work_symbol(name: str) -> bool:
+    return bool(name) and (
+        stated_address(name) is not None or name.startswith(("WinBody_", "EeBody_"))
+    )
 
 
 def check_source_lint(
     source: str, *, work_symbol: str = "", allow_extern: bool = False, is_cpp: bool = True
 ) -> list[tuple[int, str]]:
     """Return sorted (line_no, reason) lint hits for a candidate source."""
-    text = source.replace(work_symbol, "TargetFunction") if work_symbol else source
+    text = (
+        re.sub(rf"\b{re.escape(work_symbol)}\b", "TargetFunction", source)
+        if _is_synthetic_work_symbol(work_symbol)
+        else source
+    )
     lexed = _lex(text)
     hits: set[tuple[int, str]] = set()
 
@@ -201,4 +232,6 @@ def apply_lint_gate(
     if not refusal:
         return found
     detail = f"{found.detail}\n{refusal}".strip() if found.detail else refusal
-    return dataclasses.replace(found, verified=False, cfg_matches=False, memo_entries=(), detail=detail)
+    return dataclasses.replace(
+        found, verified=False, cfg_matches=False, memo_entries=(), detail=detail, lint_rejected=True
+    )
