@@ -8,17 +8,18 @@ import pytest
 
 from compilers.registry import load_registry
 from core.cleanroom import CleanRoomViolation
+from core.schema import RelocSite
 from core.tu import (
     ProvenanceError, ProvenTu, TuDataItem, TuFunction, TuSectionSpan, load_dtk_tus,
     load_map_tus, load_pdb_tus, load_sh_manifest_tus, verify_tu_object,
 )
 from core.tu.verify_plants import extra, pointer_case, run_tu_verify_plants, sample
 from formats import load_object
-from formats.base import BinaryImage, SectionView
+from formats.base import BinaryImage, SectionView, SymbolDef
 from formats.elf import parse_elf_object
 from matching.linked_target import LinkedTarget
 from matching.msvc_sym import msvc_cpp_keys
-from matching.multi_ver import CompileJob, run_compiler
+from matching.multi_ver import CompileJob, Toolchain, run_compiler
 from matching.sh.fixtures import Content, write_elf
 from projects.sh2.manifest import load_manifest
 from symbols.readers.debug_fixtures import build_msf, build_pdb
@@ -27,7 +28,7 @@ from symbols.readers.pdb_msf import MsfFile
 
 def test_plants():
     report = run_tu_verify_plants()
-    assert report.passed and report.planted >= 30 and report.controls >= 10, report
+    assert report.passed and report.planted >= 53 and report.controls >= 16, report
 
 
 def test_model():
@@ -70,10 +71,20 @@ def test_dtk(work):
     assert units["u.c"].functions[0].is_static
     assert units["u.c"].data_items == (TuDataItem("a", 64, 4, ".sdata2", readonly=True, is_static=True),)
     assert units["v.c"].function_at(32).name == "g"
+    syms.write_text(raw.replace("type:object size:0x4 scope:local", "size:0x4 scope:local type:object"))
+    assert load_dtk_tus(path, syms, arch="ppc_32_be") == units
+    for bad in (raw + "bad line\n", raw.replace("size:0x4", "size:0x0")):
+        syms.write_text(bad)
+        with pytest.raises(ProvenanceError):
+            load_dtk_tus(path, syms, arch="ppc_32_be")
     for size in ("", " size:0x11"):
         syms.write_text(raw.replace(" size:0x10", size))
         with pytest.raises(ProvenanceError):
             load_dtk_tus(path, syms, arch="ppc_32_be")
+    syms.write_text(raw)
+    path.write_text(path.read_text() + "u.c:\n")
+    with pytest.raises(ProvenanceError):
+        load_dtk_tus(path, syms, arch="ppc_32_be")
 
 
 def test_interleaved_map(work):
@@ -95,8 +106,11 @@ def test_map_va_is_already_absolute(work):
     path = work / "example.map"
     path.write_text("Publics by Value\n 0001:00000000 00000004H .text CODE\n"
                     " 0001:00000000 _f 00401000 f a.obj\n")
+    with pytest.raises(ProvenanceError):
+        load_map_tus(path, arch="x86_32")
+    path.write_text(path.read_text() + " Static symbols\n 0001:00000002 _s 00401002 f a.obj\n")
     tu = load_map_tus(path, arch="x86_32", image_base=0x400000)["a.obj"]
-    assert tu.functions == (TuFunction("_f", 0x401000, 4),)
+    assert tu.functions[0] == TuFunction("_f", 0x401000, 2)
     path.write_text(path.read_text() + " 0001:00000002 _other 00401002 f\n")
     with pytest.raises(ProvenanceError):
         load_map_tus(path, arch="x86_32")
@@ -130,7 +144,8 @@ def test_pdb(work, v2):
             load_pdb_tus(path, arch="x86_32", image_base=0x400000)
 
 
-def test_pdb_module_data_and_duplicate_claim(work):
+@pytest.mark.parametrize("global_data", [True, False])
+def test_pdb_module_data_and_duplicate_claim(work, global_data):
     msf = MsfFile(_pdb(False))
     streams = [msf.stream(i) for i in range(len(msf))]
     dbi = bytearray(streams[3])
@@ -138,7 +153,7 @@ def test_pdb_module_data_and_duplicate_claim(work):
     start = 64 + info_size
     # A module-local int in segment 2, with an independently recorded extent.
     body = struct.pack("<IIH", 0x74, 8, 2) + b"count\0"
-    streams[5] += struct.pack("<HH", len(body)+2, 0x110C) + body
+    streams[4 if global_data else 5] += struct.pack("<HH", len(body)+2, 0x110D if global_data else 0x110C) + body
     struct.pack_into("<I", dbi, 64+36, len(streams[5]))
     streams[6] += struct.pack("<8sII24x", b".data", 16, 0x2000)
     sc = struct.pack("<H2xiiIH2xII", 2, 8, 4, 0xC0000040, 0, 0, 0)
@@ -177,7 +192,20 @@ def test_sh_manifest_with_elf(work):
     tu = load_sh_manifest_tus(path)["a.c"]
     assert [s.section for s in tu.sections] == [".text", ".rodata", ".data", ".bss", ".more"]
     report = verify_tu_object(tu, LinkedTarget(load_manifest(path).image), obj)
-    assert report.verified, report
+    assert not report.verified
+    linked = LinkedTarget(load_manifest(path).image)
+    extra_sections = tuple(SectionView(i, n, 0, 4, 0, bytes(4)) for i, n in
+                           enumerate((".rodata", ".data", ".more"), 20))
+    obj = replace(obj, sections=obj.sections + extra_sections)
+    assert verify_tu_object(tu, linked, obj).verified
+    wrong = replace(obj.sections[-1], data=b"oops")
+    assert not verify_tu_object(tu, linked, replace(obj, sections=(*obj.sections[:-1], wrong))).verified
+    doc["symbols"] = {"value": {"va": 4108, "size": 4}}
+    path.write_text(json.dumps(doc))
+    tu = load_sh_manifest_tus(path)["a.c"]
+    assert tu.data_items == (TuDataItem("value", 4108, 4, ".data"),)
+    obj = replace(obj, symbols=(*obj.symbols, SymbolDef("value", ".data", 21, 0, 0, 4, "external")))
+    assert verify_tu_object(tu, linked, obj).verified
     unit["data_va"] = 4106
     path.write_text(json.dumps(doc))
     with pytest.raises(ProvenanceError):
@@ -277,7 +305,81 @@ def test_msvc_coff_and_expansion(work):
     linked = LinkedTarget(image)
     report = verify_tu_object(tu, linked, obj, source=source, job=job)
     assert report.verified, report.reasons
+    padded = source.replace(b"int count=3;", b"char g_char=2; int g_global=42;")
+    compiled = load_object(run_compiler(job, padded, work))
+    data = replace(image.sections[1], data=struct.pack("<II", 2, 42), size=8)
+    placed = LinkedTarget(replace(image, sections=(image.sections[0], data, image.sections[2])))
+    proof = replace(tu, sections=(spans[0], replace(spans[1], end_va=8200), spans[2]),
+                    data_items=(TuDataItem("g_char", 8192, 1, ".data"),
+                                TuDataItem("g_global", 8196, 4, ".data"), tu.data_items[1]))
+    assert compiled.symbol("_g_char").size == 4
+    assert verify_tu_object(proof, placed, compiled).verified
+    corrupt = tuple(replace(s, data=b"\x02\x01"+s.data[2:]) if s.name == ".data" else s
+                    for s in compiled.sections)
+    assert not verify_tu_object(proof, placed, replace(compiled, sections=corrupt)).verified
+    tail = RelocSite(1, "IMAGE_REL_I386_DIR32", "extern", "_g_global")
+    sites = {compiled.symbol("_g_char").section_index: (tail,)}
+    assert not verify_tu_object(proof, placed, replace(compiled, relocs_by_section=sites)).verified
+    assert not verify_tu_object(replace(proof, data_items=proof.data_items[1:]), placed, compiled).verified
     for added in (b'#pragma optimize("",off)\n', b"static inline int hidden(void){return 1;}\n",
                   b"#define BODY static int secret(void){return 1;}\nBODY\n"):
         report = verify_tu_object(tu, linked, obj, source=source+added, job=job)
         assert not report.verified and report.policy_reason and all(f.verified for f in report.functions)
+
+
+def test_pdb_omap_empty_code_and_library_members(work):
+    path = work / "members.pdb"
+    msf = MsfFile(_pdb(False))
+    streams = [msf.stream(i) for i in range(len(msf))]
+    dbi = bytearray(streams[3])
+    size = struct.unpack_from("<I", dbi, 24)[0]
+    at = 64 + size
+    info = dbi[64:at]
+    info[-6:] = b"b.lib\0"
+    struct.pack_into("<H", info, 34, 7)
+    streams.append(streams[5].replace(struct.pack("<IH", 16, 1), struct.pack("<IH", 80, 1)))
+    dbi[at:at] = info
+    struct.pack_into("<I", dbi, 24, 2*size)
+
+    def load():
+        streams[3] = bytes(dbi)
+        path.write_bytes(build_msf(streams, True))
+        return load_pdb_tus(path, arch="x86_32", image_base=0)
+
+    assert list(load()) == ["a.obj"]  # second member discarded
+    dbi[-12:-12] = struct.pack("<H2xiiIH2xII", 1, 80, 32, 0x60000020, 1, 0, 0)
+    struct.pack_into("<I", dbi, 28, 60)
+    assert {t.functions[0].va for t in load().values()} == {0x1010, 0x1050}
+    dbi[-4] = 4
+    with pytest.raises(ProvenanceError, match="OMAP"):
+        load()
+    dbi[-4] = 255
+    struct.pack_into("<I", dbi, at+36, 0)
+    with pytest.raises(ProvenanceError, match="no attributed function"):
+        load()
+    struct.pack_into("<I", dbi, len(dbi)-36, 64)
+    assert {t.functions[0].va for t in load().values()} == {0x1010, 0x1040}
+
+
+def test_source_drivers(work, monkeypatch):
+    from core.headers.opened import SandboxExec
+    tu, target, obj = sample("sh2_be")
+    tu = replace(tu, provenance="sh_manifest")
+    source = b"int first(void){return 0;}\n"
+    weak = replace(obj.symbols[3], name="sneak", is_weak=True)
+    altered = replace(obj, symbols=(*obj.symbols, weak))
+
+    def preprocess(command, **kwargs):
+        assert "-E" in command and "-o" not in command
+        kwargs["stdout"].write(b'# 1 "work.c"\n' + (kwargs["cwd"] / "work.c").read_bytes())
+        return type("Result", (), {"returncode": 0})
+
+    monkeypatch.setattr(SandboxExec, "run", preprocess)
+    for driver in ("gcc.exe", "shc.exe"):
+        job = CompileJob(Toolchain((work / driver,)), ("-c", "{src}", "-o", "{obj}"), "",
+                         target.image.slice_va(4096, 4, "first"), source_name="work.c")
+        assert verify_tu_object(tu, target, obj, source=source, job=job).verified
+        for bad in (b'#include "../other.h"\n', b'#pragma optimize("",off)\n'):
+            assert verify_tu_object(tu, target, obj, source=bad+source, job=job).policy_reason
+        sneak = b"extern int sneak __attribute__((weak));\nint sneak = 5;\n"
+        assert verify_tu_object(tu, target, altered, source=source+sneak, job=job).policy_reason

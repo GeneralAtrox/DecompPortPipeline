@@ -86,14 +86,52 @@ def _accepted(action):
     return True
 
 
+def _call_case(destination):
+    tu, linked, unit = sample()
+    code = unit.sections[0].data[:3] + b"\xe8\0\0\0\0\xc3"
+    target = code[:4] + pack("<i", destination - 0x1008) + code[8:]
+    image = replace(linked.image, sections=(replace(linked.image.sections[0], data=target),
+                                            *linked.image.sections[1:]))
+    tu = replace(tu, functions=(tu.functions[0], TuFunction("caller", 4099, 6)))
+    caller = replace(unit.symbols[1], name="caller", size=6)
+    unit = replace(unit, sections=(replace(unit.sections[0], data=code), *unit.sections[1:]),
+                   symbols=(unit.symbols[0], caller, *unit.symbols[3:]),
+                   relocs_by_section={1: (RelocSite(4, "IMAGE_REL_I386_REL32", "extern", "first"),)})
+    return verify_tu_object(tu, LinkedTarget(image, {"first": {4096, 0x5000}}), unit).verified
+
+
+def _chain(executable=True, va=None):
+    tu, linked, unit = pointer_case(".CRT$XCU")
+    names = ("_$E4", "_$E1", "_$E3", "_$E2")
+    section = SectionView(5, ".text$yc", 0, 16, 0, bytes(16), executable=executable)
+    syms = tuple(SymbolDef(n, section.name, 5, i*4, i*4, 4, "static", True) for i, n in enumerate(names))
+    site = unit.relocs_by_section[2][0]
+    edges = tuple(replace(site, offset=i*4, target_name=n) for i, n in enumerate(names[1:]))
+    unit = replace(unit, sections=(*unit.sections, section), symbols=unit.symbols + syms,
+                   relocs_by_section={2: (replace(site, target_name=names[0]),), 5: edges})
+    tu = replace(tu, sections=(*tu.sections, TuSectionSpan(".text$yc", 0x6000, 0x6010, executable=True)))
+    startup = replace(linked.image.sections[1], data=pack("<I", 0x6000))
+    body = replace(section, va=0x6000, data=pack("<4I", 0x6004, 0x6008, 0x600c, 0))
+    image = replace(linked.image, sections=(linked.image.sections[0], startup, *linked.image.sections[2:], body))
+    target = LinkedTarget(image, {names[-1]: va} if va else {})
+    return verify_tu_object(tu, target, unit).verified
+
+
 def run_tu_verify_plants() -> PlantReport:
     tu, target, unit = sample()
     controls = {arch: verify_tu_object(*sample(arch)).verified for arch in _CODE}
     faults = {}
+    controls["local call"] = _call_case(4096)
+    faults["same name other unit"] = _call_case(0x5000)
+    controls["initializer chain"] = _chain()
+    faults["data thunk"] = _chain(False)
+    faults["other unit thunk"] = _chain(va=0x5000)
     for tag in ("heuristic_class", "va_cluster", ""):
         faults[f"provenance {tag!r}"] = _accepted(lambda: replace(tu, provenance=tag))
     for name, fields in {
         "overlap": dict(sections=tu.sections + (tu.sections[0],)),
+        "function overlap": dict(functions=(replace(tu.functions[0], size=4), *tu.functions[1:])),
+        "data overlap": dict(data_items=(*tu.data_items, TuDataItem("also", 8193, 1, ".data"))),
         "duplicate VA": dict(functions=tu.functions + (tu.functions[0],)),
         "outside function": dict(functions=(replace(tu.functions[0], va=8192),)),
         "outside data": dict(data_items=(replace(tu.data_items[0], va=8190),)),
@@ -115,6 +153,27 @@ def run_tu_verify_plants() -> PlantReport:
     def verify(candidate, **kw):
         return verify_tu_object(tu, target, candidate, **kw).verified
 
+    bare = replace(tu, sections=tu.sections[:-1], data_items=tu.data_items[:-1])
+    for name in (".bss", ".sbss", ".sbss2", ".tls$A", ".tbss", ".tdata"):
+        section = replace(unit.sections[-1], name=name, size=16, bss=name.endswith("bss"))
+        obj = replace(unit, sections=(*unit.sections[:-1], section), symbols=unit.symbols[:-1])
+        faults["undeclared " + name] = verify_tu_object(bare, target, obj).verified
+    common = replace(unit.symbols[-1], section_index=None, section=None, storage_class="common", is_weak=True)
+    obj = replace(unit, sections=unit.sections[:-1], symbols=(*unit.symbols[:-1], common))
+    faults["undeclared common"] = verify_tu_object(bare, target, obj).verified
+    for origin in ("dtk_splits", "pdb_dbi", "sh_manifest"):
+        proof = replace(tu, provenance=origin, sections=(replace(tu.sections[0], executable=False),
+                                                       *tu.sections[1:]))
+        controls[origin] = verify_tu_object(proof, target, unit).verified
+        larger = replace(unit.sections[1], data=b"fourmore", size=8)
+        obj = replace(unit, sections=(unit.sections[0], larger, *unit.sections[2:]))
+        faults[origin + " anonymous data"] = verify_tu_object(proof, target, obj).verified
+    for storage in ("static", "external"):
+        eh = replace(unit.sections[0], name=".text$x", index=5)
+        faults["stray EH " + storage] = verify(extra(replace(unit, sections=unit.sections+(eh,)), 5, storage))
+    for index in (0, 3):
+        literal = replace(unit.symbols[index], name="$SG7")
+        faults["unowned literal " + str(index)] = verify(replace(unit, symbols=(*unit.symbols, literal)))
     for i, s in enumerate(unit.sections[:3]):
         data = bytearray(s.data)
         data[3 if not i else 0] ^= 1

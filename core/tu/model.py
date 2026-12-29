@@ -93,6 +93,14 @@ class ProvenTu:
             raise ProvenanceError("no functions")
         if len({f.va for f in self.functions}) != len(self.functions):
             raise ProvenanceError("duplicate function VA")
+        groups = [self.functions]
+        groups.extend([d for d in self.data_items if d.section == name]
+                      for name in {d.section for d in self.data_items})
+        for group in groups:
+            ordered = sorted(group, key=lambda item: (item.va, item.size))
+            for prev, curr in zip(ordered, ordered[1:]):
+                if prev.va + prev.size > curr.va:
+                    raise ProvenanceError(f"overlapping symbols {prev.name} and {curr.name}")
         end = 0
         for span in sorted(self.sections, key=lambda s: s.start_va):
             if span.start_va == span.end_va:

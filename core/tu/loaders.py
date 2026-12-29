@@ -4,16 +4,15 @@ from __future__ import annotations
 import re
 import struct
 from bisect import bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from core.cleanroom import assert_clean_room_path
 from formats.base import FormatError, take
-from projects.dtk.files import symbol_rows
 from projects.sh2.manifest import ManifestError, load_manifest
 from symbols.readers.debug_model import Collector
-from symbols.readers.map import _PARSERS, parse_map
-from symbols.readers.pdb import _Symbols, _modules, _old_or_new_dbi, _section_headers, parse_pdb
+from symbols.readers.map import _MSVC_CHUNK, _MSVC_SYMBOL, _PARSERS, parse_map
+from symbols.readers.pdb import _Symbols, _join, _modules, _old_or_new_dbi, _section_headers
 from symbols.readers.pdb_msf import MsfFile
 from symbols.readers.pdb_types import TypeTable
 
@@ -74,6 +73,7 @@ def load_dtk_tus(splits_path: Path, symbols_path: Path, *, arch: str) -> dict[st
     path = assert_clean_room_path(splits_path)
     symbols = assert_clean_room_path(symbols_path)
     groups, items = defaultdict(list), defaultdict(list)
+    seen = set()
     unit = None
     for raw in path.read_text(encoding="utf-8-sig").splitlines():
         line = raw.partition("#")[0].strip()
@@ -81,6 +81,9 @@ def load_dtk_tus(splits_path: Path, symbols_path: Path, *, arch: str) -> dict[st
             continue
         if not raw[0].isspace() and line.endswith(":"):
             unit = line[:-1].strip()
+            if not unit or unit in seen:
+                raise ProvenanceError(f"duplicate or empty unit {unit}")
+            seen.add(unit)
         elif unit == "Sections":
             continue
         elif unit and raw[0].isspace() and (m := _SPLIT.fullmatch(line)):
@@ -88,20 +91,37 @@ def load_dtk_tus(splits_path: Path, symbols_path: Path, *, arch: str) -> dict[st
         else:
             raise ProvenanceError(f"invalid split: {line}")
     index = _index(groups)
-    for m in symbol_rows(symbols):
-        if m["type"] in ("label", "jtbl_label", "code"):
+    for raw in symbols.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", "//")):
             continue
-        va, size = int(m["va"], 16), int(m["size"] or "0", 16)
-        entries = index[m["section"]]
+        m = re.fullmatch(r"(\S+)\s*=\s*([^:\s]+):(0x[\da-fA-F]+);\s*//\s*(.+)", line)
+        if not m:
+            raise ProvenanceError(f"invalid symbol: {line}")
+        name, section, address, attributes = m.groups()
+        attrs = {}
+        for token in attributes.split():
+            key, _, value = token.partition(":")
+            if not key or not value or key in attrs:
+                raise ProvenanceError(f"invalid attribute: {token}")
+            attrs[key] = value
+        kind = attrs.get("type")
+        if not kind or not re.fullmatch(r"0x[\da-fA-F]+", attrs.get("size", "0x0")):
+            raise ProvenanceError(f"invalid symbol attributes: {line}")
+        if kind in ("label", "jtbl_label", "code"):
+            continue
+        va, size = int(address, 16), int(attrs.get("size", "0x0"), 16)
+        if not size and kind != "marker":
+            raise ProvenanceError(f"missing positive size for {name}")
+        entries = index[section]
         at = bisect_right(entries, va, key=lambda row: row[0]) - 1
         if at < 0 or va + size > entries[at][1]:
-            raise ProvenanceError(f"no covering split for {m['name']}")
+            raise ProvenanceError(f"no covering split for {name}")
         owner = entries[at][2]
         if not size and at and entries[at-1][1] == va and entries[at-1][2] != owner:
-            raise ProvenanceError(f"ambiguous boundary for {m['name']}")
-        local = bool(re.search(r"\bscope:(?:local|static)\b", m["attributes"]))
-        items[owner].append(_item(m["name"], va, size, m["section"],
-                                  m["type"] in ("function", "func"), local))
+            raise ProvenanceError(f"ambiguous boundary for {name}")
+        local = attrs.get("scope") in ("local", "static")
+        items[owner].append(_item(name, va, size, section, kind in ("function", "func"), local))
     return _make(groups, items, "dtk_splits", path, arch)
 
 
@@ -115,6 +135,37 @@ class _Ownership(Collector):
         super().symbol(symbol)
 
 
+def _check_map(lines, symbols):
+    # A section-wide length cannot establish a boundary between two objects.
+    chunks, owners, bases = [], defaultdict(set), {}
+    starts = set()
+    static = seen = False
+    for line in lines:
+        if line.strip().lower() == "static symbols":
+            static = True
+        if m := _MSVC_CHUNK.match(line):
+            start = int(m[2], 16)
+            chunks.append((m[1], start, start + int(m[3], 16), m[4]))
+        elif (m := _MSVC_SYMBOL.match(line)) and int(m[1], 16):
+            seen |= static
+            off, base = int(m[2], 16), int(m[4], 16) - int(m[2], 16)
+            if bases.setdefault(m[1], base) != base:
+                raise ProvenanceError("inconsistent map segment base")
+            candidates = [c for c in chunks if c[0] == m[1] and c[1] <= off < c[2]]
+            if len(candidates) != 1:
+                raise ProvenanceError("missing or ambiguous map contribution")
+            owners[candidates[0]].add(m[6].strip())
+            if off == candidates[0][1]:
+                starts.add(candidates[0])
+    if not seen or starts != owners.keys() or any(len(names) != 1 for names in owners.values()):
+        raise ProvenanceError("need static symbols and per-object contribution bounds")
+    for s in symbols:
+        if not any(s.unit in names and s.section == section and
+                   bases[seg] + start <= s.va < s.va + s.size <= bases[seg] + end
+                   for (seg, start, end, section), names in owners.items()):
+            raise ProvenanceError(f"unbounded map symbol {s.name}")
+
+
 def load_map_tus(map_path: Path, *, arch: str, image_base: int = 0) -> dict[str, ProvenTu]:
     """Map addresses are already VAs. Never fill a hole between two symbols."""
     path = assert_clean_room_path(map_path)
@@ -126,6 +177,7 @@ def load_map_tus(map_path: Path, *, arch: str, image_base: int = 0) -> dict[str,
             if parsed.format_name == "msvc_map":
                 # Make a missing last column visible even after trailing spaces were stripped.
                 lines = [line + " " for line in lines]
+                _check_map(lines, parsed.symbols)
             _PARSERS[parsed.format_name](lines, _Ownership())
     except FormatError as error:
         raise ProvenanceError(str(error)) from error
@@ -149,9 +201,17 @@ _SC_WIDTH = {0xEFFE0000 + 19970605: 28, 0xEFFE0000 + 20140516: 32}
 
 def _contributions(msf, base):
     dbi = msf.stream(3)
-    _, count, layout, _, debug = _old_or_new_dbi(dbi)
+    records, count, layout, _, debug = _old_or_new_dbi(dbi)
     start, fixed, length = layout[:3]
-    modules = list(_modules(msf, dbi, start, count, fixed))
+    if len(debug) >= 10 and debug[8:10] != b"\xff\xff":
+        raise ProvenanceError("OMAP source addresses are unsupported")
+    modules = []
+    at = start
+    for name, stream, size in _modules(msf, dbi, start, count, fixed):
+        obj = dbi.index(b"\0", at + fixed) + 1
+        end = dbi.index(b"\0", obj)
+        modules.append((name, stream, size, dbi[obj:end].decode("utf8", "surrogateescape")))
+        at = start + ((end + 4 - start) & ~3)
     headers = _section_headers(msf, debug)
     if not headers:
         raise ProvenanceError("no PDB section RVAs")
@@ -170,20 +230,29 @@ def _contributions(msf, base):
         if min(offset, size) < 0 or offset + size > extent:
             raise ProvenanceError("DBI contribution outside image section")
         va = base + rva + offset
-        groups[modules[module][0]].append(_span(section, va, va + size, flags))
-    seen, types = set(), TypeTable(msf.stream(2))
-    for name, stream, size in modules:
-        if size > 4 and (stream is None or not name.strip() or name not in groups
+        groups[module].append(_span(section, va, va + size, flags))
+    contributions, groups = groups, {}
+    names = Counter(modules[i][0] for i in contributions)
+    types = TypeTable(msf.stream(2))
+    joined = _Symbols(types)
+    for i, spans in contributions.items():
+        name, stream, size, obj = modules[i]
+        if names[name] > 1:
+            name = f"{obj}({name})"
+        if name in groups:
+            raise ProvenanceError(f"ambiguous DBI module {name}")
+        groups[name] = spans
+        if size > 4 and (stream is None or not name.strip()
                          or size > len(msf.stream(stream))):
             raise ProvenanceError(f"missing stream or contributions for {name}")
-        if name in seen:
-            raise ProvenanceError(f"ambiguous DBI module {name}")
-        seen.add(name)
         if size > 4:
             # parse_pdb joins publics and procedures by address. Check each module
             # before that join can hide a second claimant at the same address.
             symbols = _Symbols(types)
             symbols.read(msf.stream(stream)[:size], 4, name)
+            joined.procs.update(symbols.procs)
+            joined.data.update(symbols.data)
+            joined.publics.update(symbols.publics)
             for segment, offset in symbols.procs.keys() | symbols.data.keys():
                 if not 1 <= segment <= len(headers):
                     raise ProvenanceError(f"unknown segment for {name}")
@@ -192,27 +261,43 @@ def _contributions(msf, base):
                 if not any(p.section == section and p.start_va <= va < p.end_va
                            for p in groups[name]):
                     raise ProvenanceError(f"symbol outside DBI contribution of {name}")
-    _index(groups)
-    return groups
+    if records < len(msf):
+        joined.read(msf.stream(records), 0, "")
+    index = _index(groups)
+    items, covered = defaultdict(list), set()
+    # Public-only records have no size. Bound the reader's next-address
+    # estimate by the contribution, never truncate a typed data or procedure record.
+    public_only = {(headers[seg-1][0], base + headers[seg-1][1] + offset)
+                   for seg, offset in joined.publics.keys() - joined.procs.keys() - joined.data.keys()
+                   if 1 <= seg <= len(headers)}
+    for s in _join(joined, headers):
+        va = base + s.va
+        entries = index[s.section]
+        at = bisect_right(entries, va, key=lambda row: row[0]) - 1
+        if at < 0 or va >= entries[at][1]:
+            if s.unit:
+                raise ProvenanceError(f"{s.name} outside DBI contribution")
+            continue
+        start, end, owner = entries[at]
+        size = min(s.size, end-va) if (s.section, va) in public_only else s.size
+        if (s.unit and s.unit != owner) or va + size > end:
+            raise ProvenanceError(f"{s.name} outside DBI contribution of {owner}")
+        items[owner].append(_item(s.name, va, size, s.section, s.kind == "func"))
+        if s.kind == "func":
+            covered.add((owner, s.section, start))
+    for owner, spans in groups.items():
+        for span in spans:
+            if span.executable and (owner, span.section, span.start_va) not in covered:
+                raise ProvenanceError(f"no attributed function in DBI contribution of {owner}")
+    return groups, items
 
 
 def load_pdb_tus(pdb_path: Path, *, arch: str, image_base: int) -> dict[str, ProvenTu]:
     path = assert_clean_room_path(pdb_path)
-    raw = path.read_bytes()
     try:
-        parsed = parse_pdb(raw, str(path))
-        groups = _contributions(MsfFile(raw), image_base)
+        groups, items = _contributions(MsfFile(path.read_bytes()), image_base)
     except (FormatError, struct.error, IndexError) as error:
         raise ProvenanceError(str(error)) from error
-    items = defaultdict(list)
-    for s in parsed.symbols:
-        if not s.unit:  # public stream alone proves no owner
-            continue
-        va = image_base + s.va
-        if not any(p.section == s.section and p.start_va <= va and va + s.size <= p.end_va
-                   for p in groups.get(s.unit, ())):
-            raise ProvenanceError(f"{s.name} outside DBI contribution of {s.unit}")
-        items[s.unit].append(_item(s.name, va, s.size, s.section, s.kind == "func"))
     return _make(groups, items, "pdb_dbi", path, arch, image_base)
 
 
@@ -236,5 +321,11 @@ def load_sh_manifest_tus(manifest_path: Path) -> dict[str, ProvenTu]:
         ends = [f.va for f in tu.functions[1:]] + [tu.va_end]
         items[unit.source] = [TuFunction(f.name, f.va, f.size or end - f.va)
                               for f, end in zip(tu.functions, ends)]
+        for span in spans[1:]:
+            rows = sorted((va, name) for name, va in manifest.symbols.items()
+                          if span.start_va <= va < span.end_va)
+            for (va, name), end in zip(rows, [v for v, _ in rows[1:]] + [span.end_va]):
+                size = tu.symbol_sizes.get(name, end - va)
+                items[unit.source].append(_item(name, va, size, span.section, False))
     _index(groups)
     return _make(groups, items, "sh_manifest", path, manifest.image.arch)

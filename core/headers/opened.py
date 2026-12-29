@@ -26,7 +26,7 @@ from matching.multi_ver import (
 
 _OPENED = re.compile(rb'^[ \t]*#line \d+ "([^"\r\n]*)"', re.MULTILINE)
 _SAID = re.compile(rb'#[ \t]*line[ \t]+\d+[ \t]+"([^"\r\n]*)"')
-PREPROCESS = {"mwccps2.exe": "-E", "mwccmips.exe": "-E", "cl.exe": "/E", "icl.exe": "/E", "mwcceppc.exe": "-E"}  # to write what macros become
+PREPROCESS = {"gcc.exe": "-E", "mwccps2.exe": "-E", "mwccmips.exe": "-E", "cl.exe": "/E", "icl.exe": "/E", "mwcceppc.exe": "-E"}  # to write what macros become
 _COMPILES = re.compile(r"[-/](?:c|o|Fo.*)", re.DOTALL)
 _LOCALE = re.compile(rb"(?:__pragma\s*\(|#[ \t]*pragma\b)\s*setlocale\b")
 
@@ -89,7 +89,11 @@ def preprocessed(job, source: bytes, temp: Path, option: str = "/E") -> tuple[by
         raise CompilerUnavailable(f"it crashed: exit code {result.returncode:#x}")
     told = log.read_bytes().decode("utf-8", "replace").strip()
     error = f"exit code {result.returncode}: {told[-500:]}" if result.returncode else ""
-    return text.read_bytes(), error
+    written = text.read_bytes()
+    if Path(job.toolchain.command[-1]).name.lower() == "gcc.exe":
+        # Let the shared expansion scanner check GCC header paths too.
+        written = re.sub(rb'(?m)^#\s+(\d+)\s+"', rb'#line \1 "', written)
+    return written, error
 
 
 def _opened(job, source: bytes, temp: Path) -> tuple[list[str], str]:

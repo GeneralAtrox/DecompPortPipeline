@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from functools import lru_cache, reduce
 from operator import and_
 from typing import NamedTuple
@@ -197,7 +197,7 @@ def _clean(parts: Iterable[tuple[bool, bytes]]) -> tuple[tuple[bool, bytes], ...
 
 def own_definition(
     unit: ObjectUnit, name: str, parts: Iterable[tuple[bool, bytes]], *,
-    allow_tu_local_inline: bool = False,
+    allow_tu_local_inline: bool = False, targets: Collection[str] | None = None,
     baseline_parts: Iterable[tuple[bool, bytes]] | None = None,
 ) -> str | None:  # fmt: skip
     """What the source defines beside the function `name`, or None. `parts` is what the preprocessor
@@ -210,10 +210,11 @@ def own_definition(
         baseline_parts = _clean(baseline_parts)
         known = _known_of(baseline_parts)
     sections = {section.index: section for section in unit.sections}
+    allowed = {name} if targets is None else set(targets)
     loose = [
         symbol
         for symbol in unit.symbols
-        if symbol.name != name and symbol.storage_class not in ("section", "label")
+        if symbol.name not in allowed and symbol.storage_class not in ("section", "label")
         and symbol.section_index in sections
         and (symbol.is_weak or sections[symbol.section_index].is_replaceable)
     ]  # fmt: skip
@@ -229,13 +230,22 @@ def own_definition(
         if Counter(one for one in found if one.is_own and one.is_unclear) - known.names:
             return "something whose name can't be told: a `<` or `>` in its head has no partner"
     readings = [[one for one in found if not one.is_unclear] for found in readings]
-    target = symbol_names(name)
+    functions, variables = {}, {}
+    for key in allowed:
+        symbol = unit.symbol(key)
+        home = sections.get(symbol.section_index)
+        dest = functions if targets is None or symbol.is_function or home and home.executable else variables
+        dest[key] = symbol_names(key)
     shared = [d for found in readings for d in found if not d.is_own]
     owns, comparators = [], []
     for code, found in zip(codes, readings):
         others = [d for d in found if d.is_own]
         if baseline_parts is None:
-            others = _without_target(others, target, is_public(unit, name))
+            for key, target in functions.items():
+                others = _without_target(others, target, is_public(unit, key))
+            for names in variables.values():
+                if match := next((d for d in others if has_name([d], names, False)), None):
+                    others.remove(match)
         else:
             function = Target(name, baseline_parts, is_public(unit, name))
             others = _new_definitions(code, others, known, function)
@@ -246,7 +256,7 @@ def own_definition(
         for one in owns[-1]:
             if not one.is_variable and not (allow_tu_local_inline and one.is_local):
                 return f"another function, inlined or not: {_shown(one.path)}"
-            if one.is_variable and baseline_parts is not None:
+            if one.is_variable and (baseline_parts is not None or targets is not None):
                 return f"a variable of which the linker takes any copy: {_shown(one.path)}"
     shared += known.names
     for symbol in loose:
@@ -255,10 +265,11 @@ def own_definition(
         is_weak = not symbol.is_function and any(one.path[-1] in of_weak for one in names)
         if is_weak or any(has_name(own, names, symbol.is_function) for own in owns):
             return f"{what}: {symbol.name}"
-        if any(one.within and one.within == target[0].path for one in names if target):
+        if any(one.within and one.within == target[0].path for one in names for target in functions.values() if target):
             continue  # a static variable of the function itself
         if symbol.is_function and has_name(comparators, names, True):
             continue
-        if not _is_from_no_text(symbol, names) and not has_name(shared, names, symbol.is_function):
+        needs_header = targets is not None and not symbol.is_function and any(n.is_plain for n in names)
+        if (needs_header or not _is_from_no_text(symbol, names)) and not has_name(shared, names, symbol.is_function):
             return f"{what} that no header defines: {symbol.name}"
     return None

@@ -10,10 +10,9 @@ from pathlib import Path
 from typing import Sequence
 
 from core.cleanroom import assert_clean_room_path
-from core.cxx.source_definitions import (
-    _clean, _special, _without_target, blanked, code_readings, definitions, has_name,
-    is_public, marked, symbol_names,
-)
+from core.cxx.source_definitions import own_definition
+from core.worker.sandbox_guard import source_escape
+from symbols.win32_vtable import Win32Tables
 from core.short_root import DEFAULT_SHORT_ROOT
 from core.stamp import short_temp_dir
 from core.wave.lint_gate import check_source_lint
@@ -102,94 +101,148 @@ def _bind(tu, target, unit, reasons):
             reasons.append(f"definition reused: {sym.name}")
             continue
         bound[sym.name] = (item, sym, section)
-        for name in {sym.name, item.name}:
+        names = {sym.name, item.name, *msvc_cpp_keys(sym.name)}
+        if unit.arch == "x86_32" and not sym.name.startswith("?"):
+            names.add(sym.name[1:] if sym.name.startswith("_") else "_" + sym.name)
+        for name in names:
             known = lookup_symbol_vas(target._vas_of, name)
             if known and item.va not in known:
                 reasons.append(f"{name} not at proven VA {item.va:#x}")
+            for va in linked._vas_of.get(name, ()):
+                if va != item.va and linked._name_at.get(va) == name:
+                    del linked._name_at[va]
             linked._vas_of[name] = {item.va}
         linked._name_at[item.va] = sym.name
+    linked._named = sorted(linked._name_at) if linked._inferred else []
+    linked._tables = Win32Tables(linked.image, linked._name_at) if unit.arch == "x86_32" else None
     return linked, bound
 
 
-def _thunk_owned(unit, name, bound):
-    callers = []
-    for index, sites in unit.relocs_by_section.items():
-        for site in sites:
-            if site.target_name == name:
-                callers.append(any(
-                    sym.section_index == index and sym.offset <= site.offset < sym.offset + sym.size
-                    for item, sym, _ in bound.values()
-                ))
-    return bool(callers) and all(callers)
+def _refs(unit, sym, size):
+    return {r.target_name for r in unit.relocs_by_section.get(sym.section_index, ())
+            if sym.offset <= r.offset < sym.offset + size}
 
 
-def _audit(tu, unit, bound):
+def _thunk_owned(tu, unit, linked, roots):
+    thunks = {}
+    for sym, section in _definitions(unit):
+        if (sym.storage_class == "static" and section.executable and re.fullmatch(r"_\$E\d+", sym.name)
+                and all(tu.owns_va(va) for va in lookup_symbol_vas(linked._vas_of, sym.name))):
+            thunks[sym.name] = sym
+    reached, todo = set(), list(roots & thunks.keys())
+    while todo:
+        name = todo.pop()
+        if name not in reached:
+            reached.add(name)
+            sym = thunks[name]
+            todo.extend(_refs(unit, sym, sym.size) & thunks.keys())
+    return reached
+
+
+def _audit(tu, unit, bound, linked, checked):
     extras = {s.name for s in unit.symbols if s.storage_class == "common"
               and s.name not in bound and not s.is_weak}
-    startup = {s.section for s in tu.sections if _startup(s.section)}
+    calls, refs, code = set(), set(), set()
+    for item, sym, section in bound.values():
+        names = _refs(unit, sym, item.size)
+        refs.update(names)
+        if isinstance(item, TuFunction):
+            calls.update(names)
+            code.add(sym.section_index)
+    roots = calls.copy()
     for s in unit.sections:
-        if s.size and _startup(s.name) and s.name not in startup:
-            extras.add(s.name)  # even a section with only a relocation and no named object
+        if s.size and _startup(s.name):
+            if s.index not in checked:
+                extras.add(s.name)
+            else:
+                roots.update(r.target_name for r in unit.relocs_by_section.get(s.index, ()))
+    thunks = _thunk_owned(tu, unit, linked, roots)
     for sym, section in _definitions(unit):
         if sym.name in bound:
             continue
-        if _startup(section.name):
-            if section.name not in startup or any(i.section == section.name for i in tu.data_items):
-                extras.add(sym.name)
-            continue
-        if section.is_replaceable or sym.is_weak:
-            continue
-        if section.name in (".text$x", ".text$y"):
-            continue
-        if _LITERAL.match(sym.name) and not sym.is_function:
-            continue
-        if (sym.storage_class == "static" and re.fullmatch(r"_\$E\d+", sym.name)
-                and _thunk_owned(unit, sym.name, bound)):
-            continue
-        extras.add(sym.name)
+        if re.fullmatch(r"_\$E\d+", sym.name):
+            allowed = sym.name in thunks
+        elif _startup(section.name):
+            allowed = section.index in checked and not any(i.section == section.name for i in tu.data_items)
+        elif section.name in (".text$x", ".text$y"):
+            allowed = (sym.storage_class == "static" and section.executable and
+                       (section.associated_with in code or sym.name in calls))
+        elif _LITERAL.match(sym.name):
+            allowed = (not sym.is_function and not section.executable and
+                       (sym.name in refs or section.index in checked and
+                        0 <= sym.offset < sym.offset + sym.size <= section.size))
+        else:
+            allowed = section.is_replaceable or sym.is_weak
+        if not allowed:
+            extras.add(sym.name)
     return tuple(sorted(extras))
 
 
-def _totals(tu, unit, reasons):
-    for name in {s.section for s in tu.sections if s.bss or s.section in _BSS or _startup(s.section)}:
-        expected = sum(s.end_va - s.start_va for s in tu.sections if s.section == name)
-        actual = sum(s.size for s in unit.sections if s.name == name)
+def _totals(tu, unit, linked, bound, reasons):
+    """Check anonymous storage as well as named items. Only verified spans can own helpers."""
+    checked = set()
+    placed = {sym.section_index for _, sym, _ in bound.values()}
+    code = {f.section for f in tu.functions}
+    names = {s.section for s in tu.sections} | {s.name for s in unit.sections} | {".bss"}
+    for name in sorted(names):
+        spans = [s for s in tu.sections if s.section == name and s.start_va < s.end_va]
+        sections = [s for s in unit.sections if s.name == name and s.size]
+        bss = name in _BSS or name.startswith(".tbss") or any(s.bss for s in spans)
+        strict = bss or _startup(name) or name.startswith((".tls", ".tdata"))
+        if not strict:
+            if tu.provenance == "linker_map" or name in code or any(s.executable for s in spans):
+                continue
+            if not spans and not name.startswith((".data", ".rdata", ".rodata", ".sdata")):
+                continue
+            sections = [s for s in sections if not s.is_comdat or s.index in placed]
+        if any(s.executable for s in sections) and not _startup(name):
+            reasons.append(f"executable data section {name}")
+        if bss and any(s.data.strip(b"\0") or unit.relocs_by_section.get(s.index) for s in sections):
+            reasons.append(f"initialized storage in {name}")
+        expected = sum(s.end_va - s.start_va for s in spans)
+        actual = sum(s.size for s in sections)
         if name == ".bss":
             actual += sum(s.size for s in unit.symbols if s.storage_class == "common")
         if expected != actual:
             reasons.append(f"{name} section size {actual} != {expected}")
-
-
-def _startup_bytes(tu, unit, linked, reasons):
-    """A linker may leave an initializer array with no symbols at all. Check the
-    entire array, including anonymous slots. Never guess between multiple arrays."""
-    for name in sorted({s.section for s in tu.sections if _startup(s.section)}):
-        spans = [s for s in tu.sections if s.section == name and s.start_va < s.end_va]
-        sections = [s for s in unit.sections if s.name == name and s.size]
-        if not spans or not sections:
-            continue  # totals checked separately
+            continue
+        if not actual or bss:
+            continue
         if len(spans) != 1 or len(sections) != 1:
-            covered = sum(i.size for i in tu.data_items if i.section == name)
-            if covered != sum(s.size for s in sections):
-                reasons.append(f"ambiguous startup placement in {name}")
+            if sum(i.size for i in tu.data_items if i.section == name) != actual:
+                reasons.append(f"ambiguous placement in {name}")
             continue
         span, section = spans[0], sections[0]
-        size = span.end_va - span.start_va
-        if size != section.size:
-            continue
-        symbol = SymbolDef(f"<startup:{section.index}>", name, section.index, 0, 0, size, "static")
+        symbol = SymbolDef(f"<span:{section.index}>", name, section.index, 0, 0, actual, "static")
         candidate = replace(unit, symbols=(*unit.symbols, symbol))
         try:
-            report = verify_object_against_target(linked, candidate, symbol.name, va=span.start_va, size=size)
-            if not report.verified or report.target_size != size:
-                reasons.append(f"startup bytes or relocations differ in {name}")
+            report = verify_object_against_target(linked, candidate, symbol.name, va=span.start_va, size=actual)
+            if not report.verified or report.target_size != actual:
+                reasons.append(f"bytes or relocations differ in {name}")
+            else:
+                checked.add(section.index)
         except (ValueError, KeyError, IndexError) as error:
             reasons.append(f"{name}: {error}")
+    return checked
+
+
+def _padded(unit, sym, section, size):
+    start, end = sym.offset + size, sym.offset + sym.size
+    if unit.format_name != "coff" or not 0 <= sym.offset < start < end <= section.size:
+        return False
+    # COFF readers may omit alignment. Infer at most the next object's natural alignment.
+    alignments = {section.alignment}
+    for other in unit.symbols:
+        if other.section_index == section.index and other.offset == end and other.size:
+            alignments.add(min(other.size & -other.size, 16))
+    return (any(a > 1 and end == start + (-start % a) for a in alignments)
+            and not any(section.read(start, end-start))
+            and not any(start <= r.offset < end for r in unit.relocs_by_section.get(section.index, ())))
 
 
 def _judge(item, binding, linked, unit, sides):
     function = isinstance(item, TuFunction)
-    bss = not function and (item.bss or item.section in _BSS)
+    bss = not function and (item.bss or item.section in _BSS or item.section.startswith(".tbss"))
     key = item.name, "function" if function else "data", item.va, item.size
 
     def fail(reason):
@@ -206,6 +259,9 @@ def _judge(item, binding, linked, unit, sides):
         return fail("wrong symbol kind")
     if not function and (section.bss != bss or section.name != item.section):
         return fail("wrong data section")
+    if not function and not bss and sym.size > item.size and _padded(unit, sym, section, item.size):
+        unit = replace(unit, symbols=tuple(replace(s, size=item.size) if s is sym else s for s in unit.symbols))
+        sym = unit.symbol(sym.name)
     if sym.size != item.size or sym.offset < 0 or sym.offset + sym.size > section.size:
         return fail(f"wrong extent in {section.name} (size {sym.size})")
     if bss or not item.size:
@@ -227,35 +283,20 @@ def _judge(item, binding, linked, unit, sides):
 
 
 def _source_audit(source, job, policy, headers, root, unit, bound):
-    if why := policy_refusal(source, policy):
+    if why := source_escape(source) or policy_refusal(source, policy):
         return why
+    if Path(job.toolchain.command[-1]).name.lower() == "shc.exe":
+        # Legacy SHC versions lack a standalone macro listing. Audit the supplied text directly.
+        return own_definition(unit, "", [(True, source)], targets=bound)
     with short_temp_dir("tu", root) as folder:
         for path in job.support_files:
             shutil.copyfile(assert_clean_room_path(path), folder / path.name)
         for text in job.sealed_files:
             text.write(folder)
-        # expansion_refusal's optional object audit admits only one function. Apply the
-        # same definition scanner to all allowed names, consuming each at most once.
         if why := expansion_refusal(job, source, folder, policy, headers=headers):
             return why
-        parts = _clean(_expanded(job, source, folder, _Places(job, folder, headers)))
-    for code in code_readings(b"\n".join(text for own, text in parts if own)):
-        if special := next(_special(code), None):
-            return special[0]
-    for code in marked(parts):
-        remaining = [d for d in definitions(blanked(code)) if d.is_own]
-        for name, (item, _, _) in bound.items():
-            names = symbol_names(name)
-            if isinstance(item, TuFunction):
-                remaining = _without_target(remaining, names, is_public(unit, name))
-            else:
-                for d in remaining:
-                    if has_name([d], names, False):
-                        remaining.remove(d)
-                        break
-        if remaining:
-            return f"unauthorized source definition: {remaining[0].path}"
-    return None
+        parts = _expanded(job, source, folder, _Places(job, folder, headers))
+        return own_definition(unit, "", parts, targets=bound)
 
 
 def verify_tu_object(
@@ -281,9 +322,8 @@ def verify_tu_object(
     reasons = []
     linked, bound = _bind(tu, linked_target, unit, reasons)
     by_item = {entry[0]: entry for entry in bound.values()}
-    extras = _audit(tu, unit, bound)
-    _totals(tu, unit, reasons)
-    _startup_bytes(tu, unit, linked, reasons)
+    checked = _totals(tu, unit, linked, bound, reasons)
+    extras = _audit(tu, unit, bound, linked, checked)
     missing = tuple(i.name for i in (*tu.functions, *tu.data_items) if i not in by_item)
     if extras:
         reasons.append("unmapped definitions: " + ", ".join(extras))
