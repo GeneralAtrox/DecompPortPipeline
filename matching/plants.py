@@ -190,7 +190,7 @@ def _mismatch_faults() -> Iterator[Fault]:
     for name, a, b in (
         ("regalloc_only", left * 2, right * 2),
         ("schedule_perm", left + "48" * 75, "49" * 75 + right),
-        ("frame_layout", "8b442404" * 150, "8b442408" * 150),
+        ("frame_layout", "8b4424048b44240c" * 75, "8b4424088b442410" * 75),
         ("x87_stack_swap", "d8e1" * 150, "d8e9" * 150),
         ("inline_budget_or_helper", left + "0f31 e800000000 0fa2" + left,
          right + "0f31 9090909090 0fa2" + right),
