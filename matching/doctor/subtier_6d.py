@@ -6,11 +6,12 @@ proposal: the caller's own check over every build decides.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
 from arch import ArchError
-from core.schema import ChangeEvidence, HeaderChangeRequest
+from core.schema import PAD_NAME, ChangeEvidence, HeaderChangeRequest
 from formats import FormatError
 from matching.cxx_source import SourceError
 from matching.doctor.doctor import DEADLINE_S, run_doctor
@@ -20,7 +21,10 @@ from matching.multi_ver import CompileError
 from matching.doctor.permuter import permute_near_miss
 from matching.doctor.permuter_batch import DEFAULT_BATCH, BatchCompiler
 from matching.symbol_names import find_function
-from matching.doctor.tiebreak_solver import BuildProbe, PaddingSite, solve_builds
+from matching.doctor.tiebreak_solver import (
+    BuildProbe, PaddingSite, eligible_backend, is_mod64_sensitive, is_mod64_tie_compiler, solve_builds,
+)
+from matching.fast_verify import VerifyReport
 from matching.variant_compile import Backend, MatchGoal, VariantResult
 
 # What a source raises that does not compile, or that compiles to an object without the function or
@@ -52,9 +56,15 @@ class Proposal:
     variants: int = 0
     invocations: int = 0
 
+    def __post_init__(self) -> None:
+        if PAD_NAME in self.source:
+            raise SourceError("synthetic declarations cannot be proposed")
+
 
 def doctor_round(source: str, build: BuildInput, *, arch: str, compiler: str) -> Proposal | None:
     """One round of the doctor's rewrites: what a near miss gets before a model is asked."""
+    if PAD_NAME in source:
+        return None
     is_msvc = compiler.startswith("msvc")
     before = build.backend.invocations
     try:
@@ -74,7 +84,7 @@ def doctor_round(source: str, build: BuildInput, *, arch: str, compiler: str) ->
 
 def proposals(
     source: str, builds: Sequence[BuildInput], *, arch: str, compiler: str,
-    deadline_s: float = DEADLINE_S, unit: str = "",
+    deadline_s: float = DEADLINE_S, unit: str = "", ltcg: bool = False,
 ) -> Iterator[Proposal]:  # fmt: skip
     """Better sources, the cheapest first. Stop taking them once one is good in every build.
 
@@ -82,6 +92,8 @@ def proposals(
     given, and then from the closest variant: a search that only looks at one build may have left
     the right source for one that is wrong in the others.
     """
+    if PAD_NAME in source:
+        return
     first = builds[0]
     try:
         done = permute_near_miss(
@@ -91,12 +103,21 @@ def proposals(
         return
     yield Proposal(done.source, done.closed_by or done.stage,
                    variants=getattr(done, "tried", 0), invocations=getattr(done, "invocations", 0))
-    if not compiler.startswith("msvc6"):  # only VC6 counts parsed declarations modulo 64
+    if getattr(done, "verified", False) or getattr(done.result, "verified", False):
         return
-    close = {one.source: None for one in (done.start, done.result) if one and _is_tied(one)}
+    if not is_mod64_tie_compiler(compiler, ltcg=ltcg):
+        return
+    if not all(eligible_backend(b.backend) for b in builds):
+        return
+    close = {}
+    for one in (done.start, done.result):
+        if one and (_is_tied(one) or compiler.startswith("msvc6") and _swapped_loads(one.report)):
+            close[one.source] = None
     for text in close:
         probes = [BuildProbe(b.build_id, 0, b.backend, b.goal, text) for b in builds]
         try:
+            if not is_mod64_sensitive(text, first.backend, first.goal.symbol):
+                continue
             found = solve_builds(probes, _site(text, builds, unit))
         except _NO_START:
             continue
@@ -105,13 +126,34 @@ def proposals(
             return
 
 
-def _is_tied(result: VariantResult) -> bool:
-    """Whether it differs in no more than registers and order, which is what a number of
-    declarations can change."""
-    report = result.report
-    if report is None or report.compiled_size != report.target_size:
+def _same_operations(report: VerifyReport) -> bool:
+    evidence = Evidence(report)
+    # The mnemonic alone cannot distinguish e.g. add eax,8 from add eax,9.
+    def literals(lines):
+        return Counter((line.mnemonic, tuple(re.findall(r"(?<!\w)-?\b(?:0x[\da-f]+|\d+)\b", line.operands)))
+                       for line in lines)
+
+    return (report.compiled_size == report.target_size and evidence.same_opcodes
+            and literals(evidence.target) == literals(evidence.compiled))
+
+
+def _is_tied(result: VariantResult | VerifyReport) -> bool:
+    report = result.report if isinstance(result, VariantResult) else result
+    return bool(report and report.exact_relocs and not report.reloc_mismatches
+                and _same_operations(report))
+
+
+def _swapped_loads(report: VerifyReport | None) -> bool:
+    """Legacy VC6 diagnostics also cover a reciprocal exchange of two global loads.
+    The verifier reports both offsets as wrong. Never accept either as a match."""
+    if not report or len(report.reloc_mismatches) != 2 or not _same_operations(report):
         return False
-    return report.verified or Evidence(report).same_opcodes
+    pairs = [re.fullmatch(r"0x[\da-f]+: wrong symbol: refers to (\S+), target has (\S+)", msg)
+             for msg in report.reloc_mismatches]
+    rows = [row for row in Evidence(report).rows if row.shape == "reference"]
+    return bool(pairs[0] and pairs[1] and pairs[0].groups() == pairs[1].groups()[::-1]
+                and len(rows) == 2 and all(row.target and row.target.is_load and row.compiled
+                                          and row.compiled.is_load for row in rows))
 
 
 def _site(source: str, builds: Sequence[BuildInput], unit: str) -> PaddingSite:

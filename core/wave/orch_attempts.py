@@ -24,6 +24,7 @@ from typing import get_args, get_type_hints
 
 from core.cleanroom import CleanRoomViolation
 from core.codec import Record, loads_json, require
+from core.headers.requests import list_requests
 from core.filelock import FileLock, atomic_write_bytes, lock_path_for, retry_permission_error
 from core.wave.orch_loop import Match
 from core.wave.orch_types import Candidate, FunctionTask, Hooks, Outcome
@@ -62,9 +63,11 @@ class AttemptRecord(Record):
     mismatch_class: MismatchClass | None = None
     sem_excess: int = 0
     exhausted_6c_scope: str = ""
+    tie_window_blocked: bool = False
+    context_hash: str = ""
 
     def __post_init__(self) -> None:
-        hashes = [*self.tried_sha256s, *filter(None, [self.best_source_sha256])]
+        hashes = [*self.tried_sha256s, *filter(None, [self.best_source_sha256, self.context_hash])]
         require(all(map(_SHA256.fullmatch, hashes)), "a hash is not a SHA-256")
         require(0.0 <= self.best_ratio <= 1.0, "best_ratio must be within 0..1")
 
@@ -80,12 +83,13 @@ class Resume:
     unchecked: AttemptRecord | None = None
     exhausted_6d: bool = False
     exhausted_6c: bool = False
+    tie_window_blocked: bool = False
 
     def or_from(self, other: Candidate | None) -> Resume:
         """The same from `other`, if that comes closer."""
         if other is None or self.start is not None and not _is_closer(other, self.start):
             return self
-        return replace(self, start=other, exhausted_6d=False, exhausted_6c=False)
+        return replace(self, start=other, exhausted_6d=False, exhausted_6c=self.tie_window_blocked)
 
 
 def _is_closer(one: Candidate, than: Candidate) -> bool:
@@ -125,6 +129,10 @@ def check_scope(task: FunctionTask, hooks: Hooks) -> str:
         return ""
     facts = [task.header_wave_id, task.policy.stamp, sorted(task.missing_builds), sorted(keys.items())]
     return hashlib.sha256(json.dumps(facts).encode("ascii")).hexdigest()
+
+
+def _context_hash(task: FunctionTask, hooks: Hooks) -> str:
+    return hashlib.sha256(hooks.prepare(task).lean_context.encode("utf-8")).hexdigest()
 
 
 class AttemptLedger:
@@ -246,16 +254,20 @@ class AttemptLedger:
             r.check_scope == scope and r.exhausted_6c_scope == technique
             and r.best_source_sha256 == digest for r in history
         )
+        contexts = {r.context_hash for r in history
+                    if r.tie_window_blocked and r.policy == own and r.context_hash}
+        blocked = bool(contexts) and _context_hash(task, hooks) in contexts
+        skip = blocked or (exhausted and unchecked is None)
         # Without a source its dead ends do not hold either: they were only worse than that.
         if start is None or start.check.verified:
-            return Resume(start, unchecked=unchecked, exhausted_6c=exhausted and unchecked is None)
+            return Resume(start, unchecked=unchecked, exhausted_6c=skip, tie_window_blocked=blocked)
         was_in_6d = any(
             one.best_source_sha256 == digest and one.outcome in _AFTER_6D
             and (one.header_wave_id, one.check_scope) == (task.header_wave_id, scope)
             for one in history
         )  # fmt: skip
         dead_ends = self._dead_ends(history, scope, start.check.match_ratio)
-        return Resume(start, dead_ends, unchecked, was_in_6d, exhausted and unchecked is None)
+        return Resume(start, dead_ends, unchecked, was_in_6d, skip, blocked)
 
     @staticmethod
     def _dead_ends(history: list[AttemptRecord], scope: str, ratio: float) -> frozenset[bytes]:
@@ -280,6 +292,10 @@ class AttemptLedger:
         is_kept = not is_transient and check.match_ratio > 0.0 and _seed_allowed(source, task)
         # Taken after the wave: headers that changed since it began leave no scope, so no dead ends.
         scope = check_scope(task, hooks)
+        window = entry.outcome == "HEADER_REQUEST" and any(
+            item.request.request_id == entry.reason and item.request.kind == "decl_count_window"
+            for item in list_requests(self.workspace)
+        )
         record = AttemptRecord(
             task.fn_id, task.header_wave_id, entry.outcome, check.match_ratio,
             datetime.now(UTC).isoformat(timespec="seconds"),
@@ -287,7 +303,8 @@ class AttemptLedger:
             tuple(sorted(set(match.tried))) if scope else (), scope,
             "", is_transient,
             entry.attempts, entry.output_tokens, _name_of(task), check.mismatch_class, check.sem_excess,
-            _technique(scope, task) if match.exhausted_6c and not is_transient else "",
+            _technique(scope, task) if match.exhausted_6c and not is_transient and not window else "",
+            tie_window_blocked=window, context_hash=_context_hash(task, hooks) if window else "",
         )  # fmt: skip
         path, log = self.path_of(task.fn_id, record.policy), self._direct(self.log)
         with FileLock(lock_path_for(log)):
@@ -307,7 +324,7 @@ class AttemptLedger:
             handle.write(line + b"\n")
         if self._index is not None:
             self._index.setdefault(record.fn_id, []).append(record)
-        if record.check_scope:
+        if record.check_scope or record.tie_window_blocked:
             self._provisional.append(line)
 
     def _take_back(self, lines: list[bytes]) -> None:
@@ -321,7 +338,9 @@ class AttemptLedger:
             for number, line in enumerate(kept):
                 if line.rstrip(b"\r\n") in doubtful:
                     record = AttemptRecord.from_json(loads_json(line))
-                    kept[number] = _line_of(replace(record, check_scope="", tried_sha256s=(), exhausted_6c_scope="")) + b"\n"
+                    cleared = replace(record, check_scope="", tried_sha256s=(), exhausted_6c_scope="",
+                                      tie_window_blocked=False, context_hash="")
+                    kept[number] = _line_of(cleared) + b"\n"
             atomic_write_bytes(self.log, b"".join(kept))
 
 

@@ -1,4 +1,4 @@
-"""Tie-breaks that MSVC 6 decides by the numbers of symbols, solved for all builds at once.
+"""Tie-breaks that MSVC 6 and 7 decide by the numbers of symbols, solved for all builds at once.
 
 `c2.dll` orders some registers and stores by the number that the front end gave a symbol, modulo 64.
 Every declaration before that symbol moves it by one, so a function matches while the number of
@@ -18,19 +18,105 @@ from __future__ import annotations
 import hashlib
 import itertools
 import re
+import struct
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 
+from arch import get_adapter
+from core.headers.members import KEYWORDS
 from core.ram_brake import RamBrake
 from core.schema import PAD_NAME, ChangeEvidence, HeaderChangeRequest
 from matching.cxx_source import SourceError
+from matching.doctor.permuter_batch import symbol_of
 from matching.multi_ver import CompileError
 from matching.symbol_names import find_function
-from matching.variant_compile import Backend, MatchGoal, judge_alone
+from matching.variant_compile import Backend, CompilerBackend, MatchGoal, judge_alone
 
 CYCLE = 64
 _PROBES_PER_RUN = 32
 _UNIT_IN_ID = 120  # characters
+
+
+def is_mod64_tie_compiler(compiler: str, *, ltcg: bool = False) -> bool:
+    return (not ltcg and compiler.startswith(("msvc6", "msvc7.0", "msvc7.1"))
+            and not re.search(r"[-/]GL\+?(?:\s|$)", compiler))
+
+
+def eligible_backend(backend: Backend) -> bool:
+    """A generic Backend has no compiler id. For cl.exe inspect its fixed version resource."""
+    if getattr(backend, "ltcg", False):
+        return False
+    flags = getattr(backend, "flags", ())
+    if any(flag in ("/GL", "-GL", "/GL+", "-GL+") for flag in flags):
+        return False
+    if not isinstance(backend, CompilerBackend):
+        compiler = getattr(backend, "compiler", None)
+        return compiler is None or is_mod64_tie_compiler(compiler)
+    path = Path(backend.toolchain.command[-1])
+    if path.name.lower() != "cl.exe":
+        return False
+    data = path.read_bytes()
+    at = data.find(b"\xbd\x04\xef\xfe\x00\x00\x01\x00")
+    if at < 0 or at + 12 > len(data):
+        return False
+    minor, major = struct.unpack_from("<HH", data, at + 8)
+    return major == 12 or major == 13 and minor in (0, 10)
+
+
+def _copies(source: str, symbol: str, gap: int) -> tuple[str, list[str]]:
+    """Clone the declarations too. Sharing globals would freeze their symbol numbers."""
+    fn = find_function(source, symbol)
+    keywords = KEYWORDS | set("break case continue default do goto switch try catch asm".split())
+    names = {fn.name}
+    depth = 0
+    for token in fn.toks:
+        if not depth and token.kind == "name" and token.text not in keywords:
+            names.add(token.text)
+        depth += (token.text == "{") - (token.text == "}")
+    pieces, start = [], 0
+    for token in fn.toks:
+        if token.kind == "name" and token.text in names:
+            pieces.append(source[start:token.start])
+            start = token.start
+    pieces.append(source[start:])
+    copies, symbols = [], []
+    for i in range(CYCLE):
+        prefix = f"_dp_copy{i}_"
+        if i and gap:
+            copies.append(f"struct _dp_gap{i};")
+        copies.append(prefix.join(pieces))
+        symbols.append(prefix + fn.name)
+    return "\n".join(copies), symbols
+
+
+def is_mod64_sensitive(source: str, backend: Backend, symbol: str) -> bool:
+    """If the first stride misses residues, the next is odd and visits all 64."""
+    if not eligible_backend(backend):
+        return False
+    batch = backend
+    if isinstance(backend, CompilerBackend):
+        if "/Gy" not in backend.flags or "/Gy-" in backend.flags:
+            batch = replace(backend, flags=(*backend.flags, "/Gy"), invocations=0)
+        # A guarded header shared across copies would freeze all its globals.
+        for header in backend.sealed_files:
+            pattern = rf'(?m)^[ \t]*#[ \t]*include[ \t]*"{re.escape(header.name)}"[ \t]*$'
+            source = re.sub(pattern, lambda _: header.data.decode("utf-8", "surrogateescape"), source)
+    try:
+        for gap in (0, 1):
+            text, names = _copies(source, symbol, gap)
+            RamBrake().admit()
+            unit = batch.compile_one(text)
+            codes = set()
+            for name in names:
+                record = unit.slice_symbol(symbol_of(unit, name))
+                codes.add(get_adapter(record.arch).mask_relocs(record.raw_bytes, record.relocs))
+                if len(codes) > 1:
+                    return True
+        return False
+    finally:
+        if batch is not backend:
+            backend.invocations += batch.invocations
 
 
 @dataclass(frozen=True)
@@ -181,15 +267,39 @@ def probe_residues(probe: BuildProbe, target_type: str | None = None) -> frozens
     return frozenset(found)
 
 
+@dataclass(frozen=True)
+class SiblingGuard:
+    """Each pair identifies the build and a sibling already matched in that translation unit."""
+
+    goals: Sequence[tuple[str, MatchGoal]]
+
+    def accepts(self, probe: BuildProbe, source: str) -> bool:
+        return all(judge_alone(probe.backend, goal, source).verified
+                   for build, goal in self.goals if build == probe.build_id)
+
+
 def solve_builds(
-    probes: Sequence[BuildProbe], site: PaddingSite | None = None, target_type: str | None = None
+    probes: Sequence[BuildProbe], site: PaddingSite | None = None, target_type: str | None = None,
+    sibling_goals: Sequence[tuple[str, MatchGoal]] = (),
 ) -> WindowSolution:
     """Probe every build, solve, and compile the solution alone in each build. What a compile
     refutes is struck out, so nothing is returned as solvable that was not seen to match."""
     if len({probe.build_id for probe in probes}) != len(probes):
         raise ValueError("two probes have the same build id")
     offsets = {probe.build_id: probe.base_offset for probe in probes}
+    if any(build not in offsets for build, _ in sibling_goals):
+        raise ValueError("unknown sibling build")
     valid = {probe.build_id: probe_residues(probe, target_type) for probe in probes}
+    if sibling_goals:
+        guard = SiblingGuard(sibling_goals)
+        candidates = solve_decl_window(offsets, valid).window
+        for k in candidates:
+            for probe in probes:
+                RamBrake().admit()
+                text = with_padding(probe.source, k, probe.goal.symbol, target_type)
+                if not guard.accepts(probe, text):
+                    valid[probe.build_id] -= {(probe.base_offset + k) % CYCLE}
+                    break
     known, refuted = "\n".join(probe.source for probe in probes), set()
     while True:
         found = solve_decl_window(offsets, valid, site=site, known_text=known, refuted=refuted)
