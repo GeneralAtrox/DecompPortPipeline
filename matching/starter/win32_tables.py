@@ -5,11 +5,9 @@ import re
 
 from core.headers.members import KEYWORDS
 from core.headers.parse import split_commas
+from matching.starter.cold_sig_bridge import resolve_unresolved_calls as resolve_unresolved_calls
 
 _DAT = re.compile(r"\b_?DAT_([0-9a-fA-F]{6,8})\b")
-_FUNC_CALL = re.compile(
-    r"\b(func_0x[0-9a-fA-F]+|WinBody_[0-9a-fA-F]{8}|fn_(?:0x)?[0-9a-fA-F]{4,8}|sub_[0-9a-fA-F]+)\s*\("
-)
 _X86_INTRIN = re.compile(r"\b(__(?:x86|flags_x86)_[A-Za-z0-9_]+)\s*\(")
 _OPAQUE_STMT = re.compile(r"\b__opaque\s*\(")
 _SLOT_HEAD = re.compile(r"\(\*\*\(code \*\*\)\(\*(\w+) \+ (0x[\da-fA-F]+|\d+)\)\)\(")
@@ -127,57 +125,6 @@ def resolve_globals(body: str, tables) -> tuple[str, list[str]]:
         return name
 
     return _DAT.sub(repl, body), decls
-
-
-def resolve_unresolved_calls(body: str, self_name: str, tables, known_decls: set[str]) -> tuple[str, list[str]]:
-    """Declare unresolved func_0x/WinBody_/fn_/sub_ calls with variadic C prototypes when needed."""
-    fsigs = getattr(tables, "fn_sigs_by_va", {}) if tables else {}
-    decls: list[str] = []
-    renamed: dict[str, str] = {}
-    used: set[str] = set(re.findall(r"\b\w+\b", body)) | known_decls
-    arities: dict[str, set[int]] = {}
-    returns: dict[str, str] = {}
-    vas: dict[str, int] = {}
-
-    for match in _FUNC_CALL.finditer(body):
-        raw = match[1]
-        if raw == self_name or raw in known_decls:
-            continue
-        parsed = _call_args_slice(body, match.end() - 1)
-        if not parsed:
-            continue
-        arg_str, _ = parsed
-        stripped = re.sub(r"/\*.*?\*/", "", arg_str, flags=re.S).strip()
-        argc = len([a for a in split_commas(stripped) if a.strip()]) if stripped else 0
-        arities.setdefault(raw, set()).add(argc)
-        if m := re.search(r"([0-9a-fA-F]{5,8})$", raw):
-            vas[raw] = int(m[1], 16)
-        before = body[: match.start()].rstrip()
-        if re.search(r"=\s*$|\breturn\s*$", before):
-            returns[raw] = "int"
-
-    for raw, counts in arities.items():
-        va = vas.get(raw)
-        sig = fsigs.get(va) if va is not None else None
-        ret = returns.get(raw, "int")
-        if sig and "float" in sig[3]:
-            ret = "float"
-        if raw.startswith(("func_0x", "fn_", "sub_")):
-            stem = f"helperCall{len(renamed)+1}"
-            name, n = stem, 2
-            while name in used:
-                name, n = f"{stem}{n}", n + 1
-            used.add(name)
-            renamed[raw] = name
-        else:
-            name = raw
-        # Variadic __cdecl accepts any inferred call-site argument count/types in VC 7.1 starters.
-        decls.append(f'extern "C" {ret} __cdecl {name}(...);')
-
-    if renamed:
-        pat = re.compile(r"\b(" + "|".join(re.escape(k) for k in renamed) + r")\b")
-        body = pat.sub(lambda m: renamed[m[1]], body)
-    return body, decls
 
 
 def resolve_virtual_calls(body: str, result: str, owner: str, tables) -> tuple[str, list[str]]:

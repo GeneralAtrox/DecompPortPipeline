@@ -15,6 +15,7 @@ from typing import NamedTuple
 from matching.cxx_source import Node, Range, Stmt
 from matching.cxx_types import TypedFunction
 from matching.doctor.rewrites_flow import Edits
+from matching.doctor.rewrites_unify import preserves_numbers
 
 CAP = 12
 _MAX_PAIRS = _RANKS = 4
@@ -247,3 +248,61 @@ def fp_lit_suffix(fn: TypedFunction) -> Iterator[Edits]:
             text = found[1] if found[2] else f"{found[1]}.0f"
             sites.append(Site([fn.edit(lo, hi, text)], found[0], 1, bool(found[2])))
     yield from _plans(fn, _orders(sites))
+
+
+def fp_paren_expr(fn: TypedFunction) -> Iterator[Edits]:
+    """Make grouping explicit, or rotate homogeneous floating sums and products."""
+    sites = []
+    real = ("float", "double")
+    result = _kind_of_type(fn.span(fn.first, fn.name_at))
+    blocked = []
+    nodes = list(_float_nodes(fn, "+-*"))
+    for _, node in nodes:
+        op = fn.word(node.op)
+        neg = _negated(fn, *node.parts[1])
+        if (op == "-" and not neg or op == "+" and neg or
+                any(_callee(fn, *_strip(fn, *part)) for part in node.parts)):
+            blocked.append((node.lo, node.hi))
+
+    def overlaps(lo, hi):
+        return any(a < hi and lo < b for a, b in blocked)
+
+    for stmt, node in nodes:
+        op = fn.word(node.op)
+        if _kind(fn, (node.lo, node.hi)) not in real:
+            continue
+        if overlaps(node.lo, node.hi):
+            continue
+        if stmt.kind != "return" and fn.word(node.lo - 1) == "=":
+            text = fn.span(node.lo, node.hi)
+            sites.append(Site([fn.edit(node.lo, node.hi, f"({text})")], text, 2))
+        for index, side in enumerate(node.parts):
+            lo, hi = _strip(fn, *side)
+            child = next(fn.nodes(lo, hi), None)
+            if not child or child.kind != "binary" or fn.word(child.op) not in "+-*":
+                continue
+            if _kind(fn, side) not in real or any(_callee(fn, *_strip(fn, *p)) for p in child.parts):
+                continue
+            text = fn.span(lo, hi)
+            if side == (lo, hi):
+                sites.append(Site([fn.edit(lo, hi, f"({text})")], text, 1))
+            if op not in "+*" or fn.word(child.op) != op:
+                continue
+            parts = list(node.parts)
+            parts[index:index + 1] = child.parts
+            if not all(_kind(fn, part) in real for part in parts):
+                continue
+            a, b, c = (fn.span(*part) for part in parts)
+            rotated = f"({a} {op} {b}) {op} {c}" if index else f"{a} {op} ({b} {op} {c})"
+            sites.append(Site([fn.edit(node.lo, node.hi, rotated)], rotated))
+    if result in real:
+        for stmt in fn.statements():
+            if stmt.kind != "return" or stmt.hi <= stmt.lo + 2:
+                continue
+            lo, hi = stmt.lo + 1, stmt.hi - 1
+            if not overlaps(lo, hi) and _strip(fn, lo, hi) == (lo, hi) and not _callee(fn, lo, hi):
+                text = fn.span(lo, hi)
+                sites.append(Site([fn.edit(lo, hi, f"({text})")], text, 2))
+    for edits in _plans(fn, _orders(sites)):
+        if preserves_numbers(fn, edits):
+            yield edits

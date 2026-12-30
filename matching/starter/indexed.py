@@ -52,6 +52,10 @@ class IndexedNames(dict):
 
     def __init__(self, names, rows, image, tables=None):
         super().__init__({va: row["name"] for va, row in rows.items()} | names)
+        if tables is not None and image.arch == "x86_32":
+            from matching.starter.cold_sig_bridge import enrich_cold_callees
+
+            tables = enrich_cold_callees(image, tables)
         self.rows, self.image, self.tables = rows, image, tables
 
     def typed(self, va, source):

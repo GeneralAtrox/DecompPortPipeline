@@ -6,7 +6,7 @@ import re
 from matching.doctor import rewrites_data as data
 from matching.doctor import rewrites_flow as flow
 from matching.doctor.rewrites_alias import around
-from matching.doctor.rules_x86 import Rule
+from matching.doctor.rules_x86 import STRUCTURED_RULES, Rule
 
 _WIDTHS = ("int", "unsigned", "short", "unsigned short", "signed char", "unsigned char")
 _SIGN = r"(?:l[bhw]u?|s[bh]|andi|slt[iu]*|d?s(?:ll|ra|rl)(?:32)?)"
@@ -174,4 +174,5 @@ MIPS_RULES = (
           .88, "indexed address computation differs"),
     _rule("registers", _registers, data.reg_swap, .65, "same opcodes with different register assignments"),
     _rule("stores", lambda s: s.has(r"s[bhwdq]|swc1"), data.store_run, .54, "store order or live ranges differ"),
+    *STRUCTURED_RULES,
 )

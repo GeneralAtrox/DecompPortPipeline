@@ -6,7 +6,7 @@ from matching.doctor import rewrites_flow as flow
 from matching.doctor import rewrites_ppc as ppc
 from matching.cxx_types import TypedFunction
 from matching.doctor.evidence import Evidence
-from matching.doctor.rules_x86 import Finding, Rule
+from matching.doctor.rules_x86 import STRUCTURED_RULES, Finding, Rule
 
 _FUSED = r"fn?m(?:add|sub)s?"
 
@@ -73,4 +73,5 @@ PPC_RULES = (
     Rule("exit-order", _exit_order, flow.exit_order),
     Rule("r_store_via_ref", _store_via_ref, data.store_via_ref),
     Rule("minmax", _minmax, flow.minmax),
+    *STRUCTURED_RULES,
 )

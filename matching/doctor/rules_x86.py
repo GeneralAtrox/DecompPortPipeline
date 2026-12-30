@@ -11,6 +11,7 @@ from typing import NamedTuple
 
 from matching.doctor import rewrites_data as data
 from matching.doctor import rewrites_flow as flow
+from matching.doctor import rewrites_unify as unify
 from matching.doctor import rewrites_x86_fp as fp
 from matching.cxx_types import TypedFunction
 from matching.doctor.evidence import X86_REGISTER, Evidence
@@ -174,7 +175,28 @@ def _fp_lit_suffix(seen: Evidence, fn: TypedFunction) -> Finding:
     return 0.75, "a number is read with 8 bytes in one of them, with 4 in the other"
 
 
+def _structured(shape, rewrite, reason):
+    def diagnose(seen, fn):
+        if any(rewrite(fn)):
+            return 0.48, reason
+    return Rule(shape, diagnose, rewrite)
+
+
+STRUCTURED_RULES = (
+    _structured("return-unify", unify.return_unify, "tail exits can share a result"),
+    _structured("guard-merge", unify.guard_merge, "guards can share a branch"),
+    _structured("block-scope-narrow", unify.block_scope_narrow, "a local can have a shorter lifetime"),
+)
+
+
+def _fp_paren_expr(seen: Evidence, fn: TypedFunction) -> Finding:
+    if seen.has(r"f(?:add|sub|mul|ld|st|xch)\w*") and any(fp.fp_paren_expr(fn)):
+        return 0.57, "floating expression grouping differs"
+    return None
+
+
 FP_RULES = (
+    Rule("fp-paren-expr", _fp_paren_expr, fp.fp_paren_expr),
     Rule("fp-paren-call", _fp_paren_call, fp.fp_paren_call),
     Rule("fp-double-widen", _fp_double_widen, fp.fp_double_widen),
     Rule("fp-add-neg", _fp_add_neg, fp.fp_add_neg),
@@ -192,4 +214,5 @@ X86_RULES = (
     Rule("r_store_via_ref", _store_via_ref, data.store_via_ref),
     Rule("minmax", _minmax, flow.minmax),
     *FP_RULES,
+    *STRUCTURED_RULES,
 )
