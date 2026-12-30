@@ -30,11 +30,11 @@ Binary patches, DLL detours, and Gecko/Action Replay codes break across builds, 
 
 | Platform / Family | Architectures | Binary & Object Formats |
 |---|---|---|
-| **Windows (x86 / x64)** | `x86_32`, `x86_64` | PE32 / PE32+, COFF `.obj` (incl. COMDAT, `__real@`, RTTI, Win32 EH), `.lib` |
+| **Windows (x86 / x64)** | `x86_32`, `x86_64` | PE32 / PE32+ (`.pdata`/`.xdata` unwind, `ADDR32NB`, PDB DBI), COFF `.obj` (COMDAT, `__real@`, RTTI, Win32 EH), `.lib` |
 | **GameCube / Wii / Wii U** | `ppc_32_be` (Gekko/Broadway) | `.dol`, `.rel`, `.rpx` (zlib), big-endian ELF `.o` / `.a` |
 | **Xbox / Xbox 360** | `x86_32`, `ppc_xenon_be` (VMX128) | `.xbe`, `.xex`, Xenon PE / `.pdata`, COFF `.obj` (incl. `/GL` LTCG metadata) |
 | **PlayStation 1 / 2 / PSP / N64** | `mips_r3000`, `mips_r5900` (EE), `mips_allegrex`, `mips_32_be` | PSX-EXE, PS2 ELF & MWo3 overlays, ELF32 `.o` / `.a` |
-| **Sega Saturn / Dreamcast** | `sh2`, `sh4` | SH-COFF, SYSROF, ELF, flat images |
+| **Sega Saturn / Dreamcast** | `sh2`, `sh4` | SH-COFF, SYSROF, ELF, flat images & overlays |
 | **Sega Mega Drive / Genesis** | `m68k` | Cartridge ROM, COFF/ELF objects |
 | **GBA / NDS / 3DS / Switch** | `arm_32`, `thumb`, `aarch64` | ELF32 / ELF64, interworking veneers |
 | **Classic Mac / macOS** | `ppc_32_be`, `x86_32`, `x86_64`, `aarch64` | PEF (traceback tables & pidata), thin & universal Mach-O |
@@ -43,7 +43,7 @@ Binary patches, DLL detours, and Gecko/Action Replay codes break across builds, 
 
 | Family | Supported Toolchains | Location |
 |---|---|---|
-| **Microsoft Visual C++** | MSVC 6.0–6.5 SP5, 7.0, 7.1, modern MSVC, `/GL` LTCG fingerprinting & reduced verification | `compilers/msvc/` (`msvc6.py`, `modern.py`, `rich.py`, `ltcg_reduced.py`), `matching/win32/`, `projects/msvc/` |
+| **Microsoft Visual C++** | MSVC 6.0–6.5 SP5, 7.0, 7.1, modern MSVC x86/x64 & MinGW x64, `/GL` LTCG fingerprinting & reduced verification | `compilers/msvc/` (`msvc6.py`, `modern.py`, `rich.py`, `ltcg_reduced.py`), `matching/win32/`, `projects/msvc/` |
 | **Xbox 360 Xenon MSVC** | Multi-build XDK probe, LTCG/ordinary verification, kit macros & stand-ins | `compilers/x360/`, `projects/x360/`, `matching/x360/` |
 | **Metrowerks CodeWarrior** | MWCC EPPC (GC/Wii), MWCC PS2 EE (3.0 / 3.0.1 builds), Mac CodeWarrior | `compilers/mwcc.py`, `compilers/ps2/`, `projects/dtk/` |
 | **Hitachi / Renesas SHC & GCC** | SH-2 / SH-4 Saturn & Dreamcast compiler matrix & probes | `compilers/sh2/`, `projects/sh2/`, `matching/sh/` |
@@ -150,11 +150,13 @@ DecompilePipeline/
 │   ├── ps2/               #   PS2 archive & function inventory recovery
 │   └── readers/           #   Debug & map readers (PDB/MSF, DWARF 1–5, STABS/MDEBUG, PsyQ, RTTI, PEF)
 ├── core/                  # Core primitives (config, schema, stamp, lock, audit, broker, serve)
+│   ├── campaign/          #   Closed-loop multi-wave campaign driver & whole-TU repair loop
 │   ├── cxx/               #   C++ phases, declarators, overloads, mangled & written types
-│   ├── headers/           #   Header snapshots, lean projection, canary, parsing & type records
+│   ├── headers/           #   Header snapshots, lean projection, canary, promotion & type records
 │   ├── onboard/           #   Onboarding, preparation, indexed inputs & function mapping
-│   ├── wave/              #   Orchestrator, wave runner/calibration, attempts, ledger & idiom index
-│   └── worker/            #   Sandbox execution/guards, local/CLI workers & sealed text
+│   ├── tu/                #   Proven-TU loaders (PDB DBI, map, dtk, SH), preamble splitter & whole-TU stitch/verify
+│   ├── wave/              #   Orchestrator, wave runner/calibration, attempts, ledger, idiom index & trajectory hooks
+│   └── worker/            #   Sandbox execution/guards, local/CLI workers, batched patch mode & trajectory logging
 ├── capture/               # Runtime snapshot capture & comparison tooling
 ├── ui/                    # Local wave/status monitor server
 └── tests/                 # Pytest & --plant fault-injection regression suites (flat for discovery)
@@ -164,7 +166,7 @@ DecompilePipeline/
 
 - **Black & White (`games/bw1/`)** — Proving Ground A: 5 Win32 versions (`BW1W100`–`CI`) + 4 Mac PEF builds (`BW1M110`–`CI119`), multi-library compiler/PCH resolution, `dtk` split & relink gates, and Mac cross-check (`dp.py bw1-split`, `dp.py bw1-lint`).
 - **Skies of Arcadia (`games/skies/`)** — Proving Ground B: GameCube MWCC PPC `.dol`/`.rel` verification, Dreamcast SH-4 ↔ GameCube PPC alignment, and Mode C behavioral verification.
-- **External indexed workspaces** — PlayStation 2 *S.L.A.I.* (MWCC PS2 EE + packed MWo3 overlays) and Win32 *Black & White 2* (VC71), documented in [docs/PIPELINE_WAVES.md](docs/PIPELINE_WAVES.md).
+- **External indexed & whole-TU pilots** — PlayStation 2 *S.L.A.I.* (MWCC PS2 EE + packed MWo3 overlays), Win32 *Black & White 2* (VC71), Win64 PE32+ PDB (*vkQuake*), Dreamcast SH-4 (*Crazy Taxi*), and Xbox 360 `/LTCG` (*FullAuto*, *TooHuman*, *Viva Piñata*).
 
 ## Further Documentation
 
@@ -172,3 +174,9 @@ DecompilePipeline/
 - [docs/PHASE_GATES.md](docs/PHASE_GATES.md) — Phase 0–5 acceptance gates, `--plant` criteria, and latency SLAs.
 - [docs/EXTERNAL_REFERENCES.md](docs/EXTERNAL_REFERENCES.md) — Audited external corpus findings and adoption ledger.
 - [docs/PIPELINE_WAVES.md](docs/PIPELINE_WAVES.md) — Indexed wave pilot results for S.L.A.I. and Black & White 2.
+- [docs/X360_LTCG_QUALIFICATION.md](docs/X360_LTCG_QUALIFICATION.md) — Xbox 360 `/LTCG` qualification across FullAuto, TooHuman, and Viva Piñata.
+- [docs/WIN64_PDB_TU_PILOT.md](docs/WIN64_PDB_TU_PILOT.md) — Real Win64 PE32+ PDB DBI + whole-TU verification pilot (`vkQuake`).
+- [docs/DC_SH4_TU_PILOT.md](docs/DC_SH4_TU_PILOT.md) — Real Dreamcast SH-4 wave + whole-TU stitch bring-up (`Crazy Taxi`).
+- [docs/LIVE_CAMPAIGN_TU_PILOT.md](docs/LIVE_CAMPAIGN_TU_PILOT.md) — Hands-off `dp.py campaign` + trajectory-harvesting TU pilot results.
+- [docs/BURN_IN_6C_REPORT.md](docs/BURN_IN_6C_REPORT.md) — Local 6C + Mode C multi-wave burn-in report.
+- [docs/OPENBLACK2_CALIBRATION_PILOT_50.md](docs/OPENBLACK2_CALIBRATION_PILOT_50.md) — 50-function VC 7.1 calibration pilot metrics and gate analysis.
