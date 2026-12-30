@@ -79,13 +79,29 @@ def compatible_field(kind: str, word: int) -> bool:
     return False
 
 
+def _halfword_safe(record: SliceRecord, fields: Sequence[PcRelField]) -> bool:
+    # pcrel_fields sweeps instructions only. Both mov.l and mova use DIR8WPL,
+    # even though mova computes an address without reading the literal.
+    aligned = {"R_SH_DIR8WPL", "R_SH_PCRELIMM8BY4"}
+    if not record.executable or record.size % 2 or record.va % 2:
+        return False
+    if any(field.kind in aligned or field.read_width == 4 for field in fields):
+        return False
+    return all(site.kind not in aligned and KINDS[site.kind][1] < 4 for site in record.relocs)
+
+
 def placement_errors(
     target: SliceRecord, wanted: Sequence[PcRelField], compiled: SliceRecord, made: Sequence[PcRelField],
 ) -> list[tuple[int, str]]:
     """The linker may move a section. An assembler-resolved load must keep its offset."""
     errors = []
-    if target.linked and not compiled.linked and (target.va - compiled.va) % (compiled.section_alignment or 1):
-        errors.append((0, f"placement violates section alignment {compiled.section_alignment}"))
+    align = compiled.section_alignment or 1
+    delta = target.va - compiled.va
+    if target.linked and not compiled.linked and delta % align:
+        # A function inside a four-byte-aligned section may start on either halfword.
+        if not (align == 4 and delta % 4 == 2
+                and _halfword_safe(target, wanted) and _halfword_safe(compiled, made)):
+            errors.append((0, f"placement violates section alignment {align}"))
     if not compiled.executable:
         return errors
     if target.va % 2 or compiled.va % 2:

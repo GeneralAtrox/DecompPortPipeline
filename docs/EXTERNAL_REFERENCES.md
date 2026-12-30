@@ -239,6 +239,20 @@ Upstream revision `bd004934da002d431fa5f91862e5a1f306625efe`, GPL-3.0. Methodolo
 
 ---
 
+### 1.15 [wootbeer/bulkslashdecomp](https://github.com/wootbeer/bulkslashdecomp/tree/e3a3f50c) (Sega Saturn SH-2, Cygnus GCC 2.7-96Q3 `-O -m2`)
+
+At `e3a3f50c` (GPL-3.0), the audit used methodology only. No source, names or types were imported.
+`tools/build.py` rebuilds retail binaries from generated `.s` disassembly. Separately, `tools/cmatch.py` checks
+`match/*.c` one function at a time. A successful image rebuild therefore gives no measure of matched C coverage.
+
+| ID | Observation | Pipeline disposition | Status |
+| --- | --- | --- | --- |
+| SB1 | A function can start two bytes into a four-byte-aligned section. | `arch/sh.py` permits that shift only without aligned PC references or four-byte relocations. `compilers/catalogue.py` keeps Katana GCC headers out of Saturn GCC. Reject `.S` edits inserting `.short 9` for `between=2`. | In Gate |
+| SB2 | SH-COFF can place static constants and `LC*` strings inside `.text`. | Track object ownership in `formats/sh_coff.py` and `formats/sh_unit.py` and prove the full unit in `matching/sh/verify.py`. Reject slice-only `sh-elf-ld --defsym` matches and borrowing retail strings via `rfind`. | In Gate |
+| SB3 | Local renaming after a match can change storage. | `modes/mode_a/cleanup.py` must check local identifier replacements and preserve non-code sections including `.bss`. Reject dummy unused stack arrays to force a frame size. | In Gate |
+
+---
+
 ## 2. How to Maintain This Document
 Whenever a new external repository, compiler study, or production incident exposes a concrete `DecompilePipeline` bug, compiler rule, or verification pattern:
 1. Record the upstream URL, commit SHA, platform/compiler, license, and clean-room boundary.

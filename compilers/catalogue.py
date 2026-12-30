@@ -33,7 +33,8 @@ _KATANA_R9 = "SegaSDK_work/r9/src"
 # SHC but that of the Katana kit is kept with its headers, and those have been the same since 3.0.
 _KATANA = f"Tools/DreamCast/{_KATANA_R10.removesuffix('/Utl/Dev')}"
 _SHC_HEADERS = ("include", f"{_KATANA}/Include/SHC", f"{_KATANA}/Include")
-_GNU_SH_HEADERS = ("include", *(
+_GNU_SH2_HEADERS = ("include",)
+_GNU_SH4_HEADERS = ("include", *(
     f"Tools/DreamCast/{_KATANA_R10}/Gnu/{folder}"
     for folder in ("lib/gcc-lib/sh-elf/2.9-SYSDEV-sh4p2_final-990407/include", "sh-elf/include")
 ))  # fmt: skip
@@ -165,13 +166,13 @@ _SPECS = (
     ToolchainSpec("shc_5.1_r11", "shc", "Hitachi SHC 5.1 release 11, 1999", _SHC + _SHC_STAGES,
                   ("shc-5.1-r11", f"Tools/DreamCast/{_KATANA_R10}/Hitachi")),
     ToolchainSpec("gnu_sh_2.6.3", "gnu_sh", "Cygnus GCC 2.6.3 for sh-coff or sh-hms, 1995",
-                  _SH_GCC, ("cygnus-2.6.3", "gcc-2.6.3")),
+                  _SH_GCC, ("cygnus-2.6.3", "gcc-2.6.3"), headers=_GNU_SH2_HEADERS),
     ToolchainSpec("gnu_sh_2.7_96q3", "gnu_sh", "Cygnus GCC 2.7-96Q3 for sh-coff, 1996", _SH_GCC,
-                  ("cygnus-2.7-96q3",)),
+                  ("cygnus-2.7-96q3",), headers=_GNU_SH2_HEADERS),
     ToolchainSpec("gnu_sh_2.9_990407", "gnu_sh", "GCC 2.9-SYSDEV-sh4p2_final-990407 for sh-elf",
-                  _katana_gcc(f"{_KATANA_R10}/Gnu", "990407"), ("Tools/DreamCast",)),
+                  _katana_gcc(f"{_KATANA_R10}/Gnu", "990407"), ("Tools/DreamCast",), headers=_GNU_SH4_HEADERS),
     ToolchainSpec("gnu_sh_2.9_991007", "gnu_sh", "GCC 2.9-SYSDEV-sh4p2_final-991007 for sh-elf",
-                  _katana_gcc(f"{_KATANA_R9}/UtlDevGnu", "991007"), ("Tools/DreamCast",)),
+                  _katana_gcc(f"{_KATANA_R9}/UtlDevGnu", "991007"), ("Tools/DreamCast",), headers=_GNU_SH4_HEADERS),
     *(_ps2(*build.split("-")) for build in (
         "2.3-991202", "2.3.3-000906", "2.4-001213", "3.0-011126", "3.0.1-020123", "3.0.3-020716",
         "3.0b22-020926", "3.0b38-030307", "3.0.1b44-030325", "3.0.1b51-030512", "3.0b50-030527",
@@ -188,8 +189,7 @@ _SPECS = (
     # 20764 was archived without its C library headers; those of 20353 are for the same compiler.
     _xenon("16.00", "11886", "XDK 20353 and 20764, 2010", "20764.6", "20353"),
 )  # fmt: skip
-_HEADERS = {"shc": _SHC_HEADERS, "gnu_sh": _GNU_SH_HEADERS}
 CATALOGUE = {
-    spec.compiler_id: replace(spec, headers=_HEADERS.get(spec.family, spec.headers))
+    spec.compiler_id: replace(spec, headers=_SHC_HEADERS) if spec.family == "shc" else spec
     for spec in _SPECS
 }
