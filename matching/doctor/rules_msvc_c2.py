@@ -88,15 +88,17 @@ def _priority(seen: Evidence, fn: TypedFunction) -> Finding:
         return None
     weights = _weights(fn)
     ranked = sorted(weights, key=lambda n: -weights[n])
-    if len(ranked) < 2:
-        return None
-    original = {n: i for i, n in enumerate(dict.fromkeys([*fn.locals, *weights]))}
+    # Repeated literals contribute to the ranking but have no declaration order.
+    original = {n: i for i, n in enumerate(fn.locals)}
+    declared = [n for n in ranked if n in original]
     pairs = []
-    for a, b in zip(ranked, ranked[1:]):
+    for a, b in zip(declared, declared[1:]):
         if weights[a] == weights[b]:
             pairs.append(f"{a} tied with {b}")
         elif original[a] > original[b]:
             pairs.append(f"{a} ahead of {b} (inverted declaration order)")
+    if not pairs:
+        return None
     ranking = ", ".join(f"{n}={weights[n]}" for n in ranked[:8])
     return .64, "loop-weighted priority: " + ranking + ". " + ", ".join(pairs[:4])
 

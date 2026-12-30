@@ -77,16 +77,19 @@ def _live_ins(code: ColdCode) -> tuple[str, ...]:
 
 def _recover(image):
     recovery = _Recovery(image)
+    sigs = recover_signatures(recovery.functions, recovery.summaries)
     votes = defaultdict(set)
     for summary in recovery.summaries.values():
         for call in summary.calls:
             if call.cleaned is not None:
                 votes[call.target].add(call.cleaned)
-    sigs = recover_signatures(recovery.functions, recovery.summaries)
+            # A frame teardown can discard arguments without an explicit caller cleanup.
+            sig = sigs.get(call.target)
+            if sig and sig.convention == CDECL and 4 * call.pushed > sig.stack_bytes:
+                votes[call.target].update((sig.stack_bytes, 4 * call.pushed))
     return {
         va: CalleeProto(sig.convention, sig.stack_bytes, _RET.get(sig.returns, sig.returns),
-                        len(votes[va]) > 1, _live_ins(recovery.functions[va]),
-                        sig.exact_bytes or votes[va] == {sig.stack_bytes})
+                        len(votes[va]) > 1, _live_ins(recovery.functions[va]), sig.exact_bytes)
         for va, sig in sigs.items()
     }
 

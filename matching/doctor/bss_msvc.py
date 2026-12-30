@@ -116,7 +116,11 @@ def predict_msvc_bss_order(decls: Sequence[BssDecl], *, compiler: str, c_mode: b
 
     offsets, cursor, gaps = {}, 0, []
     for _, _, decl in sorted(shared):
-        align = max(decl.alignment, 8 if decl.size >= 64 else min(4, 1 << (decl.size - 1).bit_length()))
+        if decl.size == 8:
+            # Assume a scalar unless the caller supplies an aggregate's alignment.
+            align = 8 if decl.alignment == 1 else decl.alignment
+        else:
+            align = max(decl.alignment, 8 if decl.size >= 64 else min(4, 1 << (decl.size - 1).bit_length()))
         # VC14 fills alignment holes with later definitions that fit.
         for i, (start, end) in enumerate(gaps):
             if start % align == 0 and start + decl.size <= end:

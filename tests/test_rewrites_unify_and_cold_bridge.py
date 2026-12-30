@@ -51,6 +51,57 @@ def test_pf32_unsafe_merge_or_move(rule, body):
     assert not _variants(rule, "int f(int p){" + body + "return p;}")
 
 
+@pytest.mark.plant
+@pytest.mark.parametrize("label", ["case B:", "default:", "entry:"])
+@pytest.mark.parametrize("body", ["if(a) {} if(b) return 7;", "if(a) if(b) {} return 7;"])
+def test_guard_merge_keeps_controlled_labels(label, body):
+    source = "int f(int x,int a,int b){switch(x){case A: " + body.format(label) + " break;} return 0;}"
+    assert not _variants(guard_merge, source)
+
+
+@pytest.mark.plant
+def test_guard_merge_skips_goto():
+    assert not _variants(guard_merge, "int f(int a,int b){goto L; L: if(a){if(b)return 7;}return 0;}")
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("source", [
+    "int f(int x){ if(x>0) return 1; return 1; }",
+    "int f(int x){ if(x>0) return x + 1; return x+1; }",
+])
+def test_return_unify_does_not_introduce_identical_arms(source):
+    assert not lint_source(source, policy=STRICT).bans
+    for variant in _variants(return_unify, source):
+        assert not lint_source(variant, policy=STRICT).bans
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("body", ["if(a)return a;return b;", "int rv; if(a)rv=a;else rv=b;return rv;"])
+def test_return_unify_filters_strict_bans_in_both_directions(body):
+    source = "int f(int a,int b){" + body + "}"
+    assert _variants(return_unify, source)
+    assert not _variants(return_unify, "/* unapproved comment */ " + source)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("prefix,condition", [
+    ("reg(&a);", "(*fp)()"), ("", "(*fp)()"), ("", "ops[i]()"), ("reg(&a);", "flag"), ("reg(&(a));", "flag"),
+])
+def test_return_unify_preserves_default_read(prefix, condition):
+    source = "int f(int a){" + prefix + " if (" + condition + ") return 1; return a; }"
+    variants = _variants(return_unify, source)
+    assert len(variants) == 1 and "else rv = (a);" in variants[0]
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("inner", ["Inner(); ~Inner();", "Unknown value;", "P cycle;"])
+def test_scope_narrow_requires_trivial_fields(inner):
+    source = ("struct Inner {" + inner + "}; struct P { Inner m; int x; }; "
+              "int f(int a){P p; if(a){p.x=a;return p.x;}return 0;}")
+    assert not _variants(block_scope_narrow, source)
+    assert _variants(block_scope_narrow, source.replace(inner, "int value;"))
+
+
 _CASES = [
     (return_unify, "int f(int x,int y){if(x>y)return x+y; if(x==y)return x;return y;}",
      "int f(int x,int y){int rv; if(x>y)rv=x+y;else if(x==y)rv=x;else rv=y;return rv;}"),
@@ -100,6 +151,27 @@ def test_pf34_conflicting_cleanups_preserve_all_arguments():
     body, decls = resolve_unresolved_calls(source, "f", tables, set())
     assert body == source.replace("sub_401040", "helperCall1")
     assert "__cdecl helperCall1(...)" in decls[0]
+
+
+@pytest.mark.plant
+def test_leave_cleanup_preserves_variadic_arguments():
+    # The first call cleans four bytes explicitly. The second leaves both pushes to leave.
+    image = _image("558bec 6a01 e836000000 83c404 6a02 6a01 e82a000000 c9c3", "8b442404 c3")
+    tables = IndexedNames({}, {}, image, PeTables()).tables
+    proto = tables.cold_callees[0x401040]
+    assert proto.convention == "__cdecl" and proto.stack_bytes == 4
+    assert proto.variadic and not proto.can_trim
+    body, decls = resolve_unresolved_calls("{return sub_401040(fmt, arg2);}", "f", tables, set())
+    assert body == "{return helperCall1(fmt, arg2);}"
+    assert "__cdecl helperCall1(...)" in decls[0]
+
+
+def test_cdecl_cleanup_alone_cannot_prove_arity():
+    image = _image("6a01 e839000000 83c404 c3", "8b442404 c3")
+    tables = IndexedNames({}, {}, image, PeTables()).tables
+    assert not tables.cold_callees[0x401040].can_trim
+    body, _ = resolve_unresolved_calls("{return sub_401040(fmt, arg2);}", "f", tables, set())
+    assert body == "{return helperCall1(fmt, arg2);}"
 
 
 def test_exact_callee_and_cache():

@@ -57,18 +57,21 @@ def _fixture():
     return decls, "\n".join(source)
 
 
-@pytest.mark.parametrize("compiler,version", [
-    ("msvc7.0", "13.00.9466"), ("msvc7.1", "13.10.3077"), ("msvc14.44", "19.44."),
-])
-@pytest.mark.parametrize("c_mode", [True, False], ids=["TC", "TP"])
-def test_compiled_layout(compiler, version, c_mode):
-    decls, source = _fixture()
+def _compile(source, compiler, c_mode):
     with TemporaryDirectory() as temp:
         Path(temp, "unit.c").write_text(source, encoding="ascii")
         run = subprocess.run([_cl(compiler), "/TC" if c_mode else "/TP", "/Od", "/c", "unit.c"],
                              cwd=temp, capture_output=True, check=True)
+        version = {"msvc7.0": "13.00.9466", "msvc7.1": "13.10.3077", "msvc14.44": "19.44."}[compiler]
         assert version.encode() in run.stderr + run.stdout
-        unit = parse_coff_object(Path(temp, "unit.obj").read_bytes())
+        return parse_coff_object(Path(temp, "unit.obj").read_bytes())
+
+
+@pytest.mark.parametrize("compiler", ["msvc7.0", "msvc7.1", "msvc14.44"])
+@pytest.mark.parametrize("c_mode", [True, False], ids=["TC", "TP"])
+def test_compiled_layout(compiler, c_mode):
+    decls, source = _fixture()
+    unit = _compile(source, compiler, c_mode)
     actual, common, comdat = [], set(), []
     for sym in unit.symbols:
         match = re.fullmatch(r"[_?]((?:item|counter)\d+)(?:@.*)?", sym.name)
@@ -91,6 +94,26 @@ def test_compiled_layout(compiler, version, c_mode):
     assert len({section for section, _ in comdat}) == len(comdat)
     assert tuple(n for _, n in sorted(comdat)) == predicted.comdat
     assert sorted(actual) == [(predicted.offsets[n], n) for n in predicted.order]
+
+
+@pytest.mark.parametrize("compiler", ["msvc7.0", "msvc7.1", "msvc14.44"])
+@pytest.mark.parametrize("c_mode", [True, False], ids=["TC", "TP"])
+def test_compiled_wide_scalars(compiler, c_mode):
+    # The VC7 bucket order matches declaration order. Only VC14 backfills the gap at 4.
+    source = ("static int b; static double wide; static int tail; static __int64 wide2; static int a; "
+              "double read(void){return b+wide+tail+wide2+a;}")
+    decls = [BssDecl("b"), BssDecl("wide", 8), BssDecl("tail"), BssDecl("wide2", 8), BssDecl("a")]
+    unit = _compile(source, compiler, c_mode)
+    actual = {sym.name[1:].partition("@")[0]: sym.offset for sym in unit.symbols
+              if sym.section == ".bss" and sym.name.startswith(("_", "?"))}
+    offsets = (0, 8, 4, 16, 24) if compiler == "msvc14.44" else (0, 8, 16, 24, 32)
+    assert actual == dict(zip((d.name for d in decls), offsets, strict=True))
+    assert predict_msvc_bss_order(decls, compiler=compiler, c_mode=c_mode, pch=False).offsets == actual
+
+
+def test_eight_byte_aggregate_keeps_explicit_alignment():
+    decls = [BssDecl("b"), BssDecl("wide", 8, alignment=4)]
+    assert predict_msvc_bss_order(decls, **VC7).offsets == {"b": 0, "wide": 4}
 
 
 @pytest.mark.plant
@@ -194,6 +217,15 @@ def test_priorities():
     nested = "int f(int n){int a; int b; a=1; while(n){while(n--) b+=b;} return a;}"
     result = _find(_report(saved_reg_diff=("+ebp",)), nested)["reg_priority_weight"]
     assert "b=128" in result and "inverted" in result
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("source", [
+    "int f(int x){return 10+10+x;}",
+    "int f(int x,int y){return x+x+y;}",
+])
+def test_priority_needs_a_declared_tie_or_inversion(source):
+    assert "reg_priority_weight" not in _find(_report(saved_reg_diff=("-esi",)), source)
 
 
 def test_frame():
