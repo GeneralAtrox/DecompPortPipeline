@@ -12,13 +12,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator, Sequence
 
+from core.wave.lint_gate import check_source_lint
 from formats import FormatError, ObjectUnit, load_object
 from matching.doctor import rewrites_flow
 from matching.cxx_source import Edit, SourceError
 from matching.cxx_types import TypedFunction
 from matching.fast_verify import verify_slice
-from matching.multi_ver import CompileJob, run_compiler, verify_builds
+from matching.multi_ver import CompileError, CompileJob, run_compiler, verify_builds
 from modes.mode_a.lint import LintPolicy, lint_source
+from modes.mode_a.rename_locals import PLACEHOLDER, rename_placeholder_locals
 
 MAX_TRIALS = 64
 _TRUTH = {
@@ -59,6 +61,29 @@ def other_function(before: ObjectUnit, after: ObjectUnit) -> str | None:
     return None
 
 
+def _sections(unit: ObjectUnit, executable: bool) -> list[tuple]:
+    return [
+        (s.index, s.name, s.size, s.data, unit.relocs_by_section.get(s.index, ()))
+        for s in unit.sections if s.executable == executable
+    ]
+
+
+def _symbols(unit: ObjectUnit, functions: bool) -> list[tuple]:
+    return [
+        (s.name, s.section_index, s.offset, s.size)
+        for s in unit.symbols if s.is_function == functions
+    ]
+
+
+def noncode_mismatch(before: ObjectUnit, after: ObjectUnit) -> str | None:
+    """Zero-filled storage can change owners even when no section bytes change."""
+    if _sections(before, False) != _sections(after, False):
+        return "non-executable sections"
+    if _symbols(before, False) != _symbols(after, False):
+        return "non-function symbols"
+    return None
+
+
 def builds_verifier(jobs: Sequence[CompileJob], before: str | None = None) -> Verifier:
     """Compiles a source for every build. One build that differs, or does not compile, is a no.
 
@@ -76,7 +101,11 @@ def builds_verifier(jobs: Sequence[CompileJob], before: str | None = None) -> Ve
 
         def keep(job: CompileJob, text: bytes, folder: Path) -> Path:
             path = run_compiler(job, text, folder)
-            units[job.key(text)] = load_object(path, job.build_id)
+            unit = load_object(path, job.build_id)
+            # Check storage before the target slice can short-circuit on a changed relocation.
+            if first and (reason := noncode_mismatch(first[job.build_id], unit)):
+                raise CompileError(reason)
+            units[job.key(text)] = unit
             return path
 
         # Without a memo: it remembers one function's verdict, and all of them are asked for.
@@ -95,7 +124,12 @@ def builds_verifier(jobs: Sequence[CompileJob], before: str | None = None) -> Ve
         if not first:
             first.update(units)
         try:
-            return all(other_function(first[build], unit) is None for build, unit in units.items())
+            return all(
+                other_function(first[build], unit) is None
+                and _sections(first[build], True) == _sections(unit, True)
+                and _symbols(first[build], True) == _symbols(unit, True)
+                for build, unit in units.items()
+            )
         except FormatError:
             return False
 
@@ -171,10 +205,10 @@ def _min_and_max(fn: TypedFunction) -> Iterator[tuple[str, list[Edit]]]:
                 yield "minmax", [fn.edit(node.lo, node.hi, f"{name}({one}, {two})")]
 
 
-_RULES = (_without_self, _truth_words, _min_and_max, _without_casts)
+_RULES = (_without_self, _truth_words, _min_and_max, _without_casts, rename_placeholder_locals)
 
 
-def _weight(source: str, policy: LintPolicy) -> tuple[int, int, int]:
+def _weight(source: str, policy: LintPolicy) -> tuple[int, ...]:
     """Less is cleaner: what the lint refuses, casts and `self`, and then the text's length. A
     truth value counts as cleaner than a number, though it is longer."""
     try:
@@ -184,7 +218,9 @@ def _weight(source: str, policy: LintPolicy) -> tuple[int, int, int]:
     casts = len(re.findall(r"\(\s*(?:const\s+)?[A-Za-z_]\w*(?:\s+\w+)?\s*\**\s*\)\s*[\w(&*]", source))
     aliases = len(re.findall(r"\bself\b", source))
     numbers = len(re.findall(r"(?:\breturn|[^=!<>]=)\s*[01]\s*;", source))
-    return len(findings), casts + aliases + numbers, len(source.split())
+    # Review lint groups hits by line and reason. Two placeholders can share a hit.
+    return (len(findings), len(check_source_lint(source)), len(PLACEHOLDER.findall(source)),
+            casts + aliases + numbers, len(source.split()))
 
 
 def clean_up(
