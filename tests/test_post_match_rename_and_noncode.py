@@ -1,5 +1,6 @@
 """Real object checks for post-match local renaming. No target execution or model calls."""
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -25,6 +26,24 @@ def vc():
     if not tc:
         pytest.skip("MSVC 6.5 unavailable")
     return CompilerBackend(tc, ("/nologo", "/TC", "/O2", "/c", "{src}", "/Fo{obj}"), "work.c")
+
+
+@pytest.fixture
+def cc(name, request):
+    if name == "msvc6.5_sp5":
+        yield request.getfixturevalue("vc")
+        return
+    driver, reason = drivers.find_compiler(name)
+    if not driver:
+        pytest.skip(reason)
+    if driver.family == "shc":
+        yield CompilerBackend(Toolchain(driver.files), compile_flags(driver.dreamcast_flags(), "shc"))
+        return
+    with drivers.staged(driver) as stage:
+        env = stage.environment()
+        tools = Toolchain(tuple(Path(env["PATH"]) / p.name for p in driver.files))
+        yield CompilerBackend(tools, ("-m2", "-mb", "-O2", "-c", "{src}", "-o", "{obj}"),
+                              "work.c", env=env)
 
 
 def job(cc, source, build="A", function="f"):
@@ -71,15 +90,68 @@ def test_symbol_only_swap_and_noncode_sections(vc):
     assert noncode_mismatch(unit, changed) == "non-function symbols"
     data = next(s for s in unit.sections if s.name == ".data")
     for section in (replace(data, name=".other"), replace(data, size=data.size + 1),
+                    replace(data, readonly=True), replace(data, bss=True), replace(data, is_comdat=True),
+                    replace(data, associated_with=1), replace(data, coff_selection=2),
                     replace(data, data=b"X" + data.data[1:])):
         assert noncode_mismatch(unit, replace(unit, sections=tuple(
             section if s == data else s for s in unit.sections)))
+    for attr in ({"is_weak": True}, {"weak_default": "_right"}, {"is_comdat": True}):
+        assert noncode_mismatch(unit, replace(unit, symbols=tuple(
+            replace(s, **attr) if s == objects[0] else s for s in unit.symbols)))
     assert unit.relocs_by_section[data.index]
     assert noncode_mismatch(unit, replace(unit, relocs_by_section={}))
     # No code relocation refers to either global. Only the data relocation changes.
     forced = source.replace("&left", "&right")
     assert other_function(unit, vc.compile_one(forced)) is None
     assert not builds_verifier([job(vc, source)], before=source)(forced)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("name", ["msvc6.5_sp5", "gnu_sh_2.9_990407"])
+def test_linkage_change(cc):
+    source = "static int g = 5; int f(void) { return g; }\n"
+    changed = source.removeprefix("static ")
+    before, after = map(cc.compile_one, (source, changed))
+    assert [next(s.storage_class for s in u.symbols if s.name in ("g", "_g"))
+            for u in (before, after)] == ["static", "external"]
+    assert noncode_mismatch(before, after) == "non-function symbols"
+    verify = builds_verifier([job(cc, source)])
+    assert verify(source) and not verify(changed)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("name", ["gnu_sh_2.9_990407"])
+def test_alignment_change(cc):
+    source = "int g __attribute__((aligned(4))) = 5; int f(void) { return g; }\n"
+    changed = source.replace("aligned(4)", "aligned(16)")
+    before, after = map(cc.compile_one, (source, changed))
+    assert [next(s.alignment for s in u.sections if s.name == ".data")
+            for u in (before, after)] == [4, 16]
+    assert noncode_mismatch(before, after) == "non-executable sections"
+    verify = builds_verifier([job(cc, source)])
+    assert verify(source) and not verify(changed)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("name", ["gnu_sh_2.7_96q3"])
+def test_sh_coff_table_in_code(cc):
+    source = "static const short t[4] = {1,2,3,4}; int f(int i) { return t[i]; }\n"
+    changed = source.replace("3,4", "9,4")
+    before, after = map(cc.compile_one, (source, changed))
+    assert before.text_data and before.text_data == after.text_data
+    assert before.slice_symbol("f").raw_bytes == after.slice_symbol("f").raw_bytes
+    assert noncode_mismatch(before, after) == "data in executable sections"
+    verify = builds_verifier([job(cc, source)])
+    assert verify(source) and not verify(changed)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("name", ["shc_5.1_r04"])
+def test_sysrof_uninitialized_range(cc):
+    unit = cc.compile_one("int g = 5; int f(void) { return g; }\n")
+    data = next(s for s in unit.sections if s.name == ".data")
+    changed = replace(unit, holes={**unit.holes, data.index: ((1, 4),)})
+    assert noncode_mismatch(unit, changed) == "non-executable sections"
 
 
 @pytest.mark.plant
@@ -130,10 +202,59 @@ def test_plant_rename_never_emits_lint_banned_stem(stem):
 
 
 @pytest.mark.parametrize("decl", ["static int", "extern int", "register int", "typedef int",
+                                  "__asm__", "_asm",
                                   "__declspec(align(8)) int", "int __attribute__((unused))",
                                   "[[maybe_unused]] int", "int\n#ifdef OPT\nstatic\n#endif\n"])
 def test_excluded_declarations(decl):
     assert not proposals(f"int f() {{ {decl} v1; return 1; }}")
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("shadow", [
+    "if (0) static int *v1;", "if (0) {} else extern int *v1;", "while (0) register int *v1;",
+    "{ static *v1; use(v1); }", "{ extern *v1; use(v1); }", "{ register *v1 = 0; use(v1); }",
+    "{ static *const volatile *v1; }", "if (int *v1 = get_p()) use(v1);",
+    "while (int *v1 = get_p()) use(v1);", "switch (int v1 = get_i()) { default: break; }",
+    "for (int *v1 = get_p(); v1; ++v1) use(v1);", "try {} catch (Err &v1) { use(v1); }",
+])
+def test_shadowed_placeholder(shadow):
+    assert not proposals(f"int f(int v1) {{ {shadow} return v1; }}")
+
+
+def test_pointer_use_after_expression_keyword():
+    source = "int f(int *v1) { return *v1 + sizeof *v1; }"
+    assert proposals(source) == [source.replace("v1", "ptr")]
+
+
+def test_constructor_initializer_target(vc):
+    header = SealedText.of("hit.h", "struct Hit { int result; Hit(int); };\n")
+    cc = replace(vc, flags=tuple("/TP" if f == "/TC" else f for f in vc.flags), sealed_files=(header,))
+    source = '#include "hit.h"\nHit::Hit(int result) : result(result) {}\n'
+    expected = '#include "hit.h"\nHit::Hit(int input) : result(input) {}\n'
+    assert proposals(source, "Hit::Hit") == [expected]
+    verify = builds_verifier([job(cc, source, function=r"\?0Hit")])
+    assert clean_up(source, "Hit::Hit", verify).source == expected
+
+
+def test_braced_initializer_before_constructor_body():
+    source = "Hit::Hit(int result) : flags(0), result{result} { use(result); }"
+    expected = "Hit::Hit(int input) : flags(0), result{input} { use(input); }"
+    assert proposals(source, "Hit::Hit") == [expected]
+
+
+def test_multibuild_local_declarations(vc):
+    a = replace(vc, flags=("/DBUILD_A", *vc.flags))
+    source = ("int f(int x) {\n#ifdef BUILD_A\n int v1 = x + 1;\n#else\n int v1 = x + 2;\n"
+              "#endif\n return v1; }\n")
+    jobs = job(a, source), job(vc, source, "B")
+    assert jobs[0].target.raw_bytes != jobs[1].target.raw_bytes
+    expected = source.replace("v1", "val")
+    assert proposals(source) == [expected]
+    assert clean_up(source, "f", builds_verifier(jobs)).source == expected
+    assert not proposals(source.replace("int v1 = x + 2", "static int v1 = 2"))
+    assert not proposals(source.replace("#else", "#endif\n#ifdef BUILD_B"))
+    assert not proposals(source.replace("#else", "#else\n use(v1);"))
+    assert not proposals(source.replace("int v1 = x + 2;", "{ int v1 = x + 2; }"))
 
 
 def test_inference_and_token_boundaries():
@@ -162,19 +283,7 @@ SOURCE = """int f(int x) {
 
 
 @pytest.mark.parametrize("name", ["msvc6.5_sp5", "shc_5.1_r04", "gnu_sh_2.7_96q3"])
-def test_real_lint_gate(name, request):
-    if name == "msvc6.5_sp5":
-        cc = request.getfixturevalue("vc")
-    else:
-        driver, reason = drivers.find_compiler(name)
-        if not driver:
-            pytest.skip(reason)
-        if driver.family == "shc":
-            cc = CompilerBackend(Toolchain(driver.files), compile_flags(driver.dreamcast_flags(), "shc"))
-        else:
-            tools = str(driver.files[0].parent)
-            cc = CompilerBackend(Toolchain(driver.files), ("-m2", "-mb", "-O2", "-c", "{src}", "-o", "{obj}"),
-                                 "work.c", env={"GCC_EXEC_PREFIX": tools + "\\", "PATH": tools})
+def test_real_lint_gate(cc):
     build = job(cc, SOURCE)
     gate = CheckResult(1.0, verified=True, cfg_matches=True)
     assert apply_lint_gate(gate, SOURCE.encode()).lint_rejected

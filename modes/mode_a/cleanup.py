@@ -63,15 +63,26 @@ def other_function(before: ObjectUnit, after: ObjectUnit) -> str | None:
 
 def _sections(unit: ObjectUnit, executable: bool) -> list[tuple]:
     return [
-        (s.index, s.name, s.size, s.data, unit.relocs_by_section.get(s.index, ()))
+        (s.index, s.name, s.size, s.alignment, s.readonly, s.bss, s.is_comdat,
+         s.associated_with, s.coff_selection, s.data, unit.relocs_by_section.get(s.index, ()),
+         getattr(unit, "holes", {}).get(s.index, ()))
         for s in unit.sections if s.executable == executable
     ]
 
 
 def _symbols(unit: ObjectUnit, functions: bool) -> list[tuple]:
     return [
-        (s.name, s.section_index, s.offset, s.size)
+        (s.name, s.section_index, s.offset, s.size, s.storage_class,
+         s.is_comdat, s.is_weak, s.weak_default)
         for s in unit.symbols if s.is_function == functions
+    ]
+
+
+def _text_data(unit: ObjectUnit) -> list[tuple]:
+    """SH-COFF can store read-only tables alongside the instructions."""
+    return [
+        (s.index, a, b, s.read(a, b - a))
+        for s in unit.sections for a, b in getattr(unit, "text_data", {}).get(s.index, ())
     ]
 
 
@@ -81,6 +92,8 @@ def noncode_mismatch(before: ObjectUnit, after: ObjectUnit) -> str | None:
         return "non-executable sections"
     if _symbols(before, False) != _symbols(after, False):
         return "non-function symbols"
+    if _text_data(before) != _text_data(after):
+        return "data in executable sections"
     return None
 
 
