@@ -24,7 +24,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from arch import get_adapter
-from core.headers.members import KEYWORDS
+from core.headers.parse import declarator_names, without_comments
 from core.ram_brake import RamBrake
 from core.schema import PAD_NAME, ChangeEvidence, HeaderChangeRequest
 from matching.cxx_source import SourceError
@@ -64,29 +64,96 @@ def eligible_backend(backend: Backend) -> bool:
     return major == 12 or major == 13 and minor in (0, 10)
 
 
-def _copies(source: str, symbol: str, gap: int) -> tuple[str, list[str]]:
+_INCLUDE = re.compile(r'(?m)^[ \t]*#[ \t]*include[ \t]*[<"]([^">\n]+)[>"][^\n]*')
+_GUARD = re.compile(r"\s*#\s*ifndef\s+(\w+)\s*#\s*define\s+\1\b[^\n]*\n(.*)^\s*#\s*endif\s*", re.M | re.S)
+
+
+def inline_sealed(source: str, backend: Backend) -> str:
+    """Open sealed headers at the include site. Keep external headers for the compiler."""
+    headers = {h.name: h for h in getattr(backend, "sealed_files", ())}
+    seen = set()
+
+    def expand(match):
+        name = match[1]
+        if name not in headers:
+            return match[0]
+        if name in seen:
+            return ""
+        seen.add(name)
+        text = without_comments(headers[name].data.decode("utf-8", "surrogateescape"))
+        text = re.sub(r"(?m)^[ \t]*#[ \t]*pragma[ \t]+once\b[^\n]*", "", text)
+        guard = _GUARD.fullmatch(text)
+        return _INCLUDE.sub(expand, guard[2] if guard else text)
+
+    return _INCLUDE.sub(expand, source) if headers else source
+
+
+def _c_names(fn):
+    """File-scope declarators, excluding parameter lists, external type uses and initializers."""
+    names, start, at = {fn.name}, 0, 0
+    while at < len(fn.toks):
+        word = fn.word(at)
+        if word in ("struct", "union", "enum"):
+            tag = at + 1
+            body = tag + (fn.toks[tag].kind == "name")
+            if fn.word(body) in ("{", ";"):
+                if body != tag:
+                    names.add(fn.word(tag))
+                if fn.word(body) == "{":
+                    if word == "enum":
+                        names.update(fn.word(lo) for lo, hi in fn.split(body + 1, fn.close[body], ",") if lo < hi)
+                    start = at = fn.step(body)
+                    continue
+        if word == "=":
+            while fn.word(at) not in ("", ",", ";"):
+                at = fn.step(at)
+            continue
+        if word == "(" and at > start and fn.toks[at - 1].kind == "name" and fn.word(at + 1) != "*":
+            if fn.word(fn.step(at)) in (";", "{", ","):
+                names.add(fn.word(at - 1))
+        if word == ";":
+            names.update(declarator_names(fn.span(start, at)))
+            start = at + 1
+        if word == "{" and fn.word(at - 1) == ")":
+            start = fn.step(at)
+        at = fn.step(at)
+    return names
+
+
+def _copies(source: str, symbol: str, gap: int, cpp: bool = False) -> tuple[str, list[str]]:
     """Clone the declarations too. Sharing globals would freeze their symbol numbers."""
+    includes = [m[0] for m in _INCLUDE.finditer(source)]
+    source = _INCLUDE.sub("", source)
     fn = find_function(source, symbol)
-    keywords = KEYWORDS | set("break case continue default do goto switch try catch asm".split())
-    names = {fn.name}
-    depth = 0
-    for token in fn.toks:
-        if not depth and token.kind == "name" and token.text not in keywords:
-            names.add(token.text)
-        depth += (token.text == "{") - (token.text == "}")
+    # C linkage crosses namespaces. Unwrap linkage blocks, including __cplusplus guards in C.
+    edits = []
+    for i, token in enumerate(fn.toks):
+        if token.text == "extern" and fn.word(i + 1) == '"C"':
+            if fn.word(i + 2) == "{":
+                edits += [fn.edit(i, i + 3, ""), fn.edit(fn.close[i + 2], fn.step(i + 2), "")]
+            else:
+                edits.append(fn.edit(i, i + 2, "extern"))
+    if edits:
+        source = fn.with_edits(edits) or source
+        fn = find_function(source, symbol)
+    names = set() if cpp else _c_names(fn)
     pieces, start = [], 0
     for token in fn.toks:
         if token.kind == "name" and token.text in names:
             pieces.append(source[start:token.start])
             start = token.start
     pieces.append(source[start:])
-    copies, symbols = [], []
+    copies, symbols = includes, []
     for i in range(CYCLE):
         prefix = f"_dp_copy{i}_"
         if i and gap:
             copies.append(f"struct _dp_gap{i};")
-        copies.append(prefix.join(pieces))
-        symbols.append(prefix + fn.name)
+        if cpp:
+            copies.append(f"namespace _dp_copy{i} {{\n{source}\n}}")
+            symbols.append(rf"{re.escape(fn.name)}@(?:[^@]+@)*_dp_copy{i}")
+        else:
+            copies.append(prefix.join(pieces))
+            symbols.append(prefix + fn.name)
     return "\n".join(copies), symbols
 
 
@@ -98,13 +165,14 @@ def is_mod64_sensitive(source: str, backend: Backend, symbol: str) -> bool:
     if isinstance(backend, CompilerBackend):
         if "/Gy" not in backend.flags or "/Gy-" in backend.flags:
             batch = replace(backend, flags=(*backend.flags, "/Gy"), invocations=0)
-        # A guarded header shared across copies would freeze all its globals.
-        for header in backend.sealed_files:
-            pattern = rf'(?m)^[ \t]*#[ \t]*include[ \t]*"{re.escape(header.name)}"[ \t]*$'
-            source = re.sub(pattern, lambda _: header.data.decode("utf-8", "surrogateescape"), source)
+        source = inline_sealed(source, backend)
+    cpp = isinstance(backend, CompilerBackend) and Path(backend.source_name).suffix.lower() != ".c"
+    for flag in getattr(backend, "flags", ()):
+        if flag in ("/TC", "-TC", "/TP", "-TP"):
+            cpp = flag.endswith("P")
     try:
         for gap in (0, 1):
-            text, names = _copies(source, symbol, gap)
+            text, names = _copies(source, symbol, gap, cpp)
             RamBrake().admit()
             unit = batch.compile_one(text)
             codes = set()
@@ -218,9 +286,6 @@ def _request(site: PaddingSite, padding: int, lines: Sequence[str]) -> HeaderCha
     )  # fmt: skip
 
 
-# --- with a compiler --------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class BuildProbe:
     """One build: its compiler, its target, its own source text with its headers in it, and how
@@ -242,8 +307,8 @@ def with_padding(source: str, count: int, symbol: str, target_type: str | None =
     place = fn.class_body(target_type)
     if place is None:
         raise SourceError(f"the source does not define {target_type}")
-    at = place[0]
-    while at and fn.word(at - 1) not in (";", "}"):
+    at = place[0] - 1
+    while at and fn.word(at - 1) not in (";", "}", "{"):
         at -= 1
     start = fn.toks[at].start
     return f"{source[:start]}{text}\n{source[start:]}" if text else source
@@ -267,27 +332,39 @@ def probe_residues(probe: BuildProbe, target_type: str | None = None) -> frozens
     return frozenset(found)
 
 
+SiblingGoal = tuple[str, MatchGoal] | BuildProbe
+
+
 @dataclass(frozen=True)
 class SiblingGuard:
-    """Each pair identifies the build and a sibling already matched in that translation unit."""
+    """Pairs share the candidate TU. Single-function waves supply the sibling's own probe."""
 
-    goals: Sequence[tuple[str, MatchGoal]]
+    goals: Sequence[SiblingGoal]
 
-    def accepts(self, probe: BuildProbe, source: str) -> bool:
-        return all(judge_alone(probe.backend, goal, source).verified
-                   for build, goal in self.goals if build == probe.build_id)
+    def accepts(self, probe: BuildProbe, count: int, target_type: str | None) -> bool:
+        for sibling in self.goals:
+            if isinstance(sibling, BuildProbe):
+                owner, build, goal = sibling, sibling.build_id, sibling.goal
+            else:
+                owner, (build, goal) = probe, sibling
+            if build != probe.build_id:
+                continue
+            text = with_padding(owner.source, count, owner.goal.symbol, target_type)
+            if not judge_alone(owner.backend, goal, text).verified:
+                return False
+        return True
 
 
 def solve_builds(
     probes: Sequence[BuildProbe], site: PaddingSite | None = None, target_type: str | None = None,
-    sibling_goals: Sequence[tuple[str, MatchGoal]] = (),
+    sibling_goals: Sequence[SiblingGoal] = (),
 ) -> WindowSolution:
     """Probe every build, solve, and compile the solution alone in each build. What a compile
     refutes is struck out, so nothing is returned as solvable that was not seen to match."""
     if len({probe.build_id for probe in probes}) != len(probes):
         raise ValueError("two probes have the same build id")
     offsets = {probe.build_id: probe.base_offset for probe in probes}
-    if any(build not in offsets for build, _ in sibling_goals):
+    if any((g.build_id if isinstance(g, BuildProbe) else g[0]) not in offsets for g in sibling_goals):
         raise ValueError("unknown sibling build")
     valid = {probe.build_id: probe_residues(probe, target_type) for probe in probes}
     if sibling_goals:
@@ -296,8 +373,7 @@ def solve_builds(
         for k in candidates:
             for probe in probes:
                 RamBrake().admit()
-                text = with_padding(probe.source, k, probe.goal.symbol, target_type)
-                if not guard.accepts(probe, text):
+                if not guard.accepts(probe, k, target_type):
                     valid[probe.build_id] -= {(probe.base_offset + k) % CYCLE}
                     break
     known, refuted = "\n".join(probe.source for probe in probes), set()

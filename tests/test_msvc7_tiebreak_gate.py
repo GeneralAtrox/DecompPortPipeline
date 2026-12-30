@@ -8,9 +8,10 @@ from unittest.mock import Mock
 import pytest
 
 from compilers.registry import load_registry
-from core.headers.requests import enqueue_request
+from core.headers.requests import enqueue_request, resolve_window
 from core.schema import PAD_NAME
 from core.wave.orch_attempts import AttemptLedger, AttemptRecord
+from core.wave.orch import Orchestrator
 from core.wave.orch_loop import Match, match_function
 from core.wave.orch_types import Candidate, FunctionTask, Hooks, LedgerEntry, OrchSettings, Prepared
 from core.worker.sandbox import CheckResult, SourceRefused, WorkerSandbox
@@ -172,7 +173,8 @@ def test_retry_tracks_sealed_context(work):
     task = FunctionTask("f", header_wave_id="same")
     prepared = Prepared(_PLAIN, "", "struct A;", "")
     check = CheckResult(.6)
-    hooks = Hooks(lambda _: prepared, lambda *_: check, worker=Mock(side_effect=AssertionError))
+    hooks = Hooks(lambda _: prepared, lambda *_: check, worker=Mock(side_effect=AssertionError),
+                  subtier_6d=Mock(return_value=None))
     match = Match(LedgerEntry("HEADER_REQUEST", .6, reason=request.request_id, padding_count=13),
                   best_source=_PLAIN.encode(), best_check=check)
     ledger = AttemptLedger(work)
@@ -183,12 +185,119 @@ def test_retry_tracks_sealed_context(work):
     assert not AttemptRecord.from_json(old).tie_window_blocked
     resume = AttemptLedger(work).resume(task, hooks)
     assert resume.or_from(Candidate(b"better", CheckResult(.7))).exhausted_6c
-    result = match_function(task, prepared, hooks, OrchSettings(), workspace=work,
-                            exhausted_6c=resume.exhausted_6c)
-    assert not result.entry.attempts
+    host = Orchestrator(hooks, work)
+    for _ in range(2):
+        result = host.run_wave([task], skip_calibrate=True).entries["f"]
+        assert not result.attempts and result.match_ratio == .6
     hooks.worker.assert_not_called()
+    hooks.subtier_6d.assert_not_called()
+    match_function(task, replace(prepared, starter="int f() { return 1; }"), hooks,
+                   OrchSettings(), workspace=work, start=resume.start,
+                   exhausted_6c=resume.exhausted_6c, exhausted_6d=resume.exhausted_6d)
+    hooks.subtier_6d.assert_called_once()
+    resolve_window(work, request.request_id, " ".join(f"class Descriptor{i};" for i in range(13)))
+    assert not ledger.resume(replace(task, header_wave_id="promoted"), hooks).exhausted_6c
+    assert not ledger.resume(task, replace(hooks, scope_keys=lambda _: {"b": "new"})).exhausted_6c
+    unknown = replace(task, header_wave_id="")
+    ledger.save(unknown, match, hooks)
+    assert not ledger.resume(unknown, hooks).exhausted_6c
     prepared = replace(prepared, lean_context="struct A; struct B;")
     assert not ledger.resume(task, hooks).exhausted_6c
+
+
+@pytest.mark.parametrize("mode", ["/TP", "/TC"])
+@pytest.mark.parametrize("case", ["enum", "guard", "external", "linkage"])
+def test_independent_declarations(work, mode, case):
+    backend = _backend("7.1", mode)
+    source = _WINDOW_SOURCE
+    if mode == "/TC":
+        source = source.replace("extern Item", "extern struct Item")
+    if case == "enum":
+        source = "enum Kind { KIND_A, KIND_B };\n" + source.replace("int i = 0", "int i = KIND_A")
+    elif case == "guard":
+        head, body = source.split("int f(int k)")
+        header = f"// sealed\n#pragma once\n#ifndef H\n#define H\n{head}\n#endif // H\n"
+        backend.sealed_files = (SealedText.of("lean_context.h", header),)
+        source = '#include "lean_context.h"\nint f(int k)' + body
+    elif case == "linkage":
+        source = '#ifdef __cplusplus\nextern "C" {\n#endif\n' + source + '#ifdef __cplusplus\n}\n#endif\n'
+    else:
+        (work / "project.h").write_text("typedef int ProjInt;\n")
+        backend.flags += ("-I" + str(work),)
+        source = "#include <project.h>\n" + source.replace("f(int k)", "f(ProjInt k)")
+    assert backend.compile_one(source)
+    _measure(backend, source, "f", True)
+
+
+@pytest.mark.parametrize("scope", ['extern "C"', "namespace Example"])
+def test_scoped_declarations(scope):
+    backend = _backend("7.1")
+    source = f"{scope} {{\n{_WINDOW_SOURCE}\n}}"
+    assert backend.compile_one(source)
+    _measure(backend, source, "f", True)
+
+
+@pytest.mark.parametrize("version", ["7.0", "7.1"])
+@pytest.mark.parametrize("sealed", [False, True])
+def test_vc7_window_proposal_at_definition(version, sealed, monkeypatch):
+    backend = _backend(version)
+    source = _WINDOW_SOURCE
+    goal = goal_of(backend.compile_one(with_padding(source, 13, "f", "Item")), "f")
+    if sealed:
+        head, body = source.split("int f(int k)")
+        backend.sealed_files = (SealedText.of("lean_context.h", "#pragma once\n" + head),)
+        source = '#include "lean_context.h"\nint f(int k)' + body
+    assert tier._swapped_loads(goal.verify(backend.compile_one(source)))
+    batches = Mock(wraps=backend.compile_each)
+    monkeypatch.setattr(backend, "compile_each", batches)
+    build = tier.BuildInput("b", backend, goal)
+    offers = list(tier.proposals(source, [build], arch="x86_32", compiler="msvc" + version, deadline_s=0))
+    request = offers[-1].request
+    assert request and request.target_type == "Item" and offers[-1].source == source
+    padded = [s for call in batches.call_args_list for s in call.args[0] if PAD_NAME in s]
+    assert len(padded) == 63
+    assert all(s.index("struct Hero;") < s.index(PAD_NAME) < s.index("struct Item") for s in padded)
+
+
+def test_proposals_guard_sibling():
+    backend = _backend("7.1")
+    body = _WINDOW_SOURCE[_WINDOW_SOURCE.index("int f(int k)"):]
+    source = _WINDOW_SOURCE + body.replace("int f(", "int sibling(")
+    target = goal_of(backend.compile_one(with_padding(source, 13, "f", "Item")), "f")
+    sibling = goal_of(backend.compile_one(source), "sibling")
+    build = tier.BuildInput("b", backend, target)
+    def requests(goals):
+        return [p.request for p in tier.proposals(source, [build], arch="x86_32", compiler="msvc7.1",
+                                                sibling_goals=goals, deadline_s=0) if p.request]
+    assert requests([])
+    assert not requests([("b", sibling)])
+
+
+def test_wave_guards_separately_matched_sibling(work, monkeypatch):
+    from core.wave import project
+    from core.wave.orch_matched import MatchedSources
+    from core.wave.orch_support import record_entry
+    from core.wave.wave_fixture import small_spec
+
+    _backend("6.5")
+    head, body = _WINDOW_SOURCE.split("int f(int k)")
+    source = '#include "lean_context.h"\nint f(int k)' + body
+    other = source.replace("int f(", "int sibling(")
+    wanted = with_padding(_WINDOW_SOURCE, 13, "f", "Item")
+    spec = small_spec(work / "first", wanted, source, lean=head, unit="item.cpp")
+    sib = small_spec(work / "second", _WINDOW_SOURCE.replace("int f(", "int sibling("), other,
+                     lean=head, unit="item.cpp", symbol="?sibling@@YAHH@Z")
+    hooks = project.wave_hooks({spec.task.fn_id: spec, sib.task.fn_id: sib}, workspace=work)
+    monkeypatch.setattr(project, "proposals", lambda *a, **kw: tier.proposals(*a, **kw, deadline_s=0))
+    checked = hooks.check(spec.task, source.encode())
+    assert hooks.subtier_6d(spec.task, source.encode(), checked).request
+    matched = hooks.check(sib.task, other.encode())
+    assert matched.verified
+    path, digest = MatchedSources(work).save(sib.task.fn_id, other.encode())
+    record_entry(work, sib.task.fn_id, LedgerEntry("MATCHED_6A", 1., matched.builds,
+                                                  matched_source_path=path, source_sha256=digest))
+    assert not hooks.subtier_6d(spec.task, source.encode(), checked).request
+
 
 def test_sealed_declarations_are_independent_in_batches():
     head, body = _WINDOW_SOURCE.split("int f(int k)")

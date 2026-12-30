@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 from arch import ArchError
@@ -22,7 +22,8 @@ from matching.doctor.permuter import permute_near_miss
 from matching.doctor.permuter_batch import DEFAULT_BATCH, BatchCompiler
 from matching.symbol_names import find_function
 from matching.doctor.tiebreak_solver import (
-    BuildProbe, PaddingSite, eligible_backend, is_mod64_sensitive, is_mod64_tie_compiler, solve_builds,
+    BuildProbe, PaddingSite, SiblingGoal, eligible_backend, inline_sealed, is_mod64_sensitive,
+    is_mod64_tie_compiler, solve_builds,
 )
 from matching.fast_verify import VerifyReport
 from matching.variant_compile import Backend, MatchGoal, VariantResult
@@ -85,6 +86,7 @@ def doctor_round(source: str, build: BuildInput, *, arch: str, compiler: str) ->
 def proposals(
     source: str, builds: Sequence[BuildInput], *, arch: str, compiler: str,
     deadline_s: float = DEADLINE_S, unit: str = "", ltcg: bool = False,
+    sibling_goals: Iterable[SiblingGoal] = (),
 ) -> Iterator[Proposal]:  # fmt: skip
     """Better sources, the cheapest first. Stop taking them once one is good in every build.
 
@@ -111,14 +113,20 @@ def proposals(
         return
     close = {}
     for one in (done.start, done.result):
-        if one and (_is_tied(one) or compiler.startswith("msvc6") and _swapped_loads(one.report)):
+        if one and (_is_tied(one) or _swapped_loads(one.report)):
             close[one.source] = None
+    siblings = None
     for text in close:
-        probes = [BuildProbe(b.build_id, 0, b.backend, b.goal, text) for b in builds]
         try:
             if not is_mod64_sensitive(text, first.backend, first.goal.symbol):
                 continue
-            found = solve_builds(probes, _site(text, builds, unit))
+            probes = [BuildProbe(b.build_id, 0, b.backend, b.goal, inline_sealed(text, b.backend))
+                      for b in builds]
+            site = _site(text, builds, unit)
+            if siblings is None:
+                siblings = tuple(sibling_goals)
+            found = solve_builds(probes, site, target_type=site.target_type or None,
+                                 sibling_goals=_sibling_checks(probes, siblings, site.target_type))
         except _NO_START:
             continue
         if found.confirmed and found.padding:
@@ -126,11 +134,37 @@ def proposals(
             return
 
 
-def _same_operations(report: VerifyReport) -> bool:
+def _sibling_checks(probes, siblings, target_type):
+    """Prefer the shared TU. In a single-function wave the sibling has its own lean header."""
+    sources = {p.build_id: p.source for p in probes}
+    checks = []
+    for sibling in siblings:
+        if not isinstance(sibling, BuildProbe):
+            checks.append(sibling)
+            continue
+        symbol = sibling.goal.symbol
+        try:
+            find_function(sources[sibling.build_id], symbol)
+        except SourceError:
+            # A header that omits the edited type receives no extra declarations.
+            if not target_type or find_function(sibling.source, symbol).class_body(target_type):
+                checks.append(sibling)
+        else:
+            checks.append((sibling.build_id, sibling.goal))
+    return checks
+
+
+def _same_operations(report: VerifyReport, *, swapped: bool = False) -> bool:
     evidence = Evidence(report)
     # The mnemonic alone cannot distinguish e.g. add eax,8 from add eax,9.
+    def operands(line):
+        if swapped and line.references and line.is_load:
+            # A linked absolute load shows the symbol's address where COFF shows [0].
+            return re.sub(r"\[0x[\da-f]+\]", "[0]", line.operands)
+        return line.operands
+
     def literals(lines):
-        return Counter((line.mnemonic, tuple(re.findall(r"(?<!\w)-?\b(?:0x[\da-f]+|\d+)\b", line.operands)))
+        return Counter((line.mnemonic, tuple(re.findall(r"(?<!\w)-?\b(?:0x[\da-f]+|\d+)\b", operands(line))))
                        for line in lines)
 
     return (report.compiled_size == report.target_size and evidence.same_opcodes
@@ -144,9 +178,9 @@ def _is_tied(result: VariantResult | VerifyReport) -> bool:
 
 
 def _swapped_loads(report: VerifyReport | None) -> bool:
-    """Legacy VC6 diagnostics also cover a reciprocal exchange of two global loads.
+    """VC6 and VC7 diagnostics also cover a reciprocal exchange of two global loads.
     The verifier reports both offsets as wrong. Never accept either as a match."""
-    if not report or len(report.reloc_mismatches) != 2 or not _same_operations(report):
+    if not report or len(report.reloc_mismatches) != 2 or not _same_operations(report, swapped=True):
         return False
     pairs = [re.fullmatch(r"0x[\da-f]+: wrong symbol: refers to (\S+), target has (\S+)", msg)
              for msg in report.reloc_mismatches]
@@ -160,6 +194,7 @@ def _site(source: str, builds: Sequence[BuildInput], unit: str) -> PaddingSite:
     """Where the missing declarations belong: before the function's class, or for a function of no
     class before the first one that the source defines."""
     symbol = builds[0].goal.symbol
+    source = inline_sealed(source, builds[0].backend)
     scope = find_function(source, symbol).scope
     first = _CLASS.search(source)
     target_type = scope[-1] if scope else first[1] if first else ""

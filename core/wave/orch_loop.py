@@ -10,6 +10,7 @@ import os
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from typing import Literal
 
 from core.wave.failure_reason import clipped, open_reason
 from core.headers.requests import enqueue_request
@@ -26,6 +27,8 @@ from core.wave.orch_types import (
 )
 from core.worker.sandbox import CheckResult, SandboxSession, SessionResult, WorkerSandbox, run_check
 from core.short_root import DEFAULT_SHORT_ROOT
+
+SixDState = bool | Literal["tie_window"]
 
 
 @dataclass(frozen=True)
@@ -57,13 +60,13 @@ def match_function(
     sleep: Callable[[float], None] = time.sleep,
     start: Candidate | None = None,
     dead_ends: frozenset[bytes] = frozenset(),
-    exhausted_6d: bool = False,
+    exhausted_6d: SixDState = False,
     exhausted_6c: bool = False,
 ) -> Match:
     """`start` is an earlier source of the function with this wave's check of it, used if it matches
     or comes closer than the starter. `dead_ends` are sources that a worker need not try again.
     `exhausted_6d` says that 6D had `start` before, with all else as it is now: it is then no
-    reason to pass over the worker."""
+    reason to pass over the worker. Only a pending tie window also suppresses the solver."""
     tried: list[str] = []
     stalled = False
     spent = {"attempts": 0, "output_tokens": 0}
@@ -167,7 +170,8 @@ def match_function(
 
     # 6D
     ratio = check.match_ratio
-    if hooks.subtier_6d is not None:
+    waiting = exhausted_6d == "tie_window" and start is not None and source == start.source
+    if hooks.subtier_6d is not None and not waiting:
         found = hooks.subtier_6d(task, source, check)
         if found is not None:
             if found.check.verified:

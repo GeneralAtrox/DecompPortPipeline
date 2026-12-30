@@ -1,10 +1,4 @@
-"""What a wave of a project is made of, and the orchestrator's hooks for it.
-
-Read prepared functions for every target build with an available compiler.
-
-What a worker can reach proves nothing: `lean_context.h` and the check's spec are sealed from the
-host's memory, and the wave keeps no copy of them in the workspace.
-"""
+"""Wave hooks seal the check spec and lean_context.h from host memory for every target build."""
 from __future__ import annotations
 
 import dataclasses
@@ -23,6 +17,9 @@ from core.wave.failure_reason import NO_BUILD
 from core.wave.profile import WaveProfile, resolve_profile
 from core.filelock import read_json
 from core.onboard.onboard import ingest, open_workspace
+from core.wave.orch_attempts import refusal
+from core.wave.orch_matched import MatchedSources
+from core.wave.orch_support import read_ledger
 from core.wave.orch_types import Candidate, FunctionTask, Hooks, Prepared
 from core.onboard.prepare import INDEX_SCHEMA, OUTPUT, _verdict
 from core.onboard.prepare_inputs import current_symbols, load_programs, matches_unit, unit_manifest
@@ -37,6 +34,7 @@ from core.wave.symbol_bind import merge_cleanroom_symbols
 from core.worker.policy import SourcePolicy
 from matching.dossier import full_listing
 from matching.multi_ver import CompileError, CompileJob, Toolchain
+from matching.doctor.tiebreak_solver import BuildProbe, inline_sealed
 from matching.doctor.subtier_6d import doctor_round, proposals
 from projects.worker_adapter import TARGET_LISTING
 
@@ -86,13 +84,9 @@ class FunctionSpec:
         """The builds as they are compiled: under the function's policy, and with the
         `lean_context.h` that the host has in memory. No copy of it on the disk is ever read."""
         lean = SealedText.of("lean_context.h", self.lean_context)
-        return tuple(
-            dataclasses.replace(
-                build, policy=self.task.policy,
-                job=dataclasses.replace(build.job, sealed_files=(lean,)),
-            )
-            for build in self.builds
-        )  # fmt: skip
+        return tuple(dataclasses.replace(b, policy=self.task.policy,
+                                         job=dataclasses.replace(b.job, sealed_files=(lean,)))
+                     for b in self.builds)
 
     def assert_headers(self) -> None:
         """Raise TamperError if a header changed since the wave began."""
@@ -153,10 +147,8 @@ def wave_hooks(
         spec = specs[task.fn_id]
         if not spec.builds:
             return CheckResult(0.0, detail=NO_BUILD)
-        found = check_builds(
-            sealed[task.fn_id], source, snapshot=spec.snapshot, workers=workers,
-            temp_root=temp_root,
-        )  # fmt: skip
+        found = check_builds(sealed[task.fn_id], source, snapshot=spec.snapshot,
+                             workers=workers, temp_root=temp_root)
         if metrics is not None and source == spec.starter.encode("utf-8"):
             metrics.setdefault(task.fn_id, {})["starter_compared"] = found.compared
         if found.verified:
@@ -186,6 +178,27 @@ def wave_hooks(
         found = doctor_round(text, first, arch=spec.arch, compiler=spec.compiler)
         return tried(task, found.source, found.closed_by) if found else None
 
+    def siblings(task, build_ids):
+        if not workspace or not task.unit:
+            return
+        sources = MatchedSources(workspace)
+        for name, entry in read_ledger(workspace).functions.items():
+            if not entry.is_match or name == task.fn_id or name not in specs:
+                continue
+            other = specs[name].task
+            if other.unit != task.unit:
+                continue
+            path = assert_clean_room_path(sources.workspace / entry.matched_source_path)
+            data = sources.load(entry) if path.resolve().is_relative_to(sources.folder.resolve()) else None
+            for build in sealed[name]:
+                if build.job.build_id in build_ids:
+                    b = build.input(temp_root)
+                    if data and not refusal(data, other):
+                        text = inline_sealed(data.decode("utf-8", "surrogateescape"), b.backend)
+                        yield BuildProbe(b.build_id, 0, b.backend, b.goal, text)
+                    else:
+                        yield b.build_id, b.goal
+
     def subtier_6d(task: FunctionTask, source: bytes, checked: CheckResult) -> Candidate | None:
         spec = specs[task.fn_id]
         inputs = [build.input(temp_root) for build in sealed[task.fn_id]]
@@ -196,7 +209,8 @@ def wave_hooks(
         if metrics is not None:
             metrics.setdefault(task.fn_id, {})["entered_6d"] = True
         for proposal in proposals(
-            text, inputs, arch=spec.arch, compiler=spec.compiler, unit=task.unit
+            text, inputs, arch=spec.arch, compiler=spec.compiler, unit=task.unit,
+            sibling_goals=siblings(task, {b.build_id for b in inputs}),
         ):
             if metrics is not None and proposal.invocations:
                 metrics[task.fn_id].update(variants=proposal.variants, compiler_runs=proposal.invocations)
@@ -204,9 +218,7 @@ def wave_hooks(
             if found is None:
                 continue
             if proposal.request is not None and not found.check.verified:
-                return dataclasses.replace(
-                    found, padding=proposal.padding, request=proposal.request
-                )
+                return dataclasses.replace(found, padding=proposal.padding, request=proposal.request)
             if found.check.verified:
                 return found
             if best is None or found.check.match_ratio > best.check.match_ratio:
@@ -235,9 +247,7 @@ def toolchain_of(registry: CompilerRegistry, compiler: str) -> Toolchain | None:
 
 
 def _wanted(row: dict, unit: str | None) -> bool:
-    if unit is None:
-        return True
-    return unit.casefold() == row["name"].casefold() or matches_unit(row["name"], row["unit"], unit)
+    return unit is None or unit.casefold() == row["name"].casefold() or matches_unit(row["name"], row["unit"], unit)
 
 
 def _indexes(prepared: Path, unit: str | None) -> Iterator[dict]:

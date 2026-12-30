@@ -26,7 +26,7 @@ from core.cleanroom import CleanRoomViolation
 from core.codec import Record, loads_json, require
 from core.headers.requests import list_requests
 from core.filelock import FileLock, atomic_write_bytes, lock_path_for, retry_permission_error
-from core.wave.orch_loop import Match
+from core.wave.orch_loop import Match, SixDState
 from core.wave.orch_types import Candidate, FunctionTask, Hooks, Outcome
 from core.worker.sandbox import CheckResult, run_check
 from core.worker.sandbox_guard import MAX_WORK_BYTES, source_doubt, source_escape
@@ -81,7 +81,7 @@ class Resume:
     start: Candidate | None = None
     dead_ends: frozenset[bytes] = frozenset()
     unchecked: AttemptRecord | None = None
-    exhausted_6d: bool = False
+    exhausted_6d: SixDState = False
     exhausted_6c: bool = False
     tie_window_blocked: bool = False
 
@@ -254,9 +254,11 @@ class AttemptLedger:
             r.check_scope == scope and r.exhausted_6c_scope == technique
             and r.best_source_sha256 == digest for r in history
         )
-        contexts = {r.context_hash for r in history
-                    if r.tie_window_blocked and r.policy == own and r.context_hash}
-        blocked = bool(contexts) and _context_hash(task, hooks) in contexts
+        windows = [r for r in history if scope and r.tie_window_blocked and r.policy == own
+                   and (r.header_wave_id, r.check_scope) == (task.header_wave_id, scope)]
+        context = _context_hash(task, hooks) if windows else ""
+        blocked_sources = {r.best_source_sha256 for r in windows if r.context_hash == context}
+        blocked = bool(blocked_sources)
         skip = blocked or (exhausted and unchecked is None)
         # Without a source its dead ends do not hold either: they were only worse than that.
         if start is None or start.check.verified:
@@ -267,7 +269,8 @@ class AttemptLedger:
             for one in history
         )  # fmt: skip
         dead_ends = self._dead_ends(history, scope, start.check.match_ratio)
-        return Resume(start, dead_ends, unchecked, was_in_6d, skip, blocked)
+        state = "tie_window" if digest in blocked_sources else was_in_6d
+        return Resume(start, dead_ends, unchecked, state, skip, blocked)
 
     @staticmethod
     def _dead_ends(history: list[AttemptRecord], scope: str, ratio: float) -> frozenset[bytes]:
