@@ -54,6 +54,12 @@ Binary patches, DLL detours, and Gecko/Action Replay codes break across builds, 
 - **Debug formats:** MSF7 PDB, classic MSVC 6 PDB2 (`NB10`), DWARF 1–5 (with `llvm-dwarfdump`/Zword), STABS, MDEBUG, PsyQ `.sym`, PEF traceback tables, MSVC `.map`, `_RTC_framedesc`, RTTI (`symbols/readers/`).
 - **Automated recovery:** SDK `.lib`/`.a` signature matching, cross-build & cross-ISA alignment (e.g., x86 Win32 ↔ PPC Mac PEF, SH-4 Dreamcast ↔ PPC GameCube), cold-start ABI/type recovery (`symbols/cold/`), and PS2 archive/function recovery (`symbols/ps2/`).
 
+### Automatic Match Refinement & Cleanup
+
+- **Zero-token code refinements:** Automatically resolves common compiler layout, floating-point grouping, and control-flow mismatches without spending model calls.
+- **Clearer mismatch feedback:** Separates stack-slot and register-layout shifts from real logic differences when diagnosing remaining diffs.
+- **Post-match readability cleanup:** Replaces placeholder local variable names (`v1`, `a1`, `local_*`, etc.) with readable names and only keeps changes that verify byte-for-byte identical across code and data sections in every target build.
+
 ### Verification Modes
 
 | Mode | Guarantee | Scope |
