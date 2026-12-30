@@ -22,8 +22,11 @@ from core.cleanroom import CleanRoomViolation, assert_clean_room_path
 from core.run_scope import compiler_timeout
 from core.schema import FastVerifyResult
 from core.stamp import hash_file
+from core.tu.icf_diag import diagnose_icf_link_drift
+from core.tu.model import ProvenTu
+from formats import load_binary
 from formats.archive import archive_members
-from formats.base import FormatError
+from formats.base import BinaryImage, FormatError
 from modes.mode_a.lint import HEADERS, LintPolicy, LintReport, UnitManifest, lint_change
 
 LINK_TOOLS = frozenset({
@@ -105,6 +108,14 @@ class ModeAVerdict:
     skipped: tuple[str, ...] = ()
     lint: Mapping[str, LintReport] = field(default_factory=dict)
 
+    @property
+    def passed(self) -> bool:
+        return self.accepted
+
+    @property
+    def failures(self) -> tuple[str, ...]:
+        return self.reasons
+
 
 def run_tool(command: Sequence[str], folder: Path, timeout_s: float) -> tuple[int, str]:
     try:
@@ -116,7 +127,8 @@ def run_tool(command: Sequence[str], folder: Path, timeout_s: float) -> tuple[in
     return done.returncode, (done.stdout + done.stderr).decode("utf-8", "replace")
 
 
-def hash_problems(root: Path, step: LinkStep) -> list[str]:
+def hash_problems(root: Path, step: LinkStep, *, target_image: BinaryImage | None = None,
+                  tus: Sequence[ProvenTu] = ()) -> list[str]:
     """Every file below `build` that the list of this version names has to be there and the same."""
     if not step.hash_list.is_file() or hash_file(step.hash_list) != step.hash_list_sha256:
         return [f"{step.version}: its build.sha1 is missing or was changed"]
@@ -134,6 +146,15 @@ def hash_problems(root: Path, step: LinkStep) -> list[str]:
             found.append(f"{step.version}: {name} was not built")
         elif hashlib.sha1(path.read_bytes(), usedforsecurity=False).hexdigest() != digest:
             found.append(f"{step.version}: {name} is not the original file")
+            if target_image is not None and tus:
+                try:
+                    drift = diagnose_icf_link_drift(target_image, load_binary(path), tus)
+                except (FormatError, OSError, CleanRoomViolation):
+                    continue
+                if drift.pure_icf_survivor_drift:
+                    found.append(f"{step.version}: {name}: consistent with /OPT:ICF qsort survivor "
+                                 f"sensitivity ({drift.flipped_buckets} buckets). Mode B: link_order, "
+                                 "check missing /OPT:REF-dead COMDATs")
     return found
 
 
@@ -205,7 +226,8 @@ def _cheap_problems(wave: LinkedWave) -> tuple[list[str], Mapping[str, LintRepor
     return found + placeholder_problems(wave), lint
 
 
-def _link(wave: LinkedWave, step: LinkStep, run: Runner) -> list[str]:
+def _link(wave: LinkedWave, step: LinkStep, run: Runner, *,
+          target_image: BinaryImage | None = None, tus: Sequence[ProvenTu] = ()) -> list[str]:
     """Link one version. The files have to be written by this link, not left from another."""
     roots = (*TOOL_ROOTS, wave.root / "build" / "tools", wave.root / "build" / "compilers")
     text = step.hash_list.read_text(encoding="utf-8") if step.hash_list.is_file() else ""
@@ -223,7 +245,7 @@ def _link(wave: LinkedWave, step: LinkStep, run: Runner) -> list[str]:
             return [f"{step.version}: {tool.name} gave code {code}: {output[-300:]}"]
     if not any(path.is_file() and path.stat().st_mtime_ns != before.get(path) for path in outputs):
         return [f"{step.version}: the link wrote none of the files of build.sha1"]
-    return hash_problems(wave.root, step)
+    return hash_problems(wave.root, step, target_image=target_image, tus=tus)
 
 
 def hook_script(root: Path, hook: LinterHook) -> Path | None:
@@ -281,6 +303,7 @@ def item_problems(before: Matched, after: Matched | None) -> list[str]:
 def judge_mode_a(
     wave: LinkedWave, matched_after: Callable[[], Matched], *, run: Runner = run_tool,
     items_after: Callable[[], Matched] | None = None,
+    target_image: BinaryImage | None = None, tus: Sequence[ProvenTu] = (),
 ) -> ModeAVerdict:  # fmt: skip
     """`matched_after` is asked after the link what matches now, as the project's report says, and
     `items_after` what the wave's `items_before` are now. A wave with these needs both."""
@@ -288,7 +311,7 @@ def judge_mode_a(
     if problems:
         return ModeAVerdict(False, tuple(problems), lint=lint)
     for step in wave.steps:
-        problems += _link(wave, step, run)
+        problems += _link(wave, step, run, target_image=target_image, tus=tus)
     after = matched_after()
     for version, names in wave.matched_before.items():
         if lost := sorted(names - after.get(version, frozenset())):
