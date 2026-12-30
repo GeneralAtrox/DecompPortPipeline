@@ -240,8 +240,14 @@ _MISSED_SHADOWS = (
     "{ union U { int x; } a, *v1; }", "{ enum E { a, v1 }; }",
     "{ __asm { mov eax, v1 } }", "for (int a, (*v1)(int); ; ) break;",
     "if (static int x = v1; x) return 0;", "while (int x __attribute__((unused)) = v1) break;",
-    "switch (static int x = v1; x) {}",
-    "try {} catch (int (*v1)(int)) {}",
+    "switch (static int x = v1; x) {}", "try {} catch (int (*v1)(int)) {}",
+    "{ using ns::v1; int n = sizeof(v1); }", "{ Box<int> v1 = {0}; if (v1.x) return 1; }",
+    "{ Box<int> *v1 = 0; if (v1) return 1; }", "{ int (Node::*v1)(int) = 0; if (v1) return 1; }",
+    "{ int &&v1 = 0; }", "{ int *[[maybe_unused]] v1 = 0; }",
+    "{ ::T (*a)(int), (*v1)(int); }", "{ T (*v1) = 0; }", "{ T (v1) = 0; }", "{ T (*v1), *a; }",
+    "if (0) { ext_int (*v1); }", "try {} catch (...) {} int a = 1, v1 = 2;",
+    "try { int a = 1, v1 = 2; } catch (...) {}", "{ auto [a, v1] = pair; }",
+    "{ decltype(v1) v1 = 0; }", "{ auto g = [=](int v1) { return v1; }; }",
 ])
 def test_missed_declarator(shadow):
     source = f"int f(int v1) {{ {shadow} return v1 + 1; }}"
@@ -250,16 +256,44 @@ def test_missed_declarator(shadow):
 
 @pytest.mark.plant
 @pytest.mark.parametrize("name", ["msvc6.5_sp5", "shc_5.1_r04"])
-@pytest.mark.parametrize("shadow", _MISSED_SHADOWS)
+@pytest.mark.parametrize("shadow", (*_MISSED_SHADOWS, "{ T (*v1) = 0; if (v1) return 1; }",
+                                    "{ T (v1) = 0; if (v1) return 1; }",
+                                    "{ T (*v1), *a; v1 = 0; a = v1; if (a) return 1; }"))
 def test_missed_declarator_cleanup(cc, shadow):
-    source = f"int f(int v1) {{ {shadow} return v1 + 1; }}\n"
+    source = f"typedef int T;\nint f(int v1) {{ {shadow} return v1 + 1; }}\n"
+    result = clean_up(source, "f", builds_verifier([job(cc, source)]))
+    assert result.was_match and not result.kept and result.source == source
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize(("prefix", "body"), [
+    ("namespace ns { extern char v1[4]; }\n", "int n = 0; { using ns::v1; n = sizeof(v1); } return v1 + n;"),
+    ("template <class U> struct Box { U x; };\n", "{ Box<int> v1 = {0}; if (v1.x) return 1; } return v1 + 1;"),
+    ("template <class U> struct Box { U x; };\n", "{ Box<int> *v1 = 0; if (v1) return 1; } return v1 + 1;"),
+    ("struct Node { int m(int); };\n", "{ int (Node::*v1)(int) = 0; if (v1) return 1; } return v1 + 1;"),
+    ("typedef int T;\n", "{ ::T (*a)(int), (*v1)(int); v1 = 0; if (v1) return 1; } return v1 + 1;"),
+    ("", "{ try {} catch (...) {} int a = 1, v1 = 2; if (a + v1) return 1; } return v1 + 1;"),
+    ("", "try { int a = 1, v1 = 2; if (a + v1) return 1; } catch (...) {} return v1 + 1;"),
+])
+def test_cpp_missed_declarator_and_using_cleanup(vc, prefix, body):
+    cc = replace(vc, flags=("/GX", *("/TP" if f == "/TC" else f for f in vc.flags)))
+    source = f"{prefix}int f(int v1) {{ {body} }}\n"
+    result = clean_up(source, "f", builds_verifier([job(cc, source)]))
+    assert result.was_match and not result.kept and result.source == source
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("macro", ["#define ext_int extern int\n", "#define ext_int static int\n"])
+def test_sealed_header_storage_macro_cleanup(vc, macro):
+    cc = replace(vc, sealed_files=(SealedText.of("defs.h", macro),))
+    source = '#include "defs.h"\nint f(int v1) { if (0) { ext_int (*v1); } return v1 + 1; }\n'
     result = clean_up(source, "f", builds_verifier([job(cc, source)]))
     assert result.was_match and not result.kept and result.source == source
 
 
 def test_call_and_condition_are_separate_from_unsafe_declarations():
     source = ("int f(int v1) { int x = read(0, v1); if (v1) { static int y; use(v1); } "
-              "return (v1) + x; }")
+              "if (x > v1) x >>= v1; return (v1) + x; }")
     assert proposals(source) == [source.replace("v1", "input")]
 
 

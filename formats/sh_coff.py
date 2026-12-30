@@ -266,15 +266,24 @@ def _text_objects(reader, section, symbols, rows):
             if _function_body(section.data, s.offset, end, reader.endian):
                 entries.add(s.offset)
     loaded, code, reads, occupied = pool_targets(section, reader.endian, entries, pointers, callbacks)
-    read_starts = {owner(at) for at in reads} - code
+    reads_by_owner: dict[int, set[int]] = {}
+    for at in reads:
+        start = owner(at)
+        if start not in code:
+            reads_by_owner.setdefault(start, set()).add(at)
     tables, protected = set(), set()
     for i, s in group.items():
         if s.storage_class == "section":
             continue
         local = _LOCAL.fullmatch(s.name)
         candidate = i in reader.untyped and (local or s.is_function)
-        if candidate and s.offset in read_starts and s.offset < section.size:
-            if local or s.offset not in entries:
+        if candidate and s.offset in reads_by_owner and s.offset < section.size:
+            hits = reads_by_owner[s.offset]
+            # An address-taken nested function can precede a stripped trampoline read after its body.
+            nested = local and s.offset not in hits and _function_body(
+                section.data, s.offset, min(hits), reader.endian
+            )
+            if not nested and (local or s.offset not in entries):
                 tables.add(s.offset)
                 symbols[i] = replace(s, is_function=False)
                 continue

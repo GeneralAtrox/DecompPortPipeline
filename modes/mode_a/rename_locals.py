@@ -21,8 +21,12 @@ typeof_unqual final override true false
 _UNSAFE = set("""
 static extern typedef register thread_local _Thread_local __thread constexpr constinit
 alignas _Alignas __attribute __attribute__ __declspec __asm __asm__ _asm asm
+using try catch __try __except __finally namespace decltype typeof __typeof __typeof__ typeof_unqual
 """.split())
-_EXPRESSIONS = {"return", "sizeof", "delete", "throw", "case", "co_return", "co_yield", "co_await"}
+_EXPRESSIONS = {
+    "return", "sizeof", "delete", "throw", "case", "if", "while", "switch",
+    "co_return", "co_yield", "co_await",
+}
 
 
 def _safe(name: str) -> bool:
@@ -126,48 +130,185 @@ def _safe_declaration(
     )
 
 
-def _declaration_start(fn: TypedFunction, start: int) -> bool:
-    word = fn.word(start)
-    if word in _EXPRESSIONS or fn.toks[start].kind != "name":
+def _skip_angles(fn: TypedFunction, at: int, end: int) -> int | None:
+    """Return token index after a balanced '<...>' template argument list, or None."""
+    depth = 0
+    while at < end:
+        word = fn.word(at)
+        if word == "<":
+            depth += 1
+            at += 1
+        elif word in (">", ">>"):
+            depth -= len(word)
+            if depth <= 0:
+                return at + 1 if depth == 0 else None
+            at += 1
+        elif word in (";", "{", "}"):
+            return None
+        else:
+            at = fn.step(at)
+    return None
+
+
+def _closes_template(fn: TypedFunction, at: int) -> bool:
+    """True when '>' or '>>' closes a balanced '<...>' after an identifier."""
+    depth, pos = 0, at
+    openers = {end: start for start, end in fn.close.items()}
+    while pos > fn.params_at:
+        word = fn.word(pos)
+        if word in (">", ">>"):
+            depth += len(word)
+            pos -= 1
+        elif word == "<":
+            depth -= 1
+            if depth == 0:
+                return pos > fn.params_at and fn.toks[pos - 1].kind == "name"
+            if depth < 0:
+                return False
+            pos -= 1
+        elif word in (")", "]"):
+            opener = openers.get(pos)
+            if opener is None or opener <= fn.params_at:
+                return False
+            pos = opener - 1
+        elif word in (";", "{", "}", "(", "["):
+            return False
+        else:
+            pos -= 1
+    return False
+
+
+def _has_nested_block(fn: TypedFunction, lo: int, hi: int) -> bool:
+    """True when a non-block statement embeds a compound block (lambda, statement-expr, etc.)."""
+    for k in range(lo, hi):
+        if fn.word(k) == "{" and k in fn.close:
+            end = fn.close[k]
+            if any(fn.word(j) == ";" for j in range(k + 1, end)) or fn.word(k - 1) in (
+                ")", "]", "mutable", "noexcept",
+            ):
+                return True
+    return False
+
+
+def _local_types(fn: TypedFunction) -> set[str]:
+    """Type names visibly declared in this translation unit before the end of the function."""
+    names: set[str] = set()
+    limit = fn.end_at
+    i = 0
+    while i < limit:
+        word = fn.word(i)
+        if word in ("struct", "class", "union", "enum") and i + 1 < limit and fn.toks[i + 1].kind == "name":
+            names.add(fn.word(i + 1))
+        elif word == "typedef":
+            j = i + 1
+            while j < limit and fn.word(j) != ";":
+                nxt = fn.step(j)
+                if fn.word(nxt) in (";", ",", "[") and fn.toks[j].kind == "name":
+                    names.add(fn.word(j))
+                elif fn.word(j) == "(" and j in fn.close and fn.word(fn.close[j] + 1) in ("(", "[", ";", ","):
+                    inner = fn.close[j] - 1
+                    if inner > j and fn.toks[inner].kind == "name":
+                        names.add(fn.word(inner))
+                j = nxt
+            i = j
+        i += 1
+    return names - BUILTIN - _UNSAFE
+
+
+def _declaration_start(fn: TypedFunction, start: int, end: int) -> bool:
+    at = start
+    if fn.word(at) == "::":
+        at += 1
+    if at >= end or fn.word(at) in _EXPRESSIONS or fn.toks[at].kind != "name":
         return False
-    # A user-defined type can precede a name, a pointer or a grouped declarator.
-    after = fn.word(start + 1)
-    return (word in BUILTIN or word == "auto" or fn.toks[start + 1].kind == "name"
-            or after in ("*", "&", "::") or (after == "(" and fn.word(start + 2) in ("*", "&")))
+    word = fn.word(at)
+    if word in BUILTIN or word in ("auto", "typename"):
+        return True
+    while at < end:
+        at += 1
+        if at < end and fn.word(at) == "<":
+            at = _skip_angles(fn, at, end) or end + 1
+            if at > end:
+                return False
+        if at < end and fn.word(at) == "::":
+            at += 1
+            if at >= end or fn.toks[at].kind != "name":
+                return False
+            continue
+        break
+    if at >= end:
+        return False
+    after = fn.word(at)
+    if fn.toks[at].kind == "name" or after in ("*", "&", "&&"):
+        return True
+    if after == "(" and at in fn.close:
+        after_paren = fn.step(at)
+        return (
+            fn.word(at + 1) in ("*", "&", "&&", "::")
+            or fn.word(after_paren) in ("(", "[", "=", "{", ",")
+            or any(fn.word(k) == "::" for k in range(at + 1, fn.close[at]))
+        )
+    return False
 
 
 def _blocked(fn: TypedFunction) -> set[int]:
     """Mark unsafe statements and declarator separators, even when parsed as expressions."""
     blocked = {end for start, end in fn.close.items() if fn.word(start) == "("
                and fn.word(start - 1) in ("__attribute", "__attribute__", "__declspec")}
-    spans = [stmt.cond or (stmt.lo, stmt.hi) for stmt in fn.statements() if stmt.kind != "block"]
-    spans.extend(_catch_headers(fn))
-    for lo, hi in spans:
+    for i in range(fn.body_at, fn.end_at):
+        if fn.word(i) == "using":
+            ends = [end for start, end in fn.close.items()
+                    if fn.word(start) == "{" and start < i < end]
+            blocked.update(range(i, min(ends) if ends else fn.end_at))
+    spans = [(stmt.kind, *(stmt.cond or (stmt.lo, stmt.hi)))
+             for stmt in fn.statements() if stmt.kind != "block"]
+    spans.extend(("catch", lo, hi) for lo, hi in _catch_headers(fn))
+    for kind, lo, hi in spans:
         words = {t.text for t in fn.toks[lo:hi]}
-        if words & _UNSAFE or ("{" in words and words & {"struct", "union", "enum"}):
+        if (words & _UNSAFE or "[[" in fn.span(lo, hi)
+                or ("auto" in words and "[" in words)
+                or ("{" in words and (words & {"struct", "union", "enum"} or _has_nested_block(fn, lo, hi)))):
             blocked.update(range(lo, hi))
         elif "," in words:
-            # Only commas between declarators count, not arguments in a nested call.
-            for start, end in fn.split(lo, hi, ";"):
-                if start < end and _declaration_start(fn, start):
+            clauses = fn.split(lo, hi, ";")
+            if kind == "for":
+                clauses = clauses[:2]
+            for start, end in clauses:
+                if start < end and _declaration_start(fn, start, end):
                     blocked.update(a - 1 for a, _ in fn.split(start, end, ",")[1:])
     return blocked
 
 
-def _ambiguous(fn: TypedFunction, i: int, blocked: set[int]) -> bool:
+def _ambiguous(fn: TypedFunction, i: int, blocked: set[int], local_types: set[str]) -> bool:
     if i in blocked or fn.word(i + 1) in ("::", ":"):
         return True
     # The reader may have missed a declaration such as C89's implicit-int 'static *v1'.
     prev = i - 1
-    while fn.word(prev) in ("*", "&", "(", "const", "volatile"):
+    while fn.word(prev) in ("*", "&", "&&", "(", "const", "volatile",
+                            "restrict", "__restrict", "__restrict__"):
         prev -= 1
-    if fn.word(prev) == "}" or (fn.word(prev) in (")", ",") and prev in blocked):
+    prev_word = fn.word(prev)
+    if prev_word in ("}", "::", "]", "..."):
         return True
-    if fn.toks[prev].kind != "name" or fn.word(prev) in _EXPRESSIONS:
+    if prev_word in (")", ",") and prev in blocked:
+        return True
+    if prev_word in (">", ">>") and _closes_template(fn, prev):
+        return True
+    if fn.toks[prev].kind != "name" or prev_word in _EXPRESSIONS:
         return False
-    # Keep call arguments and conditions such as use(v1) and if (v1).
-    if fn.word(prev + 1) == "(" and fn.word(prev) not in BUILTIN and fn.word(prev) not in _UNSAFE:
-        return fn.word(prev - 1) in BUILTIN or fn.word(fn.step(prev + 1)) in ("(", "[")
+    # Keep call arguments and conditions such as use(v1) and if (v1), while refusing
+    # parenthesized declarators such as T (*v1) = 0, T (v1) = 0, T (*v1), *a, and ext_int (*v1);.
+    if fn.word(prev + 1) == "(" and prev_word not in BUILTIN and prev_word not in _UNSAFE:
+        after = fn.step(prev + 1)
+        return (
+            prev_word in local_types
+            or fn.word(prev - 1) in BUILTIN
+            or (fn.word(prev - 1) == "::" and fn.word(prev - 2) in ("{", ";", "}", ")", ":", "else"))
+            or after in blocked
+            or fn.word(after) in ("(", "[", "=")
+            or (fn.word(after) == "{" and after != fn.body_at)
+            or (fn.word(prev + 2) in ("*", "&", "&&", "(") and fn.word(after) in (";", ",", "=", "(", "[", "{"))
+        )
     return True
 
 
@@ -205,7 +346,7 @@ def rename_placeholder_locals(fn: TypedFunction) -> Iterator[tuple[str, list[Edi
     except SourceError:
         return
 
-    blocked = _blocked(fn)
+    blocked, local_types = _blocked(fn), _local_types(fn)
     for name, bindings in candidates.items():
         lo, hi, end, kind, value = bindings[0]
         if end is None or name in directives or name in fn.own_members:
@@ -224,7 +365,7 @@ def rename_placeholder_locals(fn: TypedFunction) -> Iterator[tuple[str, list[Edi
             if at is not None and _safe_declaration(fn, start, stop, at, type_name, directives):
                 declared.add(at)
         if len(declared) != len(bindings) or any(
-            _ambiguous(fn, i, blocked) for i in uses if i not in declared
+            _ambiguous(fn, i, blocked, local_types) for i in uses if i not in declared
         ):
             continue
         if any(fn.word(i - 2) == "for" and fn.word(i - 1) == "(" for i in uses) or (

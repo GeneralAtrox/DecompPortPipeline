@@ -340,3 +340,22 @@ def test_interior_address_does_not_split_table():
     report = verify_sh_tu(unit, image, tu, {"half": DATA_VA})
     assert report.is_whole_file, report.issues
     assert report.kinds["RODATA_IN_TEXT"] == 8
+
+
+@pytest.mark.plant
+def test_nested_function_trampoline_stays_unmapped():
+    # GCC emits an unlabeled stack-trampoline template immediately after the nested function.
+    raw = build("""
+        int outer(int val) {
+            int inner(int step) { return step * 5 + 11; }
+            int (*volatile fp)(int) = inner;
+            return fp(val);
+        }
+    """)
+    unit = parse_sh_coff_object(raw)
+    inner = next(s for s in unit.symbols if s.name.startswith("inner."))
+    assert inner.is_function
+    assert not any(a <= inner.offset < b for spans in unit.text_data.values() for a, b in spans)
+    image, tu = linked_case(unit, ("outer",))
+    report = verify_sh_tu(unit, image, tu, {})
+    assert not report.verified and UNMAPPED in report.codes
