@@ -6,6 +6,7 @@ reads is that table, and nothing else is taken for either.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Iterable, Literal, Mapping, Sequence
@@ -99,9 +100,18 @@ def text_constants(unit, text: LinkedSection) -> dict[int, tuple[int, int]]:
     if not isinstance(unit, ShObjectUnit):
         return {}
     spans = unit.text_data.get(text.section.index, ())
-    ends = {text.va + first: text.va + stop for first, stop in spans}
-    return {f.address: (f.value, ends[f.value]) for f in text.fields
-            if f.site.kind == "R_SH_IMM32" and f.value in ends}
+    starts = [first for first, _ in spans]
+    found = {}
+    for f in text.fields:
+        if f.site.kind != "R_SH_IMM32" or f.value is None:
+            continue
+        offset = f.value - text.va
+        index = bisect_right(starts, offset) - 1
+        if index >= 0:
+            first, stop = spans[index]
+            if first <= offset < stop:
+                found[f.address] = text.va + first, text.va + stop
+    return found
 
 
 def build_sh_code_map(

@@ -9,7 +9,7 @@ from typing import Callable, Iterable, Literal, Mapping, NamedTuple, TypeVar
 
 from arch import get_adapter
 from arch.sh import KINDS
-from arch.sh_code import CodeText, follow
+from arch.sh_code import CodeText, PoolRef, Reach, follow
 from arch.sh_insns import branch_of
 from arch.sh_values import written
 from core.schema import RelocSite, SliceRecord
@@ -70,16 +70,71 @@ class ShObjectUnit(ObjectUnit):
         return replace(record, relocs=tuple(sites)) if missing else record
 
 
-def pool_targets(section: SectionView, endian: str, entries: Iterable[int], pointers: Mapping[int, int]):
-    """Separate loaded addresses from calls and identify indexed reads through a pool pointer."""
-    text = CodeText(section.data, 0, endian)
-    loaded, called, indexed = set(), set(), set()
-    occupied = set()
-    for entry in entries:
-        if entry >= text.end or entry % 2:
+def _pointer_uses(text: CodeText, reach: Reach, ref: PoolRef):
+    """Follow one loaded address and copies of it. A long load through it can fetch a callback.
+    A delay slot has the successors of its branch, even if it also has a normal way in."""
+    jumps = {table.jump: table.targets for table in reach.tables}
+    pending = [(ref.insn + 2, None, text.words[ref.insn // 2] >> 8 & 15, False)]
+    seen = set()
+    while pending:
+        state = pending.pop()
+        pc, slot_of, reg, indirect = state
+        if pc not in reach.code or state in seen:
             continue
+        seen.add(state)
+        word = text.words[pc // 2]
+        branch = branch_of(word, pc)
+        if branch and branch.register == reg:
+            yield "callback" if indirect else "call"
+        if branch and branch.delayed:
+            pending.append((pc + 2, pc, reg, indirect))
+            continue
+
+        out = set()
+        if written(word) != reg:
+            out.add((reg, indirect))
+        src, dst, op = word >> 4 & 15, word >> 8 & 15, word & 0xF00F
+        if op == 0x6003 and src == reg:  # mov Rm,Rn
+            out.add((dst, indirect))
+        indexed = op in (0x000C, 0x000D, 0x000E) and reg in (0, src)
+        direct = op in (0x6000, 0x6001, 0x6002, 0x6004, 0x6005, 0x6006)
+        disp = word >> 12 == 5 or word >> 8 in (0x84, 0x85)
+        if not indirect and (indexed or src == reg and (direct or disp)):
+            yield "read"
+            if word >> 12 == 5 or op in (0x6002, 0x6006, 0x000E):
+                out.add((dst, True))
+
+        at = pc if slot_of is None else slot_of
+        edge = branch_of(text.words[at // 2], at)
+        targets = set(jumps.get(at, ()))
+        if not edge or edge.falls_through:
+            targets.add(pc + 2)
+        if edge and edge.target is not None and not edge.is_call:
+            targets.add(edge.target)
+        for dest in targets:
+            for number, via_table in out:
+                if not edge or not edge.is_call or number > 7:
+                    pending.append((dest, None, number, via_table))
+
+
+def pool_targets(
+    section: SectionView, endian: str, entries: Iterable[int], pointers: Mapping[int, int],
+    callbacks: Mapping[int, set[int]] | None = None,
+):
+    """Only evidence from reachable instructions can turn a static symbol into a data table."""
+    text = CodeText(section.data, 0, endian)
+    if callbacks is None:
+        callbacks = {at: {target} for at, target in pointers.items()}
+    loaded, called, data_read, code_ptrs = set(), set(), set(), set()
+    occupied, visited, waiting = set(), set(), set(entries)
+    while waiting:
+        entry = waiting.pop()
+        if entry in visited or not 0 <= entry < text.end or entry % 2:
+            continue
+        visited.add(entry)
         reach = follow(text, entry)
         called.update(reach.calls)
+        waiting.update(reach.calls - visited)
         occupied.update(reach.code)
         for table in reach.tables:
             occupied.update(range(table.address, table.end, 2))
@@ -89,24 +144,18 @@ def pool_targets(section: SectionView, endian: str, entries: Iterable[int], poin
                 continue
             target = pointers[ref.address]
             loaded.add(target)
-            registers = {text.words[ref.insn // 2] >> 8 & 15}
-            pc = ref.insn + 2
-            while registers and pc in reach.code:
-                word = text.words[pc // 2]
-                branch = branch_of(word, pc)
-                if branch:
-                    if branch.register in registers:
-                        called.add(target)
-                    break
-                source = word >> 4 & 15
-                if word & 0xF00F in (0x000C, 0x000D, 0x000E) and source in registers:
-                    indexed.add(target)
-                if word & 0xF00F == 0x6003 and source in registers:
-                    registers.add(word >> 8 & 15)
-                else:
-                    registers.discard(written(word))
-                pc += 2
-    return loaded - called, called, indexed - called, occupied
+            uses = set(_pointer_uses(text, reach, ref))
+            if "read" in uses:
+                data_read.add(target)
+            if "call" in uses:
+                called.add(target)
+                waiting.add(target)
+            if "callback" in uses:
+                targets = callbacks.get(target, set())
+                code_ptrs.update(targets)
+                waiting.update(targets - visited)
+    code = called | code_ptrs
+    return loaded - code, code, data_read - code, occupied
 
 
 def owns_literal(unit: ObjectUnit, section: SectionView, offset: int, width: int) -> bool:

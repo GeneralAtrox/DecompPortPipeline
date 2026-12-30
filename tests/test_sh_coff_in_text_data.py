@@ -1,13 +1,16 @@
 """Real Cygnus SH-COFF in-text objects, exact matching and orphan rejection."""
 
+from dataclasses import replace
+
 import pytest
 
 from formats import FlatSpec
 from formats.flat_image import parse_flat_image
 from formats.sh_coff import parse_sh_coff_object
-from matching.sh.fixtures import TEXT_VA, Content, Reloc, words, write_coff
+from matching.fast_verify import verify_slice
+from matching.sh.fixtures import DATA_VA, TEXT_VA, Content, Reloc, words, write_coff
 from matching.sh.link import link
-from matching.sh.verify import ShFunction, ShTu, UNMAPPED, verify_sh_tu
+from matching.sh.verify import OPCODE, UNMAPPED, ShFunction, ShTu, verify_sh_tu
 from tests.sh2_workspace import compiled
 
 SOURCE = """
@@ -68,6 +71,10 @@ def test_plant_sh_coff_in_text_const_corrupted_byte(obj):
             raw = bytearray(obj)
             raw[text.file_offset + offset] ^= 1
             report = verify_sh_tu(parse_sh_coff_object(bytes(raw)), image, tu, {})
+            if owner == "second" and offset > first + len(b"SAT_TEST"):
+                assert report.codes == {UNMAPPED, OPCODE}, (offset, report.issues)
+                assert {issue.va for issue in report.issues} == {TEXT_VA + (offset & ~1)}
+                continue
             assert report.codes == {"ERR_SH_TEXT_MISMATCH"}, (offset, report.issues)
             assert report.issues[0].va == TEXT_VA + offset
             assert report.issues[0].functions == (owner,)
@@ -105,8 +112,8 @@ def test_address_taken_function_is_still_code():
     assert UNMAPPED in verify_sh_tu(unit, image, tu, {}).codes
 
 
-def local_object(code, relocs, label):
-    raw = bytearray(write_coff(Content(code, {"start": 0, "local": 16}, relocs)))
+def local_object(code, relocs, label, offset=16):
+    raw = bytearray(write_coff(Content(code, {"start": 0, "local": offset}, relocs)))
     at = raw.index(b"_local\0\0")
     raw[at:at + 8] = label.ljust(8, b"\0")
     raw[at + 16] = 3  # C_STAT
@@ -136,3 +143,140 @@ def test_retained_lc_label_needs_reachable_load():
             assert unit.slice_symbol("start").size == 16
         else:
             assert report.codes == {UNMAPPED}
+
+
+def test_coff_long_relocation_requires_four_byte_placement():
+    content = Content(words("000B 0009 0000 0000"), {"fn": 0}, (Reloc(4, "value", 0x12345678),))
+    unit = parse_sh_coff_object(write_coff(content))
+    made = unit.slice_symbol("fn")
+    assert unit.sections[0].alignment == made.section_alignment == 4
+    assert made.relocs[0].kind == "R_SH_IMM32"
+    assert verify_slice(replace(made, linked=True, va=TEXT_VA), made).verified
+    report = verify_slice(replace(made, linked=True, va=TEXT_VA + 2), made)
+    assert not report.verified
+    assert any("section alignment 4" in msg for msg in report.reloc_mismatches)
+
+
+def assert_unmapped_function(source, hidden, public):
+    unit = parse_sh_coff_object(build(source))
+    symbol = unit.symbol(hidden)
+    assert symbol.is_function
+    spans = unit.text_data.get(symbol.section_index, ())
+    assert all(not first <= symbol.offset < end for first, end in spans)
+    image, tu = linked_case(unit, (public,))
+    report = verify_sh_tu(unit, image, tu, {})
+    assert any(issue.code == UNMAPPED and hidden in issue.text for issue in report.issues), report.issues
+    return unit
+
+
+@pytest.mark.parametrize("table", [False, True])
+def test_reading_function_bytes_does_not_hide_code(table):
+    source = "static int secret_fn(int x) { return x * 5 + 11; }\n"
+    if table:
+        source += "static int (*const tbl[1])(int) = { secret_fn };\n"
+    source += "int reader_fn(int i) { return ((const unsigned char *)secret_fn)[i]; }\n"
+    assert_unmapped_function(source, "secret_fn", "reader_fn")
+
+
+def test_indirect_call_across_conditional_branch():
+    assert_unmapped_function("""
+        static int unmapped(int y) __asm__("_foo.1");
+        static int unmapped(int y) { return y * 5 + 11; }
+        int outer(int x) {
+            int (*fp)(int) = unmapped;
+            if (x > 0) return fp(x);
+            return 0;
+        }
+    """, "foo.1", "outer")
+
+
+@pytest.mark.parametrize("branch", ["8900", "8B00", "8D00", "8F00", "A000"])
+@pytest.mark.parametrize("call", ["420B", "422B", "0203"])
+def test_call_on_taken_path_overrides_read(branch, call):
+    # Read through r1, then take the branch to the call. A non-delayed fallthrough
+    # clobbers r2, while the delayed forms copy r1 into r2 in the slot.
+    copy, slot = ("6213", "E200") if branch in ("8900", "8B00") else ("0009", "6213")
+    code = words(f"D104 6010 {copy} {branch} {slot} {call} 0009 000B 0009 0009 0000 0000 000B 0009")
+    unit = local_object(code, (Reloc(20, ".text", 24),), b"_foo.1", 24)
+    assert unit.symbol("foo.1").is_function
+    assert not unit.text_data
+
+
+@pytest.mark.parametrize("read", ["6210", "6215", "5211", "8411", "8511", "021D", "6013 024D", "6213"])
+def test_local_table_needs_a_load(read):
+    # A copy alone is not a dereference.
+    body = words(f"D102 {read} 000B 0009")
+    code = body.ljust(12, b"\0") + words("0000 0000 1234 5678 1234 5678")
+    unit = local_object(code, (Reloc(12, ".text", 16),), b"_tbl.1")
+    assert unit.symbol("tbl.1").is_function == (read == "6213")
+    assert bool(unit.text_data) == (read != "6213")
+
+
+def test_called_table_entry_overrides_local_data_read():
+    unit = assert_unmapped_function("""
+        static int secret_fn(int x) __asm__("_foo.1");
+        static int secret_fn(int x) { return x * 5 + 11; }
+        static int (*const tbl[1])(int) = { secret_fn };
+        int reader_fn(int i) { return tbl[i](i) + ((const unsigned char *)secret_fn)[i]; }
+    """, "foo.1", "reader_fn")
+    assert not unit.symbol("tbl").is_function
+    image, tu = linked_case(unit, ("foo.1", "reader_fn"))
+    assert verify_sh_tu(unit, image, tu, {}).verified
+
+
+@pytest.mark.parametrize("replacement", [b"SAT_T_\0X", b"SAT_T\0XY", b"SAT_\0XYZ"])
+def test_nonzero_bytes_after_string_are_unmapped(replacement):
+    raw = build(SOURCE.replace("SAT_TEST", "SAT_T__"))
+    assert raw.count(b"SAT_T__\0") == 1
+    unit = parse_sh_coff_object(raw.replace(b"SAT_T__\0", replacement))
+    image, tu = linked_case(unit)
+    report = verify_sh_tu(unit, image, tu, {})
+    assert report.codes == {UNMAPPED}, report.issues
+    start = unit.sections[0].data.index(replacement)
+    assert report.issues[0].va == TEXT_VA + start + ((replacement.index(0) + 1) & ~1)
+
+
+@pytest.mark.parametrize(("source", "table", "reader", "size"), [
+    ("""
+        struct Pair { int a, b; };
+        static const struct Pair top_p = {11, 22};
+        int read_top_b(int x) { return x + top_p.b; }
+    """, "top_p", "read_top_b", 8),
+    ("""
+        static const short bad_lut[4] = {-16386, 5, 7, 9};
+        int read_short(int i) { return bad_lut[i]; }
+    """, "bad_lut", "read_short", 8),
+    ("""
+        static const int lut[4] = {1, 2, 3, 4};
+        int read_half(int i) { const int *half = &lut[2]; return half[i]; }
+    """, "lut", "read_half", 16),
+])
+def test_file_scope_constants(source, table, reader, size):
+    unit = parse_sh_coff_object(build(source))
+    assert not unit.symbol(table).is_function
+    assert unit.text_data == {unit.sections[0].index: ((0, size),)}
+    image, tu = linked_case(unit, (reader,))
+    report = verify_sh_tu(unit, image, tu, {})
+    assert report.is_whole_file, report.issues
+    assert report.kinds["RODATA_IN_TEXT"] * 2 == size
+
+
+def test_interior_address_does_not_split_table():
+    unit = parse_sh_coff_object(build("""
+        static const int lut[4] = {1, 2, 3, 4};
+        const int *half = &lut[2];
+        int read_lut(int i) { return lut[i]; }
+        const int *get_half(void) { return &lut[2]; }
+    """))
+    assert unit.text_data == {unit.sections[0].index: ((0, 16),)}
+    places = {".data": DATA_VA}
+    linked = link(unit, {".text": TEXT_VA, **places}, {})
+    text, data = linked.sections[".text"], linked.sections[".data"]
+    assert data.data == (TEXT_VA + 8).to_bytes(4, "big")
+    raw = text.data.ljust(DATA_VA - TEXT_VA, b"\0") + data.data
+    image = parse_flat_image(raw, FlatSpec(TEXT_VA))
+    functions = tuple(ShFunction(n, TEXT_VA + unit.symbol(n).offset) for n in ("read_lut", "get_half"))
+    tu = ShTu(TEXT_VA, text.end, functions, places, data_size=4)
+    report = verify_sh_tu(unit, image, tu, {"half": DATA_VA})
+    assert report.is_whole_file, report.issues
+    assert report.kinds["RODATA_IN_TEXT"] == 8

@@ -13,6 +13,8 @@ from dataclasses import replace
 from typing import Literal, NamedTuple
 
 from arch.sh import KINDS
+from arch.sh_code import CodeText, follow
+from arch.sh_insns import NOP, branch_of
 from core.schema import RelocSite
 from formats.base import READ_ONLY_NAMES, FormatError, SectionView, StorageClass, SymbolDef, take
 from formats.elf_sh import MARK_KINDS, SH_ARCHES, in_place, marks_of
@@ -122,7 +124,7 @@ class _Reader:
             is_code = bool(header.flags & _TEXT) and name not in READ_ONLY_NAMES
             views[index] = SectionView(
                 index, name, 0, header.size, 0 if bss else header.data_at, data,
-                executable=is_code, readonly=name in READ_ONLY_NAMES, bss=bss,
+                executable=is_code, readonly=name in READ_ONLY_NAMES, bss=bss, alignment=4,
             )  # fmt: skip
         return views
 
@@ -194,6 +196,40 @@ class _Reader:
         )
 
 
+def _function_body(data, first, stop, endian):
+    """Check for an exit within the symbol. Zero isn't an instruction, and an entry call
+    would destroy the incoming PR before the function could save it for an rts."""
+    if first % 2 or stop < first + 4:
+        return False
+    text = CodeText(data[first:stop], first, endian)
+    reach = follow(text, first)
+    initial = branch_of(text.words[0], first)
+    for pc in sorted(reach.code):
+        word = text.words[(pc - first) // 2]
+        if not word:
+            return False
+        branch = branch_of(word, pc)
+        if branch and branch.kind in ("rts", "jmp", "bra") and pc + 2 in reach.slots:
+            return branch.kind != "rts" or not (initial and initial.is_call)
+    return False
+
+
+def _string_stop(data, first, stop, order):
+    """Only zero bytes and complete nop halfwords can pad a stripped string."""
+    nul = data.find(b"\0", first, stop)
+    if nul < 0:
+        return first
+    end = nul + 1
+    if end < stop and end % 2:
+        if data[end]:
+            return nul & ~1
+        end += 1
+    limit = min(stop, (nul + 4) & ~3)
+    while end + 2 <= limit and int.from_bytes(data[end:end + 2], order) in (0, NOP):
+        end += 2
+    return end
+
+
 def _text_objects(reader, section, symbols, rows):
     """Cygnus strips LC labels, leaving a section relocation with the offset in the field."""
     group = {i: s for i, s in symbols.items() if s.section_index == section.index}
@@ -204,32 +240,49 @@ def _text_objects(reader, section, symbols, rows):
     }
     if not pointers and not any(_LOCAL.fullmatch(s.name) for s in group.values()):
         return ()
-    entries = [s.offset for s in group.values() if s.is_function]
-    loaded, called, indexed, occupied = pool_targets(section, reader.endian, entries, pointers)
+    bounds = sorted({s.offset for s in group.values()} | {section.size})
+
+    def owner(at):
+        return bounds[bisect_right(bounds, at) - 1] if bounds[0] <= at < section.size else at
+
+    # A table may be addressed at an interior element. An indexed call through it
+    # can reach any of its relocated entries, but none from the next symbol.
+    cells = {}
+    for at, target in pointers.items():
+        cells.setdefault(owner(at), set()).add(target)
+    callbacks = {p: cells[start] for p in pointers.values() if (start := owner(p)) in cells}
+    entries = [s.offset for i, s in group.items() if s.is_function and i not in reader.untyped]
+    loaded, code, reads, occupied = pool_targets(section, reader.endian, entries, pointers, callbacks)
+    read_starts = {owner(at) for at in reads} - code
     tables, protected = set(), set()
     for i, s in group.items():
         if s.storage_class == "section":
             continue
-        if s.offset in called and not s.is_function and _LOCAL.fullmatch(s.name):
+        local = _LOCAL.fullmatch(s.name)
+        candidate = i in reader.untyped and (local or s.is_function)
+        if candidate and s.offset in read_starts and s.offset < section.size:
+            end = bounds[bisect_right(bounds, s.offset)]
+            if local or not _function_body(section.data, s.offset, end, reader.endian):
+                tables.add(s.offset)
+                symbols[i] = replace(s, is_function=False)
+                continue
+        if local and (i in reader.untyped or s.offset in code):
             symbols[i] = replace(s, is_function=True)
-        elif i in reader.untyped and (_LOCAL.fullmatch(s.name) or (s.offset in indexed and s.is_function)):
-            tables.add(s.offset)
-            symbols[i] = replace(s, is_function=False)
-        elif s.is_function or not _STRING.fullmatch(s.name):
+        if s.is_function or not _STRING.fullmatch(s.name):
             protected.add(s.offset)
-    starts = sorted({s.offset for s in group.values()} | loaded | {section.size})
+    starts = sorted(set(bounds) | loaded)
     spans = []
-    for first in sorted(loaded - protected):
+    for first in sorted((loaded | tables) - protected):
         if first % 2 or not 0 <= first < section.size:
             continue
-        stop = starts[bisect_right(starts, first)]
-        if first not in tables:
-            if first in occupied:
+        if first in tables:
+            stop = bounds[bisect_right(bounds, first)]
+        else:
+            if first in occupied or owner(first) in tables:
                 continue
-            nul = section.data.find(b"\0", first, stop)
-            if nul < 0:
+            stop = _string_stop(section.data, first, starts[bisect_right(starts, first)], reader.order)
+            if stop <= first:
                 continue
-            stop = min(stop, (nul + 4) & ~3)
         spans.append((first, stop))
     return tuple(spans)
 
