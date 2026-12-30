@@ -33,8 +33,8 @@ def obj():
     return build(SOURCE)
 
 
-def linked_case(unit, names=("first", "second", "last")):
-    linked = link(unit, {".text": TEXT_VA}, {})
+def linked_case(unit, names=("first", "second", "last"), symbols=None):
+    linked = link(unit, {".text": TEXT_VA}, symbols or {})
     assert not linked.errors
     text = linked.sections[".text"]
     functions = tuple(ShFunction(name, TEXT_VA + unit.symbol(name).offset) for name in names)
@@ -157,14 +157,14 @@ def test_coff_long_relocation_requires_four_byte_placement():
     assert any("section alignment 4" in msg for msg in report.reloc_mismatches)
 
 
-def assert_unmapped_function(source, hidden, public):
+def assert_unmapped_function(source, hidden, public, symbols=None):
     unit = parse_sh_coff_object(build(source))
     symbol = unit.symbol(hidden)
     assert symbol.is_function
     spans = unit.text_data.get(symbol.section_index, ())
     assert all(not first <= symbol.offset < end for first, end in spans)
-    image, tu = linked_case(unit, (public,))
-    report = verify_sh_tu(unit, image, tu, {})
+    image, tu = linked_case(unit, (public,), symbols)
+    report = verify_sh_tu(unit, image, tu, symbols or {})
     assert any(issue.code == UNMAPPED and hidden in issue.text for issue in report.issues), report.issues
     return unit
 
@@ -176,6 +176,58 @@ def test_reading_function_bytes_does_not_hide_code(table):
         source += "static int (*const tbl[1])(int) = { secret_fn };\n"
     source += "int reader_fn(int i) { return ((const unsigned char *)secret_fn)[i]; }\n"
     assert_unmapped_function(source, "secret_fn", "reader_fn")
+
+
+def test_reading_noreturn_function_bytes_does_not_hide_code():
+    assert_unmapped_function("""
+        extern void fatal(int) __attribute__((noreturn));
+        static void fatal_helper(int x) { fatal(x); }
+        int reader(int i) { return ((const unsigned char *)fatal_helper)[i]; }
+    """, "fatal_helper", "reader", {"fatal": TEXT_VA + 1024})
+
+
+@pytest.mark.parametrize(("body", "is_code"), [
+    ("002B 0009", True),                       # rte
+    ("9001 8901 0009 0000 000B 0009", True),   # bt over a zero word literal to rts
+    ("4F22 410B 0009 0009", True),             # save PR before jsr
+    ("2FE6 410B 0009 0009", True),             # push r14 before jsr
+    ("D101 410B 0009 0009 0000 0000", True),   # load the callee from a pool
+    ("0009 410B 0009 0009", False),            # a call encoding alone is insufficient
+])
+def test_byte_read_preserves_supported_function_bodies(body, is_code):
+    code = words("D102 6010 000B 0009 0009 0009 0000 0000 " + body)
+    unit = local_object(code, (Reloc(12, ".text", 16),), b"_hidden")
+    assert unit.symbol("hidden").is_function == is_code
+
+
+def test_struct_array_callback_overrides_byte_read():
+    unit = assert_unmapped_function("""
+        static int secret_fn(int x) __asm__("_foo.1");
+        static int secret_fn(int x) { return x * 5 + 11; }
+        struct Ops { int tag; int (*fn)(int); };
+        static const struct Ops ops[2] = {{1, secret_fn}, {2, secret_fn}};
+        int reader(int i, int x) {
+            return ops[i].fn(x) + ((const unsigned char *)secret_fn)[i];
+        }
+    """, "foo.1", "reader")
+    assert not unit.symbol("ops").is_function
+    image, tu = linked_case(unit, ("foo.1", "reader"))
+    assert verify_sh_tu(unit, image, tu, {}).is_whole_file
+
+
+def test_address_taken_static_callbacks_own_their_constants():
+    unit = parse_sh_coff_object(build("""
+        static const short step_lut[4] = {2, 4, 6, 8};
+        static int actor_tick(int i) { return step_lut[i]; }
+        static const char *actor_name(void) { return "PLAYER_ACTOR"; }
+        int (*get_tick(void))(int) { return actor_tick; }
+        const char *(*get_name(void))(void) { return actor_name; }
+    """))
+    assert not unit.symbol("step_lut").is_function
+    assert unit.slice_symbol("actor_name").relocs[0].target_const_bytes.startswith(b"PLAYER_ACTOR\0")
+    image, tu = linked_case(unit, ("actor_tick", "actor_name", "get_tick", "get_name"))
+    report = verify_sh_tu(unit, image, tu, {})
+    assert report.is_whole_file, report.issues
 
 
 def test_indirect_call_across_conditional_branch():
@@ -202,7 +254,10 @@ def test_call_on_taken_path_overrides_read(branch, call):
     assert not unit.text_data
 
 
-@pytest.mark.parametrize("read", ["6210", "6215", "5211", "8411", "8511", "021D", "6013 024D", "6213"])
+@pytest.mark.parametrize("read", [
+    "6210", "6215", "5211", "8411", "8511", "021D", "6013 024D", "6213",
+    "312C 6010", "321C 6020", "3128 6010", "7104 6010",
+])
 def test_local_table_needs_a_load(read):
     # A copy alone is not a dereference.
     body = words(f"D102 {read} 000B 0009")
@@ -237,6 +292,11 @@ def test_nonzero_bytes_after_string_are_unmapped(replacement):
 
 
 @pytest.mark.parametrize(("source", "table", "reader", "size"), [
+    ("""
+        struct Pair { int a, b; };
+        static const struct Pair lut[2] = {{1, 2}, {3, 4}};
+        int read_b(int i) { return lut[i].b; }
+    """, "lut", "read_b", 16),
     ("""
         struct Pair { int a, b; };
         static const struct Pair top_p = {11, 22};

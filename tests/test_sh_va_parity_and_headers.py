@@ -13,13 +13,13 @@ from compilers.catalogue import CATALOGUE
 from compilers.registry import ResolvedCompiler
 from compilers.sh2 import drivers
 from core.schema import RelocSite, SliceRecord
-from core.stamp import short_temp_dir
+from core.stamp import short_temp_dir, verdict_key
 from core.tu import load_sh_manifest_tus, verify_tu_object
 from core.wave.project import compile_flags
 from formats import load_flat_image
 from matching.fast_verify import verify_slice
 from matching.linked_target import LinkedTarget
-from matching.multi_ver import CompileJob, Toolchain
+from matching.multi_ver import CompileJob, Toolchain, verify_builds
 
 SATURN = 0x06004006
 DREAMCAST = 0x8C15DDDE
@@ -99,6 +99,14 @@ def test_plant_dead_word_load_cannot_hide_reachable_reference(opcode):
 def test_word_load_cannot_hide_branch_target():
     made = _slice(0x9001, 0xA000, 9, 0xC701, 11, 9)
     assert (6, 0xC701) in sweep(made.raw_bytes, SATURN, ">").insns
+
+
+def test_word_load_cannot_hide_bsr_target_long_load():
+    # Both mov.w and bsr point at +10. The callee is beyond the caller's rts.
+    made = _slice(0x9003, 0xB002, 9, 11, 9, 0xD001, 11, 9, 0x1234, 0x5678)
+    fields = get_adapter(made.arch).pcrel_fields(made.raw_bytes, made.va)
+    assert [(f.offset, f.read_width) for f in fields] == [(0, 2), (2, 0), (10, 4)]
+    _reject(replace(made, va=SATURN, linked=True), made)
 
 
 def test_reachable_reference_in_apparent_pool():
@@ -220,6 +228,38 @@ def test_dreamcast_standalone_leaf():
     assert leaf.raw_bytes == bytes.fromhex("0b00 4250")
     assert unit.slice_symbol("f3").raw_bytes[1] >> 4 == 0xD
     _exact(replace(leaf, va=DREAMCAST, linked=True), made)
+
+
+@pytest.mark.parametrize("arch", ["sh2_be", "sh4_le"])
+def test_sh_verdict_key_preserves_placement(arch):
+    def key(target):
+        return verdict_key(compiler_stamp="cc", header_stamp="h", verifier_stamp="v",
+                           flags=(), source=b"", target=target)
+
+    made = _slice(11, 9, arch=arch)
+    assert key(made) != key(replace(made, va=32))
+    target = replace(made, va=0x1000, linked=True)
+    assert key(target) != key(replace(target, section_alignment=8))
+    assert key(target) != key(replace(target, va=target.va + 16))
+    assert key(target) == key(replace(target, va=target.va + 32))
+
+
+def test_dreamcast_misaligned_build_cannot_share_aligned_verdict():
+    cc = _compiler("shc_5.1_r04")
+    flags = cc.dreamcast_flags()
+    src = b"int f(void) { return 0x34567890; }\n"
+    with drivers.staged(cc) as stage:
+        made = stage.compile(src, fixed=flags).unit().slice_symbol("f")
+    aligned = replace(made, build_id="US_aligned", va=0x8C15DDDC, linked=True)
+    misaligned = replace(aligned, build_id="JP_misaligned", va=0x8C15DDDE)
+    job_a = CompileJob(Toolchain(cc.files), compile_flags(flags, "shc"), cc.stamp, aligned)
+    job_b = replace(job_a, target=misaligned)
+    results = verify_builds(src, [job_a, job_b])
+    assert job_a.key(src) != job_b.key(src)
+    assert results["US_aligned"].verified, results
+    rejected = results["JP_misaligned"]
+    assert rejected.how == "compiled" and not rejected.verified, rejected
+    assert any("section alignment" in msg for msg in rejected.report.reloc_mismatches)
 
 
 def test_dreamcast_long_pool_requires_original_placement():

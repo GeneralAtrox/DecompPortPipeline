@@ -96,6 +96,14 @@ def _pointer_uses(text: CodeText, reach: Reach, ref: PoolRef):
         src, dst, op = word >> 4 & 15, word >> 8 & 15, word & 0xF00F
         if op == 0x6003 and src == reg:  # mov Rm,Rn
             out.add((dst, indirect))
+        # An array index can be added to the base or receive the base itself.
+        # Doubling a register or subtracting it from itself loses the pointer.
+        if not indirect and (
+            op == 0x300C and src != dst and reg in (src, dst)
+            or op == 0x3008 and dst == reg and src != dst
+            or word >> 12 == 7 and dst == reg
+        ):
+            out.add((dst, False))
         indexed = op in (0x000C, 0x000D, 0x000E) and reg in (0, src)
         direct = op in (0x6000, 0x6001, 0x6002, 0x6004, 0x6005, 0x6006)
         disp = word >> 12 == 5 or word >> 8 in (0x84, 0x85)

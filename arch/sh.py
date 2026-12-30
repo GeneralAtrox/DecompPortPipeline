@@ -252,7 +252,7 @@ class ShAdapter(ArchAdapter):
         data = self._data_offsets(relocs)
         offsets = {at for at, _ in sweep(code, base_va, self.endian, data).insns}
         # An apparent pool or switch table can overlap reachable instructions.
-        offsets.update(pc - base_va for pc in follow(text, base_va).code)
+        offsets.update(pc - base_va for pc in follow(text, base_va, include_calls=True).code)
         offsets.difference_update(data)
         fields = []
         for offset in sorted(offsets):

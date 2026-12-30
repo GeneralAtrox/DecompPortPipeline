@@ -197,20 +197,27 @@ class _Reader:
 
 
 def _function_body(data, first, stop, endian):
-    """Check for an exit within the symbol. Zero isn't an instruction, and an entry call
-    would destroy the incoming PR before the function could save it for an rts."""
+    """Look for an exit or a call that may never return. An entry call alone would
+    destroy the incoming PR before the function could save it for an rts."""
     if first % 2 or stop < first + 4:
         return False
     text = CodeText(data[first:stop], first, endian)
     reach = follow(text, first)
     initial = branch_of(text.words[0], first)
-    for pc in sorted(reach.code):
-        word = text.words[(pc - first) // 2]
+    # Following a noreturn call can run straight into its literal pool.
+    pool = {at for r in reach.refs if r.width for at in range(r.address, r.address + r.width, 2)}
+    code = {pc: text.words[(pc - first) // 2] for pc in sorted(reach.code - pool)}
+    pushes = any(word == 0x4F22 or word & 0xFF0F == 0x2F06 for word in code.values())
+    for pc, word in code.items():
         if not word:
             return False
         branch = branch_of(word, pc)
-        if branch and branch.kind in ("rts", "jmp", "bra") and pc + 2 in reach.slots:
+        if not branch or pc + 2 not in reach.slots:
+            continue
+        if branch.kind in ("rts", "rte", "jmp", "bra"):
             return branch.kind != "rts" or not (initial and initial.is_call)
+        if branch.is_call and pc > first and (pushes or pool):
+            return True
     return False
 
 
@@ -251,7 +258,13 @@ def _text_objects(reader, section, symbols, rows):
     for at, target in pointers.items():
         cells.setdefault(owner(at), set()).add(target)
     callbacks = {p: cells[start] for p in pointers.values() if (start := owner(p)) in cells}
-    entries = [s.offset for i, s in group.items() if s.is_function and i not in reader.untyped]
+    # Static callbacks whose addresses escape may have no reachable caller here.
+    entries = {s.offset for i, s in group.items() if s.is_function and i not in reader.untyped}
+    for i, s in group.items():
+        if i in reader.untyped and not _LOCAL.fullmatch(s.name) and s.offset < section.size:
+            end = bounds[bisect_right(bounds, s.offset)]
+            if _function_body(section.data, s.offset, end, reader.endian):
+                entries.add(s.offset)
     loaded, code, reads, occupied = pool_targets(section, reader.endian, entries, pointers, callbacks)
     read_starts = {owner(at) for at in reads} - code
     tables, protected = set(), set()
@@ -261,8 +274,7 @@ def _text_objects(reader, section, symbols, rows):
         local = _LOCAL.fullmatch(s.name)
         candidate = i in reader.untyped and (local or s.is_function)
         if candidate and s.offset in read_starts and s.offset < section.size:
-            end = bounds[bisect_right(bounds, s.offset)]
-            if local or not _function_body(section.data, s.offset, end, reader.endian):
+            if local or s.offset not in entries:
                 tables.add(s.offset)
                 symbols[i] = replace(s, is_function=False)
                 continue

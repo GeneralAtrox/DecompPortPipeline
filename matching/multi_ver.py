@@ -43,7 +43,7 @@ _COMPILER_VARIABLES = frozenset(
 _OUTPUT_TAIL = 2000
 # The files of `core` that decide what counts as a match.
 _JUDGES = (
-    "schema", "cxx/c_phases", "worker/object_audit", "worker/sealed_text", "wave/check",
+    "schema", "stamp", "cxx/c_phases", "worker/object_audit", "worker/sealed_text", "wave/check",
     "worker/expansion", "worker/policy", "cxx/source_definitions", "worker/windows_names",
     "wave/headers", "headers/escape", "cxx/definition_scan", "cxx/declarators", "cxx/head_tokens",
     "cxx/head_angles", "cxx/symbol_scopes", "cxx/unit_text", "wave/unit_lock", "cxx/unit_lines",

@@ -127,8 +127,9 @@ def verdict_key(
     comparison rules, so a changed verifier never reuses an older PASS. `path_roots` lists the
     workspace and temp directories that may appear inside flags; their location is left out.
 
-    The target's build, binary and address are left out: byte-identical twins share a verdict.
-    Its symbol stays in because it selects which compiled function is compared.
+    Byte-identical twins can share a verdict across builds. The symbol selects the compiled
+    function. SuperH also needs the section offset or linked placement modulo its maximum
+    alignment because long literal loads round the PC down.
     """
     stamps = (compiler_stamp, header_stamp, verifier_stamp)
     if not all(stamps):
@@ -143,6 +144,9 @@ def verdict_key(
         "linked": target.linked,
         "alignment_nops": target.alignment_nops,
     }
+    if target.arch in ("sh2_be", "sh4_le"):
+        target_facts["sh_va_mod"] = target.va % 32 if target.linked else target.va
+        target_facts["section_alignment"] = target.section_alignment
     return _digest(
         "verdict/2",
         [
