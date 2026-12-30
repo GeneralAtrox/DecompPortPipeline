@@ -6,7 +6,9 @@ decides. A field already has its symbol's value in it where the object defines t
 """
 from __future__ import annotations
 
+import re
 import struct
+from bisect import bisect_right
 from dataclasses import replace
 from typing import Literal, NamedTuple
 
@@ -15,7 +17,7 @@ from core.schema import RelocSite
 from formats.base import READ_ONLY_NAMES, FormatError, SectionView, StorageClass, SymbolDef, take
 from formats.elf_sh import MARK_KINDS, SH_ARCHES, in_place, marks_of
 from formats.object_unit import with_sizes, with_unique_names
-from formats.sh_unit import ShObjectUnit, c_names, damage_is_format_error, holds_data, signed
+from formats.sh_unit import ShObjectUnit, c_names, damage_is_format_error, holds_data, pool_targets, signed
 
 _MAGICS = {b"\x05\x00": ">", b"\x50\x05": "<"}
 _HEADER, _SECTION_SIZE, _SYMBOL_SIZE = 20, 40, 18
@@ -25,6 +27,8 @@ _NOT_LOADED = (".comment", ".stab", ".debug")
 _EXTERNAL, _STATIC, _LABEL = 2, 3, 6
 _ABSOLUTE = -1
 _FUNCTION_TYPE = 0x20
+_LOCAL = re.compile(r"_[A-Za-z_][A-Za-z0-9_]*\.\d+")
+_STRING = re.compile(r"LC\d+")
 _NO_SYMBOL = 0xFFFFFFFF
 # From the numbers of BFD's coff/sh.h
 _TYPES = {
@@ -67,6 +71,7 @@ def is_sh_coff(data: bytes) -> bool:
 class _Reader:
     def __init__(self, data: bytes) -> None:
         self.data, self.endian = data, _MAGICS[data[:2]]
+        self.untyped: set[int] = set()
         _, count, _, self.symbols_at, self.symbol_count, optional, flags = struct.unpack_from(
             f"{self.endian}HHIIIHH", data
         )
@@ -146,10 +151,12 @@ class _Reader:
                 offset = 0
             if section and not 0 <= offset <= section.size:
                 raise FormatError(f"SH-COFF symbol {name} is outside {section.name}")
-            # Without -g functions have no type, but only they have a C name in code.
+            if not kind and how == "static":
+                self.untyped.add(this)
             is_function = bool(
                 section and section.executable and how != "section"
-                and (kind & 0x30 == _FUNCTION_TYPE or name.startswith("_"))
+                and (kind & 0x30 == _FUNCTION_TYPE or name.startswith("_")
+                     and not (how == "static" and _LOCAL.fullmatch(name)))
             )  # fmt: skip
             symbols[this] = SymbolDef(
                 name, section.name if section else None, number if section else None,
@@ -187,6 +194,46 @@ class _Reader:
         )
 
 
+def _text_objects(reader, section, symbols, rows):
+    """Cygnus strips LC labels, leaving a section relocation with the offset in the field."""
+    group = {i: s for i, s in symbols.items() if s.section_index == section.index}
+    pointers = {
+        at: in_place(kind, section.data, at, reader.endian) - reader.headers[index - 1].va
+        for index, at, kind, number in rows
+        if index == section.index and number in group and kind == "R_SH_IMM32"
+    }
+    if not pointers and not any(_LOCAL.fullmatch(s.name) for s in group.values()):
+        return ()
+    entries = [s.offset for s in group.values() if s.is_function]
+    loaded, called, indexed, occupied = pool_targets(section, reader.endian, entries, pointers)
+    tables, protected = set(), set()
+    for i, s in group.items():
+        if s.storage_class == "section":
+            continue
+        if s.offset in called and not s.is_function and _LOCAL.fullmatch(s.name):
+            symbols[i] = replace(s, is_function=True)
+        elif i in reader.untyped and (_LOCAL.fullmatch(s.name) or (s.offset in indexed and s.is_function)):
+            tables.add(s.offset)
+            symbols[i] = replace(s, is_function=False)
+        elif s.is_function or not _STRING.fullmatch(s.name):
+            protected.add(s.offset)
+    starts = sorted({s.offset for s in group.values()} | loaded | {section.size})
+    spans = []
+    for first in sorted(loaded - protected):
+        if first % 2 or not 0 <= first < section.size:
+            continue
+        stop = starts[bisect_right(starts, first)]
+        if first not in tables:
+            if first in occupied:
+                continue
+            nul = section.data.find(b"\0", first, stop)
+            if nul < 0:
+                continue
+            stop = min(stop, (nul + 4) & ~3)
+        spans.append((first, stop))
+    return tuple(spans)
+
+
 @damage_is_format_error("SH-COFF")
 def parse_sh_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -> ShObjectUnit:
     if not is_sh_coff(data):
@@ -211,7 +258,23 @@ def parse_sh_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -
             if holds_data(kind):
                 fields.setdefault(index, []).append(offset)
     fields = {index: sorted(offsets) for index, offsets in fields.items()}
-    named = with_unique_names(with_sizes(symbols, sections, arch, fields))
+    spans = {i: _text_objects(reader, s, symbols, rows) for i, s in sections.items() if s.executable}
+    # with_sizes uses only function starts as dividers in executable sections. Give it
+    # temporary boundaries so even the trailing-padding decoder stops before the data.
+    bounds = {}
+    lengths = {}
+    for index, ranges in spans.items():
+        for first, stop in ranges:
+            lengths[index, first] = stop - first
+            bounds[-1 - len(bounds)] = SymbolDef(
+                "", sections[index].name, index, first, first, stop - first, "static", True
+            )
+    for i, symbol in symbols.items():
+        length = lengths.get((symbol.section_index, symbol.offset))
+        if length and symbol.storage_class == "static":
+            symbols[i] = symbol.sized(length, 0, 0)
+    sized = with_sizes(symbols | bounds, sections, arch, fields)
+    named = with_unique_names({i: sized[i] for i in symbols})
     names = c_names(symbol.name for symbol in named.values())
     sites: dict[int, list[RelocSite]] = {}
     for index, offset, kind, number in rows:
@@ -233,5 +296,5 @@ def parse_sh_coff_object(data: bytes, binary_id: str = "", build_id: str = "") -
         "sh_coff", arch, endianness, tuple(sections.values()),
         tuple(replace(symbol, name=names[symbol.name]) for symbol in named.values()),
         {i: tuple(sorted(found, key=lambda site: site.offset)) for i, found in sites.items()},
-        build_id, binary_id, marks=marks_of(markers),
+        build_id, binary_id, marks=marks_of(markers), text_data={i: v for i, v in spans.items() if v},
     )  # fmt: skip

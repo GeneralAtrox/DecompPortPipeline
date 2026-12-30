@@ -7,17 +7,18 @@ reads is that table, and nothing else is taken for either.
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Iterable, Literal, Mapping, Sequence
 
 from arch.sh_code import CodeText, Reach, follow
 from arch.sh_insns import NOP, pool_load, shifted_reference
-from formats.sh_unit import owns_literal
+from formats.sh_unit import ShObjectUnit, owns_literal
 from matching.sh.frames import LONGEST_PADDING, is_unused_end
-from matching.sh.link import LinkedObject
+from matching.sh.link import LinkedObject, LinkedSection
 
 Kind = Literal[
-    "CODE", "POOL16", "POOL32", "JUMPTABLE8", "JUMPTABLE16", "JUMPTABLE32", "PAD", "UNKNOWN"
+    "CODE", "POOL16", "POOL32", "JUMPTABLE8", "JUMPTABLE16", "JUMPTABLE32", "PAD", "UNKNOWN",
+    "RODATA_IN_TEXT",
 ]
 
 
@@ -32,6 +33,7 @@ class CodeMap:
     kinds: tuple[Kind, ...]
     reaches: Mapping[int, Reach]
     issues: tuple[tuple[int, str], ...] = ()
+    data_users: Mapping[int, set[int]] = field(default_factory=dict)
 
     @property
     def end(self) -> int:
@@ -48,7 +50,8 @@ class CodeMap:
 
     def owners(self, address: int) -> tuple[int, ...]:
         """The entries of the functions that use the byte at `address`."""
-        return tuple(entry for entry, reach in self.reaches.items() if reach.holds(address))
+        users = self.data_users.get(address & ~1, ())
+        return tuple(entry for entry, reach in self.reaches.items() if entry in users or reach.holds(address))
 
     def unreached(self) -> list[tuple[int, int]]:
         """The (first, end) ranges that are neither used nor padding."""
@@ -75,6 +78,8 @@ class CodeMap:
         """Whether the unused halfwords from `first` to `stop` are the end of the function at `entry`
         and padding behind it. SHC may put constants in front of that end, too."""
         words = self.words[(first - self.base) // 2 : (stop - self.base) // 2]
+        if first - 2 in self.data_users:
+            return False
         slot = first - 2
         while slot > entry and self.kind_at(slot) not in ("CODE", "UNKNOWN"):
             slot -= 2
@@ -89,6 +94,16 @@ def effective_address(word: int, pc: int) -> int:
     return load.address
 
 
+def text_constants(unit, text: LinkedSection) -> dict[int, tuple[int, int]]:
+    """Map each relocated pool cell to the linked extent of its in-text constant."""
+    if not isinstance(unit, ShObjectUnit):
+        return {}
+    spans = unit.text_data.get(text.section.index, ())
+    ends = {text.va + first: text.va + stop for first, stop in spans}
+    return {f.address: (f.value, ends[f.value]) for f in text.fields
+            if f.site.kind == "R_SH_IMM32" and f.value in ends}
+
+
 def build_sh_code_map(
     code: bytes,
     base: int,
@@ -97,6 +112,7 @@ def build_sh_code_map(
     *,
     data: Iterable[tuple[int, int]] = (),
     padding: Iterable[tuple[int, int]] = (),
+    text_data: Mapping[int, tuple[int, int]] | None = None,
 ) -> CodeMap:
     """`entries` are the addresses of the known functions; what they call by `bsr` is followed too.
 
@@ -134,6 +150,15 @@ def build_sh_code_map(
         for ref in reach.refs:
             if ref.width:
                 mark(ref.address, ref.address + ref.width, "POOL32" if ref.width == 4 else "POOL16")
+    users: dict[int, set[int]] = {}
+    if text_data:
+        for entry, reach in reaches.items():
+            for ref in reach.refs:
+                if ref.width == 4 and ref.address in text_data:
+                    first, stop = text_data[ref.address]
+                    mark(first, stop, "RODATA_IN_TEXT")
+                    for address in range(first, stop, 2):
+                        users.setdefault(address, set()).add(entry)
     for first, stop in data:
         for address in range(first & ~1, stop, 2):
             if base <= address < end:
@@ -145,7 +170,7 @@ def build_sh_code_map(
     return CodeMap(
         base, endian, words,
         tuple(kinds.get(base + 2 * index, "UNKNOWN") for index in range(len(words))),
-        dict(sorted(reaches.items())), tuple(sorted(issues.items())),
+        dict(sorted(reaches.items())), tuple(sorted(issues.items())), users,
     )  # fmt: skip
 
 
@@ -177,6 +202,7 @@ def _find_padding(words: Sequence[int], base: int, kinds: dict[int, Kind]) -> No
         while stop < len(words) and base + 2 * stop not in kinds:
             stop += 1
         run = words[index:stop]
-        if run and 2 * len(run) < LONGEST_PADDING and set(run) <= {0, NOP}:
+        after_data = kinds.get(base + 2 * index - 2) == "RODATA_IN_TEXT"
+        if run and not after_data and 2 * len(run) < LONGEST_PADDING and set(run) <= {0, NOP}:
             kinds.update({base + 2 * at: "PAD" for at in range(index, stop)})
         index = stop + 1

@@ -9,6 +9,9 @@ from typing import Callable, Iterable, Literal, Mapping, NamedTuple, TypeVar
 
 from arch import get_adapter
 from arch.sh import KINDS
+from arch.sh_code import CodeText, follow
+from arch.sh_insns import branch_of
+from arch.sh_values import written
 from core.schema import RelocSite, SliceRecord
 from formats.base import FormatError, SectionView, SymbolDef
 from formats.object_unit import ObjectUnit
@@ -40,8 +43,21 @@ class ShObjectUnit(ObjectUnit):
 
     marks: Mapping[int, tuple[Mark, ...]] = field(default_factory=dict)
     holes: Mapping[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+    text_data: Mapping[int, tuple[tuple[int, int], ...]] = field(default_factory=dict)
+
+    def _describe(self, offset, kind, section, address, symbol, walk, depth):
+        for first, stop in self.text_data.get(section.index, ()):
+            if first <= address < stop and kind in KINDS and holds_data(kind):
+                name = next((s.name for s in self.symbols if s.section_index == section.index
+                             and s.offset == first and s.storage_class == "static"), f"{section.name}+{first:#x}")
+                symbol = SymbolDef(name, section.name, section.index, first, first, stop - first, "static")
+                section = replace(section, executable=False, readonly=True)
+                break
+        return super()._describe(offset, kind, section, address, symbol, walk, depth)
 
     def _slice(self, symbol: SymbolDef, section: SectionView, size: int) -> SliceRecord:
+        if (symbol.offset, symbol.offset + size) in self.text_data.get(section.index, ()):
+            section = replace(section, executable=False, readonly=True)
         record = super()._slice(symbol, section, size)
         if not section.executable or section.index not in self.holes:
             return record
@@ -52,6 +68,45 @@ class ShObjectUnit(ObjectUnit):
                 missing.append(RelocSite(f.offset, f.kind, "invalid", "unowned literal"))
         sites = sorted((*record.relocs, *missing), key=lambda site: site.offset)
         return replace(record, relocs=tuple(sites)) if missing else record
+
+
+def pool_targets(section: SectionView, endian: str, entries: Iterable[int], pointers: Mapping[int, int]):
+    """Separate loaded addresses from calls and identify indexed reads through a pool pointer."""
+    text = CodeText(section.data, 0, endian)
+    loaded, called, indexed = set(), set(), set()
+    occupied = set()
+    for entry in entries:
+        if entry >= text.end or entry % 2:
+            continue
+        reach = follow(text, entry)
+        called.update(reach.calls)
+        occupied.update(reach.code)
+        for table in reach.tables:
+            occupied.update(range(table.address, table.end, 2))
+        for ref in reach.refs:
+            occupied.update(range(ref.address, ref.address + ref.width, 2))
+            if ref.width != 4 or ref.address not in pointers:
+                continue
+            target = pointers[ref.address]
+            loaded.add(target)
+            registers = {text.words[ref.insn // 2] >> 8 & 15}
+            pc = ref.insn + 2
+            while registers and pc in reach.code:
+                word = text.words[pc // 2]
+                branch = branch_of(word, pc)
+                if branch:
+                    if branch.register in registers:
+                        called.add(target)
+                    break
+                source = word >> 4 & 15
+                if word & 0xF00F in (0x000C, 0x000D, 0x000E) and source in registers:
+                    indexed.add(target)
+                if word & 0xF00F == 0x6003 and source in registers:
+                    registers.add(word >> 8 & 15)
+                else:
+                    registers.discard(written(word))
+                pc += 2
+    return loaded - called, called, indexed - called, occupied
 
 
 def owns_literal(unit: ObjectUnit, section: SectionView, offset: int, width: int) -> bool:

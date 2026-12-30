@@ -15,7 +15,7 @@ from formats import BinaryImage, FormatError, ObjectUnit, SymbolDef
 from formats.sh_unit import SWITCH_WIDTHS, ShObjectUnit, holds_data
 from matching.delay_slots import sh_illegal_slots
 from matching.sh.link import LinkedObject, LinkedSection, filled, link
-from matching.sh.pool import CodeMap, build_sh_code_map, literal_errors
+from matching.sh.pool import CodeMap, build_sh_code_map, literal_errors, text_constants
 from matching.sh.storage import storage_errors
 
 CPU = "ERR_SH_FORBIDDEN_OPCODE"
@@ -33,7 +33,7 @@ UNMAPPED = "ERR_LINT_UNMAPPED_SYMBOL"
 _BY_KIND = {
     "CODE": (OPCODE, 2), "POOL16": (POOL16, 2), "POOL32": (POOL32, 4), "PAD": (PADDING, 2),
     "JUMPTABLE8": (JUMPTABLE, 1), "JUMPTABLE16": (JUMPTABLE, 2), "JUMPTABLE32": (JUMPTABLE, 4),
-    "UNKNOWN": (OPCODE, 2),
+    "UNKNOWN": (OPCODE, 2), "RODATA_IN_TEXT": ("ERR_SH_TEXT_MISMATCH", 1),
 }  # fmt: skip
 _ARCHES = {"big": "sh2_be", "little": "sh4_le"}
 
@@ -212,7 +212,8 @@ def _mapped(linked: LinkedObject, text: LinkedSection, tu: ShTu) -> tuple[CodeMa
     entries, wrong = _entries(linked, text, tu)
     marked, padding = _marked(linked.unit, text)
     return (
-        build_sh_code_map(text.data, text.va, linked.endian, entries, data=marked, padding=padding),
+        build_sh_code_map(text.data, text.va, linked.endian, entries, data=marked, padding=padding,
+                          text_data=text_constants(linked.unit, text)),
         wrong,
     )
 
