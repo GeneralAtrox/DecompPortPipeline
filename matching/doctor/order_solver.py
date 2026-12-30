@@ -9,6 +9,7 @@ from collections.abc import Collection, Iterator, Sequence
 from dataclasses import dataclass
 
 from matching.cxx_source import SourceText
+from matching.doctor.bss_msvc import BssDecl, diagnose_bss_order_mismatch
 from matching.doctor.rewrites_ppc import const_slab
 from matching.symbol_names import find_function
 
@@ -60,6 +61,7 @@ class BssOrder:
     solvable: bool
     mentions: tuple[str, ...] = ()
     reason: str = ""
+    declarations_only: bool = False
 
 
 def solve_bss_order(target_order: Sequence[str], fixed_mentions: Sequence[str] = ()) -> BssOrder:
@@ -78,16 +80,38 @@ def solve_bss_order(target_order: Sequence[str], fixed_mentions: Sequence[str] =
     return BssOrder(True, wanted)
 
 
-def bss_variants(source: str, order: BssOrder) -> list[str]:
-    """The definitions themselves in that order; or a helper before them that names them all."""
+def solve_msvc_bss_order(decls: Sequence[BssDecl], target_order: Sequence[str], *,
+                         compiler: str, c_mode: bool, pch: bool) -> BssOrder:
+    """Return only declaration moves proven by the model. Other changes remain advisory."""
+    options = dict(compiler=compiler, c_mode=c_mode, pch=pch)
+    diagnosis = diagnose_bss_order_mismatch(decls, target_order, **options)
+    current = tuple(d.name for d in decls)
+    if diagnosis.matches:
+        return BssOrder(True, current, declarations_only=True)
+    if set(current) == set(target_order) and not any(d.function for d in decls):
+        by_name = {d.name: d for d in decls}
+        for names in (tuple(target_order), tuple(reversed(target_order))):
+            trial = [by_name[n] for n in names]
+            if diagnose_bss_order_mismatch(trial, target_order, **options).matches:
+                return BssOrder(True, names, declarations_only=True)
+    return BssOrder(False, reason=", ".join(diagnosis.proposals) or "no declaration-only solution")
+
+
+def bss_variants(source: str, order: BssOrder, *, mode_a: bool = False) -> list[str]:
+    """Mode A only moves existing definitions. Keep the legacy mention probe for experiments."""
     if not order.solvable:
         raise ValueError(f"there is no such order: {order.reason}")
+    if not order.mentions:
+        return []
+    mode_a = mode_a or order.declarations_only
     text, places = SourceText(source), {}
     at = start = 0
     while at < len(text.toks):
         if text.word(at) == ";":
             words = [text.word(i) for i in range(start, at)]
             names = [word for word in words if word in order.mentions]
+            if words[-2:] == ["=", "0"] and mode_a:
+                words = words[:-2]
             if len(names) == 1 and not {"=", "(", "extern", ","} & set(words):
                 places[names[0]] = (start, at + 1)
         if text.word(at) in (";", "{"):
@@ -100,6 +124,8 @@ def bss_variants(source: str, order: BssOrder) -> list[str]:
     moved = text.with_edits(
         text.edit(*slot, text.span(*places[name])) for slot, name in zip(slots, order.mentions)
     )
+    if mode_a:
+        return [moved] if moved and moved != source else []
     declared = " ".join(f"extern {text.span(*places[name])}" for name in order.mentions)
     uses = " ".join(f"(void)&{name};" for name in order.mentions)
     first = text.toks[slots[0][0]].start

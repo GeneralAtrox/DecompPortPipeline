@@ -8,6 +8,7 @@ from matching.doctor import rewrites_data as data
 from matching.doctor import rewrites_loop as loop
 from matching.cxx_types import TypedFunction
 from matching.doctor.evidence import Evidence
+from matching.doctor.rules_msvc_c2 import C2_RULES, diagnose_msvc_c2 as diagnose_msvc_c2
 from matching.doctor.rules_x86 import Finding, Rule
 from matching.doctor.rewrites_flow import Edits
 
@@ -77,5 +78,6 @@ MODERN_RULES = (
     Rule("frame_layout", _frame, data.decl_order),
     Rule("schedule_perm", _schedule, _schedule_edits),
     Rule("local_ref_barrier", _search_only, loop.local_ref_barrier),
+    *C2_RULES,
 )
 LTCG_RULE = Rule("ltcg_ebx", _aligned, _diagnostic_only)
