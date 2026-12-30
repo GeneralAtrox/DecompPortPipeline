@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from arch import InsnView
 from core.codec import Record
+from matching.slot_map import compare_listings
 
 if TYPE_CHECKING:
     from matching.alignment import Alignment, Listing, Row
@@ -23,6 +24,7 @@ class MismatchClass(Record):
     regalloc_only: bool = False
     schedule_perm: bool = False
     frame_layout: bool = False
+    slot_perm_only: bool = False
 
 
 _REG = re.compile(
@@ -31,9 +33,6 @@ _REG = re.compile(
     r"\b(?P<dword>e(?:[abcd]x|[sd]i|[bs]p)|r\d+d|w\d+)\b|"
     r"\b(?P<general>r(?:[abcd]x|[sd]i|[bs]p)|[rx]\d+)\b|"
     r"\b(?P<fp>f\d+)\b|\b(?P<vector>xmm\d+)\b|\b(?P<wide>ymm\d+)\b"
-)
-_SLOT = re.compile(
-    r"\[(esp|ebp|sp|r1)([+-](?:0x[0-9a-f]+|\d+))?\]|([+-]?(?:0x[0-9a-f]+|\d+))\((r1|sp)\)"
 )
 _X87 = {"fsubr": "fsub", "fsubrp": "fsubp", "fdivr": "fdiv", "fdivrp": "fdivp", "fcomp": "fcom"}
 _CALLS = {"call", "bl", "bctrl", "jsr", "bsr"}
@@ -71,24 +70,20 @@ def _renamed(left: list[InsnView], right: list[InsnView]) -> bool:
     return any(x != y for x, y in forward.items())
 
 
-def _frame(left: list[InsnView], right: list[InsnView]) -> bool:
-    def slots(insn):
-        offsets = []
-
-        def slot(match):
-            offsets.append(int(match[2] or match[3] or "0", 0))
-            return "@" + (match[1] or match[4])
-
-        return _SLOT.sub(slot, insn.op_str.replace(" ", "")), offsets
-
-    deltas = set()
-    for a, b in zip(left, right):
-        aa, x = slots(a)
-        bb, y = slots(b)
-        if a.mnemonic != b.mnemonic or aa != bb:
-            return False
-        deltas.update(v - u for u, v in zip(x, y))
-    return len(deltas) == 1 and 0 not in deltas
+def _frame(alignment: Alignment) -> tuple[bool, bool]:
+    left, right = alignment.target, alignment.compiled
+    if left._masked == right._masked:
+        return False, False
+    bad = {row.target for row in alignment.rows
+           if row.shape in ("reference", "branch-target") and row.target is not None}
+    report = compare_listings(left, right, bad)
+    if not report or not report.is_bijection or not report.swaps:
+        return False, False
+    # A permutation closes over the moved slots. A shift has one common delta
+    # among moved slots, even when some locals remain in place.
+    old, new = zip(*report.swaps)
+    layout = set(old) == set(new) or len({b - a for a, b in report.swaps}) == 1
+    return layout, layout
 
 
 def _boundaries(listing: Listing) -> set[int]:
@@ -133,7 +128,7 @@ def semantic_excess(alignment: Alignment) -> int:
 def classify(alignment: Alignment, hunks: list[range]) -> MismatchClass:
     if not alignment.same_arch or not hunks:
         return MismatchClass()
-    swap = inline = registers = frame = False
+    swap = inline = registers = False
     for hunk in hunks:
         rows = alignment.rows[hunk.start:hunk.stop]
         # A call expansion is one contiguous edit. A rename or frame change may have
@@ -152,8 +147,8 @@ def classify(alignment: Alignment, hunks: list[range]) -> MismatchClass:
             indices = [idx for idx, row in enumerate(rows) if row.shape]
             before, after = _sides(alignment, rows[indices[0]:indices[-1] + 1])
             registers |= _renamed(before, after)
-            frame |= _frame(before, after)
-    return MismatchClass(swap, inline, registers, _scheduled(alignment), frame)
+    frame, perm = _frame(alignment)
+    return MismatchClass(swap, inline, registers, _scheduled(alignment), frame, perm)
 
 
 def _sides(alignment: Alignment, rows: list[Row]) -> tuple[list[InsnView], list[InsnView]]:

@@ -30,6 +30,7 @@ from matching.dossier_inlines import (
     inline_hint as inline_hint,
     macro_hint as macro_hint,
 )
+from matching.slot_map import SlotDiff, dossier_slots
 from matching.starter.starter import StarterResult, name_places, pretty_name, synthesize_starter
 
 MAX_DOSSIER_BYTES = 12 * 1024
@@ -88,6 +89,7 @@ class DossierInput:
     header_consts: Mapping[str, float] = field(default_factory=dict)
     image: BinaryImage | None = None
     runtime_summary: str = ""
+    slot_diff: SlotDiff | None = None
 
 
 @dataclass(frozen=True)
@@ -147,6 +149,7 @@ def _header(data: DossierInput) -> str:
 def _context_lines(data: DossierInput) -> list[str]:
     """The facts that are short come first, so that long call lists are what a cut takes."""
     lines = delay_slot_warning(delay_slot_family(data.compiler, data.arch), data.disassembly)
+    lines += dossier_slots(data.slot_diff)
     if data.runtime_summary:
         lines.append(f"Runtime (read-only): {data.runtime_summary}")
     constants = constant_lines(data.disassembly, data.image, data.target_consts, data.header_consts)
