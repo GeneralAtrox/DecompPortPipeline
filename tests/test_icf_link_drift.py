@@ -112,10 +112,60 @@ def test_rva_requires_recorded_relocation(kind):
     assert report.pure_icf_survivor_drift == (kind in ("ADDR32NB", "DIR32NB"))
 
 
-def test_whole_body_exchange():
+@pytest.mark.plant
+def test_whole_body_exchange_is_not_icf():
     other = b"\x31\xd2\xc3"
     report = diagnose_icf_link_drift(parse_pe(_link(a=other)), parse_pe(_link(True, b=other)), TUS)
-    assert report.pure_icf_survivor_drift and report.non_icf_byte_diffs == 0
+    assert not report.pure_icf_survivor_drift and report.non_icf_byte_diffs > 0
+
+
+def _compare_text(before, after, functions):
+    def image(data):
+        return parse_pe(pe_file([Sec(".text", data, COFF_TEXT, va=CODE)]))
+
+    span = TuSectionSpan(".text", CODE, CODE + len(before), executable=True)
+    tu = replace(TUS[0], sections=(span,), functions=functions)
+    return diagnose_icf_link_drift(image(before), image(after), (tu,))
+
+
+def _call(pc, dest):
+    return b"\xe8" + pack("<i", dest - pc - 5) + b"\xc3"
+
+
+@pytest.mark.plant
+def test_plant_exchange_changes_unchanged_callers_result():
+    a, b = CODE + 12, CODE + 15
+    zero, one = bytes.fromhex("b000c3"), bytes.fromhex("b001c3")
+    caller2 = _call(CODE + 6, b)
+    report = _compare_text(
+        _call(CODE, a) + caller2 + zero + one, _call(CODE, b) + caller2 + one + zero,
+        (TuFunction("caller1", CODE, 6), TuFunction("caller2", CODE + 6, 6),
+         TuFunction("a", a, 3), TuFunction("b", b, 3)),
+    )
+    assert not report.pure_icf_survivor_drift and report.non_icf_byte_diffs > 0
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("code", [
+    "e810000000c3", "e910000000c3", "0f8410000000c3", "7410c3", "eb10c3",
+    "e010c3", "e110c3", "e210c3", "e310c3", "0f",
+])
+def test_plant_equal_peer_bytes_do_not_prove_equal_callees(code):
+    body = bytes.fromhex(code)
+    a, b = CODE + 6, CODE + 6 + len(body)
+    # E8 +16 at 401006 and 40100c reaches 40101b and 401021 respectively.
+    tail = (body * 2).ljust(21, b"\x90") + bytes.fromhex("b000c3 909090 b001c3")
+    report = _compare_text(
+        _call(CODE, a) + tail, _call(CODE, b) + tail,
+        (TuFunction("caller", CODE, 6), TuFunction("f1", a, len(body)), TuFunction("f2", b, len(body))),
+    )
+    assert not report.pure_icf_survivor_drift and report.non_icf_byte_diffs > 0
+
+
+def test_internal_branch_in_identical_peers():
+    peers = dict(a=b"\x74\x00\xc3", b=b"\x74\x00\xc3")
+    report = diagnose_icf_link_drift(parse_pe(_link(**peers)), parse_pe(_link(True, **peers)), TUS)
+    assert report.pure_icf_survivor_drift
 
 
 @pytest.mark.parametrize("kind", ["REL32", "DIR32", "SECREL"])

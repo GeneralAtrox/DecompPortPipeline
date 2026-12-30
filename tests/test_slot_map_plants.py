@@ -105,7 +105,7 @@ def test_sharing_and_dossier():
 
 def test_partial_shift_and_changed_operand():
     a, b = sample("8b442410 8b542414"), sample("8b442410 8b542418")
-    assert verify_slice(a, b).mismatch_class.frame_layout
+    assert not verify_slice(a, b).mismatch_class.frame_layout
     assert not analyze_slot_mapping(a, sample("8b442410 8b4c2418")).slot_neutral_opcodes_equal
 
 
@@ -159,7 +159,7 @@ def test_plant_relocation_and_slot_change():
     assert analyze_slot_mapping(a, replace(b, relocs=(site,))).slot_neutral_opcodes_equal
 
 
-@pytest.mark.parametrize("prefix", ["558bec 8bed 33ed", "558bec 5d", "558bec 8be9", "558bec eb00"])
+@pytest.mark.parametrize("prefix", ["558bec 8bed 33ed", "558bec 5d", "558bec 8be9"])
 def test_frame_register_no_longer_established(prefix):
     assert analyze_slot_mapping(sample(prefix + "8b4510"), sample(prefix + "8b4514")) is None
 
@@ -202,3 +202,90 @@ def test_no_diagnostics_on_exact_bytes(monkeypatch):
         assert result.exact_bytes and result.verified == (other == a)
         packet = build_dossier(DossierInput("f", {}, slot_diff=(result, a, other)))
         assert "Stack slots" not in packet.markdown
+
+
+def _reject_layout(a, b):
+    result = verify_slice(a, b)
+    assert not result.verified
+    assert not result.mismatch_class.slot_perm_only and not result.mismatch_class.frame_layout
+    return result
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("branch", ["7408", "7400", "eb00"])
+def test_plant_branch_keeps_store_and_load_cfas(branch):
+    # Store x and y, then compute y - x instead of x - y.
+    prefix = "83ec10 894c2404 89542408 85c9 " + branch
+    a, b = (sample(prefix + code + "83c410 c3") for code in ("8b442408 2b442404", "8b442404 2b442408"))
+    report = analyze_slot_mapping(a, b)
+    assert report and not report.is_bijection and report.splits and report.merges
+    _reject_layout(a, b)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("change", [
+    "83e4f0", "8d642410", "29cc", "01dc", "ffd0", "85c9 7401 50", "50 75fd",
+])
+def test_plant_unproven_stack_depth(change):
+    prefix = "83ec10 894c240c " + change
+    a, b = (sample(prefix + code + "c3") for code in ("8b442404 2b442408", "8b442408 2b442404"))
+    report = analyze_slot_mapping(a, b)
+    assert report and not report.is_bijection
+    _reject_layout(a, b)
+
+
+@pytest.mark.plant
+def test_plant_alignment_before_first_access():
+    a, b = (sample("83e4f0 50 " + code + "c3") for code in ("8b442404 2b442408", "8b442408 2b442404"))
+    assert not analyze_slot_mapping(a, b).is_bijection
+    _reject_layout(a, b)
+
+
+def test_forward_jump_skips_unreachable_stack_change():
+    prefix = "83ec10 eb03 83e4f0 "
+    a, b = (sample(prefix + code + "c3") for code in ("8b442404 2b442408", "8b442408 2b442404"))
+    check_swap(a, b, (-12, -8))
+
+
+@pytest.mark.parametrize("branch", ["7406", "eb00", "7401 50", "ffd0"])
+def test_invariant_frame_pointer(branch):
+    prefix = "55 8bec 83ec10 85c9 " + branch
+    a, b = (sample(prefix + code + "c9c3") for code in ("8b45fc 2b45f8", "8b45f8 2b45fc"))
+    check_swap(a, b, (-12, -8))
+
+
+@pytest.mark.plant
+def test_plant_bad_global_and_swapped_slot_on_same_instruction():
+    from core.schema import RelocSite
+
+    site = RelocSite(4, "IMAGE_REL_I386_DIR32", "extern", "_first")
+    a = replace(sample("c7442410 00000000 8b442414 c3"), relocs=(site,))
+    b = replace(sample("c7442414 00000000 8b442410 c3"), relocs=(replace(site, target_name="_WRONG_GLOBAL"),))
+    result = _reject_layout(a, b)
+    assert result.reloc_mismatches and "operand" in result.diff_shapes
+    assert not analyze_slot_mapping(a, b).is_bijection
+    check_swap(a, replace(b, relocs=(site,)), (16, 20))
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("count", [1, 2])
+def test_plant_single_wrong_array_index(count):
+    _reject_layout(sample("8b442410" * count + "c3"), sample("8b442414" * count + "c3"))
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("left,right", [
+    ("8b442410 8b542414", "8b442414 8b542418"),
+    ("83ec10 8b442404 83c410", "83ec14 8b442404 83c414"),
+    ("8b442410", "51 8b442410 59"),
+])
+def test_plant_frame_shift_is_not_a_permutation(left, right):
+    flags = verify_slice(sample(left + "c3"), sample(right + "c3")).mismatch_class
+    assert flags.frame_layout and not flags.slot_perm_only
+
+
+@pytest.mark.plant
+def test_plant_frame_change_cannot_hide_an_unrelated_edit():
+    a = sample("83ec10 8b442404 40 83c410 c3")
+    b = sample("83ec14 8b442404 48 83c414 c3")
+    _reject_layout(a, b)

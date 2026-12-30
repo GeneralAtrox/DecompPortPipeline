@@ -76,14 +76,16 @@ def _frame(alignment: Alignment) -> tuple[bool, bool]:
         return False, False
     bad = {row.target for row in alignment.rows
            if row.shape in ("reference", "branch-target") and row.target is not None}
+    bad.update(alignment.bad_ref_rows)
     report = compare_listings(left, right, bad)
-    if not report or not report.is_bijection or not report.swaps:
+    if not report or not report.swaps or not (report.is_bijection or report.frame_size_or_push_diff):
         return False, False
-    # A permutation closes over the moved slots. A shift has one common delta
-    # among moved slots, even when some locals remain in place.
+    # One changed offset alone could just be a different array element.
     old, new = zip(*report.swaps)
-    layout = set(old) == set(new) or len({b - a for a, b in report.swaps}) == 1
-    return layout, layout
+    perm = report.is_bijection and len(old) >= 2 and set(old) == set(new)
+    shift = len({b - a for a, b in report.swaps}) == 1
+    layout = perm or (shift and (len(old) >= 2 or report.frame_size_or_push_diff))
+    return layout, perm
 
 
 def _boundaries(listing: Listing) -> set[int]:

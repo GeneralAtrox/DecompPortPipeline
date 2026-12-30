@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from functools import cached_property
 from typing import Iterator, Sequence
@@ -82,6 +82,7 @@ class Alignment:
     # Target offsets to compiled offsets, for code that moved; None when nothing did.
     moved: dict[int, int] | None = None
     same_arch: bool = True
+    bad_ref_rows: set[int] = field(default_factory=set)
 
     @property
     def mismatch_class(self) -> MismatchClass:
@@ -92,6 +93,9 @@ class Alignment:
         """Count the instructions at these offsets as different because of what they refer to."""
         targets = {self.target.index_at[offset] for offset in target_offsets}
         compiled = {self.compiled.index_at[offset] for offset in compiled_offsets}
+        # A row can already have an operand change. Keep both sides' indices
+        # for slot comparison independently of the shape shown in the listing.
+        self.bad_ref_rows.update(targets, compiled)
         for row in self.rows:
             if not row.shape and (row.target in targets or row.compiled in compiled):
                 row.shape = "reference"

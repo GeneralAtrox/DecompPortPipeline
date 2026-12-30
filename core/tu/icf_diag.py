@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Sequence
 
-from capstone import CS_ARCH_X86, CS_MODE_32, Cs
+from capstone import CS_ARCH_X86, CS_GRP_BRANCH_RELATIVE, CS_MODE_32, Cs
 
 from core.tu.model import ProvenTu
 from formats.base import BinaryImage, FormatError
@@ -22,6 +22,19 @@ def _branches(decoder, body, va):
     # E8/E9 inside an immediate is not a branch. Decode from a proven function start.
     return {pc + 1 for pc, size, op, _ in decoder.disasm_lite(body, va)
             if size == 5 and op in ("call", "jmp") and body[pc - va] in (0xe8, 0xe9)}
+
+
+def _local_branches_only(decoder, body, va):
+    # Equal displacements at distinct VAs can name different external callees.
+    # Only internal branches retain their meaning at the same offset in a peer.
+    end = va
+    for insn in decoder.disasm(body, va):
+        if insn.group(CS_GRP_BRANCH_RELATIVE):
+            target = insn.operands[0].imm & 0xffffffff
+            if not va <= target < va + len(body):
+                return False
+        end += insn.size
+    return end == va + len(body)  # refuse incomplete decoding
 
 
 def _fields(image):
@@ -67,7 +80,8 @@ def diagnose_icf_link_drift(
         if before[va] != after[va]:
             branches.update(_branches(decoder, before[va], va) & _branches(decoder, after[va], va))
 
-    pairs, fields, moves = set(), set(), {}
+    decoder.detail = True
+    pairs, fields, local = set(), set(), {}
     for va in sorted(branches | left.keys()):
         kind = left.get(va)
         if va in branches:
@@ -86,21 +100,18 @@ def diagnose_icf_link_drift(
             old, new = ((int.from_bytes(i.read_va(va, 4), "little") + bias) & 0xffffffff for i in (a, b))
         except FormatError:
             continue
-        if old == new or old not in before or new not in after or before[old] != after[new]:
+        if old == new or old not in before or new not in before:
             continue
-        # Either both peers stayed identical or two complete bodies traded slots.
-        # Check the reverse direction too, so a damaged old survivor cannot hide.
-        if before[new] != after[old]:
+        if not before[old] == before[new] == after[old] == after[new]:
             continue
-        if before[old] != after[old]:
-            if moves.get(old, new) != new or moves.get(new, old) != old:
-                return refuse("inconsistent placement exchange")
-            moves[old], moves[new] = new, old
+        for peer in (old, new):
+            if peer not in local:
+                local[peer] = _local_branches_only(decoder, before[peer], peer)
+        if not (local[old] and local[new]):
+            continue
         pairs.add((old, new))
         fields.update(range(va, va + 4))
 
-    for va in moves:
-        fields.update(range(va, va + len(before[va])))
     unexplained = 0
     for s, t in zip(a.sections, b.sections):
         if s.data != t.data:
