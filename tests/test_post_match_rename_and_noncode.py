@@ -221,6 +221,48 @@ def test_shadowed_placeholder(shadow):
     assert not proposals(f"int f(int v1) {{ {shadow} return v1; }}")
 
 
+_MISSED_SHADOWS = (
+    "if (0) { static int (*v1)(int); }",
+    "{ int (*v1)(int) = 0; if (v1) return 1; }",
+    "{ extern int (*v1)(void); }",
+    "{ static *a, *v1; }",
+    "{ typedef int (*v1)(int); }",
+    "{ struct { int x; } v1 = {0}; if (v1.x) return 1; }",
+)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("shadow", [
+    *_MISSED_SHADOWS,
+    "{ int (*v1)[4]; }", "{ int (v1); }", "{ int a, (*v1)(int); }",
+    "{ struct Node (v1); }", "{ T (*a)(int), (*v1)(int); }",
+    "{ int __attribute__((unused)) (*v1)(int); }", "{ int __declspec(align(8)) (v1); }",
+    "{ union U { int x; } a, *v1; }", "{ enum E { a, v1 }; }",
+    "{ __asm { mov eax, v1 } }", "for (int a, (*v1)(int); ; ) break;",
+    "if (static int x = v1; x) return 0;", "while (int x __attribute__((unused)) = v1) break;",
+    "switch (static int x = v1; x) {}",
+    "try {} catch (int (*v1)(int)) {}",
+])
+def test_missed_declarator(shadow):
+    source = f"int f(int v1) {{ {shadow} return v1 + 1; }}"
+    assert not proposals(source)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("name", ["msvc6.5_sp5", "shc_5.1_r04"])
+@pytest.mark.parametrize("shadow", _MISSED_SHADOWS)
+def test_missed_declarator_cleanup(cc, shadow):
+    source = f"int f(int v1) {{ {shadow} return v1 + 1; }}\n"
+    result = clean_up(source, "f", builds_verifier([job(cc, source)]))
+    assert result.was_match and not result.kept and result.source == source
+
+
+def test_call_and_condition_are_separate_from_unsafe_declarations():
+    source = ("int f(int v1) { int x = read(0, v1); if (v1) { static int y; use(v1); } "
+              "return (v1) + x; }")
+    assert proposals(source) == [source.replace("v1", "input")]
+
+
 def test_pointer_use_after_expression_keyword():
     source = "int f(int *v1) { return *v1 + sizeof *v1; }"
     assert proposals(source) == [source.replace("v1", "ptr")]
@@ -239,6 +281,13 @@ def test_constructor_initializer_target(vc):
 def test_braced_initializer_before_constructor_body():
     source = "Hit::Hit(int result) : flags(0), result{result} { use(result); }"
     expected = "Hit::Hit(int input) : flags(0), result{input} { use(input); }"
+    assert proposals(source, "Hit::Hit") == [expected]
+
+
+@pytest.mark.parametrize("base", ["ns::Base", "Base<int>", "ns::Base<Box<int>>"])
+def test_qualified_braced_base_initializer(base):
+    source = f"Hit::Hit(int result) : {base}{{}}, result(result) {{ int x = result; }}"
+    expected = f"Hit::Hit(int input) : {base}{{}}, result(input) {{ int x = input; }}"
     assert proposals(source, "Hit::Hit") == [expected]
 
 

@@ -68,15 +68,19 @@ def _rhs(fn: TypedFunction, at: int) -> str:
     return ""
 
 
+def _catch_headers(fn: TypedFunction):
+    # The statement reader does not give exception handlers their own node.
+    for i in range(fn.body_at, fn.end_at):
+        if fn.word(i) == "catch" and fn.word(i + 1) == "(":
+            yield i + 2, fn.close[i + 1]
+
+
 def _declarations(fn: TypedFunction):
     """An unknown scope end marks a declaration used only to detect shadowing."""
     for lo, hi in fn.split(fn.params_at + 1, fn.close[fn.params_at], ","):
         yield lo, hi, fn.end_at, fn._declarators(lo, hi)
-    # The statement reader does not give exception handlers their own node.
-    for i in range(fn.body_at, fn.end_at):
-        if fn.word(i) == "catch" and fn.word(i + 1) == "(":
-            lo, hi = i + 2, fn.close[i + 1]
-            yield lo, hi, None, fn._declarators(lo, hi)
+    for lo, hi in _catch_headers(fn):
+        yield lo, hi, None, fn._declarators(lo, hi)
     ends = {kid.lo: block.hi for block in fn.blocks() for kid in block.kids}
     for stmt in fn.statements():
         if stmt.kind == "decl":
@@ -122,14 +126,49 @@ def _safe_declaration(
     )
 
 
-def _ambiguous(fn: TypedFunction, i: int) -> bool:
-    if fn.word(i + 1) in ("::", ":"):
+def _declaration_start(fn: TypedFunction, start: int) -> bool:
+    word = fn.word(start)
+    if word in _EXPRESSIONS or fn.toks[start].kind != "name":
+        return False
+    # A user-defined type can precede a name, a pointer or a grouped declarator.
+    after = fn.word(start + 1)
+    return (word in BUILTIN or word == "auto" or fn.toks[start + 1].kind == "name"
+            or after in ("*", "&", "::") or (after == "(" and fn.word(start + 2) in ("*", "&")))
+
+
+def _blocked(fn: TypedFunction) -> set[int]:
+    """Mark unsafe statements and declarator separators, even when parsed as expressions."""
+    blocked = {end for start, end in fn.close.items() if fn.word(start) == "("
+               and fn.word(start - 1) in ("__attribute", "__attribute__", "__declspec")}
+    spans = [stmt.cond or (stmt.lo, stmt.hi) for stmt in fn.statements() if stmt.kind != "block"]
+    spans.extend(_catch_headers(fn))
+    for lo, hi in spans:
+        words = {t.text for t in fn.toks[lo:hi]}
+        if words & _UNSAFE or ("{" in words and words & {"struct", "union", "enum"}):
+            blocked.update(range(lo, hi))
+        elif "," in words:
+            # Only commas between declarators count, not arguments in a nested call.
+            for start, end in fn.split(lo, hi, ";"):
+                if start < end and _declaration_start(fn, start):
+                    blocked.update(a - 1 for a, _ in fn.split(start, end, ",")[1:])
+    return blocked
+
+
+def _ambiguous(fn: TypedFunction, i: int, blocked: set[int]) -> bool:
+    if i in blocked or fn.word(i + 1) in ("::", ":"):
         return True
     # The reader may have missed a declaration such as C89's implicit-int 'static *v1'.
     prev = i - 1
-    while fn.word(prev) in ("*", "&", "const", "volatile"):
+    while fn.word(prev) in ("*", "&", "(", "const", "volatile"):
         prev -= 1
-    return fn.toks[prev].kind == "name" and fn.word(prev) not in _EXPRESSIONS
+    if fn.word(prev) == "}" or (fn.word(prev) in (")", ",") and prev in blocked):
+        return True
+    if fn.toks[prev].kind != "name" or fn.word(prev) in _EXPRESSIONS:
+        return False
+    # Keep call arguments and conditions such as use(v1) and if (v1).
+    if fn.word(prev + 1) == "(" and fn.word(prev) not in BUILTIN and fn.word(prev) not in _UNSAFE:
+        return fn.word(prev - 1) in BUILTIN or fn.word(fn.step(prev + 1)) in ("(", "[")
+    return True
 
 
 def _initializers(fn: TypedFunction) -> tuple[TypedFunction, set[int]]:
@@ -138,10 +177,11 @@ def _initializers(fn: TypedFunction) -> tuple[TypedFunction, set[int]]:
     i = fn.close[fn.params_at] + 1
     if fn.word(i) != ":":
         return fn, targets
-    while fn.word(i) not in ("{", ";", ""):
+    while fn.word(i) not in (";", ""):
+        if fn.word(i) == "{" and fn.toks[i - 1].kind != "name" and fn.word(i - 1) not in (">", ">>"):
+            break
         if fn.word(i - 1) in (":", ",") and fn.word(i + 1) in ("(", "{"):
             targets.add(i)
-            i += 1
         i = fn.step(i)
     if i != fn.body_at and fn.word(i) == "{":
         # The reader takes the first brace as the body, even in 'member{arg}'.
@@ -165,6 +205,7 @@ def rename_placeholder_locals(fn: TypedFunction) -> Iterator[tuple[str, list[Edi
     except SourceError:
         return
 
+    blocked = _blocked(fn)
     for name, bindings in candidates.items():
         lo, hi, end, kind, value = bindings[0]
         if end is None or name in directives or name in fn.own_members:
@@ -182,7 +223,9 @@ def rename_placeholder_locals(fn: TypedFunction) -> Iterator[tuple[str, list[Edi
             at = next((i for i in uses if start <= i < stop), None)
             if at is not None and _safe_declaration(fn, start, stop, at, type_name, directives):
                 declared.add(at)
-        if len(declared) != len(bindings) or any(_ambiguous(fn, i) for i in uses if i not in declared):
+        if len(declared) != len(bindings) or any(
+            _ambiguous(fn, i, blocked) for i in uses if i not in declared
+        ):
             continue
         if any(fn.word(i - 2) == "for" and fn.word(i - 1) == "(" for i in uses) or (
             fn.word(lo - 2) == "for" and fn.word(lo - 1) == "("
