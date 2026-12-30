@@ -97,10 +97,13 @@ def placement_errors(
     errors = []
     align = compiled.section_alignment or 1
     delta = target.va - compiled.va
-    if target.linked and not compiled.linked and delta % align:
-        # A function inside a four-byte-aligned section may start on either halfword.
-        if not (align == 4 and delta % 4 == 2
-                and _halfword_safe(target, wanted) and _halfword_safe(compiled, made)):
+    if target.linked and not compiled.linked:
+        # Even a weakly aligned section can contain references that round the PC down.
+        misaligned = delta % align != 0 and align != 4
+        unsafe_shift = delta % 4 == 2 and not (
+            _halfword_safe(target, wanted) and _halfword_safe(compiled, made)
+        )
+        if delta % 2 or misaligned or unsafe_shift:
             errors.append((0, f"placement violates section alignment {align}"))
     if not compiled.executable:
         return errors
@@ -243,9 +246,17 @@ class ShAdapter(ArchAdapter):
         *,
         linked: bool = False,
     ) -> list[PcRelField]:
+        text = CodeText(code, base_va, self.endian)
+        if not text.words:
+            return []
+        data = self._data_offsets(relocs)
+        offsets = {at for at, _ in sweep(code, base_va, self.endian, data).insns}
+        # An apparent pool or switch table can overlap reachable instructions.
+        offsets.update(pc - base_va for pc in follow(text, base_va).code)
+        offsets.difference_update(data)
         fields = []
-        for offset, word in sweep(code, base_va, self.endian, self._data_offsets(relocs)).insns:
-            pc = base_va + offset
+        for offset in sorted(offsets):
+            word, pc = text.words[offset // 2], base_va + offset
             if load := pool_load(word, pc):
                 kind = "R_SH_DIR8WPZ" if load.kind == "mov.w" else "R_SH_DIR8WPL"
                 target = load.address

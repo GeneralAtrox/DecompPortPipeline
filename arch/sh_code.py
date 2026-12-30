@@ -1,7 +1,4 @@
-"""SuperH code: the switch tables between instructions, and what each function consists of.
-
-Literal loads reach forward, so one pass can skip pools. Switches may need backward edges too.
-"""
+"""SuperH code, forward literal pools and switch tables with possible backward edges."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -385,9 +382,11 @@ def sweep(code: bytes, base: int, endian: str, data: Sequence[int] = ()) -> Swee
             else:
                 tracker, is_reached = other, True
         found.insns.append((offset, word))
-        if load := pool_load(word, base + offset):
+        if is_reached and (load := pool_load(word, base + offset)):
             place = load.address - base
-            found.data.update(range(place & ~1, place + load.width, 2))
+            cells = range(place & ~1, place + load.width, 2)
+            if all(base + at not in aims and at not in coming for at in cells):
+                found.data.update(cells)
         dispatch, targets = tracker.step(base + offset, word), []
         if dispatch and (table := table_of(dispatch)):
             found.tables.append(table)

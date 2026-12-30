@@ -2,12 +2,15 @@
 import base64
 import json
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 
 from arch import get_adapter
 from arch.sh import placement_errors
+from arch.sh_code import sweep
 from compilers.catalogue import CATALOGUE
+from compilers.registry import ResolvedCompiler
 from compilers.sh2 import drivers
 from core.schema import RelocSite, SliceRecord
 from core.stamp import short_temp_dir
@@ -61,10 +64,50 @@ def test_plant_sh_va_mod4_eq2_pool_hole_drift():
 
 
 @pytest.mark.plant
-@pytest.mark.parametrize("align,offset", [(16, 2), (16, 4), (8, 2), (4, 1)])
+@pytest.mark.parametrize("align,offset", [(16, 2), (16, 4), (8, 2), (4, 1), (1, 1)])
 def test_plant_sh_align16_rejects_mod4_eq2(align, offset):
     made = _slice(0x5042, 11, 9, arch="sh4_le", align=align)
     _reject(replace(made, va=0x8C010000 + offset, linked=True), made)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("align", [1, 2])
+@pytest.mark.parametrize("kind", ["R_SH_IMM32", "R_SH_SWITCH32"])
+def test_plant_weak_alignment_long_relocation(align, kind):
+    site = RelocSite(4, kind, "extern", "value")
+    made = replace(_slice(11, 9, 0, 0, align=align), relocs=(site,))
+    _exact(replace(made, va=SATURN - 2, linked=True), made)
+    _reject(replace(made, va=SATURN, linked=True), made)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("align", [1, 2])
+@pytest.mark.parametrize("opcode", [0xD001, 0xC701])
+def test_plant_weak_alignment_long_reference(align, opcode):
+    made = _slice(opcode, 11, 9, 9, 0x1111, 0x2222, align=align)
+    _reject(replace(made, va=SATURN, linked=True), made)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("opcode", [0xD001, 0xC701])
+def test_plant_dead_word_load_cannot_hide_reachable_reference(opcode):
+    made = _slice(0xA001, 0x0009, 0x9000, 0x0009, opcode, 0x000B, 0x0009, 0x1111, 0x2222, 0x3333)
+    _reject(replace(made, va=SATURN, linked=True), made)
+    assert (8, opcode) in sweep(made.raw_bytes, SATURN, ">").insns
+
+
+def test_word_load_cannot_hide_branch_target():
+    made = _slice(0x9001, 0xA000, 9, 0xC701, 11, 9)
+    assert (6, 0xC701) in sweep(made.raw_bytes, SATURN, ">").insns
+
+
+def test_reachable_reference_in_apparent_pool():
+    made = _slice(0x9000, 9, 0xC701, 11, 9)
+    adapter = get_adapter(made.arch)
+    fields = adapter.pcrel_fields(made.raw_bytes, SATURN)
+    assert [field.offset for field in fields] == [0, 4]
+    data = (RelocSite(4, "R_SH_IMM16", "extern", "value"),)
+    assert [field.offset for field in adapter.pcrel_fields(made.raw_bytes, SATURN, data)] == [0]
 
 
 @pytest.mark.plant
@@ -100,9 +143,31 @@ def test_word_literal_is_not_an_instruction(literal):
     _exact(replace(made, va=SATURN, linked=True), made)
 
 
-def test_register_relative_long_load():
-    made = _slice(0x5042, 11, 9, arch="sh4_le")
+@pytest.mark.parametrize("align", [1, 2, 4])
+def test_register_relative_long_load(align):
+    made = _slice(0x5042, 11, 9, arch="sh4_le", align=align)
     _exact(replace(made, va=DREAMCAST, linked=True), made)
+
+
+def test_compiler_stamp_tracks_resolved_headers():
+    name = "gnu_sh_2.6.3"
+    with short_temp_dir("sh-header-stamp") as root:
+        gcc = root / "gcc.exe"
+        gcc.write_bytes(b"compiler")
+        registry = Mock(roots=())
+        registry.resolve.return_value = ResolvedCompiler(CATALOGUE[name], "local", Toolchain((gcc,)))
+        header = root / "include" / "config.h"
+        header.parent.mkdir()
+
+        def stamp(value):
+            header.write_text(f"#define CONFIG {value}\n")
+            cc, reason = drivers.find_compiler(name, registry)
+            assert cc and cc.headers == (("config.h", header),), reason
+            return cc.stamp
+
+        original = stamp(1)
+        assert stamp(2) != original
+        assert stamp(1) == original
 
 
 @pytest.mark.plant

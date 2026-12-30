@@ -24,7 +24,7 @@ from compilers.registry import CompilerRegistry, load_registry
 from core.cleanroom import assert_clean_room_path
 from core.run_scope import compiler_timeout
 from core.worker.sandbox_exec import SandboxExec
-from core.stamp import compiler_identity_stamp, hash_file, short_temp_dir
+from core.stamp import compiler_identity_stamp, hash_file, short_temp_dir, tree_digest
 from formats import FormatError, ObjectUnit
 from formats.elf import MAGIC as ELF_MAGIC, parse_elf_object
 from formats.sh_coff import is_sh_coff, parse_sh_coff_object
@@ -130,6 +130,10 @@ def find_compiler(
     bases = (Path(files[0]).parent, *registry.roots)
     headers = _own_headers([Path(base) / folder for folder in spec.headers for base in bases])
     stamp = compiler_identity_stamp(files)
+    if headers:
+        # sdk_roots accepts directories only. Hash the exact tree staged after include resolution.
+        includes = tree_digest({name: hash_file(path) for name, path in headers})
+        stamp = tree_digest({"compiler": stamp, "headers": includes})
     return Sh2Compiler(compiler_id, spec.family, tuple(files), stamp, headers), ""
 
 
