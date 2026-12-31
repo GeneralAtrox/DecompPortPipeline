@@ -20,6 +20,7 @@ from pathlib import PurePosixPath
 
 from modes.mode_a.lint_shared_consts import (
     HeaderConstant,
+    anonymous_namespaces,
     extract_file_constants,
     is_invented_helper_header,
 )
@@ -119,14 +120,17 @@ def _normalize_helper_body(params: str, body: str) -> str | None:
 def _extract_local_helpers(text: str, path: str) -> list[HelperUnit]:
     if not _is_source(path):
         return []
-    code = blanked(joined(text))
+    code = re.sub(r"(?m)^[ \t]*#.*$", "", blanked(joined(text)))
+    regions = anonymous_namespaces(code)
+    if not regions and not _HELPER_QUAL.search(code):
+        return []
     found: list[HelperUnit] = []
     for fn in functions(code):
-        if fn.scope:
+        if fn.scope in fn.records or "::" in fn.name:
             continue
         prev = max(code.rfind(";", 0, fn.offset), code.rfind("}", 0, fn.offset), code.rfind("{", 0, fn.offset))
-        head = code[prev + 1 : fn.body_start].split("(", 1)[0]
-        if "::" in head or not _HELPER_QUAL.search(head):
+        head = code[prev + 1 : fn.offset]
+        if not _HELPER_QUAL.search(head) and not any(fn.offset in region for region in regions):
             continue
         if sig := _normalize_helper_body(fn.parameters, fn.body):
             found.append(HelperUnit(path, fn.name, line_of(code, fn.offset), sig))
@@ -140,6 +144,8 @@ def cross_tu_duplicate_helpers(
     by_sig: dict[str, list[HelperUnit]] = defaultdict(list)
     seen_paths: set[str] = set()
     for mapping in (sources, neighbors or {}):
+        if mapping is not sources and not by_sig:
+            break  # No changed helper to compare with the rest of the project.
         for path, text in mapping.items():
             norm = _norm_path(path)
             if norm in seen_paths or not _is_source(path):
@@ -179,10 +185,12 @@ def _const_key(item: HeaderConstant) -> tuple[str, object] | None:
 def cross_tu_duplicate_constants(
     sources: Mapping[str, str], neighbors: Mapping[str, str] | None = None
 ) -> dict[str, list[Finding]]:
-    """Flag non-trivial file-scope `static`/`const` definitions duplicated across `>= 2` TUs."""
+    """Flag non-trivial TU-local constants duplicated across source files."""
     by_key: dict[tuple[str, object], list[HeaderConstant]] = defaultdict(list)
     seen_paths: set[str] = set()
     for mapping in (sources, neighbors or {}):
+        if mapping is not sources and not by_key:
+            break
         for path, text in mapping.items():
             norm = _norm_path(path)
             if norm in seen_paths or not _is_source(path):

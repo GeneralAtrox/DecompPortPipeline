@@ -1,8 +1,4 @@
-"""Cross-TU shared-header constant duplication, mid-file `#include`, and helper-header lint.
-
-Constants or `.CRT$XCU` initializers that recur across translation units belong in a shared header
-included in original include order, never copy-pasted or renamed into `.cpp` files.
-"""
+"""Detect copied TU-local constants, mid-file includes and invented helper headers."""
 from __future__ import annotations
 
 import ast
@@ -14,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from modes.mode_a.lint_scope import file_scope
-from modes.mode_a.lint_text import Finding, blanked, joined, line_of
+from modes.mode_a.lint_text import Finding, blanked, closing, functions, joined, line_of, words_of
 
 _SOURCES = frozenset({".c", ".cc", ".cpp", ".cxx"})
 _HEADERS = frozenset({".h", ".hh", ".hpp", ".hxx", ".inl"})
@@ -28,18 +24,13 @@ _INVENTED_HELPER = re.compile(
 _INVENTED_CONSTS = re.compile(
     r"(?:^|[/\\])[A-Za-z0-9_.-]+(?:Const|Consts|Constant|Constants)\.(?:h|hh|hpp|hxx|inl)$", re.I
 )
-_STORAGE = re.compile(r"\b(?:static|const)\b")
-_SKIP_STMT = re.compile(
-    r"^\s*(?:extern\b(?!\s*\")|typedef\b|using\b|template\b|friend\b|class\b|struct\b|union\b|enum\b|namespace\b)"
-)
-_ASSIGN_DECL = re.compile(
-    r"^\s*(?P<head>(?:[\w:*&<>,\s])+?)\b(?P<name>[A-Za-z_]\w*)\s*(?:\[[^\]\n]*\])?\s*=\s*(?P<init>.+)$", re.S
-)
-_CTOR_DECL = re.compile(
-    r"^\s*(?P<head>(?:[\w:*&<>,\s])+?)\b(?P<name>[A-Za-z_]\w*)\s*\((?P<args>[^;{}]+)\)\s*$", re.S
-)
-_BRACE_DECL = re.compile(
-    r"^\s*(?P<head>(?:[\w:*&<>,\s])+?)\b(?P<name>[A-Za-z_]\w*)\s*\{(?P<args>[^{};]+)\}\s*$", re.S
+_STORAGE = re.compile(r"\b(?:static|const|constexpr)\b")
+_LOCAL = re.compile(r"\b(?:static|constexpr)\b")
+_SKIP_STMT = re.compile(r"^(?:extern|typedef|using|template|friend|class|struct|union|enum|(?:inline\s+)?namespace)\b")
+_BRACED = re.compile(r"(?:^|[,=])[\w\s:*&<>,\[\]]*$")
+_DECL = re.compile(
+    r"(?P<head>[\w:*&<>,\s]*?)\b(?P<name>[A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*"
+    r"(?P<tail>=.+|\(.*\)|\{.*\})?", re.S
 )
 _TYPE_CAST = re.compile(
     r"\(\s*(?:const\s+)?(?:unsigned\s+|signed\s+)?(?:float|double|int|long|short|char|u?int\d+_t)\s*\)"
@@ -47,10 +38,8 @@ _TYPE_CAST = re.compile(
 _STATIC_CAST = re.compile(r"\bstatic_cast\s*<[^<>]+>\s*")
 _FLOAT_SUFFIX = re.compile(r"(\d(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)[fFlL]\b")
 _INT_SUFFIX = re.compile(r"\b(0[xX][0-9a-fA-F]+|\d+)[uUlL]+\b")
-_PARAM_ARG = re.compile(
-    r"^\s*(?:void\s*$|(?:const\s+|volatile\s+|unsigned\s+|signed\s+|struct\s+|class\s+|enum\s+)*"
-    r"[A-Za-z_]\w*(?:\s*::\s*[A-Za-z_]\w*)*(?:\s*[*&]+\s*|\s+)[A-Za-z_]\w*(?:\s*\[[^\]]*\])?\s*$)"
-)
+_PARAM_ARG = re.compile(r"\.\.\.|[a-zA-Z_:][\w:\s*&<>,\[\]]*(?:=.*|\(\s*[*&][^)]*\)\s*\(.*\))?", re.S)
+_ARRAY = re.compile(r"\s*\[")
 _TRIVIAL_NUMS = frozenset({-2.0, -1.0, -0.5, 0.0, 0.25, 0.5, 1.0, 2.0, 3.0, 4.0, 8.0, 10.0, 16.0})
 _BINOPS = {
     ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul, ast.Div: operator.truediv,
@@ -126,77 +115,102 @@ def _eval_num(expr: str) -> float | None:
 
 
 def _norm_ctor_args(args: str) -> str:
-    return ",".join(
-        (str(int(n)) if n.is_integer() else f"{n:.6g}") if (n := _eval_num(p)) is not None else _norm_expr(p)
-        for p in (raw.strip() for raw in args.split(","))
-    )
+    return ",".join(_norm_expr(p) if (n := _eval_num(p)) is None else
+                    (str(int(n)) if n.is_integer() else f"{n:.6g}") for _, p in _parts(args))
 
 
-def _is_proto_args(head: str, args: str) -> bool:
-    if re.search(r"\bvoid\b", head) and "*" not in head:
-        return True
-    parts = [p.strip() for p in args.split(",")]
-    return not parts or any(not p or bool(_PARAM_ARG.match(p)) for p in parts)
+def anonymous_namespaces(code: str) -> list[range]:
+    """Offsets inside unnamed namespaces, including nested scopes."""
+    if not re.search(r"\bnamespace\s*\{", code):
+        return []
+    words = words_of(code)
+    regions = []
+    for i, word in enumerate(words):
+        if word.text == "{" and i and words[i - 1].text == "namespace":
+            end = closing(words, i)
+            regions.append(range(word.start, words[end].start if end < len(words) else len(code)))
+    return regions
+
+
+def _parts(stmt: str) -> Iterator[tuple[int, str]]:
+    """Keep nested argument, initializer and template lists in their declarator."""
+    start, stack = 0, []
+    pairs = {"(": ")", "[": "]", "{": "}", "<": ">"}
+    for token in re.finditer(r"<<|<=|[()\[\]{}<>,]", stmt):
+        ch = token[0]
+        if ch in pairs and (ch != "<" or ">" in stmt[token.end():]):
+            stack.append(pairs[ch])
+        elif stack and stack[-1] == ch:
+            stack.pop()
+        elif not stack and ch == ",":
+            yield start, stmt[start:token.start()].strip()
+            start = token.end()
+    yield start, stmt[start:].strip()
 
 
 def _iter_file_statements(code: str) -> Iterator[tuple[int, str]]:
-    """Yield `(start_offset, raw_statement_from_code)` for file-scope `;`-terminated statements."""
-    outer, start, in_init = file_scope(code), 0, False
-    for match in re.finditer(r"[;{}]", outer):
-        ch = match[0]
-        if ch == "{":
-            prefix = code[start : match.start()].rstrip()
-            if prefix.endswith("="):
-                in_init = True
-                continue
-            start = match.end()
-        elif ch == "}":
-            if in_init:
-                in_init = False
-                continue
-            start = match.end()
-        else:
+    """Skip function and record bodies while keeping braced initializers."""
+    start, in_init = 0, False
+    for m in re.finditer(r"[;{}]", file_scope(code)):
+        stmt = code[start:m.start()].strip()
+        if m[0] == "{" and not _SKIP_STMT.match(stmt) and _BRACED.search(stmt):
+            in_init = True
+            continue
+        if m[0] == "}" and in_init:
             in_init = False
-            raw = code[start : match.start()]
-            # Advance past leading preprocessor directives so line numbers point to the declaration itself.
-            pos = start
-            for line in raw.splitlines(keepends=True):
-                if not line.strip() or line.lstrip().startswith("#"):
-                    pos += len(line)
-                else:
-                    break
-            stmt = code[pos : match.start()]
-            if stmt.strip():
-                yield pos + len(stmt) - len(stmt.lstrip()), stmt.strip()
-            start = match.end()
+            continue
+        if m[0] == ";" and stmt and not _SKIP_STMT.match(stmt):
+            yield code.index(stmt, start), stmt
+        start = m.end()
+
+
+def _definitions(offset: int, stmt: str) -> Iterator[tuple[int, str, str, str]]:
+    """Yield name location, type specifiers, name and initializer for each object."""
+    base = ""
+    for pos, part in _parts(stmt):
+        if not (m := _DECL.fullmatch(part)):
+            return
+        if not pos:
+            base = m["head"].rstrip("*& ")
+        head = m["head"] if not pos else base + " " + m["head"]
+        if not head.strip():
+            continue
+        tail = m["tail"] or ""
+        if tail.startswith("("):
+            args = tail[1:-1].strip()
+            if not args or all(_PARAM_ARG.fullmatch(p) for _, p in _parts(args)):
+                continue
+        yield offset + stmt.index(part, pos) + m.start("name"), head, m["name"], tail
+
+
+def _constants(code: str) -> Iterator[tuple[int, str, str, str]]:
+    regions = anonymous_namespaces(code)
+    for offset, stmt in _iter_file_statements(code):
+        if _STORAGE.search(stmt) or regions:
+            for item in _definitions(offset, stmt):
+                if _STORAGE.search(item[1]) or any(offset in r for r in regions):
+                    yield item
+    if _LOCAL.search(code):
+        for fn in functions(code):
+            for m in re.finditer(r"(?<=[;{}])\s*((?:(?:const|volatile)\s+)*(?:static|constexpr)\b[^;]*);", fn.body):
+                yield from _definitions(fn.body_start + m.start(1), m[1].strip())
 
 
 def extract_file_constants(text: str, path: str) -> tuple[HeaderConstant, ...]:
-    """Extract file-scope `static`/`const` variable definitions from a header or source text."""
-    code = blanked(joined(text))
+    """Extract TU-local objects, including static and constexpr function locals."""
+    code = re.sub(r"(?m)^[ \t]*#.*$", "", blanked(joined(text)))
     found: list[HeaderConstant] = []
-    for offset, stmt in _iter_file_statements(code):
-        stmt = re.sub(r"(?m)^[ \t]*#[^\n]*$", "", stmt).strip()
-        if not stmt or not _STORAGE.search(stmt) or _SKIP_STMT.match(stmt) or "::" in stmt.split("=", 1)[0].split("(", 1)[0]:
-            continue
-        match, kind = _ASSIGN_DECL.match(stmt), "assign"
-        if not match:
-            if (match := _CTOR_DECL.match(stmt)) and _is_proto_args(match["head"], match["args"]):
-                continue
-            kind = "ctor" if match else "brace"
-            match = match or _BRACE_DECL.match(stmt)
-        if not match or not _STORAGE.search(match["head"]) or re.search(r"\bextern\b", match["head"]):
-            continue
-        if not (type_key := _base_type(match["head"])):
+    for offset, head, name, tail in _constants(code):
+        if not tail or head.rstrip().endswith("::") or not (type_key := _base_type(head)):
             continue
         ctor_key: tuple[str, str] | None = None
-        if kind == "assign":
-            init = match["init"].strip()
+        if tail.startswith("="):
+            init = tail[1:].strip()
             if wrapped := re.fullmatch(r"\{([^{}]+)\}", init) or re.fullmatch(rf"{re.escape(type_key)}\s*\(([^()]+)\)", init):
                 ctor_key = (type_key, _norm_ctor_args(wrapped[1]))
             expr_key, num_val = _norm_expr(init), None if ctor_key else _eval_num(init)
         else:
-            if not (args := match["args"].strip()):
+            if not (args := tail[1:-1].strip()):
                 continue
             ctor_key = (type_key, _norm_ctor_args(args))
             expr_key, num_val = f"{type_key}({ctor_key[1]})", None
@@ -204,7 +218,11 @@ def extract_file_constants(text: str, path: str) -> tuple[HeaderConstant, ...]:
             ctor_key is not None or (num_val is not None and num_val not in _TRIVIAL_NUMS)
             or (num_val is None and len(expr_key) >= 4 and expr_key not in {"true", "false", "NULL", "nullptr"})
         )
-        found.append(HeaderConstant(path, match["name"], line_of(code, offset), type_key, expr_key, num_val, ctor_key, nontrivial))
+        # A short writable array of ordinary scalars provides no constructor evidence.
+        if ctor_key and _ARRAY.match(code, offset + len(name)) and not re.search(r"\bconst(?:expr)?\b", head):
+            args = ctor_key[1].split(",")
+            nontrivial = len(args) > 2 or any(_eval_num(arg) not in _TRIVIAL_NUMS for arg in args)
+        found.append(HeaderConstant(path, name, line_of(code, offset), type_key, expr_key, num_val, ctor_key, nontrivial))
     return tuple(found)
 
 
@@ -310,24 +328,11 @@ def mid_file_includes(text: str, path: str = "work.cpp") -> list[Finding]:
     """Flag header `#include` directives placed after file-scope function or data definitions."""
     if PurePosixPath(path.replace("\\", "/")).suffix.lower() not in _SOURCES:
         return []
-    whole, code = joined(text), blanked(joined(text))
-    outer, first_def = file_scope(code), None
-    for match in re.finditer(r"\{", outer):
-        before = outer[max(outer.rfind(";", 0, match.start()), outer.rfind("}", 0, match.start())) + 1 : match.start()]
-        if not re.search(r"\bnamespace\b|\bextern\s*\"", before) and "(" in before:
-            first_def = line_of(code, match.start())
-            break
-    for offset, stmt in _iter_file_statements(code):
-        clean = re.sub(r"(?m)^[ \t]*#[^\n]*$", "", stmt).strip()
-        if not clean or _SKIP_STMT.match(clean):
-            continue
-        ctor = _CTOR_DECL.match(clean)
-        if "=" in clean or (ctor and not _is_proto_args(ctor["head"], ctor["args"])):
-            ln = line_of(code, offset)
-            first_def = ln if first_def is None else min(first_def, ln)
-            break
-    if first_def is None:
-        return []
+    whole = joined(text)
+    code = re.sub(r"(?m)^[ \t]*#.*$", "", blanked(whole))
+    first_body = next((fn.body_start for fn in functions(code)), len(code))
+    first_var = next((at for at, stmt in _iter_file_statements(code) if any(_definitions(at, stmt))), len(code))
+    first_def = line_of(code, min(first_body, first_var))
     return [
         Finding("mid-file-include", ln, f"mid-file #include {inc!r} after definitions (line {first_def}); keep headers at top of file")
         for ln, inc in include_entries(whole)
@@ -344,8 +349,7 @@ def invented_helper_includes(
     text: str, path: str = "work.cpp", *, known_headers: Collection[str] = (),
     index: HeaderConstantIndex | None = None, before: str = "",
 ) -> list[Finding]:
-    """Flag newly added `#include` of unbacked `*Inline.h` / `*Helpers.h` / `*Utils.h` headers,
-    plus duplicate `*Constants.h` headers whenever a known-header manifest/index is present."""
+    """Reject new helper includes and, with a manifest, invented constants headers."""
     if PurePosixPath(path.replace("\\", "/")).suffix.lower() not in _SOURCES:
         return []
     old_incs = {_norm_path(inc) for _, inc in include_entries(before)} if before else set()
@@ -365,8 +369,7 @@ def lint_shared_constants(
     text: str, path: str = "work.cpp", index: HeaderConstantIndex | None = None, *,
     before: str = "", known_headers: Collection[str] = (),
 ) -> list[Finding]:
-    """Check a source file for duplicated shared-header constants, removed shared includes,
-    mid-file `#include` directives, and invented `*Inline.h`/`*Helpers.h` headers."""
+    """Check copied constants and removed, misplaced or invented includes."""
     if PurePosixPath(path.replace("\\", "/")).suffix.lower() not in _SOURCES:
         return []
     found = mid_file_includes(text, path)

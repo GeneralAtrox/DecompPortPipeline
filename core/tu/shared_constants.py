@@ -55,7 +55,7 @@ def _norm_symbol_stem(name: str) -> str:
     stem = re.sub(r"^\?\?__[EF]", "", name)
     stem = re.sub(r"@.*$", "", stem)
     stem = re.sub(r"^(?:_GLOBAL__sub_I_|__sti__)", "", stem)
-    return stem.lstrip("_")
+    return stem.lstrip("_?")
 
 
 def _is_trivial_bytes(raw: bytes) -> bool:
@@ -83,7 +83,7 @@ def detect_recurring_tu_constants(
 ) -> tuple[RecurringConstant, ...]:
     """Find TU-local constants and `.CRT$XCU` initializers recurring across `>= min_tus` TUs.
 
-    - Non-trivial `.rdata`/`.rodata`/`.data` objects with identical size and exact bytes across
+    - Non-trivial TU-local `.rdata`/`.rodata`/`.data` objects with identical size and exact bytes across
       `>= min_tus` distinct TUs are flagged as shared-header constants.
     - `.CRT$XCU` / dynamic-initializer entries recurring across `>= min_tus` distinct TUs (matched
       by normalized symbol stem or identical initializer-section size+name pattern) are flagged
@@ -110,9 +110,7 @@ def detect_recurring_tu_constants(
                 if stem:
                     by_dyn[(stem, item.size)].append((tu.unit_id, item, raw))
                 continue
-            if not (item.is_static or item.readonly or item.section in {".rdata", ".rodata", ".sdata2"}):
-                continue
-            if item.size < 4:
+            if not item.is_static or item.size < 4:
                 continue
             raw = _read_item_bytes(item, image)
             if raw is None or _is_trivial_bytes(raw):

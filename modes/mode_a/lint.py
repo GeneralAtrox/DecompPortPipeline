@@ -79,6 +79,7 @@ class LintPolicy:
     allow_tu_local_inline: bool = True
     header_constants: HeaderConstantIndex | None = field(default=None, compare=False)
     excuse: Callable[[Finding], bool] | None = field(default=None, compare=False)
+    neighbor_sources: Mapping[str, str] | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -303,17 +304,25 @@ def lint_change(
         elif why := manifest.refusal(path):
             found = (Finding("invented-file", 1, f"{path}: {why}"), *found)
         reports[path] = LintReport(found)
-    for extra_map in (cross_tu_duplicate_helpers(files), cross_tu_duplicate_constants(files)):
+    added = {p: _added_lines((before or {}).get(p, ""), t) for p, t in files.items()}
+    for extra_map in (
+        cross_tu_duplicate_helpers(files, policy.neighbor_sources),
+        cross_tu_duplicate_constants(files, policy.neighbor_sources),
+    ):
         for path, extra_found in extra_map.items():
             if path not in reports or not extra_found:
                 continue
             existing = reports[path].findings
             seen = {(one.rule, one.line, one.text) for one in existing}
-            merged = (*existing, *(one for one in extra_found if (one.rule, one.line, one.text) not in seen))
+            duplicates = (
+                one if one.line in added[path] else replace(one, severity="review")
+                for one in extra_found if (one.rule, one.line, one.text) not in seen
+            )
+            merged = (*existing, *duplicates)
             reports[path] = LintReport(tuple(sorted(merged, key=lambda one: (one.line, one.rule, one.text))))
     if policy.wave_checks:
         sources = {p: t for p, t in files.items() if PurePosixPath(p.replace("\\", "/")).suffix.lower() in SOURCES}
-        added = {p: _added_lines((before or {}).get(p, ""), t) for p, t in sources.items()}
+        added = {p: added[p] for p in sources}
         for wave_check in policy.wave_checks:
             for path, extra_found in wave_check(sources, added).items():
                 if path not in reports or not extra_found:

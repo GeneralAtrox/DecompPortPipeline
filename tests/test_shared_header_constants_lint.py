@@ -2,18 +2,23 @@
 from __future__ import annotations
 
 import struct
+from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 
 from core.tu.data_synth import synthesize_tu_data
 from core.tu.model import ProvenTu, TuDataItem, TuFunction, TuSectionSpan
 from core.tu.shared_constants import detect_recurring_tu_constants, recurring_item_names
+from core.wave import check
 from core.wave.lint_gate import apply_lint_gate, check_source_lint
 from core.worker.local import SYSTEM_PROMPT
+from core.worker.policy import SourcePolicy
 from core.worker.sandbox import CheckResult
 from core.worker.sealed_text import SealedText
 from formats.base import BinaryImage, SectionView
-from games.bw1.lint_plants import _Checkout, _BODY, _HALL
+from games.bw1.lint_plants import _Checkout, _BODY, _HALL, _ROOM, _write
+from games.bw1.split_plants import _git
 from matching.linked_target import LinkedTarget
 from modes.mode_a.lint import LintPolicy, UnitManifest, lint_change, lint_source
 from modes.mode_a.lint_integration import (
@@ -76,6 +81,11 @@ def test_worker_system_prompt_carries_shared_header_constants_rules():
     "static const LHPoint OriginPt2 = LHPoint(0.0f, 0.0f, 0.0f);",
     "static const LH3DColor ColorWhite(255, 255, 255, 255);",
     "static const int ZeroCount = 0;",
+    "int f() { static const float Days = 365.25f; return (int)Days; }",
+    "int f() { static constexpr float Days = 365.25f; return (int)Days; }",
+    "static const float z = 0.0f, Days = 365.25f;",
+    "constexpr float Days = 365.25f;",
+    "namespace { float Days = 365.25f; }",
 ])
 def test_plant_shared_header_constant_copy_or_rename_rejected(cpp_decl):
     src = f'#include "Unit.h"\n{cpp_decl}\nint Tick() {{ return 3; }}\n'
@@ -93,6 +103,9 @@ static const float LocalOne = 1.0f;
 static const float UniqueConstant = 42.125f;
 const float Foo::NumDaysInYear = 365.25f;
 extern const float SecondsInDay;
+namespace { extern float Days; }
+float External = 365.25f;
+float Read() { const float Days = 365.25f; return Days; }
 int Tick() { return LocalZero + 3; }
 """
     findings = lint_shared_constants(src, "src/Unit.cpp", _index())
@@ -114,7 +127,8 @@ def test_plant_removed_shared_constants_include_replaced_by_local_static():
 def test_plant_mid_file_include_rejected_and_table_inc_allowed():
     bad_after_fn = '#include "Unit.h"\nint Foo() { return 2; }\n#include "MathConstants.h"\n'
     bad_after_var = '#include "Unit.h"\nint GlobalCount = 5;\n#include "MathConstants.h"\n'
-    for bad in (bad_after_fn, bad_after_var):
+    for bad in (bad_after_fn, bad_after_var, 'extern "C" { int Foo() { return 2; } }\n#include "Math.h"',
+                'int Global;\n#include "H.h"'):
         hits = mid_file_includes(bad, "src/Unit.cpp")
         assert len(hits) == 1 and hits[0].rule == "mid-file-include"
         assert check_source_lint(bad)
@@ -122,6 +136,9 @@ def test_plant_mid_file_include_rejected_and_table_inc_allowed():
     good_top = (
         "#define WIN32_LEAN_AND_MEAN\n"
         "struct ForwardOnly;\n"
+        "struct __declspec(novtable) Base { virtual void f() = 0; };\n"
+        "extern int Global; int Foo(int); int Bar(int n = 1); typedef int I; using J = I;\n"
+        "void Call(int (*callback)(int));\n"
         'extern "C" {\n#include "Unit.h"\n}\n'
         '#include "MathConstants.h"\n'
         "int Foo() { return 2; }\n"
@@ -193,39 +210,21 @@ def test_plant_cross_tu_recurring_constants_and_crt_xcu_refused_by_data_synth():
     bss = SectionView(4, ".bss", 0x404000, 8, 0, b"", bss=True)
     image = BinaryImage("pe", "x86_32", "little", (text, rdata, xcu, bss), binary_id="test.exe")
 
-    tu1 = ProvenTu(
-        unit_id="tu_a.cpp", arch="x86_32", provenance="pdb_dbi", source_artifact="test.pdb",
-        sections=(
-            TuSectionSpan(".text", 0x405000, 0x405004),
-            TuSectionSpan(".rdata", 0x401000, 0x401008),
-            TuSectionSpan(".CRT$XCU", 0x402000, 0x402004),
-            TuSectionSpan(".bss", 0x404000, 0x404004),
-        ),
-        functions=(TuFunction("_FnA", 0x405000, 4, ".text"),),
-        data_items=(
-            TuDataItem("_NumDaysInYear", 0x401000, 4, ".rdata", is_static=True, readonly=True),
-            TuDataItem("_UniqueMagic", 0x401004, 4, ".rdata", is_static=True, readonly=True),
-            TuDataItem("??__EOneOverLogHalf@@YAXXZ", 0x402000, 4, ".CRT$XCU", is_static=True, readonly=True),
-            TuDataItem("_OneOverLogHalf", 0x404000, 4, ".bss", is_static=True, bss=True),
-        ),
-    )
-    tu2 = ProvenTu(
-        unit_id="tu_b.cpp", arch="x86_32", provenance="pdb_dbi", source_artifact="test.pdb",
-        sections=(
-            TuSectionSpan(".text", 0x405004, 0x405008),
-            TuSectionSpan(".rdata", 0x401008, 0x401010),
-            TuSectionSpan(".CRT$XCU", 0x402004, 0x402008),
-            TuSectionSpan(".bss", 0x404004, 0x404008),
-        ),
-        functions=(TuFunction("_FnB", 0x405004, 4, ".text"),),
-        data_items=(
-            TuDataItem("_DaysInYear", 0x401008, 4, ".rdata", is_static=True, readonly=True),
-            TuDataItem("_TrivialOne", 0x40100C, 4, ".rdata", is_static=True, readonly=True),
-            TuDataItem("??__EOneOverLogHalf@@YAXXZ", 0x402004, 4, ".CRT$XCU", is_static=True, readonly=True),
-            TuDataItem("_OneOverLogHalf", 0x404004, 4, ".bss", is_static=True, bss=True),
-        ),
-    )
+    def unit(i, days, other):
+        fn, data, init, slot = 0x405000 + i * 4, 0x401000 + i * 8, 0x402000 + i * 4, 0x404000 + i * 4
+        return ProvenTu(
+            f"tu_{i}.cpp", "pdb_dbi", "test.pdb", "x86_32",
+            (TuSectionSpan(".text", fn, fn + 4), TuSectionSpan(".rdata", data, data + 8),
+             TuSectionSpan(".CRT$XCU", init, init + 4), TuSectionSpan(".bss", slot, slot + 4)),
+            (TuFunction(f"_Fn{i}", fn, 4, ".text"),),
+            (TuDataItem(days, data, 4, ".rdata", is_static=True, readonly=True),
+             TuDataItem(other, data + 4, 4, ".rdata", is_static=True, readonly=True),
+             TuDataItem("??__EOneOverLogHalf@@YAXXZ", init, 4, ".CRT$XCU", is_static=True, readonly=True),
+             TuDataItem("_OneOverLogHalf", slot, 4, ".bss", is_static=True, bss=True)),
+        )
 
+    tu1 = unit(0, "_NumDaysInYear", "_UniqueMagic")
+    tu2 = unit(1, "_DaysInYear", "_TrivialOne")
     recurring = detect_recurring_tu_constants((tu1, tu2), image)
     names = recurring_item_names(recurring)
     assert "_NumDaysInYear" in names and "_DaysInYear" in names
@@ -233,18 +232,9 @@ def test_plant_cross_tu_recurring_constants_and_crt_xcu_refused_by_data_synth():
     assert "_UniqueMagic" not in names and "_TrivialOne" not in names
 
     # data_synth refuses recurring shared-header constants/initializers while still permitting unique items.
-    tu1_only_uniq = ProvenTu(
-        unit_id="tu_c.cpp", arch="x86_32", provenance="pdb_dbi", source_artifact="test.pdb",
-        sections=(
-            TuSectionSpan(".text", 0x405008, 0x40500C),
-            TuSectionSpan(".rdata", 0x401004, 0x401008),
-            TuSectionSpan(".bss", 0x404000, 0x404004),
-        ),
-        functions=(TuFunction("_FnC", 0x405008, 4, ".text"),),
-        data_items=(
-            TuDataItem("_UniqueMagic", 0x401004, 4, ".rdata", is_static=True, readonly=True),
-            TuDataItem("_OneOverLogHalf", 0x404000, 4, ".bss", is_static=True, bss=True),
-        ),
+    tu1_only_uniq = replace(
+        tu1, data_items=(tu1.data_items[1], tu1.data_items[3]),
+        sections=(tu1.sections[0], TuSectionSpan(".rdata", 0x401004, 0x401008), tu1.sections[3]),
     )
     synth = synthesize_tu_data(tu1_only_uniq, LinkedTarget(image), shared_constants=names)
     assert synth.synthesized == ("_UniqueMagic",)
@@ -334,3 +324,77 @@ def test_plant_integration_stage_new_headers_and_cross_tu_factorization():
     assert clean.passed, clean.bans
     assert cross_tu_duplicate_helpers({"src/UnitA.cpp": "static int F(int a) { return a + 1; }\n"}) == {}
     assert cross_tu_duplicate_constants({"src/UnitA.cpp": "static const float A = 12.5f;\n"}) == {}
+
+
+@pytest.mark.plant
+def test_declarator_nesting_and_location():
+    text = "static const float a = Value<X,Y>(1,2), b = {3,4},\n Days = 365.25f;"
+    items = extract_file_constants(text, "Test.cpp")
+    assert [(c.name, c.line, c.type_key) for c in items] == [("a", 1, "float"), ("b", 1, "float"), ("Days", 2, "float")]
+    assert items[-1].num_value == 365.25
+    pair = extract_file_constants("static const T x{1,2}, y{3,4};", "Test.cpp")
+    assert [c.name for c in pair] == ["x", "y"]
+    for values, repeated in [("1, 2", False), ("1, 365", True)]:
+        data = f"static int Table[] = {{ {values} }};"
+        assert bool(cross_tu_duplicate_constants({"a.cpp": data, "b.cpp": data})) == repeated
+
+
+_HELPER = "int F(int n) { int k = n * 3; if (k > 42) k = 42; return k + 2; }"
+_COPY = "static const float Days = 365.25f;\nstatic " + _HELPER
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("scope", ["namespace Named { static ", "namespace { "])
+def test_neighbor_and_unchanged_duplicate_lines(scope):
+    policy = LintPolicy(neighbor_sources={"old.cpp": scope + _HELPER + " }\nconstexpr float Year = 365.25f;"})
+    files = {"new.cpp": "int Global;\n" + _COPY}
+    manifest = UnitManifest(frozenset(files))
+    rules = {"duplicate-cross-tu-helper", "duplicate-cross-tu-constant"}
+    assert {f.rule for f in lint_change(files, manifest, policy)["new.cpp"].bans} == rules
+    report = lint_change(files, manifest, policy, {"new.cpp": _COPY})["new.cpp"]
+    assert report.passed and {f.rule for f in report.findings if f.severity == "review"} == rules
+    members = {"a.cpp": "struct A { static " + _HELPER + " };", "b.cpp": "inline " + _HELPER.replace("F(", "A::F(")}
+    assert not cross_tu_duplicate_helpers(members, files)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("committed", [True, False])
+def test_single_tu_checkout_neighbors(work, committed):
+    repo = _Checkout(work)
+    _write(work, {_ROOM: _COPY, "src/zlib/inflate.c": _COPY})
+    _git(work, "commit", "-qam", "merged source")
+    repo.base = _git(work, "rev-parse", "HEAD")
+    code, out = repo.judge({_HALL: _COPY}, is_committed=committed)
+    assert code == 1 and "duplicate-cross-tu-helper" in out and "duplicate-cross-tu-constant" in out
+    assert _ROOM in out and "zlib" not in out
+
+
+@pytest.mark.plant
+def test_dynamic_pair_and_unrelated_external_globals():
+    raw = struct.pack("<II", 4, 4)
+    image = BinaryImage("pe", "x86_32", "little", (SectionView(1, ".rdata", 100, 8, 0, raw, readonly=True),))
+    obj = "?ZeroPoint@@3ULHPoint@@B"
+    tus = []
+    for i, name in zip((0, 4), ("_kMaxTeams", "_kNumWheels")):
+        items = (TuDataItem(name, 100 + i, 4, ".rdata", readonly=True),
+                 TuDataItem("??__EZeroPoint@@YAXXZ", 200 + i, 4, ".CRT$XCU", is_static=True),
+                 TuDataItem(obj, 300 + i, 4, ".bss", bss=True, is_static=True))
+        spans = tuple(TuSectionSpan(d.section, d.va, d.va + 4) for d in items)
+        tus.append(ProvenTu(name, "pdb_dbi", "test.pdb", "x86_32", (*spans, TuSectionSpan(".text", 400, 404)),
+                            (TuFunction("_Fn", 400, 4, ".text"),), items))
+    assert recurring_item_names(detect_recurring_tu_constants(tus, image)) == {obj, "??__EZeroPoint@@YAXXZ"}
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("folder", [True, False])
+def test_wave_disk_headers(work, monkeypatch, folder):
+    header = work / "MathConstants.h"
+    header.write_text(_MATH_HDR)
+    job = SimpleNamespace(build_id="test", sealed_files=())
+    build = SimpleNamespace(job=job, policy=SourcePolicy(review_lint=True), symbol="Foo", headers=(work if folder else header,))
+    report = SimpleNamespace(verified=True, compiled_size=4, target_size=4)
+    monkeypatch.setattr(check, "_one", lambda *_: ("key", report, "", False))
+    dirty = b'#include "ExtraConstants.h"\nstatic const float Days = 365.25f;\n'
+    result = check.check_builds([build], dirty)
+    assert result.lint_rejected and "NumDaysInYear" in result.detail and "ExtraConstants.h" in result.detail
+    assert check.check_builds([build], b'#include "MathConstants.h"\n').verified

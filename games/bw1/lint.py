@@ -44,7 +44,7 @@ from games.bw1.mac_null import check_wave_mac_annotations, lint_bw1_mac_null
 from games.bw1.mac_symbols import Windows
 from games.bw1.mac_tree import Tree
 from games.bw1.project_copy import git_bytes
-from projects.waves import CONFIGURE, files_of_unit, sources_at
+from projects.waves import CONFIGURE, files_of_unit, source_spellings, sources_at
 
 LINT = LintPolicy(
     strict_no_quirk_comments=True,
@@ -111,7 +111,7 @@ def _manifest(change: Change, folder: Path) -> UnitManifest:
 def _headers(change: Change) -> Iterator[tuple[str, str]]:
     """An address or shared constant may be in an unchanged header. Check extern, static, and const."""
     assert change.ref is not None
-    names = git_bytes(change.root, "grep", "-lz", "-E", "extern|static|const", change.ref, "--",
+    names = git_bytes(change.root, "grep", "-lz", "-E", "extern|static|const|namespace", change.ref, "--",
                       *(f":(icase,glob){tree}/**/*.{ext}" for tree in _TREES for ext in ("h", "hh", "hpp", "hxx", "inl")), ok=(0, 1))
     paths = (name.removeprefix(f"{change.ref}:") for name in names.decode("utf-8", "replace").split("\0") if name)
     yield from change.after(paths).items()
@@ -125,6 +125,16 @@ def _working_headers(root: Path) -> Iterator[tuple[str, str]]:
         for path in sorted(folder.rglob("*")):
             if path.suffix.lower() in {".h", ".hh", ".hpp", ".hxx", ".inl"} and path.is_file():
                 yield path.relative_to(root).as_posix(), path.read_text(encoding="utf-8", errors="replace")
+
+
+def _neighbors(change: Change, files: Mapping[str, str]) -> dict[str, str]:
+    """Read peers from the same checkout or commit, using one batch for Git blobs."""
+    extensions = {".c", ".cc", ".cpp", ".cxx"}
+    if not any(PurePosixPath(p).suffix.lower() in extensions for p in files):
+        return {}
+    paths = [p for p in source_spellings(change.root, change.ref).values()
+             if p not in files and PurePosixPath(p).suffix.lower() in extensions and _is_ours(p)]
+    return change.after(paths) if len(paths) <= 5000 else {}
 
 
 def _checkout_excuse(headers: HeaderPlaces, change: Change):
@@ -179,7 +189,7 @@ def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
         # Only pre-existing headers count as known shared headers; brand-new unbacked .h files stay rejected.
         const_index = index_header_constants(header_list, known_headers=manifest.present)
         policy = checkout_policy(excuse, change, header_constants=const_index)
-        reports = lint_change(files, manifest, policy, before)
+        reports = lint_change(files, manifest, replace(policy, neighbor_sources=_neighbors(change, files)), before)
         if change.ref is None:
             symbols = cache(read_placements)
             for path, text in files.items():

@@ -1,8 +1,5 @@
-"""What a source scores in every build of one function: compiled alone and compared with the linked
-game. The host and the sandbox's `check.py` run the same code here.
-
-Nothing here reads or writes the verdict memo. The keys of an exact match are handed back, and only
-the orchestrator records them.
+"""Host and sandbox compile a function and compare it with every linked build.
+Only the orchestrator records returned exact matches in the verdict memo.
 """
 from __future__ import annotations
 
@@ -19,6 +16,7 @@ from pathlib import Path
 from arch import ArchError
 from core.cleanroom import CleanRoomViolation, assert_clean_room_path
 from core.headers.snapshot import assert_intact
+from core.headers.sources import header_files, read_text
 from core.worker.object_audit import extra_definition
 from core.onboard.flat_binary import load_flat_program
 from core.worker.sandbox import CheckResult
@@ -41,6 +39,7 @@ from matching.linked_target import LinkedTarget
 from matching.multi_ver import CompileError, CompileJob, CompilerUnavailable, Toolchain, run_compiler
 from matching.doctor.subtier_6d import BuildInput
 from matching.variant_compile import CompilerBackend, MatchGoal, check_source
+from modes.mode_a.lint_shared_consts import index_header_constants
 
 CHECK_SPEC = "check_spec.json"
 _DETAIL_BYTES = 5600  # of all builds together, so that a worker's 6,000 characters hold it
@@ -329,12 +328,8 @@ def describe(found: Sequence[tuple[str, VerifyReport | None, str]]) -> str:
 
 
 def check_builds(
-    builds: Sequence[Build],
-    source: bytes,
-    *,
-    snapshot: Path | None = None,
-    workers: int = 8,
-    temp_root: str = DEFAULT_SHORT_ROOT,
+    builds: Sequence[Build], source: bytes, *, snapshot: Path | None = None,
+    workers: int = 8, temp_root: str = DEFAULT_SHORT_ROOT,
 ) -> CheckResult:
     """The worst build's ratio; verified only if every build is exact. With a `snapshot` it has to
     be what its manifest says before and after."""
@@ -358,9 +353,7 @@ def check_builds(
     reports = [report for _, report, _, _ in found]
     worst = min((r for r in reports if r and not r.verified), key=lambda r: r.match_ratio, default=None)
     verified = all(report is not None and report.verified for report in reports)
-    detail = describe([
-        (build.job.build_id, report, error) for build, (_, report, error, _) in zip(builds, found)
-    ])  # fmt: skip
+    detail = describe([(b.job.build_id, r, err) for b, (_, r, err, _) in zip(builds, found)])
     result = CheckResult(
         min(1.0 if r and r.verified else r.match_ratio if r else 0.0 for r in reports),
         verified,
@@ -373,7 +366,15 @@ def check_builds(
         mismatch_class=worst.mismatch_class if worst else None,
         sem_excess=worst.sem_excess if worst else 0, compared=all(reports),
     )
-    return apply_lint_gate(result, source, work_symbol=builds[0].symbol, sealed_files=builds[0].job.sealed_files) if any(b.policy.review_lint for b in builds) else result
+    if not verified or not any(b.policy.review_lint for b in builds):
+        return result
+    build = builds[0]
+    headers = [(f.name, f.data.decode("utf-8", "replace")) for f in build.job.sealed_files]
+    for root in build.headers:
+        for path in header_files(root) if root.is_dir() else (root,):
+            if path.suffix.lower() in {".h", ".hh", ".hpp", ".hxx", ".inl"} and path.is_file():
+                headers.append((path.as_posix(), read_text(assert_clean_room_path(path))))
+    return apply_lint_gate(result, source, work_symbol=build.symbol, header_constants=index_header_constants(headers))
 
 
 def names_digest(symbols: dict[str, tuple[int, ...]]) -> str:
