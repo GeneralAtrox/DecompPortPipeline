@@ -5,6 +5,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 
+from .emit_calls import emit_call
 from .idioms import FieldInfo, FieldMap, member_for, rename_identifiers, simplify_semantic_c, typed_accesses
 from .regions import Regions
 from .sh4_hir import Sh4HirFunction, address
@@ -214,42 +215,11 @@ class _Emitter:
         if op == "load":
             return self.memory(v)
         if op == "call":
-            callee = v.args[0]
-            result = "float" if v.kind == "float" else "int32_t"
-            proto = ", ".join("float" if x.kind == "float" else "int32_t" for x in v.args[1:])
-            if callee.op == "const":
-                addr = callee.args[0]
-                target = self.callees.get(addr, f"sub_{addr:X}")
-                sig = self.callee_sigs.get(addr)
-                if sig is not None and len(sig) == len(v.args) - 1:
-                    args = []
-                    for arg, expected in zip(v.args[1:], sig):
-                        if "*" in expected:
-                            val_text = self.expr(arg, integer=False)
-                            src_t = self.ctype(arg)
-                            if "*" not in src_t:
-                                val_text = f"({expected})(uintptr_t){self.unsigned(arg, val_text)}"
-                            elif src_t != expected:
-                                val_text = f"({expected}){val_text}"
-                            args.append(val_text)
-                        else:
-                            args.append(self.expr(arg, integer=True))
-                else:
-                    args = [self.expr(arg, integer=True) for arg in v.args[1:]]
-                    decl = f"extern {result} {target}({proto or 'void'});"
-                    if self.prototypes.setdefault(target, decl) != decl:
-                        raise ValueError(f"inconsistent call signature for {target}")
-                    if decl not in self.decls:
-                        self.decls.append(decl)
-            else:
-                args = [self.expr(arg, integer=True) for arg in v.args[1:]]
-                a = self.expr(callee, integer=True)
-                target = f"(({result} (*)({proto or 'void'}))(uintptr_t)(uint32_t){a})"
-            return f"{target}({', '.join(args)})"
+            return emit_call(self, v)
         args = [self.expr(a, integer=True) for a in v.args]
         if op in ("shad", "shld"):
             shifted = self.unsigned(v.args[0], args[0])
-        if op in (">", ">=", "<", "<=", "sar", "/", "smulhi", "float", "angle", "shad", "shld"):
+        if op in (">", ">=", "<", "<=", "sar", "/", "smulhi", "float", "shad", "shld"):
             args = ["(int32_t)" + x if self.ctype(arg) in _UNSIGNED else x
                     for arg, x in zip(v.args, args)]
         a, b = (args + [None])[:2]
@@ -267,7 +237,7 @@ class _Emitter:
         if op == "fsrra":
             return f"(1.0f / sqrtf({a}))"
         if op == "angle":
-            return f"((float){a} * (6.283185307179586f / 65536.0f))"
+            return f"((float)({a} & 65535) * (6.283185307179586f / 65536.0f))"
         if op == "addc":
             return "(" + " + ".join("(uint64_t)" + self.unsigned(arg, x) for arg, x in zip(v.args, args)) + ")"
         if op == "low":
@@ -374,6 +344,9 @@ class _Emitter:
     def emit(self, return_type):
         self.return_type = return_type or self.fn.return_kind
         self.integer_return = "*" not in self.return_type
+        for k in self.fn.param_regs:
+            if k in self.fn.unused_params:
+                self.lines.append(f"    (void){self.names[k]};")
         Regions(self).render()
         decl = f"{return_type or self.fn.return_kind} {self.function_name}({', '.join(self.params) or 'void'}) {{"
         text = "\n".join([*self.decls, decl, *self.lines, "}", ""])

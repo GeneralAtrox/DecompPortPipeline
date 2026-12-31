@@ -73,6 +73,19 @@ PRE_STORES = tuple(words(0x6243, 0x6053, 0x2204 + i, 11, 0x6023) for i in range(
 ADD_CARRY = words(0x6043, 0x0018, 0x305E, 0x0129, 11, 0x301C)
 SINCOS = words(0x445A, 0xF0FD, 11, 0xF010)
 SAVE_PR = words(0x022A, 0x422A, 11, 0x6043)
+CALL_SAVED_PR = (
+    words(0x4F22, 0xB006, 9, 0x4F26, 11, 9),
+    words(0x082A, 0xB006, 9, 0x482A, 11, 9),
+)
+BAD_PR = (
+    words(0x2F46, 0x4F26, 11, 9),                         # pop an argument into PR
+    words(0x2F86, 0xB006, 0x082A, 0x482A, 0x68F6, 11, 9),  # capture the call's link
+    words(0x410B, 0x082A, 0x482A, 11, 9),                 # same in a JSR slot
+    words(0x2F86, 0x082A, 0x482A, 0xB004, 0x68F6, 11, 9),  # clobber after restore
+    words(0x4F22, 0xB006, 9, 11, 0x4F26),                 # restore after RTS latched PR
+    words(0x082A, 0x2448, 0x8901, 0xB006, 9, 11, 9),       # clobber on one incoming edge
+    words(0x082A, 0x2448, 0x8903, 0xB006, 9, 11, 9, 11, 9),  # one bad RTS of two
+)
 UNKNOWN = words(0xFFFF, 0x000B, 0x0009)
 # dmulu.l / sts mach / shlr2 and dmuls.l / sts mach / shad / sub
 UNSIGNED_DIV = words(0xD102, 0x3415, 0x000A, 0x000B, 0x4009, 9, 0xCCCD, 0xCCCC)

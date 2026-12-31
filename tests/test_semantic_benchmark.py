@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from matching.semantic import benchmark_pe, lift_sh4, semantic_plants as plants
+from matching.semantic import benchmark_pe, emit_semantic_c, lift_sh4, semantic_plants as plants
 from matching.semantic.benchmark import (
     STRATA, benchmark, body_ranges, emit_one, lift_rows, provenance, sh_summary, stratified_sample,
 )
@@ -100,8 +100,8 @@ def test_sparse_callee_keeps_abi_slot():
     caller = lift_sh4(0x1000, words(0xB010, 0x6563, 11, 9))
     callee = lift_sh4(0x1024, words(11, 0x6052))
     summary = sh_summary(caller, {callee.va: callee})
-    assert callee.param_regs == ("r5",)
-    assert [(c.caller_var, c.callee_param_idx) for c in summary.calls] == [("r6", 0)]
+    assert callee.param_regs == ("r4", "r5")
+    assert [(c.caller_var, c.callee_param_idx) for c in summary.calls] == [("r6", 1)]
 
 
 @pytest.mark.plant
@@ -181,6 +181,7 @@ def test_one_hop_links_unsampled_helper_without_changing_root_scores():
     total = report["summary"]["all"]
     assert report["helper_vas"] == [24] and rows[0]["helpers"] == [24]
     assert total["linked"] == total["structs"] == total["fields"] == total["flows"] == 1
+    assert total["root_linked"] == total["root_structs"] == total["root_fields"] == 1
     assert len(rows) == total["n"] == total["lifted"] == len(units) == 1
     assert total["population"] == 2 and total["ledger"] == {"missing": 1}
     assert total["cold"]["clean"] == total["cold"]["m1"] == 0
@@ -188,11 +189,15 @@ def test_one_hop_links_unsampled_helper_without_changing_root_scores():
     assert total["cold"]["lint_declared"] == {}
 
 
-def test_linked_cold_prototype_compiles_with_strict_msvc():
+@pytest.fixture(scope="module")
+def strict():
     compiler = find_visual_cpp()
     if not compiler or not (compiler.parent.parent / "x86/cl.exe").is_file():
         pytest.skip("MSVC x86 unavailable")
-    strict = msvc_strict_compiler(compiler.parent.parent / "x86/cl.exe")
+    return msvc_strict_compiler(compiler.parent.parent / "x86/cl.exe")
+
+
+def test_linked_cold_prototype_compiles_with_strict_msvc(strict):
     _, inputs = _forwarded_pair()
     unified = unify_subgraph([sh_summary(fn, inputs) for fn in inputs.values()])
     header, source, declared = emit_one(16, inputs[16], unified)
@@ -203,6 +208,55 @@ def test_linked_cold_prototype_compiles_with_strict_msvc():
     assert "C4013" in strict(header.replace(prototype, "") + source)
     header, source, declared = emit_one(24, inputs[24], unified)
     assert declared == {"sub_18"} and strict(header + source) is None
+
+
+@pytest.mark.parametrize("addr,data,kind", [
+    (0x1008, words(0xB002, 0x6563, 11, 9, 11, 0x6052), "int"),
+    (0x1010, words(0xD101, 0x412B, 9, 9, 0x1010, 0, 0, 0, 0xF09D, 11, 0xF040), "float"),
+    (0x1010, words(0xD101, 0x412B, 9, 9, 0x1010, 0, 0, 0, 11, 9), "void"),
+])
+def test_cold_callee_abi_strict_msvc(strict, addr, data, kind):
+    groups = {0x1000: [(0x1000, 0x1008)], addr: [(addr, 0x1000 + len(data))]}
+    inputs = lift_rows([dict(va=0x1000)], groups, data, 0x1000, {})
+    assert inputs[0x1000].return_kind == inputs[addr].return_kind == kind
+    unified = unify_subgraph([sh_summary(fn, inputs) for fn in inputs.values()])
+    header, source, _ = emit_one(0x1000, inputs[0x1000], unified)
+    target_header, target, _ = emit_one(addr, inputs[addr], unified)
+    assert header.count("extern ") == 1 and "extern " not in source
+    if kind == "int":
+        assert "extern int sub_1008(int32_t r4, struct Struct_00001000 * r5);" in header
+        assert "sub_1008(param, param3)" in source and "(void)param2;" in source
+        assert "(void)param;" in target and "obj->field_0x00" in target
+    elif kind == "float":
+        assert "extern float sub_1010(float fr4);" in header
+        assert "float local1;" in source and "local1 = sub_1010(value);" in source
+    else:
+        assert "extern void sub_1010(void);" in header and "return;" in source
+    assert strict(header + source) is None
+    assert strict(target_header + target) is None
+
+
+def test_recursive_void_and_fsca_strict_msvc(strict):
+    code = words(0x2448, 0x8901, 0xBFFC, 0x6442, 11, 9)
+    fn = lift_sh4(0x1000, code, return_kind="void")
+    text = emit_semantic_c(fn)
+    assert "extern" not in text and text.count("sub_1000(") == 2
+    assert strict(text) is None
+    renamed = emit_semantic_c(fn, "walk")
+    assert renamed.count("walk(") == 2 and "sub_1000" not in renamed
+    assert strict(renamed) is None
+    assert strict(emit_semantic_c(lift_sh4(0x1000, words(0x445A, 0xF0FD, 11, 9)))) is None
+
+
+def test_helper_only_layout_does_not_count_as_root_evidence():
+    texts = {0x100: "int sub_100(void) {\n return sub_200(0);\n}",
+             0x200: "int sub_200(int *arg1) {\n return *(int *)(arg1 + 4);\n}"}
+    rows = [dict(va=0x100, stratum="small", front_ms=0)]
+    summary = benchmark(rows, texts, lambda _: None, pe=True)["summary"]
+    for key in ("small", "all"):
+        counts = summary[key]
+        assert counts["structs"] == counts["fields"] == 1 and counts["flows"] == 0
+        assert counts["root_structs"] == counts["root_fields"] == counts["root_linked"] == 0
 
 
 @pytest.mark.plant

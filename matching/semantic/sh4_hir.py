@@ -26,6 +26,8 @@ class Block:
     result_reads: set[Value] = field(default_factory=set, repr=False)
     calls: dict[Value, set[str]] = field(default_factory=dict, repr=False)
     restores: list[Value] = field(default_factory=list, repr=False)
+    read_pr: bool = False
+    rts_pr: Value | None = field(default=None, repr=False)
     last_result: str | None = None
 
 
@@ -39,6 +41,7 @@ class Sh4HirFunction:
     return_kind: str = "void"
     unsupported_opcodes: list[tuple[int, int]] = field(default_factory=list)
     pool_words: set[int] = field(default_factory=set)
+    unused_params: frozenset[str] = frozenset()
 
 
 def address(v):
@@ -53,17 +56,17 @@ def _available(b):
     return {k for k in GPRS + FPRS if k in b.state and b.state[k].op != "clobber"}
 
 
-def _call(b, target):
+def _call(b, target, result="int"):
     # Snapshot before killing the registers. Resolve prefix lengths after CFG discovery.
     touched = _available(b)
-    call = Value("call", (target, *(_read(b, k) for k in GPRS + FPRS)))
+    call = Value("call", (target, *(_read(b, k) for k in GPRS + FPRS)), result)
     b.calls[call] = touched
     b.values.append(call)
     for k in _VOLATILE:
         b.state[k] = Value("clobber", (call, k))
     b.state["r0"] = call
     b.state["fr0"] = Value("call_fresult", (call,), "float")
-    b.last_result = "int"
+    b.last_result = result
 
 
 def _propagate_args(blocks):
@@ -81,21 +84,34 @@ def _propagate_args(blocks):
                 work.append(dst)
 
 
+def abi_counts(regs):
+    """Each argument bank extends through its highest occupied ABI slot."""
+    return tuple(max((i for i, k in enumerate(bank, 1) if k in regs), default=0)
+                 for bank in (GPRS, FPRS))
+
+
 def _actuals(call, touched, arities):
     target, *args = call.args
     counts = arities.get(target.args[0]) if target.op == "const" else None
     if counts is None:
-        counts = tuple(max((i for i, k in enumerate(bank, 1) if k in touched), default=0)
-                       for bank in (GPRS, FPRS))
+        counts = abi_counts(touched)
     g, f = (counts, 0) if isinstance(counts, int) else counts
     if not (0 <= g <= len(GPRS) and 0 <= f <= len(FPRS)):
         raise ValueError("unsupported SH-4 call arity")
     return (target, *args[:g], *args[len(GPRS):len(GPRS)+f])
 
 
-def _ssa(fn, exits, arities):
+def _ssa(fn, exits, arities, returns):
     """Demand-driven phi placement. An input never read in a successor needs no phi."""
     _propagate_args(fn.blocks)
+    # Call-only fragments can omit the frame. Explicit PR traffic requires
+    # proof at every RTS. An untouched block inherits its incoming link, even
+    # when the slot has since overwritten the block's final register state.
+    prove_pr = any(b.read_pr or b.restores for b in fn.blocks.values())
+    if prove_pr:
+        for b in returns:
+            if b.rts_pr is None:
+                b.rts_pr = b.inputs.setdefault("pr", Value("input"))
     preds = {pc: [] for pc in fn.blocks}
     preds[fn.va].append(None)
     for b in fn.blocks.values():
@@ -152,10 +168,14 @@ def _ssa(fn, exits, arities):
                 raise ValueError("ambiguous SH-4 call return registers")
             call.kind = "float"
             aliases[v] = call
+    if (prove_pr or "pr" in params) and any(
+            b.rts_pr is None or resolve(b.rts_pr) is not params.get("pr") for b in returns):
+        raise ValueError("unproven procedure register at rts")
     live, todo = set(), []
     for b in fn.blocks.values():
         if any(resolve(v) is not params.get("pr") for v in b.restores):
             raise ValueError("unproven procedure register restore")
+        b.rts_pr = None
         b.restores.clear()
         for v in b.values:
             v.args = tuple(resolve(a) for a in v.args)
@@ -200,14 +220,19 @@ def _ssa(fn, exits, arities):
     regs = {k for k, v in params.items() if v in live}
     if regs - set(GPRS + FPRS):
         raise ValueError(f"non-ABI live-in: {sorted(regs)}")
-    fn.param_regs = tuple(k for k in GPRS + FPRS if k in regs)
+    g, f = abi_counts(regs)
+    fn.param_regs = GPRS[:g] + FPRS[:f]
+    fn.unused_params = frozenset(fn.param_regs) - regs
 
 
 def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | None = None,
              *, return_kind: str | None = None,
-             callee_arities: Mapping[int, int | tuple[int, int]] | None = None) -> Sh4HirFunction:
+             callee_arities: Mapping[int, int | tuple[int, int]] | None = None,
+             callee_returns: Mapping[int, str] | None = None) -> Sh4HirFunction:
     """Lift reachable code. Callee arities count GPRs or (GPRs, FPRs) by target VA."""
     fn = Sh4HirFunction(va)
+    returns = []
+    tail_kinds = set()
     work, exits, seen = [va], set(), set()
     targets, pending, visited = {va}, [va], set()
     # Discover leaders by following control flow. Never scan through a return into a pool.
@@ -281,6 +306,12 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
                 target = _read(b, f"r{br.register}") if br.register is not None else const(br.target)
                 if br.kind[:2] in ("bt", "bf"):
                     b.condition = _read(b, "T")
+                # RTS latches its target and BSR/JSR write the link before the slot.
+                if br.kind == "rts":
+                    b.rts_pr = b.state.get("pr")
+                    returns.append(b)
+                elif br.is_call:
+                    b.state["pr"] = Value("clobber", (const(pc), "pr"))
                 if br.delayed:
                     pc += 2
                     w = word(pc)
@@ -293,14 +324,17 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
                         raise ValueError
                     targets.add(target.args[0])
                     b.edges = (target.args[0],)
-                elif br.is_call or br.kind == "jmp":
+                elif br.kind == "jmp":
+                    kind = (callee_returns or {}).get(target.args[0]) if target.op == "const" else None
+                    if kind is not None:
+                        tail_kinds.add(kind)
+                    _call(b, target, kind or "int")
+                    exits.add(b.pc)
+                elif br.is_call:
                     _call(b, target)
-                    if br.kind == "jmp":
-                        exits.add(b.pc)
-                    elif pc in targets:
-                        b.edges = (pc,)
-                    else:
+                    if pc not in targets:
                         continue
+                    b.edges = (pc,)
                 elif b.condition:
                     b.edges = (br.target, pc) if br.kind.startswith("bt") else (pc, br.target)
                 else:
@@ -318,8 +352,10 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
         kinds = {fn.blocks[e].last_result for e in exits} - {None}
         kinds = kinds or {b.last_result for b in fn.blocks.values()}
         fn.return_kind = return_kind or ("float" if "float" in kinds else "int" if "int" in kinds else "void")
+        if tail_kinds and (tail_kinds != {fn.return_kind} or fn.return_kind not in ("int", "float", "void")):
+            raise ValueError("incompatible SH-4 tail return kind")
         for pc in exits:
             if fn.return_kind != "void":
                 _read(fn.blocks[pc], "fr0" if fn.return_kind == "float" else "r0")
-        _ssa(fn, exits, callee_arities or {})
+        _ssa(fn, exits, callee_arities or {}, returns)
     return fn

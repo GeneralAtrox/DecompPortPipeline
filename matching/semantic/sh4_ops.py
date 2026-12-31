@@ -34,6 +34,8 @@ def _decode(b, w, pool, slots):
     s = b.state
 
     def read(k):
+        if k == "pr":
+            b.read_pr = True
         return _read(b, k)
 
     def val(name, *args, kind="int"):
@@ -101,6 +103,8 @@ def _decode(b, w, pool, slots):
         mem(False, "r15", "pr" if w == 0x4F22 else fm if top == 15 else rm, 3 if top == 15 else 2)
     elif w & 0xF0FF in (0x60F6, 0xF0F9) or w == 0x4F26:
         mem(True, "r15", "pr" if w == 0x4F26 else fn if top == 15 else rn, 3 if top == 15 else 2)
+        if w == 0x4F26:
+            b.restores.append(s["pr"])
         s["sp"] += 4
     elif top == 6 and lo in (4, 5, 6):
         addr = read(rm)

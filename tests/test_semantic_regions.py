@@ -1,4 +1,6 @@
 """Static controls for register operations, region selection and exact edge transfers."""
+from ctypes import c_float
+import math
 import re
 
 import pytest
@@ -47,10 +49,20 @@ def test_float_roots(emit, op, expr):
 
 def test_sincos_even_pair(emit):
     text = emit(plants.SINCOS)
-    assert "(float)param * (6.283185307179586f / 65536.0f)" in text
+    assert "(float)(param & 65535) * (6.283185307179586f / 65536.0f)" in text
     assert "sinf(local1) + cosf(local1)" in text
     assert "cosf(" in emit(words(0x445A, 0xFEFD, 11, 0xF0FC))
     assert lift_sh4(0, words(0x445A, 0xF1FD, 11, 9)).unsupported_opcodes
+
+
+def test_fsca_uses_only_fpul_low_half(emit):
+    text = emit(words(0x445A, 0xF0FD, 11, 9))
+    assert "return sinf(((float)(param & 65535) * (6.283185307179586f / 65536.0f)));" in text
+    mask, tau, period = re.search(r"param & (\d+)\) \* \(([\d.]+)f / ([\d.]+)f", text).groups()
+    step = c_float(c_float(float(tau)).value / float(period)).value
+    angle = c_float((0x80010040 & int(mask)) * step).value
+    result = c_float(math.sin(angle)).value
+    assert result == pytest.approx(math.sin(64 * math.tau / 65536), abs=1e-9)
 
 
 def test_pref_does_not_invent_an_input(emit):
@@ -103,6 +115,31 @@ def test_register_save_restore(emit):
     assert "return param;" in emit(spilled)
     across = words(0x022A, 0xA000, 9, 0x422A, 11, 0x6043)
     assert "return param;" in emit(across)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("code", plants.BAD_PR)
+def test_unproven_pr_rejected_during_lift(code):
+    with pytest.raises(ValueError, match="procedure register"):
+        lift_sh4(0x1000, code)
+
+
+@pytest.mark.parametrize("code", plants.CALL_SAVED_PR)
+def test_restore_entry_link_after_call(emit, code):
+    assert "sub_1012();" in emit(code)
+
+
+def test_pr_across_predecessors(emit):
+    # Both paths reach the same RTS with the original link, one via a restore.
+    code = words(0x082A, 0x2448, 0x8902, 0xB006, 9, 0x482A, 11, 9)
+    assert "sub_1016(param);" in emit(lift_sh4(0x1000, code, return_kind="void"))
+
+
+@pytest.mark.plant
+def test_inner_postdominator_cannot_cross_outer_stop(emit):
+    adj = {0: (10, 20), 10: (40, 30), 20: (40, 60), 30: (50,), 40: (50,), 50: (), 60: ()}
+    text = emit(graph(adj))
+    assert "goto" not in text and "return 50;" in text and "return 60;" in text
 
 
 @pytest.mark.plant
@@ -202,6 +239,32 @@ def test_named_prototypes_and_pointer_arguments(emit):
     assert "extern float measure(void);" in text
     text = emit(words(0xB010, 0x2442, 11, 9), callee_names={0x1024: "consume"})
     assert "extern int32_t consume(int32_t);" in text and "consume((int32_t)(uintptr_t)obj)" in text
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("slot,signature", [
+    (0xE405, ()), (0xE405, ("int", "int")), (0xE405, ("float",)), (0xF49D, ("int",)),
+])
+def test_callee_signature_must_match_arity_and_bank(slot, signature):
+    fn = lift_sh4(0x1000, words(0xB010, slot, 11, 9))
+    with pytest.raises(ValueError, match="call signature"):
+        emit_semantic_c(fn, callee_sigs={0x1024: signature})
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("arity", [0, (0, 1)])
+def test_recursive_signature_must_match_definition(arity):
+    code = words(0x2448, 0x8901, 0xBFFC, 0xF49D, 11, 9)
+    fn = lift_sh4(0x1000, code, callee_arities={0x1000: arity}, return_kind="void")
+    with pytest.raises(ValueError, match="call signature"):
+        emit_semantic_c(fn)
+
+
+def test_sparse_float_prefix(emit):
+    fn = lift_sh4(0x1000, words(11, 0xF05C))
+    assert fn.param_regs == ("fr4", "fr5")
+    text = emit(fn)
+    assert "(void)value;" in text and "return value2;" in text
 
 
 def test_typed_pointer_results(emit):

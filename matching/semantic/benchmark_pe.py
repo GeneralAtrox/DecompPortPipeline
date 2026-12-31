@@ -161,12 +161,14 @@ def scores(rows, key):
 
 
 def aggregate(rows, structs, *, graph_vas=None):
-    vas = {row["va"] for row in rows}
+    root_vas = {row["va"] for row in rows}
+    vas = root_vas.copy()
     if graph_vas is None:
         vas.update(va for row in rows for va in row.get("helpers", ()))
     else:
         vas.update(graph_vas)
     objects = [obj for obj in structs if vas.intersection(obj.member_funcs)]
+    roots = [obj for obj in objects if root_vas.intersection(obj.member_funcs)]
     words = Counter(word for row in rows for _, word in row.get("unsupported", []) if word >= 0)
     populations = {row["stratum"]: row["population"] for row in rows if "population" in row}
     summary = dict(n=len(rows), lifted=sum(row["lifted"] for row in rows),
@@ -175,6 +177,8 @@ def aggregate(rows, structs, *, graph_vas=None):
                    refusals=Counter(row["refusal"] for row in rows if "refusal" in row),
                    structs=len(objects), fields=sum(len(obj.fields) for obj in objects),
                    linked=sum(len(obj.member_funcs) > 1 for obj in objects),
+                   root_structs=len(roots), root_fields=sum(len(obj.fields) for obj in roots),
+                   root_linked=sum(len(obj.member_funcs) > 1 for obj in roots),
                    cold=scores(rows, "cold"), attempt_ms=distribution(row["attempt_ms"] for row in rows))
     if any("ledger" in row for row in rows):
         summary["ledger"] = Counter(row["ledger"] for row in rows)

@@ -364,6 +364,7 @@ def test_only_exact_cold_declarations_exempt_placeholders():
 @pytest.mark.parametrize("bad", [
     "", "sub_*", "123456", "sub_401000()", "foo bar", None, 123, "R4", "rcx", "XMM31",
     "__opaque", "in_RCX", "CONCAT22", "undefined4",
+    "iVar1", "param_1", "local_1cc", "LAB_1000", "loc_1000",
 ])
 def test_bad_declarations_rejected_even_if_unused(bad):
     with pytest.raises(ValueError, match="allowed_symbols"):

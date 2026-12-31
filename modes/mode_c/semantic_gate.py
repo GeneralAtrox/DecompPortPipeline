@@ -69,9 +69,10 @@ _OPAQUE = re.compile(
     r"__opaque|__unknown_continuation|(?:CONCAT|SUB|ZEXT|SEXT)\w*|undefined[1248]?"
     r"|(?:unaff_|extraout_|in_stack_)\w*|in_[A-Z]\w*"
 )
+_LOCAL_PLACEHOLDER = re.compile(r"local_[\da-fA-F]+|(?:LAB|loc)_[0-9a-fA-F]{4,}|[a-z]Var\d+|param_\d+")
 _PLACEHOLDER = re.compile(
-    r"(?:sub|FUN|DAT|LAB|PTR|local|loc|unk|dword|qword|word|byte|off|g)_[0-9a-fA-F]{4,}"
-    r"|(?:sub|FUN|DAT|local)_[\da-fA-F]+|[a-z]Var\d+|param_\d+"
+    r"(?:PTR|unk|dword|qword|word|byte|off|g)_[0-9a-fA-F]{4,}"
+    r"|(?:sub|FUN|DAT)_[\da-fA-F]+|" + _LOCAL_PLACEHOLDER.pattern
 )
 _CPP_CASTS = {"static_cast", "dynamic_cast", "const_cast", "reinterpret_cast"}
 _HEADERS = {"if", "for", "while", "switch", "catch"}
@@ -223,7 +224,7 @@ def check_semantic_cleanliness(
     allowed = frozenset(allowed_symbols)
     for name in allowed:
         if (not isinstance(name, str) or not name.isascii() or not name.isidentifier()
-                or _REGISTER.fullmatch(name) or _OPAQUE.fullmatch(name)):
+                or _REGISTER.fullmatch(name) or _OPAQUE.fullmatch(name) or _LOCAL_PLACEHOLDER.fullmatch(name)):
             raise ValueError(f"invalid allowed_symbols entry: {name!r}")
     words = _tokens(source)
     violations = list(_forbidden(words, policy, allowed))

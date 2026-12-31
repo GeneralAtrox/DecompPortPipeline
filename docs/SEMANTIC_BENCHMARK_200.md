@@ -166,7 +166,7 @@ Re-ran the exact same 200-function samples (matching both SHA-256 sample fingerp
 | Win64 Cold | Strict MSVC `/W4 /WX` compile | 5 / 100 | 5 / 100 | `0/33` Zword `complete` bodies, `5/67` Zword `partial` bodies compiled |
 | Win64 Cold | `M1` / `M1_declared` (raw vs cold) | 0/0 / — | 0/0 / **0 vs 5** | All 5 cold `M1_declared` passes are small Zword `partial` bodies (`0x14002d2be`, `0x1401701e3`, `0x1400750c5`, `0x140064ef9`, `0x14002fae9`) |
 | Win64 Cold | M2 structs / fields / linked | 422 / 902 / 0 | **888 / 1760 / 38** | 150 1-hop helpers, `9 -> 957` argument flows, 38 multi-function struct clusters |
-| Win64 Cold | Raw-register lint (raw vs cold) | 92 vs 0 | 92 vs 91 | Carbon R1 `P0-6` added ARM64 `v0..v31` SIMD patterns, flagging Zword x64 SSA temps `v1`, `v2`, … as raw registers |
+| Win64 Cold | Raw-register lint (raw vs cold) | 92 vs 0 | 92 vs 91 | Carbon R1 (`fa9a17b`) restricted `_zword` renaming to parameters and disabled cosmetic body renaming (`rename_temps=False`). This exposed unrecovered x64 registers and the MIPS match on `v1`. |
 
 ### Dreamcast SH-4 (`b9fec34`, 26 1-hop helpers)
 
@@ -202,5 +202,5 @@ Re-ran the exact same 200-function samples (matching both SHA-256 sample fingerp
 
 1. **SH-4 stack-frame address modeling (`r15` aliasing):** Modeling stack-local objects (`&local_N` for `mov r15,rn` / `add r15,rn`) safely would unlock the 51 `r15`-alias opcode refusals without weakening soundness.
 2. **SH-4 cast density (`22/31` failing `cast ratio <= 0.25`):** Remaining integer/pointer/float conversions in `emitter.py` block 18 of the 31 compiling SH-4 functions from passing `M1_declared`.
-3. **Win64 Zword pseudocode completeness & ISA-scoped register linting:** Zero Zword `complete` x64 functions compile cleanly without local declaration / call-prototype synthesis (`C2065` in 85/100), and `semantic_gate.py` should scope ARM64 `v0..v31` raw-register checks by target ISA so Zword's x64 SSA locals (`v1`, `v2`, …) are not misclassified as NEON registers.
+3. **Win64 Zword pseudocode completeness and register linting.** No Zword `complete` x64 function compiled cleanly. Unrecovered registers such as `r10`, `rcx`, `rax` and `xmm0` in the bodies contribute to undeclared-identifier errors (`C2065` in 85/100 units). In `semantic_gate.py`, `_REGISTER` matches the SSA name `v1` through the MIPS pattern `v[01]`. It has no ARM64 `v0..v31` pattern. Any future ISA scoping must preserve the full register union for `arch=None` and reject invalid architecture values.
 

@@ -82,6 +82,8 @@ class _Scope:
             return None
         left, right = arms
         common = self.post[left] & self.post[right]
+        if stop is not None:
+            common = {p for p in common if self.order[p] >= self.order[stop]}
         if not common:
             # One arm can also return early. Allow a partial merge up to, but
             # never beyond, the join reserved by an enclosing conditional.
@@ -138,6 +140,11 @@ class Regions:
                     self.lines.append(pad + "break;")
                     return
                 if pc in self.positions or pc in self.reserved:
+                    # A bounded inner arm may already have emitted the outer
+                    # tail. Repeat a bare return without jumping into that arm.
+                    tail = self.blocks[pc]
+                    if pc in self.positions and not tail.edges and not tail.values:
+                        return self.out.statements(tail, pad)
                     return self.jump(pc, pad)
                 if pc not in scope.nodes:
                     if not self.blocks[pc].edges and len(self.preds[pc]) == 1:

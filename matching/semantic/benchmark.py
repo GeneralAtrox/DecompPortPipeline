@@ -18,7 +18,7 @@ from .benchmark_pe import (
     STRATA, aggregate, decompile, direct_calls, elapsed, extract, function_name, measure, pe_extents,
 )
 from .emitter import emit_semantic_c
-from .sh4_hir import FPRS, GPRS, Sh4HirFunction, address, lift_sh4
+from .sh4_hir import FPRS, GPRS, Sh4HirFunction, abi_counts, address, lift_sh4
 
 
 def stratified_sample(extents, count=25):
@@ -83,7 +83,7 @@ def lift_rows(rows, groups, data, base, ledger):
     def read(at, n):
         return data[at-base:at-base+n] if at >= base else b""
 
-    def visit(row, arities=None):
+    def visit(row, arities=None, returns=None):
         va = row["va"]
         start = perf_counter()
         parts = groups[va]
@@ -91,7 +91,8 @@ def lift_rows(rows, groups, data, base, ledger):
             row["refusal"] = "body precedes entry"
         else:
             try:
-                fn = lift_sh4(va, read(va, parts[-1][1] - va), read, callee_arities=arities)
+                fn = lift_sh4(va, read(va, parts[-1][1] - va), read,
+                              callee_arities=arities, callee_returns=returns)
             except (ValueError, KeyError, IndexError, TypeError, RecursionError) as exc:
                 row["refusal"] = f"lift {type(exc).__name__}: {exc}"
             else:
@@ -112,15 +113,15 @@ def lift_rows(rows, groups, data, base, ledger):
         visit(dict(va=va))
     # A forwarded argument can be untouched in the caller. Count through the
     # last live slot in each bank, including holes before a sparse parameter.
-    arities = {va: tuple(max((i for i, reg in enumerate(bank, 1) if reg in fn.param_regs), default=0)
-                         for bank in (GPRS, FPRS)) for va, fn in hirs.items() if va in targets}
+    arities = {va: abi_counts(fn.param_regs) for va, fn in hirs.items() if va in targets}
+    returns = {va: hirs[va].return_kind for va in arities}
     share = elapsed(start) / max(1, len(rows))
     for row in rows:
         row["helper_ms"] = share
         va = row["va"]
         if va in hirs and hirs[va].callees.intersection(arities):
             del hirs[va]
-            visit(row, arities)
+            visit(row, arities, returns)
     return hirs
 
 
@@ -150,7 +151,7 @@ def sh_summary(fn, hirs):
             banks = {False: iter(GPRS), True: iter(FPRS)}
             for arg in v.args[1:]:
                 reg = next(banks[arg.kind == "float"])
-                if reg not in params:
+                if reg not in params or reg in hirs[target].unused_params:
                     continue
                 base, off = address(arg)
                 if base.op == "param" and base.args[0] != "r15":
