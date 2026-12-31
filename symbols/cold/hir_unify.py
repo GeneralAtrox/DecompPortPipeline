@@ -4,9 +4,11 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass
 from itertools import groupby
 from typing import NamedTuple
+
+from symbols.cold.hir_emit import identifier, layout_names
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +59,7 @@ class FuncSummary:
     vcalls: tuple[VtableCall, ...] = ()
     allocs: tuple[AllocSize, ...] = ()
     return_kind: str = "int"
+    param_types: tuple[str, ...] = ()
 
 
 class RecoveredField(NamedTuple):
@@ -95,6 +98,12 @@ class RecoveredSig:
     name: str
     return_type: str
     params: tuple[tuple[str, str], ...]  # (name, C type)
+    used: InitVar[set[str] | None] = None
+
+    def __post_init__(self, used):
+        names = set()
+        object.__setattr__(self, "name", identifier(self.name, used if used is not None else set()))
+        object.__setattr__(self, "params", tuple((identifier(p, names), typ) for p, typ in self.params))
 
 
 @dataclass(frozen=True)
@@ -108,14 +117,17 @@ class UnifiedTypes:
 _ID = r"[A-Za-z_]\w*"
 _NUM = r"(?:0[xX][0-9a-fA-F]+|\d+)"
 _TYPE = r"[\w ]+?(?:\s*\*)*"
-_ADDRESS = rf"({_ID})(?:\s*\+\s*({_NUM}))?"
-_BASE = rf"(?:\(\s*{_ADDRESS}\s*\)|({_ID}))"
+_CAST = r"(?:\(\s*(?:(?:const\s+)?(?:(?:unsigned|signed)\s+)?(?:char|u?int8_t|byte)\s*\*|u?intptr_t)\s*\)\s*)?"
+_ADDRESS = rf"{_CAST}({_ID})(?:\s*\+\s*({_NUM}))?"
+_GROUPED = rf"\(\s*{_ADDRESS}\s*\)"
+_BASE = rf"{_CAST}(?:{_GROUPED}|({_ID}))"
 _LOAD = rf"\*\s*\(\s*({_TYPE})\s*\*\s*\)\s*{_BASE}"
 _ARRAY = rf"\b({_ID})\s*\[\s*{_ID}\s*\*\s*({_NUM})(?:\s*\+\s*({_NUM}))?\s*\]"
 _ALLOC = rf"\b({_ID})\s*=\s*(?:\({_TYPE}\)\s*)?(?:malloc|operator_new|operator\s+new)\s*\(\s*({_NUM})\s*\)"
 _VCALL = (rf"\(\s*\*\s*\(\s*{_TYPE}\s*\(\s*\*\s*\*\s*\)\s*\([^()]*\)\s*\)"
           rf"\s*\(\s*{_LOAD}\s*(?:\+\s*({_NUM}))?\s*\)\s*\)\s*\(")
-_STORE = re.compile(r"\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)")
+_STORE = re.compile(r"\s*(?:(?:<<|>>|[+\-*/%&|^])?=(?!=)|\+\+|--)")
+_BUS = re.compile(r"(rd|wr)(8|16|32|64)")
 _RETURNS = {"int": "int", "uint": "unsigned int", "float": "float", "double": "double",
             "ptr": "void *", "vptr": "void *", "void": "void"}
 
@@ -150,6 +162,15 @@ def _type(spelling, ptr):
     return "bytes", 1
 
 
+def _scalar(spelling, ptr):
+    typ = " ".join(re.sub(r"\b(?:const|volatile|register)\b", "", spelling).split())
+    if re.fullmatch(r"(?:u?int(?:8|16|32|64|ptr)_t|size_t|ptrdiff_t|bool|float|double|long double|"
+                    r"(?:unsigned |signed )?(?:char|int|(?:short|long|long long)(?: int)?)|signed|unsigned)", typ):
+        return typ
+    kind, width = _type(typ, ptr)
+    return f"{kind}{width*8}_t" if kind in ("uint", "int") else "uintptr_t"
+
+
 def _arguments(text, start):
     """Split just the outer argument list, keeping nested calls in their own position."""
     args, depth = [], 0
@@ -173,11 +194,12 @@ def extract_from_pseudocode(va: int, name: str, pseudocode: str, arch: str,
     ptr = _pointer_size(arch)
     body = re.sub(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'', " ", pseudocode, flags=re.S)
     signature = re.search(rf"(?m)^[ \t]*([\w *]*?)\b{re.escape(name)}\s*\(([^()]*)\)\s*\{{", body)
-    ret, params = "int", ()
+    ret, params, param_types = "int", (), ()
     if signature:
         ret = _type(signature[1] or "int", ptr)[0]
-        params = tuple(re.findall(_ID, p)[-1] for p in signature[2].split(",")
-                       if p.strip() not in ("", "void", "..."))
+        decls = [p.strip() for p in signature[2].split(",") if p.strip() not in ("", "void", "...")]
+        params = tuple(re.findall(_ID, p)[-1] for p in decls)
+        param_types = tuple(p[:p.rfind(n)].strip() for p, n in zip(decls, params))
         body = body[signature.end():]
     accesses, calls, vcalls = [], [], []
     allocs = tuple(AllocSize(va, m[1], int(m[2], 0)) for m in re.finditer(_ALLOC, body))
@@ -196,13 +218,18 @@ def extract_from_pseudocode(va: int, name: str, pseudocode: str, arch: str,
         accesses.append(FieldAccess(va, m[1], int(m[3] or "0", 0), 1, "bytes",
                                     bool(_STORE.match(body, m.end())), int(m[2], 0)))
     for m in re.finditer(rf"\b({_ID})\s*\(", body):
-        if not callee_vas or m[1] not in callee_vas:
+        bus = _BUS.fullmatch(m[1])
+        if not bus and (not callee_vas or m[1] not in callee_vas):
             continue
         for i, arg in enumerate(_arguments(body, m.end())):
-            if arg.startswith("(") and arg.endswith(")"):
-                arg = arg[1:-1].strip()
-            if a := re.fullmatch(_ADDRESS, arg):
-                calls.append(CallFlow(va, callee_vas[m[1]], a[1], i, int(a[2] or "0", 0)))
+            if bus and i:
+                break
+            if a := re.fullmatch(_ADDRESS, arg) or re.fullmatch(_CAST + _GROUPED, arg):
+                offset = int(a[2] or "0", 0)
+                if bus:
+                    accesses.append(FieldAccess(va, a[1], offset, int(bus[2]) // 8, "uint", bus[1] == "wr"))
+                else:
+                    calls.append(CallFlow(va, callee_vas[m[1]], a[1], i, offset))
     if not signature:
         numbers = [int(n) for n in re.findall(r"\barg(\d{1,3})\b", body)]
         if numbers:
@@ -211,7 +238,8 @@ def extract_from_pseudocode(va: int, name: str, pseudocode: str, arch: str,
             local = {a.var for a in allocs}
             names = [a.base_var for a in accesses + vcalls] + [c.caller_var for c in calls]
             params = tuple(dict.fromkeys(n for n in names if n not in local))
-    return FuncSummary(va, name, arch, ptr, params, tuple(accesses), tuple(calls), tuple(vcalls), allocs, ret)
+    return FuncSummary(va, name, arch, ptr, params, tuple(accesses), tuple(calls), tuple(vcalls),
+                       allocs, ret, param_types)
 
 
 _PRIORITY = {"bytes": 0, "int": 1, "uint": 1, "float": 2, "double": 2, "ptr": 3, "vptr": 4}
@@ -261,7 +289,7 @@ def unify_subgraph(summaries: Sequence[FuncSummary]) -> UnifiedTypes:
     functions = {s.va: s for s in summaries}
     if len(functions) != len(summaries):
         raise ValueError("duplicate function address")
-    parent, embedded = {}, []
+    parent, shifted = {}, []
 
     def root(node):
         parent.setdefault(node, node)
@@ -290,10 +318,23 @@ def unify_subgraph(summaries: Sequence[FuncSummary]) -> UnifiedTypes:
             left = root((s.va, c.caller_var))
             right = root((target.va, target.param_names[c.callee_param_idx]))
             if c.offset_delta:
-                embedded.append(c)
-                evidence.update((left, right))
+                shifted.append((left, right, c))
             else:
                 parent[max(left, right)] = min(left, right)
+
+    # Offset arithmetic alone is also common for scalars. Propagate pointer
+    # evidence in both directions after all identity unions have settled.
+    neighbors = defaultdict(set)
+    for left, right, _ in shifted:
+        neighbors[root(left)].add(root(right))
+        neighbors[root(right)].add(root(left))
+    evidence = {root(node) for node in evidence}
+    pending = list(evidence)
+    while pending:
+        for neighbor in neighbors[pending.pop()] - evidence:
+            evidence.add(neighbor)
+            pending.append(neighbor)
+    embedded = [c for left, _, c in shifted if root(left) in evidence]
 
     groups, loads, virtual, sizes = (defaultdict(list) for _ in range(4))
     for node in sorted(parent):
@@ -308,7 +349,7 @@ def unify_subgraph(summaries: Sequence[FuncSummary]) -> UnifiedTypes:
 
     structs, types = [], {}
     counts = defaultdict(int)
-    for key in sorted({root(node) for node in evidence}):
+    for key in sorted(evidence):
         va = key[0]
         counts[va] += 1
         name = f"Struct_{va:08X}" + (f"_{counts[va]}" if counts[va] > 1 else "")
@@ -318,10 +359,15 @@ def unify_subgraph(summaries: Sequence[FuncSummary]) -> UnifiedTypes:
         types.update(dict.fromkeys(groups[key], obj))
 
     signatures = {}
+    used = layout_names(structs)
     for va, s in sorted(functions.items()):
-        params = tuple((p, f"struct {obj.name} *" if (obj := types.get((va, p))) else "uintptr_t")
-                       for p in s.param_names)
-        signatures[va] = RecoveredSig(va, s.name, _RETURNS.get(s.return_kind, "int"), params)
+        params = []
+        for i, p in enumerate(s.param_names):
+            obj = types.get((va, p))
+            declared = s.param_types[i] if i < len(s.param_types) else ""
+            typ = f"struct {obj.name} *" if obj else _scalar(declared, s.pointer_size)
+            params.append((p, typ))
+        signatures[va] = RecoveredSig(va, s.name, _RETURNS.get(s.return_kind, "int"), tuple(params), used)
     return UnifiedTypes(tuple(structs), signatures, types,
                         tuple(sorted(embedded, key=lambda c: (c.caller_va, c.callee_va, c.caller_var,
                                                                c.callee_param_idx, c.offset_delta))))

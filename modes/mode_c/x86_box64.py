@@ -100,7 +100,7 @@ class X86Box64:
         self.code = b"".join(raw for _, raw, _ in rows)
         decoder = cs.Cs(cs.CS_ARCH_X86, cs.CS_MODE_32)
         decoder.detail = True
-        insns, steps, seen = [], [], set()
+        insns, steps, seen, stores = [], [], set(), set()
         for pc, raw, text in rows:
             ins = next(decoder.disasm(raw, pc), None)
             if not ins or ins.size != len(raw):
@@ -113,6 +113,8 @@ class X86Box64:
                 targets = (ins.operands[0].imm & MASK,)
             steps.append(Step(pc, targets, op not in {"ret", "jmp", "int3", "ud2"}))
             read_sz, write_sz, kind = _mem_widths(ins)
+            if write_sz or op in {"push", "pushal", "pushaw", "pushf", "pushfd", "call", "enter"}:
+                stores.add(pc)
             insns.append((pc, read_sz, write_sz, kind))
         for step in steps:
             for target in step.targets:
@@ -123,10 +125,17 @@ class X86Box64:
                         raise OracleError("branch outside x86 slice")
         steps = [Step(s.at, tuple(t for t in s.targets if t in seen), s.falls) for s in steps]
         self.blocks = blocks_of(steps)
-        self._block_list = sorted(set(self.blocks.values()))
-        block_idx = {b: i for i, b in enumerate(self._block_list)}
-        self._meta = [(pc - self.va, block_idx[self.blocks[pc]], r, w, k)
-                      for pc, r, w, k in insns if pc in self.blocks]
+        self.store_sites = frozenset(stores.intersection(self.blocks))
+        # The runner reports a bitmap of INSN ids. Give each store its own bit,
+        # then project hits back to the original CFG without splitting blocks.
+        ids, self._meta = {}, []
+        for pc, r, w, k in insns:
+            if pc in self.blocks:
+                key = (self.blocks[pc], pc if pc in self.store_sites else None)
+                self._meta.append((pc - self.va, ids.setdefault(key, len(ids)), r, w, k))
+        if len(ids) > 4096:  # dp_runner MAX_BLOCKS
+            raise OracleError("x86 interpreter coverage bitmap exhausted")
+        self._coverage = tuple(ids)
         self._seq = 0
 
     def run(self, frame: Frame) -> Trace:
@@ -187,10 +196,9 @@ class X86Box64:
             raise OracleError("invalid dp-x86-interp reply") from exc
         if len(rows) != len(frames):
             raise OracleError("dp-x86-interp result count mismatch")
-        return [self._to_trace(row, frame, self._block_list) for row, frame in zip(rows, frames)]
+        return [self._to_trace(row, frame) for row, frame in zip(rows, frames)]
 
-    @staticmethod
-    def _to_trace(row: dict, frame: Frame, block_list: list[int]) -> Trace:
+    def _to_trace(self, row: dict, frame: Frame) -> Trace:
         if not row.get("ok"):
             raise OracleError(row.get("error") or "dp-x86-interp fault")
         writes = {(name, off): val for name, off, val in row["writes"]}
@@ -207,5 +215,7 @@ class X86Box64:
         if bits and returned is None:
             raise OracleError("return register is unknown")
         result = returned & ((1 << bits) - 1) if bits else None
+        hits = [self._coverage[i] for i in row["blocks"]]
         return Trace(result, writes, calls, (("cleanup", row["cleanup"]),),
-                     frozenset(block_list[i] for i in row["blocks"]))
+                     frozenset(block for block, _ in hits),
+                     stores_hit=frozenset(pc for _, pc in hits if pc is not None))

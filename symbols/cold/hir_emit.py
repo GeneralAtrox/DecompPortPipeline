@@ -5,8 +5,10 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from itertools import groupby
+from typing import TYPE_CHECKING
 
-from symbols.cold.hir_unify import RecoveredField, RecoveredStruct, UnifiedTypes
+if TYPE_CHECKING:
+    from symbols.cold.hir_unify import RecoveredField, RecoveredStruct, UnifiedTypes
 
 
 _RESERVED = set("""
@@ -22,7 +24,7 @@ NULL offsetof main DP_HIR_ASSERT
 """.split())
 
 
-def _identifier(raw: str, used: set[str]) -> str:
+def identifier(raw: str, used: set[str]) -> str:
     base = re.sub("[^a-zA-Z0-9_]+", "_", raw).strip("_") or "unnamed"
     if base[0].isdigit() or base in _RESERVED:
         base = "hir_" + base
@@ -36,6 +38,12 @@ def _identifier(raw: str, used: set[str]) -> str:
 
 def _table_name(obj, offset):
     return f"{obj.name}_VTable" + (f"_0x{offset:02X}" if offset else "")
+
+
+def layout_names(structs):
+    return {s.name for s in structs} | {
+        _table_name(s, slot.vptr_offset) for s in structs for slot in s.vtable_slots
+    }
 
 
 def _field_type(obj: RecoveredStruct, f: RecoveredField) -> str | None:
@@ -68,13 +76,13 @@ def _definition(name, members, size, assertions):
     for offset, width, _, label, declaration in members:
         gap(cursor, offset)
         lines.append(f"    {declaration};")
-        checks.append(f"DP_HIR_ASSERT(offsetof(struct {name}, {label}) == 0x{offset:02X});")
+        checks.append(f"DP_HIR_ASSERT({name}_{label}, offsetof(struct {name}, {label}) == 0x{offset:02X});")
         cursor = offset + width
     gap(cursor, size)
     lines.extend(["};", "#pragma pack(pop)"])
     if assertions:
         lines.extend(checks)
-        lines.append(f"DP_HIR_ASSERT(sizeof(struct {name}) == 0x{size:02X});")
+        lines.append(f"DP_HIR_ASSERT({name}_size, sizeof(struct {name}) == 0x{size:02X});")
     return lines + [""]
 
 
@@ -101,31 +109,34 @@ def _vtable(obj, at, slots, assertions):
 
 
 def emit_unified_header(unified: UnifiedTypes, *, emit_static_asserts: bool = True) -> str:
-    """Generate C11/C++ declarations. A native pointer must have the target width."""
+    """Generate C/C++ declarations. A native pointer must have the target width."""
     widths = {s.pointer_size for s in unified.structs}
     if len(widths) > 1:
         raise ValueError("emit separate headers for distinct pointer widths")
-    lines = ["#pragma once", "#include <stddef.h>", "#include <stdint.h>", ""]
+    lines = ["#pragma once", "#include <stddef.h>", "#include <stdint.h>", "#include <stdbool.h>", ""]
     if emit_static_asserts:
-        lines.extend(["#ifdef __cplusplus", "#define DP_HIR_ASSERT(e) static_assert((e), #e)",
-                      "#else", "#define DP_HIR_ASSERT(e) _Static_assert((e), #e)", "#endif"])
+        lines.extend([
+            "#if defined(__cplusplus)",
+            "#define DP_HIR_ASSERT(name, cond) static_assert((cond), #name)",
+            "#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L",
+            "#define DP_HIR_ASSERT(name, cond) _Static_assert((cond), #name)",
+            "#else",
+            "#define DP_HIR_ASSERT(name, cond) typedef char dp_hir_assert_##name[(cond) ? 1 : -1]",
+            "#endif",
+        ])
         if widths:
-            lines.append(f"DP_HIR_ASSERT(sizeof(void *) == {next(iter(widths))});")
-    used = {s.name for s in unified.structs}
+            lines.append(f"DP_HIR_ASSERT(pointer_size, sizeof(void *) == {next(iter(widths))});")
     lines.extend(f"struct {s.name};" for s in unified.structs)
     lines.append("")
     for obj in unified.structs:
         for at, slots in groupby(obj.vtable_slots, lambda s: s.vptr_offset):
-            used.add(_table_name(obj, at))
             lines.extend(_vtable(obj, at, slots, emit_static_asserts))
         lines.extend(_object(obj, emit_static_asserts))
     if emit_static_asserts:
         lines.extend(["#undef DP_HIR_ASSERT", ""])
     for sig in unified.signatures.values():
-        fn = _identifier(sig.name, used)
-        params = set()
-        args = [f"{typ} {_identifier(name, params)}" for name, typ in sig.params]
-        lines.append(f"{sig.return_type} {fn}({', '.join(args) or 'void'});")
+        args = [f"{typ} {name}" for name, typ in sig.params]
+        lines.append(f"{sig.return_type} {sig.name}({', '.join(args) or 'void'});")
     return "\n".join(lines) + "\n"
 
 

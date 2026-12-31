@@ -14,6 +14,7 @@ SAVED = (*range(16, 24), 28, 29, 30, 31)
 WIDE = {30: 16, 31: 16, 55: 8, 63: 8}
 MASK64 = (1 << 64) - 1
 WIDTH = {**WIDE, 32: 1, 33: 2, 35: 4, 36: 1, 37: 2, 40: 1, 41: 2, 43: 4, 49: 4, 57: 4}
+STORES = frozenset({31, 40, 41, 43, 57, 63})  # sq, sb, sh, sw, swc1, sd
 
 
 def signed(x, bits=32):
@@ -166,6 +167,7 @@ class Mips:
                     raise OracleError("branch outside slice or into delay slot")
         steps = [Step(s.at, tuple(t for t in s.targets if t in self.words), s.falls) for s in steps]
         self.blocks = blocks_of(steps)
+        self.store_sites = frozenset(pc for pc in self.blocks if self.words[pc] >> 26 in STORES)
 
     def run(self, m: Frame):
         spec, ee, condition = m.spec, self.ee, None
@@ -263,13 +265,15 @@ class Mips:
                 elif op == 30:
                     r[rt] = m.read(at, size)
                     quad.add(rt)
-                elif op in (40, 41, 43, 57, 63):
+                elif op in STORES:
                     m.write(at, get(rt, "f" if op == 57 else "r"), size)
                 elif op == 49:
                     f[rt] = m.read(at)
                 else:
                     val = m.read(at, size)
                     put(rt, signed(val, size*8) if op in (32, 33, 35) else val)
+                if op in STORES:
+                    m.stores_hit.add(pc)
             elif op == 17:
                 if rs == 0:
                     put(rt, get(rd, "f"), word=True)

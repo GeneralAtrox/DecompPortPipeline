@@ -199,6 +199,9 @@ class Backend32:
     def blocks(self):
         return frozenset(self.decoder.model(self.arch, self.va, self.original).blocks.values())
 
+    def stores(self) -> frozenset[int]:
+        return self.decoder.model(self.arch, self.va, self.original).store_sites
+
     def _run(self, who, code, vectors, fill, extra_regions=None):
         try:
             model = self.decoder.model(self.arch, self.va, code)

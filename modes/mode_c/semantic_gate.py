@@ -25,6 +25,7 @@ class SemanticPolicy:
     forbid_bus_helpers: bool = True
     forbid_opaque: bool = True
     forbid_placeholders: bool = True
+    forbid_macros: bool = True
 
 
 @dataclass(frozen=True)
@@ -55,21 +56,26 @@ _TOKEN = re.compile(
     r'(?P<comment>//[^\n]*|/\*.*?\*/)'
     r'|(?P<literal>(?:u8|u|U|L)?(?:R"(?P<delim>[^()\\\s]{0,16})\(.*?\)(?P=delim)"'
     r'''|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'))'''
-    r"|\d(?:[\w.]|'(?=\w))*|\w+|->|::|\+\+|--|&&|\S",
+    r"|\d(?:[\w.]|'(?=\w))*|\w+|->|::|\+\+|--|&&|##|%:%:|%:|\S",
     re.DOTALL,
 )
 _REGISTER = re.compile(
-    r"[rf](?:[12]?\d|3[01])|(?:fr|xmm)(?:\d|1[0-5])|dr(?:\d|1[0-4])"
+    r"[rf](?:[12]?\d|3[01])|fr(?:\d|1[0-5])|dr(?:\d|1[0-4])"
+    r"|r(?:[89]|1[0-5])[dwb]?|[xyz]mm(?:\d|[12]\d|3[01])|mach|macl|fpul|fpscr"
     r"|[er](?:[abcd]x|[sd]i|[bs]p)|[asd][0-7]|v[01]|t\d", re.I,
 )
 _BUS = re.compile(r"(?:rd|wr|read|write)(?:8|16|32|64)|tc_call|prefetch|service_interrupt|mem_[rw]32")
 _OPAQUE = re.compile(
     r"__opaque|__unknown_continuation|(?:CONCAT|SUB|ZEXT|SEXT)\w*|undefined[1248]?"
-    r"|(?:unaff_|extraout_|in_stack_)\w*|in_EAX"
+    r"|(?:unaff_|extraout_|in_stack_)\w*|in_[A-Z]\w*"
 )
-_PLACEHOLDER = re.compile(r"(?:sub|FUN|DAT|local)_[\da-fA-F]+|[iu]Var\d+|param_\d+")
+_PLACEHOLDER = re.compile(
+    r"(?:sub|FUN|DAT|LAB|PTR|local|loc|unk|dword|qword|word|byte|off|g)_[0-9a-fA-F]{4,}"
+    r"|(?:sub|FUN|DAT|local)_[\da-fA-F]+|[a-z]Var\d+|param_\d+"
+)
 _CPP_CASTS = {"static_cast", "dynamic_cast", "const_cast", "reinterpret_cast"}
 _HEADERS = {"if", "for", "while", "switch", "catch"}
+_EXPR_PREFIX = {"return", "throw", "case", "co_return", "else", "do"}
 _TYPE_NAME = re.compile(r"(?:[us](?:8|16|32|64)|\w+_t|[A-Z]\w*)")
 
 
@@ -81,6 +87,11 @@ def _tokens(source: str) -> list[str]:
 def _forbidden(words: list[str], policy: SemanticPolicy) -> tuple[str, ...]:
     issues = []
     for i, word in enumerate(words):
+        if policy.forbid_macros:
+            if word in {"##", "%:%:"}:
+                issues.append("macro token pasting ##")
+            elif word == "define" and i and words[i - 1] in {"#", "%:"}:
+                issues.append("macro definition #define")
         if not word.isidentifier():
             continue
         member = i >= 2 and words[i - 1] in (".", "->")
@@ -110,7 +121,7 @@ def _c_cast(words: list[str], start: int, end: int, aliases: set[str]) -> bool:
     if end <= start + 1 or end + 1 >= len(words):
         return False
     before, after = words[start - 1] if start else "", words[end + 1]
-    if before.isidentifier() and before not in {"return", "throw", "case", "co_return", "else", "do"}:
+    if before.isidentifier() and before not in _EXPR_PREFIX:
         return False
     first, last = words[start + 1], words[end - 1]
     if not first.isidentifier() or first in {"return", "this", "true", "false", "nullptr"}:
@@ -122,7 +133,33 @@ def _c_cast(words: list[str], start: int, end: int, aliases: set[str]) -> bool:
             return False
         if not (first in BUILTIN or last in aliases or _TYPE_NAME.fullmatch(last) or last in {"*", "&", "&&"}):
             return False
-    return all(t.isidentifier() or t in {"*", "&", "&&", "::"} for t in words[start + 1:end])
+    # Only admit nested parentheses for an abstract pointer declarator. The
+    # opening stack in _cast_count already guarantees balanced parentheses.
+    inside = words[start + 1:end]
+    if "(" in inside:
+        i = inside.index("(")
+        if inside[i + 1] not in {"*", "&", "&&"}:
+            return False
+        return all(t.isidentifier() or t in {"*", "&", "&&", "::", "(", ")", ",", "."} for t in inside)
+    return all(t.isidentifier() or t in {"*", "&", "&&", "::"} for t in inside)
+
+
+def _functional_cast(words: list[str], start: int, end: int, aliases: set[str]) -> bool:
+    if not start or start + 1 == end:
+        return False
+    typ = words[start - 1]
+    if typ not in BUILTIN and typ not in aliases and not re.fullmatch(r"[us](8|16|32|64)|\w+_t", typ):
+        return False
+    # int (*callback)(void), int (function)(int) and function definitions.
+    after = words[end + 1] if end + 1 < len(words) else ""
+    if after in {"(", "{"}:
+        return False
+    before = words[start - 2] if start >= 2 else ""
+    if before in {".", "->"} or before.isidentifier() and before not in _EXPR_PREFIX:
+        return False
+    if words[start + 1] in BUILTIN and words[start + 2] != "(":
+        return False
+    return True
 
 
 def _cast_count(words: list[str]) -> int:
@@ -136,17 +173,39 @@ def _cast_count(words: list[str]) -> int:
         elif word == "typedef":
             typedef_depth = depth
         elif word == ";" and depth == typedef_depth:
-            aliases.add(words[i - 1])
+            if words[i - 1].isidentifier():
+                aliases.add(words[i - 1])
             typedef_depth = None
         elif word == "using" and i + 2 < len(words) and words[i + 2] == "=":
+            aliases.add(words[i + 1])
+        elif word in {"struct", "class", "enum", "union"} and i + 1 < len(words) and words[i + 1].isidentifier():
             aliases.add(words[i + 1])
         elif word in _CPP_CASTS and i + 1 < len(words) and words[i + 1] == "<":
             casts += 1
         elif word == "(":
             openings.append(i)
         elif word == ")" and openings:
-            casts += _c_cast(words, openings.pop(), i, aliases)
+            start = openings.pop()
+            if typedef_depth == depth and i == start + 3 and words[start + 1] == "*" and words[i - 1].isidentifier():
+                aliases.add(words[i - 1])
+            casts += _c_cast(words, start, i, aliases) or _functional_cast(words, start, i, aliases)
     return casts
+
+
+def _statement_count(words: list[str]) -> int:
+    count, headers, empty_body = 0, [], False
+    for i, word in enumerate(words):
+        previous = words[i - 1] if i else ""
+        if word in _HEADERS:
+            count += 1
+        if word == "(":
+            headers.append(previous in _HEADERS)
+        if word == ";" and not empty_body and previous not in {"", "{", "}", ";", ":", "else", "do"}:
+            # Separators in a for header do not terminate statements.
+            if not headers or not headers[-1]:
+                count += 1
+        empty_body = word == ")" and bool(headers) and headers.pop()
+    return count
 
 
 def check_semantic_cleanliness(
@@ -154,7 +213,7 @@ def check_semantic_cleanliness(
 ) -> SemanticLintReport:
     words = _tokens(source)
     violations = list(_forbidden(words, policy))
-    statements = sum(word == ";" or word in _HEADERS for word in words)
+    statements = _statement_count(words)
     casts, gotos = _cast_count(words), words.count("goto")
     cast_ratio, goto_ratio = casts / max(statements, 1), gotos / max(statements, 1)
     if cast_ratio > policy.max_cast_ratio:
@@ -177,6 +236,8 @@ def verify_semantic_candidate(
         if error is not None:
             return SemanticVerdict(False, (f"strict compile failed: {error}",), lint, compile_error=error)
     # Legacy Mode C permits painted stacks and a one-block allowance on small functions.
+    if not callable(getattr(backend, "stores", None)):
+        return SemanticVerdict(False, ("semantic verification requires store-site coverage via stores()",), lint)
     if not {"zero", "junk"}.issubset(backend.fills):
         return SemanticVerdict(False, ("semantic verification requires zero and junk fills",), lint)
     report = judge(backend, source)

@@ -15,8 +15,9 @@ from modes.mode_c.semantic_gate import (
     verify_semantic_candidate as verify,
 )
 from modes.mode_c.semantic_plants import CLEAN_C, CLEAN_CPP, STORES, StoreBackend, run_semantic_plants
-from modes.mode_c.vectors import Parameter, Trace, difference
+from modes.mode_c.vectors import Parameter, Trace, Vector, difference
 from modes.mode_c.x86 import Contract
+from modes.mode_c.x86_box64 import INTERP_DEFAULT
 from modes.mode_c.zword import visual_cpp
 
 
@@ -68,6 +69,19 @@ def test_legacy_positional_constructors_and_absent_or_empty_store_contract():
         report = judge_mode_c(backend, CLEAN_C)
         assert report.accepted and (report.stores_hit, report.stores_total) == (0, 0)
         assert report.agent_view() == {"accepted": True, "blocks": [3, 3], "dev_failing": []}
+        verdict = verify(CLEAN_C, backend)
+        assert verdict.accepted == callable(stores)
+        if stores is None:
+            assert "store-site coverage" in verdict.reasons[0] and verdict.oracle is None
+
+
+@pytest.mark.plant
+def test_missing_store_method_cannot_admit_candidate():
+    class NoSites:
+        fills = ("zero", "junk")
+
+    verdict = verify(CLEAN_C, NoSites())
+    assert not verdict.accepted and "stores()" in verdict.reasons[0] and verdict.oracle is None
 
 
 @pytest.mark.plant
@@ -75,6 +89,7 @@ def test_legacy_positional_constructors_and_absent_or_empty_store_contract():
     "r0 r4 r29 r30 r31 fr0 fr15 dr0 dr14 f0 f31",
     "eax ebx ecx edx esi edi ebp esp rax rbx rcx rdx rsi rdi rbp rsp r8 r15 xmm0 xmm15",
     "a0 a3 v0 v1 t0 t9 s0 s7 d0 d7 a4 a7 EAX XMM12",
+    "r8d r9w r10b r11d R12W R13B r14d R15B xmm16 xmm31 ymm0 YMM31 zmm20 ZMM31 mach macl fpul FPSCR",
     "r.sr r.d[3] r.a[x] ctx->r4 ctx->r[0] r->eax regs->s0 regs->a[7]",
 ])
 def test_raw_registers(names):
@@ -90,7 +105,10 @@ def test_raw_registers(names):
     ("bus helper", "tc_call prefetch service_interrupt mem_r32 mem_w32"),
     ("opaque", "__opaque __unknown_continuation CONCAT22 SUB84 ZEXT4 SEXT8 in_EAX"),
     ("opaque", "undefined undefined1 undefined2 undefined4 undefined8 unaff_EDI extraout_foo in_stack_08"),
+    ("opaque", "in_RAX in_AX in_ESI in_BP in_R15D in_XMM31 in_YMM8 in_ZMM0 in_FOO_4"),
     ("placeholder", "sub_401000 FUN_A0ff DAT_AB iVar1 uVar11 local_1cc param_8"),
+    ("placeholder", "bVar2 fVar3 cVar4 zVar0 LAB_10AF PTR_ABCD loc_1000 unk_4000 dword_A000"),
+    ("placeholder", "qword_401000 word_FFFF byte_1234 off_F00D g_abcd"),
 ])
 def test_exact_forbidden_tokens(category, names):
     for name in names.split():
@@ -106,7 +124,8 @@ def test_normal_names_and_ordinary_members():
         }
     """
     assert lint(source).passed
-    assert lint("r32 + fr16 + dr15 + f32 + xmm16 + a8 + v2 + t10 + s8 + d8;").passed
+    assert lint("r32 + fr16 + dr15 + f32 + xmm32 + a8 + v2 + t10 + s8 + d8;").passed
+    assert lint("in_range + g_bad + loc_abc + r16d + ymm32 + zmm32;").passed
     assert lint("read32bits(); write(); get_param_2(); sub_dead_end(); int iVar1x;").passed
     assert not lint("ctx /* member */ -> r2; host . tick(4); regs -> eax;").passed
 
@@ -145,6 +164,35 @@ def test_cast_count_and_grouping():
         return (p->r);
     """)
     assert clean.passed and clean.cast_count == 0 and clean.statement_count == 7
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("source", [
+    "#define P(a,b) a##b\nint P(e,ax);", "#define C(x) ((int)(short)(x))\nreturn C(x);",
+    "a##b", "# /**/ de\\\nfine N 1", "%:define P(a,b) a%:%:b",
+])
+def test_macro_bypasses_rejected_before_compilation(source):
+    verdict = verify(source, StoreBackend(), compile_strict=lambda _: pytest.fail("compiled macro"))
+    assert not verdict.accepted and "macro" in verdict.reasons[0]
+    assert lint('const char *s = "#define ##"; /* #define */').passed
+    assert lint("#define N 1", SemanticPolicy(forbid_macros=False)).passed
+
+
+@pytest.mark.plant
+def test_empty_statement_padding_and_cast_spellings():
+    report = lint("; ; ; ; ; ; return (int)(short)x;")
+    assert not report.passed and (report.statement_count, report.cast_count) == (1, 2)
+    assert lint("{ ; ; } ; label: ; if ((x)); else ; while (x); for (;;);").statement_count == 3
+    for typ in ("int", "unsigned", "short", "float", "double", "uint32_t"):
+        report = lint(f"return {typ}(x);")
+        assert not report.passed and report.cast_count == 1, typ
+    assert lint("return int(short(x));").cast_count == 2
+    assert lint("typedef int number; return number(x);").cast_count == 1
+    for cast in ("(int(*)(void))p", "(int (*)(float, int *))p", "((int(*)(void))p)()"):
+        report = lint(f"return {cast};")
+        assert not report.passed and report.cast_count == 1
+    assert lint("int (*cb)(void); int (work)(int); int next(int n) { return cb() + n; }").cast_count == 0
+    assert lint("void run_t(int x); typedef int (*cb)(void); return ((cb)p)(x);").cast_count == 1
 
 
 def test_inclusive_policy_boundaries_and_independent_switches():
@@ -239,4 +287,45 @@ def test_real_msvc_x86_object_through_semantic_gate(work, source, flag):
     strict = msvc_strict_compiler(x86) if flag == "/TC" else msvc_strict_compiler(x86, ("/W4", "/WX", flag))
     verdict = verify(source, backend, compile_strict=strict)
     assert verdict.accepted and verdict.oracle.mutants, verdict
+    assert verdict.oracle.stores_hit == verdict.oracle.stores_total == len(backend.stores()) > 0
     assert all(backend.counts[who, fill] == 96 for who in ("original", "candidate") for fill in backend.fills)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("arch,native", [("x86_32", False), ("x86_32", True), ("mips32", False)])
+def test_backend_store_sites_distinguish_same_address_and_delay_slot(work, arch, native):
+    if not ZWORD_DEFAULT.is_file() or native and not INTERP_DEFAULT.is_file():
+        pytest.skip("decoder or interpreter unavailable")
+    decoder, va = Decoder(work, x86_native=native), 0x401000
+    if arch == "x86_32":
+        # test edx,edx; je second; mov [ecx],edx; second: mov [ecx],edx; ret
+        code = bytes.fromhex("85 d2 74 02 89 11 89 11 c3")
+        abi, first, second = "fastcall", va + 4, va + 6
+    else:
+        # beq a1,zero,ret; nop; sw a1,0(a0); jr ra; sw a1,0(a0)
+        code = bytes.fromhex("02 00 a0 10 00 00 00 00 00 00 85 ac 08 00 e0 03 00 00 85 ac")
+        abi, first, second = "o32", va + 8, va + 16
+    params = (Parameter("buffer", size=4), Parameter("int", high=0))
+    backend = Backend32(decoder, arch, va, code, Contract(abi, 0), params, "work",
+                        lambda _: pytest.fail("missed site must stop verification before compilation"))
+    assert backend.stores() == frozenset({first, second})
+    vectors = [Vector("dev", n, (bytes(4), n)) for n in (0, 1)]
+    for fill in backend.fills:
+        skipped, both = backend.reference(vectors, fill)
+        assert skipped.stores_hit == {second} and both.stores_hit == {first, second}
+        assert len(skipped.blocks) == 2 and len(both.blocks) == 3
+    verdict = verify(CLEAN_C, backend)
+    assert not verdict.accepted and "store coverage 1/2 < 100%" in verdict.reasons
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_read_only_backend_has_no_store_sites(work, native):
+    if not ZWORD_DEFAULT.is_file() or native and not INTERP_DEFAULT.is_file():
+        pytest.skip("decoder or interpreter unavailable")
+    code = bytes.fromhex("8b 01 40 c3")  # mov eax,[ecx]; inc eax; ret
+    backend = Backend32(Decoder(work, x86_native=native), "x86_32", 0x401000, code, Contract("fastcall"),
+                        [Parameter("buffer", size=4)], "work",
+                        lambda source: code if "+ 1" in source else bytes.fromhex("8b 01 48 c3"))
+    assert backend.stores() == frozenset()
+    verdict = verify("unsigned work(unsigned *p) { return *p + 1; }", backend)
+    assert verdict.accepted and verdict.oracle.stores_total == 0, verdict

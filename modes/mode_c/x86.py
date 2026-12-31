@@ -56,6 +56,7 @@ class Frame:
         self.regions = [("", SP - STACK_SIZE, bytearray(PAINT if fill == "junk" else len(PAINT)))]
         self.args, self.writes, self.local = [], {}, {}
         self.names, self.moments, self.hit = [], [], set()
+        self.stores_hit = set()
         for i, arg in enumerate(vector.arguments):
             if isinstance(arg, bytes):
                 base = BUFFER + i * 0x10000
@@ -119,7 +120,8 @@ class Frame:
         if bits and value is None:
             raise OracleError("return register is unknown")
         result = value & ((1 << bits) - 1) if bits else None
-        return Trace(result, self.writes, calls, extra, frozenset(self.hit))
+        return Trace(result, self.writes, calls, extra, frozenset(self.hit),
+                     stores_hit=frozenset(self.stores_hit))
 
 
 def locations(abi, count, floats):
@@ -134,6 +136,14 @@ def locations(abi, count, floats):
         places.append(reg if reg else stack)
         stack += 0 if reg else 4
     return places, 0 if abi == "cdecl" else stack
+
+
+def _writes_memory(ins):
+    if ins.mnemonic in {"push", "call"}:
+        return True  # implicit stack write
+    return (ins.operands and ins.operands[0].type == cs.CS_OP_MEM and
+            ins.mnemonic in {"mov", "movss", "pop", "add", "sub", "and", "or", "xor",
+                             "inc", "dec", "fst", "fstp", "fistp", "fnstsw"})
 
 
 class X86:
@@ -170,6 +180,7 @@ class X86:
             for s in steps
         ]
         self.blocks = blocks_of(steps)
+        self.store_sites = frozenset(pc for pc in self.blocks if _writes_memory(self.rows[pc]))
 
     def run(self, m: Frame):
         spec, pc = m.spec, next(iter(self.rows))
@@ -243,6 +254,8 @@ class X86:
             if pc not in self.blocks:
                 raise OracleError(f"x86 left slice at {pc:#x}")
             m.hit.add(self.blocks[pc])
+            if pc in self.store_sites:
+                m.stores_hit.add(pc)
             ins = self.rows[pc]
             op, args, after = ins.mnemonic, ins.operands, pc + ins.size
             if op == "ret":

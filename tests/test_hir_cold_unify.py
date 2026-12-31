@@ -6,12 +6,14 @@ from pathlib import Path
 import pytest
 
 from core.worker.sandbox_exec import SandboxExec
+from modes.mode_c.plants_mode_c import find_visual_cpp
+from modes.mode_c.semantic_gate import msvc_strict_compiler
 from symbols.cold.hir_emit import LayoutScore, emit_unified_header, score_against_ground_truth
 from symbols.cold.hir_plants import (
     EXACT, WRONG_OFFSET, WRONG_TYPE, abi_cases, call_chain, score_case, shifted_header, subobject,
 )
 from symbols.cold.hir_unify import (
-    AllocSize, CallFlow, FieldAccess, FuncSummary, RecoveredField, VtableCall, VtableSlot,
+    AllocSize, CallFlow, FieldAccess, FuncSummary, RecoveredField, RecoveredSig, VtableCall, VtableSlot,
     extract_from_pseudocode, unify_subgraph,
 )
 
@@ -34,7 +36,7 @@ def test_cross_callee_identity_and_types(arch, width):
     for s in chain:
         sig = unified.signatures[s.va]
         assert sig.params[-1] == (s.param_names[-1], "struct Struct_00140010 *")
-        assert sig.params[:-1] == (("tag", "uintptr_t"),) * (s.va == 0x140020)
+        assert sig.params[:-1] == (("tag", "int"),) * (s.va == 0x140020)
     header = emit_unified_header(unified)
     assert "float start(struct Struct_00140010 * p);" in header
     assert "void end(struct Struct_00140010 * r);" in header
@@ -52,6 +54,80 @@ def test_nonzero_pointer_delta_must_not_alias():
     assert unified.signatures[1].params[0][1] != unified.signatures[2].params[0][1]
     merged, = subobject(0).structs
     assert merged.fields == child.fields
+
+
+@pytest.mark.plant
+def test_scalar_arithmetic_never_seeds_structs_even_with_cycles():
+    fib = extract_from_pseudocode(1, "fib", "float fib(float x, int n) { return step(x, n + 1); }",
+                                  "x86_64", {"step": 2})
+    step = extract_from_pseudocode(2, "step", "float step(float y, int m) { return fib(y, m + 1); }",
+                                   "x86_64", {"fib": 1})
+    assert fib.param_types == ("float", "int")
+    assert fib.calls == (CallFlow(1, 2, "x", 0), CallFlow(1, 2, "n", 1, 1))
+    unified = unify_subgraph([fib, step])
+    assert not unified.structs and not unified.embedded and not unified.node_types
+    assert unified.signatures[1].params == (("x", "float"), ("n", "int"))
+    assert "float fib(float x, int n);" in emit_unified_header(unified)
+    types = ("double", "int32_t", "uint32_t", "uint64_t", "int64_t", "unsigned int", "short", "size_t", "bool")
+    params = tuple((f"v{i}", typ) for i, typ in enumerate(types))
+    args = ", ".join(f"{typ} {name}" for name, typ in params)
+    typed = extract_from_pseudocode(3, "typed", f"void typed({args}, unknown extra) {{}}", "x86")
+    legacy = FuncSummary(4, "legacy", "x86", 4, ("n",))
+    result = unify_subgraph([typed, legacy])
+    assert result.signatures[3].params == params + (("extra", "uintptr_t"),)
+    assert result.signatures[4].params == (("n", "uintptr_t"),)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("root", ["load", "vcall", "allocation"])
+def test_shifted_flow_needs_transitive_pointer_evidence(root):
+    chain = [FuncSummary(i, f"fn{i}", "x86", 4, ("p",), calls=(CallFlow(i, i+1, "p", 0, off),))
+             for i, off in enumerate((4, 0, 8), 1)]
+    chain.append(FuncSummary(4, "last", "x86", 4, ("p",)))
+    assert not unify_subgraph(chain).structs
+    if root == "load":
+        chain[-1] = replace(chain[-1], accesses=(FieldAccess(4, "p", 0, 4, "int", False),))
+    elif root == "vcall":
+        chain[1] = replace(chain[1], vcalls=(VtableCall(2, "p", 0, 4),))
+    else:
+        chain[0] = replace(chain[0], allocs=(AllocSize(1, "p", 32),))
+    for order in (chain, chain[::-1]):
+        result = unify_subgraph(order)
+        assert [s.member_funcs for s in result.structs] == [(1,), (2, 3), (4,)]
+        assert [c.offset_delta for c in result.embedded] == [4, 8]
+
+
+@pytest.mark.plant
+def test_byte_cast_memory_accesses_and_forwarding():
+    result = extract_from_pseudocode(1, "f", """
+        void f(void *arg1, void *p) {
+            x = *(float*)((char*)arg1 + 0x10);
+            *(uint32_t*)((uint8_t*)p + 8) = 5;
+            *(int*)((uintptr_t)p + 4) += 1;
+            *(int*)(uintptr_t)p = 0;
+            use((char*)arg1 + 0x10, ((uint8_t*)p + 8), (uintptr_t)p + 4);
+        }
+    """, "arm64", {"use": 2})
+    assert result.accesses == (FieldAccess(1, "arg1", 16, 4, "float", False),
+                               FieldAccess(1, "p", 8, 4, "uint", True),
+                               FieldAccess(1, "p", 4, 4, "int", True),
+                               FieldAccess(1, "p", 0, 4, "int", True))
+    assert result.calls == (CallFlow(1, 2, "arg1", 0, 16), CallFlow(1, 2, "p", 1, 8),
+                            CallFlow(1, 2, "p", 2, 4))
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("bits", [8, 16, 32, 64])
+def test_bus_helper_width_direction_offset_and_nested_arguments(bits):
+    result = extract_from_pseudocode(1, "f", f"""
+        wr{bits}(p + 0x20, rd{bits}(p + 8));
+        rd{bits}(((uint8_t*)p + 4));
+        wr{bits}((uintptr_t)p, x);
+        rd{bits}(p + i); // no constant offset
+    """, "sh4")
+    assert result.param_names == ("p",)
+    assert result.accesses == tuple(FieldAccess(1, "p", offset, bits // 8, "uint", store)
+                                    for offset, store in [(32, True), (8, False), (4, False), (0, True)])
 
 
 def test_fragment_allocations_array_and_direct_calls():
@@ -167,6 +243,38 @@ def test_only_gaps_are_padding(width):
     assert "unsigned char pad_0x0E[0x02];" in header
     assert ("pad_0x0C" in header) == (width == 4)
     assert "void * field_0x08;" in header and "double field_0x10;" in header
+
+
+@pytest.mark.plant
+def test_recovered_signatures_expose_emitted_names_and_resolve_collisions():
+    unified = abi_cases(8)
+    sig = unified.signatures[4]
+    assert sig.name == "NS_packed" and sig.params == (("hir_class", "struct Struct_00000004 *"),)
+    assert "int NS_packed(struct Struct_00000004 * hir_class);" in emit_unified_header(unified)
+    assert (4, "class") in unified.node_types
+    direct = RecoveredSig(1, "NS::packed", "int", (("class", "int"), ("hir_class", "float")))
+    assert direct.name == sig.name and direct.params == (("hir_class", "int"), ("hir_class_2", "float"))
+    summaries = [FuncSummary(i, name, "x86", 4) for i, name in enumerate(("1 fn", "NS::f", "NS_f"))]
+    result = unify_subgraph(summaries[::-1])
+    assert [s.name for s in result.signatures.values()] == ["hir_1_fn", "NS_f", "NS_f_2"]
+    assert "int NS_f_2(void);" in emit_unified_header(result)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("width", [4, 8])
+@pytest.mark.parametrize("flags", [(), ("/TC", "/std:c11"), ("/TP",)])
+def test_strict_msvc_header_accepts_exact_layout_and_rejects_shift(width, flags):
+    compiler = find_visual_cpp()
+    if compiler and width == 4:
+        compiler = compiler.parent.parent / "x86/cl.exe"
+    if not compiler or not compiler.is_file():
+        pytest.skip("MSVC unavailable")
+    strict = (msvc_strict_compiler(compiler, ("/W4", "/WX", *flags, "/c")) if flags
+              else msvc_strict_compiler(compiler))
+    header = emit_unified_header(abi_cases(width))
+    assert strict(header) is None
+    error = strict(shifted_header(header))
+    assert error and ("Struct_00000001_field_0x0C" if flags else "C2118") in error, error
 
 
 def test_allocation_size_survives_call_and_disagreement_is_conservative():

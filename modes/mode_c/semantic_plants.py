@@ -34,12 +34,15 @@ unsigned work(Entity *p, unsigned count, unsigned dx)
 CLEAN_CPP = CLEAN_C.replace("unsigned work", 'extern "C" unsigned work').replace("Entity *entity", "auto entity")
 STORES = frozenset({0x1004, 0x1010, 0x1020})
 FAULTS = {
-    "raw register": ("int r4 = 1;", "uint32_t eax = 2;", "return r.sr;", "ctx->r[2] = 3;"),
+    "raw register": ("int r4 = 1;", "uint32_t eax = 2;", "return r.sr;", "ctx->r[2] = 3;",
+                     "return r15d;", "return ymm31;", "return fpul;"),
     "bus helper": ("wr32(p, x);", "tc_call(x);", "host.tick(4);"),
-    "opaque intrinsic": ("__opaque(x);", "return __unknown_continuation;"),
-    "cast ratio": ("return (int)(short)x;", "return static_cast<int>(x);"),
+    "opaque intrinsic": ("__opaque(x);", "return __unknown_continuation;", "return in_RCX;"),
+    "macro": ("#define P(a,b) a##b", "#define N(x) ((int)(short)(x))", "a##b"),
+    "cast ratio": ("return (int)(short)x;", "return static_cast<int>(x);",
+                   "; ; ; ; ; ; return (int)(short)x;", "return int(short(x));", "return (int(*)(void))p;"),
     "goto ratio": ("goto done; done: return x;",),
-    "placeholder": ("int iVar1 = 0;", "sub_401000();"),
+    "placeholder": ("int iVar1 = 0;", "sub_401000();", "return bVar1;", "return qword_401000;"),
 }
 
 
@@ -108,6 +111,11 @@ def run_semantic_plants() -> PlantReport:
             faults[snippet] = lint.passed or not any(rule in issue for issue in lint.violations)
     partial = judge(StoreBackend(STORES - {0x1020}), CLEAN_C)
     faults["uncovered store"] = partial.accepted or "store coverage 2/3 < 100%" not in partial.reasons
+    missing = StoreBackend()
+    missing.stores = None
+    faults["missing store coverage"] = verify_semantic_candidate(CLEAN_C, missing).accepted
+    prototype = check_semantic_cleanliness("int (*callback)(void); int work(int count);")
+    controls["function pointer declaration"] = prototype.passed and prototype.cast_count == 0
     full = judge(StoreBackend(), CLEAN_C)
     controls["all store sites"] = full.accepted and full.agent_view().get("stores") == [3, 3]
     wrong = verify_semantic_candidate(_mutate(CLEAN_C), StoreBackend())
