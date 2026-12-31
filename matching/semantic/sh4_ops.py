@@ -71,7 +71,7 @@ def _decode(b, w, pool, slots):
             if off is s.get("r0") and b.last_result == "int":
                 b.last_result = "void"  # r0 held the indexed store's displacement
 
-    if w == 9:
+    if w == 9 or w & 0xF0FF == 0x0083:  # PREF is a cache hint in the ordinary memory model.
         return
     if pool is not None:
         s[rn if byte != 0xC7 else "r0"] = const(pool)
@@ -102,6 +102,18 @@ def _decode(b, w, pool, slots):
     elif w & 0xF0FF in (0x60F6, 0xF0F9) or w == 0x4F26:
         mem(True, "r15", "pr" if w == 0x4F26 else fn if top == 15 else rn, 3 if top == 15 else 2)
         s["sp"] += 4
+    elif top == 6 and lo in (4, 5, 6):
+        addr = read(rm)
+        mem(True, rm, rn, lo - 4)
+        if n != m:
+            s[rm] = val("+", addr, const(1 << (lo - 4)))
+    elif top == 2 and lo in (4, 5, 6):
+        original = read(rm)  # Capture the old value even for mov.l Rn,@-Rn.
+        s[rn] = val("-", read(rn), const(1 << (lo - 4)))
+        val("store", s[rn], original, kind=("int8_t", "int16_t", "int32_t")[lo - 4])
+    elif op == 0x300E:
+        total = val("addc", read(rn), read(rm), read("T"), kind="uint64_t")
+        s[rn], s["T"] = val("low", total), val("carry", total)
     elif op in (0x300C, 0x3008, 0x0007, 0x2009, 0x200A, 0x200B):
         name = {12: "+", 8: "-", 7: "*", 9: "&", 10: "^", 11: "|"}[lo]
         s["macl" if lo == 7 else rn] = val(name, read(rn), read(rm))
@@ -109,13 +121,18 @@ def _decode(b, w, pool, slots):
         x, y = read(rn), read(rm)
         s["mach"] = val("umulhi" if lo == 5 else "smulhi", x, y)
         s["macl"] = val("*", x, y)
-    elif op == 0x000A and m in (0, 1, 5):
-        s[rn] = read({0: "mach", 1: "macl", 5: "fpul"}[m])
+    elif op == 0x000A and m in (0, 1, 2, 5):
+        s[rn] = read({0: "mach", 1: "macl", 2: "pr", 5: "fpul"}[m])
+    elif w & 0xF0FF == 0x402A:
+        s["pr"] = read(rn)
+        b.restores.append(s["pr"])
     elif w & 0xF0FF == 0x405A:
         s["fpul"] = read(rn)
     elif op in (0x6007, 0x6008, 0x6009, 0x600B, 0x600C, 0x600D, 0x600E, 0x600F):
         s[rn] = val(("~", "swapb", "swapw", "", "neg", "uint8_t", "uint16_t", "int8_t", "int16_t")[lo-7], read(rm))
-    elif op in (0x400C, 0x400D) and read(rm).op == "const":
+    elif op in (0x400C, 0x400D) and read(rm).op != "const":
+        s[rn] = val("shad" if lo == 12 else "shld", read(rn), read(rm))
+    elif op in (0x400C, 0x400D):
         count = sign_extend(read(rm).args[0], 32)
         if count >= 0:
             s[rn] = val("<<", read(rn), const(count & 31))
@@ -157,6 +174,12 @@ def _decode(b, w, pool, slots):
             s[rm] = val("+", read(rm), const(4))
     elif op == 0xF00E:
         s[fn] = val("fmac", read("fr0"), read(fm), read(fn), kind="float")
+    elif w & 0xF1FF == 0xF0FD:
+        angle = val("angle", read("fpul"), kind="float")
+        s[fn] = val("sin", angle, kind="float")
+        s[f"fr{n+1}"] = val("cos", angle, kind="float")
+    elif w & 0xF0FF in (0xF06D, 0xF07D):
+        s[fn] = val("fsqrt" if m == 6 else "fsrra", read(fn), kind="float")
     elif op == 0xF00D and m in (0, 1, 2, 3, 4, 5, 8, 9):
         if m >= 8:
             s[fn] = Value("const", (float(m-8),), "float")

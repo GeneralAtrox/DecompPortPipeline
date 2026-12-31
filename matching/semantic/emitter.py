@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 
 from .idioms import FieldInfo, FieldMap, member_for, rename_identifiers, simplify_semantic_c, typed_accesses
+from .regions import Regions
 from .sh4_hir import Sh4HirFunction, address
 
 _HEADERS = "#include <stdint.h>\n#include <math.h>\n"
@@ -13,6 +14,7 @@ _REG = re.compile(r"(?:r\d+[dwb]?|fr?\d+|[er](?:ax|bx|cx|dx|si|di|bp|sp)|"
                   r"[xwatvs]\d+|[xyz]mm\d+|arg\d+)$")
 _SIGNATURE = re.compile(r"(?m)^([ \t]*(?:\w+[\t *]+)+)(\w+)\s*\(([^()]*)\)\s*\{")
 _IDENT = re.compile(r"\b[A-Za-z_]\w*\b")
+_UNSIGNED = ("uint32_t", "unsigned", "unsigned int")
 
 
 def _names(keys, objects, used):
@@ -94,48 +96,17 @@ def _zword(text, name, fields, types, callees, globals_, return_type):
     return _HEADERS + "\n".join([*decls, simplify_semantic_c(text, fields, rename_temps=False).strip(), ""])
 
 
-def _regions(blocks):
-    """Postdominators for diamonds and natural loops with a single exit."""
-    preds = defaultdict(set)
-    post = {}
-    for pc, b in blocks.items():
-        post[pc] = set(blocks) if b.edges else {pc}
-        for dest in b.edges:
-            preds[dest].add(pc)
-    change = True
-    while change:
-        change = False
-        for pc, b in reversed(blocks.items()):
-            if b.edges:
-                common = {pc} | set.intersection(*(post[d] for d in b.edges))
-                if common != post[pc]:
-                    post[pc] = common
-                    change = True
-    loops = {}
-    for pc, b in blocks.items():
-        for head in b.edges:
-            if head <= pc:
-                body = loops.setdefault(head, {head})
-                todo = [pc]
-                while todo:
-                    x = todo.pop()
-                    if x not in body:
-                        body.add(x)
-                        todo.extend(preds[x])
-    return post, loops
-
-
 class _Emitter:
     def __init__(self, fn, name, fields, types, callees, globals_):
         self.function_name = name
         self.fn, self.fields, self.callees, self.globals = fn, fields, callees, globals_
         self.blocks = fn.blocks
-        self.post, self.loops = _regions(fn.blocks)
         bases = {k for k, _ in fn.field_accesses}
         self.bases = set()
         self.names = _names(fn.param_regs, bases, set(callees.values()) | set(globals_.values()))
         self.params, self.decls, self.lines = [], [], []
-        self.temps, self.visited = {}, set()
+        self.temps, self.types, self.prototypes = {}, {}, {}
+        self.accumulators = {}
         self.objects = {}
         self.serial = 0
         self.uses = Counter()
@@ -170,18 +141,48 @@ class _Emitter:
                 typ = typ or "uint8_t *"
             if typ and "*" in typ:
                 self.bases.add(k)
-            self.params.append(f"{typ or ('float' if k.startswith('fr') else 'int32_t')} {name}")
+            self.types[k] = typ or ("float" if k.startswith("fr") else "int32_t")
+            self.params.append(f"{self.types[k]} {name}")
         for v in values:
             if v in folded_addresses:
                 continue  # printed at the use as a member or byte offset
-            if v.op == "phi" or v.op in ("load", "call") and self.uses[v] or self.uses[v] > 1:
+            if (v.op in ("+", "-", "*") and v.args[0].op != "const"
+                    and all(self.ctype(a) in ("int", "int32_t") for a in v.args)
+                    and (v.args[1].op != "const" or v.op == "+" and v.args[1].args[0] > 0)):
+                # Keep the signed destination for immediate updates. For
+                # register pairs let the accumulator supply unsigned wrap.
+                kind = "int32_t" if v.args[1].op == "const" else "uint32_t"
+                self.accumulators[v] = kind
+                self.temps[v] = self.temp(kind)
+            elif v.op == "phi" or v.op in ("load", "call") and self.uses[v] or self.uses[v] > 1:
                 self.temps[v] = self.temp(v.kind)
 
     def temp(self, kind):
         self.serial += 1
         name = f"local{self.serial}"
-        self.lines.append(f"    {'float' if kind == 'float' else 'int32_t'} {name};")
+        typ = kind if kind in ("float", "uint64_t", "uint32_t") else "int32_t"
+        self.lines.append(f"    {typ} {name};")
         return name
+
+    def ctype(self, v):
+        if v.op == "param":
+            return self.types[v.args[0]]
+        if v.kind in ("float", "uint64_t"):
+            return v.kind
+        if v in self.temps:
+            return self.accumulators.get(v, "int32_t")
+        if v.op in ("+", "-", "*", "<<", ">>", "bit"):
+            return "uint32_t"
+        if v.op in ("~", "&", "|", "^") and any(self.ctype(a) in _UNSIGNED for a in v.args):
+            return "uint32_t"
+        return "int32_t"
+
+    def unsigned(self, v, text):
+        if self.ctype(v) in _UNSIGNED:
+            return text
+        if v.op == "const":
+            return f"{v.args[0] & 0xffffffff}u"
+        return f"(uint32_t){text}"
 
     def memory(self, v):
         base, off = address(v.args[0])
@@ -213,22 +214,27 @@ class _Emitter:
             return self.memory(v)
         if op == "call":
             callee = v.args[0]
-            named = callee.op == "const" and callee.args[0] in self.callees
-            args = [self.expr(arg, integer=not named) for arg in v.args[1:]]
+            args = [self.expr(arg, integer=True) for arg in v.args[1:]]
             result = "float" if v.kind == "float" else "int32_t"
             proto = ", ".join("float" if x.kind == "float" else "int32_t" for x in v.args[1:])
             if callee.op == "const":
                 addr = callee.args[0]
                 target = self.callees.get(addr, f"sub_{addr:X}")
-                if not named:
-                    decl = f"extern {result} {target}({proto or 'void'});"
-                    if decl not in self.decls:
-                        self.decls.append(decl)
+                decl = f"extern {result} {target}({proto or 'void'});"
+                if self.prototypes.setdefault(target, decl) != decl:
+                    raise ValueError(f"inconsistent call signature for {target}")
+                if decl not in self.decls:
+                    self.decls.append(decl)
             else:
                 a = self.expr(callee, integer=True)
                 target = f"(({result} (*)({proto or 'void'}))(uintptr_t)(uint32_t){a})"
             return f"{target}({', '.join(args)})"
         args = [self.expr(a, integer=True) for a in v.args]
+        if op in ("shad", "shld"):
+            shifted = self.unsigned(v.args[0], args[0])
+        if op in (">", ">=", "<", "<=", "sar", "/", "smulhi", "float", "angle", "shad", "shld"):
+            args = ["(int32_t)" + x if self.ctype(arg) in _UNSIGNED else x
+                    for arg, x in zip(v.args, args)]
         a, b = (args + [None])[:2]
         if op in ("int8_t", "int16_t", "uint8_t", "uint16_t", "float"):
             return f"({op}){a}"
@@ -239,8 +245,26 @@ class _Emitter:
             return f"(-{a})" if v.kind == "float" else f"(int32_t)(0u - (uint32_t){a})"
         if op == "~":
             return f"(~{a})"
-        if op == "fabs":
-            return f"fabsf({a})"
+        if op in ("fabs", "fsqrt", "sin", "cos"):
+            return f"{'sqrt' if op == 'fsqrt' else op}f({a})"
+        if op == "fsrra":
+            return f"(1.0f / sqrtf({a}))"
+        if op == "angle":
+            return f"((float){a} * (6.283185307179586f / 65536.0f))"
+        if op == "addc":
+            return "(" + " + ".join("(uint64_t)" + self.unsigned(arg, x) for arg, x in zip(v.args, args)) + ")"
+        if op == "low":
+            return f"(int32_t){a}"
+        if op == "carry":
+            return f"(({a} >> 32) != 0)"
+        if op in ("shad", "shld"):
+            # Right shifts by 32 use the sign bit or zero. Unsigned negation
+            # also covers INT_MIN without ever shifting by the word width.
+            count = f"((0u - {b}) & 31u)"
+            right = f"({a} >> {count})" if op == "shad" else f"(int32_t)({shifted} >> {count})"
+            full = f"({a} >> 31)" if op == "shad" else "0"
+            return (f"({b} >= 0 ? (int32_t)({shifted} << ({b} & 31)) : "
+                    f"({b} & 31) ? {right} : {full})")
         if op == "trunc":
             return f"({a} >= 2147483648.0f ? INT32_MAX : {a} > -2147483648.0f ? (int32_t){a} : INT32_MIN)"
         if op == "fmac":
@@ -250,7 +274,7 @@ class _Emitter:
         if op == "str":
             return "(" + " || ".join(f"(({a} ^ {b}) & {255 << n}u) == 0" for n in range(0, 32, 8)) + ")"
         if op == "bit":
-            return f"(((uint32_t){a} >> {b}) & 1u)"
+            return f"(({self.unsigned(v.args[0], a)} >> {b}) & 1u)"
         if op == "swapb":
             return f"(int32_t)(((uint32_t){a} & 0xffff0000u) | (({a} & 255) << 8) | (({a} >> 8) & 255))"
         if op == "swapw":
@@ -259,11 +283,21 @@ class _Emitter:
             cast = "(uint64_t)(uint32_t)" if op == "umulhi" else "(int64_t)"
             return f"(int32_t)(({cast}{a} * {cast}{b}) >> 32)"
         if op == "u/":
-            return f"(int32_t)((uint32_t){a} / {b}u)"
-        if op in ("u>", "u>="):
-            return f"((uint32_t){a} {op[1:]} (uint32_t){b})"
-        if op in ("+", "-", "*", "<<", ">>"):
-            return f"(int32_t)((uint32_t){a} {op} (uint32_t){b})"
+            return f"(int32_t)({self.unsigned(v.args[0], a)} / {b}u)"
+        if op in ("u>", "u>=") or op == "==" and any(self.ctype(x) in _UNSIGNED for x in v.args):
+            return f"({self.unsigned(v.args[0], a)} {op.removeprefix('u')} {self.unsigned(v.args[1], b)})"
+        if op in ("<<", ">>"):
+            return f"({self.unsigned(v.args[0], a)} {op} {b})"
+        if op in ("+", "-", "*"):
+            x, y = v.args
+            if op == "+" and y.op == "const" and y.args[0] < 0:
+                return f"({a} - {-y.args[0]}u)"
+            if not any(self.ctype(z) in _UNSIGNED for z in (x, y)):
+                if y.op == "const":
+                    b = self.unsigned(y, b)
+                else:
+                    a = self.unsigned(x, a)
+            return f"({a} {op} {b})"
         return f"({a} {'>>' if op == 'sar' else op.removeprefix('f')} {b})"
 
     def copies(self, src, dst, pad):
@@ -273,6 +307,9 @@ class _Emitter:
         parallel = len(pairs) > 1 and any(re.search(rf"\b{lhs}\b", rhs)
                                           for lhs, _, _ in pairs for _, rhs, _ in pairs)
         prefix = f"edge{len(self.lines)}_"
+        if parallel:
+            self.lines.append(pad + "{")
+            pad += "    "
         for lhs, rhs, kind in pairs:
             if parallel:
                 self.lines.append(f"{pad}{'float' if kind == 'float' else 'int32_t'} {prefix}{lhs} = {rhs};")
@@ -280,68 +317,47 @@ class _Emitter:
                 self.lines.append(f"{pad}{lhs} = {rhs};")
         if parallel:
             self.lines.extend(f"{pad}{lhs} = {prefix}{lhs};" for lhs, _, _ in pairs)
+            self.lines.append(pad[:-4] + "}")
 
-    def region(self, pc, stop=None, pad="    ", loop=None):
-        while pc is not None and pc != stop:
-            if loop is not None and pc not in self.loops[loop]:
-                self.lines.append(pad + "break;")
-                return
-            if pc in self.loops and pc != loop:
-                exits = {d for x in self.loops[pc] for d in self.blocks[x].edges if d not in self.loops[pc]}
-                if len(exits) > 1:
-                    raise ValueError("multiple loop exits")
-                self.lines.append(pad + "while (1) {")
-                self.region(pc, None, pad+"    ", pc)
-                self.lines.append(pad + "}")
-                pc = next(iter(exits), None)
+    def statements(self, b, pad):
+        for v in b.values:
+            if v.op == "store":
+                rhs = self.expr(v.args[1], integer=True)
+                cast = "" if v.kind == "int32_t" else f"({v.kind})"
+                stmt = f"{self.memory(v)} = {cast}{rhs}"
+            elif v.op == "phi":
                 continue
-            if pc in self.visited:
-                if pc == loop:
-                    self.lines.append(pad + "continue;")
-                    return
-                raise ValueError("unstructured control flow")
-            self.visited.add(pc)
-            b = self.blocks[pc]
-            for v in b.values:
-                if v.op == "store":
-                    stmt = f"{self.memory(v)} = ({v.kind}){self.expr(v.args[1], integer=True)}"
-                elif v.op == "phi":
-                    continue
-                elif v in self.temps:
-                    stmt = f"{self.temps[v]} = {self.expr(v, True)}"
-                elif v.op == "call":
-                    stmt = self.expr(v)
+            elif v in self.accumulators:
+                a, b_arg = (self.expr(x, integer=True) for x in v.args)
+                self.lines.append(f"{pad}{self.temps[v]} = {a};")
+                if self.accumulators[v] == "int32_t":
+                    stmt = f"{self.temps[v]} = {self.temps[v]} + (uint32_t){b_arg}"
                 else:
-                    continue
-                self.lines.append(pad + stmt + ";")
-            if not b.edges:
-                self.lines.append(pad + (f"return {self.expr(b.result, integer=self.integer_return)};"
-                                         if b.result else "return;"))
-                return
-            if len(b.edges) == 1:
-                self.copies(pc, b.edges[0], pad)
-                pc = b.edges[0]
+                    stmt = f"{self.temps[v]} {v.op}= {b_arg}"
+            elif v in self.temps:
+                stmt = f"{self.temps[v]} = {self.expr(v, True)}"
+            elif v.op == "call":
+                stmt = self.expr(v)
+            else:
                 continue
-            left, right = b.edges
-            joins = (self.post[left] & self.post[right]) - {pc}
-            if loop is not None:
-                joins = (joins & self.loops[loop]) - {loop}
-            join = max(joins, key=lambda x: len(self.post[x]), default=None)
-            self.lines.append(pad + f"if ({self.expr(b.condition)}) {{")
-            for index, dest in enumerate(b.edges):
-                self.copies(pc, dest, pad+"    ")
-                self.region(dest, join, pad+"    ", loop)
-                if index == 0:
-                    self.lines.append(pad + "} else {")
-            if self.lines[-1] == pad + "} else {":
-                self.lines.pop()
-            self.lines.append(pad + "}")
-            pc = join
+            self.lines.append(pad + stmt + ";")
+        if not b.edges:
+            if b.result:
+                result = self.expr(b.result, integer=self.integer_return)
+                if not self.integer_return:
+                    source = self.ctype(b.result)
+                    if "*" not in source:
+                        result = f"({self.return_type})(uintptr_t){self.unsigned(b.result, result)}"
+                    elif source != self.return_type:
+                        result = f"({self.return_type}){result}"
+                self.lines.append(f"{pad}return {result};")
+            else:
+                self.lines.append(pad + "return;")
 
     def emit(self, return_type):
-        self.integer_return = "*" not in (return_type or self.fn.return_kind)
-        self.copies(None, self.fn.va, "    ")
-        self.region(self.fn.va)
+        self.return_type = return_type or self.fn.return_kind
+        self.integer_return = "*" not in self.return_type
+        Regions(self).render()
         decl = f"{return_type or self.fn.return_kind} {self.function_name}({', '.join(self.params) or 'void'}) {{"
         text = "\n".join([*self.decls, decl, *self.lines, "}", ""])
         return _HEADERS + simplify_semantic_c(text)

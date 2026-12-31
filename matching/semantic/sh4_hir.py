@@ -25,6 +25,7 @@ class Block:
     inputs: dict = field(default_factory=dict, repr=False)
     result_reads: set[Value] = field(default_factory=set, repr=False)
     calls: dict[Value, set[str]] = field(default_factory=dict, repr=False)
+    restores: list[Value] = field(default_factory=list, repr=False)
     last_result: str | None = None
 
 
@@ -153,6 +154,9 @@ def _ssa(fn, exits, arities):
             aliases[v] = call
     live, todo = set(), []
     for b in fn.blocks.values():
+        if any(resolve(v) is not params.get("pr") for v in b.restores):
+            raise ValueError("unproven procedure register restore")
+        b.restores.clear()
         for v in b.values:
             v.args = tuple(resolve(a) for a in v.args)
             if v.op == "call":
@@ -193,10 +197,10 @@ def _ssa(fn, exits, arities):
         b.state.clear()
         b.calls.clear()
         b.result_reads.clear()
-    fn.param_regs = tuple(sorted((k for k, v in params.items() if v in live),
-                                 key=lambda r: (r.startswith("fr"), len(r), r)))
-    if set(fn.param_regs) - set(GPRS + FPRS):
-        raise ValueError(f"non-ABI live-in: {fn.param_regs}")
+    regs = {k for k, v in params.items() if v in live}
+    if regs - set(GPRS + FPRS):
+        raise ValueError(f"non-ABI live-in: {sorted(regs)}")
+    fn.param_regs = tuple(k for k in GPRS + FPRS if k in regs)
 
 
 def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | None = None,
@@ -264,6 +268,9 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
                 br = branch_of(w, pc)
                 if not br:
                     decode(pc, w)
+                    if pc + 4 > va + len(code):
+                        # Attribute truncated fallthrough to the instruction requiring it.
+                        raise ValueError("missing fallthrough")
                     pc += 2
                     if pc not in targets:
                         continue
