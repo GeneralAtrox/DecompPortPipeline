@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from typing import NamedTuple
 
 
 def recover_magic_div(multiplier: int, shift: int, bits: int = 32, signed: bool = True,
@@ -96,13 +97,15 @@ def fold_hir_division(value):
 _ID = r"[a-zA-Z_]\w*"
 _NUM = r"(?:0[xX][0-9a-fA-F]+|[0-9]+)[uUlL]*"
 _TOKEN = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"""
-                    + _ID + "|" + _NUM + r"|>>|<<|->|\+\+|--|&&|\|\||!=|==|\S", re.S)
+                    + _ID + "|" + _NUM + r"|>>|<<|->|\+\+|--|&&|\|\||!=|==|<=|>=|\S", re.S)
 _FIELD = re.compile(r"\*\s*\(\s*((?:\w+\s+)*\w+)\s*\*\s*\)\s*\(\s*"
-                    r"(?:\(\s*(?:unsigned\s+)?char\s*\*\s*\)\s*)?"
+                    r"(?:\(\s*(?:(?:unsigned\s+)?char|uint8_t)\s*\*\s*\)\s*)?"
                     r"(" + _ID + r")\s*\+\s*(" + _NUM + r")\s*\)")
 _BUS = re.compile(r"(rd|wr)(8|16|32)\s*\(\s*(" + _ID + r")\s*(?:\+\s*(" + _NUM +
                   r"))?\s*(?:,\s*(" + _ID + "|" + _NUM + r")\s*)?\)")
-_PREC = {"&": 1, ">>": 2, "<<": 2, "+": 3, "-": 3, "*": 4, "/": 4, "%": 4}
+_PREC = {op: rank for rank, group in enumerate(
+    ("|", "^", "&", "== !=", "< <= > >=", ">> <<", "+ -", "* / %")) for op in group.split()}
+_END = {";", ",", ")", "]", "?", ":", "&&", "||"}
 _CASTS = {"int64_t", "uint64_t", "int32_t", "uint32_t", "int", "unsigned", "float"}
 
 
@@ -119,7 +122,7 @@ def _expr(tokens, i, prec=0, depth=0):
         raise ValueError
     t = tokens[i]
     if t == "(" and tokens[i+1] in _CASTS and tokens[i+2] == ")":
-        arg, j = _expr(tokens, i+3, 5, depth+1)
+        arg, j = _expr(tokens, i+3, 8, depth+1)
         node = (tokens[i+1], arg)
     elif t == "(":
         node, j = _expr(tokens, i+1, 0, depth+1)
@@ -174,7 +177,8 @@ def _magic(node):
     if not _op(cast, "int64_t" if signed else "uint64_t") or not isinstance(literal, str):
         return
     x = cast[1]
-    if not isinstance(x, str) or not re.fullmatch(_ID, x) or (add and term != x):
+    raw = x[1] if _op(x, "int32_t" if signed else "uint32_t") else x
+    if not isinstance(raw, str) or not re.fullmatch(_ID, raw) or (add and term != x):
         return
     if signed:
         if not _op(sign, ">>") or _number(sign[2]) != 31 or "u" in literal.lower():
@@ -194,27 +198,55 @@ def _magic(node):
         return x, d, signed, narrow
 
 
-def _compatible(source, x, signed):
-    # The pattern supplies the width in fragments. A real declaration can
-    # contradict it, e.g. a 64-bit input would overflow the widened product.
-    declarations = re.findall(
-        r"\b((?:(?:const|volatile|signed|unsigned)\s+)*(?:u?int\d+_t|int|short|long|char|"
-        r"float|double|unsigned|signed))\s+[*\s]*\b" + re.escape(x) + r"\b", source)
-    if len(declarations) > 1:
-        return False
-    if not declarations:
+def _compatible(prefix, x, signed):
+    """Require a simple, in-scope scalar declaration except in expression fragments."""
+    if isinstance(x, tuple):
+        return True  # _magic checked the explicit 32-bit operand cast
+    if not any(t in prefix for t in ("{", ";", "return", "=")):
         return True
-    typ = declarations[0].replace("const ", "").strip()
-    return typ in (("int", "signed", "signed int", "int32_t") if signed else
-                   ("unsigned", "unsigned int", "uint32_t"))
+    allowed = ("int", "signed", "signed int", "int32_t") if signed else ("unsigned", "unsigned int", "uint32_t")
+    tokens = [t for t in prefix if not t.startswith(("/*", "//"))]
+    scopes = [[]]
+    start = 0
+    for i, t in enumerate(tokens):
+        if t not in (";", "{", "}"):
+            continue
+        statement = tokens[start:i]
+        start = i+1
+        if t == "}":
+            if len(scopes) > 1:
+                scopes.pop()
+            continue
+        if t == "{":
+            scopes.append([])
+            if len(scopes) != 2 or "(" not in statement or statement[-1] != ")":
+                continue
+            statement = statement[statement.index("(")+1:-1]
+        # Initializers can contain commas inside calls or subscripts.
+        depth, part, typ = 0, [], ""
+        for token in statement + [","]:
+            if token != "," or depth:
+                depth += (token in ("(", "[")) - (token in (")", "]"))
+                part.append(token)
+                continue
+            head = part[:part.index("=")] if "=" in part else part
+            if head:
+                if t == "{" or not typ:
+                    typ = " ".join(w for w in head[:-1] if w != "const")
+                if x in head:
+                    scopes[-1].append(typ in allowed and head[-1] == x and "*" not in head)
+            part = []
+    return [proof for scope in scopes for proof in scope] == [True]
 
 
-def _fold(node, source):
+def _fold(node, tokens, i):
     result = _magic(node)
     if result:
         x, d, signed, narrow = result
-        if not _compatible(source, x, signed):
+        if not _compatible(tokens[:i], x, signed):
             return
+        if isinstance(x, tuple):
+            x = f"({x[0]}){x[1]}"
         # Preserve the promoted result type of an un-narrowed wide expression.
         wide = "int64_t" if signed else "uint64_t"
         cast = "" if narrow in (("int", "int32_t") if signed else ("unsigned", "uint32_t")) else (
@@ -225,7 +257,9 @@ def _fold(node, source):
         result = _magic(q)
         if result and result[0] == node[1] and result[1] == _number(scale):
             x, d, signed, narrow = result
-            if _compatible(source, x, signed):
+            if _compatible(tokens[:i], x, signed):
+                if isinstance(x, tuple):
+                    x = f"({x[0]}){x[1]}"
                 return f"(({narrow or ('int64_t' if signed else 'uint64_t')})({x} % {d}))"
     if _op(node, ">>") and _op(node[1], "&"):
         _, x, mask = node[1]
@@ -259,25 +293,50 @@ def typed_accesses(source):
                 yield m, f"uint{m[2]}_t", m[3], _number(m[4] or "0"), m[5]
 
 
-def simplify_semantic_c(source: str, field_map: Mapping[tuple[str, int], str] | None = None) -> str:
+class FieldInfo(NamedTuple):
+    name: str
+    kind: str
+    has_overlap: bool = False
+
+
+FieldMap = Mapping[tuple[str, int], str | tuple[str, str] | FieldInfo]
+
+
+def member_for(field, access):
+    """Bare member syntax requires compatible storage and value semantics."""
+    if field is None or isinstance(field, str):
+        return field
+    info = FieldInfo(*field)
+    if info.has_overlap or info.kind == "bytes":
+        return None
+    kind = re.sub(r"^(u?int)\d+_t$", r"\1", access)
+    if kind in ("unsigned", "unsigned int"):
+        kind = "uint"
+    return info.name if info.kind in (access, kind) else None
+
+
+def simplify_semantic_c(source: str, field_map: FieldMap | None = None, *, rename_temps=True) -> str:
     """Simplify integer idioms on 32-bit operands in C-like decompiler output."""
     matches = list(_TOKEN.finditer(source))
     ts = [m[0] for m in matches]
     used = set(ts)
     names = {}
     members = {ts[i+1] for i, t in enumerate(ts[:-1]) if t in (".", "->")}
-    members.update((field_map or {}).values())
-    for name in used:
+    members.update(f if isinstance(f, str) else f[0] for f in (field_map or {}).values())
+    for name in used if rename_temps else ():
         if name not in members and re.fullmatch(r"(?:v|arg)\d+", name):
             new = name.replace("arg", "param").replace("v", "value")
             if new not in used and not re.search(r"\b" + name + r"\s*\(|^\s*#.*\b" + name + r"\b", source, re.M):
                 names[name] = new
     rewrites = {}
+    mapped_bases = {base for base, _ in field_map or {}}
     for match, kind, base, offset, rhs in typed_accesses(source):
         field = (field_map or {}).get((base, offset))
-        if field:
-            expr = f"{base}->{field}"
-        elif match.re is _BUS:
+        if member := member_for(field, kind):
+            expr = f"{base}->{member}"
+        elif match.re is _BUS or base in mapped_bases:
+            # An interior offset of a coalesced range has no field-map key.
+            # Keep it byte-addressed even if the base acquired a struct type.
             expr = f"*({kind} *)((uintptr_t){base} + {offset})"
         else:
             continue
@@ -303,7 +362,8 @@ def simplify_semantic_c(source: str, field_map: Mapping[tuple[str, int], str] | 
                 node, j = _expr(ts, i)
                 if (not before or before in ("(", "=", "return", ",", "?", ":", "{", ";")
                         or (t[0] == "(" and ts[j-1] == ")" and t[1] not in _CASTS)):
-                    replacement = _fold(node, source)
+                    if j == len(ts) or ts[j] in _END:
+                        replacement = _fold(node, ts, i)
                     end = matches[j-1].end()
             except (IndexError, ValueError):
                 pass

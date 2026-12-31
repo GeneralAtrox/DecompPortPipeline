@@ -16,7 +16,7 @@ from symbols.cold.hir_unify import CallFlow, FieldAccess, FuncSummary, unify_sub
 
 from .benchmark_pe import STRATA, aggregate, decompile, elapsed, extract, function_name, measure, pe_extents
 from .emitter import emit_semantic_c
-from .sh4_hir import address, lift_sh4
+from .sh4_hir import FPRS, GPRS, Sh4HirFunction, address, lift_sh4
 
 
 def stratified_sample(extents, count=25):
@@ -102,6 +102,10 @@ def lift_rows(rows, groups, data, base, ledger):
     return hirs
 
 
+def _scalar(reg):
+    return "float" if reg in FPRS else "int32_t"
+
+
 def sh_summary(fn, hirs):
     """Use live memory widths. Stack-relative traffic is not object evidence."""
     accesses, calls = [], []
@@ -119,26 +123,32 @@ def sh_summary(fn, hirs):
             target = v.args[0].args[0]
             if target not in hirs:
                 continue
-            # HIR retains ordered actuals but no holes. Only pair matching ABI argument lists.
+            # Each register bank has its own prefix. A callee may use only slot 1.
             params = hirs[target].param_regs
-            abi = ("r4", "r5", "r6", "r7", "fr4", "fr5", "fr6", "fr7")
-            indices = [params.index(reg) for reg in abi if reg in params]
-            if len(indices) != len(v.args) - 1:
-                continue
-            for index, arg in zip(indices, v.args[1:]):
+            banks = {False: iter(GPRS), True: iter(FPRS)}
+            for arg in v.args[1:]:
+                reg = next(banks[arg.kind == "float"])
+                if reg not in params:
+                    continue
                 base, off = address(arg)
                 if base.op == "param" and base.args[0] != "r15":
-                    calls.append(CallFlow(fn.va, target, base.args[0], index, off))
-    return FuncSummary(fn.va, f"sub_{fn.va:X}", "sh4", 4, fn.param_regs,
-                       tuple(accesses), tuple(calls), return_kind=fn.return_kind)
+                    calls.append(CallFlow(fn.va, target, base.args[0], params.index(reg), off))
+    summary = FuncSummary(fn.va, f"sub_{fn.va:X}", "sh4", 4, fn.param_regs,
+                          tuple(accesses), tuple(calls), return_kind=fn.return_kind)
+    if hasattr(summary, "param_types"):
+        summary = replace(summary, param_types=tuple(map(_scalar, fn.param_regs)))
+    return summary
 
 
 def emit_one(va, hir, unified):
     """Isolate declarations per TU without re-inferring layouts or changing names."""
     sig = unified.signatures[va]
+    if isinstance(hir, Sh4HirFunction):
+        sig = replace(sig, params=tuple((reg, _scalar(reg) if typ == "uintptr_t" else typ)
+                                        for reg, typ in sig.params))
     objects = tuple(obj for obj in unified.structs if va in obj.member_funcs)
     header = emit_unified_header(replace(unified, structs=objects, signatures={va: sig}))
-    fields = {(var, f.offset): f"field_0x{f.offset:02X}"
+    fields = {(var, f.offset): (f"field_0x{f.offset:02X}", "bytes" if f.has_overlap else f.kind)
               for (owner, var), obj in unified.node_types.items() if owner == va for f in obj.fields}
     source = emit_semantic_c(hir, field_map=fields, param_types=dict(sig.params),
                              return_type=sig.return_type)

@@ -10,7 +10,9 @@ import pytest
 
 from matching.semantic import emit_semantic_c, lift_sh4, recover_magic_div, simplify_semantic_c
 from matching.semantic import semantic_plants as plants
+from matching.semantic.emitter import FieldInfo
 from matching.semantic.semantic_plants import words
+from modes.mode_c.semantic_gate import check_semantic_cleanliness
 
 
 @pytest.mark.parametrize("case", plants.MAGIC)
@@ -226,7 +228,8 @@ def zword():
 
 
 def test_zword_fields_and_division():
-    text = clean(zword())
+    text = zword()
+    assert "raw register eax" in check_semantic_cleanliness(text).violations
     assert "Obj * obj" in text and "obj->field_0x10" in text and "x / 3" in text
     assert "0x55555556" not in text
 
@@ -269,7 +272,7 @@ def test_msvc_synthetic():
     sources = [clean(emit_semantic_c(lift(c), f"sample{i}", **(META if i < 2 else {}))) for i, c in enumerate(cases)]
     src = "uint32_t access_word(uint64_t r4, uint32_t r5){wr32(r4+0x10, r5); return rd32(r4+0x10);}"
     sources.append(clean(emit_semantic_c(src, field_map={("r4", 16): "word"})))
-    sources.append(clean(emit_semantic_c(plants.ZWORD, "inferred", field_map={("arg1", 16): "data"})))
+    sources.append(emit_semantic_c(plants.ZWORD, "inferred", field_map={("arg1", 16): "data"}))
     compile_only(HEADER + zword() + "".join(sources))
 
 
@@ -293,3 +296,100 @@ def test_msvc_real_shc():
     assert "obj->field_0x10" in sources["offset"]
     assert "if (" in sources["positive"] and "while (" in sources["accumulate"]
     compile_only(HEADER + "".join(sources.values()))
+
+
+@pytest.mark.plant
+def test_call_prefixes_and_exact_arity():
+    for code in (plants.CALL_SECOND, plants.CALL_PREDECESSOR):
+        fn = lift(code)
+        assert fn.param_regs == ("r4",) and "(param, 2)" in emit_semantic_c(fn)
+    floating = lift(words(0xB010, 0xF59D, 11, 9))
+    assert floating.param_regs == ("fr4",) and "(value, 1.0f)" in emit_semantic_c(floating)
+    exact = lift(plants.CALL_SECOND, callee_arities={0x1024: (1, 1)})
+    assert "sub_1024(param, value)" in emit_semantic_c(exact)
+    assert "sub_1024()" in emit_semantic_c(lift(plants.CALL_SECOND, callee_arities={0x1024: 0}))
+
+
+@pytest.mark.plant
+def test_call_kills_volatiles_and_selects_one_return_bank():
+    text = emit_semantic_c(lift(plants.CALL_TWICE))
+    assert "sub_1026(5, 2);" in text and "sub_102E(1);" in text
+    with pytest.raises(ValueError, match="caller-saved"):
+        lift(words(0xB010, 0xE502, 11, 0x6053))
+    with pytest.raises(ValueError, match="ambiguous"):
+        lift(words(0xB010, 9, 0x6103, 0xF19D, 11, 0xF010))
+    fn = lift(plants.CALL_FLOAT)
+    text = emit_semantic_c(fn)
+    assert not fn.param_regs and "extern float sub_1024(void);" in text
+    assert "local1 = sub_1024();" in text and "return (local1 + 1.0f);" in text
+    compile_only(text)
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("before,after", [
+    (0xE101, 0x6013), (0xE701, 0x6073), (0xFB9D, 0xF0BC), (0x0018, 0x0029),
+    (0x345D, 0x000A), (0x345D, 0x001A), (0x445A, 0x005A),
+])
+def test_call_clobbers_survive_block_boundaries(before, after):
+    with pytest.raises(ValueError, match="caller-saved"):
+        lift(words(0xB010, before, 0xA000, 9, 11, after))
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("code", [
+    plants.MIXED_SPILL, words(0x2F46, 0x60F0, 11, 0x7F04), words(0x2F46, 0x60F1, 11, 0x7F04),
+    words(0x3F38, 11, 9), words(0x64F3, 0xB010, 0x7404, 11, 9), words(11, 0x24F2),
+    words(11, 0x0029), words(11, 0x000A), words(11, 0x001A), words(11, 0x005A),
+    words(0x7FFC, 0x60F2, 11, 0x7F04), words(0x4F22, 11, 0x60F6),
+])
+def test_unmodelled_frame_and_hardware_inputs_refused(code):
+    with pytest.raises(ValueError):
+        emit_semantic_c(lift_sh4(0x1000, code))
+
+
+@pytest.mark.plant
+def test_stack_adjustments_do_not_alias_saved_word():
+    assert emit_semantic_c(lift(plants.SAVE_SUB)) == emit_semantic_c(lift(plants.RETURN_NOP))
+    assert "return value;" in emit_semantic_c(lift(words(0xFF4B, 11, 0xF0F9)))
+
+
+@pytest.mark.plant
+def test_precedence_and_declaration_proof():
+    for op in ("==", "!=", "<", ">", "<=", ">=", "+", "<<"):
+        src = f"(x & 3) & 1 {op} y"
+        assert simplify_semantic_c(src) == src
+    assert simplify_semantic_c("(x & 3) & 1 && y") == "(x & 1) && y"
+    magic = "((uint64_t)x * 0xCCCCCCCDULL) >> 35"
+    for typ in ("uint64_t", "WideAlias", "int32_t", "uint32_t"):
+        src = f"int f(int y) {{ {typ} a = 0, x = y; return {magic}; }}"
+        assert ("x / 10" in simplify_semantic_c(src)) == (typ == "uint32_t")
+    assert "x / 10" not in simplify_semantic_c(f"int f(void) {{ return {magic}; }}")
+    assert "x / 10" in simplify_semantic_c("int f(Wide x) { return " + magic.replace("x *", "(uint32_t)x *") + "; }")
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("field", [("word", "bytes"), ("word", "float"), FieldInfo("word", "int", True)])
+def test_typed_memory_never_decays_or_converts(field):
+    fields = {("r4", 8): field}
+    fn = lift(words(0x5042, 11, 0x1452))
+    src = "int read(int r4) { wr32(r4 + 8, 1); return *(int32_t *)(r4 + 8); }"
+    for hir in (fn, src):
+        text = emit_semantic_c(hir, field_map=fields, param_types={"r4": "Obj *"})
+        assert "->word" not in text and text.count("(uintptr_t)obj + 8") == 2
+    interior = simplify_semantic_c("*(int16_t *)(r4 + 10)", fields)
+    assert interior == "*(int16_t *)((uintptr_t)r4 + 10)"
+
+
+@pytest.mark.plant
+def test_zword_body_registers_are_visible_to_lint():
+    src = "int sum(int r8) { return r8 + rcx + eax; }"
+    text = emit_semantic_c(src)
+    assert "param + rcx + eax" in text
+    assert {"raw register rcx", "raw register eax"} <= set(check_semantic_cleanliness(text).violations)
+
+
+@pytest.mark.plant
+def test_pointer_integer_contexts_msvc():
+    sources = [emit_semantic_c(lift(code), f"pointer{i}") for i, code in enumerate(plants.POINTER_OPS)]
+    assert all("(uintptr_t)obj" in text.split("return ")[1] for text in sources)
+    compile_only("".join(sources))

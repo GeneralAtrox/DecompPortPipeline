@@ -3,11 +3,13 @@ import json
 
 import pytest
 
+from matching.semantic import lift_sh4, semantic_plants as plants
 from matching.semantic.benchmark import (
-    STRATA, benchmark, body_ranges, lift_rows, provenance, stratified_sample,
+    STRATA, benchmark, body_ranges, emit_one, lift_rows, provenance, sh_summary, stratified_sample,
 )
 from matching.semantic.benchmark_pe import distribution
 from matching.semantic.semantic_plants import words
+from symbols.cold.hir_unify import unify_subgraph
 
 
 def test_balanced_even_ranks_and_ties():
@@ -88,6 +90,32 @@ def test_register_argument_links_caller_and_callee():
     assert total["lifted"] == 2
     assert total["flows"] == 1
     assert total["linked"] == total["structs"] == total["fields"] == 1
+
+
+@pytest.mark.plant
+def test_sparse_callee_keeps_abi_slot():
+    caller = lift_sh4(0x1000, words(0xB010, 0x6563, 11, 9))
+    callee = lift_sh4(0x1024, words(11, 0x6052))
+    summary = sh_summary(caller, {callee.va: callee})
+    assert callee.param_regs == ("r5",)
+    assert [(c.caller_var, c.callee_param_idx) for c in summary.calls] == [("r6", 0)]
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("code", [plants.OVERLAP, plants.INT_FLOAT])
+def test_unified_field_storage_controls_loads_and_stores(code):
+    fn = lift_sh4(0x1000, code)
+    summary = sh_summary(fn, {})
+    header, source = emit_one(fn.va, fn, unify_subgraph([summary]))
+    assert "local1 = *(int32_t *)((uintptr_t)obj + 8);" in source
+    if code == plants.OVERLAP:
+        assert "unsigned char field_0x08[0x04];" in header
+        assert "->field_0x08" not in source and "*(int16_t *)" in source
+    else:
+        assert "float field_0x08;" in header and "obj->field_0x08 = (float)value;" in source
+        assert "float fr4" in header and "float value" in source
+        if hasattr(summary, "param_types"):
+            assert summary.param_types == ("int32_t", "float")
 
 
 def test_paired_pseudocode_and_independent_gates():

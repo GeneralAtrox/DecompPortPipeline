@@ -1,19 +1,17 @@
 """Little-endian SH-4 single-precision lifting. No translator or source-text stage."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 
-from arch.sh_insns import branch_of, pool_load, sign_extend
+from arch.sh_insns import branch_of, pool_load
 
 from .idioms import fold_hir_division
+from .sh4_ops import Value, _decode, _read, const
 
-
-@dataclass(eq=False)
-class Value:
-    op: str
-    args: tuple = ()
-    kind: str = "int"
+GPRS = tuple(f"r{i}" for i in range(4, 8))
+FPRS = tuple(f"fr{i}" for i in range(4, 12))
+_VOLATILE = ("r1", "r2", "r3", *GPRS, "fr1", "fr2", "fr3", *FPRS, "T", "mach", "macl", "fpul", "pr")
 
 
 @dataclass
@@ -25,6 +23,8 @@ class Block:
     result: Value | None = None
     state: dict = field(default_factory=dict, repr=False)
     inputs: dict = field(default_factory=dict, repr=False)
+    result_reads: set[Value] = field(default_factory=set, repr=False)
+    calls: dict[Value, set[str]] = field(default_factory=dict, repr=False)
     last_result: str | None = None
 
 
@@ -40,10 +40,6 @@ class Sh4HirFunction:
     pool_words: set[int] = field(default_factory=set)
 
 
-def const(x):
-    return Value("const", (x,))
-
-
 def address(v):
     offset = 0
     while v.op == "+" and v.args[1].op == "const":
@@ -52,14 +48,53 @@ def address(v):
     return v, offset
 
 
-def _read(b, key):
-    if key not in b.state:
-        b.inputs[key] = b.state[key] = Value("input", (), "float" if str(key).startswith("fr") else "int")
-    return b.state[key]
+def _available(b):
+    return {k for k in GPRS + FPRS if k in b.state and b.state[k].op != "clobber"}
 
 
-def _ssa(fn, exits):
+def _call(b, target):
+    # Snapshot before killing the registers. Resolve prefix lengths after CFG discovery.
+    touched = _available(b)
+    call = Value("call", (target, *(_read(b, k) for k in GPRS + FPRS)))
+    b.calls[call] = touched
+    b.values.append(call)
+    for k in _VOLATILE:
+        b.state[k] = Value("clobber", (call, k))
+    b.state["r0"] = call
+    b.state["fr0"] = Value("call_fresult", (call,), "float")
+    b.last_result = "int"
+
+
+def _propagate_args(blocks):
+    """Only the first call in each block can see arguments from predecessors."""
+    outgoing = {pc: _available(b) for pc, b in blocks.items()}
+    work = list(blocks)
+    while work:
+        pc = work.pop()
+        for dst in blocks[pc].edges:
+            calls = blocks[dst].calls
+            if calls:
+                next(iter(calls.values())).update(outgoing[pc])
+            elif not outgoing[pc] <= outgoing[dst]:
+                outgoing[dst].update(outgoing[pc])
+                work.append(dst)
+
+
+def _actuals(call, touched, arities):
+    target, *args = call.args
+    counts = arities.get(target.args[0]) if target.op == "const" else None
+    if counts is None:
+        counts = tuple(max((i for i, k in enumerate(bank, 1) if k in touched), default=0)
+                       for bank in (GPRS, FPRS))
+    g, f = (counts, 0) if isinstance(counts, int) else counts
+    if not (0 <= g <= len(GPRS) and 0 <= f <= len(FPRS)):
+        raise ValueError("unsupported SH-4 call arity")
+    return (target, *args[:g], *args[len(GPRS):len(GPRS)+f])
+
+
+def _ssa(fn, exits, arities):
     """Demand-driven phi placement. An input never read in a successor needs no phi."""
+    _propagate_args(fn.blocks)
     preds = {pc: [] for pc in fn.blocks}
     preds[fn.va].append(None)
     for b in fn.blocks.values():
@@ -83,6 +118,8 @@ def _ssa(fn, exits):
                     if key not in parent.state:
                         todo.append(parent)
                     arg = _read(parent, key)
+                    if key.startswith("stack") and arg.op == "input":
+                        arg.kind = v.kind
                 incoming.append((p, arg))
             v.op, v.args = "phi", tuple(incoming)
     aliases = {}
@@ -104,10 +141,22 @@ def _ssa(fn, exits):
             if len(choices) == 1:
                 aliases[v] = choices.pop()
                 changed = True
+    # Both hardware return registers refer to one effect. Select the ABI once,
+    # including reads discovered while wiring successor inputs to predecessors.
+    reads = set().union(*(b.result_reads for b in fn.blocks.values()))
+    for v in reads:
+        if v.op == "call_fresult":
+            call, = v.args
+            if call in reads:
+                raise ValueError("ambiguous SH-4 call return registers")
+            call.kind = "float"
+            aliases[v] = call
     live, todo = set(), []
     for b in fn.blocks.values():
         for v in b.values:
             v.args = tuple(resolve(a) for a in v.args)
+            if v.op == "call":
+                v.args = _actuals(v, b.calls[v], arities)
         if b.pc in exits and fn.return_kind != "void":
             b.result = resolve(b.state["fr0" if fn.return_kind == "float" else "r0"])
             todo.append(b.result)
@@ -120,6 +169,8 @@ def _ssa(fn, exits):
             fold_hir_division(v)
     while todo:
         v = todo.pop()
+        if v.op == "clobber":
+            raise ValueError(f"caller-saved register read after call: {v.args[1]}")
         if v in live or v.op in ("const", "param"):
             live.add(v)
             continue
@@ -140,137 +191,18 @@ def _ssa(fn, exits):
         b.values = [v for v in (*b.inputs.values(), *b.values) if v in live]
         b.inputs.clear()
         b.state.clear()
+        b.calls.clear()
+        b.result_reads.clear()
     fn.param_regs = tuple(sorted((k for k, v in params.items() if v in live),
                                  key=lambda r: (r.startswith("fr"), len(r), r)))
-
-
-def _decode(b, w, pool):
-    n, m, lo, imm = w >> 8 & 15, w >> 4 & 15, w & 15, w & 255
-    rn, rm, fn, fm = f"r{n}", f"r{m}", f"fr{n}", f"fr{m}"
-    top, op, byte = w >> 12, w & 0xF00F, w >> 8
-    s = b.state
-
-    def read(k):
-        return _read(b, k)
-
-    def val(name, *args, kind="int"):
-        v = Value(name, args, kind)
-        b.values.append(v)
-        return v
-
-    def mem(load, base, reg, size, off=0):
-        kind = ("int8_t", "int16_t", "int32_t", "float")[size]
-        if base == "r15" and size == 2 and isinstance(off, int) and s["sp"] + off*4 < 0:
-            slot = f"stack{s['sp'] + off*4}"
-            s[reg if load else slot] = read(slot if load else reg)
-            return
-        addr = read(base)
-        if off:
-            addr = val("+", addr, off if isinstance(off, Value) else const(off << min(size, 2)))
-        if load:
-            s[reg] = val("load", addr, kind=kind)
-        else:
-            val("store", addr, read(reg), kind=kind)
-            if off is s.get("r0") and b.last_result == "int":
-                b.last_result = "void"  # r0 held the indexed store's displacement
-
-    if w == 9:
-        return
-    if pool is not None:
-        s[rn if byte != 0xC7 else "r0"] = const(pool)
-    elif top == 14:
-        s[rn] = const(sign_extend(imm, 8))
-    elif op in (0x6003, 0xF00C):
-        s[rn if top == 6 else fn] = read(rm if top == 6 else fm)
-    elif byte == 0x7F:
-        s["sp"] = s.get("sp", 0) + sign_extend(imm, 8)
-        s[rn] = val("+", read(rn), const(sign_extend(imm, 8)))
-    elif top == 7:
-        s[rn] = val("+", read(rn), const(sign_extend(imm, 8)))
-    elif top in (1, 5):
-        mem(top == 5, rm if top == 5 else rn, rn if top == 5 else rm, 2, lo)
-    elif byte in (0x80, 0x81, 0x84, 0x85):
-        mem(bool(byte & 4), rm, "r0", byte & 1, lo)
-    elif top in (2, 6) and lo <= 2:
-        mem(top == 6, rm if top == 6 else rn, rn if top == 6 else rm, lo)
-    elif top == 0 and lo in (4, 5, 6, 12, 13, 14):
-        mem(lo >= 12, rm if lo >= 12 else rn, rn if lo >= 12 else rm, lo & 3, read("r0"))
-    elif w & 0xFF0F == 0x2F06 or w == 0x4F22:
-        s["sp"] = s.get("sp", 0) - 4
-        s[f"stack{s['sp']}"] = read("pr" if w == 0x4F22 else rm)
-    elif w & 0xF0FF == 0x60F6 or w == 0x4F26:
-        s["pr" if w == 0x4F26 else rn] = read(f"stack{s.get('sp', 0)}")
-        s["sp"] = s.get("sp", 0) + 4
-    elif op in (0x300C, 0x3008, 0x0007, 0x2009, 0x200A, 0x200B):
-        name = {12: "+", 8: "-", 7: "*", 9: "&", 10: "^", 11: "|"}[lo]
-        s["macl" if lo == 7 else rn] = val(name, read(rn), read(rm))
-    elif op in (0x3005, 0x300D):
-        x, y = read(rn), read(rm)
-        s["mach"] = val("umulhi" if lo == 5 else "smulhi", x, y)
-        s["macl"] = val("*", x, y)
-    elif op == 0x000A and m in (0, 1, 5):
-        s[rn] = read({0: "mach", 1: "macl", 5: "fpul"}[m])
-    elif w & 0xF0FF == 0x405A:
-        s["fpul"] = read(rn)
-    elif op in (0x6007, 0x6008, 0x6009, 0x600B, 0x600C, 0x600D, 0x600E, 0x600F):
-        s[rn] = val(("~", "swapb", "swapw", "", "neg", "uint8_t", "uint16_t", "int8_t", "int16_t")[lo-7], read(rm))
-    elif op in (0x400C, 0x400D) and read(rm).op == "const":
-        count = sign_extend(read(rm).args[0], 32)
-        if count >= 0:
-            s[rn] = val("<<", read(rn), const(count & 31))
-        elif count & 31:
-            s[rn] = val("sar" if lo == 12 else ">>", read(rn), const(-count & 31))
-        else:
-            s[rn] = val("sar", read(rn), const(31)) if lo == 12 else const(0)
-    elif top == 4 and imm in (0, 1, 8, 9, 24, 25, 32, 33, 40, 41):
-        x = read(rn)
-        count = {0: 1, 8: 2, 24: 8, 32: 1, 40: 16}[imm & ~1]
-        if count == 1:
-            s["T"] = val("bit", x, const(0 if lo & 1 else 31))
-        s[rn] = val("sar" if imm == 33 else ">>" if lo & 1 else "<<", x, const(count))
-    elif top == 3 and lo in (0, 2, 3, 6, 7):
-        s["T"] = val({0: "==", 2: "u>=", 3: ">=", 6: "u>", 7: ">"}[lo], read(rn), read(rm))
-    elif op in (0x200C, 0x2008):
-        s["T"] = val("str" if lo == 12 else "zero_and", read(rn), read(rm))
-    elif top == 4 and imm in (0x11, 0x15, 0x10):
-        if imm == 16:
-            s[rn] = val("-", read(rn), const(1))
-        s["T"] = val({17: ">=", 21: ">", 16: "=="}[imm], read(rn), const(0))
-    elif byte == 0x88:
-        s["T"] = val("==", read("r0"), const(sign_extend(imm, 8)))
-    elif byte in range(0xC8, 0xCC):
-        s["T" if byte == 200 else "r0"] = val(("zero_and", "&", "^", "|")[byte-200], read("r0"), const(imm))
-    elif w & 0xF0FF == 0x0029:
-        s[rn] = read("T")
-    elif w in (8, 24):
-        s["T"] = const(w >> 4)
-    elif top == 15 and lo <= 5:
-        s[fn if lo < 4 else "T"] = val(("f+", "f-", "f*", "f/", "==", ">")[lo],
-                                      read(fn), read(fm), kind="float" if lo < 4 else "int")
-    elif top == 15 and 6 <= lo <= 11:
-        load = lo in (6, 8, 9)
-        if lo == 11:
-            s[rn] = val("-", read(rn), const(4))
-        mem(load, rm if load else rn, fn if load else fm, 3, read("r0") if lo < 8 else 0)
-        if lo == 9:
-            s[rm] = val("+", read(rm), const(4))
-    elif op == 0xF00E:
-        s[fn] = val("fmac", read("fr0"), read(fm), read(fn), kind="float")
-    elif op == 0xF00D and m in (0, 1, 2, 3, 4, 5, 8, 9):
-        if m >= 8:
-            s[fn] = Value("const", (float(m-8),), "float")
-        elif m in (1, 3):
-            s["fpul"] = val("bits" if m == 1 else "trunc", read(fn))
-        else:
-            s[fn] = val({0: "asfloat", 2: "float", 4: "neg", 5: "fabs"}[m],
-                        read("fpul" if m < 4 else fn), kind="float")
-    else:
-        raise ValueError
+    if set(fn.param_regs) - set(GPRS + FPRS):
+        raise ValueError(f"non-ABI live-in: {fn.param_regs}")
 
 
 def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | None = None,
-             *, return_kind: str | None = None) -> Sh4HirFunction:
-    """Lift reachable code. Unknown words, missing slots and unreadable literals block emission."""
+             *, return_kind: str | None = None,
+             callee_arities: Mapping[int, int | tuple[int, int]] | None = None) -> Sh4HirFunction:
+    """Lift reachable code. Callee arities count GPRs or (GPRs, FPRs) by target VA."""
     fn = Sh4HirFunction(va)
     work, exits, seen = [va], set(), set()
     targets, pending, visited = {va}, [va], set()
@@ -312,13 +244,13 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
                     raise ValueError
                 value = int.from_bytes(data, "little", signed=width == 2)
         previous = b.state.get("r0"), b.state.get("fr0")
-        _decode(b, w, value)
+        _decode(b, w, value, slots)
         for reg, old, kind in zip(("r0", "fr0"), previous, ("int", "float")):
             result = b.state.get(reg)
             if result is not old and result is not b.inputs.get(reg):
                 b.last_result = kind
 
-    depths = {va: 0}
+    depths, slots = {va: 0}, {}
     while work:
         pc = work.pop()
         if pc in fn.blocks:
@@ -355,14 +287,11 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
                     targets.add(target.args[0])
                     b.edges = (target.args[0],)
                 elif br.is_call or br.kind == "jmp":
-                    args = [b.state[k] for k in ("r4", "r5", "r6", "r7", "fr4", "fr5", "fr6", "fr7")
-                            if k in b.state]
-                    result = Value("call", (target, *args))
-                    b.values.append(result)
-                    b.state["r0"] = result
-                    b.last_result = "int"
+                    _call(b, target)
                     if br.kind == "jmp":
                         exits.add(b.pc)
+                    elif pc in targets:
+                        b.edges = (pc,)
                     else:
                         continue
                 elif b.condition:
@@ -385,5 +314,5 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
         for pc in exits:
             if fn.return_kind != "void":
                 _read(fn.blocks[pc], "fr0" if fn.return_kind == "float" else "r0")
-        _ssa(fn, exits)
+        _ssa(fn, exits, callee_arities or {})
     return fn

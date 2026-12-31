@@ -5,7 +5,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 
-from .idioms import rename_identifiers, simplify_semantic_c, typed_accesses
+from .idioms import FieldInfo, FieldMap, member_for, rename_identifiers, simplify_semantic_c, typed_accesses
 from .sh4_hir import Sh4HirFunction, address
 
 _HEADERS = "#include <stdint.h>\n#include <math.h>\n"
@@ -15,12 +15,12 @@ _SIGNATURE = re.compile(r"(?m)^([ \t]*(?:\w+[\t *]+)+)(\w+)\s*\(([^()]*)\)\s*\{"
 _IDENT = re.compile(r"\b[A-Za-z_]\w*\b")
 
 
-def _names(keys, objects, used, locals_=()):
+def _names(keys, objects, used):
     result = {}
     for key in keys:
         if not _REG.fullmatch(key):
             continue
-        stem = "obj" if key in objects else "value" if key in locals_ or key.startswith("fr") else "param"
+        stem = "obj" if key in objects else "value" if key.startswith("fr") else "param"
         name, i = stem, 1
         while name in used:
             i += 1
@@ -62,15 +62,14 @@ def _zword(text, name, fields, types, callees, globals_, return_type):
         args.update(types)
     objects = {k for k, _ in fields}
     identifiers = dict.fromkeys([*args, *_IDENT.findall(text)])
-    names = _names(identifiers, objects, set(identifiers) | set(globals_.values()) | set(callees.values()),
-                   identifiers.keys() - args.keys())
+    names = _names(args, objects, set(identifiers) | set(globals_.values()) | set(callees.values()))
     if "obj" in objects and "obj" not in identifiers:
         candidates = [k for k in args if "*" in types.get(k, args[k])]
         if len(candidates) == 1 or len(args) == 1:
             names[(candidates or list(args))[0]] = "obj"
     decls, layouts = [], defaultdict(dict)
     for _, kind, base, offset, _ in typed_accesses(text):
-        member = fields.get((base, offset), fields.get((names.get(base), offset)))
+        member = member_for(fields.get((base, offset), fields.get((names.get(base), offset))), kind)
         if member:
             layouts[base][offset] = kind, member
     for key, typ in args.items():
@@ -92,7 +91,7 @@ def _zword(text, name, fields, types, callees, globals_, return_type):
                 names[key] = mapping[int(m[2], 16)]
     text = rename_identifiers(text, names)
     fields = {(names.get(k, k), off): field for (k, off), field in fields.items()}
-    return _HEADERS + "\n".join([*decls, simplify_semantic_c(text, fields).strip(), ""])
+    return _HEADERS + "\n".join([*decls, simplify_semantic_c(text, fields, rename_temps=False).strip(), ""])
 
 
 def _regions(blocks):
@@ -133,7 +132,7 @@ class _Emitter:
         self.blocks = fn.blocks
         self.post, self.loops = _regions(fn.blocks)
         bases = {k for k, _ in fn.field_accesses}
-        self.bases = bases
+        self.bases = set()
         self.names = _names(fn.param_regs, bases, set(callees.values()) | set(globals_.values()))
         self.params, self.decls, self.lines = [], [], []
         self.temps, self.visited = {}, set()
@@ -162,13 +161,15 @@ class _Emitter:
                         continue
                     base, off = address(v.args[0])
                     if base.op == "param" and base.args[0] == k:
-                        member = fields.get((k, off), fields.get((name, off)))
+                        member = member_for(fields.get((k, off), fields.get((name, off))), v.kind)
                         if member:
                             members[off] = (v.kind, member)
                 if members and not typ:
                     typ = _struct(f"{self.function_name}_Object{len(self.objects)+1}", members, self.decls)
                     self.objects[k] = typ
                 typ = typ or "uint8_t *"
+            if typ and "*" in typ:
+                self.bases.add(k)
             self.params.append(f"{typ or ('float' if k.startswith('fr') else 'int32_t')} {name}")
         for v in values:
             if v in folded_addresses:
@@ -187,7 +188,7 @@ class _Emitter:
         if base.op == "param":
             key = base.args[0]
             name = self.names[key]
-            member = self.fields.get((key, off), self.fields.get((name, off)))
+            member = member_for(self.fields.get((key, off), self.fields.get((name, off))), v.kind)
             if member:
                 return f"{name}->{member}"
         if base.op == "const" and base.args[0]+off in self.globals:
@@ -195,12 +196,14 @@ class _Emitter:
         addr = f"(uintptr_t){self.expr(base)}"
         return f"*({v.kind} *)({addr} + {off})" if off else f"*({v.kind} *){addr}"
 
-    def expr(self, v, define=False):
+    def expr(self, v, define=False, *, integer=False):
         if not define and v in self.temps:
             return self.temps[v]
         op = v.op
         if op == "param":
-            return self.names[v.args[0]]
+            key, = v.args
+            cast = "(int32_t)(uintptr_t)" if integer and key in self.bases else ""
+            return cast + self.names[key]
         if op == "const":
             n = v.args[0]
             if isinstance(n, float):
@@ -208,21 +211,25 @@ class _Emitter:
             return f"(int32_t)0x{n:08X}u" if n > 0x7fffffff else str(n)
         if op == "load":
             return self.memory(v)
-        args = [self.expr(a) for a in v.args]
-        a, b = (args + [None])[:2]
         if op == "call":
-            if v.args[0].op == "const":
-                addr = v.args[0].args[0]
+            callee = v.args[0]
+            named = callee.op == "const" and callee.args[0] in self.callees
+            args = [self.expr(arg, integer=not named) for arg in v.args[1:]]
+            result = "float" if v.kind == "float" else "int32_t"
+            proto = ", ".join("float" if x.kind == "float" else "int32_t" for x in v.args[1:])
+            if callee.op == "const":
+                addr = callee.args[0]
                 target = self.callees.get(addr, f"sub_{addr:X}")
-                if addr not in self.callees:
-                    proto = ", ".join("float" if x.kind == "float" else "int32_t" for x in v.args[1:])
-                    decl = f"extern int32_t {target}({proto or 'void'});"
+                if not named:
+                    decl = f"extern {result} {target}({proto or 'void'});"
                     if decl not in self.decls:
                         self.decls.append(decl)
             else:
-                proto = ", ".join("float" if x.kind == "float" else "int32_t" for x in v.args[1:])
-                target = f"((int32_t (*)({proto or 'void'}))(uintptr_t)(uint32_t){a})"
-            return f"{target}({', '.join(args[1:])})"
+                a = self.expr(callee, integer=True)
+                target = f"(({result} (*)({proto or 'void'}))(uintptr_t)(uint32_t){a})"
+            return f"{target}({', '.join(args)})"
+        args = [self.expr(a, integer=True) for a in v.args]
+        a, b = (args + [None])[:2]
         if op in ("int8_t", "int16_t", "uint8_t", "uint16_t", "float"):
             return f"({op}){a}"
         if op in ("bits", "asfloat"):
@@ -256,13 +263,11 @@ class _Emitter:
         if op in ("u>", "u>="):
             return f"((uint32_t){a} {op[1:]} (uint32_t){b})"
         if op in ("+", "-", "*", "<<", ">>"):
-            if v.args[0].op == "param" and v.args[0].args[0] in self.bases:
-                a = f"(uintptr_t){a}"
             return f"(int32_t)((uint32_t){a} {op} (uint32_t){b})"
         return f"({a} {'>>' if op == 'sar' else op.removeprefix('f')} {b})"
 
     def copies(self, src, dst, pad):
-        pairs = [(self.temps[v], self.expr(dict(v.args)[src]), v.kind)
+        pairs = [(self.temps[v], self.expr(dict(v.args)[src], integer=True), v.kind)
                  for v in self.blocks[dst].values if v.op == "phi"]
         # Parallel edge copies must also work for loop-carried swaps.
         parallel = len(pairs) > 1 and any(re.search(rf"\b{lhs}\b", rhs)
@@ -299,7 +304,7 @@ class _Emitter:
             b = self.blocks[pc]
             for v in b.values:
                 if v.op == "store":
-                    stmt = f"{self.memory(v)} = ({v.kind}){self.expr(v.args[1])}"
+                    stmt = f"{self.memory(v)} = ({v.kind}){self.expr(v.args[1], integer=True)}"
                 elif v.op == "phi":
                     continue
                 elif v in self.temps:
@@ -310,7 +315,8 @@ class _Emitter:
                     continue
                 self.lines.append(pad + stmt + ";")
             if not b.edges:
-                self.lines.append(pad + (f"return {self.expr(b.result)};" if b.result else "return;"))
+                self.lines.append(pad + (f"return {self.expr(b.result, integer=self.integer_return)};"
+                                         if b.result else "return;"))
                 return
             if len(b.edges) == 1:
                 self.copies(pc, b.edges[0], pad)
@@ -333,6 +339,7 @@ class _Emitter:
             pc = join
 
     def emit(self, return_type):
+        self.integer_return = "*" not in (return_type or self.fn.return_kind)
         self.copies(None, self.fn.va, "    ")
         self.region(self.fn.va)
         decl = f"{return_type or self.fn.return_kind} {self.function_name}({', '.join(self.params) or 'void'}) {{"
@@ -341,7 +348,7 @@ class _Emitter:
 
 
 def emit_semantic_c(hir: Sh4HirFunction | str, name: str | None = None, *,
-                    field_map: Mapping[tuple[str, int], str] | None = None,
+                    field_map: FieldMap | None = None,
                     param_types: Mapping[str, str] | None = None,
                     callee_names: Mapping[int, str] | None = None,
                     global_names: Mapping[int, str] | None = None,
