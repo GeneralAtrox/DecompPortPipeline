@@ -9,10 +9,16 @@ from __future__ import annotations
 
 import dataclasses
 import re
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from core.worker.sandbox import CheckResult
 from matching.reloc_compare import stated_address
+from modes.mode_a.lint_shared_consts import (
+    HeaderConstantIndex,
+    index_header_constants,
+    lint_shared_constants,
+)
 
 _ADDR_COMMENT = re.compile(
     r"^//[ \t]+[A-Z]{2,}[A-Z0-9_]*\d[A-Z0-9_]*[ \t]+(?:[0-9a-f]{8}|null|inlined|purecall)"
@@ -163,8 +169,22 @@ def _is_synthetic_work_symbol(name: str) -> bool:
     )
 
 
+def _index_from_sealed(sealed_files: Iterable[object] = ()) -> HeaderConstantIndex | None:
+    headers: list[tuple[str, str]] = []
+    for item in sealed_files:
+        name = getattr(item, "name", "")
+        raw = getattr(item, "data", None)
+        if not name or raw is None:
+            continue
+        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        headers.append((name, text))
+    return index_header_constants(headers) if headers else None
+
+
 def check_source_lint(
-    source: str, *, work_symbol: str = "", allow_extern: bool = False, is_cpp: bool = True
+    source: str, *, work_symbol: str = "", allow_extern: bool = False, is_cpp: bool = True,
+    header_constants: HeaderConstantIndex | None = None, known_headers: Collection[str] = (),
+    sealed_files: Iterable[object] = (),
 ) -> list[tuple[int, str]]:
     """Return sorted (line_no, reason) lint hits for a candidate source."""
     text = (
@@ -205,15 +225,25 @@ def check_source_lint(
         if target is not None and target <= ln:
             hits.add((ln, "backward goto"))
 
+    if is_cpp:
+        idx = header_constants if header_constants is not None else _index_from_sealed(sealed_files)
+        for finding in lint_shared_constants(text, "work.cpp", idx, known_headers=known_headers):
+            hits.add((finding.line, finding.text))
+
     return sorted(hits)
 
 
 def lint_refusal(
-    source: bytes, *, work_symbol: str = "", allow_extern: bool = False, is_cpp: bool = True
+    source: bytes, *, work_symbol: str = "", allow_extern: bool = False, is_cpp: bool = True,
+    header_constants: HeaderConstantIndex | None = None, known_headers: Collection[str] = (),
+    sealed_files: Iterable[object] = (),
 ) -> str | None:
     """Return a diagnostic refusal string if `source` has review-lint hits, else None."""
     text = source.decode("utf-8", "surrogateescape")
-    hits = check_source_lint(text, work_symbol=work_symbol, allow_extern=allow_extern, is_cpp=is_cpp)
+    hits = check_source_lint(
+        text, work_symbol=work_symbol, allow_extern=allow_extern, is_cpp=is_cpp,
+        header_constants=header_constants, known_headers=known_headers, sealed_files=sealed_files,
+    )
     if not hits:
         return None
     lines = [f"L{ln}: {msg}" for ln, msg in hits[:_MAX_REPORTED]]
@@ -223,12 +253,17 @@ def lint_refusal(
 
 
 def apply_lint_gate(
-    found: CheckResult, source: bytes, *, work_symbol: str = "", allow_extern: bool = False
+    found: CheckResult, source: bytes, *, work_symbol: str = "", allow_extern: bool = False,
+    header_constants: HeaderConstantIndex | None = None, known_headers: Collection[str] = (),
+    sealed_files: Iterable[object] = (),
 ) -> CheckResult:
     """Refuse acceptance of a byte-verified match that fails charter review-lint."""
     if not found.verified:
         return found
-    refusal = lint_refusal(source, work_symbol=work_symbol, allow_extern=allow_extern)
+    refusal = lint_refusal(
+        source, work_symbol=work_symbol, allow_extern=allow_extern,
+        header_constants=header_constants, known_headers=known_headers, sealed_files=sealed_files,
+    )
     if not refusal:
         return found
     detail = f"{found.detail}\n{refusal}".strip() if found.detail else refusal

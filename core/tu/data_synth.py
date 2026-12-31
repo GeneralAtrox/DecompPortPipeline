@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import dataclass
 
 from core.cleanroom import assert_clean_room_path
@@ -105,7 +106,8 @@ def _definition(item, name, raw, endian, scalar, arrays):
 
 def synthesize_tu_data(proven_tu: ProvenTu, linked_target: LinkedTarget, *,
                        allow_bss: bool = True, allow_scalar: bool = True,
-                       allow_raw_bytes: bool = True) -> DataSynthResult:
+                       allow_raw_bytes: bool = True,
+                       shared_constants: Collection[str] = ()) -> DataSynthResult:
     if not isinstance(proven_tu, ProvenTu):
         raise ValueError("expected a ProvenTu")
     assert_clean_room_path(proven_tu.source_artifact)
@@ -113,6 +115,7 @@ def synthesize_tu_data(proven_tu: ProvenTu, linked_target: LinkedTarget, *,
     if image.arch != proven_tu.arch:
         raise ValueError("architecture mismatch")
     coff = image.arch == "x86_32" and image.format_name in {"pe", "coff", "pe_coff", "xbe", "flat"}
+    shared = frozenset(shared_constants)
     items = sorted(proven_tu.data_items, key=lambda i: (i.section, i.va, i.name))
     names = Counter(_identifier(i.name, coff) for i in (*items, *proven_tu.functions))
     lines, accepted, refused = [], [], []
@@ -122,6 +125,10 @@ def synthesize_tu_data(proven_tu: ProvenTu, linked_target: LinkedTarget, *,
             starts[span.section] = min(span.start_va, starts.get(span.section, span.start_va))
     ends = starts.copy()
     for index, item in enumerate(items):
+        # Recurring cross-TU constants/initializers belong in a shared header, never local .cpp storage.
+        if item.name in shared or (item.name.removeprefix("_") in shared if coff else False):
+            refused.append(item.name)
+            continue
         # No declaration accounts for a gap. A byte array gives no evidence of the
         # alignment required by subsequent storage in the same compiled section.
         offset = item.va - starts.get(item.section, item.va)

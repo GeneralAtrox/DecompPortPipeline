@@ -373,7 +373,7 @@ def check_builds(
         mismatch_class=worst.mismatch_class if worst else None,
         sem_excess=worst.sem_excess if worst else 0, compared=all(reports),
     )
-    return apply_lint_gate(result, source, work_symbol=builds[0].symbol) if any(b.policy.review_lint for b in builds) else result
+    return apply_lint_gate(result, source, work_symbol=builds[0].symbol, sealed_files=builds[0].job.sealed_files) if any(b.policy.review_lint for b in builds) else result
 
 
 def names_digest(symbols: dict[str, tuple[int, ...]]) -> str:

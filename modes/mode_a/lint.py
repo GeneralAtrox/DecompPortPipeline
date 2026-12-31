@@ -21,6 +21,11 @@ from core.worker.policy import SourcePolicy, expanded_refusal
 from modes.mode_a import lint_code
 from modes.mode_a.lint_facts import AliasScopes, Declared, declared_in, facts_from
 from modes.mode_a.lint_flow import casts, jumps
+from modes.mode_a.lint_shared_consts import (
+    HeaderConstantIndex,
+    is_invented_helper_header,
+    lint_shared_constants,
+)
 from modes.mode_a.lint_steers import ban_findings
 from modes.mode_a.lint_scope import dummies
 from modes.mode_a.lint_text import Finding, blanked, comments, functions, joined, line_of, views
@@ -68,6 +73,7 @@ class LintPolicy:
     extra_checks: tuple[ExtraCheck, ...] = ()
     wave_checks: tuple[WaveCheck, ...] = ()
     allow_tu_local_inline: bool = True
+    header_constants: HeaderConstantIndex | None = field(default=None, compare=False)
     excuse: Callable[[Finding], bool] | None = field(default=None, compare=False)
 
 
@@ -120,6 +126,8 @@ class UnitManifest:
         kind, text = known
         if kind not in EVIDENCE:
             return f"{kind!r} is no evidence for a file; {', '.join(sorted(EVIDENCE))} are"
+        if is_invented_helper_header(path) and kind != "__FILE__":
+            return "invented *Inline.h/*Helpers.h header requires exact __FILE__ evidence"
         stem = re.escape(pure.stem)
         wanted = re.escape(pure.name) if kind == "__FILE__" else rf"(?<![a-z]){stem}(?![a-z])"
         if not re.search(wanted, text.replace("\\", "/"), re.IGNORECASE):
@@ -145,7 +153,10 @@ def lint_source(
     return _judged(text, path, policy, [declared_in(_code(other)[1]) for other in beside])
 
 
-def _judged(text: str, path: str, policy: LintPolicy, beside: Iterable[Declared]) -> LintReport:
+def _judged(
+    text: str, path: str, policy: LintPolicy, beside: Iterable[Declared],
+    known_headers: Iterable[str] = (),
+) -> LintReport:
     suffix = PurePosixPath(path.replace("\\", "/")).suffix.lower()
     is_header = suffix in HEADERS
     whole, code = _code(text)
@@ -168,6 +179,10 @@ def _judged(text: str, path: str, policy: LintPolicy, beside: Iterable[Declared]
             found += lint_code.numbered_locals(view, function)
             found += casts(view, function, policy.members, scopes)
             found += jumps(view, function)
+    if suffix not in _INCLUDED:
+        found += lint_shared_constants(
+            whole, path, policy.header_constants, known_headers=tuple(known_headers)
+        )
     if policy.strict_no_quirk_comments:
         found += _comment_findings(whole, policy.comments)
     for extra in policy.extra_checks:
@@ -218,14 +233,15 @@ def _comment_findings(text: str, own: Iterable[str]) -> list[Finding]:
 
 
 def _only_added(
-    text: str, old: str, path: str, policy: LintPolicy, beside: Sequence[Declared]
+    text: str, old: str, path: str, policy: LintPolicy, beside: Sequence[Declared],
+    known_headers: Iterable[str] = (),
 ) -> tuple[Finding, ...]:
     """What stood on the very same line before the wave is a note; the rest is judged as it is. A
     line that now stands there twice was only there once."""
 
     def keyed(source: str) -> list[tuple[tuple[str, str, str], Finding]]:
         lines = source.split("\n")
-        found = _judged(source, path, policy, beside).findings
+        found = _judged(source, path, policy, beside, known_headers).findings
         return [((one.rule, one.text, " ".join(lines[one.line - 1].split())), one) for one in found]
 
     left = Counter(key for key, _ in keyed(old))
@@ -264,10 +280,20 @@ def lint_change(
     for path in files:
         assert_clean_room_path(Path(path))
     declared = {path: declared_in(_code(text)[1]) for path, text in files.items()}
+    known_headers = manifest.present | frozenset(p for p in files if not is_invented_helper_header(p))
     for path, text in files.items():
         old = (before or {}).get(path, "")
         others = [other for name, other in declared.items() if name != path]
-        found = _only_added(text, old, path, policy, others)
+        found = _only_added(text, old, path, policy, others, known_headers)
+        if old and policy.header_constants is not None:
+            diff_hits = [
+                one for one in lint_shared_constants(
+                    text, path, policy.header_constants, before=old, known_headers=known_headers
+                )
+                if one.rule == "removed-shared-include"
+            ]
+            if diff_hits:
+                found = tuple(sorted((*found, *diff_hits), key=lambda one: (one.line, one.rule, one.text)))
         if PurePosixPath(path.replace("\\", "/")).suffix.lower() not in SOURCES:
             found = (Finding("invented-file", 1, f"{path}: not a source or a header"),)
         elif why := manifest.refusal(path):

@@ -67,6 +67,10 @@ Rules:
 - Prefer the methods, members and types that the headers already have, and the idioms of the matched \
 neighbours in the dossier.
 - Never add an inline helper function, a new file or another #include.
+- Never copy-paste, rename, or locally redefine shared-header constants or .CRT$XCU/TU-local \
+initializers inside a .cpp file; keep the shared header #include in its original top-of-file order.
+- Never move #include directives mid-file after definitions, remove a shared-constants #include to \
+replace it with local statics, manipulate .bss hash order, or invent unbacked *Inline.h/*Helpers.h headers.
 - Never use __asm, _emit, a naked function or #pragma optimize.
 - Never reach a member by a number, as in (char*)this + 0x24. Use the member.
 - Never use a decompiler's names: fn_..., param_1, iVar1, field_0x24. Give real names.

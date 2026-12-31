@@ -30,6 +30,7 @@ if not __package__:  # run by its path: the folder above `projects` is what it i
 
 from core.schema import matching_prefix
 from core.stamp import short_temp_dir
+from modes.mode_a.lint_shared_consts import HeaderConstantIndex, index_header_constants
 from modes.mode_a.lint_text import Finding
 from modes.mode_a.lint import SOURCES, LintPolicy, LintReport, UnitManifest, lint_change
 from projects.base import AdapterError, GateCheck
@@ -108,12 +109,22 @@ def _manifest(change: Change, folder: Path) -> UnitManifest:
 
 
 def _headers(change: Change) -> Iterator[tuple[str, str]]:
-    """An address may be in an unchanged, unrelated header. Check extern declarations and static members."""
+    """An address or shared constant may be in an unchanged header. Check extern, static, and const."""
     assert change.ref is not None
-    names = git_bytes(change.root, "grep", "-lz", "-E", "extern|static", change.ref, "--",
+    names = git_bytes(change.root, "grep", "-lz", "-E", "extern|static|const", change.ref, "--",
                       *(f":(icase,glob){tree}/**/*.{ext}" for tree in _TREES for ext in ("h", "hh", "hpp", "hxx", "inl")), ok=(0, 1))
     paths = (name.removeprefix(f"{change.ref}:") for name in names.decode("utf-8", "replace").split("\0") if name)
     yield from change.after(paths).items()
+
+
+def _working_headers(root: Path) -> Iterator[tuple[str, str]]:
+    for tree in _TREES:
+        folder = root / tree
+        if not folder.is_dir():
+            continue
+        for path in sorted(folder.rglob("*")):
+            if path.suffix.lower() in {".h", ".hh", ".hpp", ".hxx", ".inl"} and path.is_file():
+                yield path.relative_to(root).as_posix(), path.read_text(encoding="utf-8", errors="replace")
 
 
 def _checkout_excuse(headers: HeaderPlaces, change: Change):
@@ -136,9 +147,15 @@ def _checkout_excuse(headers: HeaderPlaces, change: Change):
     return excuse
 
 
-def checkout_policy(headers: HeaderPlaces, change: Change | None = None) -> LintPolicy:
+def checkout_policy(
+    headers: HeaderPlaces, change: Change | None = None,
+    header_constants: HeaderConstantIndex | None = None,
+) -> LintPolicy:
     excuse = headers if change is None else _checkout_excuse(headers, change)
-    return replace(LINT, excuse=excuse, extra_checks=(lint_bw1_mac_null, partial(lint_bw1_data, require_members=True)))
+    return replace(
+        LINT, excuse=excuse, header_constants=header_constants,
+        extra_checks=(lint_bw1_mac_null, partial(lint_bw1_data, require_members=True)),
+    )
 
 
 def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
@@ -156,9 +173,12 @@ def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
         return ChangeLint(change, change.newly_matching, {})
     before = {path: text for path, text in change.before(files).items() if path.casefold() not in whole_folded}
     with short_temp_dir(f"dp-bw1-lint:{change.root}:{change.refs}:{time.time_ns()}") as folder:
-        excuse = placed_in_headers(change.root) if change.ref is None else placed_in(_headers(change))
-        policy = checkout_policy(excuse, change)
-        reports = lint_change(files, _manifest(change, folder), policy, before)
+        header_list = list(_working_headers(change.root) if change.ref is None else _headers(change))
+        excuse = placed_in(header_list)
+        manifest = _manifest(change, folder)
+        const_index = index_header_constants(header_list, known_headers=manifest.present)
+        policy = checkout_policy(excuse, change, header_constants=const_index)
+        reports = lint_change(files, manifest, policy, before)
         if change.ref is None:
             symbols = cache(read_placements)
             for path, text in files.items():
