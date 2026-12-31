@@ -140,7 +140,10 @@ def _c_cast(words: list[str], start: int, end: int, aliases: set[str]) -> bool:
         i = inside.index("(")
         if inside[i + 1] not in {"*", "&", "&&"}:
             return False
-        return all(t.isidentifier() or t in {"*", "&", "&&", "::", "(", ")", ",", "."} for t in inside)
+        return all(
+            t.isidentifier() or t[0].isdigit() or t in {"*", "&", "&&", "::", "(", ")", "[", "]", ",", "."}
+            for t in inside
+        )
     return all(t.isidentifier() or t in {"*", "&", "&&", "::"} for t in inside)
 
 
@@ -150,9 +153,9 @@ def _functional_cast(words: list[str], start: int, end: int, aliases: set[str]) 
     typ = words[start - 1]
     if typ not in BUILTIN and typ not in aliases and not re.fullmatch(r"[us](8|16|32|64)|\w+_t", typ):
         return False
-    # int (*callback)(void), int (function)(int) and function definitions.
+    # int (*callback)(void), int (*)[4], int (function)(int) and function definitions.
     after = words[end + 1] if end + 1 < len(words) else ""
-    if after in {"(", "{"}:
+    if after in {"(", "{"} or (after == "[" and words[start + 1] in {"*", "&", "&&"}):
         return False
     before = words[start - 2] if start >= 2 else ""
     if before in {".", "->"} or before.isidentifier() and before not in _EXPR_PREFIX:
@@ -172,6 +175,9 @@ def _cast_count(words: list[str]) -> int:
             depth -= 1
         elif word == "typedef":
             typedef_depth = depth
+        elif word == "," and depth == typedef_depth and not openings:
+            if i and words[i - 1].isidentifier():
+                aliases.add(words[i - 1])
         elif word == ";" and depth == typedef_depth:
             if words[i - 1].isidentifier():
                 aliases.add(words[i - 1])

@@ -355,16 +355,20 @@ def test_stack_adjustments_do_not_alias_saved_word():
 
 @pytest.mark.plant
 def test_precedence_and_declaration_proof():
-    for op in ("==", "!=", "<", ">", "<=", ">=", "+", "<<"):
-        src = f"(x & 3) & 1 {op} y"
-        assert simplify_semantic_c(src) == src
-    assert simplify_semantic_c("(x & 3) & 1 && y") == "(x & 1) && y"
+    for bad in (
+        *(f"(x & 3) & 1 {op} y" for op in ("==", "!=", "<", ">", "<=", ">=", "+", "<<")),
+        "int64_t f(int x, int64_t y) { return y - (((int64_t)x * 0x55555556LL) >> 32) - (x >> 31); }",
+        "int64_t f(int x, int64_t y) { return y * (((int64_t)x * 0x55555556LL) >> 32) - (x >> 31); }",
+        "int f(int x, int y) { return y == (x & 3) & (1); }", "int f(int x) { return !(x & 3) & (1); }",
+        "int f(int x) { return (uint8_t)(x & 0x300) >> (8); }",
+    ):
+        assert simplify_semantic_c(bad) == bad
+    assert simplify_semantic_c("(x & 3) & 1 && y") == "(x & 1) && y" and simplify_semantic_c("a && (x & 3) & 1") == "a && (x & 1)"
+    assert "x / 3" in simplify_semantic_c("int64_t f(int x, int64_t y) { return y - ((((int64_t)x * 0x55555556LL) >> 32) - (x >> 31)); }")
     magic = "((uint64_t)x * 0xCCCCCCCDULL) >> 35"
     for typ in ("uint64_t", "WideAlias", "int32_t", "uint32_t"):
-        src = f"int f(int y) {{ {typ} a = 0, x = y; return {magic}; }}"
-        assert ("x / 10" in simplify_semantic_c(src)) == (typ == "uint32_t")
-    assert "x / 10" not in simplify_semantic_c(f"int f(void) {{ return {magic}; }}")
-    assert "x / 10" in simplify_semantic_c("int f(Wide x) { return " + magic.replace("x *", "(uint32_t)x *") + "; }")
+        assert ("x / 10" in simplify_semantic_c(f"int f(int y) {{ {typ} a = 0, x = y; return {magic}; }}")) == (typ == "uint32_t")
+    assert "x / 10" not in simplify_semantic_c(f"int f(void) {{ return {magic}; }}") and "x / 10" in simplify_semantic_c("int f(Wide x) { return " + magic.replace("x *", "(uint32_t)x *") + "; }")
 
 
 @pytest.mark.plant

@@ -305,6 +305,19 @@ def lint_change(
             found = (Finding("invented-file", 1, f"{path}: {why}"), *found)
         reports[path] = LintReport(found)
     added = {p: _added_lines((before or {}).get(p, ""), t) for p, t in files.items()}
+    prev_files = {p: (before or {}).get(p, "") for p in files if (before or {}).get(p)}
+    prev_dups = (
+        {
+            (p, one.rule, one.text)
+            for extra_map in (
+                cross_tu_duplicate_helpers(prev_files, policy.neighbor_sources),
+                cross_tu_duplicate_constants(prev_files, policy.neighbor_sources),
+            )
+            for p, items in extra_map.items()
+            for one in items
+        }
+        if prev_files else set()
+    )
     for extra_map in (
         cross_tu_duplicate_helpers(files, policy.neighbor_sources),
         cross_tu_duplicate_constants(files, policy.neighbor_sources),
@@ -315,7 +328,9 @@ def lint_change(
             existing = reports[path].findings
             seen = {(one.rule, one.line, one.text) for one in existing}
             duplicates = (
-                one if one.line in added[path] else replace(one, severity="review")
+                replace(one, severity="review")
+                if one.line not in added[path] and (path, one.rule, one.text) in prev_dups
+                else one
                 for one in extra_found if (one.rule, one.line, one.text) not in seen
             )
             merged = (*existing, *duplicates)

@@ -303,23 +303,22 @@ def test_plant_integration_stage_new_headers_and_cross_tu_factorization():
     assert ("src/UnitA.cpp", "duplicate-cross-tu-constant") in rules
     assert ("src/UnitB.cpp", "duplicate-cross-tu-constant") in rules
 
-    # 2. lint_change also catches cross-TU duplicate helpers & constants automatically.
+    # 2. lint_change bans new duplicates (incl. body-edited stubs) while keeping pre-existing duplicates as review.
     manifest = UnitManifest(frozenset({"unita.cpp", "unitb.cpp"}), frozenset({"src/unita.cpp", "src/unitb.cpp"}))
     changed = lint_change({"src/UnitA.cpp": helper_a, "src/UnitB.cpp": helper_b}, manifest)
     assert any(f.rule == "duplicate-cross-tu-helper" for f in changed["src/UnitA.cpp"].bans)
     assert any(f.rule == "duplicate-cross-tu-constant" for f in changed["src/UnitB.cpp"].bans)
+    old_stub = "static float ClampRatio(float val, float hi) {\n    return val;\n}\n"
+    edited = lint_change({"src/UnitA.cpp": helper_a}, manifest, LintPolicy(neighbor_sources={"src/UnitB.cpp": helper_b}), before={"src/UnitA.cpp": old_stub})
+    assert not edited["src/UnitA.cpp"].passed and any(f.rule == "duplicate-cross-tu-helper" for f in edited["src/UnitA.cpp"].bans)
 
     # 3. Positive controls: __FILE__-backed or approved headers, and distinct / 1-line helpers pass.
     clean = audit_integration(
-        {
-            "src/RealClass.h": "struct RealClass { int x; };\n",
-            "src/Approved.h": "struct Approved { int y; };\n",
-            "src/UnitA.cpp": "static int Small(int a) { return a + 1; }\nint RunA(int v) { return Small(v); }\n",
-            "src/UnitB.cpp": "static int Small(int a) { return a + 1; }\nint RunB(int v) { return Small(v) * 2; }\n",
-        },
+        {"src/RealClass.h": "struct RealClass { int x; };\n", "src/Approved.h": "struct Approved { int y; };\n",
+         "src/UnitA.cpp": "static int Small(int a) { return a + 1; }\nint RunA(int v) { return Small(v); }\n",
+         "src/UnitB.cpp": "static int Small(int a) { return a + 1; }\nint RunB(int v) { return Small(v) * 2; }\n"},
         present_files=("src/UnitA.cpp", "src/UnitB.cpp"),
-        header_evidence={"src/RealClass.h": ("RTTI", "class RealClass")},
-        approved_new_headers=("src/Approved.h",),
+        header_evidence={"src/RealClass.h": ("RTTI", "class RealClass")}, approved_new_headers=("src/Approved.h",),
     )
     assert clean.passed, clean.bans
     assert cross_tu_duplicate_helpers({"src/UnitA.cpp": "static int F(int a) { return a + 1; }\n"}) == {}

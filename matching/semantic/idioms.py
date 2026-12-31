@@ -315,6 +315,18 @@ def member_for(field, access):
     return info.name if info.kind in (access, kind) else None
 
 
+def _is_wrapped(ts, i, j):
+    """True only when `ts[i]` is '(' and its matching ')' is `ts[j - 1]`."""
+    if ts[i] != "(" or ts[j - 1] != ")":
+        return False
+    depth = 0
+    for k in range(i, j):
+        depth += (ts[k] == "(") - (ts[k] == ")")
+        if depth == 0:
+            return k == j - 1
+    return False
+
+
 def simplify_semantic_c(source: str, field_map: FieldMap | None = None, *, rename_temps=True) -> str:
     """Simplify integer idioms on 32-bit operands in C-like decompiler output."""
     matches = list(_TOKEN.finditer(source))
@@ -360,8 +372,8 @@ def simplify_semantic_c(source: str, field_map: FieldMap | None = None, *, renam
         if replacement is None and (t[0] == "(" or re.fullmatch(_ID, t[0])):
             try:
                 node, j = _expr(ts, i)
-                if (not before or before in ("(", "=", "return", ",", "?", ":", "{", ";")
-                        or (t[0] == "(" and ts[j-1] == ")" and t[1] not in _CASTS)):
+                if (not before or before in ("(", "=", "return", ",", "?", ":", "{", ";", "&&", "||")
+                        or (_is_wrapped(ts, i, j) and t[1] not in _CASTS)):
                     if j == len(ts) or ts[j] in _END:
                         replacement = _fold(node, ts, i)
                     end = matches[j-1].end()

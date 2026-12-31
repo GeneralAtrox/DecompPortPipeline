@@ -329,3 +329,17 @@ def test_read_only_backend_has_no_store_sites(work, native):
     assert backend.stores() == frozenset()
     verdict = verify("unsigned work(unsigned *p) { return *p + 1; }", backend)
     assert verdict.accepted and verdict.oracle.stores_total == 0, verdict
+
+
+@pytest.mark.plant
+def test_multi_declarator_typedef_and_array_pointer_casts():
+    multi = (
+        "typedef unsigned long u, v;\n"
+        "unsigned long f(void *a, void *b, void *c) {\n"
+        "    return u(a) + u(b) + u(c) + (u)-1;\n"
+        "}\n"
+    )
+    rep = lint(multi)
+    assert not rep.passed and rep.cast_count == 4
+    arr = "int f(void *p) { return ((int (*)[4])p)[0][0]; }\n"
+    assert not lint(arr).passed and lint(arr).cast_count == 1
