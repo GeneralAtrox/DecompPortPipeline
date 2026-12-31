@@ -14,7 +14,9 @@ from modes.mode_c.semantic_gate import msvc_strict_compiler
 from symbols.cold.hir_emit import emit_unified_header
 from symbols.cold.hir_unify import CallFlow, FieldAccess, FuncSummary, unify_subgraph
 
-from .benchmark_pe import STRATA, aggregate, decompile, elapsed, extract, function_name, measure, pe_extents
+from .benchmark_pe import (
+    STRATA, aggregate, decompile, direct_calls, elapsed, extract, function_name, measure, pe_extents,
+)
 from .emitter import emit_semantic_c
 from .sh4_hir import FPRS, GPRS, Sh4HirFunction, address, lift_sh4
 
@@ -77,20 +79,19 @@ def provenance(entry):
 
 
 def lift_rows(rows, groups, data, base, ledger):
+    """Rows are the fixed sample. Only the HIR map grows by one direct hop."""
     def read(at, n):
         return data[at-base:at-base+n] if at >= base else b""
 
-    hirs = {}
-    for row in rows:
+    def visit(row, arities=None):
         va = row["va"]
-        row["ledger"] = provenance(ledger.get(f"{va:08x}"))
         start = perf_counter()
         parts = groups[va]
         if parts[0][0] < va:
             row["refusal"] = "body precedes entry"
         else:
             try:
-                fn = lift_sh4(va, read(va, parts[-1][1] - va), read)
+                fn = lift_sh4(va, read(va, parts[-1][1] - va), read, callee_arities=arities)
             except (ValueError, KeyError, IndexError, TypeError, RecursionError) as exc:
                 row["refusal"] = f"lift {type(exc).__name__}: {exc}"
             else:
@@ -98,7 +99,28 @@ def lift_rows(rows, groups, data, base, ledger):
                     row.update(refusal="unsupported_opcodes", unsupported=fn.unsupported_opcodes)
                 else:
                     hirs[va] = fn
-        row["front_ms"] = elapsed(start)
+        row["front_ms"] = row.get("front_ms", 0) + elapsed(start)
+
+    hirs = {}
+    roots = {row["va"] for row in rows}
+    for row in rows:
+        row["ledger"] = provenance(ledger.get(f"{row['va']:08x}"))
+        visit(row)
+    start = perf_counter()
+    targets = {va for fn in hirs.values() for va in fn.callees if va in groups}
+    for va in sorted(targets - roots):
+        visit(dict(va=va))
+    # A forwarded argument can be untouched in the caller. Count through the
+    # last live slot in each bank, including holes before a sparse parameter.
+    arities = {va: tuple(max((i for i, reg in enumerate(bank, 1) if reg in fn.param_regs), default=0)
+                         for bank in (GPRS, FPRS)) for va, fn in hirs.items() if va in targets}
+    share = elapsed(start) / max(1, len(rows))
+    for row in rows:
+        row["helper_ms"] = share
+        va = row["va"]
+        if va in hirs and hirs[va].callees.intersection(arities):
+            del hirs[va]
+            visit(row, arities)
     return hirs
 
 
@@ -144,22 +166,42 @@ def emit_one(va, hir, unified):
     """Isolate declarations per TU without re-inferring layouts or changing names."""
     sig = unified.signatures[va]
     if isinstance(hir, Sh4HirFunction):
+        targets = hir.callees
         sig = replace(sig, params=tuple((reg, _scalar(reg) if typ == "uintptr_t" else typ)
                                         for reg, typ in sig.params))
+    else:
+        names = {s.name: addr for addr, s in unified.signatures.items()}
+        targets = set(direct_calls(hir, names).values())
+    callees = {addr: unified.signatures[addr] for addr in sorted(targets)
+               if addr in unified.signatures}
     objects = tuple(obj for obj in unified.structs if va in obj.member_funcs)
     header = emit_unified_header(replace(unified, structs=objects, signatures={va: sig}))
+    # A callee-only pointer type needs a file-scope tag, not a prototype-local one.
+    tags = {typ.removesuffix(" *") for callee in callees.values() for _, typ in callee.params
+            if typ.startswith("struct ") and typ.endswith(" *")}
+    for tag in sorted(tags - {f"struct {obj.name}" for obj in objects}):
+        header += f"{tag};\n"
+    for addr, callee in callees.items():
+        if addr != va:
+            args = ", ".join(f"{typ} {name}" for name, typ in callee.params)
+            header += f"extern {callee.return_type} {callee.name}({args or 'void'});\n"
     fields = {(var, f.offset): (f"field_0x{f.offset:02X}", "bytes" if f.has_overlap else f.kind)
               for (owner, var), obj in unified.node_types.items() if owner == va for f in obj.fields}
+    callee_names = {addr: callee.name for addr, callee in callees.items()}
     source = emit_semantic_c(hir, field_map=fields, param_types=dict(sig.params),
-                             return_type=sig.return_type)
-    return header, source
+                             callee_names=callee_names, return_type=sig.return_type)
+    return header, source, frozenset((sig.name, *callee_names.values()))
 
 
 def benchmark(rows, inputs, compiler, *, pe=False, c11=None):
     """Measure every selected VA including refusals. No replacement sampling."""
+    roots = {row["va"] for row in rows}
+    helpers = sorted(inputs.keys() - roots)
+    helper_rows = [dict(va=va, front_ms=0) for va in helpers]
+    graph = [*rows, *helper_rows]
     identifiers = {}
-    for row in rows:
-        row["attempt_ms"] = row["front_ms"]
+    for row in graph:
+        row["attempt_ms"] = row["front_ms"] + row.get("helper_ms", 0)
         va = row["va"]
         row["lifted"] = va in inputs
         if pe and row["lifted"]:
@@ -172,19 +214,27 @@ def benchmark(rows, inputs, compiler, *, pe=False, c11=None):
     counts = Counter(identifiers.values())
     names = {name: va for va, name in identifiers.items() if counts[name] == 1}
     summaries = []
-    for row in rows:
+    for row in graph:
         va = row["va"]
         if not row["lifted"]:
             continue
         hir = inputs[va]
-        if pe:
+        if pe and va in roots:
             headers = "#include <stdint.h>\n#include <stddef.h>\n#include <math.h>\n"
             row["raw"] = measure(hir, headers, compiler, c11, row["front_ms"])
-            if va not in identifiers:
-                continue
+        if pe and va not in identifiers:
+            continue
         start = perf_counter()
         try:
-            summary = extract(va, identifiers[va], hir, names) if pe else sh_summary(hir, inputs)
+            if pe:
+                calls = {name: target for name, target in direct_calls(hir, names).items()
+                         if target in identifiers}
+                targets = set(calls.values())
+                summary = extract(va, identifiers[va], hir, calls)
+            else:
+                targets = hir.callees
+                summary = sh_summary(hir, inputs)
+            row["helpers"] = sorted(targets.intersection(helpers))
             # A bad observation must not prevent benchmarking the rest of the graph.
             if any(a.offset < 0 for a in summary.accesses) or summary.vcalls:
                 unify_subgraph([summary])
@@ -195,7 +245,8 @@ def benchmark(rows, inputs, compiler, *, pe=False, c11=None):
         row["attempt_ms"] += elapsed(start)
     start = perf_counter()
     unified = unify_subgraph(summaries)
-    share = elapsed(start) / max(1, len(summaries))
+    helper_ms = sum(row["attempt_ms"] for row in helper_rows)
+    share = (elapsed(start) + helper_ms) / max(1, len(roots.intersection(unified.signatures)))
     for row in rows:
         va = row["va"]
         if va not in unified.signatures:
@@ -203,17 +254,18 @@ def benchmark(rows, inputs, compiler, *, pe=False, c11=None):
         row["attempt_ms"] += share
         start = perf_counter()
         try:
-            header, source = emit_one(va, inputs[va], unified)
+            header, source, declared = emit_one(va, inputs[va], unified)
         except (ValueError, KeyError, IndexError, TypeError, RecursionError) as exc:
             row["refusal"] = f"emit {type(exc).__name__}: {exc}"
             row["attempt_ms"] += elapsed(start)
             continue
-        row["cold"] = measure(source, header, compiler, c11, row["attempt_ms"] + elapsed(start))
+        row["cold"] = measure(source, header, compiler, c11, row["attempt_ms"] + elapsed(start),
+                              declared_symbols=declared)
         row["attempt_ms"] = row["cold"]["total_ms"]
     summary = {k: aggregate([r for r in rows if r["stratum"] == k], unified.structs)
                for k in STRATA}
-    summary["all"] = aggregate(rows, unified.structs)
-    return dict(rows=rows, summary=summary)
+    summary["all"] = aggregate(rows, unified.structs, graph_vas=inputs)
+    return dict(rows=rows, helper_vas=helpers, summary=summary)
 
 
 def main():
@@ -228,6 +280,7 @@ def main():
     for name in ("base", "end"):
         sh.add_argument("--" + name, type=lambda v: int(v, 0), required=True)
     win.add_argument("--zword", type=Path, required=True)
+    win.add_argument("--max-callees", type=int, default=150)
     args = parser.parse_args()
     cl = find_visual_cpp()
     pe = args.mode == "pe"
@@ -236,8 +289,9 @@ def main():
     if not cl or not cl.is_file():
         parser.error("MSVC missing for target pointer width")
     if pe:
-        rows = stratified_sample(pe_extents(args.binary))
-        inputs = decompile(args.binary, args.zword, rows)
+        extents = pe_extents(args.binary)
+        rows = stratified_sample(extents)
+        inputs = decompile(args.binary, args.zword, rows, max_callees=args.max_callees, extents=extents)
     else:
         data = args.binary.read_bytes()
         groups = body_ranges(args.bodies.read_text().splitlines(), args.base, args.end, len(data))

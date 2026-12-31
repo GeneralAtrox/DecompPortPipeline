@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -84,7 +84,7 @@ def _tokens(source: str) -> list[str]:
     return ["@" if m["literal"] else m[0] for m in _TOKEN.finditer(spliced) if not m["comment"]]
 
 
-def _forbidden(words: list[str], policy: SemanticPolicy) -> tuple[str, ...]:
+def _forbidden(words: list[str], policy: SemanticPolicy, allowed: frozenset[str]) -> tuple[str, ...]:
     issues = []
     for i, word in enumerate(words):
         if policy.forbid_macros:
@@ -111,7 +111,7 @@ def _forbidden(words: list[str], policy: SemanticPolicy) -> tuple[str, ...]:
             issues.append(f"bus helper {name}")
         if policy.forbid_opaque and _OPAQUE.fullmatch(word):
             issues.append(f"opaque intrinsic {word}")
-        if policy.forbid_placeholders and _PLACEHOLDER.fullmatch(word):
+        if policy.forbid_placeholders and _PLACEHOLDER.fullmatch(word) and word not in allowed:
             issues.append(f"placeholder {word}")
     return tuple(dict.fromkeys(issues))
 
@@ -215,10 +215,18 @@ def _statement_count(words: list[str]) -> int:
 
 
 def check_semantic_cleanliness(
-    source: str, policy: SemanticPolicy = SemanticPolicy(),
+    source: str, policy: SemanticPolicy = SemanticPolicy(), *, allowed_symbols: Collection[str] = (),
 ) -> SemanticLintReport:
+    """Only exact, caller-attested declarations can suppress placeholder findings."""
+    if isinstance(allowed_symbols, (str, bytes)):
+        raise ValueError("allowed_symbols must be a collection of identifiers")
+    allowed = frozenset(allowed_symbols)
+    for name in allowed:
+        if (not isinstance(name, str) or not name.isascii() or not name.isidentifier()
+                or _REGISTER.fullmatch(name) or _OPAQUE.fullmatch(name)):
+            raise ValueError(f"invalid allowed_symbols entry: {name!r}")
     words = _tokens(source)
-    violations = list(_forbidden(words, policy))
+    violations = list(_forbidden(words, policy, allowed))
     statements = _statement_count(words)
     casts, gotos = _cast_count(words), words.count("goto")
     cast_ratio, goto_ratio = casts / max(statements, 1), gotos / max(statements, 1)
@@ -232,9 +240,10 @@ def check_semantic_cleanliness(
 def verify_semantic_candidate(
     source: str, backend: OracleBackend, *, policy: SemanticPolicy = SemanticPolicy(),
     compile_strict: Callable[[str], str | None] | None = None,
+    allowed_symbols: Collection[str] = (),
 ) -> SemanticVerdict:
     """Check source, optional strict compilation and behavior, without writing project state."""
-    lint = check_semantic_cleanliness(source, policy)
+    lint = check_semantic_cleanliness(source, policy, allowed_symbols=allowed_symbols)
     if not lint.passed:
         return SemanticVerdict(False, lint.violations, lint)
     if compile_strict is not None:

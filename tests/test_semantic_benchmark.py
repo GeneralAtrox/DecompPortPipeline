@@ -1,14 +1,17 @@
 """Deterministic populations and paired, static semantic benchmark controls."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
-from matching.semantic import lift_sh4, semantic_plants as plants
+from matching.semantic import benchmark_pe, lift_sh4, semantic_plants as plants
 from matching.semantic.benchmark import (
     STRATA, benchmark, body_ranges, emit_one, lift_rows, provenance, sh_summary, stratified_sample,
 )
 from matching.semantic.benchmark_pe import distribution
 from matching.semantic.semantic_plants import words
+from modes.mode_c.plants_mode_c import find_visual_cpp
+from modes.mode_c.semantic_gate import msvc_strict_compiler
 from symbols.cold.hir_unify import unify_subgraph
 
 
@@ -59,7 +62,7 @@ def test_ledger_attribution_requires_evidence():
 
 def test_static_lift_and_refusal_histogram():
     # One byte load, one unimplemented word, one branch outside its body.
-    data = words(0x6040, 11, 9, 0xF06D, 0xA010, 9)
+    data = words(0x6040, 11, 9, 0xFFFF, 0xA010, 9)
     groups = {16: [(16, 22)], 22: [(22, 24)], 24: [(24, 28)]}
     rows = [dict(va=va, stratum="small") for va in groups]
     inputs = lift_rows(rows, groups, data, 16, {"00000010": dict(status="readable", readable_by="machine")})
@@ -67,7 +70,7 @@ def test_static_lift_and_refusal_histogram():
     report = benchmark(rows, inputs, units.append)
     result = json.loads(json.dumps(report, allow_nan=False))["summary"]["all"]
     assert result["n"] == 3 and result["lifted"] == 1
-    assert result["opcodes"] == {str(0xF06D): 1}
+    assert result["opcodes"] == {str(0xFFFF): 1}
     assert result["no_word"] == 1
     assert result["refusals"] == {"unsupported_opcodes": 2}
     assert result["ledger"] == {"machine": 1, "missing": 2}
@@ -106,7 +109,8 @@ def test_sparse_callee_keeps_abi_slot():
 def test_unified_field_storage_controls_loads_and_stores(code):
     fn = lift_sh4(0x1000, code)
     summary = sh_summary(fn, {})
-    header, source = emit_one(fn.va, fn, unify_subgraph([summary]))
+    header, source, declared = emit_one(fn.va, fn, unify_subgraph([summary]))
+    assert declared == {"sub_1000"}
     assert "local1 = *(int32_t *)((uintptr_t)obj + 8);" in source
     if code == plants.OVERLAP:
         assert "unsigned char field_0x08[0x04];" in header
@@ -159,3 +163,157 @@ def test_refused_pair_and_nearest_rank():
     assert total["paired"]["raw"]["m1"] == 0 and len(total["refusals"]) == 2
     assert total["cold"]["cast_ratio"] is None
     assert distribution(range(1, 21)) == [10.5, 19]
+
+
+def _forwarded_pair():
+    # bsr 0x18; nop; rts; nop. Only the helper reads r4, as an object pointer.
+    data = words(0xB002, 9, 11, 9, 0x6041, 11, 9)
+    rows = [dict(va=16, stratum="small", population=2)]
+    groups = {16: [(16, 24)], 24: [(24, 30)]}
+    return rows, lift_rows(rows, groups, data, 16, {})
+
+
+def test_one_hop_links_unsampled_helper_without_changing_root_scores():
+    rows, inputs = _forwarded_pair()
+    assert set(inputs) == {16, 24} and inputs[16].param_regs == ("r4",)
+    units = []
+    report = benchmark(rows, inputs, units.append)
+    total = report["summary"]["all"]
+    assert report["helper_vas"] == [24] and rows[0]["helpers"] == [24]
+    assert total["linked"] == total["structs"] == total["fields"] == total["flows"] == 1
+    assert len(rows) == total["n"] == total["lifted"] == len(units) == 1
+    assert total["population"] == 2 and total["ledger"] == {"missing": 1}
+    assert total["cold"]["clean"] == total["cold"]["m1"] == 0
+    assert total["cold"]["clean_declared"] == total["cold"]["m1_declared"] == 1
+    assert total["cold"]["lint_declared"] == {}
+
+
+def test_linked_cold_prototype_compiles_with_strict_msvc():
+    compiler = find_visual_cpp()
+    if not compiler or not (compiler.parent.parent / "x86/cl.exe").is_file():
+        pytest.skip("MSVC x86 unavailable")
+    strict = msvc_strict_compiler(compiler.parent.parent / "x86/cl.exe")
+    _, inputs = _forwarded_pair()
+    unified = unify_subgraph([sh_summary(fn, inputs) for fn in inputs.values()])
+    header, source, declared = emit_one(16, inputs[16], unified)
+    assert isinstance(declared, frozenset) and declared == {"sub_10", "sub_18"}
+    prototype = "extern int sub_18(struct Struct_00000010 * r4);"
+    assert header.count(prototype) == 1 and "extern" not in source
+    assert strict(header + source) is None
+    assert "C4013" in strict(header.replace(prototype, "") + source)
+    header, source, declared = emit_one(24, inputs[24], unified)
+    assert declared == {"sub_18"} and strict(header + source) is None
+
+
+@pytest.mark.plant
+def test_one_hop_stops_before_grandchild_and_no_fallback_exemption():
+    data = words(0xB002, 9, 11, 9, 0xB002, 9, 11, 9, 11, 9)
+    groups = {16: [(16, 24)], 24: [(24, 32)], 32: [(32, 36)]}
+    rows = [dict(va=16, stratum="small")]
+    inputs = lift_rows(rows, groups, data, 16, {})
+    assert set(inputs) == {16, 24} and inputs[24].callees == {32}
+    rows = [dict(va=24, stratum="small", front_ms=0)]
+    units = []
+    report = benchmark(rows, {24: inputs[24]}, units.append)
+    cold = report["summary"]["all"]["cold"]
+    assert "extern int32_t sub_20(void);" in units[0]
+    assert cold["compiled"] == 1 and cold["m1"] == cold["m1_declared"] == 0
+    assert rows[0]["cold"]["violations_declared"] == ("placeholder sub_20",)
+
+
+def test_pe_one_pool_bounded_sorted_frontier_and_real_helper_flow(monkeypatch):
+    visits = []
+    texts = {
+        0x100: "int sub_100(int *arg1) {\n return sub_3A0() + sub_200(arg1) + sub_200(arg1);\n}",
+        0x110: 'int sub_110(void) {\n /* sub_111() */ puts("sub_112()"); // sub_113()\n'
+               ' p->sub_114(); return sub_115() + sub_400() + sub_100(0);\n}',
+        0x200: "int sub_200(int *arg1) {\n sub_120(); return *(int *)(arg1 + 4);\n}",
+        0x3A0: "int sub_3a0(void) {\n return 1;\n}",
+    }
+
+    class Pool:
+        def __init__(self, home, tool, workers):
+            assert workers == 1
+
+        def ensure_imported(self, path):
+            visits.append("import")
+            return "digest"
+
+        def decompile_function(self, path, va, *, digest):
+            assert digest == "digest"
+            visits.append(va)
+            return SimpleNamespace(pseudocode=texts[va], status="complete")
+
+    extents = [(va, 8) for va in (*texts, 0x111, 0x112, 0x113, 0x114, 0x120, 0x400)]
+    monkeypatch.setattr(benchmark_pe, "ZwordPool", Pool)
+    monkeypatch.setattr(benchmark_pe, "pe_extents", lambda _: extents)
+    rows = [dict(va=va, stratum="small") for va in (0x110, 0x100)]
+    inputs = benchmark_pe.decompile(None, None, rows, max_callees=2)
+    assert visits == ["import", 0x110, 0x100, 0x200, 0x3A0]
+    units = []
+    report = benchmark(rows, inputs, units.append, pe=True)
+    total = report["summary"]["all"]
+    assert total["n"] == total["cold"]["emitted"] == total["raw"]["emitted"] == 2
+    assert total["status"] == {"complete": 2} and len(units) == 4
+    assert total["linked"] == 1 and report["helper_vas"] == [0x200, 0x3A0]
+    assert units[-1].count("extern int sub_200(struct Struct_00000100 * arg1);") == 1
+    assert "extern int sub_3a0(void);" in units[-1]
+    assert "sub_3a0()" in units[-1] and "sub_120" not in units[-1]
+    assert total["cold"]["m1_declared"] == 1
+
+
+@pytest.mark.plant
+def test_pe_partial_diagnostics_and_declared_scores_remain_separate():
+    texts = {
+        1: "int sub_1(void) {\n return sub_4();\n}",
+        2: "int sub_2(void) {\n return sub_9(eax);\n}",
+        3: "int sub_3(void) {\n return missing;\n}",
+        4: "int sub_4(void) {\n return 1;\n}",
+    }
+    rows = [dict(va=va, stratum="small", front_ms=0, status="complete" if va == 1 else "partial")
+            for va in (1, 2, 3)]
+
+    def compile_stub(unit):
+        if "missing" in unit:
+            return "error C2065: 'missing': undeclared identifier"
+
+    report = benchmark(rows, texts, compile_stub, pe=True)
+    total = json.loads(json.dumps(report, allow_nan=False))["summary"]["all"]
+    assert total["status"] == {"complete": 1, "partial": 2}
+    assert total["flows"] == 0  # An unmapped target supplies no interprocedural evidence.
+    complete, partial = (total["by_status"][s] for s in ("complete", "partial"))
+    assert complete["n"] == complete["cold"]["compiled"] == complete["cold"]["m1_declared"] == 1
+    assert complete["cold"]["m1"] == complete["raw"]["m1_declared"] == 0
+    assert partial["n"] == partial["raw"]["emitted"] == partial["cold"]["emitted"] == 2
+    assert partial["cold"]["lint_declared"] == {"placeholder": 1, "raw register": 1}
+    assert partial["cold"]["errors"] == {"C2065": 1}
+    assert partial["cold"]["compiled"] == partial["cold"]["clean_declared"] == 1
+    assert partial["cold"]["m1_declared"] == partial["cold"]["m1"] == 0
+
+
+def test_pe_self_call_and_helper_only_struct_compile_once_declared():
+    compiler = find_visual_cpp()
+    if not compiler:
+        pytest.skip("MSVC x64 unavailable")
+    texts = {
+        1: "int sub_1(int n) {\n if (n) return sub_1(n - 1);\n return sub_2(0);\n}",
+        2: "int sub_2(int *arg1) {\n return *(int *)(arg1 + 4);\n}",
+        3: "int sub_3(void) {\n return 1;\n}",
+    }
+    unified = unify_subgraph([benchmark_pe.extract(va, f"sub_{va}", text, {})
+                              for va, text in texts.items()])
+    header, source, declared = emit_one(1, texts[1], unified)
+    assert declared == {"sub_1", "sub_2"} and header.count("sub_1(") == 1
+    assert "struct Struct_00000002;" in header and "sub_3" not in header
+    assert msvc_strict_compiler(compiler)(header + source) is None
+
+
+@pytest.mark.plant
+def test_invalid_recovered_register_name_retains_strict_and_compiler_diagnostics():
+    rows = [dict(va=1, stratum="small", front_ms=0, status="partial")]
+    units = []
+    report = benchmark(rows, {1: "int eax(void) {\n return 0;\n}"}, units.append, pe=True)
+    cold = report["summary"]["all"]["by_status"]["partial"]["cold"]
+    assert len(units) == 2 and cold["compiled"] == 1
+    assert cold["lint"] == {"raw register": 1}
+    assert cold["m1_declared"] == cold["m1"] == 0

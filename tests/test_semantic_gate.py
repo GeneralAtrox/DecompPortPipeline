@@ -343,3 +343,40 @@ def test_multi_declarator_typedef_and_array_pointer_casts():
     assert not rep.passed and rep.cast_count == 4
     arr = "int f(void *p) { return ((int (*)[4])p)[0][0]; }\n"
     assert not lint(arr).passed and lint(arr).cast_count == 1
+
+
+@pytest.mark.plant
+def test_only_exact_cold_declarations_exempt_placeholders():
+    source = "int sub_401000(void) { return sub_40ABCD(); }"
+    symbols = ["sub_401000", "sub_40ABCD"]
+    strict = lint(source)
+    assert strict == lint(source, allowed_symbols=())
+    assert strict.violations == ("placeholder sub_401000", "placeholder sub_40ABCD")
+    assert lint(source, allowed_symbols=symbols).passed
+    for other in ("sub_4010000", "sub_40abcd", "DAT_402000", "g_8c010000", "iVar1", "param_1"):
+        assert lint(source + other + ";", allowed_symbols=symbols).violations == (f"placeholder {other}",)
+    assert not verify(source, StoreBackend(), allowed_symbols=symbols[:1]).lint.passed
+    verdict = verify(source, StoreBackend(), allowed_symbols=symbols, compile_strict=lambda _: "stop")
+    assert verdict.lint.passed and verdict.compile_error == "stop" and not verdict.accepted
+
+
+@pytest.mark.plant
+@pytest.mark.parametrize("bad", [
+    "", "sub_*", "123456", "sub_401000()", "foo bar", None, 123, "R4", "rcx", "XMM31",
+    "__opaque", "in_RCX", "CONCAT22", "undefined4",
+])
+def test_bad_declarations_rejected_even_if_unused(bad):
+    with pytest.raises(ValueError, match="allowed_symbols"):
+        lint(CLEAN_C, allowed_symbols=["sub_401000", bad])
+
+
+@pytest.mark.plant
+def test_declarations_do_not_disable_other_checks():
+    symbols = {"sub_401000", "rd32", "define", "tick", "sr"}
+    for category, snippet in (
+        ("raw register", "ctx->sr;"), ("raw register", "eax++;"), ("opaque intrinsic", "__opaque();"),
+        ("bus helper", "rd32(x);"), ("bus helper", "host.tick();"), ("macro", "#define sub_401000 0"),
+        ("cast ratio", "return (int)sub_401000();"), ("goto ratio", "goto sub_401000;"),
+    ):
+        verdict = lint(snippet, allowed_symbols=symbols)
+        assert not verdict.passed and verdict.violations[0].startswith(category)
