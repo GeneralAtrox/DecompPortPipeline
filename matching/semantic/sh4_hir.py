@@ -11,7 +11,7 @@ from .sh4_ops import Value, _decode, _read, const
 
 GPRS = tuple(f"r{i}" for i in range(4, 8))
 FPRS = tuple(f"fr{i}" for i in range(4, 12))
-_VOLATILE = ("r1", "r2", "r3", *GPRS, "fr1", "fr2", "fr3", *FPRS, "T", "mach", "macl", "fpul", "pr")
+_VOLATILE = ("r0", "r1", "r2", "r3", *GPRS, "fr0", "fr1", "fr2", "fr3", *FPRS, "T", "mach", "macl", "fpul", "pr")
 
 
 @dataclass
@@ -56,17 +56,23 @@ def _available(b):
     return {k for k in GPRS + FPRS if k in b.state and b.state[k].op != "clobber"}
 
 
-def _call(b, target, result="int"):
+def _call(b, target, result=None):
     # Snapshot before killing the registers. Resolve prefix lengths after CFG discovery.
+    if result not in (None, "int", "float", "void"):
+        raise ValueError(f"unsupported SH-4 callee return kind: {result}")
     touched = _available(b)
-    call = Value("call", (target, *(_read(b, k) for k in GPRS + FPRS)), result)
+    call = Value("call", (target, *(_read(b, k) for k in GPRS + FPRS)), result or "int")
     b.calls[call] = touched
     b.values.append(call)
     for k in _VOLATILE:
         b.state[k] = Value("clobber", (call, k))
-    b.state["r0"] = call
-    b.state["fr0"] = Value("call_fresult", (call,), "float")
-    b.last_result = result
+    if result == "float":
+        b.state["fr0"] = call
+    elif result != "void":
+        b.state["r0"] = call
+        if result is None:
+            b.state["fr0"] = Value("call_fresult", (call,), "float")
+    b.last_result = result or "int"
 
 
 def _propagate_args(blocks):
@@ -307,15 +313,19 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
                 if br.kind[:2] in ("bt", "bf"):
                     b.condition = _read(b, "T")
                 # RTS latches its target and BSR/JSR write the link before the slot.
+                call_pr = None
                 if br.kind == "rts":
                     b.rts_pr = b.state.get("pr")
                     returns.append(b)
                 elif br.is_call:
-                    b.state["pr"] = Value("clobber", (const(pc), "pr"))
+                    call_pr = Value("clobber", (const(pc), "pr"))
+                    b.state["pr"] = call_pr
                 if br.delayed:
                     pc += 2
                     w = word(pc)
                     decode(pc, w)
+                if call_pr is not None and b.state.get("pr") is not call_pr:
+                    b.restores.append(call_pr)
                 pc += 2
                 if br.kind == "rts":
                     exits.add(b.pc)
@@ -325,13 +335,16 @@ def lift_sh4(va: int, code: bytes, image_read: Callable[[int, int], bytes] | Non
                     targets.add(target.args[0])
                     b.edges = (target.args[0],)
                 elif br.kind == "jmp":
+                    b.rts_pr = b.state.get("pr")
+                    returns.append(b)
                     kind = (callee_returns or {}).get(target.args[0]) if target.op == "const" else None
                     if kind is not None:
                         tail_kinds.add(kind)
-                    _call(b, target, kind or "int")
+                    _call(b, target, kind)
                     exits.add(b.pc)
                 elif br.is_call:
-                    _call(b, target)
+                    kind = (callee_returns or {}).get(target.args[0]) if target.op == "const" else None
+                    _call(b, target, kind)
                     if pc not in targets:
                         continue
                     b.edges = (pc,)

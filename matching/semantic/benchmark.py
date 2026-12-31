@@ -111,17 +111,39 @@ def lift_rows(rows, groups, data, base, ledger):
     targets = {va for fn in hirs.values() for va in fn.callees if va in groups}
     for va in sorted(targets - roots):
         visit(dict(va=va))
-    # A forwarded argument can be untouched in the caller. Count through the
-    # last live slot in each bank, including holes before a sparse parameter.
+    # A forwarded argument can be untouched in the caller. Iterate to a fixed
+    # point so multi-hop sampled chains settle before unified emission.
     arities = {va: abi_counts(fn.param_regs) for va, fn in hirs.items() if va in targets}
     returns = {va: hirs[va].return_kind for va in arities}
+    callees = {va: set(fn.callees) for va, fn in hirs.items()}
     share = elapsed(start) / max(1, len(rows))
     for row in rows:
         row["helper_ms"] = share
-        va = row["va"]
-        if va in hirs and hirs[va].callees.intersection(arities):
-            del hirs[va]
+    dirty = set(arities)
+    for _ in range(len(rows) + 1):
+        next_dirty = set()
+        for row in rows:
+            va = row["va"]
+            if va not in callees or not callees[va].intersection(dirty):
+                continue
+            prev = (abi_counts(hirs[va].param_regs), hirs[va].return_kind) if va in hirs else None
+            hirs.pop(va, None)
+            row.pop("refusal", None)
+            row.pop("unsupported", None)
             visit(row, arities, returns)
+            if va in hirs:
+                callees[va] = set(hirs[va].callees)
+            cur = (abi_counts(hirs[va].param_regs), hirs[va].return_kind) if va in hirs else None
+            if cur != prev and va in targets:
+                if cur is not None:
+                    arities[va], returns[va] = cur
+                else:
+                    arities.pop(va, None)
+                    returns.pop(va, None)
+                next_dirty.add(va)
+        if not next_dirty:
+            break
+        dirty = next_dirty
     return hirs
 
 

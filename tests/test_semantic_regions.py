@@ -276,3 +276,29 @@ def test_typed_pointer_results(emit):
 def test_unsigned_shift_source(emit, op):
     text = emit(words(0x6043, 0x305C, 11, op))
     assert "(uint32_t)(int32_t)" not in text and "local1 <<" in text
+
+
+def test_tail_jmp_restores_pr_in_delay_slot(emit):
+    # sts.l pr,@-r15; bsr 0x1020; nop; mov.l pool,r1; jmp @r1; lds.l @r15+,pr
+    code = words(0x4F22, 0xB00D, 9, 0xD101, 0x412B, 0x4F26, 0x1234, 0x8C00)
+    text = emit(lift_sh4(0x1000, code))
+    assert "sub_1020();" in text and "sub_8C001234();" in text
+
+
+def test_non_tail_call_propagates_float_and_void_callee_returns(emit):
+    # sts.l pr,@-r15; bsr 0x100C; nop; lds.l @r15+,pr; rts; nop
+    code = words(0x4F22, 0xB003, 9, 0x4F26, 11, 9)
+    fn_f = lift_sh4(0x1000, code, callee_returns={0x100C: "float"})
+    assert fn_f.return_kind == "float"
+    text_f = emit(fn_f, callee_names={0x100C: "ret_float"})
+    assert "extern float ret_float(void);" in text_f and re.search(r"float sample\d+\(void\)", text_f)
+    fn_v = lift_sh4(0x1000, code, callee_returns={0x100C: "void"})
+    assert fn_v.return_kind == "void"
+    text_v = emit(fn_v, callee_names={0x100C: "ret_void"})
+    assert "extern void ret_void(void);" in text_v and re.search(r"void sample\d+\(void\)", text_v)
+    assert "ret_void();" in text_v and "= ret_void" not in text_v
+    # Reading r0 after a known-float or known-void call fails closed, even if r0 was set before.
+    bad_read = words(0x4F22, 0xE005, 0xB004, 9, 0x7001, 0x4F26, 11, 9)
+    for kind in ("float", "void"):
+        with pytest.raises(ValueError, match="caller-saved register read after call: r0"):
+            lift_sh4(0x1000, bad_read, callee_returns={0x1010: kind})

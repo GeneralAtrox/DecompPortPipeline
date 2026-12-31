@@ -371,3 +371,27 @@ def test_invalid_recovered_register_name_retains_strict_and_compiler_diagnostics
     assert len(units) == 2 and cold["compiled"] == 1
     assert cold["lint"] == {"raw register": 1}
     assert cold["m1_declared"] == cold["m1"] == 0
+
+
+def test_two_hop_sampled_forwarding_and_non_tail_returns_compile_strict():
+    data = words(0x4F22, 0xB003, 0xE400, 0x4F26, 11, 9,
+                 0x4F22, 0xB003, 9, 0x4F26, 11, 9, 0x6042, 11, 9)
+    groups = {0x1000: [(0x1000, 0x100C)], 0x100C: [(0x100C, 0x1018)], 0x1018: [(0x1018, 0x101E)]}
+    rows = [dict(va=0x1000, stratum="small"), dict(va=0x100C, stratum="small")]
+    hirs = lift_rows(rows, groups, data, 0x1000, {})
+    assert hirs[0x100C].param_regs == ("r4",)
+    unified = unify_subgraph([sh_summary(hirs[va], hirs) for va in sorted(hirs)])
+    header, source, _ = emit_one(0x1000, hirs[0x1000], unified)
+    assert "sub_100C(" in source and "0" in source
+    code_fv = words(0x4F22, 0xB003, 9, 0x4F26, 11, 9, 0xF09D, 11, 9,
+                    0x4F22, 0xB003, 9, 0x4F26, 11, 9, 11, 9)
+    g2 = {0x1000: [(0x1000, 0x100C)], 0x100C: [(0x100C, 0x1012)],
+          0x1012: [(0x1012, 0x101E)], 0x101E: [(0x101E, 0x1022)]}
+    h2 = lift_rows([dict(va=0x1000, stratum="small"), dict(va=0x1012, stratum="small")], g2, code_fv, 0x1000, {})
+    assert h2[0x1000].return_kind == "float" and h2[0x1012].return_kind == "void"
+    u2 = unify_subgraph([sh_summary(h2[va], h2) for va in sorted(h2)])
+    if compiler := find_visual_cpp():
+        check = msvc_strict_compiler(compiler)
+        assert check(header + source) is None
+        for va in (0x1000, 0x1012):
+            assert check("".join(emit_one(va, h2[va], u2)[:2])) is None
