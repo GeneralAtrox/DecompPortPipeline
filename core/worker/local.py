@@ -70,7 +70,11 @@ neighbours in the dossier.
 - Never copy-paste, rename, or locally redefine shared-header constants or .CRT$XCU/TU-local \
 initializers inside a .cpp file; keep the shared header #include in its original top-of-file order.
 - Never move #include directives mid-file after definitions, remove a shared-constants #include to \
-replace it with local statics, manipulate .bss hash order, or invent unbacked *Inline.h/*Helpers.h headers.
+replace it with local statics, manipulate .bss hash order, or invent unbacked *Inline.h/*Helpers.h/\
+*Utils.h/duplicate *Constants.h headers.
+- When integrating a matched TU across headers/TUs, place inline utilities directly into the owning \
+class's existing header (and re-verify PCH + all builds), never invent a brand-new .h file without \
+binary __FILE__/debug backing or explicit human approval, and fold repeated helpers/constants across TUs.
 - Never use __asm, _emit, a naked function or #pragma optimize.
 - Never reach a member by a number, as in (char*)this + 0x24. Use the member.
 - Never use a decompiler's names: fn_..., param_1, iVar1, field_0x24. Give real names.

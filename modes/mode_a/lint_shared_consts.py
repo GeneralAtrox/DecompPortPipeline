@@ -22,7 +22,11 @@ _TABLE_EXTS = frozenset({".inc", ".def", ".tbl", ".x", ".inl"})
 _INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*(?:"([^"\n]+)"|<([^>\n]+)>)', re.MULTILINE)
 _PP_LINE = re.compile(r"^[ \t]*#[ \t]*(\w+)(.*)$")
 _INVENTED_HELPER = re.compile(
-    r"(?:^|[/\\])[A-Za-z0-9_.-]+(?:Inline|Inlines|Helper|Helpers)\.(?:h|hh|hpp|hxx|inl)$", re.I
+    r"(?:^|[/\\])[A-Za-z0-9_.-]+(?:Inline|Inlines|Helper|Helpers|Util|Utils|Utility|Utilities)\.(?:h|hh|hpp|hxx|inl)$",
+    re.I,
+)
+_INVENTED_CONSTS = re.compile(
+    r"(?:^|[/\\])[A-Za-z0-9_.-]+(?:Const|Consts|Constant|Constants)\.(?:h|hh|hpp|hxx|inl)$", re.I
 )
 _STORAGE = re.compile(r"\b(?:static|const)\b")
 _SKIP_STMT = re.compile(
@@ -263,12 +267,18 @@ def _same_value(a: HeaderConstant, b: HeaderConstant) -> bool:
 
 
 def index_header_constants(
-    headers: Iterable[tuple[str, str]], known_headers: Collection[str] = ()
+    headers: Iterable[tuple[str, str]], known_headers: Collection[str] | None = None
 ) -> HeaderConstantIndex:
     consts: list[HeaderConstant] = []
-    seen_paths = set(known_headers)
+    explicit_known = known_headers is not None
+    seen_paths = set(known_headers) if explicit_known else set()
+    known_norm = frozenset(_norm_path(p) for p in seen_paths)
     for path, text in headers:
-        seen_paths.add(path)
+        norm = _norm_path(path)
+        if explicit_known and norm not in known_norm and norm.removeprefix("src/") not in known_norm:
+            continue
+        if not explicit_known:
+            seen_paths.add(path)
         if PurePosixPath(path.replace("\\", "/")).suffix.lower() in _HEADERS:
             consts.extend(extract_file_constants(text, path))
     return HeaderConstantIndex(consts, seen_paths)
@@ -325,24 +335,27 @@ def mid_file_includes(text: str, path: str = "work.cpp") -> list[Finding]:
     ]
 
 
-def is_invented_helper_header(path: str) -> bool:
-    return bool(_INVENTED_HELPER.search(path.replace("\\", "/")))
+def is_invented_helper_header(path: str, *, include_constants: bool = True) -> bool:
+    norm = path.replace("\\", "/")
+    return bool(_INVENTED_HELPER.search(norm) or (include_constants and _INVENTED_CONSTS.search(norm)))
 
 
 def invented_helper_includes(
     text: str, path: str = "work.cpp", *, known_headers: Collection[str] = (),
     index: HeaderConstantIndex | None = None, before: str = "",
 ) -> list[Finding]:
-    """Flag newly added `#include` of unbacked `*Inline.h` / `*Helpers.h` headers."""
+    """Flag newly added `#include` of unbacked `*Inline.h` / `*Helpers.h` / `*Utils.h` headers,
+    plus duplicate `*Constants.h` headers whenever a known-header manifest/index is present."""
     if PurePosixPath(path.replace("\\", "/")).suffix.lower() not in _SOURCES:
         return []
     old_incs = {_norm_path(inc) for _, inc in include_entries(before)} if before else set()
     known = frozenset(_norm_path(h) for h in known_headers)
     known_names = frozenset(PurePosixPath(h).name for h in known)
+    has_manifest = bool(known or (index is not None and index.known_headers))
     return [
         Finding("invented-helper-header", ln, f"#include {inc!r}: invented unbacked helper/inline header; use original project headers")
         for ln, inc in include_entries(text)
-        if is_invented_helper_header(inc) and _norm_path(inc) not in old_incs
+        if is_invented_helper_header(inc, include_constants=has_manifest) and _norm_path(inc) not in old_incs
         and not (index is not None and index.is_known_header(inc))
         and not _matches_path(inc, known, known_names)
     ]

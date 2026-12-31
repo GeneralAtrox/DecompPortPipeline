@@ -16,6 +16,11 @@ from formats.base import BinaryImage, SectionView
 from games.bw1.lint_plants import _Checkout, _BODY, _HALL
 from matching.linked_target import LinkedTarget
 from modes.mode_a.lint import LintPolicy, UnitManifest, lint_change, lint_source
+from modes.mode_a.lint_integration import (
+    audit_integration,
+    cross_tu_duplicate_constants,
+    cross_tu_duplicate_helpers,
+)
 from modes.mode_a.lint_shared_consts import (
     extract_file_constants,
     index_header_constants,
@@ -128,26 +133,37 @@ def test_plant_mid_file_include_rejected_and_table_inc_allowed():
 
 @pytest.mark.plant
 def test_plant_invented_helper_and_inline_headers_rejected():
-    for bad_inc in ("FooInline.h", "dir/FooHelpers.h", "BarHelper.hpp", "BazInlines.h"):
+    sealed = (SealedText.of("MathConstants.h", _MATH_HDR),)
+    for bad_inc in ("FooInline.h", "dir/FooHelpers.h", "BarHelper.hpp", "BazInlines.h", "FooUtils.h", "MathUtil.h"):
         src = f'#include "{bad_inc}"\nint Foo() {{ return 2; }}\n'
         hits = lint_shared_constants(src, "src/Unit.cpp", _index())
         assert any(f.rule == "invented-helper-header" for f in hits), (bad_inc, hits)
         assert check_source_lint(src)
+    for bad_const_inc in ("ExtraConstants.h", "LocalConsts.hpp"):
+        src = f'#include "{bad_const_inc}"\nint Foo() {{ return 2; }}\n'
+        hits = lint_shared_constants(src, "src/Unit.cpp", _index())
+        assert any(f.rule == "invented-helper-header" for f in hits), (bad_const_inc, hits)
+        assert check_source_lint(src, sealed_files=sealed)
 
-    # Pre-existing tracked helper header is allowed when listed in known_headers.
-    tracked = '#include "TrackedHelper.h"\nint Foo() { return 2; }\n'
-    assert lint_shared_constants(tracked, "src/Unit.cpp", _index()) == []
+    # Pre-existing tracked helper/constants header is allowed when listed in known_headers.
+    for tracked_inc in ("TrackedHelper.h", "MathConstants.h"):
+        tracked = f'#include "{tracked_inc}"\nint Foo() {{ return 2; }}\n'
+        assert lint_shared_constants(tracked, "src/Unit.cpp", _index()) == []
 
-    # UnitManifest refuses newly invented *Inline.h/*Helpers.h without exact __FILE__ evidence.
+    # UnitManifest refuses newly invented *Inline/*Helpers/*Utils/*Constants without exact __FILE__ evidence.
     manifest = UnitManifest(
         frozenset({"unit.cpp"}),
         frozenset({"src/unit.cpp"}),
         evidence={
             "src/FooInline.h": ("RTTI", "class FooInline"),
+            "src/FooUtils.h": ("RTTI", "class FooUtils"),
+            "src/DupConstants.h": ("PEF", "DupConstants"),
             "src/RealInline.h": ("__FILE__", r"C:\Game\RealInline.h"),
         },
     )
     assert manifest.refusal("src/FooInline.h") is not None
+    assert manifest.refusal("src/FooUtils.h") is not None
+    assert manifest.refusal("src/DupConstants.h") is not None
     assert manifest.refusal("src/RealInline.h") is None
 
 
@@ -236,9 +252,10 @@ def test_plant_cross_tu_recurring_constants_and_crt_xcu_refused_by_data_synth():
 
 
 @pytest.mark.plant
-def test_plant_bw1_lint_catches_copied_header_constant_and_mid_file_include(tmp_path):
+def test_plant_bw1_lint_catches_copied_header_constant_mid_file_and_unbacked_header(tmp_path):
     repo = _Checkout(tmp_path)
-    shared = {"src/Black/MathConstants.h": _MATH_HDR}
+    # Existing header Hall.h holds shared constants (pre-existing in repo base commit).
+    shared = {"src/Black/Hall.h": "class Hall { public: int Get(); };\n" + _MATH_HDR}
     code_bad_const, out_const = repo.judge(
         shared | {_HALL: '// BW1W120 0x00c4f1a0\nstatic const float ReciprocalLogHalf = 1.0f / (float)log(0.5);\n' + _BODY},
         _HALL,
@@ -246,7 +263,74 @@ def test_plant_bw1_lint_catches_copied_header_constant_and_mid_file_include(tmp_
     assert code_bad_const == 1 and "shared-header-constant" in out_const
 
     code_mid, out_mid = repo.judge(
-        shared | {_HALL: _BODY + '#include "MathConstants.h"\n'},
+        shared | {_HALL: _BODY + '#include "Hall.h"\n'},
         _HALL,
     )
     assert code_mid == 1 and "mid-file-include" in out_mid
+
+    # Brand-new invented *Utils.h added in PR must be refused (never whitelisted by working tree scan).
+    code_new_hdr, out_new_hdr = repo.judge(
+        {"src/Black/HallUtils.h": "static inline int AddOne(int v) { return v + 1; }\n",
+         _HALL: '#include "HallUtils.h"\n' + _BODY},
+    )
+    assert code_new_hdr == 1 and "invented-file" in out_new_hdr and "invented-helper-header" in out_new_hdr
+
+
+@pytest.mark.plant
+def test_plant_integration_stage_new_headers_and_cross_tu_factorization():
+    helper_a = (
+        "static float ClampRatio(float val, float hi) {\n"
+        "    float scaled = val * 0.125f;\n"
+        "    if (scaled > hi) { scaled = hi; }\n"
+        "    return scaled + 1.0f;\n"
+        "}\n"
+        "static const float RepeatedScale = 365.25f;\n"
+    )
+    helper_b = (
+        "static inline float ClampRenamed(float x, float limit) {\n"
+        "    float temp = x * 0.125f;\n"
+        "    if (temp > limit) { temp = limit; }\n"
+        "    return temp + 1.0f;\n"
+        "}\n"
+        "static const float YearDays = 365.25f;\n"
+    )
+    # 1. Duplicate helpers (even alpha-renamed) + duplicate constants + unbacked new headers all rejected.
+    report = audit_integration(
+        {
+            "src/UnitA.cpp": helper_a,
+            "src/UnitB.cpp": helper_b,
+            "src/NewBrandHeader.h": "struct NewBrandHeader { int x; };\n",
+            "src/UnitUtils.h": "inline int util(int a) { return a + 1; }\n",
+        },
+        present_files=("src/UnitA.cpp", "src/UnitB.cpp", "src/Existing.h"),
+    )
+    assert not report.passed
+    rules = {(path, f.rule) for path, f in report.bans}
+    assert ("src/NewBrandHeader.h", "unbacked-new-header") in rules
+    assert ("src/UnitUtils.h", "unbacked-new-header") in rules
+    assert ("src/UnitA.cpp", "duplicate-cross-tu-helper") in rules
+    assert ("src/UnitB.cpp", "duplicate-cross-tu-helper") in rules
+    assert ("src/UnitA.cpp", "duplicate-cross-tu-constant") in rules
+    assert ("src/UnitB.cpp", "duplicate-cross-tu-constant") in rules
+
+    # 2. lint_change also catches cross-TU duplicate helpers & constants automatically.
+    manifest = UnitManifest(frozenset({"unita.cpp", "unitb.cpp"}), frozenset({"src/unita.cpp", "src/unitb.cpp"}))
+    changed = lint_change({"src/UnitA.cpp": helper_a, "src/UnitB.cpp": helper_b}, manifest)
+    assert any(f.rule == "duplicate-cross-tu-helper" for f in changed["src/UnitA.cpp"].bans)
+    assert any(f.rule == "duplicate-cross-tu-constant" for f in changed["src/UnitB.cpp"].bans)
+
+    # 3. Positive controls: __FILE__-backed or approved headers, and distinct / 1-line helpers pass.
+    clean = audit_integration(
+        {
+            "src/RealClass.h": "struct RealClass { int x; };\n",
+            "src/Approved.h": "struct Approved { int y; };\n",
+            "src/UnitA.cpp": "static int Small(int a) { return a + 1; }\nint RunA(int v) { return Small(v); }\n",
+            "src/UnitB.cpp": "static int Small(int a) { return a + 1; }\nint RunB(int v) { return Small(v) * 2; }\n",
+        },
+        present_files=("src/UnitA.cpp", "src/UnitB.cpp"),
+        header_evidence={"src/RealClass.h": ("RTTI", "class RealClass")},
+        approved_new_headers=("src/Approved.h",),
+    )
+    assert clean.passed, clean.bans
+    assert cross_tu_duplicate_helpers({"src/UnitA.cpp": "static int F(int a) { return a + 1; }\n"}) == {}
+    assert cross_tu_duplicate_constants({"src/UnitA.cpp": "static const float A = 12.5f;\n"}) == {}

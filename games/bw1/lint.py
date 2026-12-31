@@ -176,6 +176,7 @@ def lint(change: Change, paths: Sequence[str] = ()) -> ChangeLint:
         header_list = list(_working_headers(change.root) if change.ref is None else _headers(change))
         excuse = placed_in(header_list)
         manifest = _manifest(change, folder)
+        # Only pre-existing headers count as known shared headers; brand-new unbacked .h files stay rejected.
         const_index = index_header_constants(header_list, known_headers=manifest.present)
         policy = checkout_policy(excuse, change, header_constants=const_index)
         reports = lint_change(files, manifest, policy, before)

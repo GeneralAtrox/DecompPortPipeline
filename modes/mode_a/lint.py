@@ -26,6 +26,10 @@ from modes.mode_a.lint_shared_consts import (
     is_invented_helper_header,
     lint_shared_constants,
 )
+from modes.mode_a.lint_integration import (
+    cross_tu_duplicate_constants,
+    cross_tu_duplicate_helpers,
+)
 from modes.mode_a.lint_steers import ban_findings
 from modes.mode_a.lint_scope import dummies
 from modes.mode_a.lint_text import Finding, blanked, comments, functions, joined, line_of, views
@@ -127,7 +131,7 @@ class UnitManifest:
         if kind not in EVIDENCE:
             return f"{kind!r} is no evidence for a file; {', '.join(sorted(EVIDENCE))} are"
         if is_invented_helper_header(path) and kind != "__FILE__":
-            return "invented *Inline.h/*Helpers.h header requires exact __FILE__ evidence"
+            return "invented *Inline/*Helpers/*Utils/*Constants header requires exact __FILE__ evidence"
         stem = re.escape(pure.stem)
         wanted = re.escape(pure.name) if kind == "__FILE__" else rf"(?<![a-z]){stem}(?![a-z])"
         if not re.search(wanted, text.replace("\\", "/"), re.IGNORECASE):
@@ -280,7 +284,7 @@ def lint_change(
     for path in files:
         assert_clean_room_path(Path(path))
     declared = {path: declared_in(_code(text)[1]) for path, text in files.items()}
-    known_headers = manifest.present | frozenset(p for p in files if not is_invented_helper_header(p))
+    known_headers = manifest.present | frozenset(p for p in files if manifest.refusal(p) is None)
     for path, text in files.items():
         old = (before or {}).get(path, "")
         others = [other for name, other in declared.items() if name != path]
@@ -299,6 +303,14 @@ def lint_change(
         elif why := manifest.refusal(path):
             found = (Finding("invented-file", 1, f"{path}: {why}"), *found)
         reports[path] = LintReport(found)
+    for extra_map in (cross_tu_duplicate_helpers(files), cross_tu_duplicate_constants(files)):
+        for path, extra_found in extra_map.items():
+            if path not in reports or not extra_found:
+                continue
+            existing = reports[path].findings
+            seen = {(one.rule, one.line, one.text) for one in existing}
+            merged = (*existing, *(one for one in extra_found if (one.rule, one.line, one.text) not in seen))
+            reports[path] = LintReport(tuple(sorted(merged, key=lambda one: (one.line, one.rule, one.text))))
     if policy.wave_checks:
         sources = {p: t for p, t in files.items() if PurePosixPath(p.replace("\\", "/")).suffix.lower() in SOURCES}
         added = {p: _added_lines((before or {}).get(p, ""), t) for p, t in sources.items()}
