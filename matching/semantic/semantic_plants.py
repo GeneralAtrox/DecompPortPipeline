@@ -1,0 +1,70 @@
+"""Independent instruction fixtures and published-width division constants."""
+from __future__ import annotations
+
+from struct import pack
+from typing import NamedTuple
+
+
+class Magic(NamedTuple):
+    divisor: int
+    signed: bool
+    multiplier: int
+    shift: int
+    add_x: bool = False
+
+
+MAGIC = (
+    Magic(3, True, 0x55555556, 0),
+    Magic(5, True, 0x66666667, 1),
+    Magic(6, True, 0x2AAAAAAB, 0),
+    Magic(7, True, 0x92492493, 2, True),
+    Magic(9, True, 0x38E38E39, 1),
+    Magic(10, True, 0x66666667, 2),
+    Magic(100, True, 0x51EB851F, 5),
+    Magic(3, False, 0xAAAAAAAB, 1),
+    Magic(5, False, 0xCCCCCCCD, 2),
+    Magic(6, False, 0xAAAAAAAB, 2),
+    Magic(7, False, 0x24924925, 2, True),
+    Magic(9, False, 0x38E38E39, 1),
+    Magic(10, False, 0xCCCCCCCD, 3),
+    Magic(100, False, 0x51EB851F, 5),
+)
+
+
+def words(*ops: int) -> bytes:
+    return pack(f"<{len(ops)}H", *ops)
+
+
+# rts consumes the result AFTER its slot. A register transfer captures its
+# destination BEFORE its slot, but passes arguments AFTER it.
+RETURN_DELAY = words(0x6043, 0x000B, 0x7001)
+RETURN_NOP = words(0x6043, 0x000B, 0x0009)
+CALL_DELAY = words(0xD102, 0x410B, 0xE405, 0x000B, 0x0009, 0, 0x1234, 0x8C00)
+CALL_OVERWRITE = words(0xD102, 0x410B, 0xE105, 0x000B, 0x0009, 0, 0x1234, 0x8C00)
+JUMP_OVERWRITE = words(0xD101, 0x412B, 0xE105, 0, 0x1234, 0x8C00)
+# cmp/pl r4 ; bt/s yes ; clrt ; return 0 ; yes: return 1
+FLAG_DELAY = words(0x4415, 0x8D02, 0x0008, 0x000B, 0xE000, 0x000B, 0xE001)
+# fldi0 fr3 ; fcmp/gt fr3,fr4 ; bf done ; mov #16,r0 ; fmov.s fr4,@(r0,r4)
+FLOAT_STORE = words(0xF38D, 0xF435, 0x8B01, 0xE010, 0xF447, 0x000B, 0x0009)
+FLOAT_ADD = words(0xE010, 0xF046, 0x000B, 0xF040)
+LOOP = words(0x4415, 0x8F04, 0xE500, 0x354C, 0x74FF, 0x4415, 0x89FB, 0x000B, 0x6053)
+UNKNOWN = words(0xFFFF, 0x000B, 0x0009)
+# dmulu.l / sts mach / shlr2 and dmuls.l / sts mach / shad / sub
+UNSIGNED_DIV = words(0xD102, 0x3415, 0x000A, 0x000B, 0x4009, 9, 0xCCCD, 0xCCCC)
+SIGNED_DIV = words(0xD103, 0x341D, 0x000A, 0xE2E1, 0x442C, 0x000B, 0x3048, 9, 0x5556, 0x5555)
+ZWORD = """float measure(uint64_t arg1, int x) {
+    float v1 = *(float*)((char*)arg1 + 0x10);
+    int eax = (int)((((int64_t)x * 0x55555556LL) >> 32) - (x >> 31));
+    return v1 + (float)eax;
+}"""
+
+# Fresh source for the local single-precision SHC positive controls.
+SHC_CASES = {
+    "increment": "int foo(int x) { return x + 1; }",
+    "difference": "int foo(int a,int b) { if(a>b) return a+b; return a-b; }",
+    "accumulate": "int foo(int n) { int s=0; while(n>0){ s+=n; --n; } return s; }",
+    "offset": "struct S{int a[4];float x;}; float foo(struct S *p,float x){return p->x+x;}",
+    "positive": "struct S{int a[4];float x;}; void foo(struct S *p,float x){if(x>0.0f)p->x=x;}",
+    "multiply_add": "float foo(float x,float y){return x*y+1.0f;}",
+    "conditional_sum": "int foo(int a,int b){if (a>b) a+=b;return a+3;}",
+}
