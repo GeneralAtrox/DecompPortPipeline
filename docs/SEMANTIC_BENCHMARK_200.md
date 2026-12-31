@@ -146,3 +146,61 @@ SHA-256 fingerprints. Sample hashes use ASCII lines of lowercase unprefixed hex 
 | vkQuake.exe | `17e16bc88e32c612a7982e71394ccf29b0ab632e38f2933276c9622393157524` |
 | SH-4 sample | `eee9a8c19cc20455e240b80f6b53620df56957c4ef011cb3e6df4668e95e5e3b` |
 | Win64 sample | `73c700ddd2a3d2ecf23d72155f8d33bbfc8a4ad743cc2a919c44fa41fc0e932d` |
+
+---
+
+## Phase-2 Uplift Re-Measurement (`b9fec34`)
+
+Re-ran the exact same 200-function samples (matching both SHA-256 sample fingerprints above verbatim) at commit `b9fec34` after Carbon R1–R3 soundness fixes (`cc0ea40`) and Phase-2A/2B uplift (`9c32079`, `109bc40`, `b9fec34`). No target binary was executed or linked.
+
+### Head-to-head summary (`dbf9a30` baseline -> `b9fec34` Phase-2)
+
+| Arm | Metric | Baseline (`dbf9a30`) | Phase-2 (`b9fec34`) | Notes |
+|---|---|---:|---:|---|
+| SH-4 Cold | Lifted | 81 / 100 | 31 / 100 | Carbon R1 soundness guards now fail closed on `r15` stack-address aliasing (51 opcode refusals, dominated by `mov r15,rn` / `add r15,rn`) and non-ABI live-in / post-call caller-saved reads (18 refusals) |
+| SH-4 Cold | Emitted / lifted | 38 / 81 (46.9%) | **31 / 31 (100.0%)** | Zero unstructured CFG or multi-exit loop refusals (`regions.py`); complex stratum `0 -> 1` |
+| SH-4 Cold | Strict MSVC `/W4 /WX` compile | 20 / 38 (52.6%) | **31 / 31 (100.0%)** | Zero compiler warnings/errors in default C and `/std:c11` (`errors: {}`) |
+| SH-4 Cold | `M1` (zero exemptions) / `M1_declared` | 0 / — | 0 / **4** | `0x8c04c1dc` (4 B), `0x8c02308a` (16 B), `0x8c062dc4` (90 B), `0x8c044190` (206 B) |
+| SH-4 Cold | Median / p95 cast ratio | 0.925 / 3.493 | **0.429 / 1.500** | Median cast density cut by 53.6%; median goto ratio `0.0` (p95 `0.125`, 2 > 0.03) |
+| SH-4 Cold | M2 structs / fields / linked | 51 / 186 / 0 | 18 / 53 / **1** | 26 lifted 1-hop helpers, `6 -> 20` argument flows, first multi-function cluster |
+| Win64 Cold | Strict MSVC `/W4 /WX` compile | 5 / 100 | 5 / 100 | `0/33` Zword `complete` bodies, `5/67` Zword `partial` bodies compiled |
+| Win64 Cold | `M1` / `M1_declared` (raw vs cold) | 0/0 / — | 0/0 / **0 vs 5** | All 5 cold `M1_declared` passes are small Zword `partial` bodies (`0x14002d2be`, `0x1401701e3`, `0x1400750c5`, `0x140064ef9`, `0x14002fae9`) |
+| Win64 Cold | M2 structs / fields / linked | 422 / 902 / 0 | **888 / 1760 / 38** | 150 1-hop helpers, `9 -> 957` argument flows, 38 multi-function struct clusters |
+| Win64 Cold | Raw-register lint (raw vs cold) | 92 vs 0 | 92 vs 91 | Carbon R1 `P0-6` added ARM64 `v0..v31` SIMD patterns, flagging Zword x64 SSA temps `v1`, `v2`, … as raw registers |
+
+### Dreamcast SH-4 (`b9fec34`, 26 1-hop helpers)
+
+| Size | Lifted | Emitted | Compiled | `Clean` / `Clean_decl` | `M1` / `M1_decl` | M2 (structs/fields/linked) | Flows | Cast ratio (med/p95) | Goto ratio (med/p95) |
+|---|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| small | 19 | 19 | 19 | 0 / 2 | 0 / 2 | 8/20/0 | 2 | 0.5625 / 2.25 | 0.0 / 0.125 |
+| medium | 7 | 7 | 7 | 0 / 2 | 0 / 2 | 6/25/0 | 0 | 0.3333 / 0.5957 | 0.0 / 0.0213 |
+| large | 4 | 4 | 4 | 0 / 0 | 0 / 0 | 4/8/1 | 18 | 0.3652 / 0.6571 | 0.0054 / 0.1913 |
+| complex | 1 | 1 | 1 | 0 / 0 | 0 / 0 | 0/0/0 | 0 | 1.1588 / 1.1588 | 0.0050 / 0.0050 |
+| all | 31 | 31 | 31 | 0 / 4 | 0 / 4 | 18/53/1 | 20 | 0.4286 / 1.5000 | 0.0 / 0.125 |
+
+- **SH-4 timings (median / p95 ms):** all attempts `1.34 / 18.63`, through lint `2.60 / 31.44`, MSVC compile `419.15 / 1020.27`.
+- **Remaining SH-4 lint failures under `declared` exemptions (out of 31 emitted):** `cast ratio` 22, `placeholder` 17 (undeclared callees / symbols), `goto ratio` 2.
+- **Remaining SH-4 lift refusals (69 total):**
+  - 51 `unsupported_opcodes`: dominated by fail-closed stack-pointer aliasing — `0x6nF3` (`mov r15,rn`, 52 hits across `r1..r7,r10,r12,r13`) and `0x3nFC` (`add r15,rn`, 12 hits) plus `0x53FB` (`mov.l @(44,r15),r3` in restricted form, 2 hits). None of the Phase-2A added opcodes (`fsqrt`, `fsrra`, `pref`, `addc`, `shad`, `mov.l @r+,r`, `fsca`) remain in the refusal list; only `0x0023` (`braf`, 2 hits), `0x042A` (`sts pr,r4`, 1 hit), and `0xF0ED` (1 hit) remain among non-`r15` words, plus 2 out-of-body `-1` PCs.
+  - 18 ABI soundness refusals: 8 `non-ABI live-in` (`r0`, `r14`), 9 `caller-saved register read after call` (`r4`, `r6`, `r7`, `fr4`), 1 `ambiguous SH-4 call return registers`.
+
+### Win64 · `vkQuake.exe` (`b9fec34`, 150 1-hop helpers)
+
+| Size | Complete/partial | Compile (raw/cold) | `Clean_decl` (raw/cold) | `M1_decl` (raw/cold) | M2 cold (structs/fields/linked) | Flows | Cast raw (med/p95) | Cast cold (med/p95) |
+|---|---:|---:|---:|---:|---|---:|---:|---:|
+| small | 8/17 | 5/5 | 0/7 | 0/5 | 111/202/13 | 81 | 0.2640 / 1.0000 | 0.2500 / 1.0000 |
+| medium | 9/16 | 0/0 | 0/0 | 0/0 | 184/366/18 | 65 | 0.5000 / 1.0000 | 0.4848 / 0.7000 |
+| large | 7/18 | 0/0 | 0/0 | 0/0 | 296/617/26 | 259 | 0.3929 / 1.0000 | 0.4242 / 1.0000 |
+| complex | 9/16 | 0/0 | 0/0 | 0/0 | 441/920/19 | 552 | 0.6214 / 0.8315 | 0.4917 / 0.8270 |
+| all | 33/67 | 5/5 | 0/7 | 0/5 | 888/1760/38 | 957 | 0.4418 / 1.0000 | 0.3911 / 0.8889 |
+
+- **Win64 `by_status` split:** `complete` (`n=33`): `0/0` compiled, `0/0` `M1_decl`, cast `0.391 / 1.000` raw vs `0.374 / 0.889` cold; `partial` (`n=67`): `5/5` compiled, `0/5` `M1_decl`, cast `0.500 / 1.063` raw vs `0.464 / 1.000` cold.
+- **Win64 top cold compiler diagnostics (default C; C11 compiled identical 5/100):** `C2065` (85, e.g. undeclared `r10`), `C4013` (75, e.g. `__no_fallthrough` / undeclared callees), `C4047` (66), `C4244` (61), `C4024` (59), `C2223` (55), `C2198` (48), `C4312` (43), `C2146` (34), `C4133` (32). The cold header `_Static_assert` cascade (`C2059`/`C2143`/`C2091` on 75 units in baseline) is eliminated by the portable C89/C11 `sizeof` check.
+- **Win64 timings (median / p95 ms):** raw through lint `381.40 / 695.28`, cold through lint `1040.08 / 1350.71` (includes 150 1-hop helper Zword decompiles), raw compile `138.01 / 466.74`, cold compile `72.69 / 236.43`.
+
+### Remaining concrete bottlenecks after Phase-2
+
+1. **SH-4 stack-frame address modeling (`r15` aliasing):** Modeling stack-local objects (`&local_N` for `mov r15,rn` / `add r15,rn`) safely would unlock the 51 `r15`-alias opcode refusals without weakening soundness.
+2. **SH-4 cast density (`22/31` failing `cast ratio <= 0.25`):** Remaining integer/pointer/float conversions in `emitter.py` block 18 of the 31 compiling SH-4 functions from passing `M1_declared`.
+3. **Win64 Zword pseudocode completeness & ISA-scoped register linting:** Zero Zword `complete` x64 functions compile cleanly without local declaration / call-prototype synthesis (`C2065` in 85/100), and `semantic_gate.py` should scope ARM64 `v0..v31` raw-register checks by target ISA so Zword's x64 SSA locals (`v1`, `v2`, …) are not misclassified as NEON registers.
+
