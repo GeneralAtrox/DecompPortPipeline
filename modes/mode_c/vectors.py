@@ -60,7 +60,8 @@ class Call:
 class Trace:
     """All that a caller can see of a run. `writes` maps a place, such as ("arg0", 4), to its byte.
     `blocks` are the original's basic blocks that ran; a candidate has none. A `fault` is a run
-    that did not come to its end."""
+    that did not come to its end. `stores_hit` records original store instruction addresses,
+    distinct from the memory locations they wrote."""
 
     returned: int | None = None
     writes: Mapping[tuple[str, int], int] = field(default_factory=dict)
@@ -68,10 +69,11 @@ class Trace:
     extra: tuple[tuple[str, int | str], ...] = ()
     blocks: frozenset[int] = frozenset()
     fault: str | None = None
+    stores_hit: frozenset[int] = frozenset()
 
 
 def difference(wanted: Trace, seen: Trace) -> str | None:
-    """The first thing in which two runs differ, or None. Blocks are not compared."""
+    """The first observable difference, ignoring reference-only coverage metadata."""
     if wanted.fault or seen.fault:
         return f"it failed: {seen.fault or wanted.fault}"
     if wanted.returned != seen.returned:

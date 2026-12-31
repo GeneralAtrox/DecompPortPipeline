@@ -32,7 +32,8 @@ class CandidateError(RuntimeError):
 
 class OracleBackend(Protocol):
     """Runs the original and a candidate. `identity` is the same for two sources that give the same
-    code, and None where that cannot be said."""
+    code, and None where that cannot be said. Backends that can enumerate store instruction
+    addresses may additionally supply stores() and record their execution in each Trace."""
 
     fills: tuple[Fill, ...]
 
@@ -66,16 +67,21 @@ class OracleReport:
     blocks_hit: int = 0
     blocks_total: int = 0
     mutants: tuple[tuple[str, str], ...] = ()  # (id, killed | same code | tagged | survived)
+    stores_hit: int = 0
+    stores_total: int = 0
 
     def agent_view(self) -> dict:
         """The dev vectors alone, and whether the whole was accepted. It never says that a hidden
         vector failed, or which."""
         shown = [one for one in self.failures if one.group == "dev"]
-        return {
+        view = {
             "accepted": self.accepted,
             "dev_failing": [{"vector": one.index, "difference": one.text} for one in shown],
             "blocks": [self.blocks_hit, self.blocks_total],
         }
+        if self.stores_total > 0:
+            view["stores"] = [self.stores_hit, self.stores_total]
+        return view
 
 
 def allowed_uncovered(total: int) -> int:
@@ -115,6 +121,14 @@ class _Judge:
         blocks = self.backend.blocks()
         hit = frozenset().union(*(trace.blocks for trace in self.wanted[self.backend.fills[0]]))
         return len(hit & blocks), len(blocks)
+
+    def store_coverage(self) -> tuple[int, int]:
+        stores = getattr(self.backend, "stores", None)
+        expected = stores() if callable(stores) else frozenset()
+        if not expected:
+            return 0, 0
+        hit = {va for runs in self.wanted.values() for trace in runs for va in trace.stores_hit}
+        return len(hit & expected), len(expected)
 
     def failures(self) -> tuple[list[Failure], list[Failure]]:
         """Differences as such, and those that only junk in memory brings out."""
@@ -169,20 +183,26 @@ def judge_mode_c(
     """The whole judgement of one candidate. The mutants run only for one that behaves right."""
     if max_mutants < MIN_KILLED:
         raise ValueError("Mode C needs mutants")
+    stores_hit = stores_total = 0
     try:
         judge = _Judge(backend, source)
         reasons = judge.original_problems()
         hit, total = judge.coverage()
+        stores_hit, stores_total = judge.store_coverage()
         if not reasons and (not total or total - hit > allowed_uncovered(total)):
             share = 100 * hit // total if total else 0
             reasons.append(f"the vectors reach {hit} of {total} blocks ({share}%), below {MIN_COVERAGE}%")
+        if stores_hit < stores_total:
+            reasons.append(f"store coverage {stores_hit}/{stores_total} < 100%")
         if reasons:
-            return OracleReport(False, tuple(reasons), (), hit, total)
+            return OracleReport(False, tuple(reasons), (), hit, total,
+                                stores_hit=stores_hit, stores_total=stores_total)
         plain, by_junk = judge.failures()
     except (VectorError, OracleError) as error:
-        return OracleReport(False, (f"no verdict: {error}",))
+        return OracleReport(False, (f"no verdict: {error}",), stores_hit=stores_hit, stores_total=stores_total)
     except CandidateError as error:
-        return OracleReport(False, (f"the candidate cannot run: {error}",))
+        return OracleReport(False, (f"the candidate cannot run: {error}",),
+                            stores_hit=stores_hit, stores_total=stores_total)
     if plain:
         reasons.append(f"{len(plain)} of {len(judge.vectors)} vectors differ")
     if by_junk:
@@ -200,5 +220,9 @@ def judge_mode_c(
         if list(verdicts.values()).count("killed") < MIN_KILLED:
             reasons.append("no wrong version was caught, so nothing shows that the vectors can tell")
     return OracleReport(
-        not reasons, tuple(reasons), (*plain, *by_junk), hit, total, tuple(sorted(verdicts.items()))
+        not reasons, tuple(reasons), (*plain, *by_junk), hit, total, tuple(sorted(verdicts.items())),
+        stores_hit, stores_total,
     )
+
+
+judge = judge_mode_c
