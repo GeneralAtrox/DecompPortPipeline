@@ -97,9 +97,10 @@ def _zword(text, name, fields, types, callees, globals_, return_type):
 
 
 class _Emitter:
-    def __init__(self, fn, name, fields, types, callees, globals_):
+    def __init__(self, fn, name, fields, types, callees, globals_, callee_sigs=None):
         self.function_name = name
         self.fn, self.fields, self.callees, self.globals = fn, fields, callees, globals_
+        self.callee_sigs = callee_sigs or {}
         self.blocks = fn.blocks
         bases = {k for k, _ in fn.field_accesses}
         self.bases = set()
@@ -214,18 +215,34 @@ class _Emitter:
             return self.memory(v)
         if op == "call":
             callee = v.args[0]
-            args = [self.expr(arg, integer=True) for arg in v.args[1:]]
             result = "float" if v.kind == "float" else "int32_t"
             proto = ", ".join("float" if x.kind == "float" else "int32_t" for x in v.args[1:])
             if callee.op == "const":
                 addr = callee.args[0]
                 target = self.callees.get(addr, f"sub_{addr:X}")
-                decl = f"extern {result} {target}({proto or 'void'});"
-                if self.prototypes.setdefault(target, decl) != decl:
-                    raise ValueError(f"inconsistent call signature for {target}")
-                if decl not in self.decls:
-                    self.decls.append(decl)
+                sig = self.callee_sigs.get(addr)
+                if sig is not None and len(sig) == len(v.args) - 1:
+                    args = []
+                    for arg, expected in zip(v.args[1:], sig):
+                        if "*" in expected:
+                            val_text = self.expr(arg, integer=False)
+                            src_t = self.ctype(arg)
+                            if "*" not in src_t:
+                                val_text = f"({expected})(uintptr_t){self.unsigned(arg, val_text)}"
+                            elif src_t != expected:
+                                val_text = f"({expected}){val_text}"
+                            args.append(val_text)
+                        else:
+                            args.append(self.expr(arg, integer=True))
+                else:
+                    args = [self.expr(arg, integer=True) for arg in v.args[1:]]
+                    decl = f"extern {result} {target}({proto or 'void'});"
+                    if self.prototypes.setdefault(target, decl) != decl:
+                        raise ValueError(f"inconsistent call signature for {target}")
+                    if decl not in self.decls:
+                        self.decls.append(decl)
             else:
+                args = [self.expr(arg, integer=True) for arg in v.args[1:]]
                 a = self.expr(callee, integer=True)
                 target = f"(({result} (*)({proto or 'void'}))(uintptr_t)(uint32_t){a})"
             return f"{target}({', '.join(args)})"
@@ -368,11 +385,12 @@ def emit_semantic_c(hir: Sh4HirFunction | str, name: str | None = None, *,
                     param_types: Mapping[str, str] | None = None,
                     callee_names: Mapping[int, str] | None = None,
                     global_names: Mapping[int, str] | None = None,
-                    return_type: str | None = None) -> str:
+                    return_type: str | None = None,
+                    callee_sigs: Mapping[int, tuple[str, ...]] | None = None) -> str:
     """External types and named symbols must be declared by the caller's header."""
     meta = (field_map or {}, param_types or {}, callee_names or {}, global_names or {})
     if isinstance(hir, str):
         return _zword(hir, name, *meta, return_type)
     if hir.unsupported_opcodes:
         raise ValueError(f"unsupported SH-4 opcodes: {hir.unsupported_opcodes}")
-    return _Emitter(hir, name or f"sub_{hir.va:X}", *meta).emit(return_type)
+    return _Emitter(hir, name or f"sub_{hir.va:X}", *meta, callee_sigs=callee_sigs).emit(return_type)

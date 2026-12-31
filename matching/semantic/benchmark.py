@@ -188,8 +188,10 @@ def emit_one(va, hir, unified):
     fields = {(var, f.offset): (f"field_0x{f.offset:02X}", "bytes" if f.has_overlap else f.kind)
               for (owner, var), obj in unified.node_types.items() if owner == va for f in obj.fields}
     callee_names = {addr: callee.name for addr, callee in callees.items()}
+    callee_sigs = {addr: tuple(typ for _, typ in callee.params) for addr, callee in callees.items()}
     source = emit_semantic_c(hir, field_map=fields, param_types=dict(sig.params),
-                             callee_names=callee_names, return_type=sig.return_type)
+                             callee_names=callee_names, return_type=sig.return_type,
+                             callee_sigs=callee_sigs)
     return header, source, frozenset((sig.name, *callee_names.values()))
 
 
